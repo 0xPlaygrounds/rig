@@ -181,3 +181,43 @@ fn each_dialect_reads_images_on_its_vision_models() {
         assert!(accepts.tools, "{model}");
     }
 }
+
+/// A config's instructions are the first `system` block of every request, and
+/// a cache point on the request's own system messages still marks those.
+#[test]
+fn config_instructions_lead_every_system_prompt() {
+    use crate::completion::CachePoint;
+    use serde_json::json;
+
+    let config = AnthropicConfig::new("sk-test");
+    let system = |instructions: &str, request: CompletionRequest| {
+        let encoded = config
+            .clone()
+            .with_instructions(instructions)
+            .completion("claude-haiku-4-5")
+            .encode(request.max_tokens(64), Mode::Unary)
+            .expect("the request encodes");
+        crate::test_utils::json_body(&encoded.request)["system"].clone()
+    };
+    let block = |text: &str| json!({"type": "text", "text": text});
+    let hello = || CompletionRequest::new("hello");
+    assert_eq!(system("Be brief.", hello()), json!([block("Be brief.")]));
+    assert_eq!(
+        system(" ", hello().preamble("System prompt")),
+        json!([block("System prompt")])
+    );
+
+    let mut request = hello().preamble("Changing").preamble("Stable");
+    request.cache_points = vec![CachePoint::SystemPrefix(1)];
+    let mut stable = block("Stable");
+    stable["cache_control"] = json!({"type": "ephemeral"});
+    assert_eq!(
+        system("Be brief.", request),
+        json!([block("Be brief."), stable, block("Changing")])
+    );
+
+    let saved = serde_json::to_value(&config).expect("the config serializes");
+    assert!(saved.get("instructions").is_none(), "{saved}");
+    let read: AnthropicConfig = serde_json::from_value(saved).expect("the config reads");
+    assert_eq!(read.instructions, None);
+}
