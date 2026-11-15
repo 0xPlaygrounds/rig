@@ -328,16 +328,17 @@ fn terminal_ownership_does_not_change_the_receipt_or_checkpoint() {
 fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
     let first_usage = usage(10, 3);
     let second_usage = usage(7, 2);
+    let first_origin = rig_core::message::Origin::new("test.api", "first", "requested");
+    let second_origin = rig_core::message::Origin::new("other.api", "second", "fallback");
     let mut run = AgentRun::new("question").max_turns(2);
 
     let (first_prompt, first_history, first_turn) = expect_call_model(&mut run);
     assert_eq!(*first_prompt, Message::user("question"));
     assert!(first_history.is_empty());
     assert_eq!(first_turn, 1);
-    respond(
-        &mut run,
-        text_turn("rejected").with_usage_for_test(first_usage),
-    );
+    let mut rejected = text_turn("rejected").with_usage_for_test(first_usage);
+    rejected.head = rejected.head.with_origin(first_origin.clone());
+    respond(&mut run, rejected);
 
     run.retry_model_turn(RetryRequest::Repeat)
         .expect("repeat should be accepted");
@@ -347,14 +348,21 @@ fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
     assert_eq!(second_turn, 2);
     assert_eq!(run.messages(), &[Arc::new(Message::user("question"))]);
 
-    respond(
-        &mut run,
-        text_turn("accepted").with_usage_for_test(second_usage),
-    );
+    let mut accepted = text_turn("accepted").with_usage_for_test(second_usage);
+    accepted.head = accepted.head.with_origin(second_origin.clone());
+    respond(&mut run, accepted);
     let response = expect_done(&mut run);
     assert_eq!(response.output(), "accepted");
     assert_eq!(response.usage, first_usage + second_usage);
     assert_eq!(response.completion_calls.len(), 2);
+    assert_eq!(
+        response
+            .completion_calls
+            .iter()
+            .map(|call| call.origin.as_ref())
+            .collect::<Vec<_>>(),
+        vec![Some(&first_origin), Some(&second_origin)]
+    );
     let messages = response.messages;
     assert_eq!(messages.len(), 2);
     assert!(!format!("{messages:?}").contains("rejected"));
