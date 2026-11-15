@@ -1461,6 +1461,7 @@ pub(crate) fn responses_options(
     let is = |other: &super::wire::Dialect| dialect.name == other.name;
     match dialect.quirks.responses.contract {
         ResponsesContract::Codex => codex(fields),
+        ResponsesContract::Siwc => siwc(fields),
         ResponsesContract::Xai => xai(facts, model, fields, Endpoint::Responses),
         ResponsesContract::OpenAi if is(&OPENAI) => {
             openai(facts, model, fields, OpenAiRoute::Responses)
@@ -1554,6 +1555,20 @@ fn codex(fields: OptionFields<'_>) -> OptionMap {
         stop: refuse_stop(fields.stop, UNSUPPORTED),
         cache_key: prompt_cache_key(fields.cache_key),
     }
+}
+
+fn siwc(fields: OptionFields<'_>) -> OptionMap {
+    let mut options = refuse_all(fields, "not supported by the SIWC integration");
+    options.reasoning = Mapping::of(fields.reasoning, |reasoning| match reasoning {
+        Reasoning::Off => reasoning_object("none"),
+        Reasoning::Effort(effort) => reasoning_object(effort.as_str()),
+        Reasoning::Budget { .. } => {
+            Mapping::unsupported("SIWC takes reasoning effort, not a budget")
+        }
+    });
+    options.verbosity = Mapping::of(fields.verbosity, text_verbosity);
+    options.parallel_tool_calls = Mapping::of(fields.parallel_tool_calls, send_parallel);
+    options
 }
 
 /// Copilot's Responses route (`*codex*` models): no public reference; the
