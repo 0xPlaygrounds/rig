@@ -79,6 +79,8 @@ macro_rules! response_accessors {
 }
 
 response_accessors! {
+    /// The provider's preserved reply, when this error carries one.
+    provider_response -> Option<&rig_core::ProviderResponseError> = None;
     /// The preserved provider reply body, which may contain sensitive text.
     provider_response_body -> Option<&str> = None;
     /// Parse the preserved reply body as JSON. Invalid JSON returns an error.
