@@ -725,6 +725,7 @@ pub(crate) fn responses_option(
 
     let policy = match dialect.quirks.responses.contract {
         ResponsesContract::Codex => Codex,
+        ResponsesContract::Siwc => return siwc(option),
         ResponsesContract::Xai => Xai(Responses, xai_spec(facts, model)),
         ResponsesContract::OpenAi if is(&OPENAI) => {
             return openai(
@@ -760,6 +761,25 @@ pub(crate) fn responses_option(
         }
     };
     policy.map(facts, model, request, option)
+}
+
+fn siwc(option: SetOption<'_>) -> Mapping {
+    match option {
+        SetOption::Reasoning(Reasoning::Off) => Responses.effort("none"),
+        SetOption::Reasoning(Reasoning::Effort(effort)) => Responses.effort(effort.as_str()),
+        SetOption::Reasoning(Reasoning::Budget { .. }) => {
+            Mapping::unsupported("SIWC takes reasoning effort, not a budget")
+        }
+        SetOption::Verbosity(level) => Responses.verbosity(level),
+        SetOption::ParallelToolCalls(parallel) => send_parallel(parallel),
+        SetOption::Cache(_)
+        | SetOption::CacheMode(_)
+        | SetOption::ServiceTier(_)
+        | SetOption::TopP(_)
+        | SetOption::Seed(_)
+        | SetOption::Stop(_)
+        | SetOption::CacheKey(_) => refuse_all(option, "not supported by the SIWC integration"),
+    }
 }
 
 /// Option policies of OpenAI-compatible wires. Each column matches every

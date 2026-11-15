@@ -149,12 +149,11 @@ impl Wire for Responses {
         mode: Mode,
     ) -> Result<Encoded, EncodeError> {
         let quirks = &self.provider.dialect.quirks.responses;
-        // The codex gateway only ever answers with an event stream, and
-        // names no content type on it. It is asked for one whatever the
-        // caller wanted: the reply is framed the same way either way, and
-        // the driver folds it.
-        let codex = quirks.contract == ResponsesContract::Codex;
-        let mode = if codex { Mode::Streaming } else { mode };
+        let mode = if quirks.contract.stateless_stream() {
+            Mode::Streaming
+        } else {
+            mode
+        };
         let builder = self.provider.completion_headers(
             &request,
             http::Request::post(self.provider.uri(quirks.path, None)),
@@ -162,7 +161,8 @@ impl Wire for Responses {
         let body = self.responses_request(&request, super::Delivery::Http(mode))?;
         let builder = builder.header(http::header::CONTENT_TYPE, "application/json");
         let encoded = self.provider.completion_post(builder, body, mode)?;
-        Ok(if codex {
+        // The Codex gateway may omit the event stream's content type.
+        Ok(if quirks.contract == ResponsesContract::Codex {
             encoded.with_relaxed_content_type()
         } else {
             encoded
@@ -310,7 +310,7 @@ fn reads_images(facts: &ModelFacts, dialect: &Dialect, model: &str) -> bool {
             ResponsesContract::Xai => {
                 facts.reads_images_or(xai::DIALECT.name, model, xai::reads_images)
             }
-            ResponsesContract::OpenAi | ResponsesContract::Codex => {
+            ResponsesContract::OpenAi | ResponsesContract::Codex | ResponsesContract::Siwc => {
                 facts.reads_images_or(openai::wire::OPENAI.name, model, openai::reads_images)
             }
         }
