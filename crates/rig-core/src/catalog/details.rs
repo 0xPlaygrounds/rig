@@ -81,6 +81,19 @@ pub struct CostDetails {
     pub context_over_200k: Option<Rates>,
 }
 
+impl CostDetails {
+    /// The context tier a request of `input_tokens` input tokens is priced in: the one with the
+    /// largest `size` below `input_tokens` (a request is in a tier once it is *past* its size),
+    /// or `None` for a request in the base prices. Tiers of a kind other than `context` measure
+    /// something this does not know, and are never chosen.
+    pub fn tier_for(&self, input_tokens: u64) -> Option<&CostTier> {
+        self.tiers
+            .iter()
+            .filter(|t| t.tier.kind == "context" && input_tokens > t.tier.size)
+            .max_by_key(|t| t.tier.size)
+    }
+}
+
 /// One set of prices in USD per million tokens; each `None` when not
 /// listed.
 #[non_exhaustive]

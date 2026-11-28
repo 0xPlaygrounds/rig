@@ -548,7 +548,14 @@ impl ReplyFold {
     /// The pricing `facts` give `origin`'s model (the spec the wire was
     /// connected to, else its catalog's entry), or `None` when they list
     /// none or the catalog does not price the wire.
-    fn pricing(&self, origin: &Origin) -> Option<crate::catalog::Pricing> {
+    ///
+    /// A request of `input_tokens` input tokens past a context tier the spec lists is priced at
+    /// that tier's rates; one whose size is not known is priced at the base rates.
+    fn pricing(
+        &self,
+        origin: &Origin,
+        input_tokens: Option<u64>,
+    ) -> Option<crate::catalog::Pricing> {
         let priced = self.catalog_priced.unwrap_or_else(|| {
             crate::providers::registry::ProviderId::catalog(&origin.provider)
                 .is_none_or(|id| id.catalog_priced())
@@ -556,9 +563,14 @@ impl ReplyFold {
         if !priced {
             return None;
         }
-        self.facts
-            .for_model(&origin.provider, &origin.model)?
-            .pricing
+        let spec = self.facts.for_model(&origin.provider, &origin.model)?;
+        let base = spec.pricing?;
+        Some(
+            match input_tokens.and_then(|n| spec.details.cost.tier_for(n)) {
+                Some(tier) => base.at(&tier.rates),
+                None => base,
+            },
+        )
     }
 
     /// The next position in the choice.
@@ -1145,7 +1157,7 @@ impl ReplyFold {
         let usage = match usage.cost {
             Some(_) => usage,
             None => usage.cost(
-                self.pricing(&origin)
+                self.pricing(&origin, usage.input_tokens)
                     .and_then(|pricing| pricing.cost(&usage)),
             ),
         };
@@ -1328,11 +1340,12 @@ impl<'id> Out<'id, Completion> {
     pub(crate) fn catalog_pricing(
         &self,
         reported: Option<&str>,
+        input_tokens: Option<u64>,
     ) -> Option<crate::catalog::Pricing> {
         let shared = self.lock();
         let mut origin = shared.fold.origin.clone();
         named_by_reply(&mut origin, reported);
-        shared.fold.pricing(&origin)
+        shared.fold.pricing(&origin, input_tokens)
     }
 
     /// Open the provider item at wire `index` as `block`: it takes the next
