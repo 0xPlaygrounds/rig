@@ -295,7 +295,7 @@ impl TurnPolicy {
     }
 }
 
-/// How an accepted, tool-free model turn should be retried.
+/// How an accepted tool-free or output-tool model turn should be retried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RetryRequest {
     /// Discard the rejected response and reuse the same prompt and preceding

@@ -231,6 +231,22 @@ fn has_tool_calls(items: &[AssistantContent]) -> bool {
         .any(|item| matches!(item, AssistantContent::ToolCall(_)))
 }
 
+fn output_tool_call<'a>(
+    items: &'a [AssistantContent],
+    policy: &TurnPolicy,
+) -> Option<(usize, &'a ToolCall)> {
+    let output_tool_name = policy.output_tool()?;
+    items
+        .iter()
+        .enumerate()
+        .find_map(|(position, item)| match item {
+            AssistantContent::ToolCall(tc) if tc.function.name == output_tool_name => {
+                Some((position, tc))
+            }
+            _ => None,
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TurnState {
     head: AssistantMessage,
@@ -668,19 +684,21 @@ impl AgentRun {
         Ok(())
     }
 
-    /// Reject the accepted, tool-free model turn and prepare another model call.
+    /// Reject an accepted tool-free or output-tool model turn and prepare another model call.
     ///
     /// [`RetryRequest::Repeat`] discards the rejected assistant response and
     /// reuses the same prompt and preceding history with fresh request
     /// preparation. [`RetryRequest::Feedback`] records the rejected response
     /// followed by corrective user feedback. Canonical empty assistant turns
-    /// are omitted from history, matching normal turn advancement. Both modes
-    /// preserve completion-call and usage accounting, and the next call consumes
-    /// the existing total model-call budget.
+    /// are omitted from history, matching normal turn advancement. For a turn
+    /// finalizing through the synthetic output tool, feedback is paired as a
+    /// tool result for that call and any sibling calls are closed as not
+    /// executed. Both modes preserve completion-call and usage accounting, and
+    /// the next call consumes the existing total model-call budget.
     ///
-    /// Tool-bearing turns cannot be retried through this operation because
-    /// preserving them without matching tool results would create invalid
-    /// provider-visible history. Use tool-call hooks to steer those turns.
+    /// Executable tool-bearing turns cannot be retried through this operation
+    /// because preserving them without matching tool results would create
+    /// invalid provider-visible history. Use tool-call hooks to steer those turns.
     pub fn retry_model_turn(&mut self, request: RetryRequest) -> Result<(), PromptError> {
         let turn = match std::mem::replace(&mut self.state, RunState::Failed) {
             RunState::AwaitingAdvance(turn) => turn,
@@ -692,7 +710,8 @@ impl AgentRun {
             }
         };
 
-        if has_tool_calls(&turn.items) {
+        let output_call = output_tool_call(&turn.items, &turn.policy).map(|(position, _)| position);
+        if has_tool_calls(&turn.items) && output_call.is_none() {
             return Err(self.fail(
                 "model-turn retry does not support tool-bearing model turns; use tool-call hooks instead",
             ));
@@ -701,10 +720,17 @@ impl AgentRun {
         match request {
             RetryRequest::Repeat => {}
             RetryRequest::Feedback(feedback) => {
-                // Feedback may retry an empty answer, but empty assistant messages
-                // must not enter provider history.
-                self.history.commit(assistant_turn(turn.head, turn.items));
-                self.history.commit([Message::user(feedback)]);
+                if let Some(position) = output_call {
+                    let content = invalid_call_feedback(&turn.items, position, &feedback);
+                    self.history
+                        .commit(assistant_message(turn.head, turn.items));
+                    self.history.commit([Message::User { content }]);
+                } else {
+                    // Feedback may retry an empty answer, but empty assistant messages
+                    // must not enter provider history.
+                    self.history.commit(assistant_turn(turn.head, turn.items));
+                    self.history.commit([Message::user(feedback)]);
+                }
             }
         }
 
@@ -874,21 +900,8 @@ impl AgentRun {
 
                 // The first output-tool call is the answer, not executable work;
                 // sibling calls must not run after finalization.
-                if has_tool_calls
-                    && let Some(output_tool_name) = policy.output_tool().map(str::to_owned)
-                    && let Some((position, tool_call)) =
-                        items
-                            .iter()
-                            .enumerate()
-                            .find_map(|(position, item)| match item {
-                                AssistantContent::ToolCall(tc)
-                                    if tc.function.name == output_tool_name =>
-                                {
-                                    Some((position, tc))
-                                }
-                                _ => None,
-                            })
-                {
+                if let Some((position, tool_call)) = output_tool_call(&items, &policy) {
+                    let output_tool_name = tool_call.function.name.as_str().to_owned();
                     let output_tool_calls = items
                         .iter()
                         .filter(|item| {

@@ -5858,3 +5858,175 @@ async fn resume_of_a_part_answered_batch_runs_only_the_unanswered_call() {
     assert_eq!(second.call.to_string(), "tc2");
     assert!(!second.is_error, "tc2 ran: {second:?}");
 }
+
+struct RetryFirstOutputTool {
+    mode: TestRetryMode,
+}
+
+#[derive(Clone)]
+struct OutputToolRetried;
+
+impl AgentHook for RetryFirstOutputTool {
+    async fn on_model_turn_finished(
+        &self,
+        ctx: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        let is_output_tool = event.content.iter().any(|part| {
+            matches!(
+                part,
+                AssistantContent::ToolCall(call) if call.function.name == "final_result"
+            )
+        });
+        if !is_output_tool || ctx.scratchpad().get::<OutputToolRetried>().is_some() {
+            return ModelTurnAction::continue_run();
+        }
+        ctx.scratchpad().insert(OutputToolRetried);
+        match self.mode {
+            TestRetryMode::Repeat => ModelTurnAction::repeat(),
+            TestRetryMode::Feedback(feedback) => ModelTurnAction::retry_with_feedback(feedback),
+        }
+    }
+}
+
+#[tokio::test]
+async fn blocking_model_turn_retry_on_output_tool_allows_followup_tool_calls() {
+    let recorder = RecordingHook::default();
+    let executions = Arc::new(AtomicU32::new(0));
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("out1", "final_result", json!({"answer": "draft"})),
+        MockTurn::tool_call("t1", "add", json!({"x": 2, "y": 3})),
+        MockTurn::tool_call("out2", "final_result", json!({"answer": "5"})),
+    ]);
+    let response = AgentBuilder::new(model.clone())
+        .tool(Counted(MockAddTool, executions.clone()))
+        .output_schema::<Answer>()
+        .output_mode(OutputMode::Tool)
+        .add_hook(recorder.clone())
+        .add_hook(RetryFirstOutputTool {
+            mode: TestRetryMode::Feedback("double check with add"),
+        })
+        .build()
+        .prompt("what is 2 + 3?")
+        .max_turns(4)
+        .run()
+        .await
+        .expect("output-tool retry should recover and finish");
+
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.output()).expect("json output"),
+        json!({"answer": "5"})
+    );
+    assert_eq!(executions.load(SeqCst), 1);
+    assert_eq!(
+        recorder.count(Event::ToolDispatch),
+        2,
+        "one dispatch and one outcome for `add`, none for `final_result`"
+    );
+    assert_eq!(recorder.tool_results(), ["5"]);
+    assert_eq!(response.completion_calls.len(), 3);
+
+    let requests = model.requests();
+    let second = requests.get(1).expect("second request recorded");
+    let feedback_message = second.chat_history.last().expect("feedback prompt");
+    let Message::User { content } = &**feedback_message else {
+        panic!("expected user tool-result feedback, got {feedback_message:?}");
+    };
+    let [UserContent::ToolResult(result)] = content.as_slice() else {
+        panic!("expected one paired tool result, got {content:?}");
+    };
+    assert_eq!(result.call.to_string(), "out1");
+    assert_eq!(result.name.as_str(), "final_result");
+    assert!(result.is_error);
+    assert_eq!(
+        result.content,
+        vec![rig_core::message::ToolResultContent::text(
+            "double check with add"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn blocking_model_turn_repeat_on_output_tool_discards_rejected_call() {
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("out1", "final_result", json!({"answer": "draft"})),
+        MockTurn::tool_call("out2", "final_result", json!({"answer": "final"})),
+    ]);
+    let response = AgentBuilder::new(model.clone())
+        .output_schema::<Answer>()
+        .output_mode(OutputMode::Tool)
+        .add_hook(RetryFirstOutputTool {
+            mode: TestRetryMode::Repeat,
+        })
+        .build()
+        .prompt("answer")
+        .max_turns(3)
+        .run()
+        .await
+        .expect("output-tool repeat should recover and finish");
+
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.output()).expect("json output"),
+        json!({"answer": "final"})
+    );
+    assert_eq!(response.completion_calls.len(), 2);
+
+    let requests = model.requests();
+    let first = requests.first().expect("first request");
+    let second = requests.get(1).expect("second request");
+    assert_eq!(first.chat_history, second.chat_history);
+}
+
+#[tokio::test]
+async fn streaming_model_turn_retry_on_output_tool_emits_retried_and_recovers() {
+    let mut stream = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("out1", "final_result", json!({"answer": "draft"})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::tool_call("out2", "final_result", json!({"answer": "revised"})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]))
+    .output_schema::<Answer>()
+    .output_mode(OutputMode::Tool)
+    .add_hook(RetryFirstOutputTool {
+        mode: TestRetryMode::Feedback("revise"),
+    })
+    .build()
+    .prompt("answer")
+    .max_turns(3)
+    .stream();
+
+    let mut retried_turns = Vec::new();
+    let mut projected_calls = Vec::new();
+    let mut projected_results = Vec::new();
+    let mut execution_commits = 0;
+    let mut final_response = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("stream item should succeed") {
+            MultiTurnStreamItem::ModelTurnRetried { turn } => retried_turns.push(turn),
+            MultiTurnStreamItem::ToolCall { tool_call } => {
+                projected_calls.push(tool_call.id.to_string());
+            }
+            MultiTurnStreamItem::ToolResult { tool_result } => {
+                projected_results.push(tool_result.call.to_string());
+            }
+            MultiTurnStreamItem::ToolExecutionCommitted { .. } => execution_commits += 1,
+            MultiTurnStreamItem::FinalResponse(response) => final_response = Some(response),
+            _ => {}
+        }
+    }
+
+    assert_eq!(retried_turns, [1]);
+    assert_eq!(execution_commits, 0);
+    assert_eq!(projected_calls, ["out1"]);
+    assert_eq!(projected_results, ["out1"]);
+    let response = final_response.expect("final response");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.output()).expect("json output"),
+        json!({"answer": "revised"})
+    );
+    assert_eq!(response.completion_calls.len(), 2);
+}

@@ -2595,3 +2595,130 @@ fn output_reprompt_feedback_answers_the_output_call_when_a_peer_shares_its_id() 
     );
     assert!(output.contains("not a JSON object"), "{output}");
 }
+
+#[test]
+fn model_turn_retry_with_feedback_on_output_tool_pairs_feedback_as_tool_result() {
+    let first_usage = usage(10, 3);
+    let second_usage = usage(7, 2);
+    let mut run = AgentRun::new("question")
+        .max_turns(3)
+        .with_output_tool_name("final_result");
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(
+            output_tool_turn(r#"{"answer":"draft"}"#).with_usage_for_test(first_usage),
+        )
+        .expect("first output-tool turn should be accepted"),
+    );
+
+    run.retry_model_turn(RetryRequest::Feedback("verify the answer".to_string()))
+        .expect("output-tool feedback retry should be accepted");
+
+    let (prompt, mut history, turn) = expect_call_model(&mut run);
+    assert_eq!(turn, 2);
+    history.push(prompt);
+    let full: Vec<Message> = history.iter().map(|m| Message::clone(m)).collect();
+    validate(&full).expect("history after output-tool feedback retry must stay paired");
+    assert_no_orphan_tool_use(&full);
+    assert_eq!(last_result_texts(&full), ["verify the answer"]);
+    assert!(!run.is_done());
+
+    expect_continue(
+        run.model_response(
+            output_tool_turn(r#"{"answer":"verified"}"#).with_usage_for_test(second_usage),
+        )
+        .expect("second output-tool turn should be accepted"),
+    );
+
+    let response = expect_done(&mut run);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.output()).expect("json output"),
+        json!({"answer": "verified"})
+    );
+    assert_eq!(response.usage, first_usage + second_usage);
+    assert_eq!(response.completion_calls.len(), 2);
+}
+
+#[test]
+fn model_turn_repeat_on_output_tool_discards_rejected_turn() {
+    let first_usage = usage(10, 3);
+    let second_usage = usage(7, 2);
+    let mut run = AgentRun::new("question")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(
+            output_tool_turn(r#"{"answer":"draft"}"#).with_usage_for_test(first_usage),
+        )
+        .expect("first output-tool turn should be accepted"),
+    );
+
+    run.retry_model_turn(RetryRequest::Repeat)
+        .expect("output-tool repeat retry should be accepted");
+
+    let (prompt, history, turn) = expect_call_model(&mut run);
+    assert_eq!(turn, 2);
+    assert_eq!(*prompt, Message::user("question"));
+    assert!(history.is_empty());
+
+    expect_continue(
+        run.model_response(
+            output_tool_turn(r#"{"answer":"final"}"#).with_usage_for_test(second_usage),
+        )
+        .expect("second output-tool turn should be accepted"),
+    );
+
+    let response = expect_done(&mut run);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.output()).expect("json output"),
+        json!({"answer": "final"})
+    );
+    assert_eq!(response.usage, first_usage + second_usage);
+    assert_eq!(response.completion_calls.len(), 2);
+    assert_eq!(response.messages.len(), 2);
+}
+
+#[test]
+fn model_turn_retry_with_feedback_on_output_tool_closes_sibling_calls_by_position() {
+    let mut run = AgentRun::new("summarize")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+    expect_call_model(&mut run);
+    let output_call = AssistantContent::ToolCall(ToolCall::from_wire(
+        "call_1",
+        ToolFunction::parse(
+            rig_core::message::ToolName::new("final_result").expect("tool name"),
+            r#"{"answer":"draft"}"#,
+        ),
+    ));
+    expect_continue(
+        run.model_response(ModelTurn::new(
+            AssistantMessage::default(),
+            vec![tool_call("call_1", "add"), output_call],
+            Usage::default(),
+            TurnPolicy::new(tool_names(&["add"]), None, Some("final_result".to_string()))
+                .expect("policy"),
+            hand_raw(),
+        ))
+        .expect("model_response should succeed"),
+    );
+
+    run.retry_model_turn(RetryRequest::Feedback("recheck".to_string()))
+        .expect("output-tool feedback retry with sibling call should be accepted");
+    let (_, _, turn) = expect_call_model(&mut run);
+    assert_eq!(turn, 2);
+
+    let history = run.full_history();
+    validate(&history).expect("paired history");
+    assert_no_orphan_tool_use(&history);
+    assert_eq!(
+        last_result_texts(&history),
+        [
+            rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER,
+            "recheck",
+        ]
+    );
+}
