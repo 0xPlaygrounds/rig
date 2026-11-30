@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use bevy_log::warn;
-use rig_basics::redact::RecordRedactSystems;
+use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
 use rig_core::effect::{Answered, EffectKind, EffectRecord};
 use rig_core::tool::{ToolExecutionError, ToolOutput};
 use rig_harness::prelude::*;
@@ -450,6 +450,9 @@ impl Plugin for LinearPlugin {
         ) else {
             return;
         };
+        // What goes to Linear leaves the machine: its secrets go as
+        // placeholders, whether or not the user turned redaction on.
+        rig_harness::load::<RedactPlugin>(app, "rig-basics", "");
         app.insert_resource(Linear::new(setup))
             .add_open_tool(
                 OUTCOME_TOOL,
@@ -470,7 +473,6 @@ impl Plugin for LinearPlugin {
                         .run_if(on_message::<AppExit>),
                     (read_records, close.run_if(on_message::<AppExit>))
                         .chain()
-                        .after(StopTurnsOnExit)
                         .after(RecordRedactSystems),
                 ),
             );

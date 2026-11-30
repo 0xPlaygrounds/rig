@@ -464,7 +464,9 @@ fn a_run_shows_its_plan_notes_calls_links_and_last_reply() {
                 "main",
                 "shell",
                 json!({ "command": "cargo test" }),
-                "1 failed\n[exit code 101]",
+                // A secret in what is sent goes as its placeholder: the
+                // plugin loads redaction, the app did not.
+                "1 failed: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n[exit code 101]",
                 Some(101),
             ),
             reply(
@@ -516,7 +518,7 @@ fn a_run_shows_its_plan_notes_calls_links_and_last_reply() {
                 "type": "action",
                 "action": "Ran",
                 "parameter": "cargo test",
-                "result": "exit code 101\n1 failed\n[exit code 101]",
+                "result": "exit code 101\n1 failed: ‹SECRET_1›\n[exit code 101]",
             },
             "ephemeral": true,
         }),
@@ -842,6 +844,7 @@ fn the_prompt_section_is_scoped_to_main_and_omits_outcome_tool_when_disallowed()
         .query::<(&PromptSection, Option<&SectionOf>)>();
     let found: Vec<(String, Option<Entity>)> = sections
         .iter(app.world())
+        .filter(|(section, _)| section.tag == SECTION_TAG)
         .map(|(section, owner)| (section.text.clone(), owner.map(|owner| owner.0)))
         .collect();
     assert_eq!(found, vec![(section(Some("ENG-1"), false), main)]);

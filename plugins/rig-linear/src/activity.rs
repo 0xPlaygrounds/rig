@@ -151,8 +151,8 @@ impl Activity {
 }
 
 /// Scrubs the plugin's own credentials, such as the Linear token, from what
-/// is sent. Other secrets are `rig_basics::redact::RedactPlugin`'s: with it
-/// on, they reach the records as placeholders already.
+/// is sent. Other secrets are `rig_basics::redact::RedactPlugin`'s, which
+/// the plugin loads: they reach the records as placeholders already.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Redactor {
     secrets: Vec<String>,

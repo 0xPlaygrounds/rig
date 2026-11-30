@@ -151,10 +151,10 @@ keeps the session from going stale. A failure is a warning and never stops
 or slows the run. On exit the plugin waits at most 10 s for the queue.
 The plugin's own supplied token and client secret (and any exchanged app
 token, and the webhook secret) are scrubbed from everything it sends before
-any truncation. Other
-secrets are `rig_basics::redact::RedactPlugin`'s: with it on, effect records
-are scrubbed before `rig-linear` reads them, so they reach Linear as
-`‹SECRET_n›` placeholders. Without it nothing else is redacted.
+any truncation. Other secrets are `rig_basics::redact::RedactPlugin`'s,
+which the plugin loads when it is active, so they reach Linear as
+`‹SECRET_n›` placeholders: effect records are redacted before `rig-linear`
+reads them.
 
 ## What it hears
 

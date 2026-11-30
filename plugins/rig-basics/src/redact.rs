@@ -4,10 +4,11 @@
 //! as it streams, each tool's output and answer, and each message. The
 //! model, the conversation, the logs, every front, subagents and a resumed
 //! session hold only placeholders. Without this plugin nothing is redacted.
-//! Each effect record is redacted whole before the effect log writes it,
-//! but for a model request, which is redacted in its own text: its system
-//! prompt, documents and user messages' text. Text a plugin saves itself,
-//! such as a command's argument, is saved as the plugin gives it.
+//! Each effect record is redacted whole before a plugin reads it after
+//! [`RecordRedactSystems`] or the effect log writes it, but for a model request,
+//! which is redacted in its own text: its system prompt, documents and user
+//! messages' text. Text a plugin saves itself, such as a command's
+//! argument, is saved as the plugin gives it.
 //!
 //! A tool call that names a placeholder runs with its secret: the secrets
 //! are kept in memory for the run, never saved or sent, and a call naming
@@ -80,10 +81,13 @@ pub struct RedactPlugin;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RedactSystems;
 
-/// In `Last`, after [`StopTurnsOnExit`]: systems that scrub secrets from
-/// [`rig_core::effect::EffectRecord`] messages ([`EffectRecorded`]) before
-/// plugins read or persist them. A plugin that reads `EffectRecorded` in
-/// `Last` goes `.after(RecordRedactSystems)`.
+/// In `Last`, after [`StopTurnsOnExit`]: the system that redacts each
+/// [`EffectRecorded`] record. A plugin that reads the records in `Last`,
+/// to send or keep them, goes `.after(RecordRedactSystems)`; one in
+/// [`Persist`](rig_harness::rig_ecs::Persist) reads them redacted.
+///
+/// The order holds only for readers that name this set: nothing makes a
+/// reader of the records wait for it.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RecordRedactSystems;
 
@@ -136,6 +140,7 @@ impl Plugin for RedactPlugin {
             })))
             .init_resource::<Issued>()
             .register_type::<Issued>()
+            .configure_sets(Last, RecordRedactSystems.after(StopTurnsOnExit))
             .configure_sets(
                 AgentPass,
                 RedactSystems
@@ -1060,10 +1065,11 @@ fn redact_line(line: &str, block: &mut Option<usize>, secrets: &Secrets) -> Stri
     format!("{before}{}\n", placeholder(vault.secrets.len()))
 }
 
-/// Every record reaches the effect log, when it is written, redacted: the
-/// record whole, but for a model request, redacted in its own text
-/// ([`Secrets::request`]) as [`AsSent`] sends it, which also covers one a
-/// gate refused before it was sent.
+/// Every record reaches the plugins that read it after
+/// [`RecordRedactSystems`], and the effect log, redacted: the record whole,
+/// but for a model request, redacted in its own text ([`Secrets::request`])
+/// as [`AsSent`] sends it, which also covers one a gate refused before it
+/// was sent.
 fn redact_records(mut records: MessageMutator<EffectRecorded>, secrets: Res<Secrets>) {
     for EffectRecorded(record) in records.read() {
         let asked = match &mut record.kind {

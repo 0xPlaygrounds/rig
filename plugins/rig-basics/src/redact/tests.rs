@@ -1187,7 +1187,6 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
                     }
                 }
             })
-            .after(StopTurnsOnExit)
             .after(RecordRedactSystems),
         );
     app.finish();
