@@ -21,6 +21,7 @@ struct Package {
 }
 
 impl Lockfile {
+    // Walk by name because the lockfile does not distinguish features or dependency kinds.
     fn reverse(&self) -> BTreeMap<&str, BTreeSet<&str>> {
         let mut reverse = BTreeMap::<_, BTreeSet<_>>::new();
         for package in &self.packages {
@@ -74,7 +75,6 @@ pub(super) fn changes(
                 .any(|entry| entry.source.is_some())
         {
             // Removed dependencies are only reachable through the old graph.
-            // The lockfile does not distinguish features or dependency kinds.
             for reverse in &reverse {
                 let mut pending = vec![*name];
                 let mut seen = BTreeSet::new();
@@ -89,11 +89,20 @@ pub(super) fn changes(
         changed.extend(&affected);
         if i < 5 {
             let versions = |entries: &[&Package]| short(entries.iter().map(|p| p.version.as_str()));
-            let before = versions(before);
-            let after = versions(after);
+            let detail = match (before.as_slice(), after.as_slice()) {
+                ([old], [new]) if old.version == new.version => {
+                    let field = match (old.source != new.source, old.checksum != new.checksum) {
+                        (true, _) => "source",
+                        (_, true) => "checksum",
+                        _ => "dependencies",
+                    };
+                    format!("({field} changed)")
+                }
+                _ => format!("{} -> {}", versions(before), versions(after)),
+            };
             let members = short(affected.iter().map(|&p| graph.name(p)));
             why.push(format!(
-                "Cargo.lock: changed {name} {before} -> {after} (affects {members})"
+                "Cargo.lock: changed {name} {detail} (affects {members})"
             ));
         }
     }

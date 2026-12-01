@@ -252,17 +252,31 @@ fn lock_plan(lockfiles: Result<(String, String)>) -> (Plan, Vec<String>) {
 
 #[test]
 fn a_lockfile_member_bump_runs_its_observers() {
-    let base = "version = 4\n[[package]]\nname = 'member'\nversion = '1.0.0'\n";
-    let (plan, why) = lock_plan(Ok((base.into(), base.replace("1.0.0", "1.0.1"))));
-    let tests = packages(&plan, "tests");
-    assert_eq!(tests.get("member"), Some(&Features::All));
-    assert_eq!(tests.get("observer"), Some(&with(&[])));
-    assert!(!tests.contains_key("unrelated"));
-    assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
-    assert!(
-        why.iter()
-            .any(|line| line.contains("member 1.0.0 -> 1.0.1"))
-    );
+    let base = r#"version = 4
+[[package]]
+name = 'middle'
+version = '0.1.0'
+source = 'registry+https://example.com'
+[[package]]
+name = 'member'
+version = '1.0.0'
+"#;
+    for (current, detail) in [
+        (base.replace("1.0.0", "1.0.1"), "1.0.0 -> 1.0.1"),
+        (
+            format!("{base}dependencies = ['middle']\n"),
+            "(dependencies changed)",
+        ),
+    ] {
+        let (plan, why) = lock_plan(Ok((base.into(), current)));
+        let tests = packages(&plan, "tests");
+        assert_eq!(tests.get("member"), Some(&Features::All));
+        assert_eq!(tests.get("observer"), Some(&with(&[])));
+        assert!(!tests.contains_key("unrelated"));
+        assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
+        let reason = format!("member {detail} (affects member)");
+        assert!(why.iter().any(|line| line.contains(&reason)), "{why:?}");
+    }
 }
 
 #[test]
@@ -276,35 +290,66 @@ dependencies = ['middle']
 name = 'middle'
 version = '0.1.0'
 source = 'registry+https://example.com'
-dependencies = ['leaf']
+dependencies = ['leaf 1.0.0', 'leaf 2.0.0']
 [[package]]
 name = 'leaf'
 version = '1.0.0'
 source = 'registry+https://example.com'
+checksum = 'aaa'
+[[package]]
+name = 'leaf'
+version = '2.0.0'
+source = 'git+https://example.com/leaf#bbb'
 "#;
-    let (plan, why) = lock_plan(Ok((base.into(), base.replace("1.0.0", "1.0.1"))));
-    let tests = packages(&plan, "tests");
-    assert!(tests.contains_key("member") && tests.contains_key("observer"));
-    assert!(!tests.contains_key("unrelated"));
-    assert!(
-        why.iter()
-            .any(|line| line.contains("leaf 1.0.0 -> 1.0.1 (affects member)"))
-    );
+    for (current, detail) in [
+        (base.replace("1.0.0", "1.0.1"), "1.0.0 -> 1.0.1"),
+        (base.replace("'aaa'", "'ccc'"), "(checksum changed)"),
+        (base.replace("#bbb", "#ccc"), "(source changed)"),
+        (
+            base.replace("dependencies = ['middle']\n", "")
+                .replace("'aaa'", "'ccc'"),
+            "(checksum changed)",
+        ),
+    ] {
+        let (plan, why) = lock_plan(Ok((base.into(), current)));
+        let tests = packages(&plan, "tests");
+        assert_eq!(tests.get("member"), Some(&Features::All));
+        assert!(tests.contains_key("observer"));
+        assert!(!tests.contains_key("unrelated"));
+        // Dropping middle also changes the member entry, so pin leaf's own reach.
+        let reason = format!("leaf {detail} (affects member)");
+        assert!(why.iter().any(|line| line.contains(&reason)), "{why:?}");
+    }
 }
 
 #[test]
 fn an_unusable_lockfile_comparison_runs_every_check_in_full() {
-    for lockfiles in [
-        Err(invalid("missing base lockfile")),
-        Ok(("not TOML".into(), "version = 4".into())),
-        Ok(("version = 4".into(), "not TOML".into())),
-        Ok(("version = 3".into(), "version = 4".into())),
+    let valid = "version = 4\n[[package]]\nname = 'member'\nversion = '1.0.0'\n";
+    for (lockfiles, reason) in [
+        (
+            Err(invalid("missing base lockfile")),
+            "missing base lockfile",
+        ),
+        (
+            Ok(("not TOML".into(), valid.into())),
+            "cannot parse base lockfile",
+        ),
+        (
+            Ok((valid.into(), "not TOML".into())),
+            "cannot parse working tree lockfile",
+        ),
+        (
+            Ok((valid.replace("version = 4", "version = 3"), valid.into())),
+            "format version changed from 3 to 4",
+        ),
     ] {
         let (plan, why) = lock_plan(lockfiles);
         assert_eq!(plan, full(&checks::all()));
         assert!(
-            why.iter()
-                .any(|line| line.contains("Cargo.lock:") && line.contains("every check in full"))
+            why.iter().any(|line| line.contains("Cargo.lock:")
+                && line.contains(reason)
+                && line.contains("every check in full")),
+            "{reason}: {why:?}"
         );
     }
 }
