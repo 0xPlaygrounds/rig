@@ -272,6 +272,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_steering"
+version = "0.47.1"
+dependencies = [
+ "anyhow",
+ "rig",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "agent_stream_chat"
 version = "0.47.1"
 dependencies = [

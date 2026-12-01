@@ -105,6 +105,12 @@ enum State {
 /// and close it, observe-only, if the turn did not settle it. An error from
 /// the turn is yielded after the close. A `Cancelled` denial cancels the run
 /// and any other denial fails it; a denied completion has no outcome.
+/// The steering this call answers is receipted `Delivered` once the dispatch
+/// gate has passed: `deliver_steering` commits the whole inbox at once, so an
+/// empty pending inbox means every message in flight reached this call's
+/// history, and a hook stopping the call at the gate leaves them for the
+/// run's failure exit instead. (A turn the run re-issues without a new
+/// preparing transition keeps its inbox, so nothing resolves then.)
 pub(crate) fn model_step<'a, S: TurnSource>(
     source: &'a mut S,
     runner: &'a AgentRunner,
@@ -138,6 +144,11 @@ pub(crate) fn model_step<'a, S: TurnSource>(
                 request,
                 runner.config.record_telemetry_content,
             );
+        }
+        // Past the dispatch gate the call is issued, so the steering it
+        // carries is delivered: everything in flight reached this request.
+        if run.pending_steering().is_empty() {
+            runner.steering.ack_delivered(hook_ctx.turn());
         }
         let (answer, state, source_marker) = (None, State::Open, PhantomData);
         let mut scope = CompletionScope::<S> { scope, answer, state, source: source_marker };
