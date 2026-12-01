@@ -27,7 +27,7 @@ Provider suites have two owners:
 - The facade's `core` suite (`tests/core/`) contains provider-agnostic core
   behavior tests and the guards that scan the source tree, which need the
   repository root.
-- `test-support/service-tests/integrations.rs` runs the vector-store suites from `tests/integrations/` as the unpublished `rig-service-tests` package. The facade's `integrations` suite (`tests/integration/integrations.rs`) retains the root Bedrock integrations.
+- `test-support/service-tests/integrations.rs` runs the vector-store suites from `tests/integrations/` as the unpublished `rig-service-tests` package. The `service-tests` check runs it beside the vector-store crates' own unit tests; the main `tests` run compiles no store. The facade's `integrations` suite (`tests/integration/integrations.rs`) retains the root Bedrock integrations.
 
 Cassette suites require a checkout of this repository: `rig-cassette` excludes
 its fixtures and integration tests from the published package. The unpublished

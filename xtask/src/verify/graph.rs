@@ -36,6 +36,9 @@ pub(super) struct Package {
     pub(super) dir: PathBuf,
     /// Whether it has a library target (doctests and docs need one).
     pub(super) lib: bool,
+    /// An `examples/*` package that declares no test: its test build runs
+    /// nothing, so only Clippy compiles it.
+    pub(super) untested_example: bool,
     features: BTreeMap<String, Vec<String>>,
     deps: Vec<Dep>,
 }
@@ -155,17 +158,26 @@ impl Graph {
                         .collect(),
                 });
             }
-            let lib = p["targets"].as_array().into_iter().flatten().any(|t| {
-                t["kind"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|k| matches!(k.as_str(), Some("lib" | "rlib" | "proc-macro")))
-            });
+            let has_target = |kinds: &[&str]| {
+                p["targets"].as_array().into_iter().flatten().any(|t| {
+                    t["kind"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|k| k.as_str().is_some_and(|k| kinds.contains(&k)))
+                })
+            };
+            let untested_example = dir
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|parent| parent == "examples")
+                && !has_target(&["test"])
+                && !declares_tests(dir);
             packages.push(Package {
                 name,
                 dir: dir.clone(),
-                lib,
+                lib: has_target(&["lib", "rlib", "proc-macro"]),
+                untested_example,
                 features,
                 deps,
             });
@@ -323,6 +335,20 @@ impl Graph {
         }
         out
     }
+}
+
+/// Whether a Rust source under `dir` declares a test or a test module; a
+/// directory or file that cannot be read counts as declaring one.
+fn declares_tests(dir: &Path) -> bool {
+    crate::support::files_under(dir, Some("rs")).map_or(true, |files| {
+        files.iter().any(|file| {
+            std::fs::read_to_string(file).map_or(true, |text| {
+                ["#[test", "::test", "cfg(test)", "wasm_bindgen_test"]
+                    .iter()
+                    .any(|marker| text.contains(marker))
+            })
+        })
+    })
 }
 
 /// A path outside a package that the package reads.

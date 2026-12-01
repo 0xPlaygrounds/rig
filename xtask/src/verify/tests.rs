@@ -74,6 +74,50 @@ fn full_covers_workspace_and_example_targets() {
     for flag in ["--workspace", "--all-features"] {
         assert!(c.steps[0].args.contains(&flag.into()));
     }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let metadata: Value = serde_json::from_str(
+        &output(
+            root,
+            "cargo",
+            &["metadata", "--locked", "--no-deps", "--format-version", "1"],
+        )
+        .expect("cargo metadata --no-deps for the bench guard"),
+    )
+    .unwrap();
+    // In full, every member is in exactly one of: the test run, the service
+    // check (the stores among them), its own check, or Clippy's examples.
+    // Nothing the test run builds compiles a store.
+    let graph = graph::Graph::from_metadata(&metadata).unwrap();
+    let full = |id| match full_scope(&graph, id) {
+        Some(plan::Scope::Packages(packages)) => packages,
+        other => panic!("{id}: {other:?}"),
+    };
+    let (tests, services) = (full("tests"), full("service-tests"));
+    let resolved = resolve(&graph, &all, &plan::full(&all), |id| id == "clippy").unwrap();
+    let clippy = format!("{:?}", resolved[0].steps.last().unwrap().args);
+    for (p, package) in graph.packages.iter().enumerate() {
+        let name = package.name.as_str();
+        let homes = [
+            tests.contains_key(name),
+            services.contains_key(name),
+            plan::OWN_CHECK.contains(&name) && name != "rig-service-tests",
+            package.untested_example && clippy.contains(&format!("\"{name}\"")),
+        ];
+        assert_eq!(homes.iter().filter(|h| **h).count(), 1, "{name}: {homes:?}");
+        if let Some(features) = tests.get(name) {
+            let compiled = graph.resolve(p, features, true);
+            assert!(
+                !compiled
+                    .keys()
+                    .any(|&q| plan::STORES.contains(&graph.name(q))),
+                "{name}'s tests compile a store"
+            );
+        }
+    }
+    for store in plan::STORES {
+        assert_eq!(services.get(store), Some(&graph::Features::All), "{store}");
+    }
+    assert!(tests.contains_key("candle_wasm_chat") && tests.contains_key("rig"));
     for flag in [
         "--lib",
         "--bins",
@@ -89,16 +133,6 @@ fn full_covers_workspace_and_example_targets() {
     assert!(!all.iter().any(|c| c.id == "workspace-check"));
     // Bench targets are outside cargo test's default selection. Each needs
     // an explicit locked compilation owner that does not execute it.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let metadata: Value = serde_json::from_str(
-        &output(
-            root,
-            "cargo",
-            &["metadata", "--locked", "--no-deps", "--format-version", "1"],
-        )
-        .expect("cargo metadata --no-deps for the bench guard"),
-    )
-    .unwrap();
     let packages = metadata["packages"].as_array().unwrap();
     assert!(packages.len() > 20, "workspace members not found");
     for package in packages {

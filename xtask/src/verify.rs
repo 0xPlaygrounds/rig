@@ -177,14 +177,13 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
             })?;
             (checks, false)
         }
-        Mode::Full => (all.clone(), false),
+        Mode::Full => (resolve(&graph, &all, &plan::full(&all), |_| true)?, false),
         Mode::Check(id) => {
-            let check = all
-                .iter()
-                .find(|c| c.id == *id)
-                .cloned()
-                .ok_or_else(|| invalid(format!("missing required check {id}")))?;
-            (vec![check], false)
+            if !all.iter().any(|c| c.id == *id) {
+                return Err(invalid(format!("missing required check {id}")));
+            }
+            let plan = plan::Plan::from([(id.clone(), plan::Scope::Full)]);
+            (resolve(&graph, &all, &plan, |c| c == id)?, false)
         }
     };
     for check in &selected {
@@ -212,6 +211,19 @@ fn diff_plan(
     plan::plan(root, graph, all, &files, &paths)
 }
 
+/// The packages `tests` and `service-tests` run in full: the workspace,
+/// every package with all its features, split by [`plan::scoped`]'s rule.
+fn full_scope(graph: &graph::Graph, id: &str) -> Option<plan::Scope> {
+    let every = graph
+        .packages
+        .iter()
+        .map(|p| (p.name.clone(), graph::Features::All))
+        .collect();
+    ["tests", "service-tests"]
+        .contains(&id)
+        .then(|| plan::Scope::Packages(plan::scoped(id, graph, &every)))
+}
+
 /// The checks of `plan` that `keep` admits, in definition order, with the
 /// package-scoped ones' steps narrowed to their scope.
 fn resolve(
@@ -227,7 +239,21 @@ fn resolve(
             continue;
         };
         let mut check = check.clone();
-        if let plan::Scope::Packages(packages) = scope {
+        let scope = match scope {
+            plan::Scope::Full => full_scope(graph, &check.id).unwrap_or(plan::Scope::Full),
+            scoped => scoped.clone(),
+        };
+        if check.id == "clippy" && scope == plan::Scope::Full {
+            // The examples with no tests, which the test run leaves out, are
+            // not default members: they compile and lint here.
+            let mut args = vec!["clippy", "--locked", "--all-features", "--all-targets"];
+            for p in graph.packages.iter().filter(|p| p.untested_example) {
+                args.extend(["-p", p.name.as_str()]);
+            }
+            args.extend(["--", "-D", "warnings"]);
+            check.steps.push(Step::new("cargo", &args));
+        }
+        if let plan::Scope::Packages(packages) = &scope {
             let args = plan::package_args(graph, packages)?;
             let names: Vec<&str> = packages.keys().map(String::as_str).collect();
             check.steps = checks::scoped(&check.id, &args, &names);

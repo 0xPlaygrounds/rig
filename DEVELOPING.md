@@ -93,9 +93,13 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   can observe a changed one: a changed package with all its features; any
   other package with its default features plus each feature that brings in a
   package depending on a changed one, or adds features to a changed package.
-  So a vector-store change runs the store, the facade with only that store's
-  feature, and `rig-service-tests` with only that store's Docker suite.
   Dev-dependencies count for a package's own tests only, never transitively.
+- `tests` never compiles a vector store (`plan::STORES`): it drops every
+  feature that brings one in, and leaves out the examples that declare no
+  test, which Clippy compiles instead. The stores' own tests run with the
+  Docker suites in `service-tests`, so a vector-store change runs the store
+  and `rig-service-tests` with only that store's suite, both in the
+  `stable / services` job.
 - A package whose sources name a path outside it (`"../rig-cassette/fixtures"`
   from its manifest directory, or an `include_str!`) reads it: a change there
   runs that package's own tests with all features.

@@ -155,8 +155,7 @@ default-members = [
     "test-support/service-tests",
     "test-support/rig-test-support",
     "test-support/rig-history-conformance",
-    # The design record's Frozen API programs: clippy and the full test
-    # lane compile them.
+    # The design record's Frozen API programs: clippy compiles them.
     "examples/frozen_api",
 ]
 exclude = [
