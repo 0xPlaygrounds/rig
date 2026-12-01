@@ -451,7 +451,8 @@ pub fn check(launch: &Launch) -> Result<AgentDescription> {
         Staging::Never,
         BuildOutput::Live,
         None,
-    )?;
+    )
+    .map_err(|failure| failure.told(BuildOutput::Live))?;
     let binary = artifact(home);
     let report = described(launch, &binary)?;
     describe(launch, &binary, Some(&home.settings()))?;
