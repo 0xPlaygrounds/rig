@@ -244,10 +244,11 @@ fn resolve(
             scoped => scoped.clone(),
         };
         if check.id == "clippy" && scope == plan::Scope::Full {
-            // The examples with no tests, which the test run leaves out, are
-            // not default members: they compile and lint here.
+            // The examples with no tests, which the test run leaves out, and
+            // which are not default members, compile and lint here.
             let mut args = vec!["clippy", "--locked", "--all-features", "--all-targets"];
-            for p in graph.packages.iter().filter(|p| p.untested_example) {
+            let packages = graph.packages.iter();
+            for p in packages.filter(|p| p.untested_example && !p.default_member) {
                 args.extend(["-p", p.name.as_str()]);
             }
             args.extend(["--", "-D", "warnings"]);

@@ -51,8 +51,13 @@ fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check_only(
     assert_eq!(services.get("rig-qdrant"), Some(&Features::All));
     assert_eq!(services.get("rig-service-tests"), Some(&with(&["qdrant"])));
     assert_eq!(services.len(), 2, "{services:?}");
+    // A store change beside a launcher change keeps the facade's default
+    // tests, and alone runs them too (over-selected), without the store.
+    let both = planned(&["crates/rig-cli/src/run.rs", "crates/rig-qdrant/src/lib.rs"]);
+    assert_eq!(packages(&both, "tests").get("rig"), Some(&with(&[])));
+    let tests = BTreeMap::from([("rig".to_owned(), with(&[]))]);
+    assert_eq!(packages(&plan, "tests"), &tests);
     for skipped in [
-        "tests",
         "core-all",
         "conformance",
         "effect-corpus",

@@ -66,14 +66,7 @@ fn conformance_compiles_exactly_its_executed_targets() {
 
 #[test]
 fn full_covers_workspace_and_example_targets() {
-    // `tests` owns the locked-version compile of every member's lib, bin,
-    // test and example targets: Cargo's default `test` target selection,
-    // which any narrowing flag would silently drop.
     let all = checks::all();
-    let c = all.iter().find(|c| c.id == "tests").unwrap();
-    for flag in ["--workspace", "--all-features"] {
-        assert!(c.steps[0].args.contains(&flag.into()));
-    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let metadata: Value = serde_json::from_str(
         &output(
@@ -84,41 +77,39 @@ fn full_covers_workspace_and_example_targets() {
         .expect("cargo metadata --no-deps for the bench guard"),
     )
     .unwrap();
-    // In full, every member is in exactly one of: the test run, the service
-    // check (the stores among them), its own check, or Clippy's examples.
-    // Nothing the test run builds compiles a store.
+    // The commands full runs: every member is in exactly one of the test run,
+    // the service check (the stores among them), its own check, or Clippy (the
+    // examples with no tests). The test run compiles no store, and keeps
+    // Cargo's default target selection, which a narrowing flag would drop.
+    assert_eq!(
+        plan::STORES.join(" "),
+        "rig-fastembed rig-helixdb rig-lancedb rig-milvus rig-mongodb rig-neo4j rig-postgres \
+         rig-qdrant rig-s3vectors rig-scylladb rig-sqlite rig-surrealdb rig-vectorize"
+    );
     let graph = graph::Graph::from_metadata(&metadata).unwrap();
-    let full = |id| match full_scope(&graph, id) {
-        Some(plan::Scope::Packages(packages)) => packages,
-        other => panic!("{id}: {other:?}"),
+    let checked = ["tests", "service-tests", "clippy"];
+    let resolved = resolve(&graph, &all, &plan::full(&all), |id| checked.contains(&id)).unwrap();
+    let args = |id: &str| -> Vec<String> {
+        let check = resolved.iter().find(|c| c.id == id).unwrap();
+        check.steps.iter().flat_map(|s| s.args.clone()).collect()
     };
-    let (tests, services) = (full("tests"), full("service-tests"));
-    let resolved = resolve(&graph, &all, &plan::full(&all), |id| id == "clippy").unwrap();
-    let clippy = format!("{:?}", resolved[0].steps.last().unwrap().args);
-    for (p, package) in graph.packages.iter().enumerate() {
-        let name = package.name.as_str();
-        let homes = [
-            tests.contains_key(name),
-            services.contains_key(name),
-            plan::OWN_CHECK.contains(&name) && name != "rig-service-tests",
-            package.untested_example && clippy.contains(&format!("\"{name}\"")),
-        ];
-        assert_eq!(homes.iter().filter(|h| **h).count(), 1, "{name}: {homes:?}");
-        if let Some(features) = tests.get(name) {
-            let compiled = graph.resolve(p, features, true);
-            assert!(
-                !compiled
-                    .keys()
-                    .any(|&q| plan::STORES.contains(&graph.name(q))),
-                "{name}'s tests compile a store"
-            );
-        }
+    let pairs = |args: &[String], flag: &str| -> BTreeSet<String> {
+        let pairs = args.windows(2).filter(|w| w[0] == flag);
+        pairs.map(|w| w[1].clone()).collect()
+    };
+    let (tests, services) = (args("tests"), args("service-tests"));
+    let clippy = resolved.iter().find(|c| c.id == "clippy").unwrap();
+    let clippy = pairs(&clippy.steps.last().unwrap().args, "-p");
+    let (tested, serviced) = (pairs(&tests, "-p"), pairs(&services, "-p"));
+    for (id, selected) in [("tests", &tested), ("service-tests", &serviced)] {
+        let Some(plan::Scope::Packages(home)) = full_scope(&graph, id) else {
+            panic!("{id} has no full scope");
+        };
+        assert!(home.keys().eq(selected.iter()), "{id}: {selected:?}");
     }
-    for store in plan::STORES {
-        assert_eq!(services.get(store), Some(&graph::Features::All), "{store}");
-    }
-    assert!(tests.contains_key("candle_wasm_chat") && tests.contains_key("rig"));
     for flag in [
+        "--workspace",
+        "--all-features",
         "--lib",
         "--bins",
         "--bin",
@@ -128,8 +119,41 @@ fn full_covers_workspace_and_example_targets() {
         "--example",
         "--benches",
     ] {
-        assert!(!c.steps[0].args.contains(&flag.into()), "{flag}");
+        assert!(!tests.contains(&flag.into()), "{flag}");
+        assert!(!services.contains(&flag.into()), "{flag}");
     }
+    let features = pairs(&tests, "--features");
+    for (p, package) in graph.packages.iter().enumerate() {
+        let name = package.name.as_str();
+        let homes = [
+            tested.contains(name),
+            serviced.contains(name),
+            plan::OWN_CHECK.contains(&name) && name != "rig-service-tests",
+            package.untested_example && (package.default_member || clippy.contains(name)),
+        ];
+        assert_eq!(homes.iter().filter(|h| **h).count(), 1, "{name}: {homes:?}");
+        let store = |f: BTreeSet<String>| {
+            let compiled = graph.resolve(p, &graph::Features::Default(f), true);
+            compiled
+                .keys()
+                .any(|&q| plan::STORES.contains(&graph.name(q)))
+        };
+        let prefix = format!("{name}/");
+        let own = features.iter().filter_map(|f| f.strip_prefix(&prefix));
+        let own: BTreeSet<String> = own.map(str::to_owned).collect();
+        assert!(
+            !tested.contains(name) || !store(own.clone()),
+            "{name} compiles a store"
+        );
+        if name == "rig" {
+            for f in package.feature_names() {
+                let kept = own.contains(f) || store(BTreeSet::from([f.to_owned()]));
+                assert!(kept, "tests drops rig/{f}");
+            }
+        }
+    }
+    assert!(features.contains("rig/bedrock"));
+    assert!(tested.contains("candle_wasm_chat") && tested.contains("rig"));
     assert!(!all.iter().any(|c| c.id == "workspace-check"));
     // Bench targets are outside cargo test's default selection. Each needs
     // an explicit locked compilation owner that does not execute it.

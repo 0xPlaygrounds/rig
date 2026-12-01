@@ -335,9 +335,9 @@ pub(crate) fn scoped(
 }
 
 /// How the main test run (`tests`) runs `name`, selected with `features`:
-/// without the features that bring in a store. `None` for a package another
-/// check runs, an example with no tests, or a package selected only for its
-/// store features (no package's tests are gated on one).
+/// without the features that bring in a store (no package's tests are gated
+/// on one). `None` for a package another check runs or an example with no
+/// tests.
 fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> {
     let p = graph.index(name)?;
     let package = graph.packages.get(p)?;
@@ -361,7 +361,6 @@ fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> 
         .collect();
     match features {
         Features::All if kept.len() == requested.len() => Some(Features::All),
-        Features::Default(_) if kept.is_empty() && !requested.is_empty() => None,
         _ => Some(Features::Default(kept)),
     }
 }

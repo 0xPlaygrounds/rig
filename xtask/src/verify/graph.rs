@@ -39,6 +39,8 @@ pub(super) struct Package {
     /// An `examples/*` package that declares no test: its test build runs
     /// nothing, so only Clippy compiles it.
     pub(super) untested_example: bool,
+    /// Whether a bare `cargo` command in the root selects it.
+    pub(super) default_member: bool,
     features: BTreeMap<String, Vec<String>>,
     deps: Vec<Dep>,
 }
@@ -178,6 +180,9 @@ impl Graph {
                 dir: dir.clone(),
                 lib: has_target(&["lib", "rlib", "proc-macro"]),
                 untested_example,
+                default_member: metadata["workspace_default_members"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&p["id"])),
                 features,
                 deps,
             });

@@ -99,7 +99,9 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   test, which Clippy compiles instead. The stores' own tests run with the
   Docker suites in `service-tests`, so a vector-store change runs the store
   and `rig-service-tests` with only that store's suite, both in the
-  `stable / services` job.
+  `stable / services` job, and the facade's default tests in `tests`. A
+  store `rig-service-tests` does not forward (surrealdb, milvus, helixdb,
+  s3vectors, fastembed) runs only its own tests there.
 - A package whose sources name a path outside it (`"../rig-cassette/fixtures"`
   from its manifest directory, or an `include_str!`) reads it: a change there
   runs that package's own tests with all features.
