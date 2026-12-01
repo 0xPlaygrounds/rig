@@ -71,8 +71,7 @@ pub enum FailedAt {
 }
 
 /// Why a build failed: the step, the reason, the first compiler errors,
-/// and the log with the whole output. Its [`Display`](fmt::Display) includes
-/// the error details unless they were shown live.
+/// and the log with the whole output.
 #[derive(Debug)]
 pub struct BuildFailure {
     /// The step that failed.
@@ -116,29 +115,19 @@ impl BuildFailure {
         })
     }
 
-    /// What to tell about it after a build whose output went as `output`
-    /// went: its one line after output shown live, else its details and
-    /// the log, which nothing showed yet.
+    /// A one-line summary if the errors were shown live, otherwise the
+    /// error details and the log path.
     pub fn told(&self, output: BuildOutput) -> String {
-        match output {
-            BuildOutput::Live => self.to_string(),
-            BuildOutput::LogOnly => {
-                format!("{}\n(whole output: {})", self.details(), self.log.display())
-            }
+        if output == BuildOutput::Live && self.shown_errors {
+            self.to_string()
+        } else {
+            format!("{}\n(whole output: {})", self.details(), self.log.display())
         }
     }
 }
 
 impl fmt::Display for BuildFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.shown_errors {
-            return write!(
-                f,
-                "{}\n(whole output: {})",
-                self.details(),
-                self.log.display()
-            );
-        }
         f.write_str(&self.reason)?;
         // The first error line, when the reason is not one already.
         if let Some(first) = self.errors.first()
@@ -444,7 +433,7 @@ pub fn build(launch: &Launch) -> Result<()> {
                 eprintln!("whole output: {}", failure.log.display());
                 line.into()
             }
-            None => failure.into(),
+            None => failure.told(BuildOutput::Live).into(),
         }
     })
 }
