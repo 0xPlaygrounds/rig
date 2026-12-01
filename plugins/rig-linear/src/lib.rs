@@ -267,9 +267,9 @@ impl Linear {
     fn new(setup: Setup) -> Self {
         let (jobs, queued) = async_channel::unbounded();
         let (tell, told) = async_channel::unbounded();
-        let issue = match &setup.config.target {
-            Target::Issue(issue) => Some(issue.clone()),
-            Target::Session(_) | Target::Saved(_) => None,
+        let (issue, static_plan) = match &setup.config.target {
+            Target::Issue(issue) => (Some(issue.clone()), setup.plan),
+            Target::Session(_) | Target::Saved(_) => (None, Vec::new()),
         };
         let redactor = setup.redactor.clone();
         Self {
@@ -277,7 +277,7 @@ impl Linear {
             told,
             pending: Some((setup.config, queued, tell, setup.redactor)),
             redactor,
-            plan: Plan::new(setup.plan),
+            plan: Plan::new(static_plan),
             external_plan: false,
             last_external_plan: None,
             target_issue: issue.clone(),
@@ -652,13 +652,15 @@ fn start(
     {
         config.target = Target::Saved(session_id.clone());
     }
-    if matches!(config.target, Target::Issue(_))
-        && let Some(plan) = plan.filter(|plan| !plan.0.is_empty())
+    if !matches!(config.target, Target::Issue(_)) {
+        linear.plan = Plan::new(Vec::new());
+        config.plan = None;
+    } else if let Some(plan) = plan
         && let Ok(value) = serde_json::to_value(&plan.0)
     {
         linear.external_plan = true;
         linear.last_external_plan = Some(plan.0.clone());
-        config.plan = Some(value);
+        config.plan = (!plan.0.is_empty()).then_some(value);
     }
     runtime.0.spawn(send::run(
         config,
@@ -671,7 +673,7 @@ fn start(
 
 /// Mirrors [`SessionPlan`] to Linear when another plugin manages the plan.
 fn sync_plan(plan: Option<Res<SessionPlan>>, mut linear: ResMut<Linear>) {
-    let Some(plan) = plan.filter(|plan| !plan.0.is_empty()) else {
+    let Some(plan) = plan else {
         return;
     };
     if linear.last_external_plan.as_deref() == Some(plan.0.as_slice()) {

@@ -1043,6 +1043,25 @@ fn session_plan_syncs_and_suppresses_static_toml_plan_overwrites() {
             None,
         )],
     );
+    let expected_external = plan(&[
+        ("Investigate bug", "completed"),
+        ("Write regression test", "inProgress"),
+    ]);
+    for _ in 0..200 {
+        if linear
+            .bodies()
+            .into_iter()
+            .any(|body| body.pointer("/variables/plan") == Some(&expected_external))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Clearing SessionPlan must publish an empty plan update once.
+    app.insert_resource(SessionPlan(Vec::new()));
+    app.update();
+    app.update();
     app.world_mut().write_message(AppExit::Success);
     app.update();
 
@@ -1051,16 +1070,127 @@ fn session_plan_syncs_and_suppresses_static_toml_plan_overwrites() {
         .into_iter()
         .filter_map(|body| body.pointer("/variables/plan").cloned())
         .collect();
-    let expected_external = plan(&[
-        ("Investigate bug", "completed"),
-        ("Write regression test", "inProgress"),
-    ]);
-    assert_eq!(plans.last(), Some(&expected_external), "{plans:#?}");
+    assert_eq!(plans.last(), Some(&json!([])), "{plans:#?}");
+    assert_eq!(
+        plans.iter().filter(|p| **p == json!([])).count(),
+        1,
+        "{plans:#?}"
+    );
+    assert!(plans.contains(&expected_external), "{plans:#?}");
     assert!(
         !plans
             .iter()
             .any(|p| *p == plan(&[("Triage", "completed"), ("Ship", "pending")])),
         "{plans:#?}"
+    );
+}
+
+#[test]
+fn attaching_or_reloading_with_static_plan_keeps_remote_plan_unless_session_plan_updates_it() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+
+    // Attaching with `--linear-session` ignores `[linear] plan` across tool calls and exit.
+    let attached_server = StandIn::start();
+    let mut attached = App::new();
+    attached
+        .insert_resource(Settings::from_toml(&format!(
+            "[linear]\napi_url = \"{}\"\n{PLAN}",
+            attached_server.url
+        )))
+        .insert_resource(Secrets::from_iter([(TOKEN_SECRET, "lin_api_key")]))
+        .insert_resource(invoked(&[(SESSION_FLAG, SESSION_ID)]))
+        .insert_resource(TokioRuntime(runtime.handle().clone()))
+        .add_message::<EffectRecorded>()
+        .add_plugins(LinearPlugin);
+    if let Some(mut linear_res) = attached.world_mut().get_resource_mut::<Linear>()
+        && let Some((config, ..)) = &mut linear_res.pending
+    {
+        config.spacing = Duration::from_millis(5);
+    }
+    attached.finish();
+    spawn_root(attached.world_mut(), AgentId("main".to_owned()));
+    wait_until_started(&mut attached);
+
+    recorded(
+        &mut attached,
+        vec![call(
+            1,
+            "main",
+            "read",
+            json!({ "path": "/repo/skills/triage/SKILL.md" }),
+            "# Triage",
+            None,
+        )],
+    );
+    if let Some(main) = main_agent_of(&mut attached) {
+        call_outcome(
+            &mut attached,
+            main,
+            OutcomeArgs {
+                status: OutcomeStatus::Done,
+                summary: "Finished.".to_owned(),
+                options: Vec::new(),
+            },
+        );
+    }
+    attached.world_mut().write_message(AppExit::Success);
+    attached.update();
+    assert!(
+        attached_server
+            .bodies()
+            .into_iter()
+            .all(|body| body.pointer("/variables/plan").is_none()),
+        "{:#?}",
+        attached_server.bodies()
+    );
+
+    // Reloading via `SavedLinearSession` also ignores `[linear] plan`, while `SessionPlan` works.
+    let reloaded_server = StandIn::start();
+    let mut reloaded = active_app(&reloaded_server.url, PLAN, &runtime);
+    reloaded.insert_resource(SavedLinearSession {
+        session_id: Some(SESSION_ID.to_owned()),
+        issue: Some("ENG-1".to_owned()),
+    });
+    wait_until_started(&mut reloaded);
+    recorded(
+        &mut reloaded,
+        vec![call(
+            2,
+            "main",
+            "read",
+            json!({ "path": "/repo/skills/triage/SKILL.md" }),
+            "# Triage",
+            None,
+        )],
+    );
+    assert!(
+        reloaded_server
+            .bodies()
+            .into_iter()
+            .all(|body| body.pointer("/variables/plan").is_none()),
+        "{:#?}",
+        reloaded_server.bodies()
+    );
+
+    reloaded.insert_resource(SessionPlan(vec![PlanItem::new(
+        "Resumed step",
+        PlanStatus::InProgress,
+    )]));
+    reloaded.update();
+    reloaded.world_mut().write_message(AppExit::Success);
+    reloaded.update();
+
+    let reloaded_plans: Vec<Value> = reloaded_server
+        .bodies()
+        .into_iter()
+        .filter_map(|body| body.pointer("/variables/plan").cloned())
+        .collect();
+    assert_eq!(
+        reloaded_plans,
+        vec![plan(&[("Resumed step", "inProgress")])],
+        "{reloaded_plans:#?}"
     );
 }
 
