@@ -45,7 +45,7 @@ fn with(features: &[&str]) -> Features {
 }
 
 #[test]
-fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check_only() {
+fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
     let plan = planned(&["crates/rig-qdrant/src/lib.rs"]);
     let services = packages(&plan, "service-tests");
     assert_eq!(services.get("rig-qdrant"), Some(&Features::All));

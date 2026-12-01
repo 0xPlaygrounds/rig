@@ -123,6 +123,7 @@ fn full_covers_workspace_and_example_targets() {
         assert!(!services.contains(&flag.into()), "{flag}");
     }
     let features = pairs(&tests, "--features");
+    let service_features = pairs(&services, "--features");
     for (p, package) in graph.packages.iter().enumerate() {
         let name = package.name.as_str();
         let homes = [
@@ -145,10 +146,16 @@ fn full_covers_workspace_and_example_targets() {
             !tested.contains(name) || !store(own.clone()),
             "{name} compiles a store"
         );
-        if name == "rig" {
-            for f in package.feature_names() {
+        // Every feature still runs: in the test run unless it brings in a
+        // store, and every feature of a package the service check runs.
+        for f in package.feature_names() {
+            if tested.contains(name) {
                 let kept = own.contains(f) || store(BTreeSet::from([f.to_owned()]));
-                assert!(kept, "tests drops rig/{f}");
+                assert!(kept, "tests drops {name}/{f}");
+            }
+            if serviced.contains(name) {
+                let kept = service_features.contains(&format!("{name}/{f}"));
+                assert!(kept, "service-tests drops {name}/{f}");
             }
         }
     }
