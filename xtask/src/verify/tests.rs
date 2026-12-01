@@ -188,7 +188,7 @@ fn staged_then_undone_and_untracked_inputs_are_not_lost() {
     std::fs::write(repo.0.join("new.rs"), "new").unwrap();
     std::fs::create_dir_all(repo.0.join("target")).unwrap();
     std::fs::write(repo.0.join("target/out"), "ignored").unwrap();
-    let paths =
+    let (_, paths) =
         selection::changes(&repo.0, &Options::parse(vec!["--full".into()]).unwrap()).unwrap();
     assert!(paths.contains("file.rs"));
     assert!(paths.contains("new.rs"));

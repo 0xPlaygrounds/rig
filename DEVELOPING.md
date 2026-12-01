@@ -89,6 +89,9 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   A path in no package, or a shared input, runs every check in full. Markdown
   files at the root (but README.md), `docs/` and `prompts/` run only the tree
   guards.
+- A `Cargo.lock` change selects dependency floors and treats changed workspace
+  entries and workspace users of changed external entries as changed packages.
+  An unreadable or invalid lockfile, or a format version change, runs the full plan.
 - The tests (`tests`), doctests, docs and Clippy run over every package that
   can observe a changed one: a changed package with all its features; any
   other package with its default features plus each feature that brings in a

@@ -20489,6 +20489,7 @@ dependencies = [
  "serde_yaml",
  "syn 3.0.3",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]

@@ -207,9 +207,15 @@ fn diff_plan(
     all: &[Check],
     opts: &Options,
 ) -> Result<(plan::Plan, Vec<String>)> {
-    let paths = selection::changes(root, opts)?;
+    let (revision, paths) = selection::changes(root, opts)?;
     let files: Vec<String> = execute::tracked_inputs(root)?;
-    plan::plan(root, graph, all, &files, &paths)
+    plan::plan(root, graph, all, &files, &paths, || {
+        let base = output(root, "git", &["show", &format!("{revision}:Cargo.lock")])
+            .map_err(|_| invalid("cannot read base lockfile"))?;
+        let current = std::fs::read_to_string(root.join("Cargo.lock"))
+            .map_err(|error| invalid(format!("cannot read working tree lockfile: {error}")))?;
+        Ok((base, current))
+    })
 }
 
 /// The checks of `plan` that `keep` admits, in definition order, with the
