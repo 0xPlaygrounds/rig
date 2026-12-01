@@ -44,7 +44,8 @@ pub enum Staging {
 /// Where a build's output goes besides [`Home::build_log`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildOutput {
-    /// To stderr as it comes, with cargo's progress bar on a terminal.
+    /// To stderr once cargo starts work, with its progress bar on a terminal.
+    /// A no-op build stays quiet.
     Live,
     /// To the log only, for a headless start whose stderr a script reads:
     /// one line says so once cargo starts real work, so a long build does
@@ -52,9 +53,7 @@ pub enum BuildOutput {
     LogOnly,
 }
 
-/// How long cargo may wait for another cargo's lock before a
-/// [`BuildOutput::LogOnly`] build says it builds: a wait this short is
-/// not a build.
+/// How long cargo may wait for another cargo's lock before rig reports it.
 const BLOCKED_QUIET: Duration = Duration::from_secs(3);
 
 /// Lines of a failed build's output a [`BuildFailure`] keeps, from its
@@ -72,9 +71,7 @@ pub enum FailedAt {
 }
 
 /// Why a build failed: the step, the reason, the first compiler errors,
-/// and the log with the whole output. Its [`Display`](fmt::Display) is one line, for
-/// a terminal that showed cargo's output already; [`Self::details`] adds
-/// the errors.
+/// and the log with the whole output.
 #[derive(Debug)]
 pub struct BuildFailure {
     /// The step that failed.
@@ -89,6 +86,8 @@ pub struct BuildFailure {
     pub log: PathBuf,
     /// Whether the reason is rig's own account of the cause ([`Explained`]).
     explained: bool,
+    /// Whether cargo's errors were shown on stderr.
+    shown_errors: bool,
 }
 
 impl BuildFailure {
@@ -116,15 +115,13 @@ impl BuildFailure {
         })
     }
 
-    /// What to tell about it after a build whose output went as `output`
-    /// went: its one line after output shown live, else its details and
-    /// the log, which nothing showed yet.
+    /// A one-line summary if the errors were shown live, otherwise the
+    /// error details and the log path.
     pub fn told(&self, output: BuildOutput) -> String {
-        match output {
-            BuildOutput::Live => self.to_string(),
-            BuildOutput::LogOnly => {
-                format!("{}\n(whole output: {})", self.details(), self.log.display())
-            }
+        if output == BuildOutput::Live && self.shown_errors {
+            self.to_string()
+        } else {
+            format!("{}\n(whole output: {})", self.details(), self.log.display())
         }
     }
 }
@@ -167,9 +164,11 @@ pub fn compile(
     staged: &Path,
     staging: Staging,
     output: BuildOutput,
+    header: Option<&str>,
 ) -> std::result::Result<(), BuildFailure> {
     let home = &launch.home();
     let mut log = BuildLog::create(home.build_log(), output, Box::new(std::io::stderr()));
+    log.headers.extend(header.map(str::to_owned));
     put_back_logged(home, &mut log);
     let wanted = (|| -> Result<_> {
         let plugins = config::chosen(home)?;
@@ -428,13 +427,13 @@ pub fn build(launch: &Launch) -> Result<()> {
         Some(session) => home.staged_for(session),
         None => home.staged(),
     };
-    compile(launch, &staged, Staging::Always, BuildOutput::Live).map_err(|failure| {
+    compile(launch, &staged, Staging::Always, BuildOutput::Live, None).map_err(|failure| {
         match failure.explanation() {
             Some(line) => {
                 eprintln!("whole output: {}", failure.log.display());
                 line.into()
             }
-            None => failure.into(),
+            None => failure.told(BuildOutput::Live).into(),
         }
     })
 }
@@ -446,7 +445,14 @@ pub fn build(launch: &Launch) -> Result<()> {
 pub fn check(launch: &Launch) -> Result<AgentDescription> {
     let home = &launch.home();
     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
-    compile(launch, &home.staged(), Staging::Never, BuildOutput::Live)?;
+    compile(
+        launch,
+        &home.staged(),
+        Staging::Never,
+        BuildOutput::Live,
+        None,
+    )
+    .map_err(|failure| failure.told(BuildOutput::Live))?;
     let binary = artifact(home);
     let report = described(launch, &binary)?;
     describe(launch, &binary, Some(&home.settings()))?;
@@ -523,8 +529,12 @@ struct BuildLog {
     output: BuildOutput,
     /// Where it shows what `output` shows: stderr, but in tests.
     shown: Box<dyn Write>,
-    /// Whether a [`BuildOutput::LogOnly`] build said it works.
+    /// Lines to show when a live build starts work.
+    headers: Vec<String>,
+    /// Whether the build said it works.
     announced: bool,
+    /// Whether held resolution errors were shown on stderr.
+    shown_held_errors: bool,
     /// Since when cargo waits for another cargo's lock, without saying so
     /// yet.
     blocked_since: Option<Instant>,
@@ -556,7 +566,9 @@ impl BuildLog {
             lines: Vec::new(),
             output,
             shown,
+            headers: Vec::new(),
             announced: false,
+            shown_held_errors: false,
             blocked_since: None,
             erase: false,
             after_cr: false,
@@ -564,10 +576,14 @@ impl BuildLog {
         }
     }
 
-    /// Shows `line` when the output is live, and logs it.
+    /// Logs `line` and saves it for the live announcement if needed.
     fn say(&mut self, line: &str) {
         if self.output == BuildOutput::Live {
-            writeln!(self.shown, "{line}").ok();
+            if self.announced {
+                writeln!(self.shown, "{line}").ok();
+            } else {
+                self.headers.push(line.to_owned());
+            }
         }
         self.record(line);
     }
@@ -637,9 +653,6 @@ impl BuildLog {
                     Err(_) => break,
                 },
             };
-            if self.output == BuildOutput::Live && !hold {
-                self.show(&chunk);
-            }
             for &byte in &chunk {
                 if let Some(redrawn) = redrawn.take() {
                     self.end_redrawn(&redrawn, byte == b'\n', hold);
@@ -677,7 +690,8 @@ impl BuildLog {
             self.held.push(line.to_vec());
             return false;
         }
-        if hold && self.output == BuildOutput::Live {
+        self.announce(&String::from_utf8_lossy(line));
+        if self.announced && self.output == BuildOutput::Live {
             self.show(line);
             self.show(end);
         }
@@ -690,7 +704,7 @@ impl BuildLog {
         if hold && !is_progress(line) {
             return;
         }
-        if crlf && hold && self.output == BuildOutput::Live {
+        if crlf && self.announced && self.output == BuildOutput::Live {
             self.show(b"\n");
         }
         if crlf || !is_progress(line) {
@@ -731,12 +745,10 @@ impl BuildLog {
         if line.trim().is_empty() {
             return;
         }
-        self.announce(line);
         self.record(line);
     }
 
-    /// Says once, for a [`BuildOutput::LogOnly`] build, that cargo works
-    /// or waits, as its `line` shows: it fetches or compiles, or it has
+    /// Announces work when cargo's `line` shows it fetches or compiles, or it has
     /// waited for another cargo's lock for [`BLOCKED_QUIET`].
     fn announce(&mut self, line: &str) {
         let working = ["Updating ", "Downloading ", "Compiling "];
@@ -745,20 +757,27 @@ impl BuildLog {
             self.say_building();
         } else if line.starts_with("Blocking ") && !self.announced {
             self.blocked_since.get_or_insert_with(Instant::now);
-        } else {
-            // Any other line means the wait is over.
+        } else if !line.is_empty() {
             self.blocked_since = None;
         }
     }
 
-    /// Says, for a [`BuildOutput::LogOnly`] build, that the agent is being
-    /// built, unless it said so already.
+    /// Says once that the agent is being built.
     fn say_building(&mut self) {
         self.blocked_since = None;
-        if self.output == BuildOutput::LogOnly && !self.announced {
-            self.announced = true;
-            let log = self.path.display();
-            writeln!(self.shown, "rig: building the agent (output in {log})…").ok();
+        if std::mem::replace(&mut self.announced, true) {
+            return;
+        }
+        match self.output {
+            BuildOutput::Live => {
+                for line in self.headers.drain(..) {
+                    writeln!(self.shown, "{line}").ok();
+                }
+            }
+            BuildOutput::LogOnly => {
+                let log = self.path.display();
+                writeln!(self.shown, "rig: building the agent (output in {log})…").ok();
+            }
         }
     }
 
@@ -781,6 +800,8 @@ impl BuildLog {
             errors,
             log: self.path,
             explained,
+            shown_errors: self.shown_held_errors
+                || (self.announced && self.output == BuildOutput::Live),
         }
     }
 }
@@ -1083,6 +1104,7 @@ fn check_bevy(
         let lock = fs::read_to_string(launch.home().project().join("Cargo.lock"));
         let why = unresolved(failure, &log.lines, local, &lock.unwrap_or_default());
         if log.output == BuildOutput::Live && !why.is::<Explained>() {
+            log.shown_held_errors = true;
             for line in &held {
                 log.show(line);
                 log.show(b"\n");
@@ -1393,7 +1415,7 @@ fn tree(launch: &Launch, args: &[&str], log: &mut BuildLog) -> Result<Vec<String
     log.pass_on(child, true);
     // What is written next would not cover a frame left on the line, nor,
     // through a pipe, start a line of its own.
-    if log.erase {
+    if log.announced && log.erase {
         log.show(b"\x1b[K");
     } else if log.after_cr {
         log.show(b"\n");

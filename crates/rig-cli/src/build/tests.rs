@@ -321,35 +321,39 @@ impl Shown {
 
 /// A build as `output` shows it, on a terminal when `erase`, of a fake
 /// cargo that writes `stderr`: what it showed, what it logged, and its
-/// failure's report.
+/// failure.
 fn fake_build(
     name: &str,
     (output, erase): (BuildOutput, bool),
     stderr: &str,
-) -> (String, String, String) {
+) -> (String, String, BuildFailure) {
     let root = std::env::temp_dir().join(format!("rig-build-log-{name}-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
     let shown = Shown::default();
     let mut log = BuildLog::create(home.build_log(), output, Box::new(shown.clone()));
     log.erase = erase;
+    log.headers
+        .push("Building the rig agent (first run)…".to_owned());
+    log.say("Compiling the agent…");
     let mut cargo = Command::new("sh");
     cargo
         .args(["-c", "printf \"$0\" >&2", stderr])
         .stderr(Stdio::piped());
     let ran = log.run(cargo).map(|status| status.success());
     let reason: Box<dyn std::error::Error> = "cargo could not build the agent".into();
-    let told = log.fail(FailedAt::Build, &*reason);
+    let failure = log.fail(FailedAt::Build, &*reason);
     let logged = fs::read_to_string(home.build_log()).unwrap_or_default();
     fs::remove_dir_all(&root).ok();
     assert!(matches!(ran, Ok(true)), "{ran:?}");
-    (shown.text(), logged, told.told(output))
+    (shown.text(), logged, failure)
 }
 
 #[test]
-fn a_log_only_build_shows_one_line_while_cargo_works_and_its_errors_once_it_fails() {
+fn builds_stay_quiet_when_idle_and_log_only_shows_one_line_during_work() {
     let cargo = "   Compiling a v1.0.0\n   Compiling b v1.0.0\nerror: boom\n";
-    let (shown, logged, told) = fake_build("quiet", (BuildOutput::LogOnly, false), cargo);
+    let (shown, logged, failure) = fake_build("quiet", (BuildOutput::LogOnly, false), cargo);
+    let told = failure.told(BuildOutput::LogOnly);
     let lines: Vec<&str> = shown.lines().collect();
     let [line] = lines.as_slice() else {
         return assert_eq!(lines.len(), 1, "{shown:?}");
@@ -367,15 +371,18 @@ fn a_log_only_build_shows_one_line_while_cargo_works_and_its_errors_once_it_fail
         "{told}"
     );
     // A build with nothing to do says nothing at all.
-    let finished = "    Finished `dev` profile [unoptimized] target(s) in 0.20s\n";
-    let (shown, logged, _) = fake_build("noop", (BuildOutput::LogOnly, false), finished);
-    assert_eq!(shown, "");
-    assert!(logged.contains("Finished"), "{logged:?}");
+    let finished = "    Finished x\r\n";
     // Nor does one that waited a moment for another cargo's lock.
     let blocked = format!("    Blocking waiting for file lock on package cache\n{finished}");
-    let (shown, logged, _) = fake_build("blocked", (BuildOutput::LogOnly, false), &blocked);
-    assert_eq!(shown, "");
-    assert!(logged.contains("Blocking"), "{logged:?}");
+    for output in [BuildOutput::LogOnly, BuildOutput::Live] {
+        let (shown, logged, _) = fake_build("noop", (output, false), finished);
+        assert_eq!(shown, "");
+        assert!(logged.contains("Finished"), "{logged:?}");
+        assert!(logged.contains("Compiling the agent…"), "{logged:?}");
+        let (shown, logged, _) = fake_build("blocked", (output, false), &blocked);
+        assert_eq!(shown, "");
+        assert!(logged.contains("Blocking"), "{logged:?}");
+    }
 }
 
 /// A failure rig explains, such as a Bevy pin, points to the log but does
@@ -893,28 +900,58 @@ fn a_stopped_build_leaves_nothing_running() {
 fn a_live_build_shows_cargo_as_it_writes_erasing_each_redrawn_line_on_a_terminal() {
     // The bar's tail outlived a shorter line after it: `… in 4.57s)`. A
     // line ended by `\r\n` stays.
-    let cargo = "error: boom\r\n    Building [=> ] 1/2: a(bin)\r    Finished in 1s\n";
-    let erased = "error: boom\r\n    Building [=> ] 1/2: a(bin)\r\x1b[K    Finished in 1s\n";
-    let (shown, _, told) = fake_build("live", (BuildOutput::Live, true), cargo);
-    assert_eq!(shown, erased);
+    let cargo = "   Compiling a v1.0.0\nerror: boom\r\n    Building [=> ] 1/2: a(bin)\r    Finished in 1s\n";
+    let erased = cargo.replace("\r    Finished", "\r\x1b[K    Finished");
+    let headers = "Building the rig agent (first run)…\nCompiling the agent…\n";
+    let (shown, _, failure) = fake_build("live", (BuildOutput::Live, true), cargo);
+    let told = failure.told(BuildOutput::Live);
+    assert_eq!(shown, format!("{headers}{erased}"));
     // The terminal showed the errors; the failure is one line.
     assert_eq!(told.lines().count(), 1, "{told}");
     // Redirected, it is passed on as it came.
     let (shown, _, _) = fake_build("redirected", (BuildOutput::Live, false), cargo);
-    assert_eq!(shown, cargo);
+    assert_eq!(shown, format!("{headers}{cargo}"));
+    let held = concat!(
+        "    Blocking waiting for file lock on package cache\n",
+        "warning: patch `x v1.0.0` was not used in the crate graph\n",
+        "     Locking 1 package to latest compatible version\n",
+        "      Adding foo v1.0.0\n",
+    );
+    let cargo = "   Compiling a v1.0.0\r\n    Building [=> ] 1/2: a(bin)\r    Finished in 1s\n";
+    let (shown, logged, _) =
+        fake_build("held", (BuildOutput::Live, true), &format!("{held}{cargo}"));
+    for line in held.lines() {
+        assert!(!shown.contains(line), "{shown:?}");
+        assert!(logged.contains(line), "{logged:?}");
+    }
+    for header in headers.lines() {
+        assert_eq!(shown.matches(header).count(), 1, "{shown:?}");
+    }
+    assert_eq!(
+        shown.matches("   Compiling a v1.0.0\r\n").count(),
+        1,
+        "{shown:?}"
+    );
+    assert_eq!(shown.matches("Finished").count(), 1, "{shown:?}");
     // A redrawn frame is shown, and only a line a `\n` ends is logged.
     let cargo = " Downloading 2 crates\r   Compiling a v1.0.0\r\n";
     let (shown, logged, _) = fake_build("frames", (BuildOutput::Live, false), cargo);
-    assert_eq!(shown, cargo);
+    assert_eq!(shown, format!("{headers}{cargo}"));
     assert!(!logged.contains("Downloading"), "{logged:?}");
     assert!(logged.contains("   Compiling a v1.0.0\n"), "{logged:?}");
     // Any other line a `\r` ends is logged, and a failure tells it.
     let cargo = "error: SDK missing\rset SDK_ROOT\nerror: linker helper was not found\r";
-    let (_, logged, told) = fake_build("cr", (BuildOutput::LogOnly, false), cargo);
-    for line in ["error: SDK missing", "set SDK_ROOT", "error: linker helper"] {
-        assert!(logged.contains(line), "{logged:?}");
+    for output in [BuildOutput::Live, BuildOutput::LogOnly] {
+        let (shown, logged, failure) = fake_build("cr", (output, false), cargo);
+        let told = failure.told(output);
+        assert_eq!(shown, "");
+        let display = failure.to_string();
+        assert_eq!(display.lines().count(), 1, "{display}");
+        for line in cargo.split(['\r', '\n']).filter(|line| !line.is_empty()) {
+            assert!(logged.contains(line), "{logged:?}");
+            assert!(told.contains(line), "{told}");
+        }
     }
-    assert!(told.contains("error: linker helper"), "{told}");
 }
 
 #[test]
@@ -1139,6 +1176,7 @@ fn a_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build() {
             &home.staged(),
             Staging::Always,
             BuildOutput::LogOnly,
+            None,
         );
         let locks = LOCKS.map(|name| fs::read_to_string(home.project().join(name)).ok());
         Ok((built.is_err(), locks, kept_locks(&home).exists()))

@@ -1181,19 +1181,18 @@ fn rebuild(
 ) -> Result<Option<BuildFailure>> {
     let home = &launch.home();
     let first_run = !home.staged().exists() && !home.good().exists();
-    if output == BuildOutput::Live {
-        eprintln!(
-            "Building the rig agent{}…",
-            if first_run { " (first run)" } else { "" }
-        );
-    }
+    let header = if first_run {
+        "Building the rig agent (first run)…"
+    } else {
+        "Building the rig agent…"
+    };
     let staging = if first_run {
         Staging::Always
     } else {
         Staging::OnlyNew
     };
     let staged = home.staged_for(session);
-    match build::compile(launch, &staged, staging, output) {
+    match build::compile(launch, &staged, staging, output, Some(header)) {
         Ok(()) => {
             match build::passed_over(home, &staged) {
                 Ok(true) => eprintln!(
@@ -1396,7 +1395,7 @@ fn start_safe(
 ) -> Result<(Option<BuildFailure>, Running)> {
     let staged = launch.home().staged_for(session);
     let failure = reloaded
-        .then(|| build::compile(launch, &staged, Staging::Always, output).err())
+        .then(|| build::compile(launch, &staged, Staging::Always, output, None).err())
         .flatten();
     if let Some(failure) = &failure {
         let told = failure.told(output);
