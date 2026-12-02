@@ -173,25 +173,8 @@ fn exhausted_conversation_id_counters_are_refused_on_load() {
     for counter in ["next_id", "next_aside"] {
         let mut value = serde_json::to_value(&run).expect("serialize");
         value["history"]["conversation"][counter] = json!(u64::MAX);
-        let error = match serde_json::from_value::<AgentRun>(value) {
-            Err(error) => error,
-            Ok(mut run) if counter == "next_id" => {
-                expect_call_model(&mut run);
-                let _ = run
-                    .model_response(text_turn("ok"))
-                    .and_then(|_| run.next_step());
-                panic!("admitted {counter}=MAX");
-            }
-            Ok(mut run) => {
-                run.add_aside(entry("a", json!(1)).unsaved());
-                run.add_aside(entry("b", json!(2)).unsaved());
-                panic!(
-                    "admitted {counter}=MAX (asides={})",
-                    run.conversation().asides().count()
-                );
-            }
-        };
-        assert!(error.to_string().contains(counter), "{error}");
+        let err = serde_json::from_value::<AgentRun>(value).expect_err("exhausted counter refused");
+        assert!(err.to_string().contains(counter), "{err}");
     }
 }
 
@@ -1641,27 +1624,24 @@ fn an_older_format_run_is_refused_by_name() {
     }
 }
 
-/// A genuine format-7 checkpoint (`AgentRun::new("go")` at `8f836c815`) with
-/// top-level keys sorted alphabetically puts `chat_history` and `entries`
-/// before `format`; refusal must still name formats 7 and 8.
+/// Genuine format-7 `AgentRun::new("go")` from `8f836c815`, keys sorted so
+/// `chat_history` and `entries` precede `format`.
 #[test]
 fn genuine_format_7_checkpoint_with_sorted_keys_is_refused_by_format() {
-    const V7_SORTED: &str = concat!(
-        r#"{"chat_history":null,"completion_call_index":0,"completion_calls":[],"#,
-        r#""current_turn":0,"entries":[],"format":7,"invalid_tool_call_retries":0,"#,
-        r#""malformed_tool_call_retries":0,"max_consecutive_malformed_tool_calls":null,"#,
-        r#""max_invalid_tool_call_retries":0,"max_output_retries":0,"max_turns":1,"#,
-        r#""new_messages":[{"content":[{"text":"go","type":"text"}],"role":"user"}],"#,
-        r#""output_retries":0,"output_schema":null,"output_tool_name":null,"#,
-        r#""previous_model":null,"state":{"PreparingRequest":{"rollback_owed":false}},"#,
-        r#""turn_tools":null,"unhandled_invalid_tool_call":"fail","usage":{}}"#,
+    const V7: &str = concat!(
+        r#"{"chat_history":null,"completion_call_index":0,"completion_calls":[],"current_turn":0,"#,
+        r#""entries":[],"format":7,"invalid_tool_call_retries":0,"malformed_tool_call_retries":0,"#,
+        r#""max_consecutive_malformed_tool_calls":null,"max_invalid_tool_call_retries":0,"#,
+        r#""max_output_retries":0,"max_turns":1,"new_messages":[{"content":[{"text":"go","#,
+        r#""type":"text"}],"role":"user"}],"output_retries":0,"output_schema":null,"#,
+        r#""output_tool_name":null,"previous_model":null,"state":{"PreparingRequest":"#,
+        r#"{"rollback_owed":false}},"turn_tools":null,"unhandled_invalid_tool_call":"fail","usage":{}}"#,
     );
-    let error = serde_json::from_str::<AgentRun>(V7_SORTED).expect_err("v7 refused");
+    let err = serde_json::from_str::<AgentRun>(V7).expect_err("v7 refused");
+    let msg = err.to_string();
     assert!(
-        error
-            .to_string()
-            .contains("the run is format 7, this rig reads format 8"),
-        "{error}"
+        msg.contains("the run is format 7, this rig reads format 8"),
+        "{msg}"
     );
 }
 

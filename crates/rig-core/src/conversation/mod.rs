@@ -562,9 +562,11 @@ fn next_counter(id: u64, n: u64, counter: &'static str) -> Result<u64, ApplyErro
     id.checked_add(n).ok_or(ApplyError::Exhausted(counter))
 }
 
-fn dropped<T: Default>(error: ApplyError) -> T {
-    tracing::error!(%error, "a conversation edit did not fit; dropped");
-    T::default()
+fn or_drop<T: Default>(result: Result<T, ApplyError>) -> T {
+    result.unwrap_or_else(|error| {
+        tracing::error!(%error, "a conversation edit did not fit; dropped");
+        T::default()
+    })
 }
 
 /// The first characters of the agent id `id`, enough to tell agents apart.
@@ -784,47 +786,34 @@ impl Conversation {
     pub fn push(&mut self, entry: impl Into<Entry>) -> MessageId {
         let entry = entry.into();
         let by = entry.author.clone();
-        let mut ids = self.push_entries(vec![entry], by).unwrap_or_else(dropped);
-        ids.pop().unwrap_or(MessageId(self.next_id))
+        or_drop(self.try_push(vec![entry], by).map(Some)).unwrap_or(MessageId(self.next_id))
     }
 
     /// Pushes each of `messages` as its own entry without an author, in one
     /// change, as [`push`](Self::push) does.
     pub fn extend(&mut self, messages: impl IntoIterator<Item = impl Into<Arc<Message>>>) {
         let entries = messages.into_iter().map(Entry::new).collect();
-        self.push_entries(entries, None).unwrap_or_else(dropped);
+        or_drop(self.try_push(entries, None).map(|_| ()));
     }
 
-    fn push_entries(
-        &mut self,
-        entries: Vec<Entry>,
-        by: Option<Author>,
-    ) -> Result<Vec<MessageId>, ApplyError> {
-        if entries.is_empty() {
-            return Ok(Vec::new());
+    fn try_push(&mut self, all: Vec<Entry>, by: Option<Author>) -> Result<MessageId, ApplyError> {
+        if all.is_empty() {
+            return Ok(MessageId(self.next_id));
         }
         let stop = (self.halted == Some(Halt::Stopped))
             .then(|| Entry::new(Message::user(STOPPED)).by(Author::rig()));
-        let count = (entries.len() + usize::from(stop.is_some())) as u64;
+        let count = (all.len() + usize::from(stop.is_some())) as u64;
         next_counter(self.next_id, count, "next_id")?;
         let mut next = self.next_id;
-        let mut ids = Vec::with_capacity(entries.len());
         let mut fill = |mut entry: Entry| {
-            let id = MessageId(next);
-            next += 1;
-            entry.id = Some(id);
+            entry.id = Some(MessageId(next));
             entry.made = None;
-            (entry, id)
-        };
-        let stop = stop.map(|entry| fill(entry).0);
-        let entries = entries.into_iter().map(|entry| {
-            let (entry, id) = fill(entry);
-            ids.push(id);
+            next += 1;
             entry
-        });
-        let entries = stop.into_iter().chain(entries).collect();
+        };
+        let entries = stop.into_iter().chain(all).map(&mut fill).collect();
         self.record(Change::Push { entries }, by);
-        Ok(ids)
+        Ok(MessageId(next - 1))
     }
 
     /// Replaces entries in `range`, clamped to the conversation, with
@@ -841,8 +830,7 @@ impl Conversation {
         with: impl IntoIterator<Item = Entry>,
         by: Author,
     ) -> Spliced {
-        self.replace(range, with.into_iter().collect(), by, false)
-            .unwrap_or_else(dropped)
+        or_drop(self.replace(range, with.into_iter().collect(), by, false))
     }
 
     /// As [`splice`](Self::splice), and an entry of `with` whose id this
@@ -875,8 +863,7 @@ impl Conversation {
         with: impl IntoIterator<Item = Entry>,
         by: Author,
     ) -> Spliced {
-        self.replace(range, with.into_iter().collect(), by, true)
-            .unwrap_or_else(dropped)
+        or_drop(self.replace(range, with.into_iter().collect(), by, true))
     }
 
     /// Makes the conversation hold `entries`, as made by `by`: one
@@ -1120,7 +1107,7 @@ impl Conversation {
             let aside = Some(aside);
             self.record(Change::Aside { id, aside }, by);
         } else {
-            self.place_aside(id, aside).unwrap_or_else(dropped);
+            or_drop(self.place_aside(id, aside));
         }
         id
     }
@@ -1138,7 +1125,7 @@ impl Conversation {
             self.record(Change::Aside { id, aside }, by);
         } else {
             // The saved value loses it; the live one keeps it in its place.
-            self.place_aside(id, aside).unwrap_or_else(dropped);
+            or_drop(self.place_aside(id, aside));
             if was_saved {
                 self.log(Change::Aside { id, aside: None }, None);
             }
@@ -1167,7 +1154,7 @@ impl Conversation {
             let aside = Some(aside);
             self.record(Change::Aside { id, aside }, Some(by.clone()));
         } else {
-            self.place_aside(id, aside).unwrap_or_else(dropped);
+            or_drop(self.place_aside(id, aside));
         }
     }
 
@@ -1297,10 +1284,10 @@ impl Conversation {
     /// Applies `change`, built live so it fits, as made now, and records it.
     fn record(&mut self, change: Change, by: Option<Author>) {
         let at = self.now();
-        match self.change(&change, at) {
-            Ok(()) => self.log_at(change, by, at),
-            Err(error) => dropped(error),
-        }
+        or_drop(
+            self.change(&change, at)
+                .map(|()| self.log_at(change, by, at)),
+        );
     }
 
     /// Records `change`, already applied, as made now.

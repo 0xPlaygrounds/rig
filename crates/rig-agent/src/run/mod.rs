@@ -371,6 +371,7 @@ struct RunBody {
 
 impl<'de> Deserialize<'de> for AgentRun {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use rig_core::json_utils::from_value;
         if !deserializer.is_human_readable() {
             return RunBody::deserialize(deserializer).map(Self);
         }
@@ -378,7 +379,7 @@ impl<'de> Deserialize<'de> for AgentRun {
         if let Some(format) = value.get("format") {
             run_format(format).map_err(serde::de::Error::custom)?;
         }
-        rig_core::json_utils::from_value(&value)
+        from_value(&value)
             .map(Self)
             .map_err(serde::de::Error::custom)
     }
@@ -391,13 +392,11 @@ pub const RUN_FORMAT: u32 = 8;
 /// [`RUN_FORMAT`] by name so a run persisted by another rig is never loaded
 /// with defaults filled in.
 fn run_format<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
-    let format = u32::deserialize(deserializer)?;
-    if format == RUN_FORMAT {
-        Ok(format)
-    } else {
-        Err(serde::de::Error::custom(format!(
+    match u32::deserialize(deserializer)? {
+        RUN_FORMAT => Ok(RUN_FORMAT),
+        format => Err(serde::de::Error::custom(format!(
             "resume refused: the run is format {format}, this rig reads format {RUN_FORMAT}"
-        )))
+        ))),
     }
 }
 
@@ -477,10 +476,8 @@ impl AgentRun {
             && let Some(mut entry) = self.0.history.conversation.entry(at)
         {
             entry.message = Arc::new(prompt.into());
-            self.0
-                .history
-                .conversation
-                .splice(at..=at, [entry], Author::rig());
+            let conv = &mut self.0.history.conversation;
+            conv.splice(at..=at, [entry], Author::rig());
             return Ok(());
         }
         Err(self.cancel_error("the initial prompt can only be rewritten before the run starts"))
@@ -926,11 +923,8 @@ impl AgentRun {
                 // alone is not an answer. A failed turn's calls never run, and
                 // the turn stays in the run's messages for display, as pi
                 // keeps it.
-                let finish = self
-                    .0
-                    .completion_calls
-                    .last()
-                    .and_then(|call| call.finish_reason.as_ref());
+                let calls = &self.0.completion_calls;
+                let finish = calls.last().and_then(|call| call.finish_reason.as_ref());
                 if let Some(message) = turn_failure(&items, head.stop.as_ref(), finish) {
                     if has_tool_calls {
                         self.commit(assistant_turn(head, items));
@@ -1084,10 +1078,9 @@ impl AgentRun {
                             })
                         });
                     let text = AssistantContent::concat_text(&items);
-                    let refusal = reprompt.zip(
-                        structured_output::validate_text(self.0.output_schema.as_ref(), &text)
-                            .err(),
-                    );
+                    let schema = self.0.output_schema.as_ref();
+                    let refusal =
+                        reprompt.zip(structured_output::validate_text(schema, &text).err());
                     if let Some((reprompt, problems)) = refusal {
                         // A refused answer the run fails on stays out of history.
                         if !self.can_reprompt_for_output() {
@@ -1214,11 +1207,12 @@ impl AgentRun {
             self.0.malformed_tool_call_retries = 0;
             return Ok(());
         };
-        self.0.malformed_tool_call_retries = self.0.malformed_tool_call_retries.saturating_add(1);
+        let retries = self.0.malformed_tool_call_retries.saturating_add(1);
+        self.0.malformed_tool_call_retries = retries;
         let Some(limit) = self
             .0
             .max_consecutive_malformed_tool_calls
-            .filter(|limit| self.0.malformed_tool_call_retries > *limit)
+            .filter(|&l| retries > l)
         else {
             return Ok(());
         };
