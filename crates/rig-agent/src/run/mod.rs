@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use rig_core::completion::{CompletionResponse, FinishReason, ToolDefinition};
 use rig_core::error::ProviderError;
 
-use rig_core::conversation::{Aside, AsideId, Author, Conversation, MessageId};
+use rig_core::conversation::{ApplyError, Aside, AsideId, Author, Conversation, MessageId};
 use rig_core::message::{AssistantContent, AssistantMessage, ToolCall, ToolName, UserContent};
 use rig_core::tool::feedback::{
     invalid_arguments_feedback, invalid_call_feedback, not_executed, output_limit_feedback,
@@ -483,8 +483,12 @@ impl AgentRun {
         Err(self.cancel_error("the initial prompt can only be rewritten before the run starts"))
     }
 
-    fn commit(&mut self, messages: impl IntoIterator<Item = Message>) {
-        self.0.history.conversation.extend(messages);
+    fn commit(&mut self, messages: impl IntoIterator<Item = Message>) -> Result<(), PromptError> {
+        let res = self.0.history.conversation.try_extend(messages);
+        res.map_err(|error| {
+            self.0.state = RunState::Failed;
+            self.cancel_error(error.to_string())
+        })
     }
 
     /// The run's conversation: input history, messages committed by this run,
@@ -494,8 +498,8 @@ impl AgentRun {
     }
 
     /// Append one host aside without interpreting or validating its contents.
-    pub fn add_aside(&mut self, aside: Aside) -> AsideId {
-        self.0.history.conversation.add_aside(aside)
+    pub fn add_aside(&mut self, aside: Aside) -> Result<AsideId, ApplyError> {
+        self.0.history.conversation.try_add_aside(aside)
     }
 
     /// Record the tool definitions advertised to the model for `turn` (the
@@ -765,8 +769,8 @@ impl AgentRun {
             RetryRequest::Feedback(feedback) => {
                 // Feedback may retry an empty answer, but empty assistant messages
                 // must not enter provider history.
-                self.commit(assistant_turn(turn.head, turn.items));
-                self.commit([Message::user(feedback)]);
+                let reply = assistant_turn(turn.head, turn.items);
+                self.commit(reply.into_iter().chain([Message::user(feedback)]))?;
             }
         }
 
@@ -828,7 +832,7 @@ impl AgentRun {
     fn fail(&mut self, reason: impl Into<String>) -> PromptError {
         let error = self.cancel_error(reason);
         let closure = self.closure();
-        self.commit(closure);
+        let _ = self.commit(closure);
         self.0.state = RunState::Failed;
         error
     }
@@ -927,7 +931,7 @@ impl AgentRun {
                 let finish = calls.last().and_then(|call| call.finish_reason.as_ref());
                 if let Some(message) = turn_failure(&items, head.stop.as_ref(), finish) {
                     if has_tool_calls {
-                        self.commit(assistant_turn(head, items));
+                        let _ = self.commit(assistant_turn(head, items));
                     }
                     return Err(ProviderError::Response(message).into());
                 }
@@ -1013,9 +1017,9 @@ impl AgentRun {
                                 problems,
                             ));
                         }
-                        self.commit(assistant_message(head, items.clone()));
                         let content = invalid_call_feedback(&items, position, &feedback);
-                        self.commit([Message::User { content }]);
+                        let reply = assistant_message(head, items.clone());
+                        self.commit(reply.into_iter().chain([Message::User { content }]))?;
                         return self.reprompt_for_output();
                     }
 
@@ -1027,7 +1031,7 @@ impl AgentRun {
                         .cloned()
                         .collect();
                     final_items.push(AssistantContent::text(output.clone()));
-                    self.commit(assistant_message(head, final_items.clone()));
+                    self.commit(assistant_message(head, final_items.clone()))?;
 
                     let content = response::finalize_output_tool_choice(&items, &output)
                         .unwrap_or_else(|| vec![AssistantContent::text(output)]);
@@ -1052,7 +1056,7 @@ impl AgentRun {
                     self.count_malformed_tool_calls(slots)?;
                 }
                 if let Some(slots) = slots {
-                    self.commit(assistant_turn(head, items.clone()));
+                    self.commit(assistant_turn(head, items.clone()))?;
                     // Output retries are budgeted per finalization attempt, not per run.
                     self.0.output_retries = 0;
                     self.0.state = RunState::ExecutingTools(ToolBatch { slots }, policy);
@@ -1086,13 +1090,13 @@ impl AgentRun {
                         if !self.can_reprompt_for_output() {
                             return Err(self.schema_mismatch(text, None, problems));
                         }
-                        self.commit(assistant_turn(head, items));
-                        self.commit([Message::user(reprompt)]);
+                        let reply = assistant_turn(head, items);
+                        self.commit(reply.into_iter().chain([Message::user(reprompt)]))?;
                         return self.reprompt_for_output();
                     }
 
                     // Empty turns may succeed but cannot form provider history entries.
-                    self.commit(assistant_turn(head, items.clone()));
+                    self.commit(assistant_turn(head, items.clone()))?;
                     Ok(self.finish(items, 0))
                 }
             }
@@ -1333,16 +1337,16 @@ impl AgentRun {
 
         match action {
             ValidatedInvalidToolCallAction::Retry { feedback } => {
-                self.commit(assistant_message(
-                    resolving.turn.head.clone(),
-                    resolving.original_choice.clone(),
-                ));
                 let content = invalid_call_feedback(
                     &resolving.original_choice,
                     resolving.original_position(),
                     &feedback,
                 );
-                self.commit([Message::User { content }]);
+                let reply = assistant_message(
+                    resolving.turn.head.clone(),
+                    resolving.original_choice.clone(),
+                );
+                self.commit(reply.into_iter().chain([Message::User { content }]))?;
                 self.0.state = RunState::READY;
                 Ok(ModelTurnOutcome::TurnRetried)
             }
@@ -1468,7 +1472,7 @@ impl AgentRun {
                 Ok(reason) => self.fail(reason),
                 Err(error) => {
                     let closure = self.closure();
-                    self.commit(closure);
+                    let _ = self.commit(closure);
                     self.0.state = RunState::Failed;
                     error
                 }
@@ -1476,7 +1480,7 @@ impl AgentRun {
         }
         self.0.state = match batch.complete() {
             Ok(results) => {
-                self.commit([results]);
+                self.commit([results])?;
                 RunState::READY
             }
             Err(batch) => RunState::ExecutingTools(batch, policy),
@@ -1650,7 +1654,7 @@ impl AgentRun {
         feedback: String,
         rollback_owed: bool,
     ) -> Result<StreamedResolution, PromptError> {
-        self.commit(partial.rollback_messages(invalid.tool_call.clone(), feedback));
+        self.commit(partial.rollback_messages(invalid.tool_call.clone(), feedback))?;
         self.0.state = RunState::PreparingRequest { rollback_owed };
         Ok(StreamedResolution::TurnAbandoned)
     }

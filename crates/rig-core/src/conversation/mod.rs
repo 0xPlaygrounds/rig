@@ -169,8 +169,6 @@ impl TryFrom<State> for Conversation {
     type Error = ApplyError;
 
     fn try_from(state: State) -> Result<Self, ApplyError> {
-        next_counter(state.next_id, 1, "next_id")?;
-        next_counter(state.next_aside, 1, "next_aside")?;
         if state.meta.len() != state.messages.len() {
             return Err(mismatch(format!(
                 "{} messages but {} ids",
@@ -792,8 +790,16 @@ impl Conversation {
     /// Pushes each of `messages` as its own entry without an author, in one
     /// change, as [`push`](Self::push) does.
     pub fn extend(&mut self, messages: impl IntoIterator<Item = impl Into<Arc<Message>>>) {
+        or_drop(self.try_extend(messages));
+    }
+
+    /// Fallible [`extend`](Self::extend); fails without mutating if `next_id` overflows.
+    pub fn try_extend(
+        &mut self,
+        messages: impl IntoIterator<Item = impl Into<Arc<Message>>>,
+    ) -> Result<(), ApplyError> {
         let entries = messages.into_iter().map(Entry::new).collect();
-        or_drop(self.try_push(entries, None).map(|_| ()));
+        self.try_push(entries, None).map(|_| ())
     }
 
     fn try_push(&mut self, all: Vec<Entry>, by: Option<Author>) -> Result<MessageId, ApplyError> {
@@ -812,7 +818,7 @@ impl Conversation {
             entry
         };
         let entries = stop.into_iter().chain(all).map(&mut fill).collect();
-        self.record(Change::Push { entries }, by);
+        self.try_record(Change::Push { entries }, by)?;
         Ok(MessageId(next - 1))
     }
 
@@ -967,7 +973,7 @@ impl Conversation {
             removed,
             with,
         };
-        self.record(change, Some(by));
+        self.try_record(change, Some(by))?;
         Ok(spliced)
     }
 
@@ -1093,7 +1099,7 @@ impl Conversation {
     pub fn halt(&mut self, halt: Halt) -> bool {
         let halts = self.awaits_model();
         if halts {
-            self.record(Change::Halt { halt: Some(halt) }, None);
+            or_drop(self.try_record(Change::Halt { halt: Some(halt) }, None));
         }
         halts
     }
@@ -1101,15 +1107,14 @@ impl Conversation {
     /// Puts `aside` after the asides already put and returns its id. An
     /// unsaved aside is not recorded.
     pub fn add_aside(&mut self, aside: Aside) -> AsideId {
+        or_drop(self.try_add_aside(aside).map(Some)).unwrap_or(AsideId(self.next_aside))
+    }
+
+    /// Fallible [`add_aside`](Self::add_aside); fails without mutating if `next_aside` overflows.
+    pub fn try_add_aside(&mut self, aside: Aside) -> Result<AsideId, ApplyError> {
         let id = AsideId(self.next_aside);
-        if aside.saved {
-            let by = Some(aside.author.clone());
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, by);
-        } else {
-            or_drop(self.place_aside(id, aside));
-        }
-        id
+        self.set_aside(id, aside, None)?;
+        Ok(id)
     }
 
     /// Replaces aside `id` with `aside`, in its place; whether there was
@@ -1119,16 +1124,10 @@ impl Conversation {
         let Some(was_saved) = self.aside(id).map(|old| old.saved) else {
             return false;
         };
-        if aside.saved {
-            let by = Some(aside.author.clone());
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, by);
-        } else {
-            // The saved value loses it; the live one keeps it in its place.
-            or_drop(self.place_aside(id, aside));
-            if was_saved {
-                self.log(Change::Aside { id, aside: None }, None);
-            }
+        let unsaved = !aside.saved;
+        or_drop(self.set_aside(id, aside, None));
+        if unsaved && was_saved {
+            self.log(Change::Aside { id, aside: None }, None);
         }
         true
     }
@@ -1146,15 +1145,23 @@ impl Conversation {
     /// Makes aside `id` follow `after`, recorded as made by `by` when it is
     /// saved.
     fn move_aside(&mut self, id: AsideId, after: Option<MessageId>, by: &Author) {
-        let Some(aside) = self.aside(id).cloned() else {
-            return;
-        };
-        let aside = aside.after(after);
+        if let Some(aside) = self.aside(id).cloned() {
+            or_drop(self.set_aside(id, aside.after(after), Some(by.clone())));
+        }
+    }
+
+    fn set_aside(
+        &mut self,
+        id: AsideId,
+        aside: Aside,
+        by: Option<Author>,
+    ) -> Result<(), ApplyError> {
         if aside.saved {
+            let by = by.or_else(|| Some(aside.author.clone()));
             let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, Some(by.clone()));
+            self.try_record(Change::Aside { id, aside }, by)
         } else {
-            or_drop(self.place_aside(id, aside));
+            self.place_aside(id, aside)
         }
     }
 
@@ -1282,12 +1289,11 @@ impl Conversation {
     }
 
     /// Applies `change`, built live so it fits, as made now, and records it.
-    fn record(&mut self, change: Change, by: Option<Author>) {
+    fn try_record(&mut self, change: Change, by: Option<Author>) -> Result<(), ApplyError> {
         let at = self.now();
-        or_drop(
-            self.change(&change, at)
-                .map(|()| self.log_at(change, by, at)),
-        );
+        self.change(&change, at)?;
+        self.log_at(change, by, at);
+        Ok(())
     }
 
     /// Records `change`, already applied, as made now.

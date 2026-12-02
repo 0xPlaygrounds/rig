@@ -651,13 +651,32 @@ fn checkpoint_serialization_keeps_unsaved_asides_while_normal_serde_filters_them
 }
 
 #[test]
-fn exhausted_id_counters_are_refused_on_load_and_never_reused_by_allocators() {
-    for counter in ["next_id", "next_aside"] {
-        let mut value = serde_json::to_value(Conversation::new()).expect("serialize");
-        value[counter] = serde_json::json!(u64::MAX);
-        let err = serde_json::from_value::<Conversation>(value).expect_err("exhausted refused");
-        assert!(err.to_string().contains(counter), "{err}");
-    }
+fn counter_boundaries_leave_reloadable_state_and_refuse_overflow() {
+    let load = |field, val| -> Conversation {
+        let mut v = serde_json::to_value(Conversation::new()).expect("serialize");
+        v[field] = serde_json::json!(val);
+        serde_json::from_value(v).expect("load")
+    };
+    let reload = |conv: &Conversation| -> Conversation {
+        serde_json::from_str(&serde_json::to_string(conv).expect("ser")).expect("reload")
+    };
+    let mut conv = load("next_id", u64::MAX - 1);
+    assert_eq!(conv.try_extend([Message::user("last")]), Ok(()));
+    assert_eq!(
+        conv.try_extend([Message::user("over")]),
+        Err(ApplyError::Exhausted("next_id"))
+    );
+    assert_eq!(reload(&conv).messages().len(), 1);
+
+    let mut conv = load("next_aside", u64::MAX - 1);
+    let aside = Aside::new("note", Author::rig(), serde_json::json!(1));
+    assert_eq!(conv.try_add_aside(aside.clone()), Ok(AsideId(u64::MAX - 1)));
+    assert_eq!(
+        conv.try_add_aside(aside.unsaved()),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
+    assert_eq!(reload(&conv).asides().count(), 1);
+
     let rec = |change| ChangeRecord {
         change,
         by: None,
@@ -666,28 +685,34 @@ fn exhausted_id_counters_are_refused_on_load_and_never_reused_by_allocators() {
     let mut conv = Conversation::new();
     conv.next_id = u64::MAX;
     let mut entry = Entry::new(Message::user("one"));
-    let pushed = conv.try_push(vec![entry.clone()], None);
-    assert_eq!(pushed, Err(ApplyError::Exhausted("next_id")));
+    assert_eq!(
+        conv.try_push(vec![entry.clone()], None),
+        Err(ApplyError::Exhausted("next_id"))
+    );
     conv.push(Message::user("one"));
     conv.extend([Message::user("a"), Message::user("b")]);
     conv.splice(.., [entry.clone()], Author::rig());
     assert!(conv.messages().is_empty());
     conv.next_id = u64::MAX - 1;
-    conv.extend([Message::user("a"), Message::user("b")]);
+    assert_eq!(
+        conv.try_extend([Message::user("a"), Message::user("b")]),
+        Err(ApplyError::Exhausted("next_id"))
+    );
     assert!(conv.messages().is_empty());
     entry.id = Some(MessageId(u64::MAX));
-    let push = Change::Push {
-        entries: vec![entry],
-    };
     assert_eq!(
-        conv.apply(&rec(push)),
+        conv.apply(&rec(Change::Push {
+            entries: vec![entry]
+        })),
         Err(ApplyError::Exhausted("next_id"))
     );
 
     conv.next_aside = u64::MAX;
     let saved = Aside::new("b", Author::rig(), serde_json::json!(2));
-    conv.add_aside(Aside::new("a", Author::rig(), serde_json::json!(1)).unsaved());
-    conv.add_aside(saved.clone());
+    assert_eq!(
+        conv.try_add_aside(saved.clone()),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
     assert!(conv.asides().next().is_none());
     let aside = Change::Aside {
         id: AsideId(u64::MAX),

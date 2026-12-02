@@ -149,7 +149,9 @@ where
         macro_rules! flush_entries {
             () => {
                 for entry in hook_ctx.drain_pending_entries() {
-                    run.add_aside(entry);
+                    if let Err(error) = run.add_aside(entry) {
+                        fail!(run.cancel_error(error.to_string()), return);
+                    }
                 }
             };
         }
@@ -424,7 +426,10 @@ where
                 AgentRunStep::Done(response) => {
                     flush_entries!();
                     if let Some((store, log, conversation)) = &mut memory {
-                        conversation.extend(run.messages().iter().cloned());
+                        if let Err(error) = conversation.try_extend(run.messages().iter().cloned())
+                        {
+                            fail!(run.cancel_error(error.to_string()), break 'outer);
+                        }
                         if let Err(error) = store.save(log, conversation).await {
                             let response = Some(Box::new(response));
                             fail!(PromptError::Memory { error, response }, break 'outer);

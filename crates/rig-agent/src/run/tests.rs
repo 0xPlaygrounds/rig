@@ -52,9 +52,10 @@ fn entry(kind: &str, value: serde_json::Value) -> Aside {
 #[test]
 fn entries_round_trip_through_serialization_in_append_order() {
     let mut run = AgentRun::new("p");
-    run.add_aside(entry("approval", json!({"tool": "add"})));
-    run.add_aside(entry("counter", json!(1)));
-    run.add_aside(entry("counter", json!(2)));
+    run.add_aside(entry("approval", json!({"tool": "add"})))
+        .expect("aside");
+    run.add_aside(entry("counter", json!(1))).expect("aside");
+    run.add_aside(entry("counter", json!(2))).expect("aside");
 
     let serialized = serde_json::to_string(&run).expect("run serializes");
     let restored: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
@@ -92,8 +93,8 @@ fn unsaved_asides_round_trip_verbatim_in_checkpoints() {
     let volatile = entry("ephemeral", json!({"token": 7}))
         .after(Some(rig_core::conversation::MessageId::default()))
         .unsaved();
-    let id0 = run.add_aside(saved.clone());
-    let id1 = run.add_aside(volatile.clone());
+    let id0 = run.add_aside(saved.clone()).expect("aside");
+    let id1 = run.add_aside(volatile.clone()).expect("aside");
 
     let serialized = serde_json::to_string(&run).expect("run serializes");
     let restored: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
@@ -168,14 +169,53 @@ fn missing_run_start_or_unknown_history_key_is_refused() {
 }
 
 #[test]
-fn exhausted_conversation_id_counters_are_refused_on_load() {
-    let run = AgentRun::new("go");
-    for counter in ["next_id", "next_aside"] {
-        let mut value = serde_json::to_value(&run).expect("serialize");
-        value["history"]["conversation"][counter] = json!(u64::MAX);
-        let err = serde_json::from_value::<AgentRun>(value).expect_err("exhausted counter refused");
-        assert!(err.to_string().contains(counter), "{err}");
-    }
+fn counter_boundaries_leave_reloadable_checkpoints_and_report_exhaustion() {
+    let load = |counter, val| -> AgentRun {
+        let mut v = serde_json::to_value(AgentRun::new("go")).expect("serialize");
+        v["history"]["conversation"][counter] = json!(val);
+        serde_json::from_value(v).expect("load")
+    };
+    let reload = |run: &AgentRun| -> AgentRun {
+        serde_json::from_str(&serde_json::to_string(run).expect("ser")).expect("reload")
+    };
+
+    // next_aside = MAX - 1: one unsaved aside advances to MAX and reloads; second is refused.
+    let mut run = load("next_aside", u64::MAX - 1);
+    let aside = Aside::new("hook", Author::rig(), json!(1)).unsaved();
+    let id = run.add_aside(aside.clone()).expect("first aside fits");
+    assert_eq!(id.get(), u64::MAX - 1);
+    let mut reloaded = reload(&run);
+    assert_eq!(reloaded.conversation().aside(id), Some(&aside));
+    assert_eq!(
+        reloaded.add_aside(Aside::new("hook", Author::rig(), json!(2)).unsaved()),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
+    assert_eq!(reloaded.conversation().asides().count(), 1);
+
+    // next_id = MAX - 1: one text reply commits, reaches Done, and reloads.
+    let mut run = load("next_id", u64::MAX - 1);
+    expect_call_model(&mut run);
+    expect_continue(run.model_response(text_turn("ok")).expect("model_response"));
+    let AgentRunStep::Done(resp) = run.next_step().expect("next_step") else {
+        panic!("expected Done");
+    };
+    assert_eq!(resp.output(), "ok");
+    assert!(reload(&run).is_done());
+
+    // next_id = MAX and next_aside = MAX refuse edits with errors and stay reloadable.
+    let mut run = load("next_id", u64::MAX);
+    expect_call_model(&mut run);
+    expect_continue(run.model_response(text_turn("ok")).expect("model_response"));
+    let err = run.next_step().expect_err("exhausted next_id refuses");
+    assert!(err.to_string().contains("next_id"), "{err}");
+    let _ = reload(&run);
+
+    let mut run = load("next_aside", u64::MAX);
+    assert_eq!(
+        run.add_aside(aside),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
+    assert_eq!(run.conversation().asides().count(), 0);
 }
 
 /// The step and outcome types round-trip: a host caching an in-flight
