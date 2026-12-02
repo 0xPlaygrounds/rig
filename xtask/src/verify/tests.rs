@@ -64,6 +64,43 @@ fn conformance_compiles_exactly_its_executed_targets() {
     assert!(c.steps[0].args.contains(&"--all-features".into()));
 }
 
+/// A PR's test run leaves the queue-only suites out: the corpus scans unless
+/// a fixture changed, the effect-corpus cells only beside their own check.
+#[test]
+fn a_pr_test_run_leaves_the_heavy_suites_to_the_merge_queue() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let args = ["metadata", "--locked", "--no-deps", "--format-version", "1"];
+    let metadata: Value = serde_json::from_str(&output(root, "cargo", &args).unwrap()).unwrap();
+    let graph = graph::Graph::from_metadata(&metadata).unwrap();
+    let files = output(root, "git", &["ls-files"]).unwrap();
+    let files: Vec<String> = files.lines().map(str::to_owned).collect();
+    let all = checks::all();
+    let filter = |path: &str| {
+        let paths = BTreeSet::from([path.to_owned()]);
+        let (plan, _) = plan::plan(root, &graph, &all, &files, &paths, || {
+            Err(invalid("no lockfile read"))
+        })
+        .unwrap();
+        // The CI jobs read the plan from its encoding.
+        let plan = plan::decode(&plan::encode(&plan)).unwrap();
+        let tests = resolve(&graph, &all, &plan, |id| id == "tests").unwrap();
+        let args = &tests[0].steps[0].args;
+        let at = args.iter().position(|a| a == "-E").unwrap();
+        (args[at + 1].clone(), plan.contains_key("effect-corpus"))
+    };
+    let queue = ["core::history_conformance::", "long_run_"];
+    let (scans, cells) = ("cassette_(safety|", "golden_pairing");
+    let (core, effect) = filter("crates/rig-core/src/lib.rs");
+    assert!(effect);
+    for family in queue.iter().chain([&scans, &cells]) {
+        assert!(core.contains(family), "{family}: {core}");
+    }
+    let (fixture, _) = filter("crates/rig-cassette/fixtures/cassettes/openai/chat.yaml");
+    assert!(queue.iter().all(|f| fixture.contains(f)) && !fixture.contains(scans));
+    let (store, effect) = filter("crates/rig-qdrant/src/lib.rs");
+    assert!(!effect && !store.contains(cells) && store.contains(scans));
+}
+
 #[test]
 fn full_covers_workspace_and_example_targets() {
     let all = checks::all();
@@ -98,11 +135,15 @@ fn full_covers_workspace_and_example_targets() {
         pairs.map(|w| w[1].clone()).collect()
     };
     let (tests, services) = (args("tests"), args("service-tests"));
+    assert!(
+        !tests.contains(&"-E".into()),
+        "the full test run filters nothing"
+    );
     let clippy = resolved.iter().find(|c| c.id == "clippy").unwrap();
     let clippy = pairs(&clippy.steps.last().unwrap().args, "-p");
     let (tested, serviced) = (pairs(&tests, "-p"), pairs(&services, "-p"));
     for (id, selected) in [("tests", &tested), ("service-tests", &serviced)] {
-        let Some(plan::Scope::Packages(home)) = full_scope(&graph, id) else {
+        let Some(plan::Scope::Packages(home, _)) = full_scope(&graph, id) else {
             panic!("{id} has no full scope");
         };
         assert!(home.keys().eq(selected.iter()), "{id}: {selected:?}");

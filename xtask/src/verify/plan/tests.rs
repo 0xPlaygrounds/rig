@@ -37,7 +37,7 @@ fn planned(paths: &[&str]) -> Plan {
 
 fn packages<'a>(plan: &'a Plan, id: &str) -> &'a BTreeMap<String, Features> {
     match plan.get(id) {
-        Some(Scope::Packages(packages)) => packages,
+        Some(Scope::Packages(packages, _)) => packages,
         other => panic!("{id}: {other:?}"),
     }
 }

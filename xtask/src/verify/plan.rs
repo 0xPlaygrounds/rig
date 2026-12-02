@@ -27,8 +27,13 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     Full,
-    Packages(BTreeMap<String, Features>),
+    /// The packages, and whether the diff changes a recorded fixture
+    /// ([`FIXTURES`]), which keeps the corpus scans in a PR's `tests` run.
+    Packages(BTreeMap<String, Features>, bool),
 }
+
+/// The recorded cassettes and goldens the corpus scans lint.
+const FIXTURES: &str = "crates/rig-cassette/fixtures/";
 
 /// The selected checks by id; a check that is absent is skipped.
 pub(crate) type Plan = BTreeMap<String, Scope>;
@@ -280,7 +285,8 @@ pub(crate) fn plan(
         if SCOPED.contains(&id) {
             let scope = scoped(id, graph, &tests);
             if !scope.is_empty() {
-                out.insert(id.to_owned(), Scope::Packages(scope));
+                let fixtures = id == "tests" && paths.iter().any(|p| p.starts_with(FIXTURES));
+                out.insert(id.to_owned(), Scope::Packages(scope, fixtures));
             }
             continue;
         }
@@ -398,14 +404,15 @@ pub(crate) fn package_args(
     Ok(args)
 }
 
-/// The plan as the CI plan job's output: `{"check": "full" | "pkg pkg:* pkg:a,b"}`.
+/// The plan as the CI plan job's output: `{"check": "full" | "pkg pkg:* pkg:a,b"}`,
+/// with an `@fixtures` item when a scope's fixture flag is set.
 pub(crate) fn encode(plan: &Plan) -> String {
     let map: serde_json::Map<String, serde_json::Value> = plan
         .iter()
         .map(|(id, scope)| {
             let text = match scope {
                 Scope::Full => "full".to_owned(),
-                Scope::Packages(packages) => packages
+                Scope::Packages(packages, fixtures) => packages
                     .iter()
                     .map(|(name, features)| match features {
                         Features::All => format!("{name}:*"),
@@ -417,6 +424,7 @@ pub(crate) fn encode(plan: &Plan) -> String {
                             )
                         }
                     })
+                    .chain(fixtures.then(|| "@fixtures".to_owned()))
                     .collect::<Vec<_>>()
                     .join(" "),
             };
@@ -442,6 +450,7 @@ pub(crate) fn decode(text: &str) -> Result<Plan> {
             Scope::Packages(
                 scope
                     .split_whitespace()
+                    .filter(|item| *item != "@fixtures")
                     .map(|item| match item.split_once(':') {
                         None => (item.to_owned(), Features::Default(BTreeSet::new())),
                         Some((name, "*")) => (name.to_owned(), Features::All),
@@ -451,6 +460,7 @@ pub(crate) fn decode(text: &str) -> Result<Plan> {
                         ),
                     })
                     .collect(),
+                scope.split_whitespace().any(|item| item == "@fixtures"),
             )
         };
         plan.insert(id.clone(), scope);
