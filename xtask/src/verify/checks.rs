@@ -32,9 +32,7 @@ pub(crate) struct Check {
 fn cargo(args: &[&str]) -> Step {
     Step::new("cargo", args)
 }
-/// The rig agent's packages, none of them a default member: the kernel,
-/// the core and its libraries, the launcher, every plugin crate of
-/// `plugins/`, and their test support.
+/// The rig agent's non-plugin packages, none of them a default member.
 pub(crate) const HARNESS_PACKAGES: &[&str] = &[
     "rig-ecs",
     "rig-tools",
@@ -42,17 +40,6 @@ pub(crate) const HARNESS_PACKAGES: &[&str] = &[
     "rig-harness",
     "rig-harness-protocol",
     "rig-cli",
-    "rig-basics",
-    "rig-inspect",
-    "rig-steel",
-    "rig-tui",
-    "rig-fold",
-    "rig-bridge",
-    "rig-traffic",
-    "rig-watch",
-    "rig-mcp-client",
-    "rig-acp",
-    "rig-linear",
     "rig-harness-test-support",
     "rig-defaults-test-support",
 ];
@@ -63,15 +50,16 @@ pub(crate) const HARNESS_PACKAGES: &[&str] = &[
 /// None is a default member; CI builds, lints and tests every one beside
 /// [`HARNESS_PACKAGES`], so a kernel change that breaks one fails CI.
 pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
-/// cargo with `head`, then `-p` for each of [`HARNESS_PACKAGES`] and
-/// [`CORPUS_PACKAGES`], then `tail`.
-fn harness(head: &[&str], tail: &[&str]) -> Step {
-    let mut args = head.to_vec();
-    for package in HARNESS_PACKAGES.iter().copied().chain([CORPUS_PACKAGES]) {
-        args.extend(["-p", package]);
-    }
-    args.extend(tail);
-    cargo(&args)
+pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
+    let step = |mode| {
+        let mut args = vec!["clippy", "--locked", mode];
+        for package in packages.iter().copied().chain([CORPUS_PACKAGES]) {
+            args.extend(["-p", package]);
+        }
+        args.extend(["--", "-D", "warnings"]);
+        cargo(&args)
+    };
+    [step("--all-targets"), step("--no-default-features")]
 }
 fn guard_step(package: &str, module: &str) -> Step {
     let filter = format!("test(/^{module}/)");
@@ -166,28 +154,15 @@ pub(super) fn all() -> Vec<Check> {
         ),
         check(
             "clippy",
-            vec![
-                cargo(&[
-                    "clippy",
-                    "--locked",
-                    "--all-features",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ]),
-                // The rig agent's packages and the plugin corpus are not
-                // default members.
-                harness(
-                    &["clippy", "--locked"],
-                    &["--all-targets", "--", "-D", "warnings"],
-                ),
-                // And their plugins without the terminal view (`tui`).
-                harness(
-                    &["clippy", "--locked", "--no-default-features"],
-                    &["--", "-D", "warnings"],
-                ),
-            ],
+            vec![cargo(&[
+                "clippy",
+                "--locked",
+                "--all-features",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ])],
         ),
         check(
             "default-check",
@@ -751,7 +726,12 @@ pub(crate) fn job(id: &str) -> &'static str {
 
 /// The steps of a package-scoped check (`plan::SCOPED`) over `packages`,
 /// given as `-p`/`--features` arguments; `names` are the selected packages.
-pub(crate) fn scoped(id: &str, packages: &[String], names: &[&str]) -> Vec<Step> {
+pub(crate) fn scoped(
+    id: &str,
+    packages: &[String],
+    names: &[&str],
+    harness_packages: &[&str],
+) -> Vec<Step> {
     let with = |head: &[&str], tail: &[&str]| {
         let mut args: Vec<&str> = head.to_vec();
         args.extend(packages.iter().map(String::as_str));
@@ -791,7 +771,7 @@ pub(crate) fn scoped(id: &str, packages: &[String], names: &[&str]) -> Vec<Step>
             let harness: Vec<&str> = names
                 .iter()
                 .copied()
-                .filter(|n| HARNESS_PACKAGES.contains(n) || n.starts_with(prefix))
+                .filter(|n| harness_packages.contains(n) || n.starts_with(prefix))
                 .flat_map(|n| ["-p", n])
                 .collect();
             if !harness.is_empty() {

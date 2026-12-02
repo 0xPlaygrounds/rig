@@ -88,7 +88,10 @@ fn full_covers_workspace_and_example_targets() {
     );
     let graph = graph::Graph::from_metadata(&metadata).unwrap();
     let checked = ["tests", "service-tests", "clippy"];
-    let resolved = resolve(&graph, &all, &plan::full(&all), |id| checked.contains(&id)).unwrap();
+    let resolved = resolve(root, &graph, &all, &plan::full(&all), |id| {
+        checked.contains(&id)
+    })
+    .unwrap();
     let args = |id: &str| -> Vec<String> {
         let check = resolved.iter().find(|c| c.id == id).unwrap();
         check.steps.iter().flat_map(|s| s.args.clone()).collect()
@@ -99,6 +102,39 @@ fn full_covers_workspace_and_example_targets() {
     };
     let (tests, services) = (args("tests"), args("service-tests"));
     let clippy = resolved.iter().find(|c| c.id == "clippy").unwrap();
+    let plugins: BTreeMap<_, _> = graph
+        .packages
+        .iter()
+        .filter(|p| {
+            p.dir
+                .strip_prefix(root)
+                .is_ok_and(|dir| dir.starts_with("plugins"))
+        })
+        .map(|p| (p.name.clone(), graph::Features::All))
+        .collect();
+    assert!(!plugins.is_empty());
+    for flag in ["--all-targets", "--no-default-features"] {
+        let harness = clippy.steps.iter().find(|s| {
+            s.args.iter().any(|arg| arg == flag)
+                && pairs(&s.args, "-p").contains(checks::CORPUS_PACKAGES)
+        });
+        let selected = pairs(&harness.unwrap().args, "-p");
+        for name in plugins.keys() {
+            assert!(selected.contains(name), "{name} missing from Clippy {flag}");
+        }
+    }
+    let scoped = plan::Plan::from([("clippy".to_owned(), plan::Scope::Packages(plugins.clone()))]);
+    let scoped = resolve(root, &graph, &all, &scoped, |id| id == "clippy").unwrap();
+    let without_defaults = scoped
+        .iter()
+        .flat_map(|c| &c.steps)
+        .find(|s| s.args.iter().any(|arg| arg == "--no-default-features"))
+        .unwrap();
+    assert!(
+        plugins
+            .keys()
+            .eq(pairs(&without_defaults.args, "-p").iter())
+    );
     let clippy = pairs(&clippy.steps.last().unwrap().args, "-p");
     let (tested, serviced) = (pairs(&tests, "-p"), pairs(&services, "-p"));
     for (id, selected) in [("tests", &tested), ("service-tests", &serviced)] {
@@ -833,15 +869,6 @@ fn member_dirs(folder: &str) -> Vec<String> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect()
-}
-
-#[test]
-fn every_plugin_crate_is_a_harness_package() {
-    let names = member_dirs("plugins");
-    assert!(names.len() > 3, "found {names:?}");
-    for name in &names {
-        assert!(checks::HARNESS_PACKAGES.contains(&name.as_str()), "{name}");
-    }
 }
 
 /// CI selects the corpus by the glob [`checks::CORPUS_PACKAGES`], so every

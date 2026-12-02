@@ -162,7 +162,7 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
             let text = std::env::var("RIG_CI_PLAN")
                 .map_err(|_| invalid("--job reads the plan from RIG_CI_PLAN, which is unset"))?;
             let plan = plan::decode(&text)?;
-            let checks = resolve(&graph, &all, &plan, |id| checks::job(id) == job)?;
+            let checks = resolve(root, &graph, &all, &plan, |id| checks::job(id) == job)?;
             if checks.is_empty() {
                 return Err(invalid(format!("the plan selects no check of job {job}")));
             }
@@ -173,18 +173,21 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
             for line in why {
                 println!("{line}");
             }
-            let checks = resolve(&graph, &all, &plan, |id| {
+            let checks = resolve(root, &graph, &all, &plan, |id| {
                 !CI_ONLY.contains(&checks::job(id))
             })?;
             (checks, false)
         }
-        Mode::Full => (resolve(&graph, &all, &plan::full(&all), |_| true)?, false),
+        Mode::Full => (
+            resolve(root, &graph, &all, &plan::full(&all), |_| true)?,
+            false,
+        ),
         Mode::Check(id) => {
             if !all.iter().any(|c| c.id == *id) {
                 return Err(invalid(format!("missing required check {id}")));
             }
             let plan = plan::Plan::from([(id.clone(), plan::Scope::Full)]);
-            (resolve(&graph, &all, &plan, |c| c == id)?, false)
+            (resolve(root, &graph, &all, &plan, |c| c == id)?, false)
         }
     };
     for check in &selected {
@@ -246,11 +249,24 @@ fn full_scope(graph: &graph::Graph, id: &str) -> Option<plan::Scope> {
 /// The checks of `plan` that `keep` admits, in definition order, with the
 /// package-scoped ones' steps narrowed to their scope.
 fn resolve(
+    root: &Path,
     graph: &graph::Graph,
     all: &[Check],
     plan: &plan::Plan,
     keep: impl Fn(&str) -> bool,
 ) -> Result<Vec<Check>> {
+    let plugins = root.join("plugins");
+    let harness_packages: Vec<_> = checks::HARNESS_PACKAGES
+        .iter()
+        .copied()
+        .chain(
+            graph
+                .packages
+                .iter()
+                .filter(|p| p.dir.starts_with(&plugins))
+                .map(|p| p.name.as_str()),
+        )
+        .collect();
     let mut out = Vec::new();
     for check in all.iter().filter(|c| keep(&c.id)) {
         let Some(scope) = plan.get(&check.id) else {
@@ -263,6 +279,9 @@ fn resolve(
             scoped => scoped.clone(),
         };
         if check.id == "clippy" && scope == plan::Scope::Full {
+            check
+                .steps
+                .extend(checks::harness_clippy(&harness_packages));
             // The examples with no tests, which the test run leaves out, and
             // which are not default members, compile and lint here.
             let mut args = vec!["clippy", "--locked", "--all-features", "--all-targets"];
@@ -276,7 +295,7 @@ fn resolve(
         if let plan::Scope::Packages(packages) = &scope {
             let args = plan::package_args(graph, packages)?;
             let names: Vec<&str> = packages.keys().map(String::as_str).collect();
-            check.steps = checks::scoped(&check.id, &args, &names);
+            check.steps = checks::scoped(&check.id, &args, &names, &harness_packages);
             check.reason = format!("{} packages", packages.len());
         }
         out.push(check);
