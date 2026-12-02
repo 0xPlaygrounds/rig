@@ -143,6 +143,46 @@ fn program_identities_are_stated_once_and_read_back_merged() {
     );
 }
 
+/// A handler's description is stated once and read back with the others,
+/// its layers included.
+#[test]
+fn handler_descriptions_are_stated_once_and_read_back_merged() {
+    use rig_core::effect::{FamilyDescriptor, HandlerDescriptor};
+    let dir = assert_fs::TempDir::new().expect("scratch directory");
+    let path = dir.path().join("effects.jsonl");
+    let mut writer = writer_at(&path);
+    let tool = |key: &str| HandlerDescriptor {
+        key: HandlerKey::from(key),
+        family: FamilyDescriptor::Tool {
+            name: key.to_owned(),
+            description: format!("the {key} tool"),
+            parameters: serde_json::json!({ "type": "object" }),
+            embedding: None,
+        },
+        layers: vec!["Audit".into()],
+    };
+    let mut first = EffectLog::from_records(vec![record(1, "look")]);
+    first.header.handlers = vec![tool("look")];
+    writer.append_log(&first).expect("first append");
+    let mut second = EffectLog::from_records(vec![record(2, "touch")]);
+    second.header.handlers = vec![tool("look"), tool("touch")];
+    writer.append_log(&second).expect("second append");
+
+    let text = std::fs::read_to_string(&path).expect("log text");
+    let last = text
+        .lines()
+        .rfind(|line| line.starts_with("{\"header\""))
+        .expect("a second header");
+    assert!(
+        last.contains("the touch tool") && !last.contains("the look tool"),
+        "{last}"
+    );
+    assert_eq!(
+        read(&path).expect("log").header.handlers,
+        second.header.handlers
+    );
+}
+
 /// A completion record on `scope` whose request is `history`, as user
 /// messages, answered with a raw document that echoes the request.
 fn completion(id: u64, scope: &str, history: &[&str]) -> EffectRecord {
