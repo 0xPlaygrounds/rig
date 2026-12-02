@@ -271,3 +271,22 @@ fn a_typed_model_checks_as_its_erased_form_does() {
     assert_eq!(refused.len(), 2, "{refused:?}");
     assert!(http.requests().is_empty(), "a check sends nothing");
 }
+
+/// Erasing keeps the operation: an erased embedding model is a type of its
+/// own, distinct from an erased reranker, and still takes texts and returns
+/// embeddings.
+#[tokio::test]
+async fn an_erased_model_keeps_its_operation() -> anyhow::Result<()> {
+    use crate::operation::{Embedding, Rerank};
+    use std::any::TypeId;
+
+    anyhow::ensure!(TypeId::of::<DynModel<Embedding>>() != TypeId::of::<DynModel<Rerank>>());
+    let wire = crate::providers::openai::wire::OpenAIConfig::new("sk-test")
+        .embedding("text-embedding-3-small", None);
+    let reply = r#"{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"usage":{"prompt_tokens":1,"total_tokens":1}}"#;
+    let http = crate::test_utils::RecordingHttpClient::new(reply);
+    let erased: DynModel<Embedding> = crate::Model::new(wire, http).erase();
+    let response: crate::embeddings::EmbeddingResponse = erased.call(vec!["a".to_owned()]).await?;
+    anyhow::ensure!(response.embeddings.len() == 1, "{response:?}");
+    Ok(())
+}

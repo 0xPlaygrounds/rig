@@ -1175,3 +1175,66 @@ async fn a_request_prepare_refuses_is_never_sent() -> anyhow::Result<()> {
     anyhow::ensure!(http.requests().is_empty(), "nothing was sent");
     Ok(())
 }
+
+// ── free-event operations ──────────────────────────────────────────────
+
+/// An operation whose events the runtime builds itself: a count's ticks.
+struct Ticks;
+
+#[derive(Default)]
+struct Ticked(Vec<u32>);
+
+impl crate::wire::Operation for Ticks {
+    type Request = u32;
+    type Event = u32;
+    type End = ();
+    type Response = Vec<u32>;
+    type Fold = Ticked;
+    type Emit = crate::wire::Free;
+
+    fn fold(_request: &u32, _call: &mut crate::wire::Call<'_>) -> Ticked {
+        Ticked::default()
+    }
+}
+
+impl crate::wire::Fold<Ticks> for Ticked {
+    fn absorb(&mut self, tick: &u32) -> Result<(), ProviderError> {
+        self.0.push(*tick);
+        Ok(())
+    }
+
+    fn finish(self, _end: (), _reply: crate::wire::Reply) -> Result<Vec<u32>, ProviderError> {
+        Ok(self.0)
+    }
+}
+
+/// The in-process runtime: one event per tick, then the end.
+#[derive(Clone)]
+struct Counter;
+
+impl Transport<super::Local<Ticks>> for Counter {
+    fn send(&self, count: u32, _exchange: super::Exchange) -> super::Opening<super::Step<Ticks>> {
+        let steps = (0..count)
+            .map(|tick| Ok(super::Step::Event(tick)))
+            .chain([Ok(super::Step::End(()))]);
+        super::Opening::ready(super::Opened::new(futures::stream::iter(steps)))
+    }
+}
+
+/// A free-event operation's runtime writes its own events: the stream
+/// yields each one in order and the call folds the same events.
+#[tokio::test]
+async fn a_local_runtime_streams_the_events_it_builds() -> anyhow::Result<()> {
+    let model = Model::new(super::Local::<Ticks>::new("counter"), Counter);
+    let mut events = Vec::new();
+    let mut stream = model.stream(3_u32)?;
+    while let Some(item) = stream.next().await {
+        if let crate::streaming::Item::Event(tick) = item? {
+            events.push(tick);
+        }
+    }
+    anyhow::ensure!(events == [0, 1, 2], "{events:?}");
+    anyhow::ensure!(stream.finish().await? == [0, 1, 2]);
+    anyhow::ensure!(model.call(3_u32).await? == [0, 1, 2]);
+    Ok(())
+}
