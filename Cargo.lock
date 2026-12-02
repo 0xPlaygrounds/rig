@@ -14174,6 +14174,7 @@ dependencies = [
  "rig-inspect",
  "rig-linear",
  "rig-mcp-client",
+ "rig-posthog",
  "rig-traffic",
  "rig-tui",
  "rig-watch",
@@ -14536,6 +14537,25 @@ dependencies = [
  "tokio-test",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "rig-posthog"
+version = "0.47.2"
+dependencies = [
+ "bevy_ecs",
+ "bevy_log",
+ "bevy_reflect",
+ "chrono",
+ "glob",
+ "regex",
+ "rig-core",
+ "rig-harness",
+ "rig-reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

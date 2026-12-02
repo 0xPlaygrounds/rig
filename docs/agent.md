@@ -952,6 +952,13 @@ issue to the app and starts it. It sends nothing without a token and
 `rig plugin enable rig_linear::LinearPlugin`. Its README lists the secrets,
 settings, plan file and the webhooks it takes.
 
+The optional [`rig-posthog`](../plugins/rig-posthog) plugin logs a run to
+PostHog's LLM analytics: each turn as an `$ai_generation`, each tool call as an
+`$ai_span` under it, and the session as an `$ai_trace`. It sends tool calls'
+inputs, secrets redacted, never their output, and nothing without a project
+key: `rig plugin enable rig_posthog::PosthogPlugin`. Its README lists the
+events, the settings and the captures that tag every event.
+
 The optional [`rig-bridge`](../plugins/rig-bridge) plugin adds `claude-code/*`,
 `grok-build/*`, `antigravity/*`, `codex/*`, `muse/*` and `copilot-cli/*` models,
 answered by the Claude Code, Grok Build, Antigravity, Codex, Meta AI Muse and

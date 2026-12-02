@@ -269,6 +269,10 @@ the editor names, and /mcp.";
                 "Linear: with a token and --linear-issue or --linear-session, shows the run on \
 the issue as an agent session (its plan, notes, tool calls and result), with the \
 report_outcome tool. Without both it sends nothing.";
+            off rig_posthog::PosthogPlugin, "rig-posthog", "PostHog telemetry", [], None,
+                "PostHog: with a project key, logs each turn, tool call and the session to \
+PostHog's LLM analytics, with tool calls' inputs, never their output. Without a key it sends \
+nothing.";
             off rig_bridge::BridgePlugin, "rig-bridge", "rig-bridge",
                 ["linux", "macos"], None,
                 "Bridge: `claude-code/*`, `grok-build/*`, `antigravity/*`, `codex/*`, `muse/*` \

@@ -1,0 +1,34 @@
+[package]
+name = "rig-posthog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "Logs a Rig coding agent's turns, tool calls and session to PostHog's LLM analytics."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs = { workspace = true }
+bevy_log = { workspace = true }
+bevy_reflect = { workspace = true }
+chrono = { workspace = true }
+# The tool names a capture reads the output of.
+glob = { workspace = true }
+# What a capture finds.
+regex = { workspace = true }
+rig-core = { workspace = true }
+rig-harness = { path = "../../crates/rig-harness", version = "0.47.2" }
+# The process-wide HTTP client.
+rig-reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+rig-core = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
