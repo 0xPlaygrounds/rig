@@ -356,6 +356,49 @@ fn the_first_decision_wins() {
     assert_eq!(record.decided_by, Some(Decider::plugin("refuser")));
 }
 
+/// A decision from a record of an earlier run comes before every live
+/// gate, however the systems were added: the gate sees the effect decided
+/// and its own refusal loses.
+#[test]
+fn a_decision_from_a_record_comes_before_the_live_gates() {
+    let mut app = app();
+    app.add_systems(
+        AgentPass,
+        (
+            (|mut effects: Query<&mut Decision, (ReadyToStart, PluginEffects)>,
+              mut seen: ResMut<Seen>| {
+                for mut decision in &mut effects {
+                    let decided = decision.is_decided();
+                    let won = decision.decide(Decider::plugin("live"), Outcome::refused("no"));
+                    seen.0.push(format!("decided: {decided}, won: {won}"));
+                }
+            })
+            .in_set(Stage::Gate),
+            (|mut effects: Query<&mut Decision, (ReadyToStart, PluginEffects)>| {
+                for mut decision in &mut effects {
+                    decision.decide(Decider::plugin("record"), Outcome::custom("recorded"));
+                }
+            })
+            .in_set(GateSystems::FromRecord),
+        ),
+    );
+    let effect = app.world_mut().spawn(open("deploy")).id();
+    app.update();
+    assert!(has::<Settled>(&app, effect));
+    assert_eq!(seen(&app), ["decided: true, won: false"]);
+    let records = records(&app);
+    let record = records.first();
+    assert_eq!(
+        record.and_then(|record| record.decided_by.clone()),
+        Some(Decider::plugin("record")),
+        "{records:?}"
+    );
+    assert!(
+        record.is_some_and(|record| record.outcome.is_ok()),
+        "{records:?}"
+    );
+}
+
 #[test]
 fn an_effect_answered_before_its_decision_was_applied_names_no_decider() {
     let mut app = app();
