@@ -1145,6 +1145,79 @@ fn a_record_keeps_its_request_as_sent() {
     );
 }
 
+/// A published record is sealed whole but for its ids and routing key: its
+/// purpose, scope and decider, a custom payload's keys and a value posing as
+/// media, and an imported model request's replies and tool results. A scope
+/// seals the same way on every record, and an agent's id as it is.
+#[test]
+fn a_published_record_is_sealed_whole() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let key = "hunter2hunter2";
+    let (Ok(name), call) = (ToolName::new("shell"), message::CallId::from_wire("c1")) else {
+        return;
+    };
+    let asked = message::ToolCall::new(
+        call.clone(),
+        message::ToolFunction::new(name.clone(), json!({ "q": key })),
+    );
+    let reply = message::AssistantMessage::new(vec![
+        message::AssistantContent::text(format!("it is {key}")),
+        message::AssistantContent::ToolCall(asked),
+    ]);
+    let mut request = CompletionRequest::new("hi");
+    request.chat_history.extend([
+        Arc::new(message::Message::Assistant(reply)),
+        Arc::new(message::Message::tool_result(call, name, key)),
+    ]);
+    let kinds = [
+        EffectKind::ToolCall {
+            name: "shell".to_owned(),
+            args: "{}".to_owned(),
+        },
+        EffectKind::Custom {
+            kind: "import".into(),
+            payload: json!({ key: 1, "‹SECRET_1›": 2 }),
+        },
+        EffectKind::Completion {
+            request: Arc::new(request),
+            stream: false,
+        },
+    ];
+    let posing = json!({ "type": "base64", "value": key });
+    for (id, kind) in (1..).zip(kinds) {
+        let outcome = Ok(Answered::Custom {
+            payload: posing.clone(),
+        });
+        let mut record = EffectRecord::new(EffectId::from_raw(id), "test".into(), kind, outcome);
+        record.purpose = Some(format!("DB_PASSWORD={key}").into());
+        let scope = if id == 3 {
+            "main"
+        } else {
+            "agent-hunter2hunter2"
+        };
+        record.scope = Some(scope.into());
+        record.decided_by = Some(Decider::plugin(format!("gate-{key}")));
+        EffectRecorded::publish(app.world_mut(), record);
+    }
+    let records = app
+        .world_mut()
+        .run_system_once(|mut records: MessageReader<EffectRecorded>| {
+            let records = records.read().map(EffectRecorded::record);
+            records.cloned().collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let shown = serde_json::to_string(&records).unwrap_or_default();
+    assert!(
+        records.len() == 3 && shown.contains("‹SECRET_") && !shown.contains("hunter2"),
+        "{shown}"
+    );
+    let scopes: Vec<_> = records.iter().map(|record| record.scope.clone()).collect();
+    assert_eq!(scopes.first(), scopes.get(1), "{scopes:?}");
+    assert_eq!(scopes.get(2), Some(&Some("main".into())));
+}
+
 /// A fact a call published, under the slot `a_note`.
 #[derive(Serialize, serde::Deserialize)]
 struct EarlyNote(String);

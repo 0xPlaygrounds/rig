@@ -248,7 +248,7 @@ impl Secrets {
     /// `None` when it holds no secret or its redacted form does not read
     /// back.
     fn redacted<T: Serialize + DeserializeOwned>(&self, data: &T) -> Option<T> {
-        self.redaction(data).ok().flatten()
+        self.redaction(data, true).ok().flatten()
     }
 
     /// [`redacted`](Self::redacted), telling data that holds no secret
@@ -256,19 +256,20 @@ impl Secrets {
     ///
     /// A secret that is, or holds, a field's tag would change the tag, so a
     /// string whose change alone keeps `data` from reading back is kept as
-    /// given: a tag is the program's text, not data.
+    /// given: a tag is the program's text, not data. `media` as [`json`].
     fn redaction<T: Serialize + DeserializeOwned>(
         &self,
         data: &T,
+        media: bool,
     ) -> serde_json::Result<Option<T>> {
         let given = serde_json::to_value(data)?;
         let mut redacted = given.clone();
-        if !json(self, &mut redacted) {
+        if !json(self, &mut redacted, media) {
             return Ok(None);
         }
         // Again, for a secret a later string taught to show bare in an
         // earlier one.
-        json(self, &mut redacted);
+        json(self, &mut redacted, media);
         let reads = |json: &Value| rig_core::json_utils::from_value::<T>(json).is_ok();
         if !reads(&redacted) {
             let mut strings = Vec::new();
@@ -293,20 +294,23 @@ impl Secrets {
     /// and each user message's text, such as a plugin's request-only ask.
     /// Its other messages were redacted as they came in, and the rest
     /// (tools, schemas, media, settings) is the program's text or data a
-    /// key's shape could match by chance. `None` when none held a secret.
-    fn request(&self, request: &CompletionRequest) -> Option<CompletionRequest> {
-        let asked = self.request_once(request)?;
+    /// key's shape could match by chance. `whole`, for a record that may come
+    /// from elsewhere, redacts every message as data too, its files' bytes
+    /// whole ([`json`]). `None` when none held a secret.
+    fn request(&self, request: &CompletionRequest, whole: bool) -> Option<CompletionRequest> {
+        let asked = self.request_once(request, whole)?;
         // Again, for a secret a later field taught to show bare in an
         // earlier one.
-        Some(self.request_once(&asked).unwrap_or(asked))
+        Some(self.request_once(&asked, whole).unwrap_or(asked))
     }
 
     /// One pass of [`Self::request`].
-    fn request_once(&self, request: &CompletionRequest) -> Option<CompletionRequest> {
+    fn request_once(&self, request: &CompletionRequest, whole: bool) -> Option<CompletionRequest> {
         let mut asked = request.clone();
         let mut changed = false;
         for entry in &mut asked.chat_history {
             let redacted = match &**entry {
+                _ if whole => self.redacted(&**entry),
                 message::Message::System { content } => {
                     owned(self.text(content)).map(|content| message::Message::System { content })
                 }
@@ -445,29 +449,30 @@ fn changed(before: &Value, after: &Value, at: String, out: &mut Vec<String>) {
     }
 }
 
-/// Every string in `value` redacted as [`Secrets::text`] redacts it, and
-/// one that holds JSON, such as a call's arguments, as that JSON too, where
-/// an escape would hide a secret; whether any was. A file's encoded bytes,
+/// Every string in `value`, member names too, redacted as [`Secrets::text`]
+/// redacts it, and one that holds JSON, such as a call's arguments, as that
+/// JSON too, where an escape would hide a secret; whether any was. With
+/// `media`, for a typed value that holds files, a file's encoded bytes,
 /// such as an image's base64, are left whole: a key's shape or a known
 /// secret could match them by chance and break them.
-fn json(secrets: &Secrets, value: &mut Value) -> bool {
-    each_string(value, &mut |text| json_text(secrets, text))
+fn json(secrets: &Secrets, value: &mut Value, media: bool) -> bool {
+    each_string(value, media, &mut |text| json_text(secrets, text, media))
 }
 
 /// One string of [`json`]: as text, then as the JSON it holds; `None` when
-/// unchanged. A `data:` URL of base64 is left whole.
-fn json_text(secrets: &Secrets, text: &str) -> Option<String> {
+/// unchanged. With `media`, a `data:` URL of base64 is left whole.
+fn json_text(secrets: &Secrets, text: &str, media: bool) -> Option<String> {
     let data_url = text
         .strip_prefix("data:")
         .and_then(|url| url.split_once(";base64,"));
-    if data_url.is_some_and(|(_, encoded)| is_base64(encoded)) {
+    if media && data_url.is_some_and(|(_, encoded)| is_base64(encoded)) {
         return None;
     }
     let mut changed = owned(secrets.text(text));
     let current = changed.as_deref().unwrap_or(text);
     if current.trim_start().starts_with(['{', '['])
         && let Ok(mut inner) = serde_json::from_str::<Value>(current)
-        && json(secrets, &mut inner)
+        && json(secrets, &mut inner, media)
     {
         changed = Some(inner.to_string());
     }
@@ -764,10 +769,11 @@ impl Intercept for AsSent {
             EffectKind::ToolCall { name, args } => serde_json::from_str::<Value>(args)
                 .ok()
                 .and_then(|mut args| {
-                    let changed = each_string(&mut args, &mut |text| match self.0.reveal(text) {
+                    let mut reveal = |text: &str| match self.0.reveal(text) {
                         Cow::Owned(revealed) => Some(revealed),
                         Cow::Borrowed(_) => None,
-                    });
+                    };
+                    let changed = each_string(&mut args, true, &mut reveal);
                     changed.then(|| EffectKind::ToolCall {
                         name: name.clone(),
                         args: args.to_string(),
@@ -782,7 +788,8 @@ impl Intercept for AsSent {
                     }
                 }
                 drop(vault);
-                self.0.request(request).map(|asked| EffectKind::Completion {
+                let asked = self.0.request(request, false);
+                asked.map(|asked| EffectKind::Completion {
                     request: Arc::new(asked),
                     stream: *stream,
                 })
@@ -793,25 +800,37 @@ impl Intercept for AsSent {
     }
 }
 
-/// Every string in `value` that `change` gives a new text for, but a media
-/// source's base64, which [`json`] leaves whole; whether any.
-fn each_string(value: &mut Value, change: &mut impl FnMut(&str) -> Option<String>) -> bool {
+/// Every string and member name in `value` that `change` gives a new text
+/// for, but with `media` a media source's base64, which [`json`] leaves
+/// whole; whether any. A name changed into one already there loses its
+/// value rather than keep its own.
+fn each_string(
+    value: &mut Value,
+    media: bool,
+    change: &mut impl FnMut(&str) -> Option<String>,
+) -> bool {
     match value {
         Value::String(text) => change(text).map(|changed| *text = changed).is_some(),
         Value::Array(items) => items
             .iter_mut()
-            .fold(false, |any, item| each_string(item, change) | any),
+            .fold(false, |any, item| each_string(item, media, change) | any),
         Value::Object(fields) => {
             // How a media source's base64 serializes.
-            let encoded = fields.get("type").and_then(Value::as_str) == Some("base64")
+            let encoded = media
+                && fields.get("type").and_then(Value::as_str) == Some("base64")
                 && fields
                     .get("value")
                     .and_then(Value::as_str)
                     .is_some_and(is_base64);
-            fields
-                .iter_mut()
-                .filter(|(key, _)| !(encoded && key.as_str() == "value"))
-                .fold(false, |any, (_, field)| each_string(field, change) | any)
+            let mut any = false;
+            for (key, mut field) in std::mem::take(fields) {
+                if !(encoded && key == "value") {
+                    any |= each_string(&mut field, media, change);
+                }
+                let key = change(&key).inspect(|_| any = true).unwrap_or(key);
+                fields.entry(key).or_insert(field);
+            }
+            any
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
@@ -1062,12 +1081,13 @@ fn redact_line(line: &str, block: &mut Option<usize>, secrets: &Secrets) -> Stri
     format!("{before}{}\n", placeholder(vault.secrets.len()))
 }
 
-/// Seals `record` redacted, each field that holds data on its own, so its
-/// id, key, parent and disposition stay as they are, and saves at once each
+/// Seals `record` redacted, each field on its own but its ids, routing key,
+/// numbers and times, which stay as they are, and saves at once each
 /// placeholder that handed out. A model request is redacted in its own text
-/// ([`Secrets::request`]) as [`AsSent`] sends it, which also covers one a
-/// gate refused before it was sent. A field whose redacted form does not
-/// read back is withheld, never kept as given.
+/// as [`AsSent`] sends it, which also covers one a gate refused before it
+/// was sent, and in its history ([`Secrets::request`]). Only a field typed
+/// to hold files keeps their bytes whole ([`json`]). A field whose redacted
+/// form does not read back is withheld, never kept as given.
 fn seal(record: &mut EffectRecord, secrets: &Secrets, world: &mut DeferredWorld) {
     let withheld = |outcome: &Result<Answered, ErrorReport>| {
         let kind = outcome.as_ref().err().map(|error| error.kind);
@@ -1076,26 +1096,56 @@ fn seal(record: &mut EffectRecord, secrets: &Secrets, world: &mut DeferredWorld)
             redact::REDACTED,
         ))
     };
+    // Every field named, so a new one is sealed or exempt by choice.
+    let EffectRecord {
+        id: _,
+        key: _,
+        parent: _,
+        turn: _,
+        call: _,
+        started_ms: _,
+        first_item_ms: _,
+        finished_ms: _,
+        disposition: _,
+        published,
+        kind,
+        outcome,
+        events,
+        stream_origin,
+        scope,
+        purpose,
+        reviewed,
+        decided_by,
+    } = record;
     // Twice, for a secret a later field taught to show bare in an earlier one.
     for _ in 0..2 {
-        match &mut record.kind {
+        match &mut *kind {
             EffectKind::Completion { request, .. } => {
-                if let Some(asked) = secrets.request(request) {
+                if let Some(asked) = secrets.request(request, true) {
                     *request = Arc::new(asked);
                 }
             }
-            kind => seal_field(secrets, kind, |kind| EffectKind::Custom {
-                kind: Arc::from(kind.name()),
-                payload: Value::from(redact::REDACTED),
-            }),
+            kind => {
+                let media = matches!(kind, EffectKind::Embed { .. });
+                seal_field(secrets, kind, media, |kind| EffectKind::Custom {
+                    kind: Arc::from(kind.name()),
+                    payload: Value::from(redact::REDACTED),
+                });
+            }
         }
-        seal_field(secrets, &mut record.outcome, withheld);
-        if let Some(reviewed) = &mut record.reviewed {
-            seal_field(secrets, reviewed, withheld);
+        for outcome in std::iter::once(&mut *outcome).chain(reviewed.as_mut()) {
+            let media = matches!(
+                outcome,
+                Ok(Answered::Completion(_) | Answered::ToolResult { .. })
+            );
+            seal_field(secrets, outcome, media, withheld);
         }
-        seal_field(secrets, &mut record.published, |_| None);
-        seal_field(secrets, &mut record.events, |_| None);
-        seal_field(secrets, &mut record.stream_origin, |_| None);
+        seal_field(secrets, published, false, |_| None);
+        seal_field(secrets, events, true, |_| None);
+        seal_field(secrets, stream_origin, false, |_| None);
+        seal_field(secrets, scope, false, |_| None);
+        seal_field(secrets, purpose, false, |_| None);
+        seal_field(secrets, decided_by, false, |_| None);
     }
     let count = secrets.vault().secrets.len();
     if let Some(mut issued) = world.get_resource_mut::<Issued>() {
@@ -1108,9 +1158,10 @@ fn seal(record: &mut EffectRecord, secrets: &Secrets, world: &mut DeferredWorld)
 fn seal_field<T: Serialize + DeserializeOwned>(
     secrets: &Secrets,
     field: &mut T,
+    media: bool,
     withheld: impl FnOnce(&T) -> T,
 ) {
-    match secrets.redaction(field) {
+    match secrets.redaction(field, media) {
         Ok(None) => {}
         Ok(Some(redacted)) => *field = redacted,
         Err(error) => {
