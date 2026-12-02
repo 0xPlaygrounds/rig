@@ -5910,3 +5910,54 @@ async fn resume_of_a_part_answered_batch_runs_only_the_unanswered_call() {
     assert_eq!(second.call.to_string(), "tc2");
     assert!(!second.is_error, "tc2 ran: {second:?}");
 }
+
+/// A resumed run's asides reach its hooks from the first event, and an
+/// aside a hook appends is seen by the hooks of the steps after it.
+#[tokio::test]
+async fn hooks_see_a_resumed_runs_asides_and_the_ones_they_add() -> anyhow::Result<()> {
+    #[derive(Clone, Default)]
+    struct Notes(Arc<std::sync::Mutex<Vec<usize>>>);
+    impl Notes {
+        fn see(&self, ctx: &HookContext) {
+            if let Ok(mut seen) = self.0.lock() {
+                seen.push(ctx.entries("note").len());
+            }
+        }
+    }
+    impl AgentHook for Notes {
+        async fn on_run_start(
+            &self,
+            ctx: &HookContext,
+            _event: crate::agent::hook::RunStart<'_>,
+        ) -> crate::agent::hook::RunStartAction {
+            self.see(ctx);
+            let _ = ctx.append_entry("note", &"from a hook");
+            crate::agent::hook::RunStartAction::Continue
+        }
+
+        async fn on_completion_call(
+            &self,
+            ctx: &HookContext,
+            _event: crate::agent::hook::CompletionCallEvent<'_>,
+        ) -> crate::agent::hook::CompletionCallAction {
+            self.see(ctx);
+            crate::agent::hook::CompletionCallAction::Continue
+        }
+    }
+
+    let mut run = crate::run::AgentRun::new("hi");
+    run.append_entry(rig_core::conversation::Aside::new(
+        "note",
+        rig_core::conversation::Author::rig(),
+        json!("saved"),
+    ));
+    let notes = Notes::default();
+    let agent = AgentBuilder::new(MockCompletionModel::text("done"))
+        .add_hook(notes.clone())
+        .build();
+    let response = agent.resume(run).await?;
+    anyhow::ensure!(response.output() == "done");
+    let seen = notes.0.lock().map(|seen| seen.clone()).unwrap_or_default();
+    anyhow::ensure!(seen == [1, 2], "{seen:?}");
+    Ok(())
+}
