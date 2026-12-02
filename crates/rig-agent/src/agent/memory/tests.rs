@@ -375,3 +375,33 @@ async fn a_saved_conversation_keeps_the_runs_tool_calls_and_results() -> anyhow:
     );
     Ok(())
 }
+
+/// Memory's transcript log and a run's checkpoint are separate stores: a
+/// checkpoint put where a log goes is not read as a conversation, and a
+/// log is not read back as a run.
+#[tokio::test]
+async fn a_transcript_log_and_a_run_checkpoint_refuse_each_other() -> anyhow::Result<()> {
+    let store = MemoryStore::default();
+    agent(store.clone(), &["Hi."])
+        .prompt("Hello.")
+        .conversation("log")
+        .await?;
+    let log = store.read_log("log")?;
+    anyhow::ensure!(load(&store, "log").is_ok(), "the log itself reads");
+    let header = log.split(|byte| *byte == b'\n').next().unwrap_or_default();
+    anyhow::ensure!(
+        serde_json::from_slice::<crate::run::AgentRun>(header).is_err(),
+        "a transcript log's header is not a run"
+    );
+
+    // One whole line: a last line without its newline is a torn write,
+    // which a reader sets aside rather than refuses.
+    let mut checkpoint = serde_json::to_vec(&crate::run::AgentRun::new("Hello."))?;
+    checkpoint.push(b'\n');
+    store.append_log("run", 0, &checkpoint)?;
+    anyhow::ensure!(
+        load(&store, "run").is_err(),
+        "a run checkpoint is not a transcript"
+    );
+    Ok(())
+}
