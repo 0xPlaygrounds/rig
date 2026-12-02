@@ -501,3 +501,99 @@ async fn a_layer_denial_is_a_refused_tool_call() {
     let fault = ErrorReport::new(ErrorKind::Denied, "the file is read-only");
     assert!(!crate::tool::ToolResult::failed(fault.into()).is_refused());
 }
+
+/// An inner layer's denial skips its own `after`, and the outer layer's
+/// `after` sees the denial as the outcome.
+#[tokio::test]
+async fn an_inner_denial_skips_its_own_after_and_reaches_the_outer_one() -> anyhow::Result<()> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let outer_saw = Arc::new(Mutex::new(None));
+    let (echo, served) = echo();
+    let inner = Policy {
+        before: Box::new(|_| BeforeServe::deny("inner says no")),
+        ..Policy::observing("inner", &seen)
+    };
+    let saw = Arc::clone(&outer_saw);
+    let outer = Policy {
+        after: Box::new(move |outcome| {
+            if let Ok(mut saw) = saw.lock() {
+                *saw = outcome.as_ref().err().map(|report| report.kind);
+            }
+            AfterServe::Keep
+        }),
+        ..Policy::observing("outer", &seen)
+    };
+    let (outcome, _) = unary(&echo.layered(inner).layered(outer), custom(json!(1))).await;
+    anyhow::ensure!(
+        outcome.as_ref().err().map(|report| report.kind) == Some(ErrorKind::Denied),
+        "{outcome:?}"
+    );
+    anyhow::ensure!(served.load(Ordering::SeqCst) == 0, "never served");
+    let order = seen.lock().map(|seen| seen.clone()).unwrap_or_default();
+    anyhow::ensure!(
+        order == ["outer.before", "inner.before", "outer.after"],
+        "{order:?}"
+    );
+    let saw = outer_saw.lock().map(|saw| *saw).unwrap_or_default();
+    anyhow::ensure!(saw == Some(ErrorKind::Denied), "{saw:?}");
+    Ok(())
+}
+
+/// Refuses one option of every effect.
+struct Picky;
+
+impl Serve for Picky {
+    type Family = family::Dynamic;
+
+    fn descriptor(&self) -> HandlerDescriptor {
+        HandlerDescriptor {
+            key: HandlerKey::from("picky"),
+            family: FamilyDescriptor::Custom {
+                kind: "test".into(),
+            },
+            layers: Vec::new(),
+        }
+    }
+
+    async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
+        Reply::Outcome(Ok(Answered::Custom {
+            payload: json!(null),
+        }))
+    }
+
+    fn check(&self, _kind: &EffectKind) -> Vec<crate::completion::UnsupportedOption> {
+        vec![crate::completion::UnsupportedOption::new(
+            "temperature",
+            "picky",
+            "m",
+            "never",
+        )]
+    }
+}
+
+/// A layered handler keeps the inner handler's key and its capability
+/// check, and names its layers outermost first, apart from the handler.
+#[test]
+fn layers_name_themselves_and_delegate_the_key_and_the_check() -> anyhow::Result<()> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let layered = ErasedHandler::new(Picky)
+        .layered(Policy::observing("inner", &seen))
+        .layered(Policy::observing("outer", &seen));
+    let descriptor = layered.descriptor();
+    anyhow::ensure!(descriptor.key == HandlerKey::from("picky"));
+    anyhow::ensure!(
+        descriptor.layers == ["outer", "inner"],
+        "{:?}",
+        descriptor.layers
+    );
+    anyhow::ensure!(layered.key() == &HandlerKey::from("picky"));
+    let refused = layered.check(&custom(json!(1)));
+    anyhow::ensure!(
+        refused
+            .iter()
+            .map(|option| option.option.as_ref())
+            .eq(["temperature"]),
+        "{refused:?}"
+    );
+    Ok(())
+}
