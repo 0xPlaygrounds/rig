@@ -257,11 +257,12 @@ fn full_scope(graph: &graph::Graph, id: &str) -> Option<plan::Scope> {
         .collect();
     ["tests", "service-tests"]
         .contains(&id)
-        .then(|| plan::Scope::Packages(plan::scoped(id, graph, &every)))
+        .then(|| plan::Scope::Packages(plan::scoped(id, graph, &every), false))
 }
 
 /// The checks of `plan` that `keep` admits, in definition order, with the
-/// package-scoped ones' steps narrowed to their scope.
+/// package-scoped ones' steps narrowed to their scope. A scoped `tests` run
+/// (a PR's) leaves out [`checks::queue_only`] and names what it left out.
 fn resolve(
     root: &Path,
     graph: &graph::Graph,
@@ -291,6 +292,10 @@ fn resolve(
             return Err(invalid("no workspace packages found under plugins/"));
         }
         let mut check = check.clone();
+        let pr_fixtures = match scope {
+            plan::Scope::Packages(_, fixtures) if check.id == "tests" => Some(*fixtures),
+            _ => None,
+        };
         let scope = match scope {
             plan::Scope::Full => full_scope(graph, &check.id).unwrap_or(plan::Scope::Full),
             scoped => scoped.clone(),
@@ -309,11 +314,19 @@ fn resolve(
             args.extend(["--", "-D", "warnings"]);
             check.steps.push(Step::new("cargo", &args));
         }
-        if let plan::Scope::Packages(packages) = &scope {
+        if let plan::Scope::Packages(packages, _) = &scope {
             let args = plan::package_args(graph, packages)?;
             let names: Vec<&str> = packages.keys().map(String::as_str).collect();
             check.steps = checks::scoped(&check.id, &args, &names, &harness_packages);
             check.reason = format!("{} packages", packages.len());
+        }
+        if let Some(fixtures) = pr_fixtures {
+            let skip = checks::queue_only(fixtures, plan.contains_key("effect-corpus"));
+            println!("{}", queue_note(&skip));
+            let filter: Vec<String> = skip.iter().map(|(_, f)| format!("not ({f})")).collect();
+            if let Some(step) = check.steps.first_mut() {
+                step.args.extend(["-E".to_owned(), filter.join(" and ")]);
+            }
         }
         out.push(check);
     }
@@ -323,4 +336,10 @@ fn resolve(
         }
     }
     Ok(out)
+}
+
+/// The line a PR's run prints to name the suites it leaves to the queue.
+fn queue_note(skip: &[(&str, String)]) -> String {
+    let names: Vec<&str> = skip.iter().map(|(name, _)| *name).collect();
+    format!("tests: run elsewhere: {}", names.join(", "))
 }

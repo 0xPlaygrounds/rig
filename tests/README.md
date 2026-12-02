@@ -4,6 +4,17 @@ Run the smallest useful local check for changed behavior and leave comprehensive
 execution to CI; see [DEVELOPING.md](../DEVELOPING.md) for check selection,
 `cargo xtask verify` modes, review, and publication.
 
+A PR's test run, and `cargo xtask verify --affected`, leave the generated
+history-conformance suites, the cassette `long_run_` replays and the fixture
+scans (`cassette_safety`, `cassette_usage_census`,
+`cassette_history_survival`, `cassette_cache_prefix`) to the merge queue,
+which runs every test before anything reaches `main`. A PR that changes
+`crates/rig-cassette/fixtures/` still runs the fixture scans, so a new
+recording is secret-scanned on its PR. When the plan also selects the
+`effect-corpus` check, the test run leaves the effect-corpus cells to that
+check, which runs them. Run a skipped suite locally with its
+nextest filter, for example `-E 'test(/^cassette_safety::/)'`.
+
 Each package links its integration tests into one binary, `integration`, whose
 root (`tests/integration.rs`, or `tests/integration/main.rs` when the suites
 sit beside it) declares one module per suite. A suite's tests are named after

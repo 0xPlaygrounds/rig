@@ -116,6 +116,15 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   tests in the `stable / services` job, with that store's suite of
   `rig-service-tests` when it has one (surrealdb, milvus, helixdb, s3vectors
   and fastembed have none), and the facade's default tests in `tests`.
+- A PR's `tests` run leaves the generated and corpus-wide suites, which
+  rarely break, to the merge queue (`checks::queue_only`) and names them in
+  its output: the facade's `core::history_conformance`, rig-cassette's
+  `long_run_` replays, its fixture scans (`cassette_safety`, the secret scan
+  among them, `cassette_usage_census`, `cassette_history_survival` and
+  `cassette_cache_prefix`) unless the diff changes a path under
+  `crates/rig-cassette/fixtures/`, and the effect-corpus cells when the plan
+  also selects `effect-corpus`, which runs them. `--full`, `--check tests`
+  and the full plan run every test.
 - A package whose sources name a path outside it (`"../rig-cassette/fixtures"`
   from its manifest directory, or an `include_str!`) reads it: a change there
   runs that package's own tests with all features.

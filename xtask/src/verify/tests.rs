@@ -64,6 +64,53 @@ fn conformance_compiles_exactly_its_executed_targets() {
     assert!(c.steps[0].args.contains(&"--all-features".into()));
 }
 
+/// A PR's test run leaves the queue-only suites out: the corpus scans unless
+/// a fixture changed, the effect-corpus cells only beside their own check.
+#[test]
+fn a_pr_test_run_leaves_the_heavy_suites_to_the_merge_queue() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let args = ["metadata", "--locked", "--no-deps", "--format-version", "1"];
+    let metadata: Value = serde_json::from_str(&output(root, "cargo", &args).unwrap()).unwrap();
+    let graph = graph::Graph::from_metadata(&metadata).unwrap();
+    let files = output(root, "git", &["ls-files"]).unwrap();
+    let files: Vec<String> = files.lines().map(str::to_owned).collect();
+    let all = checks::all();
+    let filter = |path: &str| {
+        let paths = BTreeSet::from([path.to_owned()]);
+        let (plan, _) = plan::plan(root, &graph, &all, &files, &paths, || {
+            Err(invalid("no lockfile read"))
+        })
+        .unwrap();
+        // The CI jobs read the plan from its encoding.
+        let plan = plan::decode(&plan::encode(&plan)).unwrap();
+        let tests = resolve(&graph, &all, &plan, |id| id == "tests").unwrap();
+        let args = &tests[0].steps[0].args;
+        let at = args.iter().position(|a| a == "-E").unwrap();
+        (args[at + 1].clone(), plan.contains_key("effect-corpus"))
+    };
+    let scans = " and not (package(rig-cassette) and test(/^cassette_(safety|usage_census|\
+                 history_survival|cache_prefix)::/))";
+    let cells = " and not ((package(rig-cassette) and test(/(^|::)corpus_/) and not \
+                 test(/^verify::/)) or (package(rig) and test(golden_pairing)) or \
+                 (package(rig-test-support) and test(/(^|::)corpus_/)))";
+    let core = format!(
+        "not (binary_id(rig::integration) and test(/^core::history_conformance::/)) and not \
+         (package(rig-cassette) and test(/(^|::)long_run_/)){scans}{cells}"
+    );
+    assert_eq!(filter("crates/rig-core/src/lib.rs"), (core.clone(), true));
+    let fixture =
+        filter("crates/rig-cassette/fixtures/effects/anthropic_cancelled_stream.effects.json");
+    assert_eq!(fixture, (core.replace(scans, ""), true));
+    let store = filter("crates/rig-qdrant/src/lib.rs");
+    assert_eq!(store, (core.replace(cells, ""), false));
+    assert_eq!(
+        queue_note(&checks::queue_only(false, true)),
+        "tests: run elsewhere: history conformance (merge queue), long-run replays \
+         (merge queue), cassette corpus scans (merge queue), effect-corpus cells \
+         (effect-corpus check)"
+    );
+}
+
 #[test]
 fn full_covers_workspace_and_example_targets() {
     let all = checks::all();
@@ -101,6 +148,10 @@ fn full_covers_workspace_and_example_targets() {
         pairs.map(|w| w[1].clone()).collect()
     };
     let (tests, services) = (args("tests"), args("service-tests"));
+    assert!(
+        !tests.contains(&"-E".into()),
+        "the full test run filters nothing"
+    );
     let clippy = resolved.iter().find(|c| c.id == "clippy").unwrap();
     let plugins: BTreeMap<_, _> = graph
         .packages
@@ -154,7 +205,7 @@ fn full_covers_workspace_and_example_targets() {
     let clippy = pairs(&examples.unwrap().args, "-p");
     let (tested, serviced) = (pairs(&tests, "-p"), pairs(&services, "-p"));
     for (id, selected) in [("tests", &tested), ("service-tests", &serviced)] {
-        let Some(plan::Scope::Packages(home)) = full_scope(&graph, id) else {
+        let Some(plan::Scope::Packages(home, _)) = full_scope(&graph, id) else {
             panic!("{id} has no full scope");
         };
         assert!(home.keys().eq(selected.iter()), "{id}: {selected:?}");

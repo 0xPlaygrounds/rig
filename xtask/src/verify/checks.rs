@@ -61,6 +61,47 @@ pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
     };
     [step("--all-targets"), step("--no-default-features")]
 }
+/// The effect-corpus cells: each replays its cassette and compares the
+/// agent's log with its committed golden. The predicate is qualified away
+/// from rig-cassette's `verify` binary, whose `corpus_` module names would
+/// otherwise match it. The golden-pairing guard stays in the facade.
+const EFFECT_CELLS: &str = "(package(rig-cassette) and test(/(^|::)corpus_/) and not test(/^verify::/)) or (package(rig) and test(golden_pairing))";
+/// rig-test-support's corpus regressions, run beside [`EFFECT_CELLS`].
+const TEST_SUPPORT_CELLS: &str = "package(rig-test-support) and test(/(^|::)corpus_/)";
+/// The facade's generated per-provider history suites.
+const HISTORY_CONFORMANCE: &str =
+    "binary_id(rig::integration) and test(/^core::history_conformance::/)";
+/// rig-cassette's long multi-turn replays.
+const LONG_RUNS: &str = "package(rig-cassette) and test(/(^|::)long_run_/)";
+/// rig-cassette's scans that lint every recorded fixture, the secret scan
+/// among them.
+const CORPUS_SCANS: &str = "package(rig-cassette) and test(/^cassette_(safety|usage_census|history_survival|cache_prefix)::/)";
+
+/// The suites a PR's `tests` run leaves to the merge queue, by name and
+/// nextest filter: generated or corpus-wide suites that rarely break. The
+/// queue, nightly and pushes to main run them all. A changed fixture keeps
+/// the corpus scans, so a new cassette is scanned on its PR; the cells are
+/// left out only when the plan selects `effect-corpus`, which runs them.
+pub(crate) fn queue_only(fixtures: bool, effect_corpus: bool) -> Vec<(&'static str, String)> {
+    let mut out = vec![
+        (
+            "history conformance (merge queue)",
+            HISTORY_CONFORMANCE.to_owned(),
+        ),
+        ("long-run replays (merge queue)", LONG_RUNS.to_owned()),
+    ];
+    if !fixtures {
+        out.push((
+            "cassette corpus scans (merge queue)",
+            CORPUS_SCANS.to_owned(),
+        ));
+    }
+    if effect_corpus {
+        let cells = format!("{EFFECT_CELLS} or ({TEST_SUPPORT_CELLS})");
+        out.push(("effect-corpus cells (effect-corpus check)", cells));
+    }
+    out
+}
 fn guard_step(package: &str, module: &str) -> Step {
     let filter = format!("test(/^{module}/)");
     cargo(&[
@@ -253,12 +294,8 @@ pub(super) fn all() -> Vec<Check> {
                  | test(/^tests::a_group_whose_leader_left/)",
             ])],
         ),
-        // The effect-corpus cells, in the two dependency graphs they must hold
-        // in. Each cell replays its cassette and compares the agent's log
-        // with its committed golden. The predicate is `package(rig-cassette)`,
-        // qualified away from the `verify` binary whose `corpus_` module names
-        // would otherwise match it. The golden-pairing guard stays in the
-        // facade's `core` target. Excluding them never costs the cassette
+        // The effect-corpus cells (`EFFECT_CELLS`), in the two dependency
+        // graphs they must hold in. Excluding them never costs the cassette
         // engine's own unit tests their default owner. Distinct feature/target
         // runs (core-all, wasm) remain separate coverage.
         check(
@@ -286,7 +323,7 @@ pub(super) fn all() -> Vec<Check> {
                     "--retries",
                     "2",
                     "-E",
-                    "(package(rig-cassette) and test(/(^|::)corpus_/) and not test(/^verify::/)) or (package(rig-test-support) and test(/(^|::)corpus_/)) or (package(rig) and test(golden_pairing))",
+                    &format!("{EFFECT_CELLS} or ({TEST_SUPPORT_CELLS})"),
                 ]),
                 // The default-member graph enables different dependency
                 // implementations (including JSON/allocator features). Keep
@@ -300,7 +337,7 @@ pub(super) fn all() -> Vec<Check> {
                     "--retries",
                     "2",
                     "-E",
-                    "(package(rig-cassette) and test(/(^|::)corpus_/) and not test(/^verify::/)) or (package(rig) and test(golden_pairing))",
+                    EFFECT_CELLS,
                 ]),
             ],
         ),
