@@ -1042,3 +1042,136 @@ async fn a_streamed_reply_with_another_2xx_status_is_read() {
         );
     }
 }
+
+// ── one-shot document endpoints ────────────────────────────────────────
+
+/// An embedding reply with a field no wire models.
+const EMBEDDING_REPLY: &str = r#"{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"usage":{"prompt_tokens":2,"total_tokens":2},"vendor_note":"kept"}"#;
+
+/// The OpenAI embedding wire over `replies`, one per call.
+fn embedding_model(
+    replies: impl IntoIterator<Item = MockHttpResponse>,
+) -> Model<crate::providers::openai::wire::Embeddings, SequencedHttpClient> {
+    let wire = crate::providers::openai::wire::OpenAIConfig::new("sk-test")
+        .embedding("text-embedding-3-small", None);
+    Model::new(wire, SequencedHttpClient::new(replies))
+}
+
+fn with_request_id(id: &'static str) -> http::HeaderMap {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-request-id", http::HeaderValue::from_static(id));
+    headers
+}
+
+/// A unary reply is the typed end value, stamped with the provider and the
+/// request id read from the wire's header, and its `raw` is the provider's
+/// whole body, fields the wire does not model included. A rejected reply's
+/// error carries the same header's id.
+#[tokio::test]
+async fn a_unary_reply_is_stamped_with_its_provider_request_id_and_whole_body() -> anyhow::Result<()>
+{
+    let model = embedding_model([
+        MockHttpResponse::SuccessWithHeaders(
+            Bytes::from_static(EMBEDDING_REPLY.as_bytes()),
+            with_request_id("req_ok"),
+        ),
+        MockHttpResponse::ErrorResponseWithHeaders(
+            http::StatusCode::BAD_REQUEST,
+            Bytes::from_static(b"{\"error\":{\"message\":\"no\"}}"),
+            with_request_id("req_refused"),
+        ),
+    ]);
+    let response = model.call(vec!["a".to_owned()]).await?;
+    let vectors: Vec<_> = response.embeddings.iter().map(|e| e.vec.clone()).collect();
+    anyhow::ensure!(vectors == [vec![0.5]], "the typed end value: {vectors:?}");
+    anyhow::ensure!(response.provider == "openai", "{}", response.provider);
+    anyhow::ensure!(
+        response.provider_request_id.as_deref() == Some("req_ok"),
+        "{:?}",
+        response.provider_request_id
+    );
+    anyhow::ensure!(
+        response.raw == serde_json::from_str::<serde_json::Value>(EMBEDDING_REPLY)?,
+        "raw is the whole body: {}",
+        response.raw
+    );
+
+    let Err(error) = model.call(vec!["a".to_owned()]).await else {
+        anyhow::bail!("a 400 is an error");
+    };
+    anyhow::ensure!(
+        error.provider_request_id() == Some("req_refused"),
+        "the error keeps the request id: {error:?}"
+    );
+    anyhow::ensure!(
+        error.provider_response_status() == Some(http::StatusCode::BAD_REQUEST),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+/// Streaming a unary operation yields no item, then folds to the response
+/// a call returns.
+#[tokio::test]
+async fn streaming_a_unary_operation_yields_nothing_then_the_response() -> anyhow::Result<()> {
+    let model = embedding_model([MockHttpResponse::success(EMBEDDING_REPLY)]);
+    let mut stream = model.stream(vec!["a".to_owned()])?;
+    let items: Vec<_> = (&mut stream).collect().await;
+    anyhow::ensure!(items.is_empty(), "no events: {items:?}");
+    let response = stream.finish().await?;
+    anyhow::ensure!(response.embeddings.len() == 1, "{response:?}");
+    anyhow::ensure!(
+        response.raw.get("vendor_note") == Some(&json!("kept")),
+        "{}",
+        response.raw
+    );
+    Ok(())
+}
+
+/// A modality call opens its own telemetry span and records the stamped
+/// response on it: the model and usage the reply reported.
+#[test]
+fn a_unary_embedding_records_its_model_and_usage_on_its_span() -> anyhow::Result<()> {
+    use tracing::subscriber::with_default;
+
+    let capture = TraceCapture::default();
+    let model = embedding_model([MockHttpResponse::success(EMBEDDING_REPLY)]);
+    with_default(capture.subscriber(), || {
+        futures::executor::block_on(model.call(vec!["a".to_owned()]))
+    })?;
+    anyhow::ensure!(
+        capture
+            .values_of("gen_ai.operation.name")
+            .contains(&json!("embeddings")),
+        "the call has an embeddings span"
+    );
+    anyhow::ensure!(
+        capture
+            .values_of("gen_ai.response.model")
+            .contains(&json!("text-embedding-3-small")),
+        "the response model is on the span"
+    );
+    anyhow::ensure!(
+        capture
+            .values_of("gen_ai.usage.input_tokens")
+            .contains(&json!(2)),
+        "the usage is on the span: {:?}",
+        capture.values_of("gen_ai.usage.input_tokens")
+    );
+    Ok(())
+}
+
+/// A request the operation refuses while preparing fails before anything
+/// is sent, on both paths.
+#[tokio::test]
+async fn a_request_prepare_refuses_is_never_sent() -> anyhow::Result<()> {
+    let http = RecordingHttpClient::new(UNARY_BODY);
+    let model = Model::new(Echo::unary(), http.clone());
+    let mut empty = prompt();
+    empty.chat_history = Vec::new();
+    let called = model.call(empty.clone()).await;
+    anyhow::ensure!(called.is_err(), "the call is refused: {called:?}");
+    anyhow::ensure!(model.stream(empty).is_err(), "the stream is refused");
+    anyhow::ensure!(http.requests().is_empty(), "nothing was sent");
+    Ok(())
+}
