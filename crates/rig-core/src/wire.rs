@@ -584,6 +584,16 @@ impl<'id, Op: Operation> Out<'id, Op> {
 
     /// End the reply with what the provider sent at its end. It consumes the
     /// writer: nothing is written after the end.
+    ///
+    /// ```compile_fail,E0382
+    /// use rig_core::operation::{Completion, Finish};
+    /// use rig_core::wire::{Flow, Out};
+    ///
+    /// fn end_twice(out: Out<'_, Completion>) -> Flow {
+    ///     let _ = out.end(Finish::default());
+    ///     out.end(Finish::default())
+    /// }
+    /// ```
     pub fn end(self, end: Op::End) -> Flow {
         let mut shared = self.lock();
         // Recorded first: what closes the open parts may read how it ended.

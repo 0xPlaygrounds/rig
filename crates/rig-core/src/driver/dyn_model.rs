@@ -78,6 +78,19 @@ where
 /// # Ok(())
 /// # }
 /// ```
+///
+/// Erasing keeps the operation: an embedding model is not a reranking one.
+///
+/// ```compile_fail,E0308
+/// use rig_core::DynModel;
+/// use rig_core::operation::{Embedding, Rerank};
+///
+/// fn rerank_with(_: DynModel<Rerank>) {}
+///
+/// fn pass(model: DynModel<Embedding>) {
+///     rerank_with(model);
+/// }
+/// ```
 pub struct DynModel<Op: Operation> {
     inner: Arc<dyn ErasedModel<Op>>,
 }
