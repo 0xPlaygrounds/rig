@@ -1874,6 +1874,25 @@ fn reissuing_a_pending_model_call_consumes_no_turn() {
     assert_eq!(expect_done(&mut run).output(), "hello");
 }
 
+/// A run saved while it awaits the model resumes by asking for the same
+/// call again, on the same turn, and goes on from its answer.
+#[test]
+fn a_run_persisted_awaiting_the_model_resumes_by_asking_again() -> anyhow::Result<()> {
+    let mut run = AgentRun::new("hi").max_turns(1);
+    let issued = expect_call_model(&mut run);
+    let persisted = serde_json::to_string(&run)?;
+    let mut restored: AgentRun = serde_json::from_str(&persisted)?;
+    anyhow::ensure!(expect_call_model(&mut restored) == issued, "the same call");
+    anyhow::ensure!(
+        restored.turn() == 1,
+        "no turn consumed: {}",
+        restored.turn()
+    );
+    expect_continue(restored.model_response(text_turn("hello"))?);
+    anyhow::ensure!(expect_done(&mut restored).output() == "hello");
+    Ok(())
+}
+
 #[test]
 fn a_reissued_stream_may_record_its_own_completion_call() {
     let mut run = AgentRun::new("hi").max_turns(1);
