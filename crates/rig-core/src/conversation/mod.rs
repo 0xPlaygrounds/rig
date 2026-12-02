@@ -210,6 +210,7 @@ impl TryFrom<State> for Conversation {
 }
 
 #[derive(Serialize)]
+#[serde(rename = "Conversation")]
 struct StateRef<'a> {
     messages: &'a [Arc<Message>],
     meta: &'a [Meta],

@@ -700,3 +700,54 @@ fn exhausted_id_counters_are_refused_on_load_and_never_reused_by_allocators() {
         Err(ApplyError::Exhausted("next_aside"))
     );
 }
+
+#[test]
+fn conversation_and_checkpoint_serialize_with_struct_name() {
+    #[derive(Debug, PartialEq, thiserror::Error)]
+    #[error("{0:?}")]
+    struct Name(Option<&'static str>);
+    impl serde::ser::Error for Name {
+        fn custom<T: fmt::Display>(_: T) -> Self {
+            Self(None)
+        }
+    }
+    struct Capture;
+    macro_rules! deny {
+        ([$($ty:ident)*] [$($u:ident($($a:ty),*);)*] [$($c:ident($($ca:ty),*) -> $r:ty;)*] [$($gf:ident($($ga:ty),*);)*]) => {
+            $(type $ty = serde::ser::Impossible<(), Name>;)*
+            $(fn $u(self, $(_: $a),*) -> Result<(), Name> { Err(Name(None)) })*
+            $(fn $c(self, $(_: $ca),*) -> Result<$r, Name> { Err(Name(None)) })*
+            $(fn $gf<T: ?Sized + Serialize>(self, $(_: $ga,)* _: &T) -> Result<(), Name> { Err(Name(None)) })*
+        };
+    }
+    impl Serializer for Capture {
+        type Ok = ();
+        type Error = Name;
+        deny! {
+            [SerializeSeq SerializeTuple SerializeTupleStruct SerializeTupleVariant SerializeMap SerializeStruct SerializeStructVariant]
+            [serialize_bool(bool); serialize_i8(i8); serialize_i16(i16); serialize_i32(i32); serialize_i64(i64); serialize_u8(u8);
+             serialize_u16(u16); serialize_u32(u32); serialize_u64(u64); serialize_f32(f32); serialize_f64(f64); serialize_char(char);
+             serialize_str(&str); serialize_bytes(&[u8]); serialize_none(); serialize_unit(); serialize_unit_struct(&'static str);
+             serialize_unit_variant(&'static str, u32, &'static str);]
+            [serialize_seq(Option<usize>) -> Self::SerializeSeq; serialize_tuple(usize) -> Self::SerializeTuple;
+             serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+             serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant;
+             serialize_map(Option<usize>) -> Self::SerializeMap;
+             serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;]
+            [serialize_some(); serialize_newtype_struct(&'static str); serialize_newtype_variant(&'static str, u32, &'static str);]
+        }
+        fn serialize_struct(
+            self,
+            name: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStruct, Name> {
+            Err(Name(Some(name)))
+        }
+    }
+    let conv = Conversation::new();
+    assert_eq!(conv.serialize(Capture), Err(Name(Some("Conversation"))));
+    assert_eq!(
+        conv.serialize_checkpoint(Capture),
+        Err(Name(Some("Conversation")))
+    );
+}
