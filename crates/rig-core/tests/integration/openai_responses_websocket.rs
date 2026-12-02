@@ -648,3 +648,205 @@ async fn null_additional_params_still_chain_the_session() {
         );
     }
 }
+
+/// The `previous_response_id` the `n`th `response.create` carried.
+fn chained_from(script: &Script, n: usize) -> Option<String> {
+    let sent = script.sent();
+    let frame: serde_json::Value = serde_json::from_str(sent.get(n)?).ok()?;
+    frame
+        .get("previous_response_id")
+        .and_then(|id| id.as_str())
+        .map(str::to_owned)
+}
+
+/// A warmup sends `generate: false`, reads its turn to the terminal
+/// response and returns that response's id, which the next turn continues.
+#[tokio::test]
+async fn warmup_returns_its_response_id_and_the_next_turn_continues_it() {
+    let script = Script::turns([
+        vec![
+            response_event(
+                "response.created",
+                response_with("resp_warm", "in_progress"),
+                1,
+            ),
+            response_event(
+                "response.completed",
+                response_with("resp_warm", "completed"),
+                2,
+            ),
+        ],
+        vec![response_event(
+            "response.completed",
+            response_with("resp_2", "completed"),
+            3,
+        )],
+    ]);
+    let client = test_client();
+    let mut session = session(&client, &script);
+
+    let warm = session
+        .warmup(CompletionRequest::new("warm"))
+        .await
+        .expect("the warmup completes");
+    assert_eq!(warm, "resp_warm");
+    assert_eq!(session.previous_response_id(), Some("resp_warm"));
+    let sent = script.sent();
+    let first: serde_json::Value = serde_json::from_str(&sent[0]).expect("json");
+    assert_eq!(first.get("generate"), Some(&json!(false)), "{first}");
+
+    let next = session
+        .completion(CompletionRequest::new("next"))
+        .await
+        .expect("the next turn completes");
+    assert_eq!(raw_response(next)["id"], "resp_2");
+    assert_eq!(chained_from(&script, 1).as_deref(), Some("resp_warm"));
+    assert!(
+        !script.sent()[1].contains("\"generate\""),
+        "{}",
+        script.sent()[1]
+    );
+}
+
+/// A turn continues the last completed or incomplete response, unless its
+/// request names its own `previous_response_id`; after
+/// `clear_previous_response_id` it continues none.
+#[tokio::test]
+async fn the_next_turn_continues_the_chain_unless_named_or_cleared() {
+    let script = Script::turns([
+        vec![response_event(
+            "response.completed",
+            response_with("resp_1", "completed"),
+            1,
+        )],
+        vec![response_event(
+            "response.incomplete",
+            response_with("resp_2", "incomplete"),
+            2,
+        )],
+        vec![response_event(
+            "response.completed",
+            response_with("resp_3", "completed"),
+            3,
+        )],
+        vec![response_event(
+            "response.completed",
+            response_with("resp_4", "completed"),
+            4,
+        )],
+    ]);
+    let client = test_client();
+    let mut session = session(&client, &script);
+
+    session
+        .completion(CompletionRequest::new("first"))
+        .await
+        .expect("completes");
+    let mut named = CompletionRequest::new("second");
+    named.additional_params = Some(json!({"previous_response_id": "resp_other"}));
+    session.completion(named).await.expect("completes");
+    assert_eq!(
+        session.previous_response_id(),
+        Some("resp_2"),
+        "an incomplete turn chains"
+    );
+    session
+        .completion(CompletionRequest::new("third"))
+        .await
+        .expect("completes");
+    session.clear_previous_response_id();
+    session
+        .completion(CompletionRequest::new("fourth"))
+        .await
+        .expect("completes");
+
+    let chain: Vec<_> = (0..4).map(|n| chained_from(&script, n)).collect();
+    assert_eq!(
+        chain,
+        [
+            None,
+            Some("resp_other".to_owned()),
+            Some("resp_2".to_owned()),
+            None
+        ]
+    );
+}
+
+/// A turn dropped before the connection accepted its `response.create`
+/// leaves the session idle: nothing was sent, nothing is in flight, and the
+/// next turn runs.
+#[tokio::test]
+async fn a_turn_dropped_before_its_create_is_accepted_leaves_the_session_idle() {
+    let script = Script::turn([response_event(
+        "response.completed",
+        response_with("resp_1", "completed"),
+        1,
+    )])
+    .holding_sends(1);
+    let client = test_client();
+    let mut session = session(&client, &script);
+
+    {
+        let mut pending = Box::pin(session.completion(CompletionRequest::new("dropped")));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+    }
+    assert!(script.sent().is_empty());
+    let idle = session.next_event().await.expect_err("nothing in flight");
+    assert!(idle.to_string().contains("currently in flight"), "{idle}");
+
+    let response = session
+        .completion(CompletionRequest::new("next"))
+        .await
+        .expect("the next turn runs");
+    assert_eq!(raw_response(response)["id"], "resp_1");
+    assert_eq!(script.sent().len(), 1);
+}
+
+/// A turn dropped after the connection accepted its `response.create` stays
+/// in flight: the session refuses another turn until the dropped turn's
+/// events are read to its terminal one, which still sets the chain.
+#[tokio::test]
+async fn a_turn_dropped_after_its_create_is_accepted_stays_in_flight() {
+    let script = Script::turns([
+        vec![],
+        vec![response_event(
+            "response.completed",
+            response_with("resp_2", "completed"),
+            2,
+        )],
+    ])
+    .stalling();
+    let client = test_client();
+    let mut session = session(&client, &script);
+
+    {
+        let mut pending = Box::pin(session.completion(CompletionRequest::new("dropped")));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+    }
+    assert_eq!(script.sent().len(), 1, "the create was accepted");
+    let refused = session
+        .send(CompletionRequest::new("second"))
+        .await
+        .expect_err("the dropped turn is still in flight");
+    assert!(
+        refused.to_string().contains("already in flight"),
+        "{refused}"
+    );
+
+    script.push(response_event(
+        "response.completed",
+        response_with("resp_1", "completed"),
+        1,
+    ));
+    let terminal = session.next_event().await.expect("the dropped turn's end");
+    assert!(terminal.is_terminal());
+    assert_eq!(terminal.response_id(), Some("resp_1"));
+    assert_eq!(session.previous_response_id(), Some("resp_1"));
+
+    let response = session
+        .completion(CompletionRequest::new("second"))
+        .await
+        .expect("the next turn runs");
+    assert_eq!(raw_response(response)["id"], "resp_2");
+    assert_eq!(chained_from(&script, 1).as_deref(), Some("resp_1"));
+}
