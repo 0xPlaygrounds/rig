@@ -2607,7 +2607,7 @@ fn retry_feedback_answers_the_invalid_call_when_a_peer_shares_its_id() {
             .expect("model_response should succeed"),
     );
     expect_needs_resolution(
-        run.ignore_invalid_tool_call()
+        run.resolve_invalid_tool_call(InvalidToolCallAction::ignore())
             .expect("the ignore is accepted"),
     );
     run.resolve_invalid_tool_call(InvalidToolCallAction::retry("FIX"))
@@ -2656,4 +2656,63 @@ fn output_reprompt_feedback_answers_the_output_call_when_a_peer_shares_its_id() 
         rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER
     );
     assert!(output.contains("not a JSON object"), "{output}");
+}
+
+#[test]
+fn invalid_tool_call_ignore_explicit_and_default_dispatch() {
+    let setup = |unhandled| {
+        let mut run = AgentRun::new("go")
+            .max_turns(2)
+            .with_unhandled_invalid_tool_call(unhandled);
+        expect_call_model(&mut run);
+        let turn = ModelTurn::new(
+            AssistantMessage::default(),
+            vec![tool_call("c1", "ghost"), tool_call("c2", "add")],
+            Usage::default(),
+            policy(&["add"]),
+            hand_raw(),
+        );
+        expect_needs_resolution(run.model_response(turn).expect("needs resolution"));
+        run
+    };
+    let mut run = setup(UnhandledInvalidToolCall::Fail);
+    assert!(matches!(
+        run.resolve_invalid_tool_call(InvalidToolCallAction::ignore()),
+        Ok(ModelTurnOutcome::Continue {
+            response_hook_suppressed: false
+        })
+    ));
+    assert_eq!(expect_call_tools(&mut run).len(), 1);
+    assert!(matches!(
+        setup(UnhandledInvalidToolCall::Fail).resolve_invalid_tool_call(None),
+        Err(PromptError::UnknownToolCall { .. })
+    ));
+    assert!(matches!(
+        setup(UnhandledInvalidToolCall::Ignore).resolve_invalid_tool_call(None),
+        Ok(ModelTurnOutcome::Continue {
+            response_hook_suppressed: false
+        })
+    ));
+    let mut bad_run = AgentRun::new("go").max_turns(2);
+    expect_call_model(&mut bad_run);
+    let bad = AssistantContent::ToolCall(ToolCall::from_wire(
+        "m1",
+        ToolFunction::parse(ToolName::new("add").expect("name"), "{"),
+    ));
+    expect_continue(
+        bad_run
+            .model_response(ModelTurn::new(
+                AssistantMessage::default(),
+                vec![bad],
+                Usage::default(),
+                policy(&["add"]),
+                hand_raw(),
+            ))
+            .expect("ok"),
+    );
+    let PendingToolCall::Malformed(call) = expect_call_tools(&mut bad_run).remove(0) else {
+        panic!("malformed")
+    };
+    let answer = call.answer(Some(InvalidToolCallAction::ignore()));
+    assert!(answer.ends_run() && bad_run.answer(answer).is_err());
 }

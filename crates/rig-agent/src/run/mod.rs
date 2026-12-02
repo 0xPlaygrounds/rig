@@ -70,6 +70,7 @@ enum ValidatedInvalidToolCallAction {
     Retry { feedback: String },
     Repair { tool_name: String },
     Skip { reason: String },
+    Ignore,
 }
 
 /// Required driver action to advance an [`AgentRun`].
@@ -582,9 +583,16 @@ impl AgentRun {
         }
     }
 
-    /// The policy for an invalid tool call no hook resolves.
-    pub(crate) fn unhandled_invalid_tool_call(&self) -> UnhandledInvalidToolCall {
-        self.unhandled_invalid_tool_call
+    fn resolve_action(
+        &self,
+        action: impl Into<Option<InvalidToolCallAction>>,
+    ) -> InvalidToolCallAction {
+        action
+            .into()
+            .unwrap_or(match self.unhandled_invalid_tool_call {
+                UnhandledInvalidToolCall::Fail => InvalidToolCallAction::Fail,
+                UnhandledInvalidToolCall::Ignore => InvalidToolCallAction::Ignore,
+            })
     }
 
     /// Aggregated token usage across all completed model calls so far.
@@ -1226,6 +1234,7 @@ impl AgentRun {
                     Ok(ValidatedInvalidToolCallAction::Skip { reason })
                 }
             }
+            InvalidToolCallAction::Ignore => Ok(ValidatedInvalidToolCallAction::Ignore),
         };
 
         if result.is_err() {
@@ -1236,22 +1245,15 @@ impl AgentRun {
 
     /// Answer a pending [`ModelTurnOutcome::NeedsResolution`].
     ///
-    /// Applies the agent loop's recovery semantics:
-    /// - [`InvalidToolCallAction::Fail`] fails the run with
-    ///   [`PromptError::UnknownToolCall`].
-    /// - [`InvalidToolCallAction::Retry`] rolls the turn back with
-    ///   corrective feedback while budget remains, consuming the total
-    ///   model-call budget.
-    /// - [`InvalidToolCallAction::Repair`] renames the tool call; the
-    ///   repaired name is revalidated against the allowed tools.
-    /// - [`InvalidToolCallAction::Stop`] cancels the run with
-    ///   `PromptError::cancelled` and the supplied reason.
-    /// - [`InvalidToolCallAction::Skip`] records a synthetic tool result
-    ///   and suppresses execution of every tool call in the turn. Rejected
-    ///   under a turn whose policy [`forbids_calls`](TurnPolicy::forbids_calls).
+    /// `None` applies [`UnhandledInvalidToolCall`] (`Fail` or `Ignore`).
+    /// Explicit actions always win: `Fail` returns `UnknownToolCall`; `Retry`
+    /// rolls back while budget remains; `Repair` renames and revalidates;
+    /// `Stop` cancels; `Skip` records a synthetic result and suppresses tool
+    /// execution (rejected when the policy forbids calls); `Ignore` drops the
+    /// call without suppressing response hooks or siblings.
     pub fn resolve_invalid_tool_call(
         &mut self,
-        action: InvalidToolCallAction,
+        action: impl Into<Option<InvalidToolCallAction>>,
     ) -> Result<ModelTurnOutcome, PromptError> {
         let mut resolving = self.take_resolving(
             "resolve_invalid_tool_call called without a pending invalid tool call",
@@ -1263,6 +1265,7 @@ impl AgentRun {
             ));
         };
 
+        let action = self.resolve_action(action);
         let diagnostic_history = self.diagnostic_history(&resolving);
         let action = self.validate_invalid_tool_call_action(
             action,
@@ -1316,38 +1319,12 @@ impl AgentRun {
                 self.state = RunState::ResolvingToolCalls(resolving);
                 self.advance_resolution()
             }
-        }
-    }
-
-    /// Apply the configured unhandled-call policy after hooks decline resolution.
-    /// `Fail` reports the invalid call; `Ignore` removes it without suppressing
-    /// response hooks or sibling calls. Errors without a pending invalid call.
-    pub fn resolve_unhandled_invalid_tool_call(&mut self) -> Result<ModelTurnOutcome, PromptError> {
-        match self.unhandled_invalid_tool_call {
-            UnhandledInvalidToolCall::Fail => {
-                self.resolve_invalid_tool_call(InvalidToolCallAction::fail())
+            ValidatedInvalidToolCallAction::Ignore => {
+                resolving.turn.items.remove(resolving.next_index);
+                self.state = RunState::ResolvingToolCalls(resolving);
+                self.advance_resolution()
             }
-            UnhandledInvalidToolCall::Ignore => self.ignore_invalid_tool_call(),
         }
-    }
-
-    /// Resolve the pending invalid tool call by ignoring it: the turn
-    /// proceeds as if the model had not made the call.
-    pub fn ignore_invalid_tool_call(&mut self) -> Result<ModelTurnOutcome, PromptError> {
-        let mut resolving = self.take_resolving(
-            "ignore_invalid_tool_call called without a pending invalid tool call",
-        )?;
-
-        if pending_invalid_call(&resolving).is_none() {
-            self.state = RunState::ResolvingToolCalls(resolving);
-            return Err(self.protocol_violation(
-                "ignore_invalid_tool_call called without a pending invalid tool call",
-            ));
-        }
-
-        resolving.turn.items.remove(resolving.next_index);
-        self.state = RunState::ResolvingToolCalls(resolving);
-        self.advance_resolution()
     }
 
     /// Apply one [`ToolAnswer`] for the pending [`AgentRunStep::CallTools`].
@@ -1564,18 +1541,21 @@ impl AgentRun {
         )
     }
 
-    /// Resolve an invalid tool call surfaced mid-stream.
-    ///
-    /// Uses buffered-turn recovery policy with rollback messages from the partial
-    /// turn. Retry and skip abandon the stream; repair changes only the name and
-    /// rejects malformed arguments. Errors without a pending model step.
+    /// Resolve an invalid tool call surfaced mid-stream. `None` applies
+    /// [`UnhandledInvalidToolCall`]; explicit actions always win. Retry and
+    /// skip abandon the stream; repair renames; ignore returns
+    /// [`StreamedResolution::Ignored`] for the assembler to drop the call.
     pub fn resolve_streamed_invalid_tool_call(
         &mut self,
         partial: &PartialStreamedTurn,
         invalid: &StreamedInvalidToolCall,
-        action: InvalidToolCallAction,
+        action: impl Into<Option<InvalidToolCallAction>>,
     ) -> Result<StreamedResolution, PromptError> {
         let recorded = self.pending_attempt("resolve_streamed_invalid_tool_call")?;
+        let action = self.resolve_action(action);
+        if matches!(action, InvalidToolCallAction::Ignore) {
+            return Ok(StreamedResolution::Ignored);
+        }
 
         // A streamed turn abandoned here never reaches `streamed_turn`, so
         // it pins like a buffered turn that is later retried.
@@ -1599,15 +1579,8 @@ impl AgentRun {
             ValidatedInvalidToolCallAction::Skip { reason } => {
                 self.abandon_streamed_turn(partial, invalid, reason, !recorded)
             }
+            ValidatedInvalidToolCallAction::Ignore => Ok(StreamedResolution::Ignored),
         }
-    }
-
-    /// Resolve a streamed call as ignored. The driver must apply the returned
-    /// resolution to the assembler so the call does not enter the turn.
-    /// Errors without a pending model step.
-    pub fn ignore_streamed_invalid_tool_call(&mut self) -> Result<StreamedResolution, PromptError> {
-        self.pending_attempt("ignore_streamed_invalid_tool_call")?;
-        Ok(StreamedResolution::Ignored)
     }
 
     /// Shared rollback for the streamed Retry and Skip resolutions: push the
@@ -1777,7 +1750,11 @@ fn malformed_answer(
             return Ok(UserContent::ToolResult(tool_call.answer(&skipped)));
         }
         Some(InvalidToolCallAction::Stop { reason }) => return Err(Ok(reason)),
-        Some(InvalidToolCallAction::Fail | InvalidToolCallAction::Repair { .. }) => {
+        Some(
+            InvalidToolCallAction::Fail
+            | InvalidToolCallAction::Repair { .. }
+            | InvalidToolCallAction::Ignore,
+        ) => {
             return Err(Err(ProviderError::Response(format!(
                 "tool `{name}` was called with arguments that are not a JSON object: {}",
                 policy::arguments_parse_error(raw)

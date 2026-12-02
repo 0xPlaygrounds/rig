@@ -34,17 +34,16 @@ use super::{
     completion::{PreparedCompletionRequest, build_prepared_completion_request},
     hook::{
         AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, HookStack,
-        InvalidToolCallAction, InvalidToolCallContext, ModelSelection, ModelSelectionAction,
-        ModelTurnAction, ModelTurnFinished, ObservationAction, OutcomeAction, ReasoningDelta,
-        RunSettled, RunStart, RunStartAction, SettledOutcome, StepEventKind, TextDelta,
-        ToolCallDelta,
+        InvalidToolCallContext, ModelSelection, ModelSelectionAction, ModelTurnAction,
+        ModelTurnFinished, ObservationAction, OutcomeAction, ReasoningDelta, RunSettled, RunStart,
+        RunStartAction, SettledOutcome, StepEventKind, TextDelta, ToolCallDelta,
     },
     runner::AgentRunner,
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
     AgentRun, AgentRunStep, ExecCall, MalformedCall, ModelTurn, ModelTurnOutcome, PendingToolCall,
-    ToolAnswer, UnhandledInvalidToolCall,
+    ToolAnswer,
     response::{CompletionCall, PromptResponse, finalize_output_tool_choice},
     streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
 };
@@ -1049,23 +1048,11 @@ impl TurnSource for StreamingTurnSource {
                             // No hook resolved it: the run's policy, as the
                             // unary surface applies it (`Ignore` drops the call
                             // and goes on; `Fail` fails the run).
-                            let resolved = match hook_action {
-                                Some(action) => {
-                                    run.resolve_streamed_invalid_tool_call(&partial, &invalid, action)
-                                }
-                                None => match run.unhandled_invalid_tool_call() {
-                                    UnhandledInvalidToolCall::Fail => run
-                                        .resolve_streamed_invalid_tool_call(
-                                            &partial,
-                                            &invalid,
-                                            InvalidToolCallAction::fail(),
-                                        ),
-                                    UnhandledInvalidToolCall::Ignore => {
-                                        run.ignore_streamed_invalid_tool_call()
-                                    }
-                                },
-                            };
-                            let resolution = resolved?;
+                            let resolution = run.resolve_streamed_invalid_tool_call(
+                                &partial,
+                                &invalid,
+                                hook_action,
+                            )?;
 
                             match resolution {
                                 StreamedResolution::Ignored => {
@@ -1413,11 +1400,7 @@ impl TurnSource for UnaryTurnSource {
                             .hooks
                             .on_invalid_tool_call(hook_ctx, &context)
                             .await;
-                        let resolution = match action {
-                            Some(action) => run.resolve_invalid_tool_call(action),
-                            None => run.resolve_unhandled_invalid_tool_call(),
-                        };
-                        outcome = resolution?;
+                        outcome = run.resolve_invalid_tool_call(action)?;
                     }
                     ModelTurnOutcome::TurnRetried => break,
                     ModelTurnOutcome::Continue {

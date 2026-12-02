@@ -3391,18 +3391,8 @@ async fn hand_drive(program: &Program, resume: Resume) {
                             } else {
                                 None
                             };
-                            let resolved = match (action, program.unhandled) {
-                                (Some(action), _) => run
-                                    .resolve_streamed_invalid_tool_call(&partial, &invalid, action),
-                                (None, Unhandled::Fail) => run.resolve_streamed_invalid_tool_call(
-                                    &partial,
-                                    &invalid,
-                                    InvalidToolCallAction::fail(),
-                                ),
-                                (None, Unhandled::Ignore) => {
-                                    run.ignore_streamed_invalid_tool_call()
-                                }
-                            };
+                            let resolved =
+                                run.resolve_streamed_invalid_tool_call(&partial, &invalid, action);
                             match resolved {
                                 Ok(resolution @ StreamedResolution::Repaired { .. })
                                 | Ok(resolution @ StreamedResolution::Ignored) => {
@@ -3517,10 +3507,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
                     } else {
                         None
                     };
-                    let resolved = match action {
-                        Some(action) => run.resolve_invalid_tool_call(action),
-                        None => run.resolve_unhandled_invalid_tool_call(),
-                    };
+                    let resolved = run.resolve_invalid_tool_call(action);
                     match resolved {
                         Ok(next) => outcome = next,
                         Err(error) => {
