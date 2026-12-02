@@ -264,12 +264,12 @@ impl Secrets {
     ) -> serde_json::Result<Option<T>> {
         let given = serde_json::to_value(data)?;
         let mut redacted = given.clone();
-        if !json(self, &mut redacted, media) {
+        if !json(self, &mut redacted, media, false) {
             return Ok(None);
         }
         // Again, for a secret a later string taught to show bare in an
         // earlier one.
-        json(self, &mut redacted, media);
+        json(self, &mut redacted, media, false);
         let reads = |json: &Value| rig_core::json_utils::from_value::<T>(json).is_ok();
         if !reads(&redacted) {
             let mut strings = Vec::new();
@@ -463,14 +463,17 @@ fn changed(before: &Value, after: &Value, at: String, out: &mut Vec<String>) {
     }
 }
 
-/// Every string in `value`, member names too, redacted as [`Secrets::text`]
-/// redacts it, and one that holds JSON, such as a call's arguments, as that
-/// JSON too, where an escape would hide a secret; whether any was. With
-/// `media`, for a typed value that holds files, a file's encoded bytes,
-/// such as an image's base64, are left whole: a key's shape or a known
-/// secret could match them by chance and break them.
-fn json(secrets: &Secrets, value: &mut Value, media: bool) -> bool {
-    each_string(value, media, &mut |text| json_text(secrets, text, media))
+/// Every string in `value` redacted as [`Secrets::text`] redacts it, and
+/// one that holds JSON, such as a call's arguments, as that JSON too, where
+/// an escape would hide a secret; whether any was. Member names are redacted
+/// in a data map only: all of `value` when `data`, else a [`DATA`] member's
+/// value. With `media`, for a typed value that holds files, a file's encoded
+/// bytes, such as an image's base64, are left whole: a key's shape or a
+/// known secret could match them by chance and break them.
+fn json(secrets: &Secrets, value: &mut Value, media: bool, data: bool) -> bool {
+    each_string(value, media, Some(data), &mut |text| {
+        json_text(secrets, text, media)
+    })
 }
 
 /// One string of [`json`]: as text, then as the JSON it holds; `None` when
@@ -486,7 +489,7 @@ fn json_text(secrets: &Secrets, text: &str, media: bool) -> Option<String> {
     let current = changed.as_deref().unwrap_or(text);
     if current.trim_start().starts_with(['{', '['])
         && let Ok(mut inner) = serde_json::from_str::<Value>(current)
-        && json(secrets, &mut inner, media)
+        && json(secrets, &mut inner, media, true)
     {
         changed = Some(inner.to_string());
     }
@@ -792,7 +795,7 @@ impl Intercept for AsSent {
                         Cow::Owned(revealed) => Some(revealed),
                         Cow::Borrowed(_) => None,
                     };
-                    let changed = each_string(&mut args, true, &mut reveal);
+                    let changed = each_string(&mut args, true, None, &mut reveal);
                     changed.then(|| EffectKind::ToolCall {
                         name: name.clone(),
                         args: args.to_string(),
@@ -819,20 +822,27 @@ impl Intercept for AsSent {
     }
 }
 
-/// Every string and member name in `value` that `change` gives a new text
-/// for, but with `media` a media source's base64, which [`json`] leaves
-/// whole; whether any. A name changed into one already there loses its
-/// value rather than keep its own.
+/// The members of a typed value's JSON that hold caller data: a custom
+/// payload or answer, a call's arguments, a JSON tool result.
+const DATA: [&str; 3] = ["payload", "arguments", "value"];
+
+/// Every string in `value` that `change` gives a new text for, but with
+/// `media` a media source's base64, which [`json`] leaves whole; whether
+/// any. With `keys` of `Some(true)`, a data map's, member names too, and
+/// with `Some(false)`, a typed value's, those under a [`DATA`] member; a
+/// name changed into one already there loses its value rather than keep
+/// its own.
 fn each_string(
     value: &mut Value,
     media: bool,
+    keys: Option<bool>,
     change: &mut impl FnMut(&str) -> Option<String>,
 ) -> bool {
     match value {
         Value::String(text) => change(text).map(|changed| *text = changed).is_some(),
-        Value::Array(items) => items
-            .iter_mut()
-            .fold(false, |any, item| each_string(item, media, change) | any),
+        Value::Array(items) => items.iter_mut().fold(false, |any, item| {
+            each_string(item, media, keys, change) | any
+        }),
         Value::Object(fields) => {
             // How a media source's base64 serializes.
             let encoded = media
@@ -844,9 +854,13 @@ fn each_string(
             let mut any = false;
             for (key, mut field) in std::mem::take(fields) {
                 if !(encoded && key == "value") {
-                    any |= each_string(&mut field, media, change);
+                    let data = keys.map(|data| data || DATA.contains(&key.as_str()));
+                    any |= each_string(&mut field, media, data, change);
                 }
-                let key = change(&key).inspect(|_| any = true).unwrap_or(key);
+                let key = match keys {
+                    Some(true) => change(&key).inspect(|_| any = true).unwrap_or(key),
+                    _ => key,
+                };
                 fields.entry(key).or_insert(field);
             }
             any
