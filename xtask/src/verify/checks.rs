@@ -96,15 +96,21 @@ const CORPUS_SCANS: &str = "package(rig-cassette) and test(/^cassette_(safety|us
 /// left out only when the plan selects `effect-corpus`, which runs them.
 pub(crate) fn queue_only(fixtures: bool, effect_corpus: bool) -> Vec<(&'static str, String)> {
     let mut out = vec![
-        ("history conformance", HISTORY_CONFORMANCE.to_owned()),
-        ("long-run replays", LONG_RUNS.to_owned()),
+        (
+            "history conformance (merge queue)",
+            HISTORY_CONFORMANCE.to_owned(),
+        ),
+        ("long-run replays (merge queue)", LONG_RUNS.to_owned()),
     ];
     if !fixtures {
-        out.push(("cassette corpus scans", CORPUS_SCANS.to_owned()));
+        out.push((
+            "cassette corpus scans (merge queue)",
+            CORPUS_SCANS.to_owned(),
+        ));
     }
     if effect_corpus {
         let cells = format!("{EFFECT_CELLS} or ({TEST_SUPPORT_CELLS})");
-        out.push(("effect-corpus cells", cells));
+        out.push(("effect-corpus cells (effect-corpus check)", cells));
     }
     out
 }

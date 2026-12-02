@@ -292,5 +292,5 @@ fn resolve(
 /// The line a PR's run prints to name the suites it leaves to the queue.
 fn queue_note(skip: &[(&str, String)]) -> String {
     let names: Vec<&str> = skip.iter().map(|(name, _)| *name).collect();
-    format!("tests: left to the merge queue: {}", names.join(", "))
+    format!("tests: run elsewhere: {}", names.join(", "))
 }

@@ -105,8 +105,9 @@ fn a_pr_test_run_leaves_the_heavy_suites_to_the_merge_queue() {
     assert_eq!(store, (core.replace(cells, ""), false));
     assert_eq!(
         queue_note(&checks::queue_only(false, true)),
-        "tests: left to the merge queue: history conformance, long-run replays, \
-         cassette corpus scans, effect-corpus cells"
+        "tests: run elsewhere: history conformance (merge queue), long-run replays \
+         (merge queue), cassette corpus scans (merge queue), effect-corpus cells \
+         (effect-corpus check)"
     );
 }
 
