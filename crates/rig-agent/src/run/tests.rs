@@ -1138,6 +1138,33 @@ fn serde_round_trip_keeps_the_previous_model() {
     );
 }
 
+/// The tools a run advertised survive a suspension with the turn they were
+/// advertised for.
+#[test]
+fn serde_round_trip_keeps_the_advertised_tools() -> anyhow::Result<()> {
+    let mut run = AgentRun::new("add things").max_turns(3);
+    let (_, _, turn) = expect_call_model(&mut run);
+    let definition = rig_core::completion::ToolDefinition {
+        name: rig_core::message::ToolName::new("add")?,
+        description: "Add".to_owned(),
+        parameters: json!({"type": "object"}),
+        annotations: Default::default(),
+    };
+    run.advertise_tools(turn, vec![Arc::new(definition)]);
+    let restored: AgentRun = serde_json::from_str(&serde_json::to_string(&run)?)?;
+    let advertised = restored.advertised_tools();
+    anyhow::ensure!(
+        advertised.is_some_and(|tools| tools.turn == turn
+            && tools
+                .definitions
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .eq(["add"])),
+        "{advertised:?}"
+    );
+    Ok(())
+}
+
 /// A reasoning-only turn the provider cut short fails the run
 /// *before* anything is committed — the reasoning is not history.
 #[test]
