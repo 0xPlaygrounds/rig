@@ -169,6 +169,8 @@ impl TryFrom<State> for Conversation {
     type Error = ApplyError;
 
     fn try_from(state: State) -> Result<Self, ApplyError> {
+        next_counter(state.next_id, 1, "next_id")?;
+        next_counter(state.next_aside, 1, "next_aside")?;
         if state.meta.len() != state.messages.len() {
             return Err(mismatch(format!(
                 "{} messages but {} ids",
@@ -546,10 +548,22 @@ pub enum ApplyError {
     /// The change does not match the conversation.
     #[error("{0}")]
     Mismatch(String),
+    /// An id counter (`next_id` or `next_aside`) has no remaining headroom.
+    #[error("id counter {0} is exhausted")]
+    Exhausted(&'static str),
 }
 
 fn mismatch(why: String) -> ApplyError {
     ApplyError::Mismatch(why)
+}
+
+fn next_counter(id: u64, n: u64, counter: &'static str) -> Result<u64, ApplyError> {
+    id.checked_add(n).ok_or(ApplyError::Exhausted(counter))
+}
+
+fn dropped<T: Default>(error: ApplyError) -> T {
+    tracing::error!(%error, "a conversation edit did not fit; dropped");
+    T::default()
 }
 
 /// The first characters of the agent id `id`, enough to tell agents apart.
@@ -769,7 +783,7 @@ impl Conversation {
     pub fn push(&mut self, entry: impl Into<Entry>) -> MessageId {
         let entry = entry.into();
         let by = entry.author.clone();
-        let mut ids = self.push_entries(vec![entry], by);
+        let mut ids = self.push_entries(vec![entry], by).unwrap_or_else(dropped);
         ids.pop().unwrap_or(MessageId(self.next_id))
     }
 
@@ -777,20 +791,26 @@ impl Conversation {
     /// change, as [`push`](Self::push) does.
     pub fn extend(&mut self, messages: impl IntoIterator<Item = impl Into<Arc<Message>>>) {
         let entries = messages.into_iter().map(Entry::new).collect();
-        self.push_entries(entries, None);
+        self.push_entries(entries, None).unwrap_or_else(dropped);
     }
 
-    fn push_entries(&mut self, entries: Vec<Entry>, by: Option<Author>) -> Vec<MessageId> {
+    fn push_entries(
+        &mut self,
+        entries: Vec<Entry>,
+        by: Option<Author>,
+    ) -> Result<Vec<MessageId>, ApplyError> {
         if entries.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let stop = (self.halted == Some(Halt::Stopped))
             .then(|| Entry::new(Message::user(STOPPED)).by(Author::rig()));
+        let count = (entries.len() + usize::from(stop.is_some())) as u64;
+        next_counter(self.next_id, count, "next_id")?;
         let mut next = self.next_id;
         let mut ids = Vec::with_capacity(entries.len());
         let mut fill = |mut entry: Entry| {
             let id = MessageId(next);
-            next = next.saturating_add(1);
+            next += 1;
             entry.id = Some(id);
             entry.made = None;
             (entry, id)
@@ -803,7 +823,7 @@ impl Conversation {
         });
         let entries = stop.into_iter().chain(entries).collect();
         self.record(Change::Push { entries }, by);
-        ids
+        Ok(ids)
     }
 
     /// Replaces entries in `range`, clamped to the conversation, with
@@ -821,6 +841,7 @@ impl Conversation {
         by: Author,
     ) -> Spliced {
         self.replace(range, with.into_iter().collect(), by, false)
+            .unwrap_or_else(dropped)
     }
 
     /// As [`splice`](Self::splice), and an entry of `with` whose id this
@@ -854,6 +875,7 @@ impl Conversation {
         by: Author,
     ) -> Spliced {
         self.replace(range, with.into_iter().collect(), by, true)
+            .unwrap_or_else(dropped)
     }
 
     /// Makes the conversation hold `entries`, as made by `by`: one
@@ -899,7 +921,7 @@ impl Conversation {
         mut with: Vec<Entry>,
         by: Author,
         restores: bool,
-    ) -> Spliced {
+    ) -> Result<Spliced, ApplyError> {
         let len = self.messages.len();
         let to = match range.end_bound() {
             Bound::Included(&end) => end.saturating_add(1),
@@ -914,7 +936,7 @@ impl Conversation {
         }
         .min(to);
         if from == to && with.is_empty() {
-            return Spliced::default();
+            return Ok(Spliced::default());
         }
         let replaced = self.meta.get(from..to).unwrap_or_default();
         let removed: Vec<MessageId> = replaced.iter().map(|meta| meta.id).collect();
@@ -942,7 +964,7 @@ impl Conversation {
             }
             entry.id = Some(MessageId(next));
             entry.made = None;
-            next = next.saturating_add(1);
+            next = next_counter(next, 1, "next_id")?;
         }
         let changed = with.iter().filter_map(|entry| entry.id).collect();
         let gone = removed.iter().filter(|id| !taken.contains(id)).copied();
@@ -958,7 +980,7 @@ impl Conversation {
             with,
         };
         self.record(change, Some(by));
-        spliced
+        Ok(spliced)
     }
 
     /// The ids of the entries outside `range`, gathered into `outside` the
@@ -1097,7 +1119,7 @@ impl Conversation {
             let aside = Some(aside);
             self.record(Change::Aside { id, aside }, by);
         } else {
-            self.place_aside(id, aside);
+            self.place_aside(id, aside).unwrap_or_else(dropped);
         }
         id
     }
@@ -1115,7 +1137,7 @@ impl Conversation {
             self.record(Change::Aside { id, aside }, by);
         } else {
             // The saved value loses it; the live one keeps it in its place.
-            self.place_aside(id, aside);
+            self.place_aside(id, aside).unwrap_or_else(dropped);
             if was_saved {
                 self.log(Change::Aside { id, aside: None }, None);
             }
@@ -1144,18 +1166,19 @@ impl Conversation {
             let aside = Some(aside);
             self.record(Change::Aside { id, aside }, Some(by.clone()));
         } else {
-            self.place_aside(id, aside);
+            self.place_aside(id, aside).unwrap_or_else(dropped);
         }
     }
 
     /// Puts `aside` as `id` without recording it: in place of the aside
     /// with that id, else last.
-    fn place_aside(&mut self, id: AsideId, aside: Aside) {
-        self.next_aside = self.next_aside.max(id.0.saturating_add(1));
+    fn place_aside(&mut self, id: AsideId, aside: Aside) -> Result<(), ApplyError> {
+        self.next_aside = self.next_aside.max(next_counter(id.0, 1, "next_aside")?);
         match self.asides.iter_mut().find(|(known, _)| *known == id) {
             Some((_, slot)) => *slot = aside,
             None => self.asides.push((id, aside)),
         }
+        Ok(())
     }
 
     // The record.
@@ -1275,7 +1298,7 @@ impl Conversation {
         let at = self.now();
         match self.change(&change, at) {
             Ok(()) => self.log_at(change, by, at),
-            Err(error) => tracing::error!(%error, "a conversation edit did not fit; dropped"),
+            Err(error) => dropped(error),
         }
     }
 
@@ -1354,7 +1377,7 @@ impl Conversation {
             Change::Aside {
                 id,
                 aside: Some(aside),
-            } => self.place_aside(*id, aside.clone()),
+            } => self.place_aside(*id, aside.clone())?,
             Change::Aside { id, aside: None } => {
                 let at = self.asides.iter().position(|(known, _)| known == id);
                 let at = at.ok_or_else(|| mismatch(format!("no aside {}", id.0)))?;
@@ -1392,7 +1415,7 @@ impl Conversation {
                 .id
                 .ok_or_else(|| mismatch("a recorded entry without an id".to_owned()))?;
             if id.0 >= next {
-                next = id.0.saturating_add(1);
+                next = next_counter(id.0, 1, "next_id")?;
                 continue;
             }
             let fits = reused.contains(&id)

@@ -649,3 +649,54 @@ fn checkpoint_serialization_keeps_unsaved_asides_while_normal_serde_filters_them
     assert_eq!(restored.conversation.lineage(), Lineage::DETACHED);
     assert!(restored.conversation.unsaved().is_empty());
 }
+
+#[test]
+fn exhausted_id_counters_are_refused_on_load_and_never_reused_by_allocators() {
+    for counter in ["next_id", "next_aside"] {
+        let mut value = serde_json::to_value(Conversation::new()).expect("serialize");
+        value[counter] = serde_json::json!(u64::MAX);
+        let error = serde_json::from_value::<Conversation>(value).expect_err("exhausted refused");
+        assert!(error.to_string().contains(counter), "{error}");
+    }
+    let rec = |change| ChangeRecord {
+        change,
+        by: None,
+        at: Some(1),
+    };
+
+    let mut conv = Conversation::new();
+    conv.next_id = u64::MAX;
+    assert_eq!(
+        conv.push_entries(vec![Entry::new(Message::user("one"))], None),
+        Err(ApplyError::Exhausted("next_id"))
+    );
+    conv.push(Message::user("one"));
+    conv.extend([Message::user("a"), Message::user("b")]);
+    conv.splice(.., [Entry::new(Message::user("s"))], Author::rig());
+    assert!(conv.messages().is_empty());
+    conv.next_id = u64::MAX - 1;
+    conv.extend([Message::user("a"), Message::user("b")]);
+    assert!(conv.messages().is_empty());
+    let mut entry = Entry::new(Message::user("x"));
+    entry.id = Some(MessageId(u64::MAX));
+    assert_eq!(
+        conv.apply(&rec(Change::Push {
+            entries: vec![entry]
+        })),
+        Err(ApplyError::Exhausted("next_id"))
+    );
+
+    let mut conv = Conversation::new();
+    conv.next_aside = u64::MAX;
+    let saved = Aside::new("b", Author::rig(), serde_json::json!(2));
+    conv.add_aside(Aside::new("a", Author::rig(), serde_json::json!(1)).unsaved());
+    conv.add_aside(saved.clone());
+    assert!(conv.asides().next().is_none());
+    assert_eq!(
+        conv.apply(&rec(Change::Aside {
+            id: AsideId(u64::MAX),
+            aside: Some(saved)
+        })),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
+}

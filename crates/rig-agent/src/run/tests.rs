@@ -166,6 +166,34 @@ fn missing_run_start_or_unknown_history_key_is_refused() {
     assert!(error.to_string().contains("unknown_key"), "{error}");
 }
 
+#[test]
+fn exhausted_conversation_id_counters_are_refused_on_load() {
+    let run = AgentRun::new("go");
+    for counter in ["next_id", "next_aside"] {
+        let mut value = serde_json::to_value(&run).expect("serialize");
+        value["history"]["conversation"][counter] = json!(u64::MAX);
+        let error = match serde_json::from_value::<AgentRun>(value) {
+            Err(error) => error,
+            Ok(mut run) if counter == "next_id" => {
+                expect_call_model(&mut run);
+                let _ = run
+                    .model_response(text_turn("ok"))
+                    .and_then(|_| run.next_step());
+                panic!("admitted {counter}=MAX");
+            }
+            Ok(mut run) => {
+                run.add_aside(entry("a", json!(1)).unsaved());
+                run.add_aside(entry("b", json!(2)).unsaved());
+                panic!(
+                    "admitted {counter}=MAX (asides={})",
+                    run.conversation().asides().count()
+                );
+            }
+        };
+        assert!(error.to_string().contains(counter), "{error}");
+    }
+}
+
 /// The step and outcome types round-trip: a host caching an in-flight
 /// step in serializable state (a saved world) can restore it.
 #[test]
