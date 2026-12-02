@@ -1,9 +1,11 @@
 # Rig examples
 
-Each example is its own package. Run most with:
+Each example is its own package, but the agent demos are binaries of the
+`agent` package. Run most with:
 
 ```sh
 cargo run -p <example-name>
+cargo run -p agent --bin <agent-demo>
 ```
 
 Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`,

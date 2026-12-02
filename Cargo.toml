@@ -233,6 +233,7 @@ rig-reqwest = { path = "crates/rig-reqwest", version = "0.47.1" }
 rig-rmcp = { path = "crates/rig-rmcp", version = "0.47.1" }
 rig-core = { path = "crates/rig-core", version = "0.47.1" }
 rig-cassette = { path = "crates/rig-cassette", version = "0.47.1", default-features = false }
+rig-harness-protocol = { path = "crates/rig-harness-protocol", version = "0.47.1" }
 anyhow = "1"
 arrow-array = "58"
 # 58.2: decodes `FixedSizeList` columns, which rig-lancedb inserts embeddings through.
