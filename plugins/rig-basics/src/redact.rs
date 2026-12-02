@@ -1172,9 +1172,10 @@ fn seal_field<T: Serialize + DeserializeOwned>(
     match secrets.redaction(field, media) {
         Ok(None) => {}
         Ok(Some(redacted)) => *field = redacted,
-        Err(error) => {
+        // The error is not shown: it may quote the input.
+        Err(_) => {
             let what = std::any::type_name::<T>();
-            warn!("a record's {what} is withheld: redacted, it does not read back ({error})");
+            warn!("a record's {what} is withheld: redacted, it does not read back");
             *field = withheld(field);
         }
     }
