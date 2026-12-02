@@ -33,6 +33,7 @@ pub use spec::RunSpec;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use serde::de::{self, DeserializeSeed as Seed, IgnoredAny, MapAccess, SeqAccess, Visitor, value};
 use serde::{Deserialize, Serialize};
 
 use rig_core::completion::{CompletionResponse, FinishReason, ToolDefinition};
@@ -370,18 +371,51 @@ struct RunBody {
 }
 
 impl<'de> Deserialize<'de> for AgentRun {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use rig_core::json_utils::from_value;
-        if !deserializer.is_human_readable() {
-            return RunBody::deserialize(deserializer).map(Self);
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_struct("AgentRun", &[""; 19], FormatMap((), false))
+    }
+}
+
+struct FormatMap<A>(A, bool);
+impl<'de> Visitor<'de> for FormatMap<()> {
+    type Value = AgentRun;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("struct AgentRun")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<AgentRun, A::Error> {
+        RunBody::deserialize(value::SeqAccessDeserializer::new(seq)).map(AgentRun)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<AgentRun, A::Error> {
+        RunBody::deserialize(value::MapAccessDeserializer::new(FormatMap(map, false))).map(AgentRun)
+    }
+}
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for FormatMap<A> {
+    type Error = A::Error;
+    fn next_key_seed<K: Seed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, A::Error> {
+        let Some(key) = self.0.next_key::<String>()? else {
+            return Ok(None);
+        };
+        let err = match seed.deserialize(value::StrDeserializer::<A::Error>::new(&key)) {
+            Ok(field) => {
+                self.1 |= key == "format";
+                return Ok(Some(field));
+            }
+            Err(err) => err,
+        };
+        self.0.next_value::<IgnoredAny>()?;
+        while let Some(rest) = self.0.next_key::<String>()? {
+            if rest != "format" {
+                self.0.next_value::<IgnoredAny>()?;
+            } else if std::mem::replace(&mut self.1, true) {
+                return Err(de::Error::duplicate_field("format"));
+            } else {
+                run_format(value::U32Deserializer::new(self.0.next_value()?))?;
+            }
         }
-        let value = serde_json::Value::deserialize(deserializer)?;
-        if let Some(format) = value.get("format") {
-            run_format(format).map_err(serde::de::Error::custom)?;
-        }
-        from_value(&value)
-            .map(Self)
-            .map_err(serde::de::Error::custom)
+        Err(err)
+    }
+    fn next_value_seed<V: Seed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        self.0.next_value_seed(seed)
     }
 }
 
@@ -391,10 +425,10 @@ pub const RUN_FORMAT: u32 = 8;
 /// Deserialize the envelope's `format`, refusing any other than
 /// [`RUN_FORMAT`] by name so a run persisted by another rig is never loaded
 /// with defaults filled in.
-fn run_format<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+fn run_format<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     match u32::deserialize(deserializer)? {
         RUN_FORMAT => Ok(RUN_FORMAT),
-        format => Err(serde::de::Error::custom(format!(
+        format => Err(de::Error::custom(format!(
             "resume refused: the run is format {format}, this rig reads format {RUN_FORMAT}"
         ))),
     }
@@ -485,9 +519,9 @@ impl AgentRun {
 
     fn commit(&mut self, messages: impl IntoIterator<Item = Message>) -> Result<(), PromptError> {
         let res = self.0.history.conversation.try_extend(messages);
-        res.map_err(|error| {
+        res.map_err(|err| {
             self.0.state = RunState::Failed;
-            self.cancel_error(error.to_string())
+            self.cancel_error(err.to_string())
         })
     }
 
@@ -1342,10 +1376,7 @@ impl AgentRun {
                     resolving.original_position(),
                     &feedback,
                 );
-                let reply = assistant_message(
-                    resolving.turn.head.clone(),
-                    resolving.original_choice.clone(),
-                );
+                let reply = assistant_message(resolving.turn.head, resolving.original_choice);
                 self.commit(reply.into_iter().chain([Message::User { content }]))?;
                 self.0.state = RunState::READY;
                 Ok(ModelTurnOutcome::TurnRetried)

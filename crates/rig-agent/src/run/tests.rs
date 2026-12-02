@@ -1665,7 +1665,8 @@ fn an_older_format_run_is_refused_by_name() {
 }
 
 /// Genuine format-7 `AgentRun::new("go")` from `8f836c815`, keys sorted so
-/// `chat_history` and `entries` precede `format`.
+/// `chat_history` and `entries` precede `format`: refused by name in both JSON
+/// and binary self-describing maps (MessagePack), while format 8 round-trips.
 #[test]
 fn genuine_format_7_checkpoint_with_sorted_keys_is_refused_by_format() {
     const V7: &str = concat!(
@@ -1677,12 +1678,42 @@ fn genuine_format_7_checkpoint_with_sorted_keys_is_refused_by_format() {
         r#""output_tool_name":null,"previous_model":null,"state":{"PreparingRequest":"#,
         r#"{"rollback_owed":false}},"turn_tools":null,"unhandled_invalid_tool_call":"fail","usage":{}}"#,
     );
-    let err = serde_json::from_str::<AgentRun>(V7).expect_err("v7 refused");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("the run is format 7, this rig reads format 8"),
-        "{msg}"
-    );
+    let assert_v7 = |err: &dyn std::fmt::Display| {
+        assert!(
+            err.to_string()
+                .contains("the run is format 7, this rig reads format 8"),
+            "{err}"
+        );
+    };
+    assert_v7(&serde_json::from_str::<AgentRun>(V7).expect_err("v7 JSON refused"));
+    // Same v7 map encoded as named MessagePack (non-human-readable, chat_history first).
+    let v7_map: serde_json::Value = serde_json::from_str(V7).expect("parse v7");
+    let msgpack = rmp_serde::to_vec_named(&v7_map).expect("encode msgpack map");
+    assert_v7(&rmp_serde::from_slice::<AgentRun>(&msgpack).expect_err("v7 msgpack refused"));
+    // Format-8 round-trips in named MessagePack; positional v7 is refused by name.
+    let run = AgentRun::new("go");
+    let named = rmp_serde::to_vec_named(&run).expect("named");
+    let restored: AgentRun = rmp_serde::from_slice(&named).expect("v8 msgpack loads");
+    assert_eq!(restored.initial_prompt(), run.initial_prompt());
+    let pos_v7 = rmp_serde::to_vec(&(7u32,)).expect("positional v7");
+    assert_v7(&rmp_serde::from_slice::<AgentRun>(&pos_v7).expect_err("positional v7 refused"));
+}
+
+#[test]
+fn duplicate_json_fields_are_refused() {
+    const DUP: &str = "duplicate field";
+    let raw = serde_json::to_string(&AgentRun::new("go")).expect("serialize");
+    for (pat, rep, expect) in [
+        (r#""format":8"#, r#""format":7,"format":8"#, "format 7"),
+        ("{", r#"{"format":7,"#, "format 7"),
+        (r#""format":8"#, r#""format":8,"format":8"#, DUP),
+        (r#""max_turns":1"#, r#""max_turns":1,"max_turns":2"#, DUP),
+    ] {
+        let dup = raw.replacen(pat, rep, 1);
+        assert_ne!(dup, raw);
+        let err = serde_json::from_str::<AgentRun>(&dup).expect_err("duplicate refused");
+        assert!(err.to_string().contains(expect), "{err}");
+    }
 }
 
 /// Transcript well-formedness has one meaning: whatever a run commits to
