@@ -597,3 +597,40 @@ fn layers_name_themselves_and_delegate_the_key_and_the_check() -> anyhow::Result
     );
     Ok(())
 }
+
+/// A layer's verdicts are data: each one serializes under its tag and reads
+/// back as the same verdict.
+#[test]
+fn layer_verdicts_serialize_and_read_back() -> anyhow::Result<()> {
+    let befores = [
+        BeforeServe::Proceed,
+        BeforeServe::Patch(custom(json!({"x": 1}))),
+        BeforeServe::deny("no"),
+    ];
+    for before in befores {
+        let value = serde_json::to_value(&before)?;
+        anyhow::ensure!(value.get("decision").is_some(), "{value}");
+        let back: BeforeServe = serde_json::from_value(value.clone())?;
+        anyhow::ensure!(serde_json::to_value(&back)? == value, "{back:?}");
+    }
+    let afters = [
+        AfterServe::Keep,
+        AfterServe::Replace(Ok(Answered::Custom {
+            payload: json!("rewritten"),
+        })),
+        AfterServe::Replace(Err(ErrorReport::new(ErrorKind::Denied, "no"))),
+    ];
+    for after in afters {
+        let value = serde_json::to_value(&after)?;
+        anyhow::ensure!(value.get("verdict").is_some(), "{value}");
+        let back: AfterServe = serde_json::from_value(value.clone())?;
+        anyhow::ensure!(serde_json::to_value(&back)? == value, "{back:?}");
+    }
+    let denied =
+        serde_json::from_value::<BeforeServe>(serde_json::to_value(BeforeServe::deny("no"))?)?;
+    anyhow::ensure!(
+        matches!(&denied, BeforeServe::Deny(report) if report.kind == ErrorKind::Denied && report.message == "no"),
+        "{denied:?}"
+    );
+    Ok(())
+}
