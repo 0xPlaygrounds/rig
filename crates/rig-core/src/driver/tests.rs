@@ -1284,3 +1284,50 @@ async fn a_stalled_or_rejected_stream_keeps_its_document_so_far() -> anyhow::Res
     }
     Ok(())
 }
+
+/// An embedding reply pairs its vectors with the inputs in order; a reply
+/// with another vector count, or a width the caller did not declare, is an
+/// error.
+#[tokio::test]
+async fn embeddings_pair_inputs_in_order_and_check_count_and_width() -> anyhow::Result<()> {
+    let two = r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1,0.1]},{"object":"embedding","index":1,"embedding":[0.2,0.2]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#;
+    let texts = || vec!["first".to_owned(), "second".to_owned()];
+    let response = embedding_model([MockHttpResponse::success(two)])
+        .call(texts())
+        .await?;
+    let pairs: Vec<_> = response
+        .embeddings
+        .iter()
+        .map(|embedding| (embedding.document.as_str(), embedding.vec.first().copied()))
+        .collect();
+    anyhow::ensure!(
+        pairs == [("first", Some(0.1)), ("second", Some(0.2))],
+        "{pairs:?}"
+    );
+
+    let short = embedding_model([MockHttpResponse::success(EMBEDDING_REPLY)])
+        .call(texts())
+        .await;
+    anyhow::ensure!(short.is_err(), "one vector for two texts: {short:?}");
+
+    let wire = crate::providers::openai::wire::OpenAIConfig::new("sk-test")
+        .embedding("text-embedding-3-small", Some(3));
+    let wide = Model::new(
+        wire,
+        SequencedHttpClient::new([MockHttpResponse::success(two)]),
+    )
+    .call(texts())
+    .await;
+    anyhow::ensure!(
+        matches!(
+            wide,
+            Err(ProviderError::MismatchedDimensions {
+                requested: 3,
+                returned: 2,
+                ..
+            })
+        ),
+        "{wide:?}"
+    );
+    Ok(())
+}
