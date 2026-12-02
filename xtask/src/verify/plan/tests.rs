@@ -376,6 +376,7 @@ fn workspace_dependency_edits_change_only_inheritors() {
             "candle-core = { version = '0.11', features = ['cuda'] }",
         ),
         ("", "candle-core = '0.11'"),
+        ("candle-core = '0.11'", ""),
     ] {
         let (plan, why) = root_manifest(
             &format!("[workspace.dependencies]\n{base}"),
