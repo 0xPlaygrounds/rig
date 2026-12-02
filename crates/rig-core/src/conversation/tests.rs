@@ -651,6 +651,21 @@ fn checkpoint_serialization_keeps_unsaved_asides_while_normal_serde_filters_them
 }
 
 #[test]
+fn a_saved_id_at_or_past_its_counter_is_refused_on_load() {
+    let mut conv = Conversation::new();
+    conv.push(Message::user("one"));
+    conv.add_aside(Aside::new("note", Author::rig(), serde_json::json!(1)));
+    let saved = serde_json::to_value(&conv).expect("serialize");
+    for (field, id) in [("next_id", 0), ("next_aside", 0)] {
+        let mut v = saved.clone();
+        v[field] = serde_json::json!(id);
+        let err =
+            serde_json::from_value::<Conversation>(v).expect_err("an id equal to its counter");
+        assert!(err.to_string().contains("reused"), "{field}: {err}");
+    }
+}
+
+#[test]
 fn counter_boundaries_leave_reloadable_state_and_refuse_overflow() {
     let load = |field, val| -> Conversation {
         let mut v = serde_json::to_value(Conversation::new()).expect("serialize");
