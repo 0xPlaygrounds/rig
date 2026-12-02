@@ -5961,3 +5961,69 @@ async fn hooks_see_a_resumed_runs_asides_and_the_ones_they_add() -> anyhow::Resu
     anyhow::ensure!(seen == [1, 2], "{seen:?}");
     Ok(())
 }
+
+/// Offers only `add`, records each invalid call's tool and reason and the
+/// tools dispatched, and skips the invalid calls.
+#[derive(Clone, Default)]
+struct OnlyAdd {
+    invalid: Arc<Mutex<Vec<(String, crate::agent::InvalidToolCallReason)>>>,
+    dispatched: Arc<Mutex<Vec<String>>>,
+}
+
+impl AgentHook for OnlyAdd {
+    async fn on_completion_call(
+        &self,
+        _: &HookContext,
+        _: CompletionCallEvent<'_>,
+    ) -> CompletionCallAction {
+        CompletionCallAction::patch(RequestPatch::new().active_tools(["add"]))
+    }
+
+    async fn on_invalid_tool_call(
+        &self,
+        _: &HookContext,
+        event: &InvalidToolCallContext,
+    ) -> Option<InvalidToolCallAction> {
+        if let Ok(mut invalid) = self.invalid.lock() {
+            invalid.push((event.tool_name.clone(), event.reason.clone()));
+        }
+        Some(InvalidToolCallAction::skip("not offered"))
+    }
+
+    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        if let (Some(name), Ok(mut dispatched)) = (event.tool_name(), self.dispatched.lock()) {
+            dispatched.push(name.to_owned());
+        }
+        DispatchAction::proceed()
+    }
+}
+
+/// A registered tool the turn does not offer is not the agent's to call: a
+/// call to it is an invalid call to an unknown tool, and it never runs.
+#[tokio::test]
+async fn a_call_to_a_registered_tool_the_turn_does_not_offer_is_invalid() -> anyhow::Result<()> {
+    let hook = OnlyAdd::default();
+    AgentBuilder::new(MockCompletionModel::from_turns([
+        MockTurn::tool_call("tc1", "subtract", json!({"x": 2, "y": 3})),
+        MockTurn::text("done"),
+    ]))
+    .tool(MockAddTool)
+    .tool(MockSubtractTool)
+    .add_hook(hook.clone())
+    .build()
+    .prompt("go")
+    .max_turns(3)
+    .run()
+    .await?;
+    let invalid = hook.invalid.lock().map(|invalid| invalid.clone());
+    anyhow::ensure!(
+        matches!(invalid.as_deref(), Ok([(name, crate::agent::InvalidToolCallReason::UnknownTool)]) if name == "subtract"),
+        "{invalid:?}"
+    );
+    let dispatched = hook.dispatched.lock().map(|names| names.clone());
+    anyhow::ensure!(
+        dispatched.as_ref().is_ok_and(Vec::is_empty),
+        "{dispatched:?}"
+    );
+    Ok(())
+}
