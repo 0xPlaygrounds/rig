@@ -54,7 +54,7 @@ impl SessionLink {
 
 /// Where a step of [`SessionPlan`] stands.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "snake_case")]
 pub enum PlanStatus {
     /// Not started yet.
     #[default]
@@ -131,7 +131,10 @@ pub struct ExternalSession {
 /// the systems that flush final session updates, links and close requests to
 /// an external session on exit.
 ///
-/// Plugins publishing links or plan updates on `AppExit` should run
-/// `.before(SessionCloseSystems)`.
+/// An active external-session front (such as `rig-linear`) configures this set
+/// in `Last` after `StopTurnsOnExit` (records are sealed when published, so no
+/// redaction pass needs ordering); when no front is active, the set stays empty and ordering
+/// `.before(SessionCloseSystems)` is a no-op. The order holds only for writers
+/// that name this set.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionCloseSystems;

@@ -655,9 +655,8 @@ fn start(
     if !matches!(config.target, Target::Issue(_)) {
         linear.plan = Plan::new(Vec::new());
         config.plan = None;
-    } else if let Some(plan) = plan
-        && let Ok(value) = serde_json::to_value(&plan.0)
-    {
+    } else if let Some(plan) = plan {
+        let value = plan::external_json(&plan.0);
         linear.external_plan = true;
         linear.last_external_plan = Some(plan.0.clone());
         config.plan = (!plan.0.is_empty()).then_some(value);
@@ -679,11 +678,9 @@ fn sync_plan(plan: Option<Res<SessionPlan>>, mut linear: ResMut<Linear>) {
     if linear.last_external_plan.as_deref() == Some(plan.0.as_slice()) {
         return;
     }
-    if let Ok(value) = serde_json::to_value(&plan.0) {
-        linear.external_plan = true;
-        linear.last_external_plan = Some(plan.0.clone());
-        linear.queue(Job::Plan(value));
-    }
+    linear.external_plan = true;
+    linear.last_external_plan = Some(plan.0.clone());
+    linear.queue(Job::Plan(plan::external_json(&plan.0)));
 }
 
 /// Keeps the plugin's prompt section scoped to the main agent and aligned

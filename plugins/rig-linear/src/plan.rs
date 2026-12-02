@@ -2,6 +2,7 @@
 //! along as the agent reads its skill or runs its command, and closed as
 //! the run ends.
 
+use rig_basics::external_session::{PlanItem, PlanStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -150,4 +151,23 @@ impl Plan {
         }
         self.steps != before
     }
+}
+
+/// Formats [`SessionPlan`](rig_basics::external_session::SessionPlan) steps as
+/// `agentSessionUpdate` takes them on Linear's wire.
+pub(crate) fn external_json(items: &[PlanItem]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                let status = match item.status {
+                    PlanStatus::Pending => Status::Pending,
+                    PlanStatus::InProgress => Status::InProgress,
+                    PlanStatus::Completed => Status::Completed,
+                    PlanStatus::Canceled => Status::Canceled,
+                };
+                json!({ "content": item.content, "status": status })
+            })
+            .collect(),
+    )
 }
