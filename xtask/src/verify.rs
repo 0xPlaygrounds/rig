@@ -130,13 +130,22 @@ impl Options {
 
 pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
     let opts = Options::parse(args)?;
-    let metadata: Value = serde_json::from_str(&output(
+    let all = checks::all();
+    let metadata = output(
         root,
         "cargo",
         &["metadata", "--locked", "--no-deps", "--format-version", "1"],
-    )?)?;
+    );
+    // Cargo can reject an edited manifest before the planner can compare it.
+    if opts.mode == Mode::Plan
+        && let Err(error) = &metadata
+        && selection::changes(root, &opts)?.1.contains("Cargo.toml")
+    {
+        eprintln!("Cargo.toml: cargo metadata failed: {error}; every check in full");
+        return print_plan(&plan::full(&all), opts.full);
+    }
+    let metadata: Value = serde_json::from_str(&metadata?)?;
     let graph = graph::Graph::from_metadata(&metadata)?;
-    let all = checks::all();
     let (selected, keep_going) = match &opts.mode {
         Mode::Plan => {
             let (plan, why) = if opts.full {
@@ -147,15 +156,7 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
             for line in why {
                 eprintln!("{line}");
             }
-            let mut jobs: Vec<&str> = plan.keys().map(|id| checks::job(id)).collect();
-            if !opts.full {
-                jobs.push("release-docs");
-            }
-            jobs.sort_unstable();
-            jobs.dedup();
-            println!("plan={}", plan::encode(&plan));
-            println!("jobs={}", serde_json::to_string(&jobs)?);
-            return Ok(());
+            return print_plan(&plan, opts.full);
         }
         Mode::Job(job) => {
             let text = std::env::var("RIG_CI_PLAN")
@@ -199,6 +200,18 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
     execute::run(root, &metadata, &selected, keep_going)
 }
 
+fn print_plan(plan: &plan::Plan, full: bool) -> Result<()> {
+    let mut jobs: Vec<&str> = plan.keys().map(|id| checks::job(id)).collect();
+    if !full {
+        jobs.push("release-docs");
+    }
+    jobs.sort_unstable();
+    jobs.dedup();
+    println!("plan={}", plan::encode(plan));
+    println!("jobs={}", serde_json::to_string(&jobs)?);
+    Ok(())
+}
+
 /// The plan for the diff against `--base`.
 fn diff_plan(
     root: &Path,
@@ -208,11 +221,11 @@ fn diff_plan(
 ) -> Result<(plan::Plan, Vec<String>)> {
     let (revision, paths) = selection::changes(root, opts)?;
     let files: Vec<String> = execute::tracked_inputs(root)?;
-    plan::plan(root, graph, all, &files, &paths, || {
-        let base = output(root, "git", &["show", &format!("{revision}:Cargo.lock")])
-            .map_err(|_| invalid("cannot read base lockfile"))?;
-        let current = std::fs::read_to_string(root.join("Cargo.lock"))
-            .map_err(|error| invalid(format!("cannot read working tree lockfile: {error}")))?;
+    plan::plan(root, graph, all, &files, &paths, |path| {
+        let base = output(root, "git", &["show", &format!("{revision}:{path}")])
+            .map_err(|_| invalid(format!("cannot read base {path}")))?;
+        let current = std::fs::read_to_string(root.join(path))
+            .map_err(|error| invalid(format!("cannot read working tree {path}: {error}")))?;
         Ok((base, current))
     })
 }

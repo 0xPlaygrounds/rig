@@ -88,7 +88,14 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   facade owns only `src/`, `tests/`, `benches/` and `README.md` at the root.
   A path in no package, or a shared input, runs every check in full. Markdown
   files at the root (but README.md), `docs/` and `prompts/` run only the tree
-  guards.
+  guards. Workspace packages under `test-support/` follow normal ownership;
+  the standalone arbitrary-precision fixture selects its compile guard.
+- The root `Cargo.toml` is compared with its merge-base version. Edits to
+  workspace dependency entries select the members that inherit them; edits
+  to facade-owned tables select the facade. Both select dependency floors
+  and compile guards. Whitespace and comments alone do not select packages.
+  Other changes, including release versions and workspace-wide settings,
+  or a failed manifest comparison run the full plan.
 - A `Cargo.lock` change selects dependency floors and treats changed workspace
   entries and workspace users of changed external entries as changed packages.
   To find users, the plan walks both lockfiles by package name and deliberately

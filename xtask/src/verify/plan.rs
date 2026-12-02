@@ -5,9 +5,10 @@
 //! ([`Graph::observing`]), each with only the features that do; a package
 //! whose tests read a changed file outside it runs its own tests. Every other
 //! check runs when a package it builds compiles a changed one. A shared input
-//! (workspace manifest, toolchain, Cargo or nextest configuration,
-//! xtask, CI, test support, scripts) or a path no rule knows runs every check
-//! in full.
+//! (toolchain, Cargo or nextest configuration, xtask, CI, scripts) or a path
+//! no rule knows runs every check in full. The root manifest is compared by
+//! table; test-support members use normal ownership, and the standalone
+//! arbitrary-precision fixture selects its compile guard.
 use super::{
     Result,
     checks::Check,
@@ -15,6 +16,7 @@ use super::{
     invalid,
 };
 mod lockfile;
+mod manifest;
 #[cfg(test)]
 mod tests;
 
@@ -62,23 +64,10 @@ pub(crate) const STORES: [&str; 13] = [
 
 /// Inputs every check reads; a change to one runs the full plan.
 fn shared(path: &str) -> bool {
-    [
-        "Cargo.toml",
-        "rust-toolchain.toml",
-        "clippy.toml",
-        "rustfmt.toml",
-    ]
-    .contains(&path)
-        || [
-            ".cargo/",
-            ".config/",
-            ".github/",
-            "xtask/",
-            "test-support/",
-            "scripts/",
-        ]
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+    ["rust-toolchain.toml", "clippy.toml", "rustfmt.toml"].contains(&path)
+        || [".cargo/", ".config/", ".github/", "xtask/", "scripts/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
 }
 
 /// Repository paths no build or test reads: guards check them, nothing else.
@@ -205,7 +194,7 @@ pub(crate) fn plan(
     all: &[Check],
     files: &[String],
     paths: &BTreeSet<String>,
-    lockfiles: impl FnOnce() -> Result<(String, String)>,
+    read_pair: impl Fn(&str) -> Result<(String, String)>,
 ) -> Result<(Plan, Vec<String>)> {
     let mut why = Vec::new();
     if let Some(path) = paths.iter().find(|p| shared(p)) {
@@ -218,15 +207,27 @@ pub(crate) fn plan(
     let mut manifests = false;
     let lock_changed = paths.contains("Cargo.lock");
     if lock_changed
-        && let Err(error) = lockfiles().and_then(|(base, current)| {
+        && let Err(error) = read_pair("Cargo.lock").and_then(|(base, current)| {
             lockfile::changes(graph, &base, &current, &mut changed, &mut why)
         })
     {
         why.push(format!("Cargo.lock: {error}; every check in full"));
         return Ok((full(all), why));
     }
+    if paths.contains("Cargo.toml") {
+        match read_pair("Cargo.toml").and_then(|(base, current)| {
+            manifest::changes(graph, root, &base, &current, &mut changed)
+        }) {
+            Ok(edited) => manifests = edited,
+            Err(error) => {
+                why.push(format!("Cargo.toml: {error}; every check in full"));
+                return Ok((full(all), why));
+            }
+        }
+    }
+    let mut fixture = false;
     for path in paths {
-        if path == "Cargo.lock" || inert(path) {
+        if matches!(path.as_str(), "Cargo.lock" | "Cargo.toml") || inert(path) {
             continue;
         }
         for read in reads.iter().filter(|r| path.starts_with(r.prefix.as_str())) {
@@ -244,6 +245,10 @@ pub(crate) fn plan(
                 || facade_path(path)
         });
         let Some(owner) = owner else {
+            if path.starts_with("test-support/rig-arbitrary-precision/") {
+                fixture = true;
+                continue;
+            }
             why.push(format!("{path} belongs to no package: every check in full"));
             return Ok((full(all), why));
         };
@@ -284,7 +289,10 @@ pub(crate) fn plan(
             }
             continue;
         }
-        if (manifests && manifest_check(id)) || (lock_changed && id == "dependency-floors") {
+        if (manifests && manifest_check(id))
+            || (lock_changed && id == "dependency-floors")
+            || (fixture && id == "guard-arbitrary-precision")
+        {
             out.insert(id.to_owned(), Scope::Full);
             continue;
         }

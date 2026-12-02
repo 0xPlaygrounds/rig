@@ -11,6 +11,13 @@ fn root() -> PathBuf {
 
 /// The plan for `paths` over this checkout.
 fn planned(paths: &[&str]) -> Plan {
+    planned_with(paths, |_| Err(invalid("unexpected comparison"))).0
+}
+
+fn planned_with(
+    paths: &[&str],
+    read_pair: impl Fn(&str) -> Result<(String, String)>,
+) -> (Plan, Vec<String>) {
     let root = root();
     let metadata: serde_json::Value = serde_json::from_str(
         &output(
@@ -28,11 +35,7 @@ fn planned(paths: &[&str]) -> Plan {
         .map(str::to_owned)
         .collect();
     let paths = paths.iter().map(|p| (*p).to_owned()).collect();
-    plan(&root, &graph, &checks::all(), &files, &paths, || {
-        Err(invalid("unexpected lockfile read"))
-    })
-    .unwrap()
-    .0
+    plan(&root, &graph, &checks::all(), &files, &paths, read_pair).unwrap()
 }
 
 fn packages<'a>(plan: &'a Plan, id: &str) -> &'a BTreeMap<String, Features> {
@@ -81,7 +84,7 @@ fn a_shared_input_or_a_path_in_no_package_runs_everything() {
         ".github/workflows/ci.yaml",
         ".config/nextest.toml",
         "xtask/src/main.rs",
-        "test-support/rig-test-support/src/lib.rs",
+        "test-support/unowned.txt",
         "LICENSE",
     ] {
         assert_eq!(planned(&[path]), full, "{path}");
@@ -243,7 +246,10 @@ fn lock_plan(lockfiles: Result<(String, String)>) -> (Plan, Vec<String>) {
         &checks::all(),
         &[],
         &BTreeSet::from(["Cargo.lock".into()]),
-        || lockfiles,
+        |_| match &lockfiles {
+            Ok(pair) => Ok(pair.clone()),
+            Err(error) => Err(invalid(error.to_string())),
+        },
     );
     let Ok(result) = result else {
         panic!("could not plan lockfile change")
@@ -353,4 +359,87 @@ fn an_unusable_lockfile_comparison_runs_every_check_in_full() {
             "{reason}: {why:?}"
         );
     }
+}
+
+fn root_manifest(base: &str, current: &str) -> (Plan, Vec<String>) {
+    planned_with(&["Cargo.toml"], |_| {
+        Ok((base.to_owned(), current.to_owned()))
+    })
+}
+
+#[test]
+fn workspace_dependency_edits_change_only_inheritors() {
+    let (plan, why) = root_manifest(
+        "[workspace.dependencies]\ncandle-core = '0.11'",
+        "[workspace.dependencies]\ncandle-core = '0.11.1'",
+    );
+    assert!(
+        why.iter()
+            .any(|line| line.starts_with("changed packages [\"rig-candle\"]")),
+        "{why:?}"
+    );
+    assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
+    assert_eq!(plan.get("guard-dependency-rename"), Some(&Scope::Full));
+    let doc: toml::Table =
+        "[target.'cfg(unix)'.build-dependencies]\nalias = { workspace = true }\nother = '1'"
+            .parse()
+            .unwrap();
+    assert!(manifest::inherits(&doc, &BTreeSet::from(["alias"])));
+    assert!(!manifest::inherits(&doc, &BTreeSet::from(["other"])));
+}
+
+#[test]
+fn facade_table_edits_act_like_a_member_manifest() {
+    let (plan, why) = root_manifest("[features]\nfoo = []", "[features]\nfoo = ['bar']");
+    assert!(
+        why.iter()
+            .any(|line| line.starts_with("changed packages [\"rig\"]")),
+        "{why:?}"
+    );
+    assert_eq!(packages(&plan, "clippy").get("rig"), Some(&Features::All));
+    assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
+    assert_eq!(plan.get("guard-dependency-rename"), Some(&Scope::Full));
+    assert_eq!(
+        root_manifest("[features]\nfoo=[]", "[features] # comment\nfoo = []\n").0,
+        planned(&[])
+    );
+}
+
+#[test]
+fn global_or_unusable_manifest_edits_run_every_check_in_full() {
+    for (base, current, reason) in [
+        (
+            "[workspace]\nmembers=[]",
+            "[workspace]\nmembers=['new']",
+            "workspace.members",
+        ),
+        ("", "[profile.dev]\nopt-level=1", "profile"),
+        (
+            "[package]\nversion='1'",
+            "[package]\nversion='2'",
+            "package.version",
+        ),
+        ("[", "", "cannot parse base manifest"),
+        ("", "[", "cannot parse working tree manifest"),
+    ] {
+        let (plan, why) = root_manifest(base, current);
+        assert_eq!(plan, full(&checks::all()), "{reason}");
+        assert!(why.iter().any(|line| line.contains(reason)), "{why:?}");
+    }
+    assert_eq!(planned(&["Cargo.toml"]), full(&checks::all()));
+}
+
+#[test]
+fn test_support_members_select_observers_and_the_fixture_selects_its_guard() {
+    let plan = planned(&["test-support/rig-test-support/src/lib.rs"]);
+    let tests = packages(&plan, "tests");
+    assert_eq!(tests.get("rig-test-support"), Some(&Features::All));
+    assert!(tests.contains_key("rig-cassette"), "{tests:?}");
+    assert!(!tests.contains_key("rig-core"), "{tests:?}");
+    let mut expected = planned(&[]);
+    expected.insert("guard-arbitrary-precision".into(), Scope::Full);
+    assert_eq!(
+        planned(&["test-support/rig-arbitrary-precision/src/lib.rs"]),
+        expected
+    );
 }
