@@ -8,7 +8,8 @@
 //! (toolchain, Cargo or nextest configuration, xtask, CI, scripts) or a path
 //! no rule knows runs every check in full. The root manifest is compared by
 //! table; test-support members use normal ownership, and the standalone
-//! arbitrary-precision fixture selects its compile guard.
+//! arbitrary-precision fixture selects its compile guard (and, for its
+//! manifest, the manifest checks).
 use super::{
     Result,
     checks::Check,

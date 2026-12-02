@@ -136,13 +136,8 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
         "cargo",
         &["metadata", "--locked", "--no-deps", "--format-version", "1"],
     );
-    // Cargo can reject an edited manifest before the planner can compare it.
-    if opts.mode == Mode::Plan
-        && let Err(error) = &metadata
-        && selection::changes(root, &opts)?.1.contains("Cargo.toml")
-    {
-        eprintln!("Cargo.toml: cargo metadata failed: {error}; every check in full");
-        return print_plan(&plan::full(&all), opts.full);
+    if let Some(plan) = metadata_fallback(root, &opts, &all, &metadata)? {
+        return print_plan(&plan, opts.full);
     }
     let metadata: Value = serde_json::from_str(&metadata?)?;
     let graph = graph::Graph::from_metadata(&metadata)?;
@@ -201,6 +196,25 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     execute::run(root, &metadata, &selected, keep_going)
+}
+
+/// The full plan when planning a diff that changed the root `Cargo.toml` and
+/// `cargo metadata` failed: Cargo can reject an edited manifest before the
+/// planner can compare it.
+fn metadata_fallback(
+    root: &Path,
+    opts: &Options,
+    all: &[Check],
+    metadata: &std::result::Result<String, String>,
+) -> Result<Option<plan::Plan>> {
+    let Err(error) = metadata else {
+        return Ok(None);
+    };
+    if opts.mode != Mode::Plan || !selection::changes(root, opts)?.1.contains("Cargo.toml") {
+        return Ok(None);
+    }
+    eprintln!("Cargo.toml: cargo metadata failed: {error}; every check in full");
+    Ok(Some(plan::full(all)))
 }
 
 fn print_plan(plan: &plan::Plan, full: bool) -> Result<()> {

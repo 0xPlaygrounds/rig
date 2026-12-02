@@ -300,11 +300,13 @@ impl Repo {
 fn plan_survives_metadata_failure_from_edited_root_manifest() {
     let repo = Repo::new();
     std::fs::write(repo.0.join("Cargo.toml"), "[").unwrap();
-    run(
-        &repo.0,
-        vec!["--plan".into(), "--base".into(), "HEAD".into()],
-    )
-    .expect("an invalid root manifest must fall back to the full plan");
+    let args = || vec!["--plan".into(), "--base".into(), "HEAD".into()];
+    run(&repo.0, args()).expect("an invalid root manifest must fall back to the full plan");
+    let all = checks::all();
+    let opts = Options::parse(args()).unwrap();
+    let failed = Err("cargo metadata failed".to_owned());
+    let plan = metadata_fallback(&repo.0, &opts, &all, &failed).unwrap();
+    assert_eq!(plan, Some(plan::full(&all)));
 }
 
 #[test]

@@ -89,7 +89,9 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   A path in no package, or a shared input, runs every check in full. Markdown
   files at the root (but README.md), `docs/` and `prompts/` run only the tree
   guards. Workspace packages under `test-support/` follow normal ownership;
-  the standalone arbitrary-precision fixture selects its compile guard.
+  the standalone arbitrary-precision fixture selects its compile guard, and
+  an edit to its `Cargo.toml` also selects the dependency floors and every
+  compile guard, as a member manifest does.
 - The root `Cargo.toml` is compared with its merge-base version. Edits to
   workspace dependency entries select the members that inherit them; edits
   to facade-owned tables select the facade. Both select dependency floors
