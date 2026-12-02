@@ -678,6 +678,72 @@ fn a_call_naming_a_placeholder_runs_with_its_secret() {
     assert!(sent.contains("TOKEN=‹SECRET_"), "{sent}");
 }
 
+/// The tool-call arguments every Prepare and Gate system saw, by the last
+/// Prepare position and in Gate.
+#[derive(Resource, Default)]
+struct ArgumentsSeen(Vec<String>);
+
+fn see_arguments(requests: Query<&ToolRequest>, mut seen: ResMut<ArgumentsSeen>) {
+    for request in &requests {
+        let args = format!("{:?}", request.call.function.arguments);
+        if !seen.0.contains(&args) {
+            seen.0.push(args);
+        }
+    }
+}
+
+/// A secret is put back only as the tool runs: no Prepare or Gate system,
+/// however late, sees it in the call's arguments.
+#[test]
+fn no_prepare_or_gate_system_sees_a_revealed_secret() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.with_file_name(format!("redact-prepare-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok();
+    let key = "hunter2hunter2";
+    let model = MockCompletionModel::from_stream_turns([
+        calls(
+            "s1",
+            "shell",
+            json!({ "command": "printf %s ‹SECRET_1› > out.txt" }),
+        ),
+        reply("Done."),
+    ]);
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(scripted_models([("test/model", &model)]))
+        .add_plugins((AgentPlugin, ShellTool, RedactPlugin))
+        .init_resource::<ArgumentsSeen>()
+        .init_resource::<Ended>()
+        .add_observer(log_ended)
+        .add_systems(
+            AgentPass,
+            (
+                see_arguments.in_set(PrepareSystems::Fit),
+                see_arguments.in_set(Stage::Gate),
+            ),
+        );
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let agent = spawn_root(
+        world,
+        (ModelChoice("test/model".to_owned()), WorkDir(dir.clone())),
+    )
+    .id();
+    let said = format!("Save DB_PASSWORD={key} to out.txt");
+    world.trigger(Deliver::new(agent, said, DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    let written = std::fs::read_to_string(dir.join("out.txt")).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(written, key, "the tool ran with the secret");
+    let seen = &app.world().resource::<ArgumentsSeen>().0;
+    assert!(
+        !seen.is_empty() && seen.iter().all(|args| !args.contains(key)),
+        "{seen:?}"
+    );
+}
+
 /// A run after a restart hands out numbers after the session's last, so an
 /// old placeholder names no new secret.
 #[test]
