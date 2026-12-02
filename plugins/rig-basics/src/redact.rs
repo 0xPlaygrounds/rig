@@ -4,11 +4,10 @@
 //! as it streams, each tool's output and answer, and each message. The
 //! model, the conversation, the logs, every front, subagents and a resumed
 //! session hold only placeholders. Without this plugin nothing is redacted.
-//! Each effect record is redacted whole before a plugin reads it after
-//! [`RecordRedactSystems`] or the effect log writes it, but for a model request,
-//! which is redacted in its own text: its system prompt, documents and user
-//! messages' text. Text a plugin saves itself, such as a command's
-//! argument, is saved as the plugin gives it.
+//! Each effect record is sealed redacted before any plugin reads it or the
+//! effect log writes it, its model request in its own text: its system
+//! prompt, documents and user messages' text. Text a plugin saves itself,
+//! such as a command's argument, is saved as the plugin gives it.
 //!
 //! A tool call that names a placeholder runs with its secret: the secrets
 //! are kept in memory for the run, never saved or sent, and a call naming
@@ -28,10 +27,12 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bevy_ecs::message::{MessageCursor, Messages};
+use bevy_ecs::world::DeferredWorld;
+use bevy_log::warn;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::CompletionRequest;
-use rig_harness::rig_core::effect::{Answered, EffectId, EffectKind};
-use rig_harness::rig_core::error::ErrorReport;
+use rig_harness::rig_core::effect::{Answered, EffectId, EffectKind, EffectRecord};
+use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::message;
 use rig_harness::rig_core::redact::{self, Streamed};
 use rig_harness::rig_core::serve::{BeforeServe, Intercept};
@@ -81,16 +82,6 @@ pub struct RedactPlugin;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RedactSystems;
 
-/// In `Last`, after [`StopTurnsOnExit`]: the system that redacts each
-/// [`EffectRecorded`] record. A plugin that reads the records in `Last`,
-/// to send or keep them, goes `.after(RecordRedactSystems)`; one in
-/// [`Persist`](rig_harness::rig_ecs::Persist) reads them redacted.
-///
-/// The order holds only for readers that name this set: nothing makes a
-/// reader of the records wait for it.
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RecordRedactSystems;
-
 /// The run's secrets, shared with the calls that stream and run off the
 /// main thread. Never saved.
 #[derive(Resource, Clone, Default)]
@@ -134,13 +125,16 @@ impl Plugin for RedactPlugin {
     fn build(&self, app: &mut App) {
         let secrets = Secrets::default();
         let filter = secrets.clone();
+        let sealer = secrets.clone();
+        app.edit_records(RecordPhase::Seal, move |record, world| {
+            seal(record, &sealer, world);
+        });
         app.insert_resource(secrets)
             .insert_resource(ResultFilter(Arc::new(move |answer| {
                 redacted_answer(answer, &filter).map(Outcome)
             })))
             .init_resource::<Issued>()
             .register_type::<Issued>()
-            .configure_sets(Last, RecordRedactSystems.after(StopTurnsOnExit))
             .configure_sets(
                 AgentPass,
                 RedactSystems
@@ -183,13 +177,7 @@ impl Plugin for RedactPlugin {
                         .run_if(on_message::<AppExit>)
                         .before(RunExitSystems)
                         .before(StopTurnsOnExit),
-                    (
-                        redact_records.in_set(RecordRedactSystems),
-                        // Every number handed out, the exit's too, is saved.
-                        keep_count,
-                    )
-                        .chain()
-                        .after(StopTurnsOnExit),
+                    keep_count.after(StopTurnsOnExit),
                 ),
             );
         // In the key schedule too, so a prompt seeded from a conversation
@@ -259,15 +247,24 @@ impl Secrets {
     /// `data` with every string in it redacted, through its JSON form;
     /// `None` when it holds no secret or its redacted form does not read
     /// back.
+    fn redacted<T: Serialize + DeserializeOwned>(&self, data: &T) -> Option<T> {
+        self.redaction(data).ok().flatten()
+    }
+
+    /// [`redacted`](Self::redacted), telling data that holds no secret
+    /// (`Ok(None)`) from data whose redacted form does not read back.
     ///
     /// A secret that is, or holds, a field's tag would change the tag, so a
     /// string whose change alone keeps `data` from reading back is kept as
     /// given: a tag is the program's text, not data.
-    fn redacted<T: Serialize + DeserializeOwned>(&self, data: &T) -> Option<T> {
-        let given = serde_json::to_value(data).ok()?;
+    fn redaction<T: Serialize + DeserializeOwned>(
+        &self,
+        data: &T,
+    ) -> serde_json::Result<Option<T>> {
+        let given = serde_json::to_value(data)?;
         let mut redacted = given.clone();
         if !json(self, &mut redacted) {
-            return None;
+            return Ok(None);
         }
         // Again, for a secret a later string taught to show bare in an
         // earlier one.
@@ -289,7 +286,7 @@ impl Secrets {
                 }
             }
         }
-        rig_core::json_utils::from_value(&redacted).ok()
+        rig_core::json_utils::from_value(&redacted).map(Some)
     }
 
     /// `request` redacted in its own text: its system prompt, its documents
@@ -1065,25 +1062,61 @@ fn redact_line(line: &str, block: &mut Option<usize>, secrets: &Secrets) -> Stri
     format!("{before}{}\n", placeholder(vault.secrets.len()))
 }
 
-/// Every record reaches the plugins that read it after
-/// [`RecordRedactSystems`], and the effect log, redacted: the record whole,
-/// but for a model request, redacted in its own text ([`Secrets::request`])
-/// as [`AsSent`] sends it, which also covers one a gate refused before it
-/// was sent.
-fn redact_records(mut records: MessageMutator<EffectRecorded>, secrets: Res<Secrets>) {
-    for EffectRecorded(record) in records.read() {
-        let asked = match &mut record.kind {
-            EffectKind::Completion { request, .. } => Some(std::mem::replace(
-                request,
-                Arc::new(CompletionRequest::new("")),
-            )),
-            _ => None,
-        };
-        if let Some(redacted) = secrets.redacted(&*record) {
-            *record = redacted;
+/// Seals `record` redacted, each field that holds data on its own, so its
+/// id, key, parent and disposition stay as they are, and saves at once each
+/// placeholder that handed out. A model request is redacted in its own text
+/// ([`Secrets::request`]) as [`AsSent`] sends it, which also covers one a
+/// gate refused before it was sent. A field whose redacted form does not
+/// read back is withheld, never kept as given.
+fn seal(record: &mut EffectRecord, secrets: &Secrets, world: &mut DeferredWorld) {
+    let withheld = |outcome: &Result<Answered, ErrorReport>| {
+        let kind = outcome.as_ref().err().map(|error| error.kind);
+        Err(ErrorReport::new(
+            kind.unwrap_or(ErrorKind::Internal),
+            redact::REDACTED,
+        ))
+    };
+    // Twice, for a secret a later field taught to show bare in an earlier one.
+    for _ in 0..2 {
+        match &mut record.kind {
+            EffectKind::Completion { request, .. } => {
+                if let Some(asked) = secrets.request(request) {
+                    *request = Arc::new(asked);
+                }
+            }
+            kind => seal_field(secrets, kind, |kind| EffectKind::Custom {
+                kind: Arc::from(kind.name()),
+                payload: Value::from(redact::REDACTED),
+            }),
         }
-        if let (EffectKind::Completion { request, .. }, Some(asked)) = (&mut record.kind, asked) {
-            *request = secrets.request(&asked).map_or(asked, Arc::new);
+        seal_field(secrets, &mut record.outcome, withheld);
+        if let Some(reviewed) = &mut record.reviewed {
+            seal_field(secrets, reviewed, withheld);
+        }
+        seal_field(secrets, &mut record.published, |_| None);
+        seal_field(secrets, &mut record.events, |_| None);
+        seal_field(secrets, &mut record.stream_origin, |_| None);
+    }
+    let count = secrets.vault().secrets.len();
+    if let Some(mut issued) = world.get_resource_mut::<Issued>() {
+        let count = issued.0.max(count);
+        issued.set_if_neq(Issued(count));
+    }
+}
+
+/// `field` redacted, or `withheld` when its redacted form does not read back.
+fn seal_field<T: Serialize + DeserializeOwned>(
+    secrets: &Secrets,
+    field: &mut T,
+    withheld: impl FnOnce(&T) -> T,
+) {
+    match secrets.redaction(field) {
+        Ok(None) => {}
+        Ok(Some(redacted)) => *field = redacted,
+        Err(error) => {
+            let what = std::any::type_name::<T>();
+            warn!("a record's {what} is withheld: redacted, it does not read back ({error})");
+            *field = withheld(field);
         }
     }
 }

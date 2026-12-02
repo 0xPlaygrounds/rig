@@ -391,7 +391,7 @@ fn call(
 /// Sends `records` through `app` as the kernel would.
 fn recorded(app: &mut App, records: Vec<EffectRecord>) {
     for record in records {
-        app.world_mut().write_message(EffectRecorded(record));
+        EffectRecorded::publish(app.world_mut(), record);
     }
     app.update();
 }

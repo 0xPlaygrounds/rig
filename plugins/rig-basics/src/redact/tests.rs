@@ -1087,11 +1087,11 @@ fn a_result_keeps_an_images_data_whole() {
 /// made of it.
 #[test]
 fn a_record_keeps_its_request_as_sent() {
-    let mut world = World::new();
-    let secrets = Secrets::default();
-    let _ = secrets.text("A_TOKEN=old_text");
-    world.insert_resource(secrets);
-    world.init_resource::<Messages<EffectRecorded>>();
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let world = app.world_mut();
+    let _ = world.resource::<Secrets>().text("A_TOKEN=old_text");
     // Recorded as given, as a request a gate refused before it was sent is.
     let request = CompletionRequest::new("hi")
         .preamble("my PASSWORD=hunter2hunter2")
@@ -1112,13 +1112,12 @@ fn a_record_keeps_its_request_as_sent() {
         // What a reviewer made of the answer, such as a prefilled reply.
         let reviewed = json!({ "text": "ghp_abcdefghijklmnopqrstuvwxyz0123456789" });
         record.reviewed = Some(Ok(Answered::Custom { payload: reviewed }));
-        world.write_message(EffectRecorded(record));
+        EffectRecorded::publish(world, record);
     }
-    assert!(world.run_system_once(redact_records).is_ok());
     let records = world.run_system_once(|mut records: MessageReader<EffectRecorded>| {
         records
             .read()
-            .map(|EffectRecorded(record)| record.clone())
+            .map(|recorded| recorded.record().clone())
             .collect::<Vec<_>>()
     });
     let records = records.unwrap_or_default();
@@ -1246,14 +1245,13 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
         .add_plugins(RedactPlugin)
         .add_systems(
             Last,
-            (|mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
-                for EffectRecorded(record) in records.read() {
+            |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+                for record in records.read().map(EffectRecorded::record) {
                     if let Ok(text) = serde_json::to_string(record) {
                         seen.0.push(text);
                     }
                 }
-            })
-            .after(RecordRedactSystems),
+            },
         );
     app.finish();
     let kind = EffectKind::ToolCall {
@@ -1262,7 +1260,7 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
     };
     let outcome = Outcome::from(ToolResult::success(ToolOutput::text("ok"))).0;
     let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, outcome);
-    app.world_mut().write_message(EffectRecorded(record));
+    EffectRecorded::publish(app.world_mut(), record);
     app.update();
     let seen = app.world().resource::<Seen>().0.clone();
     assert_eq!(seen.len(), 1);
@@ -1271,4 +1269,112 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
         recorded.contains("‹SECRET_") && !recorded.contains("ghp_"),
         "{recorded}"
     );
+}
+
+/// What each unordered reader of [`EffectRecorded`] read, by schedule.
+#[derive(Resource, Default)]
+struct RecordsRead(Vec<(&'static str, String)>);
+
+fn read_records(
+    at: &'static str,
+) -> impl FnMut(MessageReader<EffectRecorded>, ResMut<RecordsRead>) {
+    move |mut records, mut read| {
+        for record in records.read().map(EffectRecorded::record) {
+            let text = serde_json::to_string(record).unwrap_or_default();
+            read.0.push((at, text));
+        }
+    }
+}
+
+/// No reader of [`EffectRecorded`], in any schedule and with no ordering,
+/// sees a secret: not a call's revealed arguments, not the output it
+/// printed, not one an editor added after the redactor was added, not on
+/// the frame the app exits on. The log written that frame holds the
+/// stopped call, cancelled and redacted, and the refused one, refused.
+#[test]
+fn no_unordered_reader_of_a_record_sees_a_secret() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.with_file_name(format!("redact-readers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok();
+    let key = "hunter2hunter2";
+    let model = MockCompletionModel::from_stream_turns([
+        calls("s0", "shell", json!({ "command": "printf %s ‹SECRET_9›" })),
+        calls("s1", "shell", json!({ "command": "printf %s ‹SECRET_1›" })),
+        reply("Done."),
+        calls(
+            "s2",
+            "shell",
+            json!({ "command": "sleep 5; printf %s ‹SECRET_1›" }),
+        ),
+    ]);
+    let store = MemoryStore::default();
+    let (mut app, wakes) = app_on(&store);
+    app.insert_resource(scripted_models([("test/model", &model)]))
+        .add_plugins((AgentPlugin, EffectLogPlugin, ShellTool, RedactPlugin))
+        .edit_records(RecordPhase::Edit, move |record, _| {
+            if let EffectKind::ToolCall { args, .. } = &mut record.kind {
+                args.push_str(" hunter2hunter2");
+            }
+        })
+        .init_resource::<RecordsRead>()
+        .init_resource::<Ended>()
+        .add_observer(log_ended)
+        .add_systems(Update, read_records("Update"))
+        .add_systems(PostUpdate, read_records("PostUpdate"))
+        .add_systems(Last, read_records("Last"));
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let agent = spawn_root(
+        world,
+        (ModelChoice("test/model".to_owned()), WorkDir(dir.clone())),
+    )
+    .id();
+    let said = format!("Print DB_PASSWORD={key}");
+    world.trigger(Deliver::new(agent, said, DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    // A second turn whose call still runs when the app exits.
+    let world = app.world_mut();
+    world.trigger(Deliver::new(agent, "Again, slowly.", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        world.iter_entities().any(|call| {
+            call.contains::<Running>()
+                && call
+                    .get::<ToolRequest>()
+                    .is_some_and(|request| request.call.id.to_string() == "s2")
+        })
+    });
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+    std::fs::remove_dir_all(&dir).ok();
+    let read = &app.world().resource::<RecordsRead>().0;
+    let leaked: Vec<String> = read
+        .iter()
+        .filter(|(_, text)| text.contains(key))
+        .map(|(at, text)| {
+            let record = serde_json::from_str::<Value>(text).unwrap_or_default();
+            let field = |name: &str| record.get(name).cloned().unwrap_or_default();
+            format!("{at}: {} {}", field("key"), field("disposition"))
+        })
+        .collect();
+    let shell_at = |at: &str| {
+        read.iter()
+            .any(|(when, text)| *when == at && text.contains("tool:shell"))
+    };
+    assert!(shell_at("PostUpdate") && shell_at("Last"), "{read:?}");
+    assert!(
+        leaked.is_empty(),
+        "readers that saw the secret: {leaked:?} of {} reads",
+        read.len()
+    );
+    let log = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
+    let log = String::from_utf8(log.unwrap_or_default()).unwrap_or_default();
+    let line = |has: &str| {
+        log.lines()
+            .any(|line| line.contains(has) && line.contains("tool:shell"))
+    };
+    assert!(line("\"cancelled\"") && line("\"refusal\":true"), "{log}");
+    assert!(log.contains("‹SECRET_1›") && !log.contains(key), "{log}");
 }

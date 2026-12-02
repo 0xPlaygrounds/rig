@@ -1374,7 +1374,7 @@ fn a_renderer_sees_the_calls_under_its_call_through_any_effect_and_after_a_resum
     let keep = |mut read: MessageReader<EffectRecorded>, mut records: ResMut<Records>| {
         records
             .0
-            .extend(read.read().map(|recorded| recorded.0.clone()));
+            .extend(read.read().map(|recorded| recorded.record().clone()));
     };
     app.init_resource::<Records>().add_systems(Last, keep);
     let looks = |app: &mut App| {
@@ -1555,8 +1555,7 @@ fn a_fork_shows_how_the_calls_it_took_over_ran_and_after_a_resume() {
             records.push(record);
         }
         for record in &records {
-            app.world_mut()
-                .write_message(EffectRecorded(record.clone()));
+            EffectRecorded::publish(app.world_mut(), record.clone());
         }
         app.update();
         assert_eq!(timed_rows(&mut app, source), ["Some(5s) 1", "Some(7s) 0"]);

@@ -93,7 +93,7 @@ fn kernel(store: &MemoryStore) -> (App, Receiver<()>) {
             |mut recorded: MessageReader<EffectRecorded>, mut settles: ResMut<Settles>| {
                 settles
                     .0
-                    .extend(recorded.read().map(|record| record.0.clone()));
+                    .extend(recorded.read().map(|record| record.record().clone()));
             },
         )
         .add_observer(

@@ -198,7 +198,8 @@ fn a_message_sent_first_cancels_the_suggesting_call() {
             .resource::<Collected<EffectRecorded>>()
             .0
             .iter()
-            .any(|EffectRecorded(record)| {
+            .map(EffectRecorded::record)
+            .any(|record| {
                 record.purpose.as_deref() == Some(NAME)
                     && record.disposition == Disposition::Cancelled
             })

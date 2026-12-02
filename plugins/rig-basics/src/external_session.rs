@@ -127,7 +127,7 @@ pub struct ExternalSession {
     pub issue: Option<String>,
 }
 
-/// In `Last`, after [`RecordRedactSystems`](crate::redact::RecordRedactSystems):
+/// In `Last`, after [`StopTurnsOnExit`](rig_harness::rig_ecs::StopTurnsOnExit):
 /// the systems that flush final session updates, links and close requests to
 /// an external session on exit.
 ///

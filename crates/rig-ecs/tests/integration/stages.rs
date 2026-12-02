@@ -180,7 +180,7 @@ fn app() -> App {
             |mut records: MessageReader<EffectRecorded>,
              mut notices: MessageReader<Notice>,
              mut written: ResMut<Written>| {
-                let records = records.read().map(|recorded| recorded.0.clone());
+                let records = records.read().map(|recorded| recorded.record().clone());
                 written.records.extend(records);
                 let notices = notices.read().map(|notice| notice.text.clone());
                 written.notices.extend(notices);
@@ -5677,7 +5677,7 @@ fn the_records_of_a_turn_stopped_on_exit_are_written() {
     app.add_tool(Stall).init_resource::<AtExit>().add_systems(
         Last,
         (|mut records: MessageReader<EffectRecorded>, mut seen: ResMut<AtExit>| {
-            for EffectRecorded(record) in records.read() {
+            for record in records.read().map(EffectRecorded::record) {
                 seen.0.push((record.key.to_string(), record.disposition));
             }
         })

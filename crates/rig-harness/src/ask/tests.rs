@@ -29,7 +29,7 @@ fn app() -> (App, Entity) {
             |mut recorded: MessageReader<EffectRecorded>, mut records: ResMut<Records>| {
                 records
                     .0
-                    .extend(recorded.read().map(|recorded| recorded.0.clone()));
+                    .extend(recorded.read().map(|recorded| recorded.record().clone()));
             },
         );
     app.update();
