@@ -3176,7 +3176,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
         .expect("the replayer embedded");
         assert!(matches!(outputs, rig_core::effect::EmbedOutputs::Texts(_)));
     }
-    let history = history.map(|history| history.into_iter().map(std::sync::Arc::new).collect());
+    let history = history.map(rig_core::conversation::Conversation::from_messages);
     let mut run = AgentRun::from_spec(&spec, prompt, history);
     let mut tool_turns_done = 0usize;
     // The routing hook selects the route once a model has been asked

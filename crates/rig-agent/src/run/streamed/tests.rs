@@ -666,9 +666,22 @@ fn typed_namespaces_survive_pending_tool_checkpoints_and_completed_turn_reuse() 
                     matches!(restored.next_step().unwrap(), AgentRunStep::CallModel { turn: next, .. } if next == turn + 2)
                 );
                 run.next_step().unwrap();
+                let strip_made = |mut value: serde_json::Value| {
+                    if let Some(meta) = value
+                        .pointer_mut("/history/conversation/meta")
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        for entry in meta {
+                            if let Some(obj) = entry.as_object_mut() {
+                                rig_core::json_utils::remove_preserving_order(obj, "made");
+                            }
+                        }
+                    }
+                    value
+                };
                 assert_eq!(
-                    serde_json::to_value(&restored).unwrap(),
-                    serde_json::to_value(&run).unwrap()
+                    strip_made(serde_json::to_value(&restored).unwrap()),
+                    strip_made(serde_json::to_value(&run).unwrap())
                 );
                 run = restored;
             }

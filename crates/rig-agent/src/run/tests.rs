@@ -1,6 +1,6 @@
 use super::*;
-use rig_core::conversation::Author;
 use rig_core::conversation::pairing::validate;
+use rig_core::conversation::{Author, Conversation, Halt, STOPPED};
 use rig_core::json_utils::remove_preserving_order;
 use rig_core::message::ToolChoice;
 use rig_core::message::{StopReason, ToolFunction, ToolResultContent};
@@ -34,7 +34,11 @@ fn initial_prompt_is_rewritable_only_before_the_run_starts() {
 fn input_chat_history_reflects_the_configured_history() {
     let run = AgentRun::new("p");
     assert!(run.input_chat_history().is_empty());
-    let run = AgentRun::new("p").with_history(vec![Message::user("earlier")]);
+    let run = AgentRun::from_spec(
+        &RunSpec::default(),
+        "p",
+        Some(Conversation::from_messages([Message::user("earlier")])),
+    );
     assert_eq!(
         run.input_chat_history(),
         [Arc::new(Message::user("earlier"))]
@@ -48,25 +52,36 @@ fn entry(kind: &str, value: serde_json::Value) -> Aside {
 #[test]
 fn entries_round_trip_through_serialization_in_append_order() {
     let mut run = AgentRun::new("p");
-    run.append_entry(entry("approval", json!({"tool": "add"})));
-    run.append_entry(entry("counter", json!(1)));
-    run.append_entry(entry("counter", json!(2)));
+    run.add_aside(entry("approval", json!({"tool": "add"})));
+    run.add_aside(entry("counter", json!(1)));
+    run.add_aside(entry("counter", json!(2)));
 
     let serialized = serde_json::to_string(&run).expect("run serializes");
     let restored: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
-    assert_eq!(restored.entries(), run.entries());
+    assert!(
+        restored
+            .conversation()
+            .asides()
+            .eq(run.conversation().asides())
+    );
     let counters = || {
         restored
-            .entries()
-            .iter()
-            .filter(|entry| entry.kind == "counter")
+            .conversation()
+            .asides()
+            .filter(|(_, entry)| entry.kind == "counter")
+            .map(|(_, entry)| entry)
     };
     assert_eq!(counters().count(), 2, "both counter snapshots survive");
     // Last-wins: the snapshot pattern reads the most recent entry.
     assert_eq!(counters().next_back(), Some(&entry("counter", json!(2))));
 
     // A cloned ("forked") run carries the entries verbatim.
-    assert_eq!(restored.entries(), run.entries());
+    assert!(
+        restored
+            .conversation()
+            .asides()
+            .eq(run.conversation().asides())
+    );
 }
 
 #[test]
@@ -76,13 +91,14 @@ fn unsaved_asides_round_trip_verbatim_in_checkpoints() {
     let volatile = entry("ephemeral", json!({"token": 7}))
         .after(Some(rig_core::conversation::MessageId::default()))
         .unsaved();
-    run.append_entry(saved.clone());
-    run.append_entry(volatile.clone());
+    let id0 = run.add_aside(saved.clone());
+    let id1 = run.add_aside(volatile.clone());
 
     let serialized = serde_json::to_string(&run).expect("run serializes");
     let restored: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
-    assert_eq!(restored.entries(), [saved, volatile]);
-    assert!(restored.entries().get(1).is_some_and(|aside| !aside.saved));
+    let asides: Vec<_> = restored.conversation().asides().collect();
+    assert_eq!(asides, [(id0, &saved), (id1, &volatile)]);
+    assert!(asides.get(1).is_some_and(|(_, aside)| !aside.saved));
 }
 
 #[test]
@@ -90,12 +106,64 @@ fn runs_serialize_empty_entries_explicitly() {
     let run = AgentRun::new("p");
     let value = serde_json::to_value(&run).expect("serializes");
     assert_eq!(
-        value["entries"],
+        value["history"]["conversation"]["asides"],
         json!([]),
         "present, and empty, when empty"
     );
     let restored: AgentRun = serde_json::from_value(value).expect("deserializes");
-    assert!(restored.entries().is_empty());
+    assert!(restored.conversation().asides().next().is_none());
+}
+
+#[test]
+fn stopped_conversation_seed_places_marker_before_run_start() {
+    let mut prior = Conversation::new();
+    prior.push(Message::user("earlier"));
+    assert!(prior.halt(Halt::Stopped));
+
+    let mut run = AgentRun::from_spec(&RunSpec::default(), "next", Some(prior));
+    assert_eq!(
+        run.input_chat_history(),
+        [
+            Arc::new(Message::user("earlier")),
+            Arc::new(Message::user(STOPPED)),
+        ]
+    );
+    assert_eq!(run.messages(), [Arc::new(Message::user("next"))]);
+    assert_eq!(run.initial_prompt(), Some(&Message::user("next")));
+
+    let prompt_id = run.conversation().id(2).expect("prompt id");
+    run.rewrite_initial_prompt("edited").expect("rewrite");
+    assert_eq!(run.conversation().id(2), Some(prompt_id));
+    assert_eq!(run.messages(), [Arc::new(Message::user("edited"))]);
+
+    let AgentRunStep::CallModel {
+        prompt, history, ..
+    } = run.next_step().expect("first step")
+    else {
+        panic!("expected CallModel");
+    };
+    assert_eq!(*prompt, Message::user("edited"));
+    assert_eq!(
+        history,
+        [
+            Arc::new(Message::user("earlier")),
+            Arc::new(Message::user(STOPPED)),
+        ]
+    );
+}
+
+#[test]
+fn missing_run_start_or_unknown_history_key_is_refused() {
+    let run = AgentRun::new("hello");
+    let mut missing = serde_json::to_value(&run).expect("serialize");
+    missing["history"]["run_start"] = json!(99);
+    let error = serde_json::from_value::<AgentRun>(missing).expect_err("missing run_start refused");
+    assert!(error.to_string().contains("run_start"), "{error}");
+
+    let mut extra = serde_json::to_value(&run).expect("serialize");
+    extra["history"]["unknown_key"] = json!(true);
+    let error = serde_json::from_value::<AgentRun>(extra).expect_err("unknown history key refused");
+    assert!(error.to_string().contains("unknown_key"), "{error}");
 }
 
 /// The step and outcome types round-trip: a host caching an in-flight
@@ -1546,7 +1614,7 @@ fn an_older_format_run_is_refused_by_name() {
 
 /// Transcript well-formedness has one meaning: whatever a run commits to
 /// its own history must pass `pairing::validate`, which a host resuming a
-/// run in another process (a `/reload`) runs before `with_history`.
+/// run in another process (a `/reload`) runs before `AgentRun::from_spec`.
 fn assert_resumable(history: Vec<Message>) {
     let result = validate(&history);
     assert!(
@@ -2048,7 +2116,11 @@ fn a_canonical_history_closes_an_unchecked_input_history() {
             "x", "add",
         )])),
     ];
-    let run = AgentRun::new("hi").with_history(open);
+    let run = AgentRun::from_spec(
+        &RunSpec::default(),
+        "hi",
+        Some(Conversation::from_messages(open)),
+    );
     let history = run.canonical_history();
     assert_eq!(validate(&history), Ok(()), "{history:?}");
     let Some(Message::User { content }) = history.get(2) else {

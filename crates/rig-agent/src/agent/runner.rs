@@ -27,7 +27,7 @@ use super::{
 };
 use crate::run::{AgentRun, response::PromptResponse, spec::UnhandledInvalidToolCall};
 use rig_core::error::ProviderError;
-use rig_core::{completion::ModelRef, message::ToolChoice};
+use rig_core::{completion::ModelRef, conversation::Conversation, message::ToolChoice};
 
 use crate::{
     completion::{Document, Message, PromptError, Usage},
@@ -57,7 +57,7 @@ pub struct AgentRunner<O = ()> {
     /// Where the run starts: a prompt ([`Agent::prompt`]) or a persisted
     /// run to continue ([`Agent::resume`]).
     pub(crate) origin: RunOrigin,
-    pub(crate) chat_history: Option<Vec<Arc<Message>>>,
+    pub(crate) chat_history: Option<Conversation>,
     pub(crate) tool_server_handle: ToolServerHandle,
     /// Typed context cloned freshly for every tool dispatch.
     pub(crate) tool_context: ToolContext,
@@ -225,8 +225,9 @@ impl<O> AgentRunner<O> {
         I: IntoIterator<Item = T>,
         T: Into<Message>,
     {
-        let history = history.into_iter().map(|message| Arc::new(message.into()));
-        self.chat_history = Some(history.collect());
+        self.chat_history = Some(Conversation::from_messages(
+            history.into_iter().map(Into::into),
+        ));
         self
     }
 
@@ -469,12 +470,16 @@ impl<O> AgentRunner<O> {
     /// The [`AgentRun`] this runner drives: the persisted run it continues,
     /// or a fresh one from its prompt and configuration. The one construction
     /// site, so the blocking and streaming drivers configure runs identically.
-    pub(crate) fn build_run(&self) -> AgentRun {
+    pub(crate) fn build_run(&self, history_override: Option<Conversation>) -> AgentRun {
         let prompt = match &self.origin {
             RunOrigin::Resume(run) => return run.clone(),
             RunOrigin::Prompt(prompt) => prompt.clone(),
         };
-        AgentRun::from_spec(&self.config.spec, prompt, self.chat_history.clone())
+        AgentRun::from_spec(
+            &self.config.spec,
+            prompt,
+            history_override.or_else(|| self.chat_history.clone()),
+        )
     }
 }
 

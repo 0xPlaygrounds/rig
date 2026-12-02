@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use rig_core::completion::{CompletionResponse, FinishReason, ToolDefinition};
 use rig_core::error::ProviderError;
 
-use rig_core::conversation::Aside;
+use rig_core::conversation::{Aside, AsideId, Author, Conversation, MessageId};
 use rig_core::message::{AssistantContent, AssistantMessage, ToolCall, ToolName, UserContent};
 use rig_core::tool::feedback::{
     invalid_arguments_feedback, invalid_call_feedback, not_executed, output_limit_feedback,
@@ -278,6 +278,42 @@ impl RunState {
     };
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunHistory {
+    #[serde(serialize_with = "Conversation::serialize_checkpoint")]
+    conversation: Conversation,
+    run_start: MessageId,
+}
+
+impl RunHistory {
+    fn start(&self) -> usize {
+        self.conversation.start_of(self.run_start)
+    }
+
+    fn split(&self) -> (&[Arc<Message>], &[Arc<Message>]) {
+        let messages = self.conversation.messages();
+        messages
+            .split_at_checked(self.start())
+            .unwrap_or((messages, &[]))
+    }
+
+    fn commit(&mut self, messages: impl IntoIterator<Item = Message>) {
+        self.conversation.extend(messages);
+    }
+}
+
+fn run_history<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<RunHistory, D::Error> {
+    let history = RunHistory::deserialize(deserializer)?;
+    if history.conversation.index_of(history.run_start).is_none() {
+        return Err(serde::de::Error::custom(format!(
+            "resume refused: run_start {} is missing from conversation",
+            history.run_start
+        )));
+    }
+    Ok(history)
+}
+
 /// The sans-IO agent loop state machine. See the [module docs](self) for the
 /// driving protocol.
 /// The persisted envelope is versioned: [`RUN_FORMAT`] is written on every
@@ -307,10 +343,10 @@ pub struct AgentRun {
     /// Exhausting it fails the run.
     max_output_retries: usize,
     output_retries: usize,
-    chat_history: Option<Vec<Arc<Message>>>,
-    /// Append-only: see [`project`].
-    #[serde(rename = "new_messages")]
-    history: committed::CommittedLog,
+    /// Conversation holding input history, messages committed by this run,
+    /// and host asides.
+    #[serde(deserialize_with = "run_history")]
+    history: RunHistory,
     current_turn: usize,
     usage: Usage,
     completion_calls: Vec<CompletionCall>,
@@ -330,15 +366,11 @@ pub struct AgentRun {
     /// recorded with [`AgentRun::advertise_tools`]. Protocol data, so a second
     /// driver (or a resumed run) can re-pair tool calls with what was offered.
     turn_tools: Option<TurnTools>,
-    /// Append-only host records (asides by rig, each of its hook's kind),
-    /// stored verbatim and excluded from provider requests. The driver
-    /// reconstructs hook state from them on resume.
-    entries: Vec<Aside>,
     state: RunState,
 }
 
 /// The [`AgentRun`] envelope format this crate writes and reads.
-pub const RUN_FORMAT: u32 = 7;
+pub const RUN_FORMAT: u32 = 8;
 
 /// Deserialize the envelope's `format`, refusing any other than
 /// [`RUN_FORMAT`] by name so a run persisted by another rig is never loaded
@@ -366,9 +398,9 @@ pub struct TurnTools {
 }
 
 impl AgentRun {
-    /// Create a run for one prompt with no input history, a one-model-call
-    /// budget, and no invalid tool-call retries.
-    pub fn new(prompt: impl Into<Message>) -> Self {
+    fn init(prompt: Message, history: Option<Conversation>) -> Self {
+        let mut conversation = history.unwrap_or_default();
+        let run_start = conversation.push(prompt);
         Self {
             format: RUN_FORMAT,
             max_turns: 1,
@@ -379,8 +411,10 @@ impl AgentRun {
             output_schema: None,
             max_output_retries: 0,
             output_retries: 0,
-            chat_history: None,
-            history: committed::CommittedLog::new(prompt.into()),
+            history: RunHistory {
+                conversation,
+                run_start,
+            },
             current_turn: 0,
             usage: Usage::default(),
             completion_calls: Vec::new(),
@@ -389,9 +423,14 @@ impl AgentRun {
             malformed_tool_call_retries: 0,
             previous_model: None,
             turn_tools: None,
-            entries: Vec::new(),
             state: RunState::READY,
         }
+    }
+
+    /// Create a run for one prompt with no input history, a one-model-call
+    /// budget, and no invalid tool-call retries.
+    pub fn new(prompt: impl Into<Message>) -> Self {
+        Self::init(prompt.into(), None)
     }
 
     /// The prompt this run will send on its first model call, while the run
@@ -400,7 +439,7 @@ impl AgentRun {
     /// history, no longer pending input).
     pub fn initial_prompt(&self) -> Option<&Message> {
         (self.current_turn == 0 && matches!(self.state, RunState::PreparingRequest { .. }))
-            .then(|| self.history.last().map(|prompt| &**prompt))
+            .then(|| self.messages().last().map(|prompt| &**prompt))
             .flatten()
     }
 
@@ -417,21 +456,29 @@ impl AgentRun {
     ) -> Result<(), PromptError> {
         let started =
             self.current_turn != 0 || !matches!(self.state, RunState::PreparingRequest { .. });
-        if let (false, Some(slot)) = (started, self.history.unstarted_prompt()) {
-            *slot = Arc::new(prompt.into());
+        let at = self.history.start();
+        if !started
+            && at + 1 == self.history.conversation.messages().len()
+            && let Some(mut entry) = self.history.conversation.entry(at)
+        {
+            entry.message = Arc::new(prompt.into());
+            self.history
+                .conversation
+                .splice(at..=at, [entry], Author::rig());
             return Ok(());
         }
         Err(self.cancel_error("the initial prompt can only be rewritten before the run starts"))
     }
 
-    /// Append one host record without interpreting or validating its contents.
-    pub fn append_entry(&mut self, entry: Aside) {
-        self.entries.push(entry);
+    /// The run's conversation: input history, messages committed by this run,
+    /// and host asides.
+    pub fn conversation(&self) -> &Conversation {
+        &self.history.conversation
     }
 
-    /// Every appended record, in append order.
-    pub fn entries(&self) -> &[Aside] {
-        &self.entries
+    /// Append one host aside without interpreting or validating its contents.
+    pub fn add_aside(&mut self, aside: Aside) -> AsideId {
+        self.history.conversation.add_aside(aside)
     }
 
     /// Record the tool definitions advertised to the model for `turn` (the
@@ -448,17 +495,6 @@ impl AgentRun {
     /// driver that wants that guard checks here before dispatching.
     pub fn advertised_tools(&self) -> Option<&TurnTools> {
         self.turn_tools.as_ref()
-    }
-
-    /// Set the input chat history preceding the prompt. It is not checked: a
-    /// history from outside the run (another store, a run resumed in another
-    /// process) goes through `rig_core::conversation::pairing::validate` first.
-    pub fn with_history(
-        mut self,
-        history: impl IntoIterator<Item = impl Into<Arc<Message>>>,
-    ) -> Self {
-        self.chat_history = Some(history.into_iter().map(Into::into).collect());
-        self
     }
 
     /// Set the total model-call budget, including the initial call and every
@@ -492,7 +528,7 @@ impl AgentRun {
     /// set. This is the history preceding the initial prompt, not the run's
     /// accumulated messages.
     pub fn input_chat_history(&self) -> &[Arc<Message>] {
-        self.chat_history.as_deref().unwrap_or_default()
+        self.history.split().0
     }
 
     /// Whether the run may re-prompt for output that satisfies the schema:
@@ -626,7 +662,7 @@ impl AgentRun {
     /// last turn's calls are still unanswered here: this is the view to
     /// display, and [`Self::full_history`] the one to resume from.
     pub fn messages(&self) -> &[Arc<Message>] {
-        &self.history
+        self.history.split().1
     }
 
     /// Where a driver starts to [`project`] [`messages`](Self::messages): the
@@ -634,8 +670,9 @@ impl AgentRun {
     /// batch, so a resumed run announces the calls whose results it streams.
     pub fn projection_start(&self) -> usize {
         let pending = matches!(self.state, RunState::ExecutingTools(..));
+        let messages = self.messages();
         let holder = |message: &Arc<Message>| pending && matches!(**message, Message::Assistant(_));
-        (self.history.iter().rposition(holder)).unwrap_or(self.history.len())
+        messages.iter().rposition(holder).unwrap_or(messages.len())
     }
 
     /// Canonical content for the accepted model turn awaiting advancement.
@@ -732,8 +769,9 @@ impl AgentRun {
     /// The input history and the run's messages, then `extra`, as owned
     /// messages: the history an error or a hook's context carries.
     fn owned_history(&self, extra: impl IntoIterator<Item = Message>) -> Vec<Message> {
-        let shared = self.input_chat_history().iter().chain(self.history.iter());
-        shared
+        self.conversation()
+            .messages()
+            .iter()
             .map(|message| Message::clone(message))
             .chain(extra)
             .collect()
@@ -780,13 +818,12 @@ impl AgentRun {
 
     /// The [`AgentRunStep::CallModel`] for the current turn.
     fn call_model_step(&self) -> Result<AgentRunStep, PromptError> {
-        let Some((prompt, history)) = self.history.split_last() else {
+        let Some((prompt, history)) = self.conversation().messages().split_last() else {
             return Err(self.cancel_error("prompt loop lost its pending prompt"));
         };
-        let input = self.input_chat_history().iter();
         Ok(AgentRunStep::CallModel {
             prompt: Arc::clone(prompt),
-            history: input.chain(history).cloned().collect(),
+            history: history.to_vec(),
             turn: self.current_turn,
         })
     }
@@ -842,7 +879,7 @@ impl AgentRun {
             state @ (RunState::PreparingRequest { .. } | RunState::AwaitingModel { .. }) => {
                 if let RunState::PreparingRequest { .. } = state {
                     if self.current_turn >= self.max_turns
-                        && let Some(prompt) = self.history.last()
+                        && let Some(prompt) = self.messages().last()
                     {
                         return Err(PromptError::MaxTurns {
                             max_turns: self.max_turns,
@@ -1131,7 +1168,7 @@ impl AgentRun {
         let response = PromptResponse {
             usage: self.usage,
             completion_calls: self.completion_calls.clone(),
-            messages: self.history.iter().map(|m| Message::clone(m)).collect(),
+            messages: self.messages().iter().map(|m| Message::clone(m)).collect(),
             content,
             output_tool_calls,
         };
@@ -1679,20 +1716,24 @@ impl AgentRun {
 }
 
 impl AgentRun {
-    /// Build a run from a [`RunSpec`], a prompt and an optional prior history.
+    /// Build a run from a [`RunSpec`], a prompt and an optional prior
+    /// [`Conversation`].
     ///
     /// Applies the spec's budget, invalid-call retries and output validation;
     /// everything else in the spec is request-shaping the driver reads when it
     /// prepares each model call. `spec.tool_choice` reaches invalid-call
     /// validation only through the turn's [`TurnPolicy`]: pass
     /// `prepared.policy` from [`prepare_request`] to
-    /// [`ModelTurn::from_policy`] or [`ModelTurn::new`].
+    /// [`ModelTurn::from_policy`] or [`ModelTurn::new`]. A history from
+    /// outside the run (another store, a run resumed in another process) is
+    /// not checked here; pass it through
+    /// `rig_core::conversation::pairing::validate` first.
     pub fn from_spec(
         spec: &RunSpec,
         prompt: impl Into<Message>,
-        history: Option<Vec<Arc<Message>>>,
+        history: Option<Conversation>,
     ) -> Self {
-        let mut run = AgentRun::new(prompt)
+        let mut run = Self::init(prompt.into(), history)
             .max_turns(spec.effective_max_turns())
             .max_invalid_tool_call_retries(spec.max_invalid_tool_call_retries)
             .with_unhandled_invalid_tool_call(spec.unhandled_invalid_tool_call)
@@ -1703,9 +1744,6 @@ impl AgentRun {
                 RunSpec::DEFAULT_OUTPUT_RETRIES,
             );
         run.max_consecutive_malformed_tool_calls = spec.max_consecutive_malformed_tool_calls;
-        if let Some(history) = history {
-            run = run.with_history(history);
-        }
         if let Some(name) = spec.output_tool_name.clone() {
             run = run.with_output_tool_name(name);
         }

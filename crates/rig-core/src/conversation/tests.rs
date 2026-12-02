@@ -615,3 +615,37 @@ fn ids_read_back_from_their_plain_form() {
     assert_eq!(aside.to_string().parse(), Ok(aside));
     assert_eq!("m0".parse::<AsideId>(), Err(ParseIdError("m0".to_owned())));
 }
+
+#[test]
+fn checkpoint_serialization_keeps_unsaved_asides_while_normal_serde_filters_them() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Checkpoint {
+        #[serde(serialize_with = "Conversation::serialize_checkpoint")]
+        conversation: Conversation,
+    }
+
+    let mut conversation = Conversation::new();
+    let msg = conversation.push(Message::user("hi"));
+    let saved = Aside::new("note", Author::rig(), serde_json::json!("kept"));
+    let unsaved = Aside::new("ephemeral", Author::rig(), serde_json::json!(7))
+        .after(Some(msg))
+        .unsaved();
+    let id0 = conversation.add_aside(saved.clone());
+    let id1 = conversation.add_aside(unsaved.clone());
+
+    let normal: Conversation =
+        serde_json::from_value(serde_json::to_value(&conversation).expect("normal serde"))
+            .expect("normal restores");
+    assert_eq!(normal.asides().collect::<Vec<_>>(), [(id0, &saved)]);
+
+    let wrapped = Checkpoint { conversation };
+    let restored: Checkpoint =
+        serde_json::from_value(serde_json::to_value(&wrapped).expect("checkpoint serde"))
+            .expect("checkpoint restores");
+    assert_eq!(
+        restored.conversation.asides().collect::<Vec<_>>(),
+        [(id0, &saved), (id1, &unsaved)]
+    );
+    assert_eq!(restored.conversation.lineage(), Lineage::DETACHED);
+    assert!(restored.conversation.unsaved().is_empty());
+}

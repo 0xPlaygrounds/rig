@@ -106,7 +106,7 @@ pub fn is_attachment_text(text: &str) -> bool {
 /// Its serde form is its state: entries, saved asides, halt and the next
 /// ids, without the outbox, the revision or the lineage. A value read back
 /// from it is [`Lineage::DETACHED`].
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(try_from = "State")]
 pub struct Conversation {
     /// What a request sends, so [`messages`](Self::messages) is a slice;
@@ -115,9 +115,7 @@ pub struct Conversation {
     /// Parallel to `messages`.
     meta: Vec<Meta>,
     /// In the order put.
-    #[serde(serialize_with = "saved_asides")]
     asides: Vec<(AsideId, Aside)>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     halted: Option<Halt>,
     /// The id the next new entry gets; only rises, but for a reset to another value.
     next_id: u64,
@@ -125,16 +123,12 @@ pub struct Conversation {
     next_aside: u64,
     /// The changes behind this value: those of the log it continues, then
     /// its own.
-    #[serde(skip)]
     revision: u64,
     /// The log it continues.
-    #[serde(skip)]
     lineage: Lineage,
-    #[serde(skip)]
     unsaved: Vec<ChangeRecord>,
     /// The time edits are made at, set by [`dated`](Self::dated); now when
     /// `None`.
-    #[serde(skip)]
     clock: Option<u64>,
 }
 
@@ -213,11 +207,29 @@ impl TryFrom<State> for Conversation {
     }
 }
 
-fn saved_asides<S: Serializer>(
-    asides: &[(AsideId, Aside)],
+#[derive(Serialize)]
+struct StateRef<'a> {
+    messages: &'a [Arc<Message>],
+    meta: &'a [Meta],
+    #[serde(serialize_with = "serialize_asides")]
+    asides: (&'a [(AsideId, Aside)], bool),
+    #[serde(skip_serializing_if = "Option::is_none")]
+    halted: Option<Halt>,
+    next_id: u64,
+    next_aside: u64,
+}
+
+fn serialize_asides<S: Serializer>(
+    &(asides, all): &(&[(AsideId, Aside)], bool),
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(asides.iter().filter(|(_, aside)| aside.saved))
+    serializer.collect_seq(asides.iter().filter(|(_, aside)| all || aside.saved))
+}
+
+impl Serialize for Conversation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_state(false, serializer)
+    }
 }
 
 impl PartialEq for Conversation {
@@ -557,6 +569,25 @@ impl Conversation {
         let mut conversation = Self::new();
         conversation.extend(messages);
         conversation
+    }
+
+    fn serialize_state<S: Serializer>(&self, all: bool, serializer: S) -> Result<S::Ok, S::Error> {
+        StateRef {
+            messages: &self.messages,
+            meta: &self.meta,
+            asides: (&self.asides, all),
+            halted: self.halted,
+            next_id: self.next_id,
+            next_aside: self.next_aside,
+        }
+        .serialize(serializer)
+    }
+
+    /// Serializes the conversation's full state, including unsaved asides, for
+    /// a durable run checkpoint. Normal [`Serialize`] writes only saved asides;
+    /// both forms deserialize with [`Conversation`]'s standard [`Deserialize`].
+    pub fn serialize_checkpoint<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_state(true, serializer)
     }
 
     // Reading.
