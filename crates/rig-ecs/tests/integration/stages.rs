@@ -5663,3 +5663,41 @@ fn a_reply_a_plugin_puts_in_place_writes_the_events_a_handlers_whole_reply_does(
         .filter(|event| matches!(event, StreamEvent::End { .. }));
     assert_eq!(ends.count(), 3, "{from_handler:?}");
 }
+
+/// What a reader after the exit's stop saw on the exit frame.
+#[derive(Resource, Default)]
+struct AtExit(Vec<(String, Disposition)>);
+
+/// The records of a turn the exit stops are written on the exit frame, for
+/// a reader in `Last` after [`rig_ecs::StopTurnsOnExit`].
+#[test]
+fn the_records_of_a_turn_stopped_on_exit_are_written() {
+    let mut app = app();
+    app.add_tool(Stall).init_resource::<AtExit>().add_systems(
+        Last,
+        (|mut records: MessageReader<EffectRecorded>, mut seen: ResMut<AtExit>| {
+            for EffectRecorded(record) in records.read() {
+                seen.0.push((record.key.to_string(), record.disposition));
+            }
+        })
+        .after(rig_ecs::StopTurnsOnExit),
+    );
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("s1", "stall", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    agent_on(&mut app, &model);
+    let running = run_until(&mut app, |world| {
+        call_named(world, "s1").is_some_and(|call| world.get::<Running>(call).is_some())
+    });
+    assert!(running, "the call runs");
+    app.world_mut().resource_mut::<AtExit>().0.clear();
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+    let seen = app.world().resource::<AtExit>().0.clone();
+    assert!(
+        seen.iter()
+            .any(|(key, how)| key == "tool:stall" && *how == Disposition::Cancelled),
+        "{seen:?}"
+    );
+}
