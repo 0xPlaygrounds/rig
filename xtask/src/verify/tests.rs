@@ -77,13 +77,13 @@ fn a_pr_test_run_leaves_the_heavy_suites_to_the_merge_queue() {
     let all = checks::all();
     let filter = |path: &str| {
         let paths = BTreeSet::from([path.to_owned()]);
-        let (plan, _) = plan::plan(root, &graph, &all, &files, &paths, || {
+        let (plan, _) = plan::plan(root, &graph, &all, &files, &paths, |_| {
             Err(invalid("no lockfile read"))
         })
         .unwrap();
         // The CI jobs read the plan from its encoding.
         let plan = plan::decode(&plan::encode(&plan)).unwrap();
-        let tests = resolve(&graph, &all, &plan, |id| id == "tests").unwrap();
+        let tests = resolve(root, &graph, &all, &plan, |id| id == "tests").unwrap();
         let args = &tests[0].steps[0].args;
         let at = args.iter().position(|a| a == "-E").unwrap();
         (args[at + 1].clone(), plan.contains_key("effect-corpus"))
@@ -187,7 +187,10 @@ fn full_covers_workspace_and_example_targets() {
         let selected = pairs(&harness.unwrap().args, "-p");
         assert_eq!(selected, expected_harness, "Clippy {flag}");
     }
-    let scoped = plan::Plan::from([("clippy".to_owned(), plan::Scope::Packages(plugins.clone()))]);
+    let scoped = plan::Plan::from([(
+        "clippy".to_owned(),
+        plan::Scope::Packages(plugins.clone(), false),
+    )]);
     let scoped = resolve(root, &graph, &all, &scoped, |id| id == "clippy").unwrap();
     let without_defaults = scoped
         .iter()
