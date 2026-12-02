@@ -53,7 +53,8 @@ use rig_core::catalog::{Catalog, ModelSpec, Transport};
 use rig_core::completion::{FinishReason, ToolAnnotations};
 use rig_core::effect::family::Dynamic;
 use rig_core::effect::{
-    Disposition, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor, HandlerKey,
+    Disposition, EffectId, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor,
+    HandlerKey,
 };
 use rig_core::error::ErrorKind;
 use rig_core::message::{Message, StopReason, ToolFunction, ToolName};
@@ -179,7 +180,7 @@ fn app() -> App {
             |mut records: MessageReader<EffectRecorded>,
              mut notices: MessageReader<Notice>,
              mut written: ResMut<Written>| {
-                let records = records.read().map(|recorded| recorded.0.clone());
+                let records = records.read().map(|recorded| recorded.record().clone());
                 written.records.extend(records);
                 let notices = notices.read().map(|notice| notice.text.clone());
                 written.notices.extend(notices);
@@ -5676,7 +5677,7 @@ fn the_records_of_a_turn_stopped_on_exit_are_written() {
     app.add_tool(Stall).init_resource::<AtExit>().add_systems(
         Last,
         (|mut records: MessageReader<EffectRecorded>, mut seen: ResMut<AtExit>| {
-            for EffectRecorded(record) in records.read() {
+            for record in records.read().map(EffectRecorded::record) {
                 seen.0.push((record.key.to_string(), record.disposition));
             }
         })
@@ -5752,4 +5753,69 @@ fn a_call_whose_arguments_miss_the_schema_is_refused_before_it_runs() {
     );
     assert!(!has::<Started>(&app, call));
     assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// Denies an addition of zero, and patches any other to add ten.
+struct Policy;
+
+impl rig_core::serve::Intercept for Policy {
+    fn name(&self) -> String {
+        "policy".to_owned()
+    }
+
+    async fn before(&self, _: EffectId, kind: &EffectKind) -> rig_core::serve::BeforeServe {
+        use rig_core::serve::BeforeServe;
+        match kind {
+            EffectKind::ToolCall { args, .. } if args.contains("\"a\":0") => {
+                BeforeServe::deny("no zeros")
+            }
+            EffectKind::ToolCall { name, .. } => BeforeServe::Patch(EffectKind::ToolCall {
+                name: name.clone(),
+                args: r#"{"a":10,"b":3}"#.to_owned(),
+            }),
+            _ => BeforeServe::Proceed,
+        }
+    }
+}
+
+/// A layer's denial is recorded as answered before it started, with no
+/// start time and no decider; a call it patched ran, and its record keeps
+/// the patch.
+#[test]
+fn a_layers_denial_is_recorded_as_answered_before_start() {
+    let mut app = app();
+    let layered = |args: &str| EffectRequest {
+        handler: Some(Handler(
+            ErasedHandler::new(ToolAdapter::new(Sum)).layered(Policy),
+        )),
+        ..run(Sum, args)
+    };
+    let world = app.world_mut();
+    world.spawn(layered(r#"{"a":0,"b":3}"#));
+    world.spawn(layered(r#"{"a":2,"b":3}"#));
+    let written = |world: &mut World| world.resource::<Written>().records.len() == 2;
+    assert!(run_until(&mut app, written), "{:?}", notices(&app));
+    let records = records(&app);
+    let record = |a: &str| {
+        records.iter().find(
+            |record| matches!(&record.kind, EffectKind::ToolCall { args, .. } if args.contains(a)),
+        )
+    };
+    let denial = record(r#""a":0"#).map(|record| {
+        let kind = record.outcome.as_ref().err().map(|error| error.kind);
+        let by = record.decided_by.clone();
+        (record.disposition, kind, record.started_ms, by)
+    });
+    let refused = Some(ErrorKind::Denied);
+    assert_eq!(
+        denial,
+        Some((Disposition::AnsweredBeforeStart, refused, None, None))
+    );
+    // The record keeps the patched arguments.
+    let ran = record(r#""a":10"#).map(|record| {
+        let by = record.decided_by.clone();
+        let started = record.started_ms.is_some();
+        (record.disposition, record.outcome.is_ok(), started, by)
+    });
+    assert_eq!(ran, Some((Disposition::Ran, true, true, None)));
 }

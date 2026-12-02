@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use bevy_log::warn;
-use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
+use rig_basics::redact::RedactPlugin;
 use rig_core::effect::{Answered, EffectKind, EffectRecord};
 use rig_core::tool::{ToolExecutionError, ToolOutput};
 use rig_harness::prelude::*;
@@ -467,7 +467,7 @@ impl Plugin for LinearPlugin {
             )
             .add_observer(publish_link)
             .add_observer(turn_started)
-            .configure_sets(Last, SessionCloseSystems.after(RecordRedactSystems))
+            .configure_sets(Last, SessionCloseSystems.after(StopTurnsOnExit))
             .add_systems(Startup, start)
             .add_systems(Update, (take_told, sync_section, sync_plan).chain())
             .add_systems(AgentPass, sync_section.in_set(PrepareSystems::Input))
@@ -864,7 +864,7 @@ fn read_records(
     let main = main_agent(&agents)
         .and_then(|agent| ids.get(agent).ok())
         .map(|id| id.0.as_str());
-    for EffectRecorded(record) in records.read() {
+    for record in records.read().map(EffectRecorded::record) {
         let is_main = main.is_some() && record.scope.as_deref() == main;
         linear.record(record, is_main, &mut commands);
     }

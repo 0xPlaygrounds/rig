@@ -143,7 +143,8 @@ fn the_architect_plans_and_the_editor_edits() {
     let named = |name: &str| {
         records
             .iter()
-            .find_map(|EffectRecorded(record)| match &record.kind {
+            .map(EffectRecorded::record)
+            .find_map(|record| match &record.kind {
                 EffectKind::ToolCall { name: tool, .. } if tool == name => Some(record.id),
                 _ => None,
             })
@@ -151,8 +152,9 @@ fn the_architect_plans_and_the_editor_edits() {
     let parent = |id| {
         let record = records
             .iter()
-            .find(|EffectRecorded(record)| record.id == id);
-        record.and_then(|EffectRecorded(record)| record.parent)
+            .map(EffectRecorded::record)
+            .find(|record| record.id == id);
+        record.and_then(|record| record.parent)
     };
     let under = std::iter::successors(named("edit"), |&id| parent(id));
     assert!(under.into_iter().any(|id| Some(id) == named(IMPLEMENT)));

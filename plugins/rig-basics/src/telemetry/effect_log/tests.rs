@@ -36,7 +36,7 @@ fn the_records_of_one_turn_of_an_agent_read_back_from_the_store() {
         record(3, "a", "note", 1),
         record(4, "b", "note", 1),
     ] {
-        app.world_mut().write_message(EffectRecorded(record));
+        EffectRecorded::publish(app.world_mut(), record);
     }
     app.update();
 
@@ -70,8 +70,7 @@ fn a_reopened_session_numbers_its_effects_after_its_log() {
         app.finish();
         app.update();
         for id in [5, 9] {
-            app.world_mut()
-                .write_message(EffectRecorded(record(id, "a", "note", 0)));
+            EffectRecorded::publish(app.world_mut(), record(id, "a", "note", 0));
         }
         app.update();
     }
@@ -116,8 +115,7 @@ fn a_tool_registered_while_running_is_described_in_the_header() {
         )
     });
     app.world_mut().spawn_batch(late);
-    app.world_mut()
-        .write_message(EffectRecorded(record(1, "a", "note", 0)));
+    EffectRecorded::publish(app.world_mut(), record(1, "a", "note", 0));
     app.update();
 
     let header = jsonl::read_session(&store).map(|log| log.header);
@@ -144,7 +142,7 @@ fn a_resumed_session_sends_its_log_to_the_terminal_view() {
     before.finish();
     before.update();
     for record in [record(1, "a", "note", 0), record(2, "a", "subagent", 0)] {
-        before.world_mut().write_message(EffectRecorded(record));
+        EffectRecorded::publish(before.world_mut(), record);
     }
     before.update();
     drop(before);

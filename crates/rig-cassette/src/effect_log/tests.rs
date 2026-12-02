@@ -840,3 +840,87 @@ fn a_key_whose_only_record_was_discarded_is_not_signed() {
     assert!(signed("kept"), "{:?}", log.header.signature);
     assert_eq!(log.records.len(), 1);
 }
+
+/// One key's records sign it once one resolves, taken or not: not while
+/// they are in flight, not when discarded, and it stays signed after the
+/// take. A key whose only record was discarded is never signed.
+#[test]
+fn a_key_is_signed_once_one_of_its_records_resolves() {
+    use rig_core::serve::{DispatchContext, Recorder};
+    let recorder = EffectLogRecorder::new();
+    let begin = |id: u64, key: &str| {
+        recorder.begin(
+            EffectId::from_raw(id),
+            key.into(),
+            custom_kind(),
+            DispatchContext::default(),
+        );
+    };
+    let resolve = |id: u64| {
+        let payload = serde_json::Value::Null;
+        recorder.resolve(EffectId::from_raw(id), Ok(Answered::Custom { payload }));
+    };
+    let signed = |header: LogHeader| -> Vec<String> {
+        header.signature.keys().map(ToString::to_string).collect()
+    };
+    for id in 1..=4 {
+        begin(id, "same");
+    }
+    begin(5, "denied");
+    recorder.discard(EffectId::from_raw(5));
+    assert!(signed(recorder.header()).is_empty(), "nothing resolved");
+    recorder.discard(EffectId::from_raw(2));
+    resolve(1);
+    assert_eq!(signed(recorder.header()), ["same"]);
+    assert_eq!(signed(recorder.log().header), ["same"]);
+    assert_eq!(signed(recorder.take().header), ["same"]);
+    resolve(3);
+    recorder.discard(EffectId::from_raw(3));
+    assert_eq!(signed(recorder.header()), ["same"], "already taken");
+    resolve(4);
+    let log = recorder.take();
+    assert_eq!(log.records.len(), 1);
+    assert_eq!(signed(log.header), ["same"]);
+    assert_eq!(recorder.in_flight(), 0);
+}
+
+/// Stream errors of interleaved dispatches keep their positions: a
+/// snapshot's header keeps all of them, its log and a take only those of
+/// the records they hold, and a later take with nothing resolved holds
+/// none.
+#[test]
+fn interleaved_stream_errors_keep_their_positions_per_record() {
+    use rig_core::serve::{DispatchContext, Recorder};
+    let recorder = EffectLogRecorder::keeping_stream_events();
+    let (first, second) = (EffectId::from_raw(1), EffectId::from_raw(2));
+    for id in [first, second] {
+        let kind = EffectKind::Completion {
+            request: request().into(),
+            stream: true,
+        };
+        recorder.begin(id, "stream".into(), kind, DispatchContext::default());
+    }
+    let error = ErrorReport::new(ErrorKind::Response, "error item");
+    for id in [first, second, first] {
+        recorder.stream_error(id, &error);
+    }
+    recorder.resolve(first, Err(error.clone()));
+    let items = |log: &EffectLog, id| -> Vec<usize> {
+        let errors = log.header.stream_errors.get(&id).into_iter().flatten();
+        errors.map(|error| error.item).collect()
+    };
+    assert_eq!(recorder.header().stream_errors.len(), 2);
+    let log = recorder.log();
+    assert_eq!(
+        (items(&log, first), items(&log, second)),
+        (vec![0, 1], vec![])
+    );
+    let taken = recorder.take();
+    assert_eq!(items(&taken, first), [0, 1]);
+    assert!(items(&taken, second).is_empty());
+    let empty = recorder.take();
+    assert!(empty.records.is_empty() && empty.header.stream_errors.is_empty());
+    assert_eq!(empty.header.signature.len(), 1, "the signature stays");
+    recorder.resolve(second, Err(error));
+    assert_eq!(items(&recorder.take(), second), [0]);
+}

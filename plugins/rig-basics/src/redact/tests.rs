@@ -1,6 +1,6 @@
 use bevy_ecs::system::RunSystemOnce;
 use rig_harness::rig_core::completion::{CompletionRequest, Document, ToolDefinition};
-use rig_harness::rig_core::effect::{Answered, EffectRecord};
+use rig_harness::rig_core::effect::{Answered, Disposition, EffectRecord};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::message::ToolName;
 use rig_harness::rig_core::serde_json::json;
@@ -929,13 +929,36 @@ fn as_sent(secrets: &Secrets, request: CompletionRequest) -> Option<BeforeServe>
         request: Arc::new(request),
         stream: true,
     };
+    sent(secrets, &kind)
+}
+
+/// What the request layer does with `kind`.
+fn sent(secrets: &Secrets, kind: &EffectKind) -> Option<BeforeServe> {
     let layer = AsSent(secrets.clone());
-    let before = std::pin::pin!(layer.before(EffectId::from_raw(1), &kind));
+    let before = std::pin::pin!(layer.before(EffectId::from_raw(1), kind));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     match before.poll(&mut context) {
         std::task::Poll::Ready(sent) => Some(sent),
         std::task::Poll::Pending => None,
     }
+}
+
+/// A tool call is sent with its values' secrets put back, its argument names
+/// as the model gave them.
+#[test]
+fn a_tool_call_is_sent_with_its_names_as_given() {
+    let secrets = Secrets::default();
+    secrets.text("DB_PASSWORD=hunter2hunter2");
+    let args = json!({ "‹SECRET_1›": 1, "q": "‹SECRET_1›" }).to_string();
+    let name = "read".to_owned();
+    let kind = EffectKind::ToolCall { name, args };
+    let args = match sent(&secrets, &kind) {
+        Some(BeforeServe::Patch(EffectKind::ToolCall { args, .. })) => Some(args),
+        _ => None,
+    };
+    let args = args.and_then(|args| serde_json::from_str::<Value>(&args).ok());
+    let revealed = json!({ "‹SECRET_1›": 1, "q": "hunter2hunter2" });
+    assert_eq!(args, Some(revealed));
 }
 
 /// The `edit`-like tool `get_weather`, whose schema requires `old_text`.
@@ -1087,11 +1110,11 @@ fn a_result_keeps_an_images_data_whole() {
 /// made of it.
 #[test]
 fn a_record_keeps_its_request_as_sent() {
-    let mut world = World::new();
-    let secrets = Secrets::default();
-    let _ = secrets.text("A_TOKEN=old_text");
-    world.insert_resource(secrets);
-    world.init_resource::<Messages<EffectRecorded>>();
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let world = app.world_mut();
+    let _ = world.resource::<Secrets>().text("A_TOKEN=old_text");
     // Recorded as given, as a request a gate refused before it was sent is.
     let request = CompletionRequest::new("hi")
         .preamble("my PASSWORD=hunter2hunter2")
@@ -1112,13 +1135,12 @@ fn a_record_keeps_its_request_as_sent() {
         // What a reviewer made of the answer, such as a prefilled reply.
         let reviewed = json!({ "text": "ghp_abcdefghijklmnopqrstuvwxyz0123456789" });
         record.reviewed = Some(Ok(Answered::Custom { payload: reviewed }));
-        world.write_message(EffectRecorded(record));
+        EffectRecorded::publish(world, record);
     }
-    assert!(world.run_system_once(redact_records).is_ok());
     let records = world.run_system_once(|mut records: MessageReader<EffectRecorded>| {
         records
             .read()
-            .map(|EffectRecorded(record)| record.clone())
+            .map(|recorded| recorded.record().clone())
             .collect::<Vec<_>>()
     });
     let records = records.unwrap_or_default();
@@ -1144,6 +1166,117 @@ fn a_record_keeps_its_request_as_sent() {
         call.contains("echo ‹SECRET_1›") && !call.contains("old_text"),
         "{call}"
     );
+}
+
+/// A published record is sealed whole but for its ids and routing key: its
+/// purpose, scope and decider, a custom payload's keys and a value posing as
+/// media, and an imported model request's replies and tool results. A scope
+/// seals the same way on every record, and an agent's id as it is. Published
+/// before the first update, it takes no number a saved session handed out.
+#[test]
+fn a_published_record_is_sealed_whole() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin)
+        .insert_resource(Issued(7));
+    let key = "hunter2hunter2";
+    let (Ok(name), call) = (ToolName::new("shell"), message::CallId::from_wire("c1")) else {
+        return;
+    };
+    let asked = message::ToolCall::new(
+        call.clone(),
+        message::ToolFunction::new(name.clone(), json!({ "q": key })),
+    );
+    let reply = message::AssistantMessage::new(vec![
+        message::AssistantContent::text(format!("it is {key}")),
+        message::AssistantContent::ToolCall(asked),
+    ]);
+    let mut request = CompletionRequest::new("hi");
+    request.chat_history.extend([
+        Arc::new(message::Message::Assistant(reply)),
+        Arc::new(message::Message::tool_result(call, name, key)),
+    ]);
+    let kinds = [
+        EffectKind::ToolCall {
+            name: "shell".to_owned(),
+            args: "{}".to_owned(),
+        },
+        EffectKind::Custom {
+            kind: "import".into(),
+            payload: json!({ key: 1, "‹SECRET_8›": 2 }),
+        },
+        EffectKind::Completion {
+            request: Arc::new(request),
+            stream: false,
+        },
+    ];
+    let posing = json!({ "type": "base64", "value": key });
+    for (id, kind) in (1..).zip(kinds) {
+        let outcome = Ok(Answered::Custom {
+            payload: posing.clone(),
+        });
+        let mut record = EffectRecord::new(EffectId::from_raw(id), "test".into(), kind, outcome);
+        record.purpose = Some(format!("DB_PASSWORD={key}").into());
+        let scope = if id == 3 {
+            "main"
+        } else {
+            "agent-hunter2hunter2"
+        };
+        record.scope = Some(scope.into());
+        record.decided_by = Some(Decider::plugin(format!("gate-{key}")));
+        EffectRecorded::publish(app.world_mut(), record);
+    }
+    let records = published(&app);
+    let shown = serde_json::to_string(&records).unwrap_or_default();
+    assert!(records.len() == 3 && !shown.contains("hunter2"), "{shown}");
+    let purpose = records.first().and_then(|record| record.purpose.as_deref());
+    assert_eq!(purpose, Some("DB_PASSWORD=‹SECRET_8›"));
+    assert!(app.world().resource::<Issued>() == &Issued(8));
+    let scopes: Vec<_> = records.iter().map(|record| record.scope.clone()).collect();
+    assert_eq!(scopes.first(), scopes.get(1), "{scopes:?}");
+    assert_eq!(scopes.get(2), Some(&Some("main".into())));
+}
+
+/// The records `app` published.
+fn published(app: &App) -> Vec<EffectRecord> {
+    let records = app.world().resource::<Messages<EffectRecorded>>();
+    let records = records.iter_current_update_messages();
+    records.map(|record| record.record().clone()).collect()
+}
+
+/// A secret that spells a serde field name leaves that name alone: an
+/// imported call keeps its arguments and its message reads back, so a second
+/// password beside it is sealed. A data map's key that spells it is sealed.
+#[test]
+fn a_secret_spelling_a_field_name_keeps_the_record_shape() {
+    for spelled in ["function", "arguments"] {
+        let mut app = App::new();
+        app.add_message::<EffectRecorded>()
+            .add_plugins(RedactPlugin);
+        let (Ok(name), call) = (ToolName::new("read"), message::CallId::from_wire("c1")) else {
+            return;
+        };
+        let args = json!({ "path": "a.txt", spelled: 1 });
+        let asked = message::ToolCall::new(call, message::ToolFunction::new(name, args));
+        let reply = message::AssistantMessage::new(vec![
+            message::AssistantContent::text(format!("DB_PASSWORD={spelled}")),
+            message::AssistantContent::text("DB_PASSWORD=hunter2hunter2"),
+            message::AssistantContent::ToolCall(asked),
+        ]);
+        let request = CompletionRequest::new("hi").message(message::Message::Assistant(reply));
+        let kind = EffectKind::Completion {
+            request: Arc::new(request),
+            stream: false,
+        };
+        let outcome = Ok(Answered::Custom { payload: json!(1) });
+        let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, outcome);
+        EffectRecorded::publish(app.world_mut(), record);
+        let shown = serde_json::to_string(&published(&app)).unwrap_or_default();
+        let sealed = format!("\"{spelled}\":1");
+        let shows = [r#""path":"a.txt""#, r#""‹SECRET_1›":1"#, &sealed, "hunter2"];
+        let found = shows.map(|text| shown.contains(text));
+        assert_eq!(found, [true, true, false, false], "{shown}");
+    }
 }
 
 /// A fact a call published, under the slot `a_note`.
@@ -1246,14 +1379,13 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
         .add_plugins(RedactPlugin)
         .add_systems(
             Last,
-            (|mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
-                for EffectRecorded(record) in records.read() {
+            |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+                for record in records.read().map(EffectRecorded::record) {
                     if let Ok(text) = serde_json::to_string(record) {
                         seen.0.push(text);
                     }
                 }
-            })
-            .after(RecordRedactSystems),
+            },
         );
     app.finish();
     let kind = EffectKind::ToolCall {
@@ -1262,7 +1394,7 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
     };
     let outcome = Outcome::from(ToolResult::success(ToolOutput::text("ok"))).0;
     let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, outcome);
-    app.world_mut().write_message(EffectRecorded(record));
+    EffectRecorded::publish(app.world_mut(), record);
     app.update();
     let seen = app.world().resource::<Seen>().0.clone();
     assert_eq!(seen.len(), 1);
@@ -1270,5 +1402,161 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
     assert!(
         recorded.contains("‹SECRET_") && !recorded.contains("ghp_"),
         "{recorded}"
+    );
+}
+
+/// What each unordered reader of [`EffectRecorded`] read: its schedule, the
+/// frame, the record's id and its JSON.
+#[derive(Resource, Default)]
+struct RecordsRead(Vec<(&'static str, u32, EffectId, String)>);
+
+/// The frame, counted in `First`.
+#[derive(Resource, Default)]
+struct Frame(u32);
+
+/// Each shell call's record as it was published: its id and its command.
+#[derive(Resource, Default)]
+struct ShellPublished(Vec<(EffectId, String)>);
+
+/// The frame call `s1` settled in, and its id, as it settled.
+#[derive(Resource, Default)]
+struct SettledAt(Option<(u32, EffectId)>);
+
+fn read_records(
+    at: &'static str,
+) -> impl FnMut(MessageReader<EffectRecorded>, Res<Frame>, ResMut<RecordsRead>) {
+    move |mut records, frame, mut read| {
+        for record in records.read().map(EffectRecorded::record) {
+            let text = serde_json::to_string(record).unwrap_or_default();
+            read.0.push((at, frame.0, record.id, text));
+        }
+    }
+}
+
+/// No reader of [`EffectRecorded`], in any schedule and with no ordering,
+/// sees a secret: not a call's revealed arguments, not the output it
+/// printed, not one an editor added after the redactor was added, not on
+/// the frame the app exits on; a later schedule reads a record the frame
+/// it is published. The log written that frame holds the stopped call,
+/// cancelled and redacted, and the refused one, refused.
+#[test]
+fn no_unordered_reader_of_a_record_sees_a_secret() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.with_file_name(format!("redact-readers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok();
+    let key = "hunter2hunter2";
+    let model = MockCompletionModel::from_stream_turns([
+        calls("s0", "shell", json!({ "command": "printf %s ‹SECRET_9›" })),
+        calls("s1", "shell", json!({ "command": "printf %s ‹SECRET_1›" })),
+        reply("Done."),
+        calls(
+            "s2",
+            "shell",
+            json!({ "command": "sleep 5; printf %s ‹SECRET_1›" }),
+        ),
+    ]);
+    let store = MemoryStore::default();
+    let (mut app, wakes) = app_on(&store);
+    app.insert_resource(scripted_models([("test/model", &model)]))
+        .add_plugins((AgentPlugin, EffectLogPlugin, ShellTool, RedactPlugin))
+        .add_observer(
+            |settled: On<Add<Settled>>,
+             calls: Query<(&Effect, &ToolRequest)>,
+             frame: Res<Frame>,
+             mut at: ResMut<SettledAt>| {
+                if let Ok((effect, request)) = calls.get(settled.entity)
+                    && request.call.id.to_string() == "s1"
+                {
+                    at.0 = Some((frame.0, effect.id()));
+                }
+            },
+        )
+        .edit_records(RecordPhase::Edit, move |record, world| {
+            if let EffectKind::ToolCall { args, .. } = &mut record.kind
+                && let Ok(Value::Object(mut fields)) = serde_json::from_str(args)
+            {
+                let command = fields.get("command").and_then(Value::as_str);
+                let command = command.unwrap_or_default().to_owned();
+                fields.insert("planted".to_owned(), key.into());
+                *args = Value::Object(fields).to_string();
+                if let Some(mut shells) = world.get_resource_mut::<ShellPublished>() {
+                    shells.0.push((record.id, command));
+                }
+            }
+        })
+        .init_resource::<RecordsRead>()
+        .init_resource::<Frame>()
+        .init_resource::<ShellPublished>()
+        .init_resource::<SettledAt>()
+        .add_systems(First, |mut frame: ResMut<Frame>| frame.0 += 1)
+        .init_resource::<Ended>()
+        .add_observer(log_ended)
+        .add_systems(Update, read_records("Update"))
+        .add_systems(PostUpdate, read_records("PostUpdate"))
+        .add_systems(Last, read_records("Last"));
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let agent = spawn_root(
+        world,
+        (ModelChoice("test/model".to_owned()), WorkDir(dir.clone())),
+    )
+    .id();
+    let said = format!("Print DB_PASSWORD={key}");
+    world.trigger(Deliver::new(agent, said, DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    // A second turn whose call still runs when the app exits.
+    let world = app.world_mut();
+    world.trigger(Deliver::new(agent, "Again, slowly.", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        world.iter_entities().any(|call| {
+            call.contains::<Running>()
+                && call
+                    .get::<ToolRequest>()
+                    .is_some_and(|request| request.call.id.to_string() == "s2")
+        })
+    });
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+    std::fs::remove_dir_all(&dir).ok();
+    let read = &app.world().resource::<RecordsRead>().0;
+    let leaked = read.iter().filter(|(.., text)| text.contains(key));
+    let leaked: Vec<_> = leaked.map(|(at, frame, id, _)| (at, frame, id)).collect();
+    assert!(leaked.is_empty(), "readers that saw the secret: {leaked:?}");
+    let shells = &app.world().resource::<ShellPublished>().0;
+    let stopped = shells
+        .iter()
+        .find(|(_, command)| command.starts_with("sleep 5"));
+    let stopped = stopped.map(|(id, _)| *id);
+    let settled = app.world().resource::<SettledAt>().0;
+    let read_then = |at: &str| {
+        let then = |(frame, id): (u32, EffectId)| {
+            read.iter()
+                .any(|(when, on, read, _)| (*when, *on, *read) == (at, frame, id))
+        };
+        settled.is_some_and(then)
+    };
+    assert!(read_then("PostUpdate") && read_then("Last"), "{settled:?}");
+    let log = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
+    let log = String::from_utf8(log.unwrap_or_default()).unwrap_or_default();
+    let records = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok());
+    let stopped = records
+        .filter(|record: &EffectRecord| Some(record.id) == stopped)
+        .find_map(|record| match record.kind {
+            EffectKind::ToolCall { args, .. } => serde_json::from_str::<Value>(&args)
+                .ok()
+                .map(|args| (record.disposition, args.get("planted").cloned())),
+            _ => None,
+        });
+    let planted = Some(json!("‹SECRET_1›"));
+    assert_eq!(stopped, Some((Disposition::Cancelled, planted)), "{log}");
+    let refused = |line: &&str| line.contains("\"refusal\":true") && line.contains("tool:shell");
+    assert!(
+        log.lines().any(|line| refused(&line)) && !log.contains(key),
+        "{log}"
     );
 }

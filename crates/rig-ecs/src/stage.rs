@@ -261,6 +261,8 @@ pub struct Effect {
     raw: Option<Result<effect::Answered, ErrorReport>>,
     /// Who decided the answer, when the kernel applied a decision.
     decided_by: Option<Decider>,
+    /// Whether a layer of its handler answered it in the handler's place.
+    layer_answered: bool,
 }
 
 impl Default for Effect {
@@ -280,6 +282,7 @@ impl Effect {
             answered: None,
             raw: None,
             decided_by: None,
+            layer_answered: false,
         }
     }
 
@@ -591,13 +594,80 @@ pub fn despawn_open_children<M: Component>(
 /// kind the kernel knows, such as an [`EffectRequest`], have a record.
 ///
 /// A record holds what its effect really carried, such as tool output and
-/// the request as sent, and a log writer in [`Persist`](crate::Persist)
-/// writes it as given. A plugin changes records before they are written
-/// with a `MessageMutator<EffectRecorded>` system in `Last`, after
-/// [`StopTurnsOnExit`](crate::StopTurnsOnExit) so it also sees the records
-/// of turns the exit stops.
+/// the request as sent, after every editor added with
+/// [`AppRecordsExt::edit_records`] ran on it. Readers in any schedule, with
+/// no ordering, read it sealed and cannot change it.
 #[derive(Message, Clone, Debug)]
-pub struct EffectRecorded(pub EffectRecord);
+pub struct EffectRecorded(EffectRecord);
+
+impl EffectRecorded {
+    /// The sealed record, which a reader cannot change:
+    ///
+    /// ```compile_fail,E0594
+    /// fn edit(recorded: &rig_ecs::stage::EffectRecorded) {
+    ///     recorded.record().purpose = None;
+    /// }
+    /// ```
+    pub fn record(&self) -> &EffectRecord {
+        &self.0
+    }
+
+    /// Writes `record`, such as one a remote worker or a recovered journal
+    /// holds, through the app's editors, as the kernel writes its own.
+    pub fn publish(world: &mut World, record: EffectRecord) {
+        publish(&mut world.into(), record);
+    }
+}
+
+/// When an editor of records runs: every `Edit`, then every `Seal`, each in
+/// the order they were added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordPhase {
+    /// Changes a record, such as to limit its size or normalize its times.
+    Edit,
+    /// Hides what no reader may see, such as credentials, after every edit.
+    Seal,
+}
+
+type RecordEditor = Arc<dyn Fn(&mut EffectRecord, &mut DeferredWorld) + Send + Sync>;
+
+/// The editors of records in the order they run, shared with publications.
+#[derive(Resource, Default)]
+struct RecordEditors(Arc<Vec<(RecordPhase, RecordEditor)>>);
+
+/// Edits every [`EffectRecorded`] record before any reader sees it.
+pub trait AppRecordsExt {
+    /// Runs `edit` on each record as it is written, in `phase`: a trusted
+    /// synchronous transform that publishes no record.
+    fn edit_records(
+        &mut self,
+        phase: RecordPhase,
+        edit: impl Fn(&mut EffectRecord, &mut DeferredWorld) + Send + Sync + 'static,
+    ) -> &mut Self;
+}
+
+impl AppRecordsExt for App {
+    fn edit_records(
+        &mut self,
+        phase: RecordPhase,
+        edit: impl Fn(&mut EffectRecord, &mut DeferredWorld) + Send + Sync + 'static,
+    ) -> &mut Self {
+        let mut editors = self.world_mut().get_resource_or_init::<RecordEditors>();
+        let editors = Arc::make_mut(&mut editors.0);
+        let at = editors.partition_point(|(placed, _)| *placed <= phase);
+        editors.insert(at, (phase, Arc::new(edit)));
+        self
+    }
+}
+
+/// Writes `record` once every editor ran on it.
+fn publish(world: &mut DeferredWorld, mut record: EffectRecord) {
+    let editors = world.get_resource::<RecordEditors>().map(|e| e.0.clone());
+    for (_, edit) in editors.iter().flat_map(|editors| editors.iter()) {
+        edit(&mut record, world);
+    }
+    world.write_message(EffectRecorded(record));
+}
 
 /// On a call of a model's reply that waits for an earlier call of that
 /// reply it must not run beside ([`Footprint`]) to settle. The kernel sets
@@ -1089,7 +1159,7 @@ fn record_unsettled(mut world: DeferredWorld, context: HookContext) {
         return;
     }
     if let Some(record) = assemble(&world, context.entity, Some(Disposition::Cancelled)) {
-        world.write_message(EffectRecorded(record));
+        publish(&mut world, record);
     }
 }
 
@@ -1383,9 +1453,12 @@ fn changes(tool: bool, footprint: Option<&Footprint>) -> bool {
 
 /// Puts what a handler's run left on its effect, unless it was answered
 /// meanwhile: what a tool published, then the outcome.
-fn answer(mut entity: EntityWorldMut, (outcome, published): Ran) {
+fn answer(mut entity: EntityWorldMut, (outcome, published, layer_answered): Ran) {
     if entity.contains::<Outcome>() {
         return;
+    }
+    if let Some(mut effect) = entity.get_mut::<Effect>() {
+        effect.layer_answered = layer_answered;
     }
     if let Some(published) = published {
         entity.insert(Published(published));
@@ -1465,7 +1538,7 @@ fn settle_now(world: &mut World, entity: Entity, disposition: Option<Disposition
         effect.remove::<Running>().insert(Settled);
     }
     if let Some(record) = record {
-        world.write_message(EffectRecorded(record));
+        publish(&mut world.into(), record);
     }
 }
 
@@ -1517,7 +1590,7 @@ fn record_nested(world: &mut World, live: &mut QueryState<&Effect, Without<Settl
     }
     let live: HashSet<EffectId> = live.iter(world).map(Effect::id).collect();
     for record in buffer.take_resolved_where(|id| !live.contains(&id)) {
-        world.write_message(EffectRecorded(record));
+        publish(&mut world.into(), record);
     }
 }
 
@@ -1544,8 +1617,12 @@ fn assemble(
         (true, Some(raw), current) => (Some(raw.clone()), current),
         (_, _, current) => (current, None),
     };
+    let answered = effect.answered.map(|answered| match answered {
+        Disposition::Ran if effect.layer_answered => Disposition::AnsweredBeforeStart,
+        answered => answered,
+    });
     let disposition = disposition
-        .or(effect.answered.filter(|_| outcome.is_some()))
+        .or(answered.filter(|_| outcome.is_some()))
         .unwrap_or(Disposition::Cancelled);
     let outcome = outcome.unwrap_or_else(|| match disposition {
         Disposition::Superseded => Err(ErrorReport::new(
@@ -1580,6 +1657,7 @@ fn assemble(
                 purpose: effect.purpose.clone(),
                 started_ms: world
                     .get::<Started>(entity)
+                    .filter(|_| !effect.layer_answered)
                     .map(|started| millis(started.at)),
                 finished_ms: Some(now_ms()),
                 ..EffectRecord::new(id, key, kind, outcome)

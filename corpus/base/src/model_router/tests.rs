@@ -111,8 +111,9 @@ fn a_plan_goes_to_the_strong_model_and_its_read_only_follow_up_to_the_cheap_one(
         .resource::<Collected<EffectRecorded>>()
         .0
         .iter()
-        .filter(|EffectRecorded(record)| record.kind.name() == "completion")
-        .map(|EffectRecorded(record)| record.key.clone())
+        .map(EffectRecorded::record)
+        .filter(|record| record.kind.name() == "completion")
+        .map(|record| record.key.clone())
         .collect();
     assert_eq!(
         completions,
