@@ -1331,3 +1331,5 @@ async fn embeddings_pair_inputs_in_order_and_check_count_and_width() -> anyhow::
     );
     Ok(())
 }
+
+mod terminal;
