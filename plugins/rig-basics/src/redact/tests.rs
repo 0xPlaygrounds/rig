@@ -1,6 +1,6 @@
 use bevy_ecs::system::RunSystemOnce;
 use rig_harness::rig_core::completion::{CompletionRequest, Document, ToolDefinition};
-use rig_harness::rig_core::effect::{Answered, EffectRecord};
+use rig_harness::rig_core::effect::{Answered, Disposition, EffectRecord};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::message::ToolName;
 use rig_harness::rig_core::serde_json::json;
@@ -1346,17 +1346,27 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
     );
 }
 
-/// What each unordered reader of [`EffectRecorded`] read, by schedule.
+/// What each unordered reader of [`EffectRecorded`] read: its schedule, the
+/// frame, the record's id and its JSON.
 #[derive(Resource, Default)]
-struct RecordsRead(Vec<(&'static str, String)>);
+struct RecordsRead(Vec<(&'static str, u32, EffectId, String)>);
+
+/// The frame, counted in `First`.
+#[derive(Resource, Default)]
+struct Frame(u32);
+
+/// Each shell call's record as it was published: the frame, its id and its
+/// command.
+#[derive(Resource, Default)]
+struct ShellPublished(Vec<(u32, EffectId, String)>);
 
 fn read_records(
     at: &'static str,
-) -> impl FnMut(MessageReader<EffectRecorded>, ResMut<RecordsRead>) {
-    move |mut records, mut read| {
+) -> impl FnMut(MessageReader<EffectRecorded>, Res<Frame>, ResMut<RecordsRead>) {
+    move |mut records, frame, mut read| {
         for record in records.read().map(EffectRecorded::record) {
             let text = serde_json::to_string(record).unwrap_or_default();
-            read.0.push((at, text));
+            read.0.push((at, frame.0, record.id, text));
         }
     }
 }
@@ -1364,8 +1374,9 @@ fn read_records(
 /// No reader of [`EffectRecorded`], in any schedule and with no ordering,
 /// sees a secret: not a call's revealed arguments, not the output it
 /// printed, not one an editor added after the redactor was added, not on
-/// the frame the app exits on. The log written that frame holds the
-/// stopped call, cancelled and redacted, and the refused one, refused.
+/// the frame the app exits on; a later schedule reads a record the frame
+/// it is published. The log written that frame holds the stopped call,
+/// cancelled and redacted, and the refused one, refused.
 #[test]
 fn no_unordered_reader_of_a_record_sees_a_secret() {
     let exe = std::env::current_exe().unwrap_or_default();
@@ -1386,12 +1397,24 @@ fn no_unordered_reader_of_a_record_sees_a_secret() {
     let (mut app, wakes) = app_on(&store);
     app.insert_resource(scripted_models([("test/model", &model)]))
         .add_plugins((AgentPlugin, EffectLogPlugin, ShellTool, RedactPlugin))
-        .edit_records(RecordPhase::Edit, move |record, _| {
-            if let EffectKind::ToolCall { args, .. } = &mut record.kind {
-                args.push_str(" hunter2hunter2");
+        .edit_records(RecordPhase::Edit, move |record, world| {
+            if let EffectKind::ToolCall { args, .. } = &mut record.kind
+                && let Ok(Value::Object(mut fields)) = serde_json::from_str(args)
+            {
+                let command = fields.get("command").and_then(Value::as_str);
+                let command = command.unwrap_or_default().to_owned();
+                fields.insert("planted".to_owned(), key.into());
+                *args = Value::Object(fields).to_string();
+                let frame = world.get_resource::<Frame>().map_or(0, |frame| frame.0);
+                if let Some(mut shells) = world.get_resource_mut::<ShellPublished>() {
+                    shells.0.push((frame, record.id, command));
+                }
             }
         })
         .init_resource::<RecordsRead>()
+        .init_resource::<Frame>()
+        .init_resource::<ShellPublished>()
+        .add_systems(First, |mut frame: ResMut<Frame>| frame.0 += 1)
         .init_resource::<Ended>()
         .add_observer(log_ended)
         .add_systems(Update, read_records("Update"))
@@ -1425,31 +1448,39 @@ fn no_unordered_reader_of_a_record_sees_a_secret() {
     app.update();
     std::fs::remove_dir_all(&dir).ok();
     let read = &app.world().resource::<RecordsRead>().0;
-    let leaked: Vec<String> = read
-        .iter()
-        .filter(|(_, text)| text.contains(key))
-        .map(|(at, text)| {
-            let record = serde_json::from_str::<Value>(text).unwrap_or_default();
-            let field = |name: &str| record.get(name).cloned().unwrap_or_default();
-            format!("{at}: {} {}", field("key"), field("disposition"))
-        })
-        .collect();
-    let shell_at = |at: &str| {
-        read.iter()
-            .any(|(when, text)| *when == at && text.contains("tool:shell"))
+    let leaked = read.iter().filter(|(.., text)| text.contains(key));
+    let leaked: Vec<_> = leaked.map(|(at, frame, id, _)| (at, frame, id)).collect();
+    assert!(leaked.is_empty(), "readers that saw the secret: {leaked:?}");
+    let shells = &app.world().resource::<ShellPublished>().0;
+    let shell = |is: &dyn Fn(&str) -> bool| shells.iter().find(|(.., command)| is(command));
+    let done = shell(&|command| command.starts_with("printf") && !command.contains("_9"));
+    let stopped = shell(&|command| command.starts_with("sleep 5")).map(|(_, id, _)| *id);
+    let read_then = |at: &str| {
+        let then = |(frame, id, _): &(u32, EffectId, _)| {
+            read.iter()
+                .any(|(when, on, read, _)| (*when, on, read) == (at, frame, id))
+        };
+        done.is_some_and(then)
     };
-    assert!(shell_at("PostUpdate") && shell_at("Last"), "{read:?}");
-    assert!(
-        leaked.is_empty(),
-        "readers that saw the secret: {leaked:?} of {} reads",
-        read.len()
-    );
+    assert!(read_then("PostUpdate") && read_then("Last"), "{shells:?}");
     let log = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
     let log = String::from_utf8(log.unwrap_or_default()).unwrap_or_default();
-    let line = |has: &str| {
-        log.lines()
-            .any(|line| line.contains(has) && line.contains("tool:shell"))
-    };
-    assert!(line("\"cancelled\"") && line("\"refusal\":true"), "{log}");
-    assert!(log.contains("‹SECRET_1›") && !log.contains(key), "{log}");
+    let records = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok());
+    let stopped = records
+        .filter(|record: &EffectRecord| Some(record.id) == stopped)
+        .find_map(|record| match record.kind {
+            EffectKind::ToolCall { args, .. } => serde_json::from_str::<Value>(&args)
+                .ok()
+                .map(|args| (record.disposition, args.get("planted").cloned())),
+            _ => None,
+        });
+    let planted = Some(json!("‹SECRET_1›"));
+    assert_eq!(stopped, Some((Disposition::Cancelled, planted)), "{log}");
+    let refused = |line: &&str| line.contains("\"refusal\":true") && line.contains("tool:shell");
+    assert!(
+        log.lines().any(|line| refused(&line)) && !log.contains(key),
+        "{log}"
+    );
 }
