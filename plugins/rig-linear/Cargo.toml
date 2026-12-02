@@ -21,9 +21,9 @@ bevy_log = { workspace = true }
 bevy_reflect = { workspace = true }
 # The webhook's signature.
 hmac = { workspace = true }
-rig-basics = { path = "../rig-basics", version = "0.47.1", default-features = false }
+rig-basics = { path = "../rig-basics", version = "0.47.2", default-features = false }
 rig-core = { workspace = true }
-rig-harness = { path = "../../crates/rig-harness", version = "0.47.1" }
+rig-harness = { path = "../../crates/rig-harness", version = "0.47.2" }
 # The process-wide HTTP client.
 rig-reqwest = { workspace = true }
 schemars = { workspace = true }
