@@ -69,3 +69,26 @@ fn ending_a_run_completes_cancels_or_preserves_remaining_steps() {
     assert_eq!(finished.statuses(), [Completed, Completed, Completed]);
     assert!(!finished.end(End::Done));
 }
+
+#[test]
+fn external_plan_maps_front_agnostic_statuses_to_linear_wire_casing() {
+    let items = [
+        PlanItem::new("Read", PlanStatus::Completed),
+        PlanItem::new("Implement", PlanStatus::InProgress),
+        PlanItem::new("Verify", PlanStatus::Pending),
+        PlanItem::new("Old", PlanStatus::Canceled),
+    ];
+    assert_eq!(
+        serde_json::to_value(PlanStatus::InProgress).ok(),
+        Some(json!("in_progress"))
+    );
+    assert_eq!(
+        external_json(&items),
+        json!([
+            { "content": "Read", "status": "completed" },
+            { "content": "Implement", "status": "inProgress" },
+            { "content": "Verify", "status": "pending" },
+            { "content": "Old", "status": "canceled" },
+        ]),
+    );
+}
