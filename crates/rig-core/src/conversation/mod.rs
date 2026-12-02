@@ -798,8 +798,8 @@ impl Conversation {
         &mut self,
         messages: impl IntoIterator<Item = impl Into<Arc<Message>>>,
     ) -> Result<(), ApplyError> {
-        let entries = messages.into_iter().map(Entry::new).collect();
-        self.try_push(entries, None).map(|_| ())
+        self.try_push(messages.into_iter().map(Entry::new).collect(), None)
+            .map(|_| ())
     }
 
     fn try_push(&mut self, all: Vec<Entry>, by: Option<Author>) -> Result<MessageId, ApplyError> {
@@ -1113,8 +1113,7 @@ impl Conversation {
     /// Fallible [`add_aside`](Self::add_aside); fails without mutating if `next_aside` overflows.
     pub fn try_add_aside(&mut self, aside: Aside) -> Result<AsideId, ApplyError> {
         let id = AsideId(self.next_aside);
-        self.set_aside(id, aside, None)?;
-        Ok(id)
+        self.set_aside(id, aside, None).map(|()| id)
     }
 
     /// Replaces aside `id` with `aside`, in its place; whether there was
@@ -1150,18 +1149,12 @@ impl Conversation {
         }
     }
 
-    fn set_aside(
-        &mut self,
-        id: AsideId,
-        aside: Aside,
-        by: Option<Author>,
-    ) -> Result<(), ApplyError> {
-        if aside.saved {
-            let by = by.or_else(|| Some(aside.author.clone()));
-            let aside = Some(aside);
-            self.try_record(Change::Aside { id, aside }, by)
+    fn set_aside(&mut self, id: AsideId, a: Aside, by: Option<Author>) -> Result<(), ApplyError> {
+        if a.saved {
+            let by = by.or_else(|| Some(a.author.clone()));
+            self.try_record(Change::Aside { id, aside: Some(a) }, by)
         } else {
-            self.place_aside(id, aside)
+            self.place_aside(id, a)
         }
     }
 
@@ -1291,9 +1284,8 @@ impl Conversation {
     /// Applies `change`, built live so it fits, as made now, and records it.
     fn try_record(&mut self, change: Change, by: Option<Author>) -> Result<(), ApplyError> {
         let at = self.now();
-        self.change(&change, at)?;
-        self.log_at(change, by, at);
-        Ok(())
+        self.change(&change, at)
+            .map(|()| self.log_at(change, by, at))
     }
 
     /// Records `change`, already applied, as made now.

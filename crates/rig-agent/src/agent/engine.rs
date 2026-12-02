@@ -426,9 +426,8 @@ where
                 AgentRunStep::Done(response) => {
                     flush_entries!();
                     if let Some((store, log, conversation)) = &mut memory {
-                        if let Err(error) = conversation.try_extend(run.messages().iter().cloned())
-                        {
-                            fail!(run.cancel_error(error.to_string()), break 'outer);
+                        if let Err(e) = conversation.try_extend(run.messages().iter().cloned()) {
+                            fail!(run.cancel_error(e.to_string()), break 'outer);
                         }
                         if let Err(error) = store.save(log, conversation).await {
                             let response = Some(Box::new(response));
