@@ -1417,10 +1417,13 @@ struct RecordsRead(Vec<(&'static str, u32, EffectId, String)>);
 #[derive(Resource, Default)]
 struct Frame(u32);
 
-/// Each shell call's record as it was published: the frame, its id and its
-/// command.
+/// Each shell call's record as it was published: its id and its command.
 #[derive(Resource, Default)]
-struct ShellPublished(Vec<(u32, EffectId, String)>);
+struct ShellPublished(Vec<(EffectId, String)>);
+
+/// The frame call `s1` settled in, and its id, as it settled.
+#[derive(Resource, Default)]
+struct SettledAt(Option<(u32, EffectId)>);
 
 fn read_records(
     at: &'static str,
@@ -1459,6 +1462,18 @@ fn no_unordered_reader_of_a_record_sees_a_secret() {
     let (mut app, wakes) = app_on(&store);
     app.insert_resource(scripted_models([("test/model", &model)]))
         .add_plugins((AgentPlugin, EffectLogPlugin, ShellTool, RedactPlugin))
+        .add_observer(
+            |settled: On<Add<Settled>>,
+             calls: Query<(&Effect, &ToolRequest)>,
+             frame: Res<Frame>,
+             mut at: ResMut<SettledAt>| {
+                if let Ok((effect, request)) = calls.get(settled.entity)
+                    && request.call.id.to_string() == "s1"
+                {
+                    at.0 = Some((frame.0, effect.id()));
+                }
+            },
+        )
         .edit_records(RecordPhase::Edit, move |record, world| {
             if let EffectKind::ToolCall { args, .. } = &mut record.kind
                 && let Ok(Value::Object(mut fields)) = serde_json::from_str(args)
@@ -1467,15 +1482,15 @@ fn no_unordered_reader_of_a_record_sees_a_secret() {
                 let command = command.unwrap_or_default().to_owned();
                 fields.insert("planted".to_owned(), key.into());
                 *args = Value::Object(fields).to_string();
-                let frame = world.get_resource::<Frame>().map_or(0, |frame| frame.0);
                 if let Some(mut shells) = world.get_resource_mut::<ShellPublished>() {
-                    shells.0.push((frame, record.id, command));
+                    shells.0.push((record.id, command));
                 }
             }
         })
         .init_resource::<RecordsRead>()
         .init_resource::<Frame>()
         .init_resource::<ShellPublished>()
+        .init_resource::<SettledAt>()
         .add_systems(First, |mut frame: ResMut<Frame>| frame.0 += 1)
         .init_resource::<Ended>()
         .add_observer(log_ended)
@@ -1514,17 +1529,19 @@ fn no_unordered_reader_of_a_record_sees_a_secret() {
     let leaked: Vec<_> = leaked.map(|(at, frame, id, _)| (at, frame, id)).collect();
     assert!(leaked.is_empty(), "readers that saw the secret: {leaked:?}");
     let shells = &app.world().resource::<ShellPublished>().0;
-    let shell = |is: &dyn Fn(&str) -> bool| shells.iter().find(|(.., command)| is(command));
-    let done = shell(&|command| command.starts_with("printf") && !command.contains("_9"));
-    let stopped = shell(&|command| command.starts_with("sleep 5")).map(|(_, id, _)| *id);
+    let stopped = shells
+        .iter()
+        .find(|(_, command)| command.starts_with("sleep 5"));
+    let stopped = stopped.map(|(id, _)| *id);
+    let settled = app.world().resource::<SettledAt>().0;
     let read_then = |at: &str| {
-        let then = |(frame, id, _): &(u32, EffectId, _)| {
+        let then = |(frame, id): (u32, EffectId)| {
             read.iter()
-                .any(|(when, on, read, _)| (*when, on, read) == (at, frame, id))
+                .any(|(when, on, read, _)| (*when, *on, *read) == (at, frame, id))
         };
-        done.is_some_and(then)
+        settled.is_some_and(then)
     };
-    assert!(read_then("PostUpdate") && read_then("Last"), "{shells:?}");
+    assert!(read_then("PostUpdate") && read_then("Last"), "{settled:?}");
     let log = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
     let log = String::from_utf8(log.unwrap_or_default()).unwrap_or_default();
     let records = log
