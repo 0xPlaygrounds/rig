@@ -222,16 +222,16 @@ fn recording_ranges_and_tail_use_the_normal_grammar_at_every_chunk_boundary() {
         lines.extend(batch.lines);
         let payloads: Vec<_> = events
             .iter()
-            .map(|frame| (frame.event.data.as_str(), frame.event.id.as_str()))
+            .map(|(event, _)| (event.data.as_str(), event.id.as_str()))
             .collect();
         assert_eq!(
             payloads,
             [("one", "7"), ("two", "7"), ("tail", "7")],
             "split {split}"
         );
-        assert_eq!(events.last().map(|frame| frame.end), Some(body.len()));
+        assert_eq!(events.last().map(|(_, end)| *end), Some(body.len()));
         assert_eq!(
-            events.last().map(|frame| frame.event.event.as_ref()),
+            events.last().map(|(event, _)| event.event.as_ref()),
             Some("last")
         );
         assert_eq!(lines.first().map(|line| line.content.clone()), Some(3..8));

@@ -226,20 +226,12 @@ pub struct SseLine {
     pub field: SseField,
 }
 
-/// A parsed event and the byte offset where it became dispatchable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordedSseEvent {
-    /// The grammar's parsed event.
-    pub event: SseEvent,
-    /// Saturating stream offset of its completing line ending or retained EOF.
-    pub end: usize,
-}
-
 /// Parsed events and source lines consumed by a recording operation.
 #[derive(Debug, Default)]
 pub struct SseBatch {
-    /// Events emitted in order, with their completion offsets.
-    pub events: Vec<RecordedSseEvent>,
+    /// Events emitted in order, each paired with the saturating stream offset
+    /// of its completing line ending or retained EOF.
+    pub events: Vec<(SseEvent, usize)>,
     /// Source lines in order, including non-dispatching lines.
     pub lines: Vec<SseLine>,
 }
@@ -395,10 +387,7 @@ impl SseFramer {
         }
         self.dispatch();
         if let Some(Ok(event)) = self.ready.pop() {
-            batch.events.push(RecordedSseEvent {
-                event,
-                end: self.offset,
-            });
+            batch.events.push((event, self.offset));
         }
         batch
     }
@@ -453,10 +442,7 @@ impl SseFramer {
                     field,
                 });
                 if let Some(Ok(event)) = self.ready.pop() {
-                    batch.events.push(RecordedSseEvent {
-                        event,
-                        end: self.offset,
-                    });
+                    batch.events.push((event, self.offset));
                 }
             }
             rest = next;

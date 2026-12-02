@@ -2736,12 +2736,7 @@ pub(crate) fn parse_sse_chunks(
     let mut parsed = BTreeMap::new();
     let mut absorb = |batch: SseBatch| {
         lines.extend(batch.lines);
-        parsed.extend(
-            batch
-                .events
-                .into_iter()
-                .map(|frame| (frame.end, frame.event)),
-        );
+        parsed.extend(batch.events.into_iter().map(|(event, end)| (end, event)));
     };
     let mut start = 0;
     for end in chunk_ends.into_iter().chain(std::iter::once(text.len())) {
