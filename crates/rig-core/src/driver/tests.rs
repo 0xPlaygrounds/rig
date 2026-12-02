@@ -1249,3 +1249,38 @@ async fn a_local_runtime_streams_the_events_it_builds() -> anyhow::Result<()> {
     anyhow::ensure!(model.call(3_u32).await? == [0, 1, 2]);
     Ok(())
 }
+
+/// The two ends the whole-or-cut test leaves out finalize the reply as the
+/// others do: a stall and a decoder's error each keep the document so far.
+#[tokio::test]
+async fn a_stalled_or_rejected_stream_keeps_its_document_so_far() -> anyhow::Result<()> {
+    let delta = r#"{"type":"delta","text":"hi "}"#;
+    let so_far = json!({"type": "message", "text": "hi "});
+    let idle = std::time::Duration::from_millis(100);
+    let silent = Paced {
+        frames: vec![delta],
+        gap: idle / 4,
+    };
+    let rejected = MockStreamingClient {
+        sse_bytes: Bytes::from(format!(
+            "data: {delta}\n\ndata: {{\"type\":\"error\",\"message\":\"boom\"}}\n\n"
+        )),
+    };
+    let mut stalled = Model::new(Echo::streaming(), silent)
+        .with_idle_timeout(Some(idle))
+        .stream(prompt())?;
+    let mut failed = Model::new(Echo::streaming(), rejected).stream(prompt())?;
+    for (end, stream) in [("stall", &mut stalled), ("decoder error", &mut failed)] {
+        let items: Vec<_> = (&mut *stream).collect().await;
+        anyhow::ensure!(
+            items.last().is_some_and(Result::is_err),
+            "the {end} ends the stream: {items:?}"
+        );
+        anyhow::ensure!(
+            stream.partial().raw == so_far,
+            "the {end} keeps the document so far: {}",
+            stream.partial().raw
+        );
+    }
+    Ok(())
+}
