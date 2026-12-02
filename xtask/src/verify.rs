@@ -273,8 +273,7 @@ fn resolve(
         }
         if let Some(fixtures) = pr_fixtures {
             let skip = checks::queue_only(fixtures, plan.contains_key("effect-corpus"));
-            let names: Vec<&str> = skip.iter().map(|(name, _)| *name).collect();
-            println!("tests: left to the merge queue: {}", names.join(", "));
+            println!("{}", queue_note(&skip));
             let filter: Vec<String> = skip.iter().map(|(_, f)| format!("not ({f})")).collect();
             if let Some(step) = check.steps.first_mut() {
                 step.args.extend(["-E".to_owned(), filter.join(" and ")]);
@@ -288,4 +287,10 @@ fn resolve(
         }
     }
     Ok(out)
+}
+
+/// The line a PR's run prints to name the suites it leaves to the queue.
+fn queue_note(skip: &[(&str, String)]) -> String {
+    let names: Vec<&str> = skip.iter().map(|(name, _)| *name).collect();
+    format!("tests: left to the merge queue: {}", names.join(", "))
 }

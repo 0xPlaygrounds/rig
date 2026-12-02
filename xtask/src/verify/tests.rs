@@ -88,17 +88,26 @@ fn a_pr_test_run_leaves_the_heavy_suites_to_the_merge_queue() {
         let at = args.iter().position(|a| a == "-E").unwrap();
         (args[at + 1].clone(), plan.contains_key("effect-corpus"))
     };
-    let queue = ["core::history_conformance::", "long_run_"];
-    let (scans, cells) = ("cassette_(safety|", "golden_pairing");
-    let (core, effect) = filter("crates/rig-core/src/lib.rs");
-    assert!(effect);
-    for family in queue.iter().chain([&scans, &cells]) {
-        assert!(core.contains(family), "{family}: {core}");
-    }
-    let (fixture, _) = filter("crates/rig-cassette/fixtures/cassettes/openai/chat.yaml");
-    assert!(queue.iter().all(|f| fixture.contains(f)) && !fixture.contains(scans));
-    let (store, effect) = filter("crates/rig-qdrant/src/lib.rs");
-    assert!(!effect && !store.contains(cells) && store.contains(scans));
+    let scans = " and not (package(rig-cassette) and test(/^cassette_(safety|usage_census|\
+                 history_survival|cache_prefix)::/))";
+    let cells = " and not ((package(rig-cassette) and test(/(^|::)corpus_/) and not \
+                 test(/^verify::/)) or (package(rig) and test(golden_pairing)) or \
+                 (package(rig-test-support) and test(/(^|::)corpus_/)))";
+    let core = format!(
+        "not (binary_id(rig::integration) and test(/^core::history_conformance::/)) and not \
+         (package(rig-cassette) and test(/(^|::)long_run_/)){scans}{cells}"
+    );
+    assert_eq!(filter("crates/rig-core/src/lib.rs"), (core.clone(), true));
+    let fixture =
+        filter("crates/rig-cassette/fixtures/effects/anthropic_cancelled_stream.effects.json");
+    assert_eq!(fixture, (core.replace(scans, ""), true));
+    let store = filter("crates/rig-qdrant/src/lib.rs");
+    assert_eq!(store, (core.replace(cells, ""), false));
+    assert_eq!(
+        queue_note(&checks::queue_only(false, true)),
+        "tests: left to the merge queue: history conformance, long-run replays, \
+         cassette corpus scans, effect-corpus cells"
+    );
 }
 
 #[test]
