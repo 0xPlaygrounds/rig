@@ -2553,6 +2553,58 @@ async fn a_stop_mid_batch_cancels_with_the_settled_result_and_the_rest_closed() 
     );
 }
 
+/// A tool a hook stopped is cancelled, and a cancelled tool gets no
+/// `on_outcome`: only the call that ran before the stop is observed.
+#[tokio::test]
+async fn a_cancelled_tool_gets_no_outcome() -> anyhow::Result<()> {
+    #[derive(Clone, Default)]
+    struct Observed(Arc<std::sync::Mutex<Vec<bool>>>);
+    impl AgentHook for Observed {
+        async fn on_dispatch(
+            &self,
+            _ctx: &HookContext,
+            event: DispatchEvent<'_>,
+        ) -> DispatchAction {
+            match event.tool_args() {
+                Some(args) if args.contains("\"x\":2") => DispatchAction::stop("stop".to_owned()),
+                _ => DispatchAction::proceed(),
+            }
+        }
+
+        async fn on_outcome(
+            &self,
+            _ctx: &HookContext,
+            event: crate::agent::OutcomeEvent<'_>,
+        ) -> crate::agent::OutcomeAction {
+            if let (Some(result), Ok(mut seen)) = (event.tool_result(), self.0.lock()) {
+                seen.push(result.error().is_some());
+            }
+            crate::agent::OutcomeAction::proceed()
+        }
+    }
+
+    let observed = Observed::default();
+    let ran = AgentBuilder::new(two_terminating_tools_blocking_model())
+        .tool(MockAddTool)
+        .add_hook(observed.clone())
+        .build()
+        .prompt("go")
+        .max_turns(3)
+        .run()
+        .await;
+    anyhow::ensure!(
+        matches!(ran, Err(PromptError::Cancelled { .. })),
+        "the stop cancels the run: {ran:?}"
+    );
+    let seen = observed
+        .0
+        .lock()
+        .map(|seen| seen.clone())
+        .unwrap_or_default();
+    anyhow::ensure!(seen == [false], "only tc1's success is observed: {seen:?}");
+    Ok(())
+}
+
 /// A dispatch hook `DispatchAction::skip` surfaces the skip result as a `ToolResult`
 /// (the model sees it, and it is committed to history) but produces **no**
 /// `ToolExecutionCommitted` — nothing actually ran.
