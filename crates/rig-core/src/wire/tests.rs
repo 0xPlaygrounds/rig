@@ -76,3 +76,32 @@ fn what_a_model_kept_never_makes_two_models_differ() {
     assert!(Arc::ptr_eq(&kept.0, &clone.0), "a model's clones share it");
     assert_eq!(kept, Prepared::default());
 }
+
+/// A one-document reply that arrives some other way decodes, through the
+/// public entry, to what a unary call that received the same body returns.
+/// Its `raw` is what the wire's reassembler rebuilds, which a document wire
+/// does not, so only the live call carries the body there.
+#[tokio::test]
+async fn a_document_body_decodes_as_a_unary_call_gives_it() -> anyhow::Result<()> {
+    let body = r#"{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"usage":{"prompt_tokens":1,"total_tokens":1}}"#;
+    let wire = crate::providers::openai::wire::OpenAIConfig::new("sk-test")
+        .embedding("text-embedding-3-small", None);
+    let request = vec!["a".to_owned()];
+    let http = SequencedHttpClient::new([MockHttpResponse::success(body)]);
+    let mut called = Model::new(wire.clone(), http).call(request.clone()).await?;
+    called.raw = serde_json::Value::Null;
+
+    let decoded = decode_reply(
+        &wire,
+        &request,
+        Mode::Unary,
+        [WireFrame::Bytes(body.as_bytes().to_vec())],
+    )?;
+
+    anyhow::ensure!(
+        serde_json::to_value(&decoded)? == serde_json::to_value(&called)?,
+        "{decoded:?}\n{called:?}"
+    );
+    anyhow::ensure!(decoded.embeddings.len() == 1);
+    Ok(())
+}
