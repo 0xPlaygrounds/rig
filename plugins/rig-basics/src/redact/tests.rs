@@ -952,11 +952,13 @@ fn a_tool_call_is_sent_with_its_names_as_given() {
     let args = json!({ "‹SECRET_1›": 1, "q": "‹SECRET_1›" }).to_string();
     let name = "read".to_owned();
     let kind = EffectKind::ToolCall { name, args };
-    let Some(BeforeServe::Patch(EffectKind::ToolCall { args, .. })) = sent(&secrets, &kind) else {
-        panic!("the call is not revealed");
+    let args = match sent(&secrets, &kind) {
+        Some(BeforeServe::Patch(EffectKind::ToolCall { args, .. })) => Some(args),
+        _ => None,
     };
-    let args: Value = serde_json::from_str(&args).unwrap_or_default();
-    assert_eq!(args, json!({ "‹SECRET_1›": 1, "q": "hunter2hunter2" }));
+    let args = args.and_then(|args| serde_json::from_str::<Value>(&args).ok());
+    let revealed = json!({ "‹SECRET_1›": 1, "q": "hunter2hunter2" });
+    assert_eq!(args, Some(revealed));
 }
 
 /// The `edit`-like tool `get_weather`, whose schema requires `old_text`.
@@ -1224,7 +1226,7 @@ fn a_published_record_is_sealed_whole() {
         record.decided_by = Some(Decider::plugin(format!("gate-{key}")));
         EffectRecorded::publish(app.world_mut(), record);
     }
-    let records = published(&mut app);
+    let records = published(&app);
     let shown = serde_json::to_string(&records).unwrap_or_default();
     assert!(records.len() == 3 && !shown.contains("hunter2"), "{shown}");
     let purpose = records.first().and_then(|record| record.purpose.as_deref());
@@ -1236,15 +1238,10 @@ fn a_published_record_is_sealed_whole() {
 }
 
 /// The records `app` published.
-fn published(app: &mut App) -> Vec<EffectRecord> {
-    let records = app
-        .world_mut()
-        .run_system_once(|mut read: MessageReader<EffectRecorded>| {
-            read.read()
-                .map(|record| record.record().clone())
-                .collect::<Vec<_>>()
-        });
-    records.unwrap_or_default()
+fn published(app: &App) -> Vec<EffectRecord> {
+    let records = app.world().resource::<Messages<EffectRecorded>>();
+    let records = records.iter_current_update_messages();
+    records.map(|record| record.record().clone()).collect()
 }
 
 /// A secret that spells a serde field name leaves that name alone: an
@@ -1274,7 +1271,7 @@ fn a_secret_spelling_a_field_name_keeps_the_record_shape() {
         let outcome = Ok(Answered::Custom { payload: json!(1) });
         let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, outcome);
         EffectRecorded::publish(app.world_mut(), record);
-        let shown = serde_json::to_string(&published(&mut app)).unwrap_or_default();
+        let shown = serde_json::to_string(&published(&app)).unwrap_or_default();
         let sealed = format!("\"{spelled}\":1");
         let shows = [r#""path":"a.txt""#, r#""‹SECRET_1›":1"#, &sealed, "hunter2"];
         let found = shows.map(|text| shown.contains(text));
