@@ -1640,6 +1640,30 @@ fn an_older_format_run_is_refused_by_name() {
     }
 }
 
+/// A genuine format-7 checkpoint (`AgentRun::new("go")` at `8f836c815`) with
+/// top-level keys sorted alphabetically puts `chat_history` and `entries`
+/// before `format`; refusal must still name formats 7 and 8.
+#[test]
+fn genuine_format_7_checkpoint_with_sorted_keys_is_refused_by_format() {
+    const V7_SORTED: &str = concat!(
+        r#"{"chat_history":null,"completion_call_index":0,"completion_calls":[],"#,
+        r#""current_turn":0,"entries":[],"format":7,"invalid_tool_call_retries":0,"#,
+        r#""malformed_tool_call_retries":0,"max_consecutive_malformed_tool_calls":null,"#,
+        r#""max_invalid_tool_call_retries":0,"max_output_retries":0,"max_turns":1,"#,
+        r#""new_messages":[{"content":[{"text":"go","type":"text"}],"role":"user"}],"#,
+        r#""output_retries":0,"output_schema":null,"output_tool_name":null,"#,
+        r#""previous_model":null,"state":{"PreparingRequest":{"rollback_owed":false}},"#,
+        r#""turn_tools":null,"unhandled_invalid_tool_call":"fail","usage":{}}"#,
+    );
+    let error = serde_json::from_str::<AgentRun>(V7_SORTED).expect_err("v7 refused");
+    assert!(
+        error
+            .to_string()
+            .contains("the run is format 7, this rig reads format 8"),
+        "{error}"
+    );
+}
+
 /// Transcript well-formedness has one meaning: whatever a run commits to
 /// its own history must pass `pairing::validate`, which a host resuming a
 /// run in another process (a `/reload`) runs before `AgentRun::from_spec`.
