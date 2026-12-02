@@ -437,7 +437,7 @@ impl Reply {
 
     pub(crate) async fn folded_outcome(
         self,
-        folded: Option<Folded>,
+        folded: Option<Arc<Mutex<Option<Result<Answered, ErrorReport>>>>>,
     ) -> Result<Answered, ErrorReport> {
         match self {
             Self::Outcome(outcome) => outcome,
@@ -476,7 +476,12 @@ impl Reply {
         }
     }
 
-    fn observed(self, streaming: bool, mut seen: Option<Observed>, folded: Option<Folded>) -> Self {
+    fn observed(
+        self,
+        streaming: bool,
+        mut seen: Option<Observed>,
+        folded: Option<Arc<Mutex<Option<Result<Answered, ErrorReport>>>>>,
+    ) -> Self {
         if !streaming && let Self::Outcome(outcome) = self {
             if let Some(seen) = &mut seen {
                 seen.outcome(outcome.clone());
@@ -542,10 +547,6 @@ impl Reply {
     }
 }
 
-// A layer and the recorder at its immediate inner boundary use the same fold.
-// Each outer boundary gets its own slot: a verdict can change that view.
-pub(crate) type Folded = Arc<Mutex<Option<Result<Answered, ErrorReport>>>>;
-
 /// An effect's identity, requested delivery mode, and driver-provided scopes.
 /// Reply transport and cancellation remain owned by the driver.
 pub struct Dispatch {
@@ -556,7 +557,9 @@ pub struct Dispatch {
     /// How many handlers serve it now, one inside another: only the
     /// outermost tells the observer and the fold, once it answered.
     serving: Arc<AtomicUsize>,
-    folded: Option<Folded>,
+    // A layer and the recorder at its immediate inner boundary share this slot.
+    // Each outer boundary gets its own slot: a verdict can change that view.
+    folded: Option<Arc<Mutex<Option<Result<Answered, ErrorReport>>>>>,
 }
 
 impl Dispatch {
@@ -639,7 +642,10 @@ impl Dispatch {
         }
     }
 
-    pub(crate) fn inner(&mut self, folded: Option<Folded>) -> Self {
+    pub(crate) fn inner(
+        &mut self,
+        folded: Option<Arc<Mutex<Option<Result<Answered, ErrorReport>>>>>,
+    ) -> Self {
         let observer = self.observer.as_ref().and_then(|slot| lock(slot).take());
         Self {
             id: self.id,

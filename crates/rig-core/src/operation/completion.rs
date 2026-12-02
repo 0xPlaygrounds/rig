@@ -17,7 +17,7 @@
 //! assert_eq!(finish.reason, Some(FinishReason::Stop));
 //! ```
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::completion::{CompletionRequest, CompletionResponse, FinishReason, Usage};
 use crate::error::ProviderError;
@@ -471,7 +471,7 @@ fn not_open(index: usize) -> ProviderError {
 /// Carry what the open call `draft` has not streamed yet: its start once it
 /// names a tool, then the argument text since the last fragment. A call
 /// that never names a tool stays unseen, as its close drops it.
-fn stream_call(items: &mut Items, draft: &mut Draft) {
+fn stream_call(items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>, draft: &mut Draft) {
     let Body::Call {
         name, arguments, ..
     } = &mut draft.body
@@ -580,7 +580,7 @@ impl ReplyFold {
 
     pub(crate) fn open_item(
         &mut self,
-        items: &mut Items,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         index: usize,
         block: Block,
         item: serde_json::Value,
@@ -630,7 +630,7 @@ impl ReplyFold {
 
     pub(crate) fn push_item(
         &mut self,
-        items: &mut Items,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         index: usize,
         fragment: &str,
     ) -> Result<(), ProviderError> {
@@ -723,7 +723,7 @@ impl ReplyFold {
     /// was cut.
     fn close_item(
         &mut self,
-        items: &mut Items,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         index: usize,
         closing: Closing,
     ) -> Result<(), ProviderError> {
@@ -744,7 +744,7 @@ impl ReplyFold {
     /// Make the closed `draft` at `index` a block of the reply.
     fn settle(
         &mut self,
-        items: &mut Items,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         index: usize,
         draft: Draft,
         (closing, unfinished): (Closing, bool),
@@ -859,7 +859,7 @@ impl ReplyFold {
     /// its end event waits to be taken or once the fold holds it.
     fn edit_ended(
         &mut self,
-        items: &mut Items,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         index: usize,
         edit: impl FnOnce(&mut serde_json::Value),
     ) -> Result<(), ProviderError> {
@@ -884,7 +884,7 @@ impl ReplyFold {
     /// are dropped with a warning.
     fn cite_item(
         &mut self,
-        items: &mut Items,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         index: usize,
         citations: Vec<WireCitation>,
         replace: bool,
@@ -932,7 +932,7 @@ impl ReplyFold {
 
     pub(crate) fn run_item(
         &mut self,
-        items: &mut Items,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         block: Block,
         fragment: &str,
     ) -> Result<usize, ProviderError> {
@@ -965,7 +965,10 @@ impl ReplyFold {
         Ok(index)
     }
 
-    pub(crate) fn end_run(&mut self, items: &mut Items) -> Result<(), ProviderError> {
+    pub(crate) fn end_run(
+        &mut self,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+    ) -> Result<(), ProviderError> {
         match self.run.take() {
             Some(index) => self.close_item(items, index, Closing::Complete),
             None => Ok(()),
@@ -975,7 +978,7 @@ impl ReplyFold {
     /// One whole block at the next position, its native kept as given.
     pub(crate) fn write_content(
         &mut self,
-        items: &mut Items,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         content: AssistantContent,
     ) -> Result<(), ProviderError> {
         let content = match content {
@@ -1003,7 +1006,11 @@ impl ReplyFold {
     /// is unfinished only when the reply was `cut` (its finish truncated
     /// the output), since a finish that did not cut it leaves it a call
     /// the provider sent as it is.
-    pub(crate) fn close_open(&mut self, items: &mut Items, cut: bool) {
+    pub(crate) fn close_open(
+        &mut self,
+        items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+        cut: bool,
+    ) {
         let mut closing: Vec<(usize, Draft, (Closing, bool))> = std::mem::take(&mut self.held)
             .into_iter()
             .map(|(index, draft)| (index, draft, (Closing::Incomplete, cut)))
@@ -1197,7 +1204,7 @@ pub(crate) fn canonical(block: AssistantContent) -> AssistantContent {
 /// while that waits in `items` to be taken, else what the fold holds.
 fn ended_content<'a>(
     choice: &'a mut [Option<AssistantContent>],
-    items: &'a mut Items,
+    items: &'a mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
     position: usize,
 ) -> Option<&'a mut AssistantContent> {
     items
@@ -1223,9 +1230,7 @@ fn item_of(content: &mut AssistantContent) -> Option<&mut serde_json::Value> {
     native.map(|native| &mut native.item)
 }
 
-pub(crate) type Items = std::collections::VecDeque<Result<Item<StreamEvent>, ProviderError>>;
-
-fn emit(items: &mut Items, event: StreamEvent) {
+fn emit(items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>, event: StreamEvent) {
     items.push_back(Ok(Item::Event(event)));
 }
 
