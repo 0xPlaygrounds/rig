@@ -336,3 +336,42 @@ async fn a_name_that_is_no_log_name_fails_the_run_before_the_model_call() {
     );
     assert_eq!(model.request_count(), 0);
 }
+
+/// A run's tool calls and their results reach the saved conversation in
+/// call order, paired, beside its text.
+#[tokio::test]
+async fn a_saved_conversation_keeps_the_runs_tool_calls_and_results() -> anyhow::Result<()> {
+    let store = MemoryStore::default();
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call("tc1", "add", serde_json::json!({"x": 1, "y": 2})),
+        MockTurn::text("3"),
+    ]);
+    let agent = AgentBuilder::new(model)
+        .tool(crate::test_utils::MockAddTool)
+        .memory(store.clone())
+        .conversation("sums")
+        .build();
+    agent.prompt("1 + 2?").max_turns(3).await?;
+    let conversation = load(&store, "sums")?;
+    let messages = conversation.messages();
+    anyhow::ensure!(
+        rig_core::conversation::pairing::validate(messages).is_ok(),
+        "{messages:?}"
+    );
+    let called = messages.iter().any(|message| {
+        matches!(&**message, Message::Assistant(turn)
+            if turn.content.iter().any(|content| matches!(content,
+                rig_core::message::AssistantContent::ToolCall(call) if call.id.to_string() == "tc1")))
+    });
+    let answered = messages.iter().any(|message| {
+        matches!(&**message, Message::User { content }
+            if content.iter().any(|content| matches!(content,
+                rig_core::message::UserContent::ToolResult(result) if result.call.to_string() == "tc1")))
+    });
+    anyhow::ensure!(called && answered, "{messages:?}");
+    anyhow::ensure!(
+        messages.len() == 4,
+        "prompt, call, result, answer: {messages:?}"
+    );
+    Ok(())
+}
