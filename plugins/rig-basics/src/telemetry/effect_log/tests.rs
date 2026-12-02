@@ -59,6 +59,45 @@ fn the_records_of_one_turn_of_an_agent_read_back_from_the_store() {
     );
 }
 
+/// A session opened again numbers its effects after the highest id its log
+/// holds, so no two records of the log share an id.
+#[test]
+fn a_reopened_session_numbers_its_effects_after_its_log() {
+    let store = MemoryStore::default();
+    {
+        let (mut app, _wakes) = app_on(&store);
+        app.add_plugins((AgentPlugin, EffectLogPlugin));
+        app.finish();
+        app.update();
+        for id in [5, 9] {
+            app.world_mut()
+                .write_message(EffectRecorded(record(id, "a", "note", 0)));
+        }
+        app.update();
+    }
+    let (mut app, wakes) = app_on(&store);
+    app.add_plugins((AgentPlugin, EffectLogPlugin));
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let agent = rig_harness::rig_ecs::spawn::spawn_root(world, ()).id();
+    world.trigger(Deliver::new(agent, "hello", DeliveryMode::Queue));
+    let log = app.world().resource::<EffectLog>().clone();
+    let more = |_: &World| log.read().is_ok_and(|records| records.len() > 2);
+    rig_harness_test_support::run_until(&mut app, &wakes, more);
+    let mut ids: Vec<u64> = log
+        .read()
+        .unwrap_or_default()
+        .iter()
+        .map(|record| record.id.as_u64())
+        .collect();
+    assert!(ids.len() > 2, "the new session recorded: {ids:?}");
+    assert!(ids.iter().skip(2).all(|id| *id > 9), "{ids:?}");
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), log.read().map(|r| r.len()).unwrap_or_default());
+}
+
 /// A tool registered while the app runs is described in the log's header,
 /// as the tools registered before it starts are.
 #[test]
