@@ -70,3 +70,27 @@ fn transitive_requirements_need_not_match_the_workspace_pin() {
     ]);
     check(&declared).unwrap();
 }
+
+fn graph(kind: Value) -> Value {
+    let mut packages: Vec<Value> = BEVY_FREE
+        .iter()
+        .map(|name| json!({"id":name, "name":name}))
+        .collect();
+    packages.push(json!({"id":"bevy_ecs", "name":"bevy_ecs"}));
+    let mut nodes: Vec<Value> = BEVY_FREE
+        .iter()
+        .map(|name| json!({"id":name, "deps":[]}))
+        .collect();
+    nodes[1]["deps"] = json!([{"pkg":"bevy_ecs", "dep_kinds":[{"kind":kind}]}]);
+    nodes.push(json!({"id":"bevy_ecs", "deps":[]}));
+    json!({"workspace_members":BEVY_FREE, "packages":packages, "resolve":{"nodes":nodes}})
+}
+
+#[test]
+fn a_library_crate_may_reach_bevy_only_through_dev_or_build_edges() {
+    check_free(&graph(json!("dev"))).unwrap();
+    assert!(matches!(
+        check_free(&graph(Value::Null)),
+        Err(Error::Linked("rig-core", name)) if name == "bevy_ecs"
+    ));
+}

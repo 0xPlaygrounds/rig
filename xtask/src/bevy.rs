@@ -1,5 +1,6 @@
 //! Bevy dependencies use exactly the launcher's [`BEVY_VERSION`] and crates.io
 //! sources. A Bevy plugin links only against the one Bevy version of its app.
+//! The library crates and the launcher link no Bevy at all.
 
 use rig_harness_protocol::BEVY_VERSION;
 use serde_json::Value;
@@ -14,6 +15,75 @@ pub(crate) enum Error {
     Source(String, String),
     #[error("{0} must declare {1} with requirement ={BEVY_VERSION}, got {2}")]
     Requirement(String, String, String),
+    #[error("{0} must not depend on Bevy, but its normal dependencies reach {1}")]
+    Linked(&'static str, String),
+}
+
+/// The packages whose normal dependency graph holds no Bevy crate: the
+/// library a program links (the `rig` facade with default features included)
+/// and the launcher, which talks to its Bevy host only through the protocol.
+const BEVY_FREE: [&str; 8] = [
+    "rig",
+    "rig-core",
+    "rig-agent",
+    "rig-memory",
+    "rig-cassette",
+    "rig-tools",
+    "rig-http",
+    "rig-cli",
+];
+
+/// Fails if a [`BEVY_FREE`] package reaches a `bevy*` crate through normal
+/// dependencies. Cargo's resolve unifies the workspace members' default
+/// features, a superset of each package's own, so a pass here holds for each
+/// package built alone.
+pub(crate) fn check_free(metadata: &Value) -> Result<(), Error> {
+    let packages = metadata["packages"]
+        .as_array()
+        .ok_or(Error::Metadata("packages"))?;
+    let nodes = metadata
+        .pointer("/resolve/nodes")
+        .and_then(Value::as_array)
+        .ok_or(Error::Metadata("resolve nodes"))?;
+    let name_of = |id: &Value| {
+        packages
+            .iter()
+            .find(|package| &package["id"] == id)
+            .and_then(|package| package["name"].as_str())
+    };
+    let members = metadata["workspace_members"]
+        .as_array()
+        .ok_or(Error::Metadata("workspace_members"))?;
+    for root in BEVY_FREE {
+        let start = members
+            .iter()
+            .find(|id| name_of(id) == Some(root))
+            .ok_or(Error::Metadata("a Bevy-free package is not a member"))?;
+        let mut seen = vec![start];
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            let node = nodes
+                .iter()
+                .find(|node| &node["id"] == id)
+                .ok_or(Error::Metadata("package missing from resolve"))?;
+            for dependency in node["deps"].as_array().into_iter().flatten() {
+                let normal = dependency["dep_kinds"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind["kind"].is_null()));
+                let id = &dependency["pkg"];
+                if !normal || seen.contains(&id) {
+                    continue;
+                }
+                let name = name_of(id).ok_or(Error::Metadata("dependency name"))?;
+                if name.starts_with("bevy") {
+                    return Err(Error::Linked(root, name.into()));
+                }
+                seen.push(id);
+                stack.push(id);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check(metadata: &Value) -> Result<(), Error> {

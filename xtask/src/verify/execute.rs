@@ -45,7 +45,9 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
                 "cargo",
                 &["metadata", "--locked", "--format-version", "1"],
             )?;
-            crate::bevy::check(&serde_json::from_str(&metadata)?)
+            let metadata = serde_json::from_str(&metadata)?;
+            crate::bevy::check(&metadata)
+                .and_then(|()| crate::bevy::check_free(&metadata))
                 .map_err(|error| invalid(error.to_string()))
         }
         "@catalog" => crate::catalog::check(root).map_err(invalid),
