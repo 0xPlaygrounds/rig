@@ -70,6 +70,22 @@ fn entries_round_trip_through_serialization_in_append_order() {
 }
 
 #[test]
+fn unsaved_asides_round_trip_verbatim_in_checkpoints() {
+    let mut run = AgentRun::new("p");
+    let saved = entry("note", json!("kept"));
+    let volatile = entry("ephemeral", json!({"token": 7}))
+        .after(Some(rig_core::conversation::MessageId::default()))
+        .unsaved();
+    run.append_entry(saved.clone());
+    run.append_entry(volatile.clone());
+
+    let serialized = serde_json::to_string(&run).expect("run serializes");
+    let restored: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
+    assert_eq!(restored.entries(), [saved, volatile]);
+    assert!(restored.entries().get(1).is_some_and(|aside| !aside.saved));
+}
+
+#[test]
 fn runs_serialize_empty_entries_explicitly() {
     let run = AgentRun::new("p");
     let value = serde_json::to_value(&run).expect("serializes");

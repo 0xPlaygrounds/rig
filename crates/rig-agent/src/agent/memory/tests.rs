@@ -405,3 +405,67 @@ async fn a_transcript_log_and_a_run_checkpoint_refuse_each_other() -> anyhow::Re
     );
     Ok(())
 }
+
+struct RewritePrompt(&'static str);
+
+impl AgentHook for RewritePrompt {
+    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
+        RunStartAction::Rewrite(Message::user(self.0))
+    }
+}
+
+/// A prompt rewritten at run start reaches the memory store only in its
+/// rewritten form: the raw append log never retains the original text.
+#[tokio::test]
+async fn a_rewritten_prompt_leaves_no_original_in_the_raw_memory_log() -> anyhow::Result<()> {
+    let store = MemoryStore::default();
+    let agent = AgentBuilder::new(MockCompletionModel::text("Noted."))
+        .memory(store.clone())
+        .conversation("rewritten")
+        .add_hook(RewritePrompt("redacted prompt"))
+        .build();
+    let response = agent.prompt("ORIGINAL_SECRET_PROMPT").await?;
+    anyhow::ensure!(response.output() == "Noted.");
+    let stored = kept(&store, "rewritten");
+    anyhow::ensure!(stored == ["redacted prompt", "Noted."], "{stored:?}");
+    let raw = store.read_log("rewritten")?;
+    let raw_text = String::from_utf8_lossy(&raw);
+    anyhow::ensure!(
+        !raw_text.contains("ORIGINAL_SECRET_PROMPT"),
+        "original prompt leaked into raw log: {raw_text}"
+    );
+    Ok(())
+}
+
+/// A session opened through [`rig_memory::Writer`] (the entry point the ECS
+/// session log uses) refuses an [`AgentRun`](crate::run::AgentRun)
+/// checkpoint, and a checkpoint reader refuses a session log written by
+/// `Writer`.
+#[test]
+fn a_session_writer_and_a_run_checkpoint_refuse_each_other() -> anyhow::Result<()> {
+    let session_store = Arc::new(MemoryStore::default());
+    let (writer, _) = rig_memory::Writer::open(session_store.clone())?;
+    writer.start();
+    writer.open_log("root", None);
+    let mut conversation = rig_core::conversation::Conversation::new();
+    conversation.push(Message::user("Hello from ECS."));
+    writer.save("root", &mut conversation);
+    writer.flush()?;
+
+    let log = session_store.read_log("root")?;
+    let header = log.split(|byte| *byte == b'\n').next().unwrap_or_default();
+    anyhow::ensure!(
+        serde_json::from_slice::<crate::run::AgentRun>(header).is_err(),
+        "a session writer log's header is not a run checkpoint"
+    );
+
+    let checkpoint_store = Arc::new(MemoryStore::default());
+    let mut checkpoint = serde_json::to_vec(&crate::run::AgentRun::new("Hello."))?;
+    checkpoint.push(b'\n');
+    checkpoint_store.append_log("root", 0, &checkpoint)?;
+    anyhow::ensure!(
+        rig_memory::Writer::open(checkpoint_store).is_err(),
+        "Writer::open refuses a run checkpoint"
+    );
+    Ok(())
+}
