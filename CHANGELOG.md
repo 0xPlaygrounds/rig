@@ -36,7 +36,28 @@ your PR description.## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.
 
 ### Contributors
 
+* [gold-silver-copper](https://github.com/gold-silver-copper)## [0.47.2](https://github.com/0xPlaygrounds/rig/compare/v0.47.1...v0.47.2) - 2026-12-02
+
+### Added
+
+- *(rig-linear)* expose external session plan, outcome, and close seams ([#3475](https://github.com/0xPlaygrounds/rig/pull/3475)) (by [mateobelanger](https://github.com/mateobelanger))
+- *(rig-linear)* mirror a run into a Linear agent session (redaction always on) ([#3474](https://github.com/0xPlaygrounds/rig/pull/3474)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-cli)* keep no-op agent builds quiet ([#3476](https://github.com/0xPlaygrounds/rig/pull/3476)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- *(xtask)* keep vector stores and test-less examples out of the test job ([#3478](https://github.com/0xPlaygrounds/rig/pull/3478)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(xtask)* select only what a Cargo.lock change touches ([#3477](https://github.com/0xPlaygrounds/rig/pull/3477)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(readme)* add animated pixel hero logo (zooming blade stack) ([#2953](https://github.com/0xPlaygrounds/rig/pull/2953)) (by [mateobelanger](https://github.com/mateobelanger))
+
+### Contributors
+
+* [mateobelanger](https://github.com/mateobelanger)
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.47.0...v0.47.1) - 2026-11-25
 
 ### Added
