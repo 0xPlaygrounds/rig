@@ -862,8 +862,17 @@ fn link_section(app: &mut App) -> Option<String> {
         .map(|section| section.text.clone())
 }
 
+/// The URL of the session link the plugin published, if there is one.
+fn published_link(app: &mut App) -> Option<String> {
+    let mut links = app.world_mut().query::<&SessionLink>();
+    links
+        .iter(app.world())
+        .find(|link| link.label == SESSION_LINK_LABEL)
+        .map(|link| link.url.clone())
+}
+
 #[test]
-fn the_agent_is_told_where_its_calls_are_when_the_project_is_known() {
+fn the_agent_and_an_external_session_are_told_where_its_calls_are_when_the_project_is_known() {
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return;
     };
@@ -879,5 +888,12 @@ fn the_agent_is_told_where_its_calls_are_when_the_project_is_known() {
         "{text}"
     );
     assert!(text.contains(session.as_str()), "{text}");
+    let url = published_link(&mut known).unwrap_or_default();
+    assert!(
+        url.starts_with("https://eu.posthog.com/project/4242/activity/explore#q="),
+        "{url}"
+    );
+    assert!(url.contains(session.as_str()), "{url}");
     assert_eq!(link_section(&mut unknown), None);
+    assert_eq!(published_link(&mut unknown), None);
 }

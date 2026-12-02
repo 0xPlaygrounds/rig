@@ -154,9 +154,11 @@ trace_name = "triage agent"
 
 `RIG_POSTHOG_PROJECT_ID`, when set and not empty, overrides `project_id`.
 
-With `project_id`, the plugin adds a `posthog` section to the system prompt: the link to the
-session's calls (`$ai_span`) in PostHog's activity explorer (`/project/<id>/activity/explore`,
-filtered on `$session_id`, oldest first), which the agent can cite instead of listing its calls.
+With `project_id`, the plugin adds a `posthog` section to the system prompt, and publishes a
+`"PostHog trace"` `SessionLink` for an external session front such as
+[`rig-linear`](../rig-linear): the link to the session's calls (`$ai_span`) in PostHog's activity
+explorer (`/project/<id>/activity/explore`, filtered on `$session_id`, oldest first), which the
+agent can cite instead of listing its calls.
 The app's host is the ingestion host without `.i` (`us.i.posthog.com` → `us.posthog.com`).
 
 ## Captures

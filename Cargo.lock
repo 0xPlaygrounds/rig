@@ -14549,6 +14549,7 @@ dependencies = [
  "chrono",
  "glob",
  "regex",
+ "rig-basics",
  "rig-core",
  "rig-harness",
  "rig-reqwest",

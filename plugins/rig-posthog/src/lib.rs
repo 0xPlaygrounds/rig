@@ -31,6 +31,7 @@ mod trace;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use rig_basics::external_session::SessionLink;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::StopTurnsOnExit;
 use serde::Deserialize;
@@ -49,6 +50,9 @@ pub const PROJECT_ID_ENV: &str = "RIG_POSTHOG_PROJECT_ID";
 
 /// The tag of the system prompt section that links the session's calls.
 pub const PROMPT_TAG: &str = "posthog";
+
+/// The label of the [`SessionLink`] to the session's calls, for an external session front.
+pub const SESSION_LINK_LABEL: &str = "PostHog trace";
 
 /// How long the exit waits for the last events to be sent.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
@@ -248,7 +252,8 @@ fn session(telemetry: &Telemetry, paths: Option<Res<SessionPaths>>) -> Session {
     }
 }
 
-/// Tells the agent where its session's tool calls are in PostHog, once the project is known.
+/// Tells the agent, and an external session front such as rig-linear, where its session's tool
+/// calls are in PostHog, once the project is known.
 fn link_session_calls(
     settings: Res<PosthogSettings>,
     paths: Option<Res<SessionPaths>>,
@@ -259,6 +264,10 @@ fn link_session_calls(
         return;
     };
     let link = link::session_calls(&settings.host, project_id, session_id.as_str());
+    commands.spawn((
+        Name::new("session-link:posthog"),
+        SessionLink::new(SESSION_LINK_LABEL, link.clone()),
+    ));
     let text = format!(
         "Every tool call of this session is logged to PostHog. This session's calls, in order, \
          with how each one ended: {link}"
