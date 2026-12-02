@@ -810,3 +810,33 @@ fn every_programs_requirements_are_replayed_and_checked() {
     let refused = EffectLogReplayer::check_header(&conflicting).expect_err("conflicting");
     assert!(refused.message.contains("`shared`"), "{}", refused.message);
 }
+
+/// A key whose only dispatch a layer discarded is not in the log's
+/// signature; a key with another, kept record stays in it.
+#[test]
+fn a_key_whose_only_record_was_discarded_is_not_signed() {
+    use rig_core::serve::{DispatchContext, Recorder};
+    let recorder = EffectLogRecorder::new();
+    let begin = |id: u64, key: &str| {
+        recorder.begin(
+            EffectId::from_raw(id),
+            key.into(),
+            custom_kind(),
+            DispatchContext::default(),
+        );
+    };
+    begin(1, "denied");
+    begin(2, "kept");
+    begin(3, "kept");
+    recorder.discard(EffectId::from_raw(1));
+    recorder.discard(EffectId::from_raw(3));
+    let answer = Ok(Answered::Custom {
+        payload: serde_json::Value::Null,
+    });
+    recorder.resolve(EffectId::from_raw(2), answer);
+    let log = recorder.take();
+    let signed = |key: &str| log.header.signature.get(&HandlerKey::from(key)).is_some();
+    assert!(!signed("denied"), "{:?}", log.header.signature);
+    assert!(signed("kept"), "{:?}", log.header.signature);
+    assert_eq!(log.records.len(), 1);
+}
