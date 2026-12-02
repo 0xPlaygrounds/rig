@@ -108,15 +108,21 @@ fn test_model_serde() {
 
 #[test]
 fn test_model_list_serde() {
-    let list = ModelList {
-        data: vec![ModelInfo::from_id("gpt-4")],
-    };
+    let list = ModelList::new(vec![ModelInfo::from_id("gpt-4")]);
 
     let json = serde_json::to_string(&list).unwrap();
-    assert!(json.contains("gpt-4"));
+    assert_eq!(json, r#"{"data":[{"id":"gpt-4"}]}"#);
 
     let deserialized: ModelList = serde_json::from_str(&json).unwrap();
     assert_eq!(deserialized.len(), 1);
+    assert_eq!(deserialized.next, None);
+
+    let paged = ModelList::page(vec![ModelInfo::from_id("gpt-4")], Some("c2".into()));
+    let paged_json = serde_json::to_string(&paged).unwrap();
+    assert!(paged_json.contains(r#""next":"c2""#));
+    let restored: ModelList = serde_json::from_str(&paged_json).unwrap();
+    assert_eq!(restored.next.as_deref(), Some("c2"));
+    assert_eq!(restored.len(), 1);
 }
 
 #[test]

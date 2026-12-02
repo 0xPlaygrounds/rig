@@ -3,7 +3,7 @@ use crate::error::ProviderError;
 use crate::json_utils::Lenient;
 use crate::{
     model::{ModelInfo, ModelList, listing},
-    operation::{ModelListing, ModelPage, Verify, VerifyDecoder},
+    operation::{ModelListing, Verify, VerifyDecoder},
     providers::internal::{wire::classify_marker_keyed_frame, with_query_pairs},
     wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire},
 };
@@ -41,7 +41,7 @@ fn list_models_path(page_token: Option<&str>) -> String {
 }
 
 /// A decoded model page with an optional nonempty continuation cursor.
-fn parse_models_page(body: &[u8], path: &str) -> Result<ModelPage, ProviderError> {
+fn parse_models_page(body: &[u8], path: &str) -> Result<ModelList, ProviderError> {
     let error =
         |details: &dyn std::fmt::Display| listing::parse_error("Gemini", path, details, body);
     let page: Value = serde_json::from_slice(body)
@@ -59,13 +59,12 @@ fn parse_models_page(body: &[u8], path: &str) -> Result<ModelPage, ProviderError
         })
         .collect::<Result<Vec<_>, _>>()?;
     // Sending an empty cursor would repeatedly fetch the same page.
-    Ok(ModelPage {
-        models: ModelList::new(models),
-        next: page
-            .str("nextPageToken")
+    Ok(ModelList::page(
+        models,
+        page.str("nextPageToken")
             .filter(|token| !token.is_empty())
             .map(str::to_owned),
-    })
+    ))
 }
 
 impl super::GeminiConfig {

@@ -93,12 +93,21 @@ impl fmt::Display for ModelInfo {
 pub struct ModelList {
     /// Model entries in returned order.
     pub data: Vec<ModelInfo>,
+    /// Next page cursor when this list is one page of a listing; `None` on
+    /// the last page and on aggregated listings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 impl ModelList {
     /// Wraps model entries without sorting or deduplicating them.
     pub fn new(data: Vec<ModelInfo>) -> Self {
-        Self { data }
+        Self { data, next: None }
+    }
+
+    /// Wraps one page of model entries with its optional continuation cursor.
+    pub fn page(data: Vec<ModelInfo>, next: Option<String>) -> Self {
+        Self { data, next }
     }
 
     /// Returns whether the list has no entries.

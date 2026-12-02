@@ -14,7 +14,7 @@ use crate::error::EncodeError;
 use crate::error::ProviderError;
 use crate::model::{ModelInfo, ModelList};
 use crate::operation::{
-    Embedding, ModelListing, ModelPage, Rerank as RerankOp, Transcription, Verify as VerifyOp,
+    Embedding, ModelListing, Rerank as RerankOp, Transcription, Verify as VerifyOp,
 };
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire::classify_untyped_line;
@@ -1279,7 +1279,7 @@ impl<'id> Decoder<'id, ModelListing> for ModelsDecoder {
         models: Self::Event,
         out: Out<'id, ModelListing>,
     ) -> Result<Flow, ProviderError> {
-        Ok(out.end(ModelPage { models, next: None }))
+        Ok(out.end(models))
     }
 }
 
