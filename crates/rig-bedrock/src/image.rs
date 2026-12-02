@@ -143,3 +143,6 @@ impl<'id> Decoder<'id, ImageGeneration, Vec<u8>> for ImagesDecoder {
         Ok(out.end(response.normalize()?))
     }
 }
+
+#[cfg(test)]
+mod tests;
