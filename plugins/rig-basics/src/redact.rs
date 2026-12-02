@@ -509,9 +509,14 @@ fn starts_known(vault: &Vault, text: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// [`keep`], at startup and after the exit frame's last records.
+fn keep_count(issued: ResMut<Issued>, secrets: Res<Secrets>) {
+    keep(&secrets, issued.into());
+}
+
 /// The numbers earlier runs handed out stay taken; the ones this run hands
 /// out are saved as taken.
-fn keep_count(mut issued: ResMut<Issued>, secrets: Res<Secrets>) {
+fn keep(secrets: &Secrets, mut issued: Mut<Issued>) {
     let mut vault = secrets.vault();
     while vault.secrets.len() < issued.0 {
         vault.secrets.push(None);
@@ -1096,6 +1101,13 @@ fn seal(record: &mut EffectRecord, secrets: &Secrets, world: &mut DeferredWorld)
             redact::REDACTED,
         ))
     };
+    // Before any number is handed out, even before startup.
+    let keep_in = |world: &mut DeferredWorld| {
+        if let Some(issued) = world.get_resource_mut::<Issued>() {
+            keep(secrets, issued);
+        }
+    };
+    keep_in(world);
     // Every field named, so a new one is sealed or exempt by choice.
     let EffectRecord {
         id: _,
@@ -1147,11 +1159,7 @@ fn seal(record: &mut EffectRecord, secrets: &Secrets, world: &mut DeferredWorld)
         seal_field(secrets, purpose, false, |_| None);
         seal_field(secrets, decided_by, false, |_| None);
     }
-    let count = secrets.vault().secrets.len();
-    if let Some(mut issued) = world.get_resource_mut::<Issued>() {
-        let count = issued.0.max(count);
-        issued.set_if_neq(Issued(count));
-    }
+    keep_in(world);
 }
 
 /// `field` redacted, or `withheld` when its redacted form does not read back.

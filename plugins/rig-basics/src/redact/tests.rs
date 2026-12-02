@@ -1148,12 +1148,14 @@ fn a_record_keeps_its_request_as_sent() {
 /// A published record is sealed whole but for its ids and routing key: its
 /// purpose, scope and decider, a custom payload's keys and a value posing as
 /// media, and an imported model request's replies and tool results. A scope
-/// seals the same way on every record, and an agent's id as it is.
+/// seals the same way on every record, and an agent's id as it is. Published
+/// before the first update, it takes no number a saved session handed out.
 #[test]
 fn a_published_record_is_sealed_whole() {
     let mut app = App::new();
     app.add_message::<EffectRecorded>()
-        .add_plugins(RedactPlugin);
+        .add_plugins(RedactPlugin)
+        .insert_resource(Issued(7));
     let key = "hunter2hunter2";
     let (Ok(name), call) = (ToolName::new("shell"), message::CallId::from_wire("c1")) else {
         return;
@@ -1178,7 +1180,7 @@ fn a_published_record_is_sealed_whole() {
         },
         EffectKind::Custom {
             kind: "import".into(),
-            payload: json!({ key: 1, "‹SECRET_1›": 2 }),
+            payload: json!({ key: 1, "‹SECRET_8›": 2 }),
         },
         EffectKind::Completion {
             request: Arc::new(request),
@@ -1209,10 +1211,10 @@ fn a_published_record_is_sealed_whole() {
         })
         .unwrap_or_default();
     let shown = serde_json::to_string(&records).unwrap_or_default();
-    assert!(
-        records.len() == 3 && shown.contains("‹SECRET_") && !shown.contains("hunter2"),
-        "{shown}"
-    );
+    assert!(records.len() == 3 && !shown.contains("hunter2"), "{shown}");
+    let purpose = records.first().and_then(|record| record.purpose.as_deref());
+    assert_eq!(purpose, Some("DB_PASSWORD=‹SECRET_8›"));
+    assert!(app.world().resource::<Issued>() == &Issued(8));
     let scopes: Vec<_> = records.iter().map(|record| record.scope.clone()).collect();
     assert_eq!(scopes.first(), scopes.get(1), "{scopes:?}");
     assert_eq!(scopes.get(2), Some(&Some("main".into())));
