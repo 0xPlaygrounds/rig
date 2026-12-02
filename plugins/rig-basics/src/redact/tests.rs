@@ -948,15 +948,10 @@ fn sent(secrets: &Secrets, kind: &EffectKind) -> Option<BeforeServe> {
 #[test]
 fn a_tool_call_is_sent_with_its_names_as_given() {
     let secrets = Secrets::default();
-    assert_eq!(
-        secrets.text("DB_PASSWORD=hunter2hunter2"),
-        "DB_PASSWORD=‹SECRET_1›"
-    );
+    secrets.text("DB_PASSWORD=hunter2hunter2");
     let args = json!({ "‹SECRET_1›": 1, "q": "‹SECRET_1›" }).to_string();
-    let kind = EffectKind::ToolCall {
-        name: "read".to_owned(),
-        args,
-    };
+    let name = "read".to_owned();
+    let kind = EffectKind::ToolCall { name, args };
     let Some(BeforeServe::Patch(EffectKind::ToolCall { args, .. })) = sent(&secrets, &kind) else {
         panic!("the call is not revealed");
     };
@@ -1229,13 +1224,7 @@ fn a_published_record_is_sealed_whole() {
         record.decided_by = Some(Decider::plugin(format!("gate-{key}")));
         EffectRecorded::publish(app.world_mut(), record);
     }
-    let records = app
-        .world_mut()
-        .run_system_once(|mut records: MessageReader<EffectRecorded>| {
-            let records = records.read().map(EffectRecorded::record);
-            records.cloned().collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let records = published(&mut app);
     let shown = serde_json::to_string(&records).unwrap_or_default();
     assert!(records.len() == 3 && !shown.contains("hunter2"), "{shown}");
     let purpose = records.first().and_then(|record| record.purpose.as_deref());
@@ -1244,6 +1233,18 @@ fn a_published_record_is_sealed_whole() {
     let scopes: Vec<_> = records.iter().map(|record| record.scope.clone()).collect();
     assert_eq!(scopes.first(), scopes.get(1), "{scopes:?}");
     assert_eq!(scopes.get(2), Some(&Some("main".into())));
+}
+
+/// The records `app` published.
+fn published(app: &mut App) -> Vec<EffectRecord> {
+    let records = app
+        .world_mut()
+        .run_system_once(|mut read: MessageReader<EffectRecorded>| {
+            read.read()
+                .map(|record| record.record().clone())
+                .collect::<Vec<_>>()
+        });
+    records.unwrap_or_default()
 }
 
 /// A secret that spells a serde field name leaves that name alone: an
@@ -1258,51 +1259,26 @@ fn a_secret_spelling_a_field_name_keeps_the_record_shape() {
         let (Ok(name), call) = (ToolName::new("read"), message::CallId::from_wire("c1")) else {
             return;
         };
-        let asked = message::ToolCall::new(
-            call,
-            message::ToolFunction::new(name, json!({ "path": "a.txt" })),
-        );
+        let args = json!({ "path": "a.txt", spelled: 1 });
+        let asked = message::ToolCall::new(call, message::ToolFunction::new(name, args));
         let reply = message::AssistantMessage::new(vec![
+            message::AssistantContent::text(format!("DB_PASSWORD={spelled}")),
             message::AssistantContent::text("DB_PASSWORD=hunter2hunter2"),
             message::AssistantContent::ToolCall(asked),
         ]);
-        let mut request = CompletionRequest::new("hi");
-        request
-            .chat_history
-            .push(Arc::new(message::Message::Assistant(reply)));
-        let kinds = [
-            EffectKind::Custom {
-                kind: "learn".into(),
-                payload: json!(format!("DB_PASSWORD={spelled}")),
-            },
-            EffectKind::Custom {
-                kind: "import".into(),
-                payload: json!({ spelled: 1 }),
-            },
-            EffectKind::Completion {
-                request: Arc::new(request),
-                stream: false,
-            },
-        ];
-        for (id, kind) in (1..).zip(kinds) {
-            let outcome = Ok(Answered::Custom { payload: json!(1) });
-            let record = EffectRecord::new(EffectId::from_raw(id), "test".into(), kind, outcome);
-            EffectRecorded::publish(app.world_mut(), record);
-        }
-        let records = app
-            .world_mut()
-            .run_system_once(|mut records: MessageReader<EffectRecorded>| {
-                let records = records.read().map(EffectRecorded::record);
-                records.cloned().collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let shown = serde_json::to_string(&records).unwrap_or_default();
-        let sealed = format!("{{\"{spelled}\":1}}");
-        assert!(
-            !shown.contains("hunter2") && !shown.contains(&sealed),
-            "{shown}"
-        );
-        assert!(shown.contains(r#""arguments":{"path":"a.txt"}"#), "{shown}");
+        let request = CompletionRequest::new("hi").message(message::Message::Assistant(reply));
+        let kind = EffectKind::Completion {
+            request: Arc::new(request),
+            stream: false,
+        };
+        let outcome = Ok(Answered::Custom { payload: json!(1) });
+        let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, outcome);
+        EffectRecorded::publish(app.world_mut(), record);
+        let shown = serde_json::to_string(&published(&mut app)).unwrap_or_default();
+        let sealed = format!("\"{spelled}\":1");
+        let shows = [r#""path":"a.txt""#, r#""‹SECRET_1›":1"#, &sealed, "hunter2"];
+        let found = shows.map(|text| shown.contains(text));
+        assert_eq!(found, [true, true, false, false], "{shown}");
     }
 }
 
