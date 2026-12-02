@@ -1064,9 +1064,9 @@ fn with_request_id(id: &'static str) -> http::HeaderMap {
 }
 
 /// A unary reply is the typed end value, stamped with the provider and the
-/// request id read from the wire's header, and its `raw` is the provider's
-/// whole body, fields the wire does not model included. A rejected reply's
-/// error carries the same header's id.
+/// request id read from the wire's header, with its usage, and its `raw` is
+/// the provider's whole body, fields the wire does not model included. A
+/// rejected reply's error carries its status, headers and request id.
 #[tokio::test]
 async fn a_unary_reply_is_stamped_with_its_provider_request_id_and_whole_body() -> anyhow::Result<()>
 {
@@ -1085,6 +1085,11 @@ async fn a_unary_reply_is_stamped_with_its_provider_request_id_and_whole_body() 
     let vectors: Vec<_> = response.embeddings.iter().map(|e| e.vec.clone()).collect();
     anyhow::ensure!(vectors == [vec![0.5]], "the typed end value: {vectors:?}");
     anyhow::ensure!(response.provider == "openai", "{}", response.provider);
+    anyhow::ensure!(
+        response.usage.input_tokens == Some(2),
+        "{:?}",
+        response.usage
+    );
     anyhow::ensure!(
         response.provider_request_id.as_deref() == Some("req_ok"),
         "{:?}",
@@ -1106,6 +1111,12 @@ async fn a_unary_reply_is_stamped_with_its_provider_request_id_and_whole_body() 
     anyhow::ensure!(
         error.provider_response_status() == Some(http::StatusCode::BAD_REQUEST),
         "{error:?}"
+    );
+    anyhow::ensure!(
+        error
+            .provider_response_headers()
+            .is_some_and(|headers| headers.contains_key("x-request-id")),
+        "the error keeps the reply's headers: {error:?}"
     );
     Ok(())
 }
