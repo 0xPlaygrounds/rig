@@ -26,9 +26,13 @@ use rig_core::serve::{
 };
 use rig_core::tool::{PublishedContext, ToolContext, ToolResultContext};
 
-/// What a handler's run left: its answer, and what a tool published beside
-/// it, if anything.
-pub(crate) type Ran = (Result<Answered, ErrorReport>, Option<ToolResultContext>);
+/// What a handler's run left: its answer, what a tool published, and
+/// whether a layer answered it in the handler's place.
+pub(crate) type Ran = (
+    Result<Answered, ErrorReport>,
+    Option<ToolResultContext>,
+    bool,
+);
 
 /// The effect ids, and the records of the effects running.
 #[derive(Resource)]
@@ -75,7 +79,8 @@ impl Effects {
     where
         F: ConditionalSendFuture<Output = Result<Answered, ErrorReport>> + 'static,
     {
-        let recorder: Arc<dyn Recorder + Send + Sync> = Arc::new(self.buffer.clone());
+        let buffer = self.buffer.clone();
+        let recorder: Arc<dyn Recorder + Send + Sync> = Arc::new(buffer.clone());
         recorder.begin(id, handler.key().clone(), kind.clone(), origin);
         let published = PublishedContext::new();
         let dispatch = Dispatch::new(id, kind.streams())
@@ -89,6 +94,7 @@ impl Effects {
             (
                 outcome,
                 facts.filter(|facts| *facts != ToolResultContext::default()),
+                !buffer.contains(id),
             )
         }
     }

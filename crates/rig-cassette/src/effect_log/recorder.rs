@@ -7,7 +7,6 @@
 //! ```
 
 use std::{
-    collections::BTreeMap,
     fmt,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -28,11 +27,8 @@ use super::{EffectLog, LogHeader};
 #[derive(Clone, Default)]
 pub struct EffectLogRecorder {
     records: RecordBuffer,
-    /// Locked before the records whenever both are.
+    /// Locked before the records whenever both are; signed by taken ones.
     header: Arc<Mutex<LogHeader>>,
-    /// Records per key, taken or not: the signature names a key while one
-    /// exists, and forgets it when a layer's decision discards the last.
-    touched: Arc<Mutex<BTreeMap<HandlerKey, usize>>>,
 }
 
 impl EffectLogRecorder {
@@ -64,9 +60,9 @@ impl EffectLogRecorder {
     }
 
     /// Return a snapshot of registered handlers and the effect signature
-    /// accumulated from served dispatches.
+    /// accumulated from resolved dispatches.
     pub fn header(&self) -> LogHeader {
-        self.lock_header().clone()
+        self.snapshot().header
     }
 
     /// A copy of every resolved dispatch so far, in dispatch order, under
@@ -75,32 +71,33 @@ impl EffectLogRecorder {
     /// resolves.
     #[must_use = "the log is a copy of the recorder's state"]
     pub fn log(&self) -> EffectLog {
-        let header = self.lock_header();
-        let records = self.records.records();
-        let mut log = EffectLog {
-            header: header.clone(),
-            records,
-        };
-        drop(header);
+        let mut log = self.snapshot();
         log.retain_recorded_errors();
         log
+    }
+
+    /// A copy of the resolved records not taken, under a header signed by them.
+    fn snapshot(&self) -> EffectLog {
+        let header = self.lock_header();
+        let records = self.records.records();
+        let mut header = header.clone();
+        records.iter().for_each(|record| header.sign(record));
+        EffectLog { header, records }
     }
 
     /// Take the resolved dispatches, leaving the recorder holding only the
     /// ones still in flight; the header stays (the signature keeps growing).
     #[must_use = "the taken log is the only copy"]
     pub fn take(&self) -> EffectLog {
-        let mut header = self.lock_header();
-        let taken = self.records.take_resolved();
-        let taken_ids: std::collections::BTreeSet<_> =
-            taken.iter().map(|record| record.id).collect();
-        let taken_header = header.clone();
-        header.stream_errors.retain(|id, _| !taken_ids.contains(id));
-        drop(header);
-        let mut log = EffectLog {
-            header: taken_header,
-            records: taken,
-        };
+        let mut kept = self.lock_header();
+        let records = self.records.take_resolved();
+        records.iter().for_each(|record| kept.sign(record));
+        let header = kept.clone();
+        for record in &records {
+            kept.stream_errors.remove(&record.id);
+        }
+        drop(kept);
+        let mut log = EffectLog { header, records };
         log.retain_recorded_errors();
         log
     }
@@ -166,12 +163,6 @@ impl Recorder for EffectLogRecorder {
     }
 
     fn begin(&self, id: EffectId, key: HandlerKey, kind: EffectKind, origin: DispatchContext) {
-        let mut header = self.lock_header();
-        header
-            .signature
-            .insert_if_absent(key.clone(), kind.family());
-        *crate::lock(&self.touched).entry(key.clone()).or_insert(0) += 1;
-        drop(header);
         self.records.begin(id, key, kind, origin);
     }
 
@@ -179,19 +170,8 @@ impl Recorder for EffectLogRecorder {
     /// record.
     fn discard(&self, id: EffectId) {
         let mut header = self.lock_header();
-        let Some(key) = self.records.remove(id) else {
-            return;
-        };
+        self.records.remove(id);
         header.stream_errors.remove(&id);
-        // A key belongs in the signature only while it has retained or taken records.
-        let mut touched = crate::lock(&self.touched);
-        let remaining = touched.get(&key).copied().unwrap_or(0).saturating_sub(1);
-        if remaining == 0 {
-            touched.remove(&key);
-            header.signature.remove(&key);
-        } else {
-            touched.insert(key, remaining);
-        }
     }
 
     fn patch(&self, id: EffectId, kind: EffectKind) {

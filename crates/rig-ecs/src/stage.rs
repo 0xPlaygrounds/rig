@@ -261,6 +261,8 @@ pub struct Effect {
     raw: Option<Result<effect::Answered, ErrorReport>>,
     /// Who decided the answer, when the kernel applied a decision.
     decided_by: Option<Decider>,
+    /// Whether a layer of its handler answered it in the handler's place.
+    layer_answered: bool,
 }
 
 impl Default for Effect {
@@ -280,6 +282,7 @@ impl Effect {
             answered: None,
             raw: None,
             decided_by: None,
+            layer_answered: false,
         }
     }
 
@@ -1383,9 +1386,12 @@ fn changes(tool: bool, footprint: Option<&Footprint>) -> bool {
 
 /// Puts what a handler's run left on its effect, unless it was answered
 /// meanwhile: what a tool published, then the outcome.
-fn answer(mut entity: EntityWorldMut, (outcome, published): Ran) {
+fn answer(mut entity: EntityWorldMut, (outcome, published, layer_answered): Ran) {
     if entity.contains::<Outcome>() {
         return;
+    }
+    if let Some(mut effect) = entity.get_mut::<Effect>() {
+        effect.layer_answered = layer_answered;
     }
     if let Some(published) = published {
         entity.insert(Published(published));
@@ -1544,8 +1550,12 @@ fn assemble(
         (true, Some(raw), current) => (Some(raw.clone()), current),
         (_, _, current) => (current, None),
     };
+    let answered = effect.answered.map(|answered| match answered {
+        Disposition::Ran if effect.layer_answered => Disposition::AnsweredBeforeStart,
+        answered => answered,
+    });
     let disposition = disposition
-        .or(effect.answered.filter(|_| outcome.is_some()))
+        .or(answered.filter(|_| outcome.is_some()))
         .unwrap_or(Disposition::Cancelled);
     let outcome = outcome.unwrap_or_else(|| match disposition {
         Disposition::Superseded => Err(ErrorReport::new(
@@ -1580,6 +1590,7 @@ fn assemble(
                 purpose: effect.purpose.clone(),
                 started_ms: world
                     .get::<Started>(entity)
+                    .filter(|_| !effect.layer_answered)
                     .map(|started| millis(started.at)),
                 finished_ms: Some(now_ms()),
                 ..EffectRecord::new(id, key, kind, outcome)
