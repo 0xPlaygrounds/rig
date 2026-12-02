@@ -310,7 +310,21 @@ impl Secrets {
         let mut changed = false;
         for entry in &mut asked.chat_history {
             let redacted = match &**entry {
-                _ if whole => self.redacted(&**entry),
+                // Withheld, keeping its role, when it does not read back.
+                entry if whole => self.redaction(entry, true).unwrap_or_else(|_| {
+                    warn!(
+                        "a record's history message is withheld: redacted, it does not read back"
+                    );
+                    Some(match entry {
+                        message::Message::System { .. } => {
+                            message::Message::system(redact::REDACTED)
+                        }
+                        message::Message::User { .. } => message::Message::user(redact::REDACTED),
+                        message::Message::Assistant(_) => {
+                            message::Message::assistant(redact::REDACTED)
+                        }
+                    })
+                }),
                 message::Message::System { content } => {
                     owned(self.text(content)).map(|content| message::Message::System { content })
                 }
