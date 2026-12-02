@@ -39,7 +39,26 @@ pub(crate) const SCOPED: [&str; 5] = ["tests", "doctests", "docs", "clippy", "se
 /// Packages the main test run leaves to their own checks: the Docker suites
 /// (`service-tests`), the trybuild and proc-macro tests (`derive`) and the
 /// replay runner built without the facade's graph (`bus-verification`).
-const OWN_CHECK: [&str; 3] = ["rig-service-tests", "rig-derive", "rig-cassette-minimal"];
+pub(crate) const OWN_CHECK: [&str; 3] = ["rig-service-tests", "rig-derive", "rig-cassette-minimal"];
+
+/// The vector-store crates. Their unit tests run beside the Docker suites
+/// (`service-tests`), which compile them anyway, and the main test run
+/// compiles none of them: it leaves out every feature that brings one in.
+pub(crate) const STORES: [&str; 13] = [
+    "rig-fastembed",
+    "rig-helixdb",
+    "rig-lancedb",
+    "rig-milvus",
+    "rig-mongodb",
+    "rig-neo4j",
+    "rig-postgres",
+    "rig-qdrant",
+    "rig-s3vectors",
+    "rig-scylladb",
+    "rig-sqlite",
+    "rig-surrealdb",
+    "rig-vectorize",
+];
 
 /// Inputs every check reads; a change to one runs the full plan.
 fn shared(path: &str) -> bool {
@@ -292,8 +311,9 @@ pub(crate) fn plan(
     Ok((out, why))
 }
 
-/// The packages a scoped check runs over, from the observing test set.
-fn scoped(
+/// The packages a scoped check runs over, from the observing test set (in
+/// the full plan, every package with all its features).
+pub(crate) fn scoped(
     id: &str,
     graph: &Graph,
     tests: &BTreeMap<String, Features>,
@@ -306,19 +326,53 @@ fn scoped(
     };
     tests
         .iter()
-        .filter(|(name, features)| match id {
-            // Every service suite sits behind a store feature: with none the
-            // check would run zero tests.
-            "service-tests" => {
-                name.as_str() == "rig-service-tests"
-                    && **features != Features::Default(BTreeSet::new())
-            }
-            "tests" => !OWN_CHECK.contains(&name.as_str()),
-            "doctests" | "docs" => lib(name) && name.as_str() != "rig-service-tests",
-            _ => true,
+        .filter_map(|(name, features)| {
+            let keep = match id {
+                // Every service suite sits behind a store feature: with none
+                // the suite would run zero tests.
+                "service-tests" => {
+                    STORES.contains(&name.as_str())
+                        || (name.as_str() == "rig-service-tests"
+                            && *features != Features::Default(BTreeSet::new()))
+                }
+                "tests" => return main_run(graph, name, features).map(|f| (name.clone(), f)),
+                "doctests" | "docs" => lib(name) && name.as_str() != "rig-service-tests",
+                _ => true,
+            };
+            keep.then(|| (name.clone(), features.clone()))
         })
-        .map(|(name, features)| (name.clone(), features.clone()))
         .collect()
+}
+
+/// How the main test run (`tests`) runs `name`, selected with `features`:
+/// without the features that bring in a store (no package's tests are gated
+/// on one). `None` for a package another check runs or an example with no
+/// tests.
+fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> {
+    let p = graph.index(name)?;
+    let package = graph.packages.get(p)?;
+    if OWN_CHECK.contains(&name) || STORES.contains(&name) || package.untested_example {
+        return None;
+    }
+    let store = |f: &str| {
+        graph
+            .resolve(p, &Features::Default(BTreeSet::from([f.to_owned()])), true)
+            .keys()
+            .any(|&q| STORES.contains(&graph.name(q)))
+    };
+    let requested: Vec<&str> = match features {
+        Features::All => package.feature_names().collect(),
+        Features::Default(extra) => extra.iter().map(String::as_str).collect(),
+    };
+    let kept: BTreeSet<String> = requested
+        .iter()
+        .filter(|f| !store(f))
+        .map(|f| (*f).to_owned())
+        .collect();
+    match features {
+        Features::All if kept.len() == requested.len() => Some(Features::All),
+        _ => Some(Features::Default(kept)),
+    }
 }
 
 /// `--features` arguments selecting `features` of each package.

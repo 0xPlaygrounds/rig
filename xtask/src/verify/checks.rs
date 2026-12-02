@@ -556,7 +556,9 @@ pub(super) fn all() -> Vec<Check> {
         ),
         // The runtime suite under all features: every workspace member's lib,
         // bin, test and example targets (Cargo's default `test` selection),
-        // but the packages with checks of their own.
+        // but the packages with checks of their own. In full the planner runs
+        // it over `plan::scoped`'s packages: no vector store, no store
+        // feature, no example without tests.
         check(
             "tests",
             vec![cargo(&[
@@ -575,7 +577,8 @@ pub(super) fn all() -> Vec<Check> {
                 "2",
             ])],
         ),
-        // The Docker-backed storage suites, one feature per store.
+        // The Docker-backed storage suites, one feature per store. In full
+        // the planner adds the stores' own tests (`plan::STORES`).
         check(
             "service-tests",
             vec![cargo(&[
@@ -594,9 +597,9 @@ pub(super) fn all() -> Vec<Check> {
         // No separate `cargo check --workspace --all-features --all-targets`:
         // `tests` compiles workspace lib, bin, test and example targets
         // under the same feature set (Cargo's default `test` target selection),
-        // except the separately executed minimal replay runner. Clippy checks
-        // the default members' --all-targets, and every bench has an explicit
-        // locked compile-only owner, enforced by the verification planner tests.
+        // `service-tests` the stores', and Clippy the default members' and the
+        // test-less examples' --all-targets. Every bench has an explicit locked
+        // compile-only owner, enforced by the verification planner tests.
         // The dependency-floor checker is Python; new verification tooling is Rust.
         check(
             "dependency-floors",
@@ -759,7 +762,8 @@ pub(crate) fn scoped(id: &str, packages: &[String], names: &[&str]) -> Vec<Step>
         // A package may have no tests; a selected Docker suite that runs
         // none is a gap, not a pass.
         "tests" | "service-tests" => {
-            let none = if id == "tests" { "warn" } else { "fail" };
+            let suite = id == "service-tests" && names.contains(&"rig-service-tests");
+            let none = if suite { "fail" } else { "warn" };
             vec![with(
                 &[
                     "nextest",

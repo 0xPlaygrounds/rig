@@ -47,18 +47,18 @@ fn with(features: &[&str]) -> Features {
 }
 
 #[test]
-fn a_store_change_runs_the_store_its_facade_feature_and_its_docker_suite_only() {
+fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
     let plan = planned(&["crates/rig-qdrant/src/lib.rs"]);
-    let tests = packages(&plan, "tests");
-    assert_eq!(tests.get("rig-qdrant"), Some(&Features::All));
-    assert_eq!(tests.get("rig"), Some(&with(&["qdrant"])));
-    for unrelated in ["rig-core", "rig-cassette", "rig-harness", "rig-lancedb"] {
-        assert!(!tests.contains_key(unrelated), "{unrelated}: {tests:?}");
-    }
-    assert_eq!(
-        packages(&plan, "service-tests").get("rig-service-tests"),
-        Some(&with(&["qdrant"]))
-    );
+    let services = packages(&plan, "service-tests");
+    assert_eq!(services.get("rig-qdrant"), Some(&Features::All));
+    assert_eq!(services.get("rig-service-tests"), Some(&with(&["qdrant"])));
+    assert_eq!(services.len(), 2, "{services:?}");
+    // A store change beside a launcher change keeps the facade's default
+    // tests, and alone runs them too (over-selected), without the store.
+    let both = planned(&["crates/rig-cli/src/run.rs", "crates/rig-qdrant/src/lib.rs"]);
+    assert_eq!(packages(&both, "tests").get("rig"), Some(&with(&[])));
+    let tests = BTreeMap::from([("rig".to_owned(), with(&[]))]);
+    assert_eq!(packages(&plan, "tests"), &tests);
     for skipped in [
         "core-all",
         "conformance",
@@ -154,15 +154,16 @@ fn a_core_change_runs_the_isolated_graphs_and_every_store() {
 }
 
 /// Every service suite sits behind a store feature, so a change no store
-/// observes leaves the service check out instead of running zero tests.
+/// feature observes leaves the suites out instead of running zero tests; a
+/// store whose own tests observe it (rig-lancedb's dev-dependency on
+/// rig-agent) still runs them there, not in `tests`.
 #[test]
 fn a_change_no_store_observes_skips_the_service_suite() {
     let plan = planned(&["crates/rig-agent/src/lib.rs"]);
-    assert!(
-        !plan.contains_key("service-tests"),
-        "{:?}",
-        plan.get("service-tests")
-    );
+    let services = packages(&plan, "service-tests");
+    assert!(!services.contains_key("rig-service-tests"), "{services:?}");
+    assert!(services.keys().all(|name| STORES.contains(&name.as_str())));
+    assert!(!packages(&plan, "tests").contains_key("rig-lancedb"));
 }
 
 /// The launcher's process tests run on macOS whenever the launcher changes.
