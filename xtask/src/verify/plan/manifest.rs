@@ -1,10 +1,13 @@
-//! Classify root manifest changes before propagating them through the graph.
+//! Classify root manifest edits as facade or workspace dependency changes.
+//! Other edits require the full plan.
+
 use super::{Graph, Result, invalid};
 use std::{collections::BTreeSet, path::Path};
 use toml::{Table, Value};
 
 const DEPENDENCIES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
+/// Yield keys added, removed, or changed between the tables.
 fn edits<'a>(base: &'a Table, current: &'a Table) -> impl Iterator<Item = &'a str> {
     base.keys()
         .chain(current.keys().filter(|key| !base.contains_key(*key)))
@@ -12,6 +15,7 @@ fn edits<'a>(base: &'a Table, current: &'a Table) -> impl Iterator<Item = &'a st
         .map(String::as_str)
 }
 
+/// Return the optional subtable, or an error if the key has another type.
 fn table<'a>(doc: &'a Table, key: &str) -> Result<Option<&'a Table>> {
     doc.get(key)
         .map(|value| {
@@ -22,6 +26,7 @@ fn table<'a>(doc: &'a Table, key: &str) -> Result<Option<&'a Table>> {
         .transpose()
 }
 
+/// Check whether a member inherits any named dependency, including on specific targets.
 pub(super) fn inherits(doc: &Table, names: &BTreeSet<&str>) -> bool {
     let targets = doc.get("target").and_then(Value::as_table);
     std::iter::once(doc)
@@ -46,6 +51,8 @@ pub(super) fn inherits(doc: &Table, names: &BTreeSet<&str>) -> bool {
         })
 }
 
+/// Add affected package indices and report whether manifest checks are needed.
+/// Return an error for invalid manifests or edits that require the full plan.
 pub(super) fn changes(
     graph: &Graph,
     root: &Path,

@@ -369,17 +369,26 @@ fn root_manifest(base: &str, current: &str) -> (Plan, Vec<String>) {
 
 #[test]
 fn workspace_dependency_edits_change_only_inheritors() {
-    let (plan, why) = root_manifest(
-        "[workspace.dependencies]\ncandle-core = '0.11'",
-        "[workspace.dependencies]\ncandle-core = '0.11.1'",
-    );
-    assert!(
-        why.iter()
-            .any(|line| line.starts_with("changed packages [\"rig-candle\"]")),
-        "{why:?}"
-    );
-    assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
-    assert_eq!(plan.get("guard-dependency-rename"), Some(&Scope::Full));
+    for (base, current) in [
+        ("candle-core = '0.11'", "candle-core = '0.11.1'"),
+        (
+            "candle-core = { version = '0.11', features = [] }",
+            "candle-core = { version = '0.11', features = ['cuda'] }",
+        ),
+        ("", "candle-core = '0.11'"),
+    ] {
+        let (plan, why) = root_manifest(
+            &format!("[workspace.dependencies]\n{base}"),
+            &format!("[workspace.dependencies]\n{current}"),
+        );
+        assert!(
+            why.iter()
+                .any(|line| line.starts_with("changed packages [\"rig-candle\"]")),
+            "{why:?}"
+        );
+        assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
+        assert_eq!(plan.get("guard-dependency-rename"), Some(&Scope::Full));
+    }
     let doc: toml::Table =
         "[target.'cfg(unix)'.build-dependencies]\nalias = { workspace = true }\nother = '1'"
             .parse()
@@ -414,6 +423,17 @@ fn global_or_unusable_manifest_edits_run_every_check_in_full() {
             "workspace.members",
         ),
         ("", "[profile.dev]\nopt-level=1", "profile"),
+        ("", "[patch.crates-io]\nfoo={path='foo'}", "patch"),
+        (
+            "",
+            "[workspace.lints.rust]\nunsafe_code='deny'",
+            "workspace.lints",
+        ),
+        (
+            "",
+            "[workspace.package]\nedition='2024'",
+            "workspace.package",
+        ),
         (
             "[package]\nversion='1'",
             "[package]\nversion='2'",
@@ -442,4 +462,14 @@ fn test_support_members_select_observers_and_the_fixture_selects_its_guard() {
         planned(&["test-support/rig-arbitrary-precision/src/lib.rs"]),
         expected
     );
+    let fixture_manifest = planned(&["test-support/rig-arbitrary-precision/Cargo.toml"]);
+    assert_eq!(
+        fixture_manifest.get("dependency-floors"),
+        Some(&Scope::Full)
+    );
+    assert_eq!(
+        fixture_manifest.get("guard-arbitrary-precision"),
+        Some(&Scope::Full)
+    );
+    assert_ne!(fixture_manifest, full(&checks::all()));
 }

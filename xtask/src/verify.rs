@@ -273,6 +273,9 @@ fn resolve(
             println!("SKIP {}: not selected by the plan", check.id);
             continue;
         };
+        if check.id == "clippy" && harness_packages.len() == checks::HARNESS_PACKAGES.len() {
+            return Err(invalid("no workspace packages found under plugins/"));
+        }
         let mut check = check.clone();
         let scope = match scope {
             plan::Scope::Full => full_scope(graph, &check.id).unwrap_or(plan::Scope::Full),

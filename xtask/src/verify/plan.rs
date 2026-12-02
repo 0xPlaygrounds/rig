@@ -244,6 +244,7 @@ pub(crate) fn plan(
                 .is_some_and(|package| package.dir != root)
                 || facade_path(path)
         });
+        manifests |= path.ends_with("/Cargo.toml");
         let Some(owner) = owner else {
             if path.starts_with("test-support/rig-arbitrary-precision/") {
                 fixture = true;
@@ -252,7 +253,6 @@ pub(crate) fn plan(
             why.push(format!("{path} belongs to no package: every check in full"));
             return Ok((full(all), why));
         };
-        manifests |= path.ends_with("/Cargo.toml");
         changed.insert(owner);
     }
     let dependents = graph.dependents(&changed);

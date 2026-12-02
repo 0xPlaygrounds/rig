@@ -113,15 +113,28 @@ fn full_covers_workspace_and_example_targets() {
         .map(|p| (p.name.clone(), graph::Features::All))
         .collect();
     assert!(!plugins.is_empty());
+    let expected_harness: BTreeSet<_> = [
+        "rig-ecs",
+        "rig-tools",
+        "rig-markdown",
+        "rig-harness",
+        "rig-harness-protocol",
+        "rig-cli",
+        "rig-harness-test-support",
+        "rig-defaults-test-support",
+        "corpus-*",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(plugins.keys().cloned())
+    .collect();
     for flag in ["--all-targets", "--no-default-features"] {
         let harness = clippy.steps.iter().find(|s| {
             s.args.iter().any(|arg| arg == flag)
                 && pairs(&s.args, "-p").contains(checks::CORPUS_PACKAGES)
         });
         let selected = pairs(&harness.unwrap().args, "-p");
-        for name in plugins.keys() {
-            assert!(selected.contains(name), "{name} missing from Clippy {flag}");
-        }
+        assert_eq!(selected, expected_harness, "Clippy {flag}");
     }
     let scoped = plan::Plan::from([("clippy".to_owned(), plan::Scope::Packages(plugins.clone()))]);
     let scoped = resolve(root, &graph, &all, &scoped, |id| id == "clippy").unwrap();
@@ -135,7 +148,10 @@ fn full_covers_workspace_and_example_targets() {
             .keys()
             .eq(pairs(&without_defaults.args, "-p").iter())
     );
-    let clippy = pairs(&clippy.steps.last().unwrap().args, "-p");
+    let examples = clippy.steps.iter().find(|s| {
+        s.args.iter().any(|arg| arg == "--all-features") && s.args.iter().any(|arg| arg == "-p")
+    });
+    let clippy = pairs(&examples.unwrap().args, "-p");
     let (tested, serviced) = (pairs(&tests, "-p"), pairs(&services, "-p"));
     for (id, selected) in [("tests", &tested), ("service-tests", &serviced)] {
         let Some(plan::Scope::Packages(home)) = full_scope(&graph, id) else {
@@ -278,6 +294,17 @@ impl Repo {
         .unwrap();
         Self(path)
     }
+}
+
+#[test]
+fn plan_survives_metadata_failure_from_edited_root_manifest() {
+    let repo = Repo::new();
+    std::fs::write(repo.0.join("Cargo.toml"), "[").unwrap();
+    run(
+        &repo.0,
+        vec!["--plan".into(), "--base".into(), "HEAD".into()],
+    )
+    .expect("an invalid root manifest must fall back to the full plan");
 }
 
 #[test]

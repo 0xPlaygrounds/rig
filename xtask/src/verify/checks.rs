@@ -47,8 +47,8 @@ pub(crate) const HARNESS_PACKAGES: &[&str] = &[
 /// written against the harness's public API to shape and prove the kernel,
 /// one per module of a few `publish = false` packages named
 /// `corpus-<directory>`, so their tests link a few binaries, not one each.
-/// None is a default member; CI builds, lints and tests every one beside
-/// [`HARNESS_PACKAGES`], so a kernel change that breaks one fails CI.
+/// None is a default member. CI builds, lints and tests them alongside
+/// the harness packages and workspace plugins.
 pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
 pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
     let step = |mode| {
