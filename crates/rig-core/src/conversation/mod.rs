@@ -106,7 +106,7 @@ pub fn is_attachment_text(text: &str) -> bool {
 /// Its serde form is its state: entries, saved asides, halt and the next
 /// ids, without the outbox, the revision or the lineage. A value read back
 /// from it is [`Lineage::DETACHED`].
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(try_from = "State")]
 pub struct Conversation {
     /// What a request sends, so [`messages`](Self::messages) is a slice;
@@ -115,9 +115,7 @@ pub struct Conversation {
     /// Parallel to `messages`.
     meta: Vec<Meta>,
     /// In the order put.
-    #[serde(serialize_with = "saved_asides")]
     asides: Vec<(AsideId, Aside)>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     halted: Option<Halt>,
     /// The id the next new entry gets; only rises, but for a reset to another value.
     next_id: u64,
@@ -125,16 +123,12 @@ pub struct Conversation {
     next_aside: u64,
     /// The changes behind this value: those of the log it continues, then
     /// its own.
-    #[serde(skip)]
     revision: u64,
     /// The log it continues.
-    #[serde(skip)]
     lineage: Lineage,
-    #[serde(skip)]
     unsaved: Vec<ChangeRecord>,
     /// The time edits are made at, set by [`dated`](Self::dated); now when
     /// `None`.
-    #[serde(skip)]
     clock: Option<u64>,
 }
 
@@ -213,11 +207,30 @@ impl TryFrom<State> for Conversation {
     }
 }
 
-fn saved_asides<S: Serializer>(
-    asides: &[(AsideId, Aside)],
+#[derive(Serialize)]
+#[serde(rename = "Conversation")]
+struct StateRef<'a> {
+    messages: &'a [Arc<Message>],
+    meta: &'a [Meta],
+    #[serde(serialize_with = "serialize_asides")]
+    asides: (&'a [(AsideId, Aside)], bool),
+    #[serde(skip_serializing_if = "Option::is_none")]
+    halted: Option<Halt>,
+    next_id: u64,
+    next_aside: u64,
+}
+
+fn serialize_asides<S: Serializer>(
+    &(asides, all): &(&[(AsideId, Aside)], bool),
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(asides.iter().filter(|(_, aside)| aside.saved))
+    serializer.collect_seq(asides.iter().filter(|(_, aside)| all || aside.saved))
+}
+
+impl Serialize for Conversation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_state(false, serializer)
+    }
 }
 
 impl PartialEq for Conversation {
@@ -534,10 +547,24 @@ pub enum ApplyError {
     /// The change does not match the conversation.
     #[error("{0}")]
     Mismatch(String),
+    /// An id counter (`next_id` or `next_aside`) has no remaining headroom.
+    #[error("id counter {0} is exhausted")]
+    Exhausted(&'static str),
 }
 
 fn mismatch(why: String) -> ApplyError {
     ApplyError::Mismatch(why)
+}
+
+fn next_counter(id: u64, n: u64, counter: &'static str) -> Result<u64, ApplyError> {
+    id.checked_add(n).ok_or(ApplyError::Exhausted(counter))
+}
+
+fn or_drop<T: Default>(result: Result<T, ApplyError>) -> T {
+    result.unwrap_or_else(|error| {
+        tracing::error!(%error, "a conversation edit did not fit; dropped");
+        T::default()
+    })
 }
 
 /// The first characters of the agent id `id`, enough to tell agents apart.
@@ -557,6 +584,25 @@ impl Conversation {
         let mut conversation = Self::new();
         conversation.extend(messages);
         conversation
+    }
+
+    fn serialize_state<S: Serializer>(&self, all: bool, serializer: S) -> Result<S::Ok, S::Error> {
+        StateRef {
+            messages: &self.messages,
+            meta: &self.meta,
+            asides: (&self.asides, all),
+            halted: self.halted,
+            next_id: self.next_id,
+            next_aside: self.next_aside,
+        }
+        .serialize(serializer)
+    }
+
+    /// Serializes the conversation's full state, including unsaved asides, for
+    /// a durable run checkpoint. Normal [`Serialize`] writes only saved asides;
+    /// both forms deserialize with [`Conversation`]'s standard [`Deserialize`].
+    pub fn serialize_checkpoint<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_state(true, serializer)
     }
 
     // Reading.
@@ -738,41 +784,42 @@ impl Conversation {
     pub fn push(&mut self, entry: impl Into<Entry>) -> MessageId {
         let entry = entry.into();
         let by = entry.author.clone();
-        let mut ids = self.push_entries(vec![entry], by);
-        ids.pop().unwrap_or(MessageId(self.next_id))
+        or_drop(self.try_push(vec![entry], by).map(Some)).unwrap_or(MessageId(self.next_id))
     }
 
     /// Pushes each of `messages` as its own entry without an author, in one
     /// change, as [`push`](Self::push) does.
     pub fn extend(&mut self, messages: impl IntoIterator<Item = impl Into<Arc<Message>>>) {
-        let entries = messages.into_iter().map(Entry::new).collect();
-        self.push_entries(entries, None);
+        or_drop(self.try_extend(messages));
     }
 
-    fn push_entries(&mut self, entries: Vec<Entry>, by: Option<Author>) -> Vec<MessageId> {
-        if entries.is_empty() {
-            return Vec::new();
+    /// Fallible [`extend`](Self::extend); fails without mutating if `next_id` overflows.
+    pub fn try_extend(
+        &mut self,
+        messages: impl IntoIterator<Item = impl Into<Arc<Message>>>,
+    ) -> Result<(), ApplyError> {
+        self.try_push(messages.into_iter().map(Entry::new).collect(), None)
+            .map(|_| ())
+    }
+
+    fn try_push(&mut self, all: Vec<Entry>, by: Option<Author>) -> Result<MessageId, ApplyError> {
+        if all.is_empty() {
+            return Ok(MessageId(self.next_id));
         }
         let stop = (self.halted == Some(Halt::Stopped))
             .then(|| Entry::new(Message::user(STOPPED)).by(Author::rig()));
+        let count = (all.len() + usize::from(stop.is_some())) as u64;
+        next_counter(self.next_id, count, "next_id")?;
         let mut next = self.next_id;
-        let mut ids = Vec::with_capacity(entries.len());
         let mut fill = |mut entry: Entry| {
-            let id = MessageId(next);
-            next = next.saturating_add(1);
-            entry.id = Some(id);
+            entry.id = Some(MessageId(next));
             entry.made = None;
-            (entry, id)
-        };
-        let stop = stop.map(|entry| fill(entry).0);
-        let entries = entries.into_iter().map(|entry| {
-            let (entry, id) = fill(entry);
-            ids.push(id);
+            next += 1;
             entry
-        });
-        let entries = stop.into_iter().chain(entries).collect();
-        self.record(Change::Push { entries }, by);
-        ids
+        };
+        let entries = stop.into_iter().chain(all).map(&mut fill).collect();
+        self.try_record(Change::Push { entries }, by)?;
+        Ok(MessageId(next - 1))
     }
 
     /// Replaces entries in `range`, clamped to the conversation, with
@@ -789,7 +836,7 @@ impl Conversation {
         with: impl IntoIterator<Item = Entry>,
         by: Author,
     ) -> Spliced {
-        self.replace(range, with.into_iter().collect(), by, false)
+        or_drop(self.replace(range, with.into_iter().collect(), by, false))
     }
 
     /// As [`splice`](Self::splice), and an entry of `with` whose id this
@@ -822,7 +869,7 @@ impl Conversation {
         with: impl IntoIterator<Item = Entry>,
         by: Author,
     ) -> Spliced {
-        self.replace(range, with.into_iter().collect(), by, true)
+        or_drop(self.replace(range, with.into_iter().collect(), by, true))
     }
 
     /// Makes the conversation hold `entries`, as made by `by`: one
@@ -868,7 +915,7 @@ impl Conversation {
         mut with: Vec<Entry>,
         by: Author,
         restores: bool,
-    ) -> Spliced {
+    ) -> Result<Spliced, ApplyError> {
         let len = self.messages.len();
         let to = match range.end_bound() {
             Bound::Included(&end) => end.saturating_add(1),
@@ -883,7 +930,7 @@ impl Conversation {
         }
         .min(to);
         if from == to && with.is_empty() {
-            return Spliced::default();
+            return Ok(Spliced::default());
         }
         let replaced = self.meta.get(from..to).unwrap_or_default();
         let removed: Vec<MessageId> = replaced.iter().map(|meta| meta.id).collect();
@@ -911,7 +958,7 @@ impl Conversation {
             }
             entry.id = Some(MessageId(next));
             entry.made = None;
-            next = next.saturating_add(1);
+            next = next_counter(next, 1, "next_id")?;
         }
         let changed = with.iter().filter_map(|entry| entry.id).collect();
         let gone = removed.iter().filter(|id| !taken.contains(id)).copied();
@@ -926,8 +973,8 @@ impl Conversation {
             removed,
             with,
         };
-        self.record(change, Some(by));
-        spliced
+        self.try_record(change, Some(by))?;
+        Ok(spliced)
     }
 
     /// The ids of the entries outside `range`, gathered into `outside` the
@@ -1052,7 +1099,7 @@ impl Conversation {
     pub fn halt(&mut self, halt: Halt) -> bool {
         let halts = self.awaits_model();
         if halts {
-            self.record(Change::Halt { halt: Some(halt) }, None);
+            or_drop(self.try_record(Change::Halt { halt: Some(halt) }, None));
         }
         halts
     }
@@ -1060,15 +1107,13 @@ impl Conversation {
     /// Puts `aside` after the asides already put and returns its id. An
     /// unsaved aside is not recorded.
     pub fn add_aside(&mut self, aside: Aside) -> AsideId {
+        or_drop(self.try_add_aside(aside).map(Some)).unwrap_or(AsideId(self.next_aside))
+    }
+
+    /// Fallible [`add_aside`](Self::add_aside); fails without mutating if `next_aside` overflows.
+    pub fn try_add_aside(&mut self, aside: Aside) -> Result<AsideId, ApplyError> {
         let id = AsideId(self.next_aside);
-        if aside.saved {
-            let by = Some(aside.author.clone());
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, by);
-        } else {
-            self.place_aside(id, aside);
-        }
-        id
+        self.set_aside(id, aside, None).map(|()| id)
     }
 
     /// Replaces aside `id` with `aside`, in its place; whether there was
@@ -1078,16 +1123,10 @@ impl Conversation {
         let Some(was_saved) = self.aside(id).map(|old| old.saved) else {
             return false;
         };
-        if aside.saved {
-            let by = Some(aside.author.clone());
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, by);
-        } else {
-            // The saved value loses it; the live one keeps it in its place.
-            self.place_aside(id, aside);
-            if was_saved {
-                self.log(Change::Aside { id, aside: None }, None);
-            }
+        let unsaved = !aside.saved;
+        or_drop(self.set_aside(id, aside, None));
+        if unsaved && was_saved {
+            self.log(Change::Aside { id, aside: None }, None);
         }
         true
     }
@@ -1105,26 +1144,29 @@ impl Conversation {
     /// Makes aside `id` follow `after`, recorded as made by `by` when it is
     /// saved.
     fn move_aside(&mut self, id: AsideId, after: Option<MessageId>, by: &Author) {
-        let Some(aside) = self.aside(id).cloned() else {
-            return;
-        };
-        let aside = aside.after(after);
-        if aside.saved {
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, Some(by.clone()));
+        if let Some(aside) = self.aside(id).cloned() {
+            or_drop(self.set_aside(id, aside.after(after), Some(by.clone())));
+        }
+    }
+
+    fn set_aside(&mut self, id: AsideId, a: Aside, by: Option<Author>) -> Result<(), ApplyError> {
+        if a.saved {
+            let by = by.or_else(|| Some(a.author.clone()));
+            self.try_record(Change::Aside { id, aside: Some(a) }, by)
         } else {
-            self.place_aside(id, aside);
+            self.place_aside(id, a)
         }
     }
 
     /// Puts `aside` as `id` without recording it: in place of the aside
     /// with that id, else last.
-    fn place_aside(&mut self, id: AsideId, aside: Aside) {
-        self.next_aside = self.next_aside.max(id.0.saturating_add(1));
+    fn place_aside(&mut self, id: AsideId, aside: Aside) -> Result<(), ApplyError> {
+        self.next_aside = self.next_aside.max(next_counter(id.0, 1, "next_aside")?);
         match self.asides.iter_mut().find(|(known, _)| *known == id) {
             Some((_, slot)) => *slot = aside,
             None => self.asides.push((id, aside)),
         }
+        Ok(())
     }
 
     // The record.
@@ -1240,12 +1282,10 @@ impl Conversation {
     }
 
     /// Applies `change`, built live so it fits, as made now, and records it.
-    fn record(&mut self, change: Change, by: Option<Author>) {
+    fn try_record(&mut self, change: Change, by: Option<Author>) -> Result<(), ApplyError> {
         let at = self.now();
-        match self.change(&change, at) {
-            Ok(()) => self.log_at(change, by, at),
-            Err(error) => tracing::error!(%error, "a conversation edit did not fit; dropped"),
-        }
+        self.change(&change, at)
+            .map(|()| self.log_at(change, by, at))
     }
 
     /// Records `change`, already applied, as made now.
@@ -1323,7 +1363,7 @@ impl Conversation {
             Change::Aside {
                 id,
                 aside: Some(aside),
-            } => self.place_aside(*id, aside.clone()),
+            } => self.place_aside(*id, aside.clone())?,
             Change::Aside { id, aside: None } => {
                 let at = self.asides.iter().position(|(known, _)| known == id);
                 let at = at.ok_or_else(|| mismatch(format!("no aside {}", id.0)))?;
@@ -1361,7 +1401,7 @@ impl Conversation {
                 .id
                 .ok_or_else(|| mismatch("a recorded entry without an id".to_owned()))?;
             if id.0 >= next {
-                next = id.0.saturating_add(1);
+                next = next_counter(id.0, 1, "next_id")?;
                 continue;
             }
             let fits = reused.contains(&id)

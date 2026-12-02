@@ -19,6 +19,7 @@ use tracing::{Instrument, span::Id};
 use rig_core::error::ProviderError;
 use rig_core::{
     completion::ModelRef,
+    conversation::Conversation,
     effect::{Answered, EffectKind, Family, family},
     error::{ErrorKind, ErrorReport},
     message::{
@@ -34,17 +35,16 @@ use super::{
     completion::{PreparedCompletionRequest, build_prepared_completion_request},
     hook::{
         AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, HookStack,
-        InvalidToolCallAction, InvalidToolCallContext, ModelSelection, ModelSelectionAction,
-        ModelTurnAction, ModelTurnFinished, ObservationAction, OutcomeAction, ReasoningDelta,
-        RunSettled, RunStart, RunStartAction, SettledOutcome, StepEventKind, TextDelta,
-        ToolCallDelta,
+        InvalidToolCallContext, ModelSelection, ModelSelectionAction, ModelTurnAction,
+        ModelTurnFinished, ObservationAction, OutcomeAction, ReasoningDelta, RunSettled, RunStart,
+        RunStartAction, SettledOutcome, StepEventKind, TextDelta, ToolCallDelta,
     },
     runner::AgentRunner,
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
     AgentRun, AgentRunStep, ExecCall, MalformedCall, ModelTurn, ModelTurnOutcome, PendingToolCall,
-    ToolAnswer, UnhandledInvalidToolCall,
+    ToolAnswer,
     response::{CompletionCall, PromptResponse, finalize_output_tool_choice},
     streamed::{StreamedResolution, StreamedTurnAssembler, StreamedTurnEvent},
 };
@@ -141,17 +141,17 @@ where
 {
     let (agent_span, created_agent_span) = runner.open_agent_span(ambient);
     let hook_ctx = runner.hook_context(S::STREAMS);
-    let mut run = runner.build_run();
+    let mut run = runner.build_run(None);
     let driver_span = agent_span.clone();
     let driver = async_stream::stream! {
-        // Hooks must see resumed entries from their first invocation.
-        hook_ctx.seed_entries(run.entries());
         // Step-boundary flushing includes hook state in serialization; settlement
         // appends occur after the final flush and remain local.
         macro_rules! flush_entries {
             () => {
                 for entry in hook_ctx.drain_pending_entries() {
-                    run.append_entry(entry);
+                    if let Err(error) = run.add_aside(entry) {
+                        fail!(run.cancel_error(error.to_string()), return);
+                    }
                 }
             };
         }
@@ -166,6 +166,29 @@ where
                 yield Err(err);
                 $($exit)+;
             }};
+        }
+
+        // The conversation a memory store keeps: a fresh run goes on from it,
+        // a resumed one carries its own history; both are saved to it once done.
+        let mut memory = None;
+        let mut load_err = None;
+        if let Some((store, log)) = runner.memory_log() {
+            match store.load(&log).await {
+                Ok(conversation) => {
+                    if matches!(runner.origin, super::runner::RunOrigin::Prompt(_)) {
+                        let history =
+                            Conversation::from_messages(conversation.messages().iter().cloned());
+                        run = runner.build_run(Some(history));
+                    }
+                    memory = Some((store, log, conversation));
+                }
+                Err(error) => load_err = Some(error),
+            }
+        }
+        // Hooks must see resumed entries from their first invocation.
+        hook_ctx.seed_entries(run.conversation().asides().map(|(_, aside)| aside));
+        if let Some(error) = load_err {
+            fail!(PromptError::Memory { error, response: None }, return);
         }
         // Set only after a model turn commits successfully and consumed by its
         // immediately following CallTools step. This keeps the sans-IO run state
@@ -190,21 +213,6 @@ where
                 }
                 cursor = run.messages().len();
             }};
-        }
-
-        // The conversation a memory store keeps: a fresh run goes on from it,
-        // a resumed one carries its own history; both are saved to it once done.
-        let mut memory = None;
-        if let Some((store, log)) = runner.memory_log() {
-            match store.load(&log).await {
-                Ok(conversation) => {
-                    if matches!(runner.origin, super::runner::RunOrigin::Prompt(_)) {
-                        run = run.with_history(conversation.messages().iter().cloned());
-                    }
-                    memory = Some((store, log, conversation));
-                }
-                Err(error) => fail!(PromptError::Memory { error, response: None }, return),
-            }
         }
 
         if runner.config.hooks.observes(StepEventKind::RunStart) {
@@ -418,7 +426,9 @@ where
                 AgentRunStep::Done(response) => {
                     flush_entries!();
                     if let Some((store, log, conversation)) = &mut memory {
-                        conversation.extend(run.messages().iter().cloned());
+                        if let Err(e) = conversation.try_extend(run.messages().iter().cloned()) {
+                            fail!(run.cancel_error(e.to_string()), break 'outer);
+                        }
                         if let Err(error) = store.save(log, conversation).await {
                             let response = Some(Box::new(response));
                             fail!(PromptError::Memory { error, response }, break 'outer);
@@ -1049,23 +1059,11 @@ impl TurnSource for StreamingTurnSource {
                             // No hook resolved it: the run's policy, as the
                             // unary surface applies it (`Ignore` drops the call
                             // and goes on; `Fail` fails the run).
-                            let resolved = match hook_action {
-                                Some(action) => {
-                                    run.resolve_streamed_invalid_tool_call(&partial, &invalid, action)
-                                }
-                                None => match run.unhandled_invalid_tool_call() {
-                                    UnhandledInvalidToolCall::Fail => run
-                                        .resolve_streamed_invalid_tool_call(
-                                            &partial,
-                                            &invalid,
-                                            InvalidToolCallAction::fail(),
-                                        ),
-                                    UnhandledInvalidToolCall::Ignore => {
-                                        run.ignore_streamed_invalid_tool_call()
-                                    }
-                                },
-                            };
-                            let resolution = resolved?;
+                            let resolution = run.resolve_streamed_invalid_tool_call(
+                                &partial,
+                                &invalid,
+                                hook_action,
+                            )?;
 
                             match resolution {
                                 StreamedResolution::Ignored => {
@@ -1413,11 +1411,7 @@ impl TurnSource for UnaryTurnSource {
                             .hooks
                             .on_invalid_tool_call(hook_ctx, &context)
                             .await;
-                        let resolution = match action {
-                            Some(action) => run.resolve_invalid_tool_call(action),
-                            None => run.resolve_unhandled_invalid_tool_call(),
-                        };
-                        outcome = resolution?;
+                        outcome = run.resolve_invalid_tool_call(action)?;
                     }
                     ModelTurnOutcome::TurnRetried => break,
                     ModelTurnOutcome::Continue {

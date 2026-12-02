@@ -334,6 +334,8 @@ pub enum InvalidToolCallAction {
         /// Stop reason.
         reason: String,
     },
+    /// Ignore the invalid call so the turn proceeds as if it were not made.
+    Ignore,
 }
 
 impl InvalidToolCallAction {
@@ -368,6 +370,11 @@ impl InvalidToolCallAction {
         Self::Stop {
             reason: reason.into(),
         }
+    }
+
+    /// Creates an action that ignores the invalid call without suppressing sibling calls.
+    pub fn ignore() -> Self {
+        Self::Ignore
     }
 }
 

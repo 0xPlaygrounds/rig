@@ -185,8 +185,8 @@ impl HookContext {
 
     /// Seed the entries a resumed run carried; called by the driver at run
     /// start, before any hook fires.
-    pub(crate) fn seed_entries(&self, entries: &[Aside]) {
-        crate::lock(&self.entries).extend_from_slice(entries);
+    pub(crate) fn seed_entries<'a>(&self, entries: impl IntoIterator<Item = &'a Aside>) {
+        crate::lock(&self.entries).extend(entries.into_iter().cloned());
     }
 
     /// Drain the appends not yet flushed into the run; called by the driver

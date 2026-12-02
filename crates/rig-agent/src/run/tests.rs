@@ -1,6 +1,6 @@
 use super::*;
-use rig_core::conversation::Author;
 use rig_core::conversation::pairing::validate;
+use rig_core::conversation::{Author, Conversation, Halt, STOPPED};
 use rig_core::json_utils::remove_preserving_order;
 use rig_core::message::ToolChoice;
 use rig_core::message::{StopReason, ToolFunction, ToolResultContent};
@@ -34,7 +34,11 @@ fn initial_prompt_is_rewritable_only_before_the_run_starts() {
 fn input_chat_history_reflects_the_configured_history() {
     let run = AgentRun::new("p");
     assert!(run.input_chat_history().is_empty());
-    let run = AgentRun::new("p").with_history(vec![Message::user("earlier")]);
+    let run = AgentRun::from_spec(
+        &RunSpec::default(),
+        "p",
+        Some(Conversation::from_messages([Message::user("earlier")])),
+    );
     assert_eq!(
         run.input_chat_history(),
         [Arc::new(Message::user("earlier"))]
@@ -48,25 +52,55 @@ fn entry(kind: &str, value: serde_json::Value) -> Aside {
 #[test]
 fn entries_round_trip_through_serialization_in_append_order() {
     let mut run = AgentRun::new("p");
-    run.append_entry(entry("approval", json!({"tool": "add"})));
-    run.append_entry(entry("counter", json!(1)));
-    run.append_entry(entry("counter", json!(2)));
+    run.add_aside(entry("approval", json!({"tool": "add"})))
+        .expect("aside");
+    run.add_aside(entry("counter", json!(1))).expect("aside");
+    run.add_aside(entry("counter", json!(2))).expect("aside");
 
     let serialized = serde_json::to_string(&run).expect("run serializes");
     let restored: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
-    assert_eq!(restored.entries(), run.entries());
+    assert!(
+        restored
+            .conversation()
+            .asides()
+            .eq(run.conversation().asides())
+    );
     let counters = || {
         restored
-            .entries()
-            .iter()
-            .filter(|entry| entry.kind == "counter")
+            .conversation()
+            .asides()
+            .filter(|(_, entry)| entry.kind == "counter")
+            .map(|(_, entry)| entry)
     };
     assert_eq!(counters().count(), 2, "both counter snapshots survive");
     // Last-wins: the snapshot pattern reads the most recent entry.
     assert_eq!(counters().next_back(), Some(&entry("counter", json!(2))));
 
     // A cloned ("forked") run carries the entries verbatim.
-    assert_eq!(restored.entries(), run.entries());
+    let forked = run.clone();
+    assert!(
+        forked
+            .conversation()
+            .asides()
+            .eq(run.conversation().asides())
+    );
+}
+
+#[test]
+fn unsaved_asides_round_trip_verbatim_in_checkpoints() {
+    let mut run = AgentRun::new("p");
+    let saved = entry("note", json!("kept"));
+    let volatile = entry("ephemeral", json!({"token": 7}))
+        .after(Some(rig_core::conversation::MessageId::default()))
+        .unsaved();
+    let id0 = run.add_aside(saved.clone()).expect("aside");
+    let id1 = run.add_aside(volatile.clone()).expect("aside");
+
+    let serialized = serde_json::to_string(&run).expect("run serializes");
+    let restored: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
+    let asides: Vec<_> = restored.conversation().asides().collect();
+    assert_eq!(asides, [(id0, &saved), (id1, &volatile)]);
+    assert!(asides.get(1).is_some_and(|(_, aside)| !aside.saved));
 }
 
 #[test]
@@ -74,12 +108,114 @@ fn runs_serialize_empty_entries_explicitly() {
     let run = AgentRun::new("p");
     let value = serde_json::to_value(&run).expect("serializes");
     assert_eq!(
-        value["entries"],
+        value["history"]["conversation"]["asides"],
         json!([]),
         "present, and empty, when empty"
     );
     let restored: AgentRun = serde_json::from_value(value).expect("deserializes");
-    assert!(restored.entries().is_empty());
+    assert!(restored.conversation().asides().next().is_none());
+}
+
+#[test]
+fn stopped_conversation_seed_places_marker_before_run_start() {
+    let mut prior = Conversation::new();
+    prior.push(Message::user("earlier"));
+    assert!(prior.halt(Halt::Stopped));
+
+    let mut run = AgentRun::from_spec(&RunSpec::default(), "next", Some(prior));
+    assert_eq!(
+        run.input_chat_history(),
+        [
+            Arc::new(Message::user("earlier")),
+            Arc::new(Message::user(STOPPED)),
+        ]
+    );
+    assert_eq!(run.messages(), [Arc::new(Message::user("next"))]);
+    assert_eq!(run.initial_prompt(), Some(&Message::user("next")));
+
+    let prompt_id = run.conversation().id(2).expect("prompt id");
+    run.rewrite_initial_prompt("edited").expect("rewrite");
+    assert_eq!(run.conversation().id(2), Some(prompt_id));
+    assert_eq!(run.messages(), [Arc::new(Message::user("edited"))]);
+
+    let AgentRunStep::CallModel {
+        prompt, history, ..
+    } = run.next_step().expect("first step")
+    else {
+        panic!("expected CallModel");
+    };
+    assert_eq!(*prompt, Message::user("edited"));
+    assert_eq!(
+        history,
+        [
+            Arc::new(Message::user("earlier")),
+            Arc::new(Message::user(STOPPED)),
+        ]
+    );
+}
+
+#[test]
+fn missing_run_start_or_unknown_history_key_is_refused() {
+    let run = AgentRun::new("hello");
+    let mut missing = serde_json::to_value(&run).expect("serialize");
+    missing["history"]["run_start"] = json!(99);
+    let error = serde_json::from_value::<AgentRun>(missing).expect_err("missing run_start refused");
+    assert!(error.to_string().contains("run_start"), "{error}");
+
+    let mut extra = serde_json::to_value(&run).expect("serialize");
+    extra["history"]["unknown_key"] = json!(true);
+    let error = serde_json::from_value::<AgentRun>(extra).expect_err("unknown history key refused");
+    assert!(error.to_string().contains("unknown_key"), "{error}");
+}
+
+#[test]
+fn counter_boundaries_leave_reloadable_checkpoints_and_report_exhaustion() {
+    let load = |counter, val| -> AgentRun {
+        let mut v = serde_json::to_value(AgentRun::new("go")).expect("serialize");
+        v["history"]["conversation"][counter] = json!(val);
+        serde_json::from_value(v).expect("load")
+    };
+    let reload = |run: &AgentRun| -> AgentRun {
+        serde_json::from_str(&serde_json::to_string(run).expect("ser")).expect("reload")
+    };
+
+    // next_aside = MAX - 1: one unsaved aside advances to MAX and reloads; second is refused.
+    let mut run = load("next_aside", u64::MAX - 1);
+    let aside = Aside::new("hook", Author::rig(), json!(1)).unsaved();
+    let id = run.add_aside(aside.clone()).expect("first aside fits");
+    assert_eq!(id.get(), u64::MAX - 1);
+    let mut reloaded = reload(&run);
+    assert_eq!(reloaded.conversation().aside(id), Some(&aside));
+    assert_eq!(
+        reloaded.add_aside(Aside::new("hook", Author::rig(), json!(2)).unsaved()),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
+    assert_eq!(reloaded.conversation().asides().count(), 1);
+
+    // next_id = MAX - 1: one text reply commits, reaches Done, and reloads.
+    let mut run = load("next_id", u64::MAX - 1);
+    expect_call_model(&mut run);
+    expect_continue(run.model_response(text_turn("ok")).expect("model_response"));
+    let AgentRunStep::Done(resp) = run.next_step().expect("next_step") else {
+        panic!("expected Done");
+    };
+    assert_eq!(resp.output(), "ok");
+    assert!(reload(&run).is_done());
+
+    // next_id = MAX and next_aside = MAX refuse edits with errors and stay reloadable.
+    let mut run = load("next_id", u64::MAX);
+    expect_call_model(&mut run);
+    expect_continue(run.model_response(text_turn("ok")).expect("model_response"));
+    let err = run.next_step().expect_err("exhausted next_id refuses");
+    assert!(err.to_string().contains("next_id"), "{err}");
+    let _ = reload(&run);
+
+    let mut run = load("next_aside", u64::MAX);
+    assert_eq!(
+        run.add_aside(aside),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
+    assert_eq!(run.conversation().asides().count(), 0);
 }
 
 /// The step and outcome types round-trip: a host caching an in-flight
@@ -1528,9 +1664,61 @@ fn an_older_format_run_is_refused_by_name() {
     }
 }
 
+/// Genuine format-7 `AgentRun::new("go")` from `8f836c815`, keys sorted so
+/// `chat_history` and `entries` precede `format`: refused by name in both JSON
+/// and binary self-describing maps (MessagePack), while format 8 round-trips.
+#[test]
+fn genuine_format_7_checkpoint_with_sorted_keys_is_refused_by_format() {
+    const V7: &str = concat!(
+        r#"{"chat_history":null,"completion_call_index":0,"completion_calls":[],"current_turn":0,"#,
+        r#""entries":[],"format":7,"invalid_tool_call_retries":0,"malformed_tool_call_retries":0,"#,
+        r#""max_consecutive_malformed_tool_calls":null,"max_invalid_tool_call_retries":0,"#,
+        r#""max_output_retries":0,"max_turns":1,"new_messages":[{"content":[{"text":"go","#,
+        r#""type":"text"}],"role":"user"}],"output_retries":0,"output_schema":null,"#,
+        r#""output_tool_name":null,"previous_model":null,"state":{"PreparingRequest":"#,
+        r#"{"rollback_owed":false}},"turn_tools":null,"unhandled_invalid_tool_call":"fail","usage":{}}"#,
+    );
+    let assert_v7 = |err: &dyn std::fmt::Display| {
+        assert!(
+            err.to_string()
+                .contains("the run is format 7, this rig reads format 8"),
+            "{err}"
+        );
+    };
+    assert_v7(&serde_json::from_str::<AgentRun>(V7).expect_err("v7 JSON refused"));
+    // Same v7 map encoded as named MessagePack (non-human-readable, chat_history first).
+    let v7_map: serde_json::Value = serde_json::from_str(V7).expect("parse v7");
+    let msgpack = rmp_serde::to_vec_named(&v7_map).expect("encode msgpack map");
+    assert_v7(&rmp_serde::from_slice::<AgentRun>(&msgpack).expect_err("v7 msgpack refused"));
+    // Format-8 round-trips in named MessagePack; positional v7 is refused by name.
+    let run = AgentRun::new("go");
+    let named = rmp_serde::to_vec_named(&run).expect("named");
+    let restored: AgentRun = rmp_serde::from_slice(&named).expect("v8 msgpack loads");
+    assert_eq!(restored.initial_prompt(), run.initial_prompt());
+    let pos_v7 = rmp_serde::to_vec(&(7u32,)).expect("positional v7");
+    assert_v7(&rmp_serde::from_slice::<AgentRun>(&pos_v7).expect_err("positional v7 refused"));
+}
+
+#[test]
+fn duplicate_json_fields_are_refused() {
+    const DUP: &str = "duplicate field";
+    let raw = serde_json::to_string(&AgentRun::new("go")).expect("serialize");
+    for (pat, rep, expect) in [
+        (r#""format":8"#, r#""format":7,"format":8"#, "format 7"),
+        ("{", r#"{"format":7,"#, "format 7"),
+        (r#""format":8"#, r#""format":8,"format":8"#, DUP),
+        (r#""max_turns":1"#, r#""max_turns":1,"max_turns":2"#, DUP),
+    ] {
+        let dup = raw.replacen(pat, rep, 1);
+        assert_ne!(dup, raw);
+        let err = serde_json::from_str::<AgentRun>(&dup).expect_err("duplicate refused");
+        assert!(err.to_string().contains(expect), "{err}");
+    }
+}
+
 /// Transcript well-formedness has one meaning: whatever a run commits to
 /// its own history must pass `pairing::validate`, which a host resuming a
-/// run in another process (a `/reload`) runs before `with_history`.
+/// run in another process (a `/reload`) runs before `AgentRun::from_spec`.
 fn assert_resumable(history: Vec<Message>) {
     let result = validate(&history);
     assert!(
@@ -2032,7 +2220,11 @@ fn a_canonical_history_closes_an_unchecked_input_history() {
             "x", "add",
         )])),
     ];
-    let run = AgentRun::new("hi").with_history(open);
+    let run = AgentRun::from_spec(
+        &RunSpec::default(),
+        "hi",
+        Some(Conversation::from_messages(open)),
+    );
     let history = run.canonical_history();
     assert_eq!(validate(&history), Ok(()), "{history:?}");
     let Some(Message::User { content }) = history.get(2) else {
@@ -2591,7 +2783,7 @@ fn retry_feedback_answers_the_invalid_call_when_a_peer_shares_its_id() {
             .expect("model_response should succeed"),
     );
     expect_needs_resolution(
-        run.ignore_invalid_tool_call()
+        run.resolve_invalid_tool_call(InvalidToolCallAction::ignore())
             .expect("the ignore is accepted"),
     );
     run.resolve_invalid_tool_call(InvalidToolCallAction::retry("FIX"))
@@ -2640,4 +2832,63 @@ fn output_reprompt_feedback_answers_the_output_call_when_a_peer_shares_its_id() 
         rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER
     );
     assert!(output.contains("not a JSON object"), "{output}");
+}
+
+#[test]
+fn invalid_tool_call_ignore_explicit_and_default_dispatch() {
+    let setup = |unhandled| {
+        let mut run = AgentRun::new("go")
+            .max_turns(2)
+            .with_unhandled_invalid_tool_call(unhandled);
+        expect_call_model(&mut run);
+        let turn = ModelTurn::new(
+            AssistantMessage::default(),
+            vec![tool_call("c1", "ghost"), tool_call("c2", "add")],
+            Usage::default(),
+            policy(&["add"]),
+            hand_raw(),
+        );
+        expect_needs_resolution(run.model_response(turn).expect("needs resolution"));
+        run
+    };
+    let mut run = setup(UnhandledInvalidToolCall::Fail);
+    assert!(matches!(
+        run.resolve_invalid_tool_call(InvalidToolCallAction::ignore()),
+        Ok(ModelTurnOutcome::Continue {
+            response_hook_suppressed: false
+        })
+    ));
+    assert_eq!(expect_call_tools(&mut run).len(), 1);
+    assert!(matches!(
+        setup(UnhandledInvalidToolCall::Fail).resolve_invalid_tool_call(None),
+        Err(PromptError::UnknownToolCall { .. })
+    ));
+    assert!(matches!(
+        setup(UnhandledInvalidToolCall::Ignore).resolve_invalid_tool_call(None),
+        Ok(ModelTurnOutcome::Continue {
+            response_hook_suppressed: false
+        })
+    ));
+    let mut bad_run = AgentRun::new("go").max_turns(2);
+    expect_call_model(&mut bad_run);
+    let bad = AssistantContent::ToolCall(ToolCall::from_wire(
+        "m1",
+        ToolFunction::parse(ToolName::new("add").expect("name"), "{"),
+    ));
+    expect_continue(
+        bad_run
+            .model_response(ModelTurn::new(
+                AssistantMessage::default(),
+                vec![bad],
+                Usage::default(),
+                policy(&["add"]),
+                hand_raw(),
+            ))
+            .expect("ok"),
+    );
+    let PendingToolCall::Malformed(call) = expect_call_tools(&mut bad_run).remove(0) else {
+        panic!("malformed")
+    };
+    let answer = call.answer(Some(InvalidToolCallAction::ignore()));
+    assert!(answer.ends_run() && bad_run.answer(answer).is_err());
 }

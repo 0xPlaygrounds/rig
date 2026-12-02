@@ -615,3 +615,161 @@ fn ids_read_back_from_their_plain_form() {
     assert_eq!(aside.to_string().parse(), Ok(aside));
     assert_eq!("m0".parse::<AsideId>(), Err(ParseIdError("m0".to_owned())));
 }
+
+#[test]
+fn checkpoint_serialization_keeps_unsaved_asides_while_normal_serde_filters_them() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Checkpoint {
+        #[serde(serialize_with = "Conversation::serialize_checkpoint")]
+        conversation: Conversation,
+    }
+
+    let mut conversation = Conversation::new();
+    let msg = conversation.push(Message::user("hi"));
+    let saved = Aside::new("note", Author::rig(), serde_json::json!("kept"));
+    let unsaved = Aside::new("ephemeral", Author::rig(), serde_json::json!(7))
+        .after(Some(msg))
+        .unsaved();
+    let id0 = conversation.add_aside(saved.clone());
+    let id1 = conversation.add_aside(unsaved.clone());
+
+    let normal: Conversation =
+        serde_json::from_value(serde_json::to_value(&conversation).expect("normal serde"))
+            .expect("normal restores");
+    assert_eq!(normal.asides().collect::<Vec<_>>(), [(id0, &saved)]);
+
+    let wrapped = Checkpoint { conversation };
+    let restored: Checkpoint =
+        serde_json::from_value(serde_json::to_value(&wrapped).expect("checkpoint serde"))
+            .expect("checkpoint restores");
+    assert_eq!(
+        restored.conversation.asides().collect::<Vec<_>>(),
+        [(id0, &saved), (id1, &unsaved)]
+    );
+    assert_eq!(restored.conversation.lineage(), Lineage::DETACHED);
+    assert!(restored.conversation.unsaved().is_empty());
+}
+
+#[test]
+fn a_saved_id_at_or_past_its_counter_is_refused_on_load() {
+    let mut conv = Conversation::new();
+    conv.push(Message::user("one"));
+    conv.add_aside(Aside::new("note", Author::rig(), serde_json::json!(1)));
+    let saved = serde_json::to_value(&conv).expect("serialize");
+    for (field, id) in [("next_id", 0), ("next_aside", 0)] {
+        let mut v = saved.clone();
+        v[field] = serde_json::json!(id);
+        let err =
+            serde_json::from_value::<Conversation>(v).expect_err("an id equal to its counter");
+        assert!(err.to_string().contains("reused"), "{field}: {err}");
+    }
+}
+
+#[test]
+fn counter_boundaries_leave_reloadable_state_and_refuse_overflow() {
+    let load = |field, val| -> Conversation {
+        let mut v = serde_json::to_value(Conversation::new()).expect("serialize");
+        v[field] = serde_json::json!(val);
+        serde_json::from_value(v).expect("load")
+    };
+    let reload = |conv: &Conversation| -> Conversation {
+        serde_json::from_str(&serde_json::to_string(conv).expect("ser")).expect("reload")
+    };
+    let mut conv = load("next_id", u64::MAX - 1);
+    assert_eq!(conv.try_extend([Message::user("last")]), Ok(()));
+    assert_eq!(
+        conv.try_extend([Message::user("over")]),
+        Err(ApplyError::Exhausted("next_id"))
+    );
+    assert_eq!(reload(&conv).messages().len(), 1);
+
+    let mut conv = load("next_aside", u64::MAX - 1);
+    let aside = Aside::new("note", Author::rig(), serde_json::json!(1));
+    assert_eq!(conv.try_add_aside(aside.clone()), Ok(AsideId(u64::MAX - 1)));
+    assert_eq!(
+        conv.try_add_aside(aside.unsaved()),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
+    assert_eq!(reload(&conv).asides().count(), 1);
+
+    let rec = |change| ChangeRecord {
+        change,
+        by: None,
+        at: Some(1),
+    };
+    let mut conv = Conversation::new();
+    conv.next_id = u64::MAX;
+    let mut entry = Entry::new(Message::user("one"));
+    assert_eq!(
+        conv.try_push(vec![entry.clone()], None),
+        Err(ApplyError::Exhausted("next_id"))
+    );
+    conv.push(Message::user("one"));
+    conv.extend([Message::user("a"), Message::user("b")]);
+    conv.splice(.., [entry.clone()], Author::rig());
+    assert!(conv.messages().is_empty());
+    conv.next_id = u64::MAX - 1;
+    assert_eq!(
+        conv.try_extend([Message::user("a"), Message::user("b")]),
+        Err(ApplyError::Exhausted("next_id"))
+    );
+    assert!(conv.messages().is_empty());
+    entry.id = Some(MessageId(u64::MAX));
+    assert_eq!(
+        conv.apply(&rec(Change::Push {
+            entries: vec![entry]
+        })),
+        Err(ApplyError::Exhausted("next_id"))
+    );
+
+    conv.next_aside = u64::MAX;
+    let saved = Aside::new("b", Author::rig(), serde_json::json!(2));
+    assert_eq!(
+        conv.try_add_aside(saved.clone()),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
+    assert!(conv.asides().next().is_none());
+    let aside = Change::Aside {
+        id: AsideId(u64::MAX),
+        aside: Some(saved),
+    };
+    assert_eq!(
+        conv.apply(&rec(aside)),
+        Err(ApplyError::Exhausted("next_aside"))
+    );
+}
+
+#[test]
+fn conversation_and_checkpoint_serialize_with_struct_name() {
+    #[derive(Debug, PartialEq, thiserror::Error)]
+    #[error("{0:?}")]
+    struct Name(Option<&'static str>);
+    impl serde::ser::Error for Name {
+        fn custom<T: fmt::Display>(_: T) -> Self {
+            Self(None)
+        }
+    }
+    struct Capture;
+    macro_rules! impl_capture {
+        ([$($ty:ident)*] [$($u:ident($($a:ty),*);)*] [$($c:ident($($ca:ty),*) -> $r:ty;)*] [$($g:ident($($ga:ty),*);)*]) => {
+            impl Serializer for Capture {
+                type Ok = ();
+                type Error = Name;
+                $(type $ty = serde::ser::Impossible<(), Name>;)*
+                $(fn $u(self, $(_: $a),*) -> Result<(), Name> { Err(Name(None)) })*
+                $(fn $c(self, $(_: $ca),*) -> Result<$r, Name> { Err(Name(None)) })*
+                $(fn $g<T: ?Sized + Serialize>(self, $(_: $ga,)* _: &T) -> Result<(), Name> { Err(Name(None)) })*
+                fn serialize_struct(self, name: &'static str, _: usize) -> Result<Self::SerializeStruct, Name> { Err(Name(Some(name))) }
+            }
+        };
+    }
+    impl_capture! {
+        [SerializeSeq SerializeTuple SerializeTupleStruct SerializeTupleVariant SerializeMap SerializeStruct SerializeStructVariant]
+        [serialize_bool(bool); serialize_i8(i8); serialize_i16(i16); serialize_i32(i32); serialize_i64(i64); serialize_u8(u8); serialize_u16(u16); serialize_u32(u32); serialize_u64(u64); serialize_f32(f32); serialize_f64(f64); serialize_char(char); serialize_str(&str); serialize_bytes(&[u8]); serialize_none(); serialize_unit(); serialize_unit_struct(&'static str); serialize_unit_variant(&'static str, u32, &'static str);]
+        [serialize_seq(Option<usize>) -> Self::SerializeSeq; serialize_tuple(usize) -> Self::SerializeTuple; serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct; serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant; serialize_map(Option<usize>) -> Self::SerializeMap; serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;]
+        [serialize_some(); serialize_newtype_struct(&'static str); serialize_newtype_variant(&'static str, u32, &'static str);]
+    }
+    let (conv, want) = (Conversation::new(), Err(Name(Some("Conversation"))));
+    assert_eq!(conv.serialize(Capture), want);
+    assert_eq!(conv.serialize_checkpoint(Capture), want);
+}

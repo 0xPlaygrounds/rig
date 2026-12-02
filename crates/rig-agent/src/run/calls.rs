@@ -166,6 +166,7 @@ impl ToolAnswer {
                 InvalidToolCallAction::Stop { .. }
                     | InvalidToolCallAction::Fail
                     | InvalidToolCallAction::Repair { .. }
+                    | InvalidToolCallAction::Ignore
             ))
         )
     }

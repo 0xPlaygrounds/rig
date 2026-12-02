@@ -13867,6 +13867,7 @@ dependencies = [
  "rig-derive",
  "rig-memory",
  "rig-reqwest",
+ "rmp-serde",
  "schemars 1.2.1",
  "serde",
  "serde_json",

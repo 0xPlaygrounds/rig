@@ -1,6 +1,6 @@
 use super::super::policy::InvalidToolCallAction;
 use super::super::response::PromptError;
-use super::super::{AgentRun, AgentRunStep, PendingToolCall, ToolAnswer};
+use super::super::{AgentRun, AgentRunStep, PendingToolCall, ToolAnswer, UnhandledInvalidToolCall};
 use super::*;
 use rig_core::completion::{CompletionResponse, Usage};
 use rig_core::message::{CallId, ToolFunction};
@@ -297,6 +297,39 @@ fn an_ignored_call_leaves_a_peer_with_its_id_in_the_turn() {
         AssistantContent::ToolCall(add.clone()),
     ]));
     assert_eq!(turn.choice, vec![AssistantContent::ToolCall(add)]);
+}
+
+#[test]
+fn streamed_resolve_ignore_explicit_and_default_keeps_sibling() {
+    let (multiply, add) = (tool_call("c1", "multiply"), tool_call("c2", "add"));
+    let stream = items([call(0, &multiply), call(1, &add)]);
+    let mut asm = assembler();
+    let invalid = surface_invalid(&mut asm, &stream[..3]);
+    let partial = asm.partial_turn(&response(vec![]));
+    let mut run = AgentRun::new("go");
+    run.next_step().unwrap();
+    let res = run
+        .resolve_streamed_invalid_tool_call(&partial, &invalid, InvalidToolCallAction::ignore())
+        .unwrap();
+    assert!(
+        matches!(res, StreamedResolution::Ignored) && asm.resolve_pending_invalid(&res).is_none()
+    );
+    ingest_all(&mut asm, &stream[3..]);
+    assert_eq!(
+        asm.finish(&response(vec![
+            AssistantContent::ToolCall(multiply),
+            AssistantContent::ToolCall(add.clone())
+        ]))
+        .choice,
+        vec![AssistantContent::ToolCall(add)]
+    );
+    let mut ignored =
+        AgentRun::new("go").with_unhandled_invalid_tool_call(UnhandledInvalidToolCall::Ignore);
+    ignored.next_step().unwrap();
+    assert!(matches!(
+        ignored.resolve_streamed_invalid_tool_call(&partial, &invalid, None),
+        Ok(StreamedResolution::Ignored)
+    ));
 }
 
 /// Nothing is ingested while an invalid call awaits its resolution.
@@ -633,9 +666,22 @@ fn typed_namespaces_survive_pending_tool_checkpoints_and_completed_turn_reuse() 
                     matches!(restored.next_step().unwrap(), AgentRunStep::CallModel { turn: next, .. } if next == turn + 2)
                 );
                 run.next_step().unwrap();
+                let strip_made = |mut value: serde_json::Value| {
+                    if let Some(meta) = value
+                        .pointer_mut("/history/conversation/meta")
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        for entry in meta {
+                            if let Some(obj) = entry.as_object_mut() {
+                                rig_core::json_utils::remove_preserving_order(obj, "made");
+                            }
+                        }
+                    }
+                    value
+                };
                 assert_eq!(
-                    serde_json::to_value(&restored).unwrap(),
-                    serde_json::to_value(&run).unwrap()
+                    strip_made(serde_json::to_value(&restored).unwrap()),
+                    strip_made(serde_json::to_value(&run).unwrap())
                 );
                 run = restored;
             }

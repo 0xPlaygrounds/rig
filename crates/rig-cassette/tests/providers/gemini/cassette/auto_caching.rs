@@ -385,9 +385,14 @@ async fn support_chat_100_resume() {
                     chat(&agent, &clock, question(turn, "A"), &mut history, &mut log).await;
                 }
                 let checkpoint = Checkpoint {
-                    run: AgentRun::new(question(51, "A"))
-                        .with_history(history.clone())
-                        .max_turns(4),
+                    run: AgentRun::from_spec(
+                        &rig::agent::RunSpec::default(),
+                        question(51, "A"),
+                        Some(rig::conversation::Conversation::from_messages(
+                            history.clone(),
+                        )),
+                    )
+                    .max_turns(4),
                     history,
                     leases: book.leases(),
                 };

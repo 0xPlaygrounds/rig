@@ -5946,11 +5946,11 @@ async fn hooks_see_a_resumed_runs_asides_and_the_ones_they_add() -> anyhow::Resu
     }
 
     let mut run = crate::run::AgentRun::new("hi");
-    run.append_entry(rig_core::conversation::Aside::new(
+    run.add_aside(rig_core::conversation::Aside::new(
         "note",
         rig_core::conversation::Author::rig(),
         json!("saved"),
-    ));
+    ))?;
     let notes = Notes::default();
     let agent = AgentBuilder::new(MockCompletionModel::text("done"))
         .add_hook(notes.clone())
