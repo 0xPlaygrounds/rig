@@ -1325,13 +1325,17 @@ impl AgentRun {
         };
 
         let action = self.resolve_action(action);
-        let diagnostic_history = self.diagnostic_history(&resolving);
-        let action = self.validate_invalid_tool_call_action(
-            action,
-            &tool_call,
-            &resolving.turn.policy,
-            &diagnostic_history,
-        )?;
+        let action = if matches!(action, InvalidToolCallAction::Ignore) {
+            ValidatedInvalidToolCallAction::Ignore
+        } else {
+            let diagnostic_history = self.diagnostic_history(&resolving);
+            self.validate_invalid_tool_call_action(
+                action,
+                &tool_call,
+                &resolving.turn.policy,
+                &diagnostic_history,
+            )?
+        };
 
         match action {
             ValidatedInvalidToolCallAction::Retry { feedback } => {

@@ -76,8 +76,9 @@ fn entries_round_trip_through_serialization_in_append_order() {
     assert_eq!(counters().next_back(), Some(&entry("counter", json!(2))));
 
     // A cloned ("forked") run carries the entries verbatim.
+    let forked = run.clone();
     assert!(
-        restored
+        forked
             .conversation()
             .asides()
             .eq(run.conversation().asides())
