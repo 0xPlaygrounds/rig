@@ -5701,3 +5701,55 @@ fn the_records_of_a_turn_stopped_on_exit_are_written() {
         "{seen:?}"
     );
 }
+
+/// Needs a word; counts the calls that ran.
+struct Spell(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Tool for Spell {
+    const NAME: &'static str = "spell";
+    type Args = serde_json::Value;
+    type Output = String;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Spells a word.".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": { "word": { "type": "string" } },
+            "required": ["word"],
+        })
+    }
+
+    async fn call(
+        &self,
+        _: &mut ToolContext,
+        _: serde_json::Value,
+    ) -> Result<String, ToolExecutionError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok("spelled".to_owned())
+    }
+}
+
+/// A call whose arguments miss the tool's schema is answered with the
+/// problem as invalid arguments and never starts.
+#[test]
+fn a_call_whose_arguments_miss_the_schema_is_refused_before_it_runs() {
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut app = app();
+    app.add_tool(Spell(ran.clone()));
+    let call = spawn_call(app.world_mut(), "spell", "spell");
+    let done = |world: &mut World| world.get::<Settled>(call).is_some();
+    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    let outcome = app.world().get::<Outcome>(call).map(|outcome| &outcome.0);
+    assert!(
+        matches!(outcome, Some(Err(report))
+            if report.kind == ErrorKind::Tool(ToolErrorKind::InvalidArgs)
+                && report.message.contains("word")),
+        "{outcome:?}"
+    );
+    assert!(!has::<Started>(&app, call));
+    assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
