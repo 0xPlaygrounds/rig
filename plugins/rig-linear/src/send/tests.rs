@@ -463,22 +463,42 @@ fn token_is_redacted_from_both_plan_and_activities() {
     let mut config = config(
         &linear.url,
         Credentials::Token("lin_api_key_of_the_test".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
+        Target::Issue("ENG-1".to_owned()),
     );
     config.plan = Some(json!([{ "content": "use lin_api_key_of_the_test", "status": "pending" }]));
     run_with(config, vec![note("the key is lin_api_key_of_the_test")]);
     let bodies = linear.bodies();
     assert_eq!(
         bodies
-            .get(2)
+            .get(3)
             .and_then(|body| body.pointer("/variables/plan").cloned()),
         Some(json!([{ "content": "use [REDACTED]", "status": "pending" }]))
     );
     assert_eq!(
-        bodies.get(3),
+        bodies.get(4),
         Some(&activity(
             json!({ "type": "thought", "body": "the key is [REDACTED]" })
         ))
+    );
+}
+
+#[test]
+fn attaching_to_an_existing_session_does_not_overwrite_its_plan() {
+    let linear = StandIn::start();
+    let mut config = config(
+        &linear.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    config.plan = Some(json!([{ "content": "Reset step", "status": "pending" }]));
+    run_with(config, vec![note("Resuming.")]);
+    assert!(
+        !linear
+            .requests()
+            .iter()
+            .any(|request| request.query().contains("agentSessionUpdate")),
+        "{:#?}",
+        linear.bodies()
     );
 }
 

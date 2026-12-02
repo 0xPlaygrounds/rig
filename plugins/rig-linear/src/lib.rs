@@ -32,6 +32,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 pub use crate::plan::PlanStep;
+pub use rig_basics::external_session::{
+    ExternalSession, OutcomeKind, PlanItem, PlanStatus, ReportedOutcome, SessionCloseSystems,
+    SessionLink, SessionPlan,
+};
 
 use crate::activity::{Activity, Call, Content, Redactor, Reply, head, pull_request};
 use crate::api::{Credentials, Link};
@@ -136,28 +140,6 @@ once, as the last thing you do.";
 #[derive(Default)]
 pub struct LinearPlugin;
 
-/// A link about this session, on an entity of its own: `label` is what is
-/// shown, `url` where it leads. Another plugin can spawn one for
-/// [`LinearPlugin`] to attach as an external link on the Linear session, or
-/// query it to read links published by this plugin.
-#[derive(Component, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SessionLink {
-    /// What the link is, such as `Pull request #7`.
-    pub label: String,
-    /// The absolute URL.
-    pub url: String,
-}
-
-impl SessionLink {
-    /// The link to `url`, shown as `label`.
-    pub fn new(label: impl Into<String>, url: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            url: url.into(),
-        }
-    }
-}
-
 /// `[linear]` in `settings.toml`.
 #[derive(Resource, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -253,6 +235,10 @@ struct Linear {
     /// Scrubs the plugin's own credentials before any truncation.
     redactor: Redactor,
     plan: Plan,
+    /// Whether another plugin manages the session's plan via [`SessionPlan`].
+    external_plan: bool,
+    /// The last [`SessionPlan`] items sent, to avoid duplicate updates.
+    last_external_plan: Option<Vec<PlanItem>>,
     /// The issue, as the prompt names it.
     issue: Option<String>,
     /// The issue target as requested (`--linear-issue` / `RIG_LINEAR_ISSUE`),
@@ -281,9 +267,9 @@ impl Linear {
     fn new(setup: Setup) -> Self {
         let (jobs, queued) = async_channel::unbounded();
         let (tell, told) = async_channel::unbounded();
-        let issue = match &setup.config.target {
-            Target::Issue(issue) => Some(issue.clone()),
-            Target::Session(_) | Target::Saved(_) => None,
+        let (issue, static_plan) = match &setup.config.target {
+            Target::Issue(issue) => (Some(issue.clone()), setup.plan),
+            Target::Session(_) | Target::Saved(_) => (None, Vec::new()),
         };
         let redactor = setup.redactor.clone();
         Self {
@@ -291,7 +277,9 @@ impl Linear {
             told,
             pending: Some((setup.config, queued, tell, setup.redactor)),
             redactor,
-            plan: Plan::new(setup.plan),
+            plan: Plan::new(static_plan),
+            external_plan: false,
+            last_external_plan: None,
             target_issue: issue.clone(),
             issue,
             session_url: None,
@@ -306,9 +294,11 @@ impl Linear {
     }
 
     /// Queues `job` for the task, unless the run is closed, or stopped and
-    /// `job` is not the close.
+    /// `job` is not a link, plan or close update.
     fn queue(&self, job: Job) {
-        if !self.closed && (!self.halted || matches!(job, Job::Close(_))) {
+        if !self.closed
+            && (!self.halted || matches!(job, Job::Links(_) | Job::Plan(_) | Job::Close(_)))
+        {
             self.jobs.try_send(job).ok();
         }
     }
@@ -320,7 +310,7 @@ impl Linear {
         if self.halted {
             return;
         }
-        if self.plan.end(End::Failed) {
+        if !self.external_plan && self.plan.end(End::Failed) {
             self.send_plan();
         }
         let by = by.unwrap_or("a person on Linear");
@@ -341,7 +331,7 @@ impl Linear {
 
     /// Queues the plan whole.
     fn send_plan(&self) {
-        if !self.plan.is_empty() {
+        if !self.external_plan && !self.plan.is_empty() {
             self.queue(Job::Plan(self.plan.json()));
         }
     }
@@ -349,7 +339,7 @@ impl Linear {
     /// Posts the run's end and closes the plan to match.
     fn end(&mut self, content: Content, end: End) {
         self.queue(Job::Activity(Activity::end(content)));
-        if self.plan.end(end) {
+        if !self.external_plan && self.plan.end(end) {
             self.send_plan();
         }
         self.reported = true;
@@ -397,13 +387,15 @@ impl Linear {
                 if !main || name == OUTCOME_TOOL || self.reported {
                     return;
                 }
-                let moved = match (name.as_str(), command, call.arg("path")) {
-                    ("shell", Some(command), _) => self.plan.ran(&command),
-                    ("read", _, Some(path)) => self.plan.read(&path),
-                    _ => false,
-                };
-                if moved {
-                    self.send_plan();
+                if !self.external_plan {
+                    let moved = match (name.as_str(), command, call.arg("path")) {
+                        ("shell", Some(command), _) => self.plan.ran(&command),
+                        ("read", _, Some(path)) => self.plan.read(&path),
+                        _ => false,
+                    };
+                    if moved {
+                        self.send_plan();
+                    }
                 }
                 self.note(call.activity(&self.redactor));
             }
@@ -453,7 +445,20 @@ impl Plugin for LinearPlugin {
         // What goes to Linear leaves the machine: its secrets go as
         // placeholders, whether or not the user turned redaction on.
         rig_harness::load::<RedactPlugin>(app, "rig-basics", "");
+        let initial_session = ExternalSession {
+            provider: ORIGIN.to_owned(),
+            session_id: match &setup.config.target {
+                Target::Session(id) | Target::Saved(id) => Some(id.clone()),
+                Target::Issue(_) => None,
+            },
+            url: None,
+            issue: match &setup.config.target {
+                Target::Issue(issue) => Some(issue.clone()),
+                Target::Session(_) | Target::Saved(_) => None,
+            },
+        };
         app.insert_resource(Linear::new(setup))
+            .insert_resource(initial_session)
             .add_open_tool(
                 OUTCOME_TOOL,
                 OUTCOME_DESCRIPTION,
@@ -462,8 +467,9 @@ impl Plugin for LinearPlugin {
             )
             .add_observer(publish_link)
             .add_observer(turn_started)
+            .configure_sets(Last, SessionCloseSystems.after(RecordRedactSystems))
             .add_systems(Startup, start)
-            .add_systems(Update, (take_told, sync_section).chain())
+            .add_systems(Update, (take_told, sync_section, sync_plan).chain())
             .add_systems(AgentPass, sync_section.in_set(PrepareSystems::Input))
             .add_systems(
                 Last,
@@ -471,9 +477,15 @@ impl Plugin for LinearPlugin {
                     note_working
                         .before(StopTurnsOnExit)
                         .run_if(on_message::<AppExit>),
-                    (read_records, close.run_if(on_message::<AppExit>))
+                    (
+                        ApplyDeferred,
+                        sync_plan,
+                        read_records,
+                        ApplyDeferred,
+                        close.run_if(on_message::<AppExit>),
+                    )
                         .chain()
-                        .after(RecordRedactSystems),
+                        .in_set(SessionCloseSystems),
                 ),
             );
     }
@@ -620,6 +632,7 @@ struct LinearSection;
 fn start(
     mut linear: ResMut<Linear>,
     saved: Res<SavedLinearSession>,
+    plan: Option<Res<SessionPlan>>,
     runtime: Option<Res<TokioRuntime>>,
 ) {
     let Some((mut config, jobs, told, redactor)) = linear.pending.take() else {
@@ -639,6 +652,16 @@ fn start(
     {
         config.target = Target::Saved(session_id.clone());
     }
+    if !matches!(config.target, Target::Issue(_)) {
+        linear.plan = Plan::new(Vec::new());
+        config.plan = None;
+    } else if let Some(plan) = plan
+        && let Ok(value) = serde_json::to_value(&plan.0)
+    {
+        linear.external_plan = true;
+        linear.last_external_plan = Some(plan.0.clone());
+        config.plan = (!plan.0.is_empty()).then_some(value);
+    }
     runtime.0.spawn(send::run(
         config,
         rig_reqwest::shared(),
@@ -646,6 +669,21 @@ fn start(
         jobs,
         told,
     ));
+}
+
+/// Mirrors [`SessionPlan`] to Linear when another plugin manages the plan.
+fn sync_plan(plan: Option<Res<SessionPlan>>, mut linear: ResMut<Linear>) {
+    let Some(plan) = plan else {
+        return;
+    };
+    if linear.last_external_plan.as_deref() == Some(plan.0.as_slice()) {
+        return;
+    }
+    if let Ok(value) = serde_json::to_value(&plan.0) {
+        linear.external_plan = true;
+        linear.last_external_plan = Some(plan.0.clone());
+        linear.queue(Job::Plan(value));
+    }
 }
 
 /// Keeps the plugin's prompt section scoped to the main agent and aligned
@@ -691,13 +729,14 @@ fn sync_section(
 fn take_told(
     mut linear: ResMut<Linear>,
     mut saved: ResMut<SavedLinearSession>,
+    mut external: Option<ResMut<ExternalSession>>,
     agents: MainAgentQuery,
     mut commands: Commands,
 ) {
     while let Ok(told) = linear.told.try_recv() {
         match told {
             Told::Started(started) => {
-                linear.started(started, &mut saved, &mut commands);
+                linear.started(started, &mut saved, external.as_deref_mut(), &mut commands);
             }
             Told::Prompt { body, by } => {
                 let quoted = quote(&body, &linear.redactor);
@@ -731,8 +770,14 @@ fn quote(body: &str, redactor: &Redactor) -> String {
 }
 
 impl Linear {
-    /// Saves the started session id and requested issue target for reloads.
-    fn save_started(&mut self, started: &Started, saved: &mut SavedLinearSession) {
+    /// Saves the started session id and requested issue target for reloads,
+    /// and updates [`ExternalSession`].
+    fn save_started(
+        &mut self,
+        started: &Started,
+        saved: &mut SavedLinearSession,
+        external: Option<&mut ExternalSession>,
+    ) {
         if !started.id.trim().is_empty() {
             saved.session_id = Some(started.id.clone());
         }
@@ -742,6 +787,17 @@ impl Linear {
         if let Some(issue) = self.target_issue.as_ref().or(self.issue.as_ref()) {
             saved.issue = Some(issue.clone());
         }
+        if let Some(external) = external {
+            if !started.id.trim().is_empty() {
+                external.session_id = Some(started.id.clone());
+            }
+            if started.url.is_some() {
+                external.url = started.url.clone();
+            }
+            if let Some(issue) = self.issue.as_ref().or(self.target_issue.as_ref()) {
+                external.issue = Some(issue.clone());
+            }
+        }
     }
 
     /// The session is there: saves its id for reloads, names the issue and
@@ -750,9 +806,10 @@ impl Linear {
         &mut self,
         started: Started,
         saved: &mut SavedLinearSession,
+        external: Option<&mut ExternalSession>,
         commands: &mut Commands,
     ) {
-        self.save_started(&started, saved);
+        self.save_started(&started, saved, external);
         if let Some(url) = started.url {
             self.session_url = Some(url.clone());
             commands.spawn(SessionLink::new(SESSION_LINK_LABEL, url));
@@ -819,6 +876,7 @@ fn report_outcome(
     agents: MainAgentQuery,
     mut linear: ResMut<Linear>,
     mut calls: Query<&mut Decision>,
+    mut commands: Commands,
 ) {
     let summary = called.args.summary.trim();
     let result = if main_agent(&agents) != Some(called.agent) {
@@ -834,6 +892,20 @@ fn report_outcome(
             &called.args.options,
             &linear.redactor,
         );
+        let options = match &content {
+            Content::Elicitation { options, .. } => options.clone(),
+            _ => Vec::new(),
+        };
+        let status = match called.args.status {
+            OutcomeStatus::Done => OutcomeKind::Done,
+            OutcomeStatus::GaveUp => OutcomeKind::GaveUp,
+            OutcomeStatus::NeedsInput => OutcomeKind::NeedsInput,
+        };
+        commands.insert_resource(ReportedOutcome {
+            status,
+            summary: linear.redactor.text(summary),
+            options,
+        });
         linear.end(content, end);
         ToolResult::success(ToolOutput::text(
             "Posted to the Linear issue. End the run now, without a comment of your own.",
@@ -902,6 +974,7 @@ fn note_working(
 fn close(
     mut linear: ResMut<Linear>,
     mut saved: ResMut<SavedLinearSession>,
+    mut external: Option<ResMut<ExternalSession>>,
     reason: Option<Res<ExitReason>>,
 ) {
     if linear.closed || linear.pending.is_some() {
@@ -923,7 +996,7 @@ fn close(
     let timed_out = wait.recv_timeout(FLUSH_WAIT).is_err();
     while let Ok(told) = linear.told.try_recv() {
         if let Told::Started(started) = told {
-            linear.save_started(&started, &mut saved);
+            linear.save_started(&started, &mut saved, external.as_deref_mut());
         }
     }
     if timed_out {

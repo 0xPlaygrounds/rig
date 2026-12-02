@@ -6,7 +6,9 @@
 //! [`sessions`], [`agent_picker`], [`compaction`], [`telemetry`],
 //! [`activity`], [`coding_tools`], [`redact`], [`approval`], [`preview`],
 //! [`reload`], [`print`](mod@print), [`helpers`], [`budget`], [`subagents`]
-//! and [`welcome`]. [`session_picker`] is a service only some plugins add.
+//! and [`welcome`]. [`session_picker`] is a service only some plugins add,
+//! and [`external_session`] holds the types a plugin shares with an external
+//! session front.
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -23,6 +25,7 @@ pub mod approval;
 pub mod budget;
 pub mod coding_tools;
 pub mod compaction;
+pub mod external_session;
 pub mod helpers;
 pub mod login;
 pub mod models;

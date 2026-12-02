@@ -268,7 +268,9 @@ pub(crate) async fn run(
     if let Some(listener) = listener {
         sender.prompts = Some((listener, prompts));
     }
-    if let Some(plan) = config.plan.clone() {
+    if let Some(plan) = config.plan.clone()
+        && matches!(config.target, Target::Issue(_))
+    {
         sender.pacer.pace().await;
         sender.send(Job::Plan(plan)).await;
     }

@@ -132,15 +132,24 @@ From the main agent's effect records (a subagent's own are skipped):
   name, with the command, path or arguments (cut at about 300 characters),
   and on failure the exit code or error kind and the end of the output.
 
-A plan step starts when its trigger fires and it comes after the current
-step; the steps before it complete. `done` completes every step; `gave_up`
-or an error cancels the current one and those after it; `needs_input`
-leaves the plan as it is. Each change sends the plan whole.
+On a new session, a `[linear] plan` step starts when its trigger fires and
+it comes after the current step; the steps before it complete. `done`
+completes every step; `gave_up` or an error cancels the current one and
+those after it; `needs_input` leaves the plan as it is. Attaching to an
+existing session (`--linear-session` or reload) leaves the session's
+existing plan intact rather than overwriting it. When another plugin sets
+`SessionPlan` (`rig_basics::external_session`, re-exported here),
+`rig-linear` mirrors those updates instead and skips `[linear] plan`
+triggers. Each change sends the plan whole.
 
-Every `SessionLink` a plugin spawns becomes one of the session's external
-links, and so does the pull request a shell command with `gh pr create`
-printed (`https://github.com/<owner>/<repo>/pull/<n>`, as `Pull request
-#<n>`).
+`ExternalSession` and `ReportedOutcome` expose the active session's
+metadata and the outcome reported through `report_outcome`. Every
+`SessionLink` a plugin spawns becomes one of the session's external links,
+and so does the pull request a shell command with `gh pr create` printed
+(`https://github.com/<owner>/<repo>/pull/<n>`, as `Pull request #<n>`).
+`SessionCloseSystems` runs in `Last` after `RecordRedactSystems`, so links
+and plan updates written on `AppExit` `.before(SessionCloseSystems)` reach
+Linear before shutdown completes, even after a `stop`.
 
 Requests go one at a time from a task on rig's tokio runtime, at least a
 second apart, each within 10 s. Passing activities queued back to back are

@@ -976,3 +976,279 @@ fn reload_matches_uuid_issue_and_saves_session_when_startup_finishes_during_clos
         reloaded_server.bodies()
     );
 }
+
+#[test]
+fn exit_links_before_close_systems_reach_linear_even_after_a_stop() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = active_app(&linear.url, PLAN, &runtime);
+    let addr = listen(&mut app);
+    app.add_systems(
+        Last,
+        (|mut commands: Commands| {
+            commands.spawn(SessionLink::new(
+                "Dev log",
+                "https://github.com/acme/widgets/blob/abc123/devlog.md",
+            ));
+        })
+        .before(SessionCloseSystems)
+        .run_if(on_message::<AppExit>),
+    );
+    app.add_observer(|exit: On<Exit>, mut commands: Commands| {
+        commands.insert_resource(exit.0.clone());
+    });
+    wait_until_started(&mut app);
+    ana_says(&addr, "p1", None);
+    update_until(&mut app, |app| {
+        app.world().contains_resource::<ExitReason>()
+    });
+    app.world_mut().write_message(AppExit::from_code(130));
+    app.update();
+
+    let sent_link = linear.bodies().into_iter().any(|body| {
+        body.get("query")
+            .and_then(Value::as_str)
+            .is_some_and(|query| {
+                query.contains("addedExternalUrls")
+                    && query.contains("https://github.com/acme/widgets/blob/abc123/devlog.md")
+            })
+    });
+    assert!(sent_link, "{:#?}", linear.bodies());
+}
+
+#[test]
+fn session_plan_syncs_and_suppresses_static_toml_plan_overwrites() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = active_app(&linear.url, PLAN, &runtime);
+    wait_until_started(&mut app);
+    app.insert_resource(SessionPlan(vec![
+        PlanItem::new("Investigate bug", PlanStatus::Completed),
+        PlanItem::new("Write regression test", PlanStatus::InProgress),
+    ]));
+    app.update();
+    // Static TOML trigger (`read .../triage/SKILL.md`) must not overwrite SessionPlan.
+    recorded(
+        &mut app,
+        vec![call(
+            1,
+            "main",
+            "read",
+            json!({ "path": "/repo/skills/triage/SKILL.md" }),
+            "# Triage",
+            None,
+        )],
+    );
+    let expected_external = plan(&[
+        ("Investigate bug", "completed"),
+        ("Write regression test", "inProgress"),
+    ]);
+    for _ in 0..200 {
+        if linear
+            .bodies()
+            .into_iter()
+            .any(|body| body.pointer("/variables/plan") == Some(&expected_external))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Clearing SessionPlan must publish an empty plan update once.
+    app.insert_resource(SessionPlan(Vec::new()));
+    app.update();
+    app.update();
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+
+    let plans: Vec<Value> = linear
+        .bodies()
+        .into_iter()
+        .filter_map(|body| body.pointer("/variables/plan").cloned())
+        .collect();
+    assert_eq!(plans.last(), Some(&json!([])), "{plans:#?}");
+    assert_eq!(
+        plans.iter().filter(|p| **p == json!([])).count(),
+        1,
+        "{plans:#?}"
+    );
+    assert!(plans.contains(&expected_external), "{plans:#?}");
+    assert!(
+        !plans
+            .iter()
+            .any(|p| *p == plan(&[("Triage", "completed"), ("Ship", "pending")])),
+        "{plans:#?}"
+    );
+}
+
+#[test]
+fn attaching_or_reloading_with_static_plan_keeps_remote_plan_unless_session_plan_updates_it() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+
+    // Attaching with `--linear-session` ignores `[linear] plan` across tool calls and exit.
+    let attached_server = StandIn::start();
+    let mut attached = App::new();
+    attached
+        .insert_resource(Settings::from_toml(&format!(
+            "[linear]\napi_url = \"{}\"\n{PLAN}",
+            attached_server.url
+        )))
+        .insert_resource(Secrets::from_iter([(TOKEN_SECRET, "lin_api_key")]))
+        .insert_resource(invoked(&[(SESSION_FLAG, SESSION_ID)]))
+        .insert_resource(TokioRuntime(runtime.handle().clone()))
+        .add_message::<EffectRecorded>()
+        .add_plugins(LinearPlugin);
+    if let Some(mut linear_res) = attached.world_mut().get_resource_mut::<Linear>()
+        && let Some((config, ..)) = &mut linear_res.pending
+    {
+        config.spacing = Duration::from_millis(5);
+    }
+    attached.finish();
+    spawn_root(attached.world_mut(), AgentId("main".to_owned()));
+    wait_until_started(&mut attached);
+
+    recorded(
+        &mut attached,
+        vec![call(
+            1,
+            "main",
+            "read",
+            json!({ "path": "/repo/skills/triage/SKILL.md" }),
+            "# Triage",
+            None,
+        )],
+    );
+    if let Some(main) = main_agent_of(&mut attached) {
+        call_outcome(
+            &mut attached,
+            main,
+            OutcomeArgs {
+                status: OutcomeStatus::Done,
+                summary: "Finished.".to_owned(),
+                options: Vec::new(),
+            },
+        );
+    }
+    attached.world_mut().write_message(AppExit::Success);
+    attached.update();
+    assert!(
+        attached_server
+            .bodies()
+            .into_iter()
+            .all(|body| body.pointer("/variables/plan").is_none()),
+        "{:#?}",
+        attached_server.bodies()
+    );
+
+    // Reloading via `SavedLinearSession` also ignores `[linear] plan`, while `SessionPlan` works.
+    let reloaded_server = StandIn::start();
+    let mut reloaded = active_app(&reloaded_server.url, PLAN, &runtime);
+    reloaded.insert_resource(SavedLinearSession {
+        session_id: Some(SESSION_ID.to_owned()),
+        issue: Some("ENG-1".to_owned()),
+    });
+    wait_until_started(&mut reloaded);
+    recorded(
+        &mut reloaded,
+        vec![call(
+            2,
+            "main",
+            "read",
+            json!({ "path": "/repo/skills/triage/SKILL.md" }),
+            "# Triage",
+            None,
+        )],
+    );
+    assert!(
+        reloaded_server
+            .bodies()
+            .into_iter()
+            .all(|body| body.pointer("/variables/plan").is_none()),
+        "{:#?}",
+        reloaded_server.bodies()
+    );
+
+    reloaded.insert_resource(SessionPlan(vec![PlanItem::new(
+        "Resumed step",
+        PlanStatus::InProgress,
+    )]));
+    reloaded.update();
+    reloaded.world_mut().write_message(AppExit::Success);
+    reloaded.update();
+
+    let reloaded_plans: Vec<Value> = reloaded_server
+        .bodies()
+        .into_iter()
+        .filter_map(|body| body.pointer("/variables/plan").cloned())
+        .collect();
+    assert_eq!(
+        reloaded_plans,
+        vec![plan(&[("Resumed step", "inProgress")])],
+        "{reloaded_plans:#?}"
+    );
+}
+
+#[test]
+fn report_outcome_and_started_session_populate_shared_resources() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(&format!(
+        "[linear]\napi_url = \"{}\"\n",
+        linear.url
+    )))
+    .insert_resource(Secrets::from_iter([(TOKEN_SECRET, "lin_api_key")]))
+    .insert_resource(invoked(&[(SESSION_FLAG, SESSION_ID)]))
+    .insert_resource(TokioRuntime(runtime.handle().clone()))
+    .add_message::<EffectRecorded>()
+    .add_plugins(LinearPlugin);
+    if let Some(mut linear_res) = app.world_mut().get_resource_mut::<Linear>()
+        && let Some((config, ..)) = &mut linear_res.pending
+    {
+        config.spacing = Duration::from_millis(5);
+    }
+    app.finish();
+    spawn_root(app.world_mut(), AgentId("main".to_owned()));
+    wait_until_started(&mut app);
+
+    assert_eq!(
+        app.world().get_resource::<ExternalSession>(),
+        Some(&ExternalSession {
+            provider: "linear".to_owned(),
+            session_id: Some(SESSION_ID.to_owned()),
+            url: Some(SESSION_URL.to_owned()),
+            issue: Some("ENG-1".to_owned()),
+        })
+    );
+
+    let Some(main) = main_agent_of(&mut app) else {
+        return;
+    };
+    call_outcome(
+        &mut app,
+        main,
+        OutcomeArgs {
+            status: OutcomeStatus::NeedsInput,
+            summary: " Choose backend. ".to_owned(),
+            options: vec!["sqlite".to_owned(), "postgres".to_owned()],
+        },
+    );
+    assert_eq!(
+        app.world().get_resource::<ReportedOutcome>(),
+        Some(&ReportedOutcome {
+            status: OutcomeKind::NeedsInput,
+            summary: "Choose backend.".to_owned(),
+            options: vec!["sqlite".to_owned(), "postgres".to_owned()],
+        })
+    );
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+}
