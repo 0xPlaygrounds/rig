@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-pub(super) fn changes(root: &Path, opts: &Options) -> Result<BTreeSet<String>> {
+pub(super) fn changes(root: &Path, opts: &Options) -> Result<(String, BTreeSet<String>)> {
     let revision = if let Some(base) = &opts.base {
         let merge = output(root, "git", &["merge-base", base, "HEAD"])?;
         eprintln!("Base: {base}; merge base: {}", merge.trim());
@@ -28,5 +28,5 @@ pub(super) fn changes(root: &Path, opts: &Options) -> Result<BTreeSet<String>> {
         paths.extend(execute::git_paths(root, &args)?);
     }
     paths.extend(execute::untracked_inputs(root)?);
-    Ok(paths)
+    Ok((revision, paths))
 }

@@ -24,7 +24,7 @@ Before pushing, run what CI's plan for the change selects (`--affected`): the
 tests of every package that can observe the change, each with only the
 features that observe it, and every other check whose build compiles a changed
 package. The Docker suites and the macOS job are left to CI. A change to a
-shared input (the workspace manifest, the lockfile, CI, xtask, nextest or Cargo
+shared input (the workspace manifest, CI, xtask, nextest or Cargo
 configuration, test support, scripts) selects every check; `--dry-run` shows the
 selection first.
 
@@ -89,6 +89,12 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   A path in no package, or a shared input, runs every check in full. Markdown
   files at the root (but README.md), `docs/` and `prompts/` run only the tree
   guards.
+- A `Cargo.lock` change selects dependency floors and treats changed workspace
+  entries and workspace users of changed external entries as changed packages.
+  To find users, the plan walks both lockfiles by package name and deliberately
+  overestimates which packages are affected. As with member manifest changes,
+  the merge queue's full plan covers feature-unification effects.
+  An unreadable or invalid lockfile, or a format version change, runs the full plan.
 - The tests (`tests`), doctests, docs and Clippy run over every package that
   can observe a changed one: a changed package with all its features; any
   other package with its default features plus each feature that brings in a

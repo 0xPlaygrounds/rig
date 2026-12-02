@@ -5,7 +5,7 @@
 //! ([`Graph::observing`]), each with only the features that do; a package
 //! whose tests read a changed file outside it runs its own tests. Every other
 //! check runs when a package it builds compiles a changed one. A shared input
-//! (workspace manifest, lockfile, toolchain, Cargo or nextest configuration,
+//! (workspace manifest, toolchain, Cargo or nextest configuration,
 //! xtask, CI, test support, scripts) or a path no rule knows runs every check
 //! in full.
 use super::{
@@ -14,6 +14,7 @@ use super::{
     graph::{Features, Graph},
     invalid,
 };
+mod lockfile;
 #[cfg(test)]
 mod tests;
 
@@ -44,7 +45,6 @@ const OWN_CHECK: [&str; 3] = ["rig-service-tests", "rig-derive", "rig-cassette-m
 fn shared(path: &str) -> bool {
     [
         "Cargo.toml",
-        "Cargo.lock",
         "rust-toolchain.toml",
         "clippy.toml",
         "rustfmt.toml",
@@ -186,6 +186,7 @@ pub(crate) fn plan(
     all: &[Check],
     files: &[String],
     paths: &BTreeSet<String>,
+    lockfiles: impl FnOnce() -> Result<(String, String)>,
 ) -> Result<(Plan, Vec<String>)> {
     let mut why = Vec::new();
     if let Some(path) = paths.iter().find(|p| shared(p)) {
@@ -196,8 +197,17 @@ pub(crate) fn plan(
     let mut changed = BTreeSet::new();
     let mut readers = BTreeSet::new();
     let mut manifests = false;
+    let lock_changed = paths.contains("Cargo.lock");
+    if lock_changed
+        && let Err(error) = lockfiles().and_then(|(base, current)| {
+            lockfile::changes(graph, &base, &current, &mut changed, &mut why)
+        })
+    {
+        why.push(format!("Cargo.lock: {error}; every check in full"));
+        return Ok((full(all), why));
+    }
     for path in paths {
-        if inert(path) {
+        if path == "Cargo.lock" || inert(path) {
             continue;
         }
         for read in reads.iter().filter(|r| path.starts_with(r.prefix.as_str())) {
@@ -255,7 +265,7 @@ pub(crate) fn plan(
             }
             continue;
         }
-        if manifests && manifest_check(id) {
+        if (manifests && manifest_check(id)) || (lock_changed && id == "dependency-floors") {
             out.insert(id.to_owned(), Scope::Full);
             continue;
         }

@@ -28,9 +28,11 @@ fn planned(paths: &[&str]) -> Plan {
         .map(str::to_owned)
         .collect();
     let paths = paths.iter().map(|p| (*p).to_owned()).collect();
-    plan(&root, &graph, &checks::all(), &files, &paths)
-        .unwrap()
-        .0
+    plan(&root, &graph, &checks::all(), &files, &paths, || {
+        Err(invalid("unexpected lockfile read"))
+    })
+    .unwrap()
+    .0
 }
 
 fn packages<'a>(plan: &'a Plan, id: &str) -> &'a BTreeMap<String, Features> {
@@ -76,7 +78,6 @@ fn a_store_change_runs_the_store_its_facade_feature_and_its_docker_suite_only() 
 fn a_shared_input_or_a_path_in_no_package_runs_everything() {
     let full = full(&checks::all());
     for path in [
-        "Cargo.lock",
         ".github/workflows/ci.yaml",
         ".config/nextest.toml",
         "xtask/src/main.rs",
@@ -222,4 +223,133 @@ fn a_file_library_code_compiles_in_changes_that_package_and_its_dependents() {
     let tests = packages(&plan, "tests");
     assert_eq!(tests.get("rig-test-support"), Some(&Features::All));
     assert!(tests.contains_key("rig-cassette"), "{tests:?}");
+}
+
+fn lock_plan(lockfiles: Result<(String, String)>) -> (Plan, Vec<String>) {
+    let root = Path::new("/repo");
+    let graph = Graph::from_metadata(&serde_json::json!({"packages": [
+        {"name": "member", "manifest_path": "/repo/member/Cargo.toml"},
+        {"name": "observer", "manifest_path": "/repo/observer/Cargo.toml",
+         "dependencies": [{"name": "member", "path": "/repo/member"}]},
+        {"name": "unrelated", "manifest_path": "/repo/unrelated/Cargo.toml"}
+    ]}));
+    let Ok(graph) = graph else {
+        panic!("invalid test graph")
+    };
+    let result = plan(
+        root,
+        &graph,
+        &checks::all(),
+        &[],
+        &BTreeSet::from(["Cargo.lock".into()]),
+        || lockfiles,
+    );
+    let Ok(result) = result else {
+        panic!("could not plan lockfile change")
+    };
+    result
+}
+
+#[test]
+fn a_lockfile_member_bump_runs_its_observers() {
+    let base = r#"version = 4
+[[package]]
+name = 'middle'
+version = '0.1.0'
+source = 'registry+https://example.com'
+[[package]]
+name = 'member'
+version = '1.0.0'
+"#;
+    for (current, detail) in [
+        (base.replace("1.0.0", "1.0.1"), "1.0.0 -> 1.0.1"),
+        (
+            format!("{base}dependencies = ['middle']\n"),
+            "(dependencies changed)",
+        ),
+    ] {
+        let (plan, why) = lock_plan(Ok((base.into(), current)));
+        let tests = packages(&plan, "tests");
+        assert_eq!(tests.get("member"), Some(&Features::All));
+        assert_eq!(tests.get("observer"), Some(&with(&[])));
+        assert!(!tests.contains_key("unrelated"));
+        assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
+        let reason = format!("member {detail} (affects member)");
+        assert!(why.iter().any(|line| line.contains(&reason)), "{why:?}");
+    }
+}
+
+#[test]
+fn a_lockfile_external_bump_reaches_members_through_external_edges() {
+    let base = r#"version = 4
+[[package]]
+name = 'member'
+version = '0.1.0'
+dependencies = ['middle']
+[[package]]
+name = 'middle'
+version = '0.1.0'
+source = 'registry+https://example.com'
+dependencies = ['leaf 1.0.0', 'leaf 2.0.0']
+[[package]]
+name = 'leaf'
+version = '1.0.0'
+source = 'registry+https://example.com'
+checksum = 'aaa'
+[[package]]
+name = 'leaf'
+version = '2.0.0'
+source = 'git+https://example.com/leaf#bbb'
+"#;
+    for (current, detail) in [
+        (base.replace("1.0.0", "1.0.1"), "1.0.0 -> 1.0.1"),
+        (base.replace("'aaa'", "'ccc'"), "(checksum changed)"),
+        (base.replace("#bbb", "#ccc"), "(source changed)"),
+        (
+            base.replace("dependencies = ['middle']\n", "")
+                .replace("'aaa'", "'ccc'"),
+            "(checksum changed)",
+        ),
+    ] {
+        let (plan, why) = lock_plan(Ok((base.into(), current)));
+        let tests = packages(&plan, "tests");
+        assert_eq!(tests.get("member"), Some(&Features::All));
+        assert!(tests.contains_key("observer"));
+        assert!(!tests.contains_key("unrelated"));
+        // Dropping middle also changes the member entry, so pin leaf's own reach.
+        let reason = format!("leaf {detail} (affects member)");
+        assert!(why.iter().any(|line| line.contains(&reason)), "{why:?}");
+    }
+}
+
+#[test]
+fn an_unusable_lockfile_comparison_runs_every_check_in_full() {
+    let valid = "version = 4\n[[package]]\nname = 'member'\nversion = '1.0.0'\n";
+    for (lockfiles, reason) in [
+        (
+            Err(invalid("missing base lockfile")),
+            "missing base lockfile",
+        ),
+        (
+            Ok(("not TOML".into(), valid.into())),
+            "cannot parse base lockfile",
+        ),
+        (
+            Ok((valid.into(), "not TOML".into())),
+            "cannot parse working tree lockfile",
+        ),
+        (
+            Ok((valid.replace("version = 4", "version = 3"), valid.into())),
+            "format version changed from 3 to 4",
+        ),
+    ] {
+        let (plan, why) = lock_plan(lockfiles);
+        assert_eq!(plan, full(&checks::all()));
+        assert!(
+            why.iter().any(|line| line.contains("Cargo.lock:")
+                && line.contains(reason)
+                && line.contains("every check in full")),
+            "{reason}: {why:?}"
+        );
+    }
 }
