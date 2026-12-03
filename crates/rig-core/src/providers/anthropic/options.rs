@@ -147,7 +147,8 @@ pub(super) static XIAOMIMIMO: Policy =
 pub(super) static OLLAMA: Policy = OptionPolicy(|_, _, fields| ollama(fields));
 pub(super) static IMPLICIT_CACHE: Policy =
     OptionPolicy(|_, _, fields| implicit_cache_gateway(fields));
-/// A gateway's: no option mapping is known, so every option set is refused.
+/// A gateway's: no option mapping is known, so every option set but
+/// `cache_key` is refused, and `cache_key` is left unsent.
 pub(super) static GATEWAY: Policy = OptionPolicy(|_, _, fields| {
     crate::providers::internal::refuse_all(
         fields,

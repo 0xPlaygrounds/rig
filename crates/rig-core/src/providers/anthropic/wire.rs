@@ -52,8 +52,9 @@ pub struct Dialect {
 #[non_exhaustive]
 pub struct Quirks {
     /// How the dialect answers a request's typed options.
-    /// [`Quirks::gateway`] refuses every option set, since no mapping is
-    /// known for a gateway Rig does not ship.
+    /// [`Quirks::gateway`] refuses every option set but `cache_key`, which it
+    /// leaves unsent, since no mapping is known for a gateway Rig does not
+    /// ship.
     pub option_policy: &'static OptionPolicy<Messages>,
     /// How `max_tokens` is defaulted when the caller sets none. Anthropic
     /// requires the field, so a wire that cannot supply it fails the request

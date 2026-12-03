@@ -294,8 +294,9 @@ impl Eq for DialectHooks {}
 #[non_exhaustive]
 pub struct Quirks {
     /// How Chat Completions answers a request's typed options for this
-    /// dialect. [`Quirks::openai`] refuses every option set, since no
-    /// mapping is known for a gateway Rig does not ship.
+    /// dialect. [`Quirks::openai`] refuses every option set but `cache_key`,
+    /// which it leaves unsent, since no mapping is known for a gateway Rig
+    /// does not ship.
     pub option_policy: &'static crate::completion::options::OptionPolicy<Chat>,
     /// Provider-owned extensions for defaults and completion headers.
     pub hooks: Option<&'static DialectHooks>,
