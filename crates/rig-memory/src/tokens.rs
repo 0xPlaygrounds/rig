@@ -17,7 +17,7 @@ const MESSAGE_OVERHEAD: usize = 4;
 /// Four bytes per token, rounded up, so a non-empty input costs at least one
 /// token.
 fn bytes_to_tokens(bytes: usize) -> usize {
-    ((bytes as f32) / 4.0).ceil() as usize
+    bytes.div_ceil(4)
 }
 
 /// About how many tokens the definition of a tool costs as a request sends
