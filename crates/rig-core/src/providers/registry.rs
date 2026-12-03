@@ -40,6 +40,8 @@ use crate::wire::Secret;
 pub(crate) const OPENAI_DIALECTS: &[&openai::wire::Dialect] = &[
     &openai::wire::OPENAI,
     &openai::wire::AZURE,
+    &openai::wire::ARK,
+    &openai::wire::BAILIAN,
     &openai::wire::DEEPSEEK,
     &openai::wire::GROQ,
     &openai::wire::HYPERBOLIC,
@@ -398,7 +400,7 @@ impl ProviderId {
     /// A vendor registered in one family has that family as its primary.
     /// The vendors registered in two declare theirs: Anthropic's for
     /// `minimax`, OpenAI's for `zai`, `moonshot`, `xiaomimimo`, `ollama`,
-    /// `opencode` and `opencode-go`. A model reference that names no family
+    /// `opencode`, `opencode-go`, `ark`, and `bailian`. A model reference that names no family
     /// is reached by its catalog row's, which is the primary unless the row
     /// says otherwise.
     pub fn catalog(vendor: &str) -> Option<Self> {
@@ -659,9 +661,8 @@ impl ProviderId {
 fn primary(vendor: &str) -> Option<Format> {
     match vendor {
         "minimax" => Some(Format::Anthropic),
-        "zai" | "moonshot" | "xiaomimimo" | "ollama" | "opencode" | "opencode-go" => {
-            Some(Format::OpenAi)
-        }
+        "ark" | "bailian" | "zai" | "moonshot" | "xiaomimimo" | "ollama" | "opencode"
+        | "opencode-go" => Some(Format::OpenAi),
         _ => None,
     }
 }

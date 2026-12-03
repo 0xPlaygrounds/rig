@@ -34,6 +34,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `agent_with_tools_otel` | Agent multi-turn with tools, but with a tracing subscriber that sends all logs/traces to an OTel collector; `-- --stream` streams the answer. |
 | `agent_with_tools` | Demonstrates registering runtime-defined tools on an agent. |
 | `agent` | Demonstrates the smallest useful agent setup with OpenAI. |
+| [`ark_audio_generation`](ark_audio_generation/README.md) | Generate audio, separate audio tracks, or dub a video with Ark Seed Audio 1.5. |
 | `calculator_chatbot` | See source. |
 | `candle_local` | Streams a local GGUF model's reply and prints its token counts and generation timings. |
 | `candle_pose` | Streams pose estimates for image frames using a local YOLOv8 model. |
@@ -43,6 +44,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `complex_agentic_loop_claude` | See source. |
 | `custom_vector_store` | Example: Implementing a custom vector store backend |
 | `debate` | See source. |
+| [`domestic_video_generation`](domestic_video_generation/README.md) | Submit and query video generation jobs with Ark, Jimeng, Kling, and Wan. |
 | `enum_dispatch` | See source. |
 | `extractor` | Demonstrates typed extraction and extraction with usage metadata. |
 | `force_tool_first_turn` | Demonstrates a per-turn `RequestPatch` footgun and its fix: forcing `tool_choice = Required` on *every* turn loops until `max_turns`, so an `AgentHook` gates the patch on `ctx.turn() == 1` to force the tool only up front. |

@@ -75,7 +75,7 @@ impl HttpExchange {
         http: &H,
         request: http::Request<Body>,
     ) -> Opened<WireFrame> {
-        let sent = match send(http, request, self.request_id_header).await {
+        let sent = match send_buffered(http, request, self.request_id_header).await {
             Ok(sent) => sent,
             Err(error) => return self.failed(error, None),
         };
@@ -178,15 +178,15 @@ impl HttpExchange {
 }
 
 /// What one send learned about its reply.
-struct Sent {
+pub(crate) struct Sent {
     status: http::StatusCode,
     headers: http::HeaderMap,
-    body: Bytes,
+    pub(crate) body: Bytes,
     provider_request_id: Option<String>,
 }
 
 /// Sends a buffered request, preserving non-success response details and IDs.
-async fn send<H>(
+pub(crate) async fn send_buffered<H>(
     http: &H,
     request: http::Request<Body>,
     request_id_header: Option<&'static str>,

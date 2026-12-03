@@ -1,0 +1,14 @@
+[package]
+name = "ark_audio_generation"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+rig-core = { workspace = true, features = ["reqwest"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }

@@ -68,11 +68,15 @@ pub(crate) fn session_id(cache_key: Option<&str>) -> String {
 
 /// `builder` with the credential header `name: value`, marked sensitive so
 /// the request's `Debug` hides it. An unusable value stays the builder's error.
-pub(crate) fn credential_header(
+pub(crate) fn credential_header<V>(
     builder: http::request::Builder,
     name: &str,
-    value: &str,
-) -> http::request::Builder {
+    value: V,
+) -> http::request::Builder
+where
+    http::HeaderValue: TryFrom<V>,
+    <http::HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
+{
     let mut builder = builder.header(name, value);
     if let Some(header) = builder.headers_mut().and_then(|h| h.get_mut(name)) {
         header.set_sensitive(true);

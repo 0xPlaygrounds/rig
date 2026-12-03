@@ -26,6 +26,9 @@ More information about this crate can be found in the [crate documentation](http
 - 10+ vector store integrations, all under one singular unified interface
 - Full support for LLM completion and embedding workflows
 - Support for transcription, audio generation and image generation model capabilities
+- Ark and Model Studio clients for OpenAI Chat Completions, Anthropic Messages, and native video generation
+- [Ark Seed Audio](../../examples/ark_audio_generation/README.md) for audio generation, track separation, and video dubbing
+- [Hosted video generation](../../examples/domestic_video_generation/README.md) with Ark, Jimeng, Kling, and Wan through `video_generation::VideoClient`
 - Integrate LLMs in your app with minimal boilerplate
 - Builds for browser WASM (`wasm32-unknown-unknown`); WASI is not supported
 

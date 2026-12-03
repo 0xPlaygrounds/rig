@@ -205,3 +205,167 @@ fn a_signed_in_model_checks_without_a_credential() {
     assert_eq!(left_out, ["top_p"]);
     assert!(http.requests().is_empty(), "a check sends nothing");
 }
+
+#[tokio::test]
+async fn ark_uses_three_protocols_on_one_transport() {
+    use crate::{
+        completion::CompletionRequest,
+        providers::ark::{ArkConfig, SEEDANCE_2_5},
+        test_utils::{MockHttpResponse, SequencedHttpClient},
+        video_generation::{VideoProvider, VideoRequest, VideoStatus},
+    };
+
+    let http = SequencedHttpClient::new([
+        MockHttpResponse::success(
+            r#"{"id":"chat","object":"chat.completion","created":1,"model":"doubao-text","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}"#,
+        ),
+        MockHttpResponse::success(
+            r#"{"id":"msg_1","type":"message","role":"assistant","model":"doubao-text","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ),
+        MockHttpResponse::success(r#"{"id":"cgt-123"}"#),
+        MockHttpResponse::success(r#"{"status":"running"}"#),
+        MockHttpResponse::success(
+            r#"{"status":"succeeded","content":{"video_url":"https://result.invalid/ark.mp4"}}"#,
+        ),
+    ]);
+    let ark = ArkConfig::new("ark-test-key").connect(http.clone());
+    ark.chat("doubao-text")
+        .call(CompletionRequest::new("hello"))
+        .await
+        .expect("chat reply");
+    ark.messages("doubao-text")
+        .call(CompletionRequest::new("hello"))
+        .await
+        .expect("messages reply");
+
+    let video = ark.video(None).expect("video config");
+    let task = video
+        .submit(
+            VideoProvider::Ark,
+            VideoRequest {
+                prompt: "A red kite".into(),
+                first_frame_url: Some("https://assets.invalid/first.png".into()),
+                duration_seconds: Some(5),
+                aspect_ratio: None,
+            },
+        )
+        .await
+        .expect("video submitted");
+    assert_eq!(
+        video.status(&task).await.expect("running status"),
+        VideoStatus::Running
+    );
+    assert_eq!(
+        video.status(&task).await.expect("completed status"),
+        VideoStatus::Succeeded {
+            video_urls: vec!["https://result.invalid/ark.mp4".into()]
+        }
+    );
+
+    let requests = http.requests();
+    let chat = requests.first().expect("chat request");
+    assert_eq!(
+        chat.uri,
+        "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+    );
+    assert_eq!(chat.headers["authorization"], "Bearer ark-test-key");
+    let messages = requests.get(1).expect("messages request");
+    assert_eq!(
+        messages.uri,
+        "https://ark.cn-beijing.volces.com/api/compatible/v1/messages"
+    );
+    assert_eq!(messages.headers["x-api-key"], "ark-test-key");
+    let submit = requests.get(2).expect("video request");
+    assert_eq!(
+        submit.uri,
+        "https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks"
+    );
+    assert_eq!(submit.headers["authorization"], "Bearer ark-test-key");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&submit.body).expect("video JSON"),
+        json!({
+            "model": SEEDANCE_2_5,
+            "content": [
+                {"type":"text","text":"A red kite"},
+                {"type":"image_url","role":"first_frame","image_url":{"url":"https://assets.invalid/first.png"}},
+            ],
+            "ratio":"adaptive",
+            "duration":5,
+        })
+    );
+    assert_eq!(
+        requests.get(3).expect("poll request").uri,
+        "https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks/cgt-123"
+    );
+}
+
+#[tokio::test]
+async fn bailian_shares_workspace_and_key_across_protocols() {
+    use crate::{
+        completion::CompletionRequest,
+        providers::bailian::BailianConfig,
+        test_utils::{MockHttpResponse, SequencedHttpClient},
+        video_generation::{VideoProvider, VideoRequest},
+    };
+
+    let http = SequencedHttpClient::new([
+        MockHttpResponse::success(
+            r#"{"id":"chat","object":"chat.completion","created":1,"model":"qwen","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}"#,
+        ),
+        MockHttpResponse::success(
+            r#"{"id":"msg_1","type":"message","role":"assistant","model":"qwen","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ),
+        MockHttpResponse::success(r#"{"output":{"task_id":"wan-123"}}"#),
+    ]);
+    let bailian = BailianConfig::new("dashscope-test-key")
+        .with_workspace("ws-test")
+        .expect("workspace")
+        .connect(http.clone());
+    bailian
+        .chat("qwen")
+        .call(CompletionRequest::new("hello"))
+        .await
+        .expect("chat reply");
+    bailian
+        .messages("qwen")
+        .call(CompletionRequest::new("hello"))
+        .await
+        .expect("messages reply");
+    let task = bailian
+        .video(Some("my-wan-model"))
+        .expect("video config")
+        .submit(
+            VideoProvider::Wan,
+            VideoRequest {
+                prompt: "A red kite".into(),
+                first_frame_url: None,
+                duration_seconds: None,
+                aspect_ratio: None,
+            },
+        )
+        .await
+        .expect("video submitted");
+    assert_eq!(task.id, "wan-123");
+
+    let requests = http.requests();
+    let root = "https://ws-test.cn-beijing.maas.aliyuncs.com";
+    let chat = requests.first().expect("chat request");
+    assert_eq!(
+        chat.uri,
+        format!("{root}/compatible-mode/v1/chat/completions")
+    );
+    assert_eq!(chat.headers["authorization"], "Bearer dashscope-test-key");
+    let messages = requests.get(1).expect("messages request");
+    assert_eq!(messages.uri, format!("{root}/apps/anthropic/v1/messages"));
+    assert_eq!(messages.headers["x-api-key"], "dashscope-test-key");
+    let submit = requests.get(2).expect("video request");
+    assert_eq!(
+        submit.uri,
+        format!("{root}/api/v1/services/aigc/video-generation/video-synthesis")
+    );
+    assert_eq!(submit.headers["authorization"], "Bearer dashscope-test-key");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&submit.body).expect("video JSON")["model"],
+        "my-wan-model"
+    );
+}

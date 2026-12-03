@@ -11,8 +11,10 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 pub mod anthropic;
+pub mod ark;
 pub mod auth;
 pub mod azure;
+pub mod bailian;
 pub mod chatgpt;
 pub mod cohere;
 pub mod copilot;
