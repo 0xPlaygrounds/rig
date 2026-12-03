@@ -224,18 +224,15 @@ fn recorded_streams_equal_async_consumption_across_chunking_and_pending() {
                 if yielding {
                     assert!(pending > 0, "injected Pending must reach the consumer");
                 }
-                let mut expected_fold = rig_core::serve::StreamTap::new();
-                let mut actual_fold = rig_core::serve::StreamTap::new();
-                assert_eq!(
-                    serde_json::to_value(
-                        reference
-                            .iter()
-                            .find_map(|item| expected_fold.observe(item))
-                    )
-                    .unwrap(),
-                    serde_json::to_value(actual.iter().find_map(|item| actual_fold.observe(item)))
-                        .unwrap()
-                );
+                let outcome = |items: &[Result<_, _>]| {
+                    serde_json::to_value(items.iter().find_map(|item| match item {
+                        Ok(rig_core::streaming::Relayed::Done(r)) => Some(Ok(r)),
+                        Err(e) => Some(Err(e)),
+                        Ok(_) => None,
+                    }))
+                    .unwrap()
+                };
+                assert_eq!(outcome(&reference), outcome(&actual));
             }
         }
     }

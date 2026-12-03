@@ -252,11 +252,11 @@ impl ErasedHandler {
         })
     }
 
-    /// Wrap this handler in a [`Layer`](super::Layer): `intercept` sees
-    /// every dispatch before this handler does and every answer after.
+    /// Wrap this handler in a layer: `intercept` sees every dispatch before
+    /// this handler does and every answer after.
     /// `handler.layered(a).layered(b)` calls `b.before` first and `a.after` first.
     pub fn layered(self, intercept: impl super::Intercept) -> Self {
-        Self::new(super::Layer::new(self, intercept))
+        Self::new(super::layer::Layer::new(self, intercept))
     }
 
     /// Rewrite this handler's completion streams: every item of each reply
@@ -273,9 +273,9 @@ impl ErasedHandler {
     /// it split reasoning out of this reply, comes back to the driver beside
     /// the reply and is recorded with it.
     ///
-    /// Unlike a [`Layer`](super::Layer), the rewrite is recorded: the
-    /// record of a dispatch is the reply the consumer receives, so a replay
-    /// of it does not rewrite twice.
+    /// Unlike a layered handler ([`ErasedHandler::layered`]), the rewrite is
+    /// recorded: the record of a dispatch is the reply the consumer receives,
+    /// so a replay of it does not rewrite twice.
     pub fn map_stream<M, F>(self, name: impl Into<String>, make: M) -> Self
     where
         M: Fn(Arc<crate::tool::PublishedContext>) -> F + WasmCompatSend + WasmCompatSync + 'static,
@@ -371,20 +371,20 @@ impl Serve for ErasedHandler {
 /// stream: its outcome, the response the stream ends with or the first
 /// error item. The origin folded the response; the tap only watches for it.
 #[derive(Default)]
-pub struct StreamTap {
+struct StreamTap {
     /// The tap yielded its outcome.
     finished: bool,
 }
 
 impl StreamTap {
     /// A new stream tap.
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self::default()
     }
 
     /// Returns the stream's outcome once: the response it ends with, or the
     /// first error item. Every later call returns `None`.
-    pub fn observe(
+    fn observe(
         &mut self,
         item: &Result<Relayed, ErrorReport>,
     ) -> Option<Result<Answered, ErrorReport>> {
@@ -593,8 +593,9 @@ impl Dispatch {
     /// handler publishes into a [`PublishedContext`](crate::tool::PublishedContext)
     /// scope, whatever a layer's verdict. Add the scopes first. A handler
     /// that serves the dispatch through an inner one, passing it on, is
-    /// recorded once it answered, with what it published by then; a
-    /// [`Layer`](super::Layer) hands the recorder to the handler it wraps.
+    /// recorded once it answered, with what it published by then; a layered
+    /// handler ([`ErasedHandler::layered`]) hands the recorder to the handler
+    /// it wraps.
     pub fn recorded_by(mut self, recorder: Arc<dyn super::Recorder + Send + Sync>) -> Self {
         let published = self.scope::<crate::tool::PublishedContext>();
         self.observer = Some(Arc::new(Mutex::new(Some(Observed {
