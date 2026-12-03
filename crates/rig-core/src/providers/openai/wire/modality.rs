@@ -1279,7 +1279,7 @@ impl<'id> Decoder<'id, ModelListing> for ModelsDecoder {
         models: Self::Event,
         out: Out<'id, ModelListing>,
     ) -> Result<Flow, ProviderError> {
-        Ok(out.end(models))
+        Ok(out.end(ModelList::new(models.data)))
     }
 }
 
