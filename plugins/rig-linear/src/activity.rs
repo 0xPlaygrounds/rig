@@ -23,11 +23,15 @@ const ACTION_MOST: usize = 300;
 /// What stands for a secret in what is sent.
 const REDACTED: &str = "[REDACTED]";
 
-/// What an activity says: the `content` of `agentActivityCreate`.
+/// One agent activity sent to Linear. Only passing thoughts and actions are
+/// ephemeral.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Content {
-    /// A thought: a note, or reasoning.
-    Thought(String),
+pub(crate) enum Activity {
+    /// A thought that stays.
+    Note(String),
+    /// A thought the next activity replaces, such as reasoning or a
+    /// heartbeat.
+    Passing(String),
     /// A question to the people watching, with the answers offered to pick
     /// from, if any.
     Elicitation {
@@ -40,7 +44,7 @@ pub(crate) enum Content {
     Response(String),
     /// Why the run failed.
     Error(String),
-    /// A tool call.
+    /// A tool call, which the next activity replaces.
     Action {
         /// A short verb, such as `Ran`.
         action: String,
@@ -51,11 +55,16 @@ pub(crate) enum Content {
     },
 }
 
-impl Content {
+impl Activity {
+    /// Whether the next activity replaces this one.
+    pub(crate) fn ephemeral(&self) -> bool {
+        matches!(self, Self::Passing(_) | Self::Action { .. })
+    }
+
     /// The JSON Linear takes.
     pub(crate) fn json(&self) -> Value {
         match self {
-            Self::Thought(body) => json!({ "type": "thought", "body": body }),
+            Self::Note(body) | Self::Passing(body) => json!({ "type": "thought", "body": body }),
             Self::Elicitation { body, .. } => json!({ "type": "elicitation", "body": body }),
             Self::Response(body) => json!({ "type": "response", "body": body }),
             Self::Error(body) => json!({ "type": "error", "body": body }),
@@ -99,54 +108,6 @@ impl Content {
             self,
             Self::Response(_) | Self::Error(_) | Self::Elicitation { .. }
         )
-    }
-}
-
-/// One agent activity. Only thoughts and actions are ever ephemeral: the
-/// constructors keep it so.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Activity {
-    /// What it says.
-    pub(crate) content: Content,
-    /// Whether the next activity replaces it.
-    pub(crate) ephemeral: bool,
-}
-
-impl Activity {
-    /// A note that stays.
-    pub(crate) fn note(body: String) -> Self {
-        Self {
-            content: Content::Thought(body),
-            ephemeral: false,
-        }
-    }
-
-    /// A thought the next activity replaces.
-    pub(crate) fn passing(body: String) -> Self {
-        Self {
-            content: Content::Thought(body),
-            ephemeral: true,
-        }
-    }
-
-    /// A tool call, which the next activity replaces.
-    pub(crate) fn action(action: String, parameter: String, result: Option<String>) -> Self {
-        Self {
-            content: Content::Action {
-                action,
-                parameter,
-                result,
-            },
-            ephemeral: true,
-        }
-    }
-
-    /// The run's end: a response, an error or a question, which stays.
-    pub(crate) fn end(content: Content) -> Self {
-        Self {
-            content,
-            ephemeral: false,
-        }
     }
 }
 
@@ -199,27 +160,24 @@ impl Redactor {
 
     /// Every string of `activity` redacted.
     pub(crate) fn activity(&self, activity: Activity) -> Activity {
-        let content = match activity.content {
-            Content::Thought(body) => Content::Thought(self.text(&body)),
-            Content::Elicitation { body, options } => Content::Elicitation {
+        match activity {
+            Activity::Note(body) => Activity::Note(self.text(&body)),
+            Activity::Passing(body) => Activity::Passing(self.text(&body)),
+            Activity::Elicitation { body, options } => Activity::Elicitation {
                 body: self.text(&body),
                 options: options.iter().map(|option| self.text(option)).collect(),
             },
-            Content::Response(body) => Content::Response(self.text(&body)),
-            Content::Error(body) => Content::Error(self.text(&body)),
-            Content::Action {
+            Activity::Response(body) => Activity::Response(self.text(&body)),
+            Activity::Error(body) => Activity::Error(self.text(&body)),
+            Activity::Action {
                 action,
                 parameter,
                 result,
-            } => Content::Action {
+            } => Activity::Action {
                 action: self.text(&action),
                 parameter: self.text(&parameter),
                 result: result.map(|result| self.text(&result)),
             },
-        };
-        Activity {
-            content,
-            ..activity
         }
     }
 }
@@ -286,11 +244,11 @@ impl Reply {
         let mut activities = Vec::new();
         if !self.reasoning.is_empty() {
             let scrubbed = redactor.text(&self.reasoning);
-            activities.push(Activity::passing(head(&scrubbed, NOTE_MOST)));
+            activities.push(Activity::Passing(head(&scrubbed, NOTE_MOST)));
         }
         if !self.text.is_empty() {
             let scrubbed = redactor.text(&self.text);
-            activities.push(Activity::note(head(&scrubbed, NOTE_MOST)));
+            activities.push(Activity::Note(head(&scrubbed, NOTE_MOST)));
         }
         activities
     }
@@ -387,11 +345,11 @@ impl Call<'_> {
         };
         let action = redactor.text(&action);
         let parameter = redactor.text(&parameter);
-        Activity::action(
+        Activity::Action {
             action,
-            head(&parameter, ACTION_MOST),
-            self.failure(redactor),
-        )
+            parameter: head(&parameter, ACTION_MOST),
+            result: self.failure(redactor),
+        }
     }
 
     /// The arguments on one line.

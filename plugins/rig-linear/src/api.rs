@@ -349,13 +349,13 @@ impl Api {
         let mut input = vec!["agentSessionId: $id", "content: $content"];
         let mut variables = serde_json::Map::new();
         variables.insert("id".to_owned(), Value::from(session));
-        variables.insert("content".to_owned(), activity.content.json());
-        if activity.ephemeral {
+        variables.insert("content".to_owned(), activity.json());
+        if activity.ephemeral() {
             declared.push("$ephemeral: Boolean");
             input.push("ephemeral: $ephemeral");
             variables.insert("ephemeral".to_owned(), Value::Bool(true));
         }
-        if let Some(metadata) = activity.content.select() {
+        if let Some(metadata) = activity.select() {
             declared.push("$signal: AgentActivitySignal, $signalMetadata: JSONObject");
             input.push("signal: $signal, signalMetadata: $signalMetadata");
             variables.insert("signal".to_owned(), Value::from("select"));

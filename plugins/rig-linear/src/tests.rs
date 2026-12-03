@@ -233,14 +233,14 @@ fn a_question_offers_its_options_trimmed_without_blanks_or_repeats() {
     let options = [" sqlite ", "", "postgres", "sqlite", "  "].map(str::to_owned);
     let long = "x".repeat(300);
     let redactor = Redactor::default();
-    let (content, _) = outcome(
+    let (activity, _) = outcome(
         OutcomeKind::NeedsInput,
         "Which?".to_owned(),
         &[options.as_slice(), &[long]].concat(),
         &redactor,
     );
-    let options = match content {
-        Content::Elicitation { options, .. } => options,
+    let options = match activity {
+        Activity::Elicitation { options, .. } => options,
         _ => Vec::new(),
     };
     assert_eq!(
@@ -254,13 +254,13 @@ fn a_question_offers_its_options_trimmed_without_blanks_or_repeats() {
             .is_some_and(|long| long.chars().count() == 256)
     );
     let many: Vec<String> = (0..150).map(|at| at.to_string()).collect();
-    let (content, _) = outcome(
+    let (activity, _) = outcome(
         OutcomeKind::NeedsInput,
         "Which?".to_owned(),
         &many,
         &redactor,
     );
-    assert!(matches!(content, Content::Elicitation { options, .. } if options.len() == 100));
+    assert!(matches!(activity, Activity::Elicitation { options, .. } if options.len() == 100));
 }
 
 /// An active app on the stand-in at `url`, for `issue`, with a main agent

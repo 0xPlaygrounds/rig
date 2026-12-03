@@ -18,15 +18,15 @@ Boolean) { agentActivityCreate(input: { agentSessionId: $id, content: $content, 
 $ephemeral }) { success } }";
 
 fn note(text: &str) -> Job {
-    Job::Activity(Activity::note(text.to_owned()))
+    Job::Activity(Activity::Note(text.to_owned()))
 }
 
 fn action(parameter: &str) -> Job {
-    Job::Activity(Activity::action(
-        "Ran".to_owned(),
-        parameter.to_owned(),
-        None,
-    ))
+    Job::Activity(Activity::Action {
+        action: "Ran".to_owned(),
+        parameter: parameter.to_owned(),
+        result: None,
+    })
 }
 
 fn link(label: &str) -> Job {
@@ -41,10 +41,10 @@ fn kinds(queue: &VecDeque<Job>) -> Vec<String> {
     queue
         .iter()
         .map(|job| match job {
-            Job::Activity(activity) => match &activity.content {
-                Content::Action { parameter, .. } => format!("action {parameter}"),
-                Content::Thought(body) => format!("note {body}"),
-                content => format!("{content:?}"),
+            Job::Activity(activity) => match activity {
+                Activity::Action { parameter, .. } => format!("action {parameter}"),
+                Activity::Note(body) | Activity::Passing(body) => format!("note {body}"),
+                activity => format!("{activity:?}"),
             },
             Job::Plan(plan) => format!("plan {plan}"),
             Job::Links(links) => {
@@ -441,7 +441,7 @@ fn no_heartbeat_follows_the_end_of_the_run() {
     config.heartbeat = Duration::from_millis(200);
     let (queue, queued) = async_channel::unbounded();
     let (tell, _started) = async_channel::unbounded();
-    let end = Activity::end(Content::Response("Done.".to_owned()));
+    let end = Activity::Response("Done.".to_owned());
     queue.try_send(Job::Activity(end)).ok();
     runtime.spawn(run(
         config,
