@@ -35,8 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::CandleError;
 #[cfg(not(target_family = "wasm"))]
-use crate::runtime::{CancelOnDrop, ReceiverStream, acquire_concurrency};
-use crate::runtime::{CancellationSignal, RuntimeDevice, check_cancellation};
+use crate::runtime::{CancelOnDrop, ReceiverStream};
+use crate::runtime::{CancellationSignal, ConcurrencyGate, RuntimeDevice, check_cancellation};
 use crate::types::PROVIDER_NAME;
 use network::{Multiples, YoloV8Pose};
 
@@ -423,7 +423,6 @@ const KEYPOINT_VALUES: usize = 17 * 3;
 const PREDICTION_ROWS: usize = 4 + 1 + KEYPOINT_VALUES;
 /// The network's coarsest stride; input sides are multiples of it.
 const STRIDE: u32 = 32;
-const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 1;
 #[cfg(not(target_family = "wasm"))]
 const STREAM_CHANNEL_CAPACITY: usize = 8;
 
@@ -481,8 +480,7 @@ struct LoadedPose {
     size: PoseModelSize,
     settings: PoseSettings,
     runtime: RuntimeDevice,
-    #[cfg(not(target_family = "wasm"))]
-    concurrency: Arc<tokio::sync::Semaphore>,
+    concurrency: ConcurrencyGate,
 }
 
 /// Builder for a [`CandlePoseModel`]: the checkpoint and the defaults its
@@ -528,7 +526,7 @@ impl CandlePoseModel {
         CandlePoseModelBuilder {
             weights,
             settings: PoseSettings::default(),
-            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_concurrent_requests: ConcurrencyGate::DEFAULT_LIMIT,
         }
     }
 
@@ -562,7 +560,10 @@ impl CandlePoseModelBuilder {
     }
 
     /// Sets the number of native requests admitted concurrently. The default
-    /// is one; WASM inference is synchronous and ignores it.
+    /// is one. Accepted values are `1..=tokio::sync::Semaphore::MAX_PERMITS`
+    /// on native targets, or any non-zero value on WASM (where inference is
+    /// synchronous and does not enforce a semaphore limit). [`Self::build`]
+    /// returns [`CandleError::InvalidConcurrencyLimit`] otherwise.
     pub fn max_concurrent_requests(mut self, max_concurrent_requests: usize) -> Self {
         self.max_concurrent_requests = max_concurrent_requests;
         self
@@ -572,17 +573,7 @@ impl CandlePoseModelBuilder {
     /// the CPU.
     pub fn build(self) -> Result<CandlePoseModel, CandleError> {
         self.settings.validate()?;
-        if self.max_concurrent_requests == 0 {
-            return Err(CandleError::InvalidConcurrencyLimit);
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if self.max_concurrent_requests > tokio::sync::Semaphore::MAX_PERMITS {
-            return Err(CandleError::InvalidPoseSetting(format!(
-                "max_concurrent_requests {} exceeds {}",
-                self.max_concurrent_requests,
-                tokio::sync::Semaphore::MAX_PERMITS
-            )));
-        }
+        let concurrency = ConcurrencyGate::new(self.max_concurrent_requests)?;
         let size = detect_size(&self.weights)?;
         let runtime = RuntimeDevice::cpu();
         let vb = VarBuilder::from_slice_safetensors(&self.weights, DType::F32, runtime.device())
@@ -595,8 +586,7 @@ impl CandlePoseModelBuilder {
                 size,
                 settings: self.settings,
                 runtime,
-                #[cfg(not(target_family = "wasm"))]
-                concurrency: Arc::new(tokio::sync::Semaphore::new(self.max_concurrent_requests)),
+                concurrency,
             }),
         })
     }
@@ -660,9 +650,8 @@ impl Transport<Local<PoseEstimation>> for CandlePoseModel {
                 CandleError::InvalidImage("a pose request needs at least one frame".into()).into(),
             );
         }
-        #[cfg(not(target_family = "wasm"))]
-        if self.state.concurrency.is_closed() {
-            return Opening::failed(CandleError::ConcurrencyControllerClosed.into());
+        if let Err(error) = self.state.concurrency.check_open() {
+            return Opening::failed(error.into());
         }
         let model = self.clone();
         Opening::new(async move {
@@ -685,7 +674,7 @@ impl CandlePoseModel {
     ) -> Result<WasmBoxedStream<'static, PoseItem>, ProviderError> {
         let cancellation = CancellationSignal::default();
         let mut cancel_on_drop = CancelOnDrop::new(cancellation.clone());
-        let permit = acquire_concurrency(Arc::clone(&self.state.concurrency)).await?;
+        let permit = self.state.concurrency.acquire().await?;
         let state = Arc::clone(&self.state);
         let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let producer = sender.clone();

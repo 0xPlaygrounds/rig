@@ -77,7 +77,7 @@ async fn raw_completion(
 }
 
 #[cfg(not(target_family = "wasm"))]
-type ControlledModel = (CandleModel, Arc<TestControl>, Arc<tokio::sync::Semaphore>);
+type ControlledModel = (CandleModel, Arc<TestControl>, ConcurrencyGate);
 
 struct TestTensor {
     dtype: Dtype,
@@ -345,7 +345,7 @@ fn controlled_model(
     };
     let mut loaded = load_model(model_data()?, generation, 1)?;
     let control = Arc::new(TestControl::new(blocked, panic_after_gate));
-    let concurrency = Arc::clone(&loaded.concurrency);
+    let concurrency = loaded.concurrency.clone();
     loaded.test_control = Some(Arc::clone(&control));
     Ok((
         CandleModel {
@@ -972,6 +972,48 @@ fn qwen3_4b_configuration_is_exactly_scoped() -> Result<(), CandleError> {
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+fn concurrency_limit_above_semaphore_maximum_is_refused_without_panicking()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for limit in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+        assert!(matches!(
+            CandleModel::builder(model_data()?)
+                .max_concurrent_requests(limit)
+                .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+        assert!(matches!(
+            CandleModel::builder(ModelData {
+                config: Vec::new(),
+                tokenizer: Vec::new(),
+                weights: Vec::new(),
+            })
+            .max_concurrent_requests(limit)
+            .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+        assert!(matches!(
+            CandleModel::builder_from_gguf_bytes(GgufModelData {
+                config: &[],
+                tokenizer: &[],
+                weights: &[],
+            })
+            .max_concurrent_requests(limit)
+            .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+    }
+    let at_max = CandleModel::builder(model_data()?)
+        .max_concurrent_requests(tokio::sync::Semaphore::MAX_PERMITS)
+        .build()?;
+    assert_eq!(
+        at_max.state.concurrency.available_permits(),
+        tokio::sync::Semaphore::MAX_PERMITS
+    );
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
 fn concurrency_limit_and_cancellation_are_deterministic()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     assert!(matches!(
@@ -982,10 +1024,10 @@ fn concurrency_limit_and_cancellation_are_deterministic()
     ));
 
     let loaded = load_model(model_data()?, GenerationConfig::default(), 1)?;
-    let permit = Arc::clone(&loaded.concurrency).try_acquire_owned()?;
-    assert!(Arc::clone(&loaded.concurrency).try_acquire_owned().is_err());
+    let permit = loaded.concurrency.try_acquire()?;
+    assert!(loaded.concurrency.try_acquire().is_err());
     drop(permit);
-    assert!(Arc::clone(&loaded.concurrency).try_acquire_owned().is_ok());
+    assert!(loaded.concurrency.try_acquire().is_ok());
 
     let signal = CancellationSignal::default();
     {
@@ -1057,7 +1099,7 @@ async fn dropping_buffered_completion_retains_permit_until_worker_exits()
 
     first.abort();
     assert!(first.await.is_err());
-    assert!(Arc::clone(&concurrency).try_acquire_owned().is_err());
+    assert!(concurrency.try_acquire().is_err());
     control.release()?;
 
     let second = second.await?;
@@ -1083,7 +1125,7 @@ async fn streaming_channel_applies_bounded_backpressure()
     );
 
     drop(stream);
-    let permit = Arc::clone(&concurrency).acquire_owned().await?;
+    let permit = concurrency.acquire().await?;
     drop(permit);
     Ok(())
 }

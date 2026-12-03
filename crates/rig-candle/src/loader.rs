@@ -1,7 +1,7 @@
 //! Artifact parsing and Candle weight loading.
 
 use std::collections::HashSet;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(test, not(target_family = "wasm")))]
 use std::sync::Arc;
 
 use candle_core::Device;
@@ -23,9 +23,9 @@ use crate::profile::{
     ArtifactFormat, ConversationProtocol, LoaderBackend, ValidatedProfile, definition_for,
     validate_identity, validate_tokenizer_requirements,
 };
-use crate::runtime::RuntimeDevice;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::runtime::TestControl;
+use crate::runtime::{ConcurrencyGate, RuntimeDevice};
 use crate::validation::{
     ModelIdentity, Qwen3Config, detect_model_family, metadata_usize, resolve_stop_tokens,
     validate_checkpoint, validate_family_config, validate_gguf_metadata, validate_gguf_tensors,
@@ -41,8 +41,7 @@ pub(crate) struct LoadedModel {
     pub(crate) tokenizer: Tokenizer,
     pub(crate) profile: ValidatedProfile,
     pub(crate) generation: GenerationConfig,
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) concurrency: Arc<tokio::sync::Semaphore>,
+    pub(crate) concurrency: ConcurrencyGate,
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) test_control: Option<Arc<TestControl>>,
 }
@@ -65,7 +64,7 @@ pub(crate) fn load_model_with_family(
     artifacts: ModelArtifacts,
     selected_family: Option<ConversationProtocol>,
     generation: GenerationConfig,
-    _max_concurrent_requests: usize,
+    concurrency: ConcurrencyGate,
 ) -> Result<LoadedModel, CandleError> {
     let data = match artifacts {
         ModelArtifacts::Safetensors(data) => data,
@@ -78,7 +77,7 @@ pub(crate) fn load_model_with_family(
                 },
                 selected_family,
                 generation,
-                _max_concurrent_requests,
+                concurrency,
             );
         }
     };
@@ -119,8 +118,7 @@ pub(crate) fn load_model_with_family(
         tokenizer: prepared.tokenizer,
         profile: prepared.profile,
         generation,
-        #[cfg(not(target_family = "wasm"))]
-        concurrency: Arc::new(tokio::sync::Semaphore::new(_max_concurrent_requests)),
+        concurrency,
         #[cfg(all(test, not(target_family = "wasm")))]
         test_control: None,
     })
@@ -130,7 +128,7 @@ pub(crate) fn load_gguf_model(
     data: GgufModelData<'_>,
     selected_family: Option<ConversationProtocol>,
     generation: GenerationConfig,
-    _max_concurrent_requests: usize,
+    concurrency: ConcurrencyGate,
 ) -> Result<LoadedModel, CandleError> {
     require_nonempty(data.config, "config")?;
     require_nonempty(data.tokenizer, "tokenizer")?;
@@ -161,8 +159,7 @@ pub(crate) fn load_gguf_model(
         tokenizer: prepared.tokenizer,
         profile: prepared.profile,
         generation,
-        #[cfg(not(target_family = "wasm"))]
-        concurrency: Arc::new(tokio::sync::Semaphore::new(_max_concurrent_requests)),
+        concurrency,
         #[cfg(all(test, not(target_family = "wasm")))]
         test_control: None,
     })
@@ -289,11 +286,12 @@ pub(crate) fn load_model(
     generation: GenerationConfig,
     max_concurrent_requests: usize,
 ) -> Result<LoadedModel, CandleError> {
+    let concurrency = ConcurrencyGate::new(max_concurrent_requests)?;
     load_model_with_family(
         ModelArtifacts::Safetensors(data),
         None,
         generation,
-        max_concurrent_requests,
+        concurrency,
     )
 }
 

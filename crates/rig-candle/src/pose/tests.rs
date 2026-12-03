@@ -96,9 +96,14 @@ fn settings_out_of_range_are_refused_before_loading() {
         Err(CandleError::InvalidConcurrencyLimit)
     ));
     #[cfg(not(target_family = "wasm"))]
-    assert!(refused(
-        CandlePoseModel::builder(vec![]).max_concurrent_requests(usize::MAX)
-    ));
+    for limit in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+        assert!(matches!(
+            CandlePoseModel::builder(vec![])
+                .max_concurrent_requests(limit)
+                .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+    }
 }
 
 #[test]
