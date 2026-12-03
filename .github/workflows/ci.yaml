@@ -92,9 +92,15 @@ jobs:
           else
             cargo xtask verify --plan --full | tee "$RUNNER_TEMP/plan.txt"
           fi
-          # A missing or unexpected shard list fails here, not as a partial matrix.
-          grep -qxE 'shards=\[("1/1"|"1/2","2/2")\]' "$RUNNER_TEMP/plan.txt"
-          grep -E '^(plan|jobs|shards)=' "$RUNNER_TEMP/plan.txt" >> "$GITHUB_OUTPUT"
+          # Exactly one shard list, and only a complete one, reaches the matrix:
+          # a missing, partial or repeated `shards=` line fails here.
+          shards=$(grep '^shards=' "$RUNNER_TEMP/plan.txt" || true)
+          case "$shards" in
+            'shards=["1/1"]' | 'shards=["1/2","2/2"]') ;;
+            *) echo "::error::unexpected shard list: $shards"; exit 1 ;;
+          esac
+          grep -E '^(plan|jobs)=' "$RUNNER_TEMP/plan.txt" >> "$GITHUB_OUTPUT"
+          echo "$shards" >> "$GITHUB_OUTPUT"
 
   # CHANGELOG.md, crates/*/CHANGELOG.md, MIGRATING.md and docs/migrations/ are
   # written on the release PR only; the script exempts release PRs (a
