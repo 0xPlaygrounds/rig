@@ -137,6 +137,9 @@ enum Frame {
     },
     /// The provider's in-band failure, ending the stream without an end.
     Error { message: String },
+    /// The provider's end and a failure in one frame: the decoder writes the
+    /// end, then returns the failure from the same step.
+    EndThenError { message: String },
 }
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -154,7 +157,10 @@ impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
         crate::providers::internal::wire::classify_tagged_frame(&frame.as_str(), "type", |kind| {
-            matches!(kind, "message" | "delta" | "stop" | "tool" | "error")
+            matches!(
+                kind,
+                "message" | "delta" | "stop" | "tool" | "error" | "end_then_error"
+            )
         })
     }
 
@@ -174,6 +180,10 @@ impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
             }
             Frame::Stop { usage } => return self.end(out, usage),
             Frame::Error { message } => return Err(ProviderError::Provider(message)),
+            Frame::EndThenError { message } => {
+                let _ended = self.end(out, Usage { output_tokens: 1 })?;
+                return Err(ProviderError::Provider(message));
+            }
             Frame::Tool {
                 name,
                 arguments,
@@ -284,7 +294,7 @@ impl crate::wire::document::Reassemble<Frame> for EchoDocument {
                     document.insert("usage".to_owned(), usage(used));
                 }
             }
-            Frame::Error { .. } => {}
+            Frame::Error { .. } | Frame::EndThenError { .. } => {}
         }
     }
 

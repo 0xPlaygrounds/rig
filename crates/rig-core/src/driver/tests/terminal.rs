@@ -3,23 +3,29 @@
 //! says when a dispatch's reply fails or is dropped.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use futures::StreamExt;
 
-use super::{Broken, Echo, UNARY_BODY, call, prompt, text_of};
-use crate::driver::{Exchange, Local, Model, Opened, Opening, Step, Transport};
+use super::{Broken, Echo, EchoDecoder, EchoDocument, Frame, UNARY_BODY, call, prompt, text_of};
+use crate::completion::CompletionRequest;
+use crate::driver::{Exchange, Local, Model, Opened, Opening, Step, Transport, decode_reply};
 use crate::effect::{Answered, EffectId, EffectKind, EffectRecord};
-use crate::error::{ErrorKind, ErrorReport, ProviderError};
+use crate::error::{EncodeError, ErrorKind, ErrorReport, ProviderError};
 use crate::operation::Completion;
 use crate::serve::adapters::ModelAdapter;
 use crate::serve::{Dispatch, DispatchContext, ErasedHandler, RecordBuffer, Recorder};
 use crate::streaming::{Item, Part, PartKind, Relayed, StreamEvent, Streamed};
 use crate::test_utils::{MockStreamingClient, RecordingHttpClient};
-use crate::wire::{Call, Fold, Free, Operation, Reply};
+use crate::wire::{
+    Call, Decoder, Descriptor, Encoded, Flow, Fold, Free, Mode, Operation, Out, Reply, Wire,
+    WireEvent, WireFrame,
+};
 
 const DELTA: &str = r#"{"type":"delta","text":"hi"}"#;
 const STOP: &str = r#"{"type":"stop","usage":{"output_tokens":1}}"#;
+const END_THEN_ERROR: &str = r#"{"type":"end_then_error","message":"failed at its end"}"#;
 
 /// A streamed reply of `frames`, one SSE event each.
 fn sse(frames: &[&str]) -> MockStreamingClient {
@@ -103,7 +109,7 @@ async fn each_end_of_a_streamed_reply_settles_it_once() {
             Some("key must be a string"),
         ),
         (
-            "transport error",
+            "transport error after the end",
             settle(Broken(vec![DELTA, STOP])).await,
             None,
         ),
@@ -137,6 +143,132 @@ async fn a_unary_reply_without_an_end_is_truncated() {
         .await
         .expect_err("no end");
     assert!(matches!(error, ProviderError::Truncated), "{error:?}");
+}
+
+fn frames(frames: &[&str]) -> Vec<WireFrame> {
+    frames
+        .iter()
+        .map(|frame| WireFrame::Text((*frame).to_owned()))
+        .collect()
+}
+
+/// An error the decoder returns from the step that wrote the end fails the
+/// reply, the same way through a stream, a unary call and an offline decode.
+#[tokio::test]
+async fn an_error_from_the_step_that_wrote_the_end_fails_the_reply() {
+    let streamed = settle(sse(&[DELTA, END_THEN_ERROR])).await;
+    let last = streamed.last_error.unwrap_or_default();
+    assert!(last.contains("failed at its end"), "stream: {last}");
+    assert_eq!(streamed.finished, Err(last), "stream: finish returns it");
+
+    let unary = call(
+        &Echo::unary(),
+        &RecordingHttpClient::new(END_THEN_ERROR),
+        prompt(),
+    )
+    .await;
+    assert!(
+        matches!(&unary, Err(error) if error.to_string().contains("failed at its end")),
+        "unary: {unary:?}"
+    );
+
+    let offline = decode_reply(
+        &Echo::streaming(),
+        &prompt(),
+        Mode::Streaming,
+        frames(&[DELTA, END_THEN_ERROR]),
+        serde_json::Value::Null,
+    );
+    assert!(
+        matches!(&offline, Err(ProviderError::Provider(message)) if message == "failed at its end"),
+        "offline: {offline:?}"
+    );
+}
+
+/// Echo's wire, whose decoder answers `More` when its frames run out rather
+/// than truncating the reply itself.
+#[derive(Clone)]
+struct MoreAtEof(Echo);
+
+struct MoreAtEofDecoder<'id>(EchoDecoder<'id>);
+
+impl<'id> Decoder<'id, Completion> for MoreAtEofDecoder<'id> {
+    type Event = Frame;
+
+    fn classify(&self, frame: WireFrame) -> WireEvent<Frame> {
+        self.0.classify(frame)
+    }
+
+    fn decode(&mut self, event: Frame, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+        self.0.decode(event, out)
+    }
+
+    fn eof(&mut self, _out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+        Ok(Flow::More)
+    }
+}
+
+impl Wire for MoreAtEof {
+    type Op = Completion;
+    type Payload = Encoded;
+    type Frame = WireFrame;
+    type Event = Frame;
+    type Decoder<'id> = MoreAtEofDecoder<'id>;
+    type Reassembler = EchoDocument;
+
+    fn describe(&self) -> Descriptor<'_> {
+        self.0.describe()
+    }
+
+    fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
+        self.0.encode(request, mode)
+    }
+
+    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+        MoreAtEofDecoder(self.0.decoder())
+    }
+}
+
+/// A decoder that answers `More` at the end of its frames leaves the reply
+/// truncated, through a stream, a unary call and an offline decode.
+#[tokio::test]
+async fn a_decoder_that_wants_more_at_eof_truncates_the_reply() {
+    let mut stream = Model::new(MoreAtEof(Echo::streaming()), sse(&[DELTA]))
+        .stream(prompt())
+        .expect("the stream opens");
+    let items: Vec<_> = (&mut stream).collect().await;
+    assert!(
+        matches!(items.last(), Some(Err(ProviderError::Truncated))),
+        "stream: {items:?}"
+    );
+    let finished = stream.finish().await;
+    assert!(
+        matches!(finished, Err(ProviderError::Truncated)),
+        "stream: {finished:?}"
+    );
+
+    let unary = call(
+        &MoreAtEof(Echo::unary()),
+        &RecordingHttpClient::new(DELTA),
+        prompt(),
+    )
+    .await;
+    assert!(
+        matches!(unary, Err(ProviderError::Truncated)),
+        "unary: {unary:?}"
+    );
+
+    let offline = decode_reply(
+        &MoreAtEof(Echo::streaming()),
+        &prompt(),
+        Mode::Streaming,
+        frames(&[DELTA]),
+        serde_json::Value::Null,
+    );
+    assert!(
+        matches!(offline, Err(ProviderError::Truncated)),
+        "offline: {offline:?}"
+    );
 }
 
 // ── a fold that refuses an event ───────────────────────────────────────
@@ -252,6 +384,24 @@ fn relay(items: Vec<Result<Relayed, ErrorReport>>) -> Streamed<Completion> {
     Streamed::relay("relay", Box::pin(futures::stream::iter(items)))
 }
 
+/// A relay of `items`, then of `tail`, which sets `read` when its first
+/// item is polled.
+fn relay_then(
+    items: Vec<Result<Relayed, ErrorReport>>,
+    read: &Arc<AtomicBool>,
+    tail: Vec<Result<Relayed, ErrorReport>>,
+) -> Streamed<Completion> {
+    let read = Arc::clone(read);
+    let sentinel = futures::stream::once(async move {
+        read.store(true, Ordering::SeqCst);
+        text("after")
+    });
+    let events = futures::stream::iter(items)
+        .chain(sentinel)
+        .chain(futures::stream::iter(tail));
+    Streamed::relay("relay", Box::pin(events))
+}
+
 /// A relay that ends with its origin's response returns that response as
 /// it was folded, not one refolded from the relayed events, and reads
 /// nothing after it. A relayed error before it wins, and a relay that
@@ -261,18 +411,29 @@ async fn a_relay_returns_the_response_its_origin_folded() {
     let response = folded().await;
     let report = ErrorReport::new(ErrorKind::Internal, "origin failed");
 
-    let mut done = relay(vec![
-        start(),
-        text("streamed"),
-        Ok(Relayed::Done(Arc::clone(&response))),
-        text("after"),
-        Err(report.clone()),
-    ]);
+    assert_eq!(response.usage.output_tokens, Some(3));
+    let read_after = Arc::new(AtomicBool::new(false));
+    let mut done = relay_then(
+        vec![
+            start(),
+            text("streamed"),
+            Ok(Relayed::Done(Arc::clone(&response))),
+        ],
+        &read_after,
+        vec![Err(report.clone())],
+    );
     let items: Vec<_> = (&mut done).collect().await;
     assert_eq!(items.len(), 2, "nothing after the response: {items:?}");
-    assert_eq!(done.partial().text(), "hi there");
+    let partial = done.partial();
+    assert_eq!(partial.text(), "hi there");
+    assert_eq!(partial.usage, response.usage);
     let finished = done.finish().await.expect("the origin's response");
     assert_eq!(text_of(&finished), Some("hi there"));
+    assert_eq!(finished.usage, response.usage);
+    assert!(
+        !read_after.load(Ordering::SeqCst),
+        "nothing after the response is read"
+    );
 
     let mut failed = relay(vec![
         start(),
@@ -400,9 +561,11 @@ async fn a_dispatch_records_an_error_apart_from_a_drop() {
     );
 
     let cut = recorded(Echo::streaming(), sse(&[DELTA]), true, None).await;
+    let truncated = ErrorReport::from(&ProviderError::Truncated);
+    assert_ne!(truncated.kind, ErrorKind::Cancelled);
     assert_eq!(
-        outcome(&cut).err().map(|(kind, _)| kind),
-        Some(crate::serve::stream_truncated().kind)
+        outcome(&cut).err(),
+        Some((truncated.kind, truncated.message))
     );
 
     let dropped = recorded(Echo::streaming(), sse(&[DELTA, STOP]), true, Some(1)).await;
