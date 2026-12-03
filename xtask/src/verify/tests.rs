@@ -527,6 +527,15 @@ fn a_mapping_cannot_defer_to_a_raw_key() {
     );
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("options::param"), "{findings:?}");
+    let findings = guarded(
+        "use crate::completion::options::{self, OptionFields, OptionPolicy};
+         static POLICY: Policy = OptionPolicy(|wire, request, fields| {
+             let OptionFields { reasoning, stop } = fields;
+             let raw = options::param(wire, request, \"thinking\");
+         });",
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("options::param"), "{findings:?}");
     assert!(
         guarded(
             "use crate::completion::options;

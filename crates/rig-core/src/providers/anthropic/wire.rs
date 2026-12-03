@@ -12,7 +12,7 @@
 
 use crate::catalog::ModelFacts;
 use crate::client::env::{self, EnvError};
-use crate::completion::options::FinalBody;
+use crate::completion::options::{FinalBody, OptionPolicy};
 use crate::completion::{CompletionRequest, ProviderCapabilities};
 use crate::error::EncodeError;
 use crate::operation::Completion;
@@ -51,6 +51,11 @@ pub struct Dialect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Quirks {
+    /// How the dialect answers a request's typed options.
+    /// [`Quirks::gateway`] refuses every option set but `cache_key`, which it
+    /// omits from the request body (a session header can still carry it),
+    /// since no mapping is known for a gateway Rig does not ship.
+    pub option_policy: &'static OptionPolicy<Messages>,
     /// How `max_tokens` is defaulted when the caller sets none. Anthropic
     /// requires the field, so a wire that cannot supply it fails the request
     /// rather than sending one the API rejects.
@@ -117,6 +122,7 @@ impl Quirks {
     /// Anthropic's own contract.
     pub const fn anthropic() -> Self {
         Self {
+            option_policy: &super::options::ANTHROPIC,
             max_tokens: MaxTokens::ByModel,
             strict_tool_schemas: true,
             unsigned_thinking: false,
@@ -134,6 +140,7 @@ impl Quirks {
     /// known to reject it.
     pub const fn gateway() -> Self {
         Self {
+            option_policy: &super::options::GATEWAY,
             max_tokens: MaxTokens::Fixed(4096),
             strict_tool_schemas: false,
             unsigned_thinking: false,
@@ -225,6 +232,12 @@ pub const fn compatible(
 }
 
 impl Dialect {
+    /// This dialect answering typed options by `policy`.
+    pub const fn with_option_policy(mut self, policy: &'static OptionPolicy<Messages>) -> Self {
+        self.quirks.option_policy = policy;
+        self
+    }
+
     /// The `max_tokens` this dialect defaults `model` to, by the output
     /// limit `facts` give it where the dialect defaults by model.
     pub fn default_max_tokens(&self, facts: &ModelFacts, model: &str) -> Option<u64> {
@@ -241,7 +254,8 @@ pub const ZAI: Dialect = compatible(
     crate::providers::zai::ANTHROPIC_API_BASE_URL,
     "ZAI_API_KEY",
     Some("ZAI_ANTHROPIC_API_BASE"),
-);
+)
+.with_option_policy(&super::options::IMPLICIT_CACHE);
 
 /// MiniMax's Anthropic-format endpoint.
 pub const MINIMAX: Dialect = compatible(
@@ -249,12 +263,14 @@ pub const MINIMAX: Dialect = compatible(
     crate::providers::minimax::GLOBAL_ANTHROPIC_API_BASE_URL,
     "MINIMAX_API_KEY",
     Some("MINIMAX_ANTHROPIC_API_BASE"),
-);
+)
+.with_option_policy(&super::options::MINIMAX);
 
 /// Moonshot's Anthropic-format endpoint, which sends and takes back
 /// thinking without a signature.
 pub const MOONSHOT: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &super::options::IMPLICIT_CACHE,
         unsigned_thinking: true,
         ..Quirks::gateway()
     },
@@ -272,7 +288,8 @@ pub const XIAOMIMIMO: Dialect = compatible(
     crate::providers::xiaomimimo::ANTHROPIC_API_BASE_URL,
     "XIAOMI_MIMO_API_KEY",
     Some("XIAOMI_MIMO_ANTHROPIC_API_BASE"),
-);
+)
+.with_option_policy(&super::options::XIAOMIMIMO);
 
 /// An Ollama daemon's Messages-format endpoint. A local daemon takes no
 /// credential; Ollama's cloud takes its key only as a bearer token. Its
@@ -281,6 +298,7 @@ pub const XIAOMIMIMO: Dialect = compatible(
 /// [`Ollama`](crate::providers::ollama::Ollama) client.
 pub const OLLAMA: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &super::options::OLLAMA,
         auth: Auth::OptionalBearer,
         unsigned_thinking: true,
         // Its `output_config` reads only `effort`.
@@ -304,14 +322,15 @@ pub const OPENCODE: Dialect = compatible(
     "https://opencode.ai/inference/anthropic",
     "OPENCODE_API_KEY",
     Some("OPENCODE_ANTHROPIC_BASE_URL"),
-);
+)
+.with_option_policy(&super::options::GATEWAY);
 
 /// OpenCode Go's Messages-format endpoint, which refuses a request without
 /// an `x-opencode-session` header.
 pub const OPENCODE_GO: Dialect = Dialect {
     quirks: Quirks {
         session_header: Some(crate::providers::opencode::SESSION_HEADER),
-        ..Quirks::gateway()
+        ..OPENCODE.quirks
     },
     ..compatible(
         crate::providers::opencode::GO,
@@ -760,13 +779,13 @@ impl crate::completion::ReplayTarget for Messages {
         self.provider.dialect.quirks.catalog_priced
     }
 
-    /// Section 6.1 of the typed-options design, by dialect and model class.
+    /// The dialect's [`Quirks::option_policy`].
     fn map_options(
         &self,
         request: &CompletionRequest,
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
-        super::options::map_options(self, request, fields)
+        (self.provider.dialect.quirks.option_policy.0)(self, request, fields)
     }
 
     fn facts(&self) -> Option<&ModelFacts> {

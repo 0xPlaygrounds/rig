@@ -6,6 +6,7 @@
 //! ```
 
 use crate::completion::FinishReason;
+use crate::providers::openai::options;
 
 use super::{
     Auth, AuthAlternative, BodyRewrite, Dialect, DimensionsField, EmbeddingQuirks, ImageBody,
@@ -32,6 +33,7 @@ pub const OPENAI: Dialect = Dialect {
     base_url_env: Some("OPENAI_BASE_URL"),
     request_id_header: Some("x-request-id"),
     quirks: Quirks {
+        option_policy: &options::OPENAI,
         completion_route: Route::Responses,
         // OpenAI's reasoning families take `max_completion_tokens`; every
         // compatible gateway on this wire takes `max_tokens`, which is the
@@ -56,6 +58,7 @@ pub const AZURE: Dialect = Dialect {
         auth: Auth::Bearer,
     }),
     quirks: Quirks {
+        option_policy: &options::AZURE,
         auth: Auth::ApiKeyHeader,
         routing: Routing::AzureDeployment,
         // Verifying a credential without deploying and spending tokens is
@@ -76,6 +79,7 @@ pub const AZURE: Dialect = Dialect {
 /// DeepSeek.
 pub const DEEPSEEK: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &options::DEEPSEEK,
         // DeepSeek accepts json_object through additional_params, not json_schema.
         supports_response_format: false,
         // Strict function calling is a beta feature, served under `/beta`.
@@ -101,6 +105,7 @@ pub const DEEPSEEK: Dialect = Dialect {
 pub const GROQ: Dialect = Dialect {
     request_id_header: Some("x-request-id"),
     quirks: Quirks {
+        option_policy: &options::GROQ,
         // Its Responses route takes no `include`.
         responses: ResponsesQuirks {
             reasoning_ciphertext: false,
@@ -118,6 +123,7 @@ pub const GROQ: Dialect = Dialect {
 /// Hyperbolic.
 pub const HYPERBOLIC: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &options::UNVERIFIED,
         // Hyperbolic does not support tool calling, and its
         // structured-output support is unverified.
         supports_tools: false,
@@ -143,6 +149,7 @@ pub const HYPERBOLIC: Dialect = Dialect {
 /// Mira's gateway.
 pub const MIRA: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &options::MIRA,
         // The gateway rejects tool parameters, OpenAI structured-output
         // parameters, and unknown parameters such as `stream_options`.
         supports_tools: false,
@@ -166,6 +173,7 @@ pub const MIRA: Dialect = Dialect {
 /// Perplexity.
 pub const PERPLEXITY: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &options::PERPLEXITY,
         supports_tools: false,
         supports_response_format: false,
         stream_include_usage: false,
@@ -184,6 +192,7 @@ pub const PERPLEXITY: Dialect = Dialect {
 /// Together AI.
 pub const TOGETHER: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &options::TOGETHER,
         // Structured-output support is per model on Together, so the schema
         // is dropped with a warning rather than sent and rejected.
         supports_response_format: false,
@@ -208,6 +217,7 @@ pub const TOGETHER: Dialect = Dialect {
 /// Hugging Face's inference router.
 pub const HUGGINGFACE: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &options::UNVERIFIED,
         supports_response_format: false,
         // Chat lives under the router's `/v1`; verification, transcription
         // and image generation are root-relative, so the prefix cannot live
@@ -234,6 +244,7 @@ pub const HUGGINGFACE: Dialect = Dialect {
 pub const LLAMACPP: Dialect = Dialect {
     base_url_env: Some("LLAMACPP_API_BASE_URL"),
     quirks: Quirks {
+        option_policy: &options::LLAMACPP,
         // A server started without `--api-key` rejects a request that
         // carries an `Authorization` header.
         auth: Auth::OptionalBearer,
@@ -281,6 +292,7 @@ pub const LLAMACPP: Dialect = Dialect {
 pub const MISTRAL: Dialect = Dialect {
     request_id_header: Some("mistral-correlation-id"),
     quirks: Quirks {
+        option_policy: &options::MISTRAL,
         // Mistral reports usage on its final chunk without asking.
         stream_include_usage: false,
         // pi's default fold of later system messages into the leading one.
@@ -311,6 +323,7 @@ pub const MISTRAL: Dialect = Dialect {
 /// OpenRouter.
 pub const OPENROUTER: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &options::OPENROUTER,
         stream_include_usage: false,
         verify_path: "/key",
         // A gateway forwards its upstream's own finish reason.
@@ -343,6 +356,7 @@ pub const OPENROUTER: Dialect = Dialect {
 pub const VENICE: Dialect = Dialect {
     base_url_env: Some("VENICE_BASE_URL"),
     quirks: Quirks {
+        option_policy: &options::VENICE,
         image_generation_path: "/image/generate",
         // Its own endpoint, so its own body and its own reply: `width`/
         // `height` rather than OpenAI's `size`, and `images` holding the
@@ -361,6 +375,7 @@ pub const VENICE: Dialect = Dialect {
 pub const DOUBLEWORD: Dialect = Dialect {
     base_url_env: Some("DOUBLEWORD_BASE_URL"),
     quirks: Quirks {
+        option_policy: &options::UNVERIFIED,
         embedding: EmbeddingQuirks {
             requires_usage: false,
             widths: super::modality::DOUBLEWORD_EMBEDDING_WIDTHS,
@@ -390,6 +405,7 @@ pub const DOUBLEWORD: Dialect = Dialect {
 pub const ZAI: Dialect = Dialect {
     base_url_env: Some("ZAI_API_BASE"),
     quirks: Quirks {
+        option_policy: &options::ZAI,
         finishes: &[
             ("model_context_window_exceeded", FinishReason::Length),
             ("sensitive", FinishReason::ContentFilter),
@@ -413,6 +429,7 @@ pub const ZAI_CODING: Dialect = Dialect {
 pub const MINIMAX: Dialect = Dialect {
     base_url_env: Some("MINIMAX_API_BASE"),
     quirks: Quirks {
+        option_policy: &options::MINIMAX,
         image_generation_path: "/image_generation",
         audio_generation_path: "/t2a_v2",
         image_body: ImageBody::MiniMax,
@@ -441,6 +458,7 @@ pub const MINIMAX_CHINA: Dialect = Dialect {
 pub const MOONSHOT: Dialect = Dialect {
     base_url_env: Some("MOONSHOT_API_BASE"),
     quirks: Quirks {
+        option_policy: &options::MOONSHOT,
         // Moonshot rejects `json_schema` response formats.
         supports_response_format: false,
         rewrite: BodyRewrite::Moonshot,
@@ -471,6 +489,7 @@ pub const MOONSHOT_CHINA: Dialect = Dialect {
 pub const XIAOMIMIMO: Dialect = Dialect {
     base_url_env: Some("XIAOMI_MIMO_API_BASE"),
     quirks: Quirks {
+        option_policy: &options::XIAOMIMIMO,
         // Every MiMo model takes `reasoning_content` back on every assistant
         // message (pi).
         reasoning_field: Some("reasoning_content"),
@@ -489,7 +508,11 @@ pub const COHERE: Dialect = Dialect::gateway(
     crate::providers::cohere::PROVIDER_NAME,
     "https://api.cohere.ai/compatibility/v1",
     "COHERE_API_KEY",
-);
+)
+.with_quirks(Quirks {
+    option_policy: &options::COHERE,
+    ..Quirks::openai()
+});
 
 /// An Ollama daemon's OpenAI-compatible API, at `/v1` under the daemon
 /// `OLLAMA_API_BASE_URL` names, as for its other wires. Its embedding and
@@ -497,6 +520,7 @@ pub const COHERE: Dialect = Dialect::gateway(
 pub const OLLAMA: Dialect = Dialect {
     base_url_env: Some("OLLAMA_API_BASE_URL"),
     quirks: Quirks {
+        option_policy: &options::OLLAMA,
         // A local daemon takes no credential; a proxied one takes a token.
         auth: Auth::OptionalBearer,
         base_url_env_path: "/v1",
@@ -518,6 +542,7 @@ pub const OLLAMA: Dialect = Dialect {
 pub const OPENCODE: Dialect = Dialect {
     base_url_env: Some("OPENCODE_BASE_URL"),
     quirks: Quirks {
+        option_policy: &options::GATEWAY,
         routes_by_catalog: true,
         // Each API sits under its own prefix; the model listing sits at the
         // root.

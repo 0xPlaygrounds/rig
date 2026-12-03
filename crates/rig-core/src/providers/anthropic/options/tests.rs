@@ -8,7 +8,7 @@ use crate::providers::anthropic::completion::{
     CLAUDE_FABLE_5, CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_8,
     CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5,
 };
-use crate::providers::anthropic::wire::AnthropicConfig;
+use crate::providers::anthropic::wire::{AnthropicConfig, XIAOMIMIMO};
 use crate::wire::{Body, Mode, Operation, Wire};
 
 fn wire(model: &str) -> Messages {
@@ -576,6 +576,35 @@ fn gateways_refuse_unverified_reasoning_and_pass_raw_keys_through() {
     .expect("a gateway passes raw keys through");
     assert_eq!(body["thinking"], json!({"type": "enabled"}));
     assert_eq!(body["output_config"]["effort"], "turbo");
+}
+
+#[test]
+fn a_dialect_answers_options_by_its_policy_not_its_name() {
+    use crate::providers::anthropic::wire::{ANTHROPIC, compatible};
+    let top_p = || request(GenerationOptions::default().top_p(0.5));
+    let proxy = compatible(ANTHROPIC.name, "https://proxy.example", "PROXY_KEY", None);
+    assert_eq!(
+        refused(sent(
+            &gateway(&proxy, CLAUDE_OPUS_4_6),
+            top_p(),
+            Mode::Unary
+        )),
+        "top_p",
+        "a gateway borrowing a shipped name keeps the gateway policy"
+    );
+
+    let stated = compatible("acme", "https://api.acme.test", "ACME_API_KEY", None)
+        .with_option_policy(ANTHROPIC.quirks.option_policy);
+    let body = sent(&gateway(&stated, CLAUDE_OPUS_4_6), top_p(), Mode::Unary)
+        .expect("Anthropic's policy sends it");
+    assert_eq!(body["top_p"], 0.5);
+
+    let swapped = ANTHROPIC.with_option_policy(proxy.quirks.option_policy);
+    assert!(serde_json::to_value(ANTHROPIC).is_ok());
+    assert!(
+        serde_json::to_value(swapped).is_err(),
+        "another policy is another dialect"
+    );
 }
 
 #[test]

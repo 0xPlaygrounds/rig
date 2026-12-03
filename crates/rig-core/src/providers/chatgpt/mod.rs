@@ -47,6 +47,7 @@ pub const DIALECT: Dialect = Dialect {
     base_url_env: Some("CHATGPT_API_BASE"),
     request_id_header: Some("x-request-id"),
     quirks: Quirks {
+        option_policy: &crate::providers::openai::options::GATEWAY,
         completion_route: Route::Responses,
         output_cap: OutputCap::OpenAiReasoningFamilies,
         base_url_env_alias: Some("OPENAI_CHATGPT_API_BASE"),

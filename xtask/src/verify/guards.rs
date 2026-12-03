@@ -487,6 +487,22 @@ impl<'ast> Visit<'ast> for Guard<'_> {
         self.leave_function();
     }
 
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        // A closure outside any function, such as a static `OptionPolicy`, is
+        // a mapping entry point of its own. One inside a function belongs to it.
+        let outermost = self.function.is_empty();
+        if outermost {
+            self.enter_function(closure.inputs.iter().filter_map(|input| match input {
+                syn::Pat::Type(typed) => typed_input(&syn::FnArg::Typed(typed.clone())),
+                _ => None,
+            }));
+        }
+        visit::visit_expr_closure(self, closure);
+        if outermost {
+            self.leave_function();
+        }
+    }
+
     fn visit_pat_struct(&mut self, pattern: &'ast syn::PatStruct) {
         self.check_fields_pattern(pattern);
         // A pattern has no receiver: the struct's type name, in snake case,

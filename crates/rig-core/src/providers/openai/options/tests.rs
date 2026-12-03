@@ -703,6 +703,63 @@ fn a_gateway_rig_does_not_know_refuses_every_option() {
     assert!(body.get("top_p").is_none(), "{body}");
 }
 
+#[test]
+fn a_dialect_answers_options_by_its_policy_not_its_name() {
+    let top_p = || GenerationOptions::default().top_p(0.5);
+    let proxy = Dialect::gateway(OPENROUTER.name, "https://proxy.example/v1", "PROXY_KEY");
+    assert_eq!(
+        refused(sent(&chat(&proxy, "model"), top_p())),
+        Some("top_p"),
+        "a gateway borrowing a shipped name keeps the gateway policy"
+    );
+
+    let mut stated = Dialect::gateway("mygw", "https://gateway.example/v1", "MYGW_KEY");
+    stated.quirks.option_policy = OPENROUTER.quirks.option_policy;
+    let body = sent(&chat(&stated, "model"), top_p()).expect("OpenRouter's policy sends it");
+    assert_eq!(body["top_p"], 0.5);
+
+    let mut swapped = OPENROUTER;
+    swapped.quirks.option_policy = proxy.quirks.option_policy;
+    assert!(serde_json::to_value(OPENROUTER).is_ok());
+    assert!(
+        serde_json::to_value(swapped).is_err(),
+        "another policy is another dialect"
+    );
+}
+
+/// A shipped dialect that leaves out `option_policy` gets the gateway
+/// refusal from its constructor's default, so only the gateways listed here
+/// may have it.
+#[test]
+fn every_shipped_dialect_states_its_option_policy() {
+    use crate::providers::anthropic::wire as messages;
+    use crate::providers::openai::wire as chat;
+    let regional = [
+        &chat::ZAI_CODING,
+        &chat::MINIMAX_CHINA,
+        &chat::MOONSHOT_CHINA,
+    ];
+    let gateways = ["chatgpt", "opencode", "opencode-go"];
+    for dialect in chat::all().chain(regional) {
+        let refuses = dialect.quirks.option_policy == chat::Quirks::openai().option_policy;
+        assert_eq!(
+            refuses,
+            gateways.contains(&dialect.name),
+            "{}",
+            dialect.name
+        );
+    }
+    for dialect in messages::all() {
+        let refuses = dialect.quirks.option_policy == messages::Quirks::gateway().option_policy;
+        assert_eq!(
+            refuses,
+            gateways.contains(&dialect.name),
+            "{}",
+            dialect.name
+        );
+    }
+}
+
 mod responses {
     use crate::json_utils::remove_preserving_order;
     use serde_json::{Value, json};

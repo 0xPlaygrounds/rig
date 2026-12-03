@@ -22,7 +22,7 @@ mod mapping;
 mod merge;
 
 pub(crate) use mapping::OptionName;
-pub use mapping::{Mapping, OptionFields, OptionMap};
+pub use mapping::{Mapping, OptionFields, OptionMap, OptionPolicy};
 pub use merge::{BaseInput, FinalBody, RawAt, Rewrite, check, param, request_params};
 pub(crate) use merge::{BodyRefusal, CatalogRefusal, catalog_refusals, collect_refusals};
 

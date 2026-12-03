@@ -486,9 +486,17 @@ each is answered `Unsupported` until a recording confirms it.
 lists their parameters. `top_p`, `seed`, `stop` as OpenAI [unverified];
 every other cell unsupported [unverified].
 **Mira** (`"mira"`): every cell unsupported.
+**OpenCode Zen and Go** (`"opencode"`, `"opencode-go"`, on Chat and
+Messages): the gateway policy below. OpenCode Go still sends `cache_key` as
+the `x-opencode-session` header.
 **A gateway rig does not ship** (`Dialect::gateway(..)`, and a Messages-format
-`compatible(..)` dialect): every cell unsupported, with the reason that no
-mapping is known for it; its fields go through `additional_params`.
+`compatible(..)` dialect) gets the default gateway policy: every cell but
+`cache_key` unsupported, with the reason that no mapping is known for it, and
+`cache_key` omitted from the request body (a configured session header can
+still carry it). Such a dialect can carry its own policy instead: a Chat
+dialect by setting `quirks.option_policy`, a Messages dialect with
+`with_option_policy`. With the default, raw keys go through
+`additional_params`.
 
 ### 2.3 OpenAI Responses and its dialects
 
