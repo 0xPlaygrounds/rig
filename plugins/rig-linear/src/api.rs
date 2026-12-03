@@ -84,8 +84,12 @@ pub(crate) fn token_url(api_url: &str) -> String {
 pub(crate) struct Session {
     /// The agent session's id.
     pub(crate) id: String,
+    /// When Linear created the session, when Linear said.
+    pub(crate) created_at: Option<String>,
     /// Where a person sees it, when Linear said.
     pub(crate) url: Option<String>,
+    /// Whether the session already has a non-empty plan on Linear.
+    pub(crate) has_plan: bool,
     /// The issue's identifier, such as `ENG-123`, when known.
     pub(crate) issue: Option<String>,
     /// The issue's id, when known.
@@ -100,9 +104,13 @@ pub(crate) struct Session {
 
 impl Session {
     /// The prompts on the session at attach time that no run answered yet,
-    /// oldest first: those after its last answer, such as the person's
-    /// request on a session a webhook created. None when not `catch_up`.
-    pub(crate) fn unanswered(&self, catch_up: bool) -> Vec<Seen> {
+    /// oldest first: those after its last answer, such as a follow-up on a
+    /// session a webhook created. When `skip_creation_prompt` holds on a
+    /// never-answered session (because the caller already passed the
+    /// triggering request with `-p`), the session's creation prompt is left
+    /// out while any later prompt sent while the run started is still told.
+    /// None when not `catch_up`.
+    pub(crate) fn unanswered(&self, catch_up: bool, skip_creation_prompt: bool) -> Vec<Seen> {
         if !catch_up {
             return Vec::new();
         }
@@ -113,6 +121,16 @@ impl Session {
             .cloned()
             .collect();
         unanswered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        if skip_creation_prompt && self.answered_at.is_none() {
+            match &self.created_at {
+                Some(created_at) => unanswered.retain(|seen| seen.created_at > *created_at),
+                None => {
+                    if !unanswered.is_empty() {
+                        unanswered.remove(0);
+                    }
+                }
+            }
+        }
         unanswered
     }
 }
@@ -238,7 +256,9 @@ impl Api {
         };
         Ok(Session {
             id: id.to_owned(),
+            created_at: None,
             url: text(session, "/url"),
+            has_plan: false,
             issue: identifier,
             issue_id: Some(issue_id.to_owned()),
             initial_prompts: initial_prompts(session),
@@ -253,11 +273,11 @@ impl Api {
         let data = self
             .graphql(
                 &format!(
-                    "query Session($id: String!) {{ agentSession(id: $id) {{ id url issue {{ id \
-                     identifier }} activities(first: {PAGE}, filter: {{ type: {{ eq: \"prompt\" }} \
-                     }}) {{ nodes {{ {PROMPT} }} }} answers: activities(first: 1, filter: {{ \
-                     type: {{ in: [\"response\", \"error\", \"elicitation\"] }} }}) {{ nodes {{ \
-                     createdAt }} }} }} }}"
+                    "query Session($id: String!) {{ agentSession(id: $id) {{ id createdAt url plan \
+                     issue {{ id identifier }} activities(first: {PAGE}, filter: {{ type: {{ eq: \
+                     \"prompt\" }} }}) {{ nodes {{ {PROMPT} }} }} answers: activities(first: 1, \
+                     filter: {{ type: {{ in: [\"response\", \"error\", \"elicitation\"] }} }}) {{ \
+                     nodes {{ createdAt }} }} }} }}"
                 ),
                 json!({ "id": id }),
             )
@@ -267,7 +287,9 @@ impl Api {
         };
         Ok(Session {
             id: id.to_owned(),
+            created_at: text(session, "/createdAt"),
             url: text(session, "/url"),
+            has_plan: has_plan(session),
             issue: text(session, "/issue/identifier"),
             issue_id: text(session, "/issue/id"),
             initial_prompts: initial_prompts(session),
@@ -405,6 +427,19 @@ impl Api {
         )
         .await
         .map(drop)
+    }
+}
+
+/// Whether `session` already has a non-empty plan on Linear.
+fn has_plan(session: &Value) -> bool {
+    match session.get("plan") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => map
+            .get("entries")
+            .and_then(Value::as_array)
+            .map_or(!map.is_empty(), |entries| !entries.is_empty()),
+        Some(_) => true,
     }
 }
 
