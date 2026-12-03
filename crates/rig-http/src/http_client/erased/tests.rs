@@ -517,20 +517,15 @@ fn lazy_body_is_not_polled_early_and_stream_obeys_order_and_backpressure() {
         "stream must not be polled before the caller pulls"
     );
     let mut chunks = streamed.into_body();
-    assert_eq!(
-        block_on(chunks.next()).transpose().expect("first chunk"),
-        Some(Bytes::from_static(b"first"))
-    );
-    assert_eq!(client.chunk_polls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        block_on(chunks.next()).transpose().expect("second chunk"),
-        Some(Bytes::from_static(b"second"))
-    );
-    assert_eq!(client.chunk_polls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        block_on(chunks.next()).transpose().expect("third chunk"),
-        Some(Bytes::from_static(b"third"))
-    );
-    assert_eq!(client.chunk_polls.load(Ordering::SeqCst), 3);
+    for (idx, expected) in [&b"first"[..], &b"second"[..], &b"third"[..]]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            block_on(chunks.next()).transpose().expect("chunk"),
+            Some(Bytes::from_static(expected))
+        );
+        assert_eq!(client.chunk_polls.load(Ordering::SeqCst), idx + 1);
+    }
     assert_eq!(block_on(chunks.next()).transpose().expect("eof"), None);
 }

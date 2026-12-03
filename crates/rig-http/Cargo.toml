@@ -37,6 +37,8 @@ tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread"
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
 
 [features]
