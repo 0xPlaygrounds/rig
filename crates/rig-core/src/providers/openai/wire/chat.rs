@@ -831,7 +831,7 @@ impl Wire for Chat {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         ChatDecoder::new(self.provider.dialect.quirks)
     }
 }

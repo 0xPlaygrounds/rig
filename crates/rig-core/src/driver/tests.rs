@@ -328,7 +328,7 @@ impl Wire for Echo {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         EchoDecoder
     }
 }
@@ -900,7 +900,7 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
         }
         fn decoder(
             &self,
-        ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+        ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
         {
             EchoDecoder
         }

@@ -193,7 +193,7 @@ impl crate::wire::Wire for Interactions {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         streaming::InteractionsDecoder::default()
     }
@@ -417,7 +417,7 @@ impl crate::wire::Wire for InteractionResume {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         streaming::InteractionsDecoder::resuming(self.interaction_id.as_str())
     }

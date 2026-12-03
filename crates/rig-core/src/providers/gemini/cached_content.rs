@@ -493,7 +493,7 @@ impl Wire for CachedContents {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         CachedContentsDecoder
     }
 }

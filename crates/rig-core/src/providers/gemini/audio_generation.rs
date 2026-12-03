@@ -382,7 +382,7 @@ impl Wire for Speech {
     /// An interaction with no inline audio is a response error.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         DocumentDecoder::<Self::Op, Value>::new(
             |body| classify_marker_keyed_frame(body, &["steps", "status", "usage", "id"]),

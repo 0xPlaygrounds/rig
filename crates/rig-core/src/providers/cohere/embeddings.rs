@@ -134,7 +134,7 @@ impl Wire for Embeddings {
     /// The vectors, or the error envelope Cohere can answer a **200** with.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         DocumentDecoder::<Self::Op, Result<EmbeddingResponse, String>>::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
@@ -198,7 +198,7 @@ impl Wire for ImageEmbeddings {
     /// The vector, or the error envelope Cohere can answer a **200** with.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         DocumentDecoder::<Self::Op, Result<ImageEmbeddingResponse, String>>::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),

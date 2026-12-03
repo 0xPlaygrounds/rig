@@ -100,7 +100,7 @@ impl Wire for Embeddings {
     /// Decodes one `/api/embed` reply.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         DocumentDecoder::<Self::Op, EmbeddingResponse>::new(
             |body| {

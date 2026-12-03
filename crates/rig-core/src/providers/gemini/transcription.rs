@@ -120,7 +120,7 @@ impl Wire for Transcriptions {
     /// response errors.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         DocumentDecoder::<Self::Op, Value>::new(super::completion::classify_reply, |reply| {
             transcript_of(&reply)

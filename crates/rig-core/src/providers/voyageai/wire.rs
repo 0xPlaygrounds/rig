@@ -190,7 +190,7 @@ impl Wire for Embeddings {
     /// Decodes one `/embeddings` reply.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         DocumentDecoder::<Self::Op, VoyageEmbeddingResponse>::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["data"]),
@@ -269,7 +269,7 @@ impl Wire for Rerank {
     /// The ordering, or the error envelope Voyage can answer a **200** with.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         DocumentDecoder::<Self::Op, Result<RerankApiResponse, String>>::new(
             |body| {

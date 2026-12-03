@@ -208,7 +208,7 @@ impl Wire for OpenAiWire {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         match self {
             Self::Chat(wire) => OpenAiDecoder::Chat(ChatDecoder::new(wire.provider.dialect.quirks)),
             Self::Responses(_) => OpenAiDecoder::Responses(ResponsesDecoder::new()),

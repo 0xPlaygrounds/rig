@@ -116,7 +116,7 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<Op> {
         self.clone()
     }
 }

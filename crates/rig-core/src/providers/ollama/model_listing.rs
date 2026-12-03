@@ -75,7 +75,7 @@ impl Wire for Models {
     /// once, so there is no cursor to follow.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         DocumentDecoder::<Self::Op, ListModelsResponse>::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["models"]),

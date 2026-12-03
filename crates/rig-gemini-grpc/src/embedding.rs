@@ -93,7 +93,7 @@ impl Wire for Embeddings {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + rig_core::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + rig_core::wasm_compat::WasmCompatSend + use<> {
         EmbeddingsDecoder::default()
     }
 }

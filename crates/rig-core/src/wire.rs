@@ -822,9 +822,9 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
         mode: Mode,
     ) -> Result<Self::Payload, EncodeError>;
 
-    /// A fresh decoder for one reply. It owns what it needs, so the reply
-    /// can outlive the wire.
-    fn decoder(&self) -> impl Decoder<Self::Op, Self::Frame> + WasmCompatSend + 'static;
+    /// A fresh decoder for one reply. It borrows nothing from the wire,
+    /// so the reply can outlive it.
+    fn decoder(&self) -> impl Decoder<Self::Op, Self::Frame> + WasmCompatSend + use<Self>;
 }
 
 /// One reply of `wire` to `request`, decoded from frames already in hand as

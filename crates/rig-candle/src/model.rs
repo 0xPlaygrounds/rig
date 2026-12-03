@@ -404,7 +404,7 @@ impl rig_core::wire::Wire for Generation {
         &self,
     ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame>
     + rig_core::wasm_compat::WasmCompatSend
-    + 'static {
+    + use<> {
         CandleAdapter
     }
 }

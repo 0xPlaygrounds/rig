@@ -143,7 +143,7 @@ impl Wire for RawPredict {
         &self,
     ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame>
     + rig_core::wasm_compat::WasmCompatSend
-    + 'static {
+    + use<> {
         self.messages.decoder()
     }
 }

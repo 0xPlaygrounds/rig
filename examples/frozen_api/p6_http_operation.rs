@@ -90,7 +90,7 @@ impl Wire for Jev {
 
     fn decoder(
         &self,
-    ) -> impl rig::wire::Decoder<Self::Op, Self::Frame> + rig::wasm_compat::WasmCompatSend + 'static
+    ) -> impl rig::wire::Decoder<Self::Op, Self::Frame> + rig::wasm_compat::WasmCompatSend + use<>
     {
         Json
     }

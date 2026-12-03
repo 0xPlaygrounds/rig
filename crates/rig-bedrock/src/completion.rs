@@ -233,7 +233,7 @@ impl Wire for Converse {
         &self,
     ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame>
     + rig_core::wasm_compat::WasmCompatSend
-    + 'static {
+    + use<> {
         StreamState::default()
     }
 }

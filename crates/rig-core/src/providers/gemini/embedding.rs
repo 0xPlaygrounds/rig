@@ -111,7 +111,7 @@ impl Wire for Embeddings {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<>
     {
         DocumentDecoder::<Self::Op, gemini_api_types::EmbeddingResponse>::new(
             |body| classify_marker_keyed_frame(body, &["embeddings"]),

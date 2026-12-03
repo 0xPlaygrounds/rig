@@ -604,7 +604,7 @@ impl Wire for Embeddings {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         EmbeddingsDecoder {
             requires_usage: self.provider.dialect.quirks.embedding.requires_usage,
             provider: self.provider.dialect.name,
@@ -780,7 +780,7 @@ impl Wire for Transcriptions {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         DocumentDecoder::<Self::Op, crate::providers::openai::transcription::TranscriptionResponse>::new(
             |body| classify_untyped_line(body.as_bytes()),
             |event| event.normalize(),
@@ -1016,7 +1016,7 @@ impl Wire for Images {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         ImagesDecoder {
             body: self.provider.dialect.quirks.image_body,
         }
@@ -1175,7 +1175,7 @@ impl Wire for Speech {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         SpeechDecoder {
             body: self.provider.dialect.quirks.speech_body,
         }
@@ -1305,7 +1305,7 @@ impl Wire for Models {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         ModelsDecoder(
             self.provider
                 .dialect
@@ -1432,7 +1432,7 @@ impl Wire for Rerank {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         DocumentDecoder::<Self::Op, RerankReply>::new(
             |body| classify_untyped_line(body.as_bytes()),
             |event| {
@@ -1499,7 +1499,7 @@ impl Wire for Verify {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + use<> {
         VerifyOp
     }
 }
