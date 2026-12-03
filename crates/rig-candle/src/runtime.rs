@@ -212,6 +212,8 @@ impl<T> Drop for ReceiverStream<T> {
 pub(crate) struct ConcurrencyGate {
     #[cfg(not(target_family = "wasm"))]
     semaphore: Arc<tokio::sync::Semaphore>,
+    #[cfg(target_family = "wasm")]
+    _private: (),
 }
 
 impl ConcurrencyGate {
@@ -231,7 +233,7 @@ impl ConcurrencyGate {
             })
         }
         #[cfg(target_family = "wasm")]
-        Ok(Self {})
+        Ok(Self { _private: () })
     }
 
     pub(crate) fn check_open(&self) -> Result<(), CandleError> {

@@ -175,11 +175,11 @@ pub enum CandleError {
     /// A pose model setting is out of range.
     #[error("invalid pose setting: {0}")]
     InvalidPoseSetting(String),
-    /// The native inference concurrency limit is zero or above the runtime maximum.
+    /// The inference concurrency limit is zero or, on native targets, above the runtime maximum.
     #[cfg_attr(
         not(target_family = "wasm"),
         error(
-            "max_concurrent_requests must be between 1 and {}",
+            "max_concurrent_requests must be between 1 and {} inclusive",
             tokio::sync::Semaphore::MAX_PERMITS
         )
     )]

@@ -216,7 +216,10 @@ impl<'a> CandleModelBuilder<'a> {
     /// Sets the maximum number of native inference requests admitted concurrently.
     ///
     /// The default is one to avoid CPU oversubscription and concurrent KV-cache
-    /// memory spikes. WASM inference is synchronous and does not use this limit.
+    /// memory spikes. Accepted values are `1..=tokio::sync::Semaphore::MAX_PERMITS`
+    /// on native targets, or any non-zero value on WASM (where inference is
+    /// synchronous and does not enforce a semaphore limit). [`Self::build`] returns
+    /// [`CandleError::InvalidConcurrencyLimit`] otherwise.
     pub fn max_concurrent_requests(mut self, max_concurrent_requests: usize) -> Self {
         self.max_concurrent_requests = max_concurrent_requests;
         self
