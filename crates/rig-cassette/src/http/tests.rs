@@ -64,6 +64,14 @@ fn cassette_response() -> CassetteResponse {
     }
 }
 
+fn replay(when: CassetteRequest) -> ReplayInteraction {
+    ReplayInteraction::parse(CassetteInteraction {
+        when,
+        then: cassette_response(),
+    })
+    .expect("test interaction should parse")
+}
+
 fn incoming_request(path: &str, body: impl Into<Bytes>) -> IncomingRequest {
     IncomingRequest {
         method: Method::POST,
@@ -162,12 +170,14 @@ fn body_matches_for_request(
     expected: Option<&str>,
     expected_encoding: BodyEncoding,
 ) -> bool {
+    let expected =
+        expected.map(|body| decode_body(body, expected_encoding).expect("test body should decode"));
     super::body_matches(
         &Scrubber::for_request(uri, actual_headers),
         actual_headers,
         expected_headers,
         actual,
-        expected,
+        expected.as_deref(),
         expected_encoding,
     )
 }
@@ -213,16 +223,8 @@ fn replay_matching_is_ordered_by_default() {
     let policy = CassettePolicy::default();
     let request = incoming_request("/v1/second", Bytes::new());
     let interactions = vec![
-        ReplayInteraction {
-            when: cassette_request("/v1/first"),
-            then: cassette_response(),
-            consumed: false,
-        },
-        ReplayInteraction {
-            when: cassette_request("/v1/second"),
-            then: cassette_response(),
-            consumed: false,
-        },
+        replay(cassette_request("/v1/first")),
+        replay(cassette_request("/v1/second")),
     ];
 
     assert_eq!(
@@ -239,16 +241,8 @@ fn replay_matching_can_be_explicitly_unordered() {
     };
     let request = incoming_request("/v1/second", Bytes::new());
     let interactions = vec![
-        ReplayInteraction {
-            when: cassette_request("/v1/first"),
-            then: cassette_response(),
-            consumed: false,
-        },
-        ReplayInteraction {
-            when: cassette_request("/v1/second"),
-            then: cassette_response(),
-            consumed: false,
-        },
+        replay(cassette_request("/v1/first")),
+        replay(cassette_request("/v1/second")),
     ];
 
     assert_eq!(
@@ -268,21 +262,10 @@ fn unordered_shape_matching_serves_the_closest_interaction() {
         body: Some(json!({ "input": input }).to_string()),
         ..cassette_request("/v1/answer")
     };
-    let interactions = vec![
-        ReplayInteraction {
-            when: recorded("first"),
-            then: cassette_response(),
-            consumed: false,
-        },
-        ReplayInteraction {
-            when: recorded("second"),
-            then: cassette_response(),
-            consumed: false,
-        },
-    ];
+    let interactions = vec![replay(recorded("first")), replay(recorded("second"))];
     let keys: Vec<Value> = interactions
         .iter()
-        .map(|interaction| shape::shape_key(&recorded_body_view(&interaction.when)))
+        .map(|interaction| shape::shape_key(&recorded_body_view(interaction)))
         .collect();
     let request = incoming_request("/v1/answer", json!({ "input": "second" }).to_string());
     let sent = shape::shape_key(&incoming_body_view(&request).expect("body view"));
@@ -291,7 +274,7 @@ fn unordered_shape_matching_serves_the_closest_interaction() {
         sent: &sent,
     });
     let distance = |index: usize| {
-        let recorded = recorded_body_view(&interactions[index].when);
+        let recorded = recorded_body_view(&interactions[index]);
         snapshot::diff(&recorded, &incoming_body_view(&request).expect("body view")).len()
     };
 
@@ -312,11 +295,7 @@ fn replay_matching_requires_bearer_provider_auth_without_recording_its_value() {
     for provider in ["openai", "doubleword"] {
         let policy =
             CassettePolicy::for_scenario(provider, CassetteSpec::new("agent/completion_smoke"));
-        let interaction = ReplayInteraction {
-            when: cassette_request("/v1/responses"),
-            then: cassette_response(),
-            consumed: false,
-        };
+        let interaction = replay(cassette_request("/v1/responses"));
         let interactions = vec![interaction];
         let request_without_auth = incoming_request("/v1/responses", Bytes::new());
         let mut request_with_auth = incoming_request("/v1/responses", Bytes::new());
@@ -485,11 +464,7 @@ fn replay_miss_diagnostics_scrub_actual_request_details() {
         "/v1/miss?key=AIzaSyExampleSecretToken123456&api_key=raw-api-key",
         r#"{"url":"https://example.test/file?api_key=body-secret&access_token=body-token","id":"resp_12345678"}"#,
     );
-    let interactions = vec![ReplayInteraction {
-        when: cassette_request("/v1/other"),
-        then: cassette_response(),
-        consumed: false,
-    }];
+    let interactions = vec![replay(cassette_request("/v1/other"))];
 
     let message = replay_miss_message(policy, &request, &interactions, None, None);
 
@@ -507,11 +482,7 @@ fn replay_miss_diagnostics_report_missing_required_headers_without_values() {
     let policy =
         CassettePolicy::for_scenario("anthropic", CassetteSpec::new("agent/completion_smoke"));
     let request = incoming_request("/v1/messages", Bytes::new());
-    let interactions = vec![ReplayInteraction {
-        when: cassette_request("/v1/messages"),
-        then: cassette_response(),
-        consumed: false,
-    }];
+    let interactions = vec![replay(cassette_request("/v1/messages"))];
 
     let message = replay_miss_message(policy, &request, &interactions, None, None);
 
@@ -544,11 +515,7 @@ fn replay_finish_fails_when_replay_misses_were_recorded() {
 async fn replay_request_records_unexpected_misses() {
     let state = Arc::new(Mutex::new(ReplayState {
         cassette_path: PathBuf::from("fixture.yaml"),
-        interactions: vec![ReplayInteraction {
-            when: cassette_request("/v1/expected"),
-            then: cassette_response(),
-            consumed: false,
-        }],
+        interactions: vec![replay(cassette_request("/v1/expected"))],
         misses: Vec::new(),
         policy: CassettePolicy::default(),
         snapshots: None,
@@ -614,34 +581,66 @@ fn sse_response_body_can_split_inside_event() {
     );
 }
 
+/// Loading refuses every interaction the server could not serve, so serving
+/// a loaded one has nothing left to fail on.
 #[test]
-fn cassette_response_rejects_invalid_response_header_name() {
-    let mut response = cassette_response();
-    response.header.push(NameValue {
-        name: "bad header".to_string(),
-        value: "ok".to_string(),
-    });
-
-    let result = std::panic::catch_unwind(|| {
-        super::cassette_response(&response, Path::new("fixture.yaml"));
-    });
-
-    assert!(result.is_err());
+fn parsing_refuses_an_interaction_the_server_could_not_serve() {
+    let header = |name: &str, value: &str| {
+        let mut then = cassette_response();
+        then.header.push(query_pair(name, value));
+        then
+    };
+    let base64 = |mut then: CassetteResponse| {
+        then.body = Some("not base64!".to_owned());
+        then.body_encoding = BodyEncoding::Base64;
+        then
+    };
+    let mut request = cassette_request("/v1");
+    request.body = Some("not base64!".to_owned());
+    request.body_encoding = BodyEncoding::Base64;
+    let cases = [
+        (
+            cassette_request("/v1"),
+            header("bad header", "ok"),
+            "header name",
+        ),
+        (
+            cassette_request("/v1"),
+            header("x-ok", "bad\nvalue"),
+            "value for",
+        ),
+        (
+            cassette_request("/v1"),
+            CassetteResponse {
+                status: 1000,
+                ..cassette_response()
+            },
+            "response status",
+        ),
+        (
+            cassette_request("/v1"),
+            base64(cassette_response()),
+            "response body",
+        ),
+        (request, cassette_response(), "request body"),
+    ];
+    for (when, then, reason) in cases {
+        match ReplayInteraction::parse(CassetteInteraction { when, then }) {
+            Err(error) => assert!(error.contains(reason), "{error}"),
+            Ok(_) => panic!("an interaction with a bad {reason} parsed"),
+        }
+    }
 }
 
-#[test]
-fn cassette_response_rejects_invalid_response_header_value() {
-    let mut response = cassette_response();
-    response.header.push(NameValue {
-        name: "x-valid-name".to_string(),
-        value: "bad\nvalue".to_string(),
-    });
-
-    let result = std::panic::catch_unwind(|| {
-        super::cassette_response(&response, Path::new("fixture.yaml"));
-    });
-
-    assert!(result.is_err());
+async fn served_body(then: CassetteResponse) -> Bytes {
+    let interaction = ReplayInteraction::parse(CassetteInteraction {
+        when: cassette_request("/v1"),
+        then,
+    })
+    .expect("interaction should parse");
+    axum::body::to_bytes(interaction.reply.response().into_body(), usize::MAX)
+        .await
+        .expect("cassette body should collect")
 }
 
 #[tokio::test]
@@ -657,12 +656,10 @@ async fn cassette_response_preserves_non_sse_body() {
         withheld: None,
     };
 
-    let response = super::cassette_response(&response, Path::new("fixture.yaml"));
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("non-SSE cassette body should collect");
-
-    assert_eq!(body, Bytes::from_static(br#"{"ok":true}"#));
+    assert_eq!(
+        served_body(response).await,
+        Bytes::from_static(br#"{"ok":true}"#)
+    );
 }
 
 #[tokio::test]
@@ -678,12 +675,10 @@ async fn cassette_response_decodes_base64_body() {
         withheld: None,
     };
 
-    let response = super::cassette_response(&response, Path::new("fixture.yaml"));
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("base64 cassette body should collect");
-
-    assert_eq!(body, Bytes::from_static(&[0, 159, 146, 150]));
+    assert_eq!(
+        served_body(response).await,
+        Bytes::from_static(&[0, 159, 146, 150])
+    );
 }
 
 #[test]
@@ -1636,11 +1631,7 @@ fn paths_and_headers_normalize_legacy_values_and_unordered_miss_candidates() {
     }
     let mut expected = cassette_request("/files/[REDACTED]");
     expected.method = "POST".to_owned();
-    let interactions = [ReplayInteraction {
-        when: expected,
-        then: cassette_response(),
-        consumed: false,
-    }];
+    let interactions = [replay(expected)];
     let policy =
         CassettePolicy::for_scenario("example", CassetteSpec::new("candidate").unordered());
     assert_eq!(
