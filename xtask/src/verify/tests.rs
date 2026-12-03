@@ -983,3 +983,20 @@ fn guard_agent_stepper_seeds_its_lockfile_from_the_workspace_root() {
         "standalone fixtures must gitignore Cargo.lock and seed from the root lockfile: {extra_locks:?}"
     );
 }
+
+#[test]
+fn only_a_shard_of_several_partitions_the_test_run() {
+    let tests = || vec![fake_check("tests", "true"), fake_check("clippy", "true")];
+    let partitioned = |shard: Option<&str>| {
+        let mut checks = tests();
+        partition(&mut checks, shard).unwrap();
+        checks
+            .iter()
+            .map(|c| c.steps.iter().any(|s| s.args.contains(&"hash:2/2".into())))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(partitioned(Some("2/2")), [true, false]);
+    assert_eq!(partitioned(Some("1/1")), [false, false]);
+    assert_eq!(partitioned(None), [false, false]);
+    assert!(partition(&mut tests(), Some("3/2")).is_err());
+}

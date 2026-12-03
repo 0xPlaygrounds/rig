@@ -191,6 +191,19 @@ fn always(id: &str) -> bool {
     ["fmt", "source-guards", "tooling", "acceptance", "bank"].contains(&id)
 }
 
+/// The shards CI splits the main test run into: two when it runs the facade
+/// or rig-cassette, which hold about half its test time, else one.
+pub(crate) fn shards(plan: &Plan) -> &'static [&'static str] {
+    let broad = match plan.get("tests") {
+        Some(Scope::Full) => true,
+        Some(Scope::Packages(packages)) => ["rig", "rig-cassette"]
+            .iter()
+            .any(|name| packages.contains_key(*name)),
+        None => false,
+    };
+    if broad { &["1/2", "2/2"] } else { &["1/1"] }
+}
+
 pub(crate) fn full(all: &[Check]) -> Plan {
     all.iter().map(|c| (c.id.clone(), Scope::Full)).collect()
 }

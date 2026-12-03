@@ -169,8 +169,10 @@ compiling anything; a missing tool is a failed run.
 
 - `ci.yaml`, the gate: a plan job (`verify --plan`) and one job per group of
   checks (`checks::job`): guards, the release-document freeze, the runtime
-  suite (`stable / test`), the Docker suites (`stable / services`), the
-  cross-crate tripwires (`stable / test guards`), the effect corpus, the
+  suite (`stable / test`, split into two nextest hash partitions when it runs
+  the facade or rig-cassette, each shard building the same scope), the Docker
+  suites (`stable / services`), the cross-crate tripwires
+  (`stable / test guards`), the effect corpus, the
   compile guards, doctests, docs, Clippy, the default-feature type check, the
   wasm checks, kernel-only rig-ecs, the dependency floors and macOS. Each job
   runs `cargo xtask verify --job <id>`, and is skipped when the plan selects
