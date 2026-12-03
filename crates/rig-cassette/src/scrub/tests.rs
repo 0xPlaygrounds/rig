@@ -1875,6 +1875,27 @@ fn recording_rejects_conflicting_and_non_utf8_body_headers() {
         );
         assert!(prepared.request_body.expect("request").opaque().is_some());
     }
+    // A credential header unreadable on either side withholds each body itself.
+    let readable = [
+        ("content-type", HeaderText::Utf8("application/json")),
+        ("accept", HeaderText::Utf8("*/*")),
+    ];
+    for (key, withheld) in [(b"key".as_slice(), false), (b"\xffkey", true)] {
+        let credential = [readable[0], ("x-api-key", HeaderText::from(key))];
+        for (request, response) in [(&credential, &readable), (&readable, &credential)] {
+            let prepared = Scrubber::default().prepare_exchange_with_headers(
+                "",
+                request.iter().copied(),
+                RequestBodyRef::Bytes(b"{}"),
+                response.iter().copied(),
+                Some(b"[1]".as_slice()),
+            );
+            for (body, bytes) in [(prepared.request_body, 2), (prepared.response_body, 3)] {
+                let opaque = body.expect("body").opaque().map(|opaque| opaque.bytes);
+                assert_eq!(opaque, withheld.then_some(bytes));
+            }
+        }
+    }
 }
 
 #[test]

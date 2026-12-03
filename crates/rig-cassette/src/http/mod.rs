@@ -557,13 +557,9 @@ impl DirectRecorder {
     /// error names the URL it failed on, query and key included.
     fn refusal_text(&self, exchange: &Exchange, text: &str) -> String {
         let mut scrubber = crate::lock(&self.scrubber);
-        let inspection = scrubber.learn_request(
+        if scrubber.learn_request(
             &exchange.uri,
             crate::scrub::header_pairs(&exchange.request_headers),
-        );
-        if matches!(
-            inspection,
-            crate::scrub::HeaderInspection::UnknownCredential
         ) {
             return format!("[{} bytes]", text.len());
         }
@@ -3101,7 +3097,6 @@ impl Scrubber {
                         Some(crate::scrub::PreparedBody::fixture(&bytes, &headers))
                     };
                 let prepared = crate::scrub::PreparedExchange {
-                    header_inspection: crate::scrub::HeaderInspection::Readable,
                     request_body: prepare(
                         interaction.when.body.as_deref(),
                         interaction.when.body_encoding,

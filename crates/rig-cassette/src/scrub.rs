@@ -226,37 +226,18 @@ impl<'a> HeaderText<'a> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) enum HeaderInspection {
-    #[default]
-    Readable,
-    UnknownCredential,
-}
-
 pub(crate) struct PreparedExchange {
     pub(crate) request_body: Option<PreparedBody>,
     pub(crate) response_body: Option<PreparedBody>,
-    pub(crate) header_inspection: HeaderInspection,
 }
 
 impl PreparedExchange {
     pub(crate) fn request_withheld(&self) -> Option<&OpaqueBody> {
-        self.request_body
-            .as_ref()
-            .and_then(|body| match self.header_inspection {
-                HeaderInspection::UnknownCredential => Some(body.summary()),
-                HeaderInspection::Readable => body.opaque(),
-            })
+        self.request_body.as_ref().and_then(PreparedBody::opaque)
     }
 
     pub(crate) fn response_withheld(&self) -> Option<&OpaqueBody> {
-        self.response_body.as_ref().and_then(|body| {
-            if self.request_withheld().is_some() {
-                Some(body.summary())
-            } else {
-                body.opaque()
-            }
-        })
+        self.response_body.as_ref().and_then(PreparedBody::opaque)
     }
 
     pub(crate) fn scrub_response_header(
@@ -400,6 +381,11 @@ impl PreparedBody {
 
     pub(crate) fn opaque(&self) -> Option<&OpaqueBody> {
         (matches!(self.format, BodyFormat::Opaque)).then_some(&self.metadata)
+    }
+
+    fn withhold(&mut self) {
+        self.format = BodyFormat::Opaque;
+        self.bytes = Bytes::new();
     }
 
     pub(crate) fn is_binary(&self) -> bool {
@@ -686,23 +672,21 @@ impl Scrubber {
         }
     }
 
+    /// Learn `uri` and `headers`, returning whether a credential header was unreadable.
     pub(crate) fn learn_request<'a>(
         &mut self,
         uri: &str,
         headers: impl IntoIterator<Item = (&'a str, HeaderText<'a>)>,
-    ) -> HeaderInspection {
+    ) -> bool {
         self.learn_url(uri);
-        let mut inspection = HeaderInspection::Readable;
+        let mut unreadable_credential = false;
         for (name, value) in headers {
             match value {
                 HeaderText::Utf8(value) => self.learn_header(name, value),
-                HeaderText::Unreadable if is_secret_header(name) => {
-                    inspection = HeaderInspection::UnknownCredential
-                }
-                HeaderText::Unreadable => {}
+                HeaderText::Unreadable => unreadable_credential |= is_secret_header(name),
             }
         }
-        inspection
+        unreadable_credential
     }
 
     /// Prepare an exchange whose headers are already text.
@@ -739,19 +723,11 @@ impl Scrubber {
     ) -> PreparedExchange {
         let request_headers: Vec<_> = request_headers.into_iter().collect();
         let response_headers: Vec<_> = response_headers.into_iter().collect();
-        let request_inspection = self.learn_request(uri, request_headers.iter().copied());
-        let response_inspection = self.learn_request("", response_headers.iter().copied());
-        let header_inspection = if matches!(
-            (request_inspection, response_inspection),
-            (HeaderInspection::Readable, HeaderInspection::Readable)
-        ) {
-            HeaderInspection::Readable
-        } else {
-            HeaderInspection::UnknownCredential
-        };
+        let request_vetoed = self.learn_request(uri, request_headers.iter().copied());
+        let response_vetoed = self.learn_request("", response_headers.iter().copied());
         let request_headers: Vec<_> = recordable_pairs(request_headers).collect();
         let response_headers: Vec<_> = recordable_pairs(response_headers).collect();
-        let request_body = match request_body {
+        let mut request_body = match request_body {
             RequestBodyRef::Bytes(bytes) => Some(PreparedBody::new(bytes, &request_headers, false)),
             RequestBodyRef::Multipart(form) => {
                 let mut parts = Vec::new();
@@ -789,10 +765,14 @@ impl Scrubber {
         for body in request_body.iter().chain(&response_body) {
             self.learn_body_parts(body);
         }
+        if (request_vetoed || response_vetoed)
+            && let Some(body) = &mut request_body
+        {
+            body.withhold();
+        }
         let mut prepared = PreparedExchange {
             request_body,
             response_body,
-            header_inspection,
         };
         self.finish_preparing(&mut prepared);
         prepared
@@ -805,8 +785,7 @@ impl Scrubber {
             .chain(&mut prepared.response_body)
         {
             if self.body_requires_withholding(body) {
-                body.format = BodyFormat::Opaque;
-                body.bytes = Bytes::new();
+                body.withhold();
             }
             body.metadata.content_type = body
                 .metadata
@@ -817,6 +796,7 @@ impl Scrubber {
         if prepared.request_withheld().is_some()
             && let Some(body) = &mut prepared.response_body
         {
+            body.withhold();
             body.metadata.content_type = body.metadata.content_type.as_deref().map(|value| {
                 protocol_header("content-type", value).unwrap_or_else(|| REDACTED.to_owned())
             });
