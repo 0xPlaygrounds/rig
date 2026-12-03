@@ -273,14 +273,33 @@ impl Secrets {
     /// string whose change alone keeps `data` from reading back is kept as
     /// given: a tag is the program's text, not data.
     fn redacted<T: Serialize + DeserializeOwned>(&self, data: &T) -> Option<T> {
+        Self::redacted_by(data, &|text| owned(self.text(text)))
+    }
+
+    /// `input` redacted as [`text`](Self::text) redacts it once each
+    /// placeholder of a secret found again ([`Vault::findable`]) holds its
+    /// secret again, so one learned since that holds it, such as a longer
+    /// one, is replaced whole; `None` when that gives `input` back.
+    fn again(&self, input: &str) -> Option<String> {
+        let restored = {
+            let vault = self.vault();
+            let findable: Vec<(usize, &str)> = vault.findable().collect();
+            let secret = |number| findable.iter().find(|(at, _)| *at == number);
+            Self::revealed(input, |number| secret(number).map(|(_, secret)| *secret)).into_owned()
+        };
+        Some(self.text(&restored).into_owned()).filter(|redacted| redacted != input)
+    }
+
+    /// [`redacted`](Self::redacted), each string as `redact` gives it.
+    fn redacted_by<T: Serialize + DeserializeOwned>(data: &T, redact: &Redact) -> Option<T> {
         let given = serde_json::to_value(data).ok()?;
         let mut redacted = given.clone();
-        if !json(self, &mut redacted) {
+        if !json(redact, &mut redacted) {
             return None;
         }
         // Again, for a secret a later string taught to show bare in an
         // earlier one.
-        json(self, &mut redacted);
+        json(redact, &mut redacted);
         let reads = |json: &Value| rig_core::json_utils::from_value::<T>(json).is_ok();
         if !reads(&redacted) {
             let mut strings = Vec::new();
@@ -307,26 +326,31 @@ impl Secrets {
     /// (tools, schemas, media, settings) is the program's text or data a
     /// key's shape could match by chance. `None` when none held a secret.
     fn request(&self, request: &CompletionRequest) -> Option<CompletionRequest> {
-        let asked = self.request_once(request)?;
-        // Again, for a secret a later field taught to show bare in an
-        // earlier one.
-        Some(self.request_once(&asked).unwrap_or(asked))
+        Self::request_by(request, &|text| owned(self.text(text)))
     }
 
-    /// One pass of [`Self::request`].
-    fn request_once(&self, request: &CompletionRequest) -> Option<CompletionRequest> {
+    /// [`request`](Self::request), each text as `redact` gives it.
+    fn request_by(request: &CompletionRequest, redact: &Redact) -> Option<CompletionRequest> {
+        let asked = Self::request_once(request, redact)?;
+        // Again, for a secret a later field taught to show bare in an
+        // earlier one.
+        Some(Self::request_once(&asked, redact).unwrap_or(asked))
+    }
+
+    /// One pass of [`Self::request_by`].
+    fn request_once(request: &CompletionRequest, redact: &Redact) -> Option<CompletionRequest> {
         let mut asked = request.clone();
         let mut changed = false;
         for entry in &mut asked.chat_history {
             let redacted = match &**entry {
                 message::Message::System { content } => {
-                    owned(self.text(content)).map(|content| message::Message::System { content })
+                    redact(content).map(|content| message::Message::System { content })
                 }
                 message::Message::User { content } => {
                     let texts: Vec<_> = content
                         .iter()
                         .map(|part| match part {
-                            UserContent::Text(text) => owned(self.text(&text.text)),
+                            UserContent::Text(text) => redact(&text.text),
                             _ => None,
                         })
                         .collect();
@@ -356,7 +380,7 @@ impl Secrets {
                 .into_iter()
                 .chain(props)
             {
-                if let Some(redacted) = owned(self.text(text)) {
+                if let Some(redacted) = redact(text) {
                     *text = redacted;
                     changed = true;
                 }
@@ -368,10 +392,16 @@ impl Secrets {
     /// `text` with each placeholder this run knows replaced by its secret.
     fn reveal<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let vault = self.vault();
+        Self::revealed(text, |number| vault.secret(number))
+    }
+
+    /// `text` with each placeholder replaced by what `secret` gives for its
+    /// number, if anything.
+    fn revealed<'a, 's>(text: &'a str, secret: impl Fn(usize) -> Option<&'s str>) -> Cow<'a, str> {
         let mut out = String::new();
         let mut from = 0;
         for (at, number) in placeholders(text) {
-            if let Some(secret) = vault.secret(number) {
+            if let Some(secret) = secret(number) {
                 out.push_str(text.get(from..at.start).unwrap_or_default());
                 out.push_str(secret);
                 from = at.end;
@@ -384,6 +414,9 @@ impl Secrets {
         Cow::Owned(out)
     }
 }
+
+/// How a pass redacts one string: its new text, `None` when unchanged.
+type Redact<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
 /// The placeholder that names `secret`, learning it when new.
 fn name(vault: &mut Vec<Option<String>>, secret: &str) -> String {
@@ -457,29 +490,29 @@ fn changed(before: &Value, after: &Value, at: String, out: &mut Vec<String>) {
     }
 }
 
-/// Every string in `value` redacted as [`Secrets::text`] redacts it, and
+/// Every string in `value` redacted as `redact` redacts it, and
 /// one that holds JSON, such as a call's arguments, as that JSON too, where
 /// an escape would hide a secret; whether any was. A file's encoded bytes,
 /// such as an image's base64, are left whole: a key's shape or a known
 /// secret could match them by chance and break them.
-fn json(secrets: &Secrets, value: &mut Value) -> bool {
-    each_string(value, &mut |text| json_text(secrets, text))
+fn json(redact: &Redact, value: &mut Value) -> bool {
+    each_string(value, &mut |text| json_text(redact, text))
 }
 
 /// One string of [`json`]: as text, then as the JSON it holds; `None` when
 /// unchanged. A `data:` URL of base64 is left whole.
-fn json_text(secrets: &Secrets, text: &str) -> Option<String> {
+fn json_text(redact: &Redact, text: &str) -> Option<String> {
     let data_url = text
         .strip_prefix("data:")
         .and_then(|url| url.split_once(";base64,"));
     if data_url.is_some_and(|(_, encoded)| is_base64(encoded)) {
         return None;
     }
-    let mut changed = owned(secrets.text(text));
+    let mut changed = redact(text);
     let current = changed.as_deref().unwrap_or(text);
     if current.trim_start().starts_with(['{', '['])
         && let Ok(mut inner) = serde_json::from_str::<Value>(current)
-        && json(secrets, &mut inner)
+        && json(redact, &mut inner)
     {
         changed = Some(inner.to_string());
     }
@@ -1085,20 +1118,25 @@ fn redact_records(mut records: MessageMutator<EffectRecorded>, secrets: Res<Secr
     }
 }
 
-/// One record redacted as [`redact_records`] redacts each.
+/// One record redacted as [`redact_records`] redacts each, each placeholder
+/// in it first holding its secret again ([`Secrets::again`]), so a secret
+/// learned after an earlier pass that holds one is replaced whole. A model
+/// request's text is redacted first, so the rest is redacted with what it
+/// teaches, and again last, with what the rest teaches.
 fn redact_record(record: &mut EffectRecord, secrets: &Secrets) {
+    let again = |text: &str| secrets.again(text);
     let asked = match &mut record.kind {
-        EffectKind::Completion { request, .. } => Some(std::mem::replace(
-            request,
-            Arc::new(CompletionRequest::new("")),
-        )),
+        EffectKind::Completion { request, .. } => {
+            let asked = std::mem::replace(request, Arc::new(CompletionRequest::new("")));
+            Some(Secrets::request_by(&asked, &again).map_or(asked, Arc::new))
+        }
         _ => None,
     };
-    if let Some(redacted) = secrets.redacted(&*record) {
+    if let Some(redacted) = Secrets::redacted_by(&*record, &again) {
         *record = redacted;
     }
     if let (EffectKind::Completion { request, .. }, Some(asked)) = (&mut record.kind, asked) {
-        *request = secrets.request(&asked).map_or(asked, Arc::new);
+        *request = Secrets::request_by(&asked, &again).map_or(asked, Arc::new);
     }
 }
 

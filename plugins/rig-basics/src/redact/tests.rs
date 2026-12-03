@@ -1338,3 +1338,77 @@ fn redacting_twice_changes_nothing_more() {
     redact_record(&mut record, &secrets);
     assert_eq!(serde_json::to_string(&record).unwrap_or_default(), sealed);
 }
+
+/// Each record published so far, as a reader sees it now.
+fn published(world: &mut World) -> Vec<String> {
+    let records = world.run_system_once(|mut records: MessageReader<EffectRecorded>| {
+        records
+            .read()
+            .filter_map(|EffectRecorded(record)| serde_json::to_string(record).ok())
+            .collect::<Vec<_>>()
+    });
+    records.unwrap_or_default()
+}
+
+/// A secret learned after a record was published that holds one the record
+/// already hides, such as a longer password around a shorter one, is
+/// hidden whole by the late pass, as when that pass saw the record first.
+#[test]
+fn a_longer_secret_learned_after_publishing_is_hidden_whole() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let secrets = app.world().resource::<Secrets>().clone();
+    assert_eq!(
+        secrets.text("DB_PASSWORD=innerValue"),
+        "DB_PASSWORD=‹SECRET_1›"
+    );
+    let kind = EffectKind::ToolCall {
+        name: "shell".to_owned(),
+        args: json!({ "command": "env" }).to_string(),
+    };
+    let printed = ToolResult::success(ToolOutput::text("outer-innerValue-tail"));
+    let record = EffectRecord::new(
+        EffectId::from_raw(1),
+        "test".into(),
+        kind,
+        Outcome::from(printed).0,
+    );
+    EffectRecorded::publish(app.world_mut().into(), record);
+    assert_eq!(
+        secrets.text("DB_PASSWORD=outer-innerValue-tail"),
+        "DB_PASSWORD=‹SECRET_2›"
+    );
+    assert!(app.world_mut().run_system_once(redact_records).is_ok());
+    let records = published(app.world_mut());
+    let record = records.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        record.contains("‹SECRET_2›") && !record.contains("outer") && !record.contains("tail"),
+        "{records:?}"
+    );
+}
+
+/// A record as first published hides a value its model request names as a
+/// secret wherever else the record shows it, such as a bare copy in its
+/// error.
+#[test]
+fn a_record_as_published_hides_what_its_request_teaches() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let request = CompletionRequest::new("my PASSWORD=hunter2hunter2");
+    let kind = EffectKind::Completion {
+        request: Arc::new(request),
+        stream: true,
+    };
+    let failed = Err(ErrorReport::new(ErrorKind::Timeout, "no hunter2hunter2"));
+    let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, failed);
+    EffectRecorded::publish(app.world_mut().into(), record);
+    let records = published(app.world_mut());
+    assert_eq!(records.len(), 1);
+    let record = records.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        record.contains("no ‹SECRET_1›") && !record.contains("hunter2"),
+        "{record}"
+    );
+}

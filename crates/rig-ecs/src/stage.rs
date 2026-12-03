@@ -351,6 +351,8 @@ pub struct Started {
 /// reviewed one. Applied to a running effect, it cancels the handler. A
 /// tool call's answer is its result: `Outcome::from(ToolResult)`. Each one
 /// inserted passes through the app's [`Seal`] before any observer of it runs.
+/// Its `on_add` and `on_insert` hooks are the kernel's; a plugin observes
+/// `Add<Outcome>` or `Insert<Outcome>` instead.
 #[derive(Component, Clone, Debug)]
 #[component(on_add = seal_outcome, on_insert = answered)]
 pub struct Outcome(pub Result<effect::Answered, ErrorReport>);
