@@ -23,7 +23,7 @@ mod modality;
 mod verify;
 
 pub use completion::{Block, CallFragment, Completion, Finish, ReplyFold, merge};
-pub use listing::{ModelListing, ModelPage};
+pub use listing::ModelListing;
 pub use modality::{
     AudioGeneration, Embedding, ImageEmbedding, ImageGeneration, Rerank, RerankRequest,
     Transcription,

@@ -18,7 +18,7 @@ use super::wire::AnthropicConfig;
 use crate::error::EncodeError;
 use crate::model::{ModelInfo, ModelList};
 pub use crate::operation::VerifyDecoder;
-use crate::operation::{ModelListing, ModelPage, Verify as VerifyOp};
+use crate::operation::{ModelListing, Verify as VerifyOp};
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
 impl AnthropicConfig {
@@ -87,8 +87,8 @@ impl Wire for Models {
                 let next = page
                     .last_id
                     .filter(|cursor| page.has_more && !cursor.is_empty());
-                Ok(ModelPage {
-                    models: ModelList::new(page.data.into_iter().map(ModelInfo::from).collect()),
+                Ok(ModelList {
+                    data: page.data.into_iter().map(ModelInfo::from).collect(),
                     next,
                 })
             },

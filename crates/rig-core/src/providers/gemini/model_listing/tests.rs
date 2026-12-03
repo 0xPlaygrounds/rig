@@ -104,7 +104,7 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
             serde_json::Value::Null,
         )
         .expect("the recorded page decodes");
-        let ids: Vec<_> = page.models.iter().map(|model| model.id.clone()).collect();
+        let ids: Vec<_> = page.data.iter().map(|model| model.id.clone()).collect();
         (ids, page.next)
     };
 
