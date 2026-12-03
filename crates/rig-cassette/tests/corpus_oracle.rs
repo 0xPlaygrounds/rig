@@ -204,3 +204,98 @@ fn a_stateful_hook_names_its_state_in_the_header() {
     let stateless = corpus::golden("anthropic_endings_turn_finished_stop");
     assert_eq!(stateless.header.hooks[0], "StopAfterTurn");
 }
+
+/// The replay imports the producer's corpus hooks, layers, effects and
+/// handlers from `rig_test_support::goldens` instead of defining verbatim
+/// copies, so producer and replay cannot drift behind a shared short name.
+#[test]
+fn replay_imports_producers_types_by_identity() {
+    use rig_test_support::goldens;
+    use std::any::TypeId;
+
+    macro_rules! same_type {
+        ($ty:ident) => {
+            assert_eq!(
+                TypeId::of::<corpus::$ty>(),
+                TypeId::of::<goldens::$ty>(),
+                "corpus::{} must be rig_test_support::goldens::{}, not a local copy",
+                stringify!($ty),
+                stringify!($ty),
+            );
+        };
+    }
+
+    // Hooks
+    same_type!(RetryUnknownTool);
+    same_type!(ObserveEverything);
+    same_type!(PatchAddArgs);
+    same_type!(DenyAdd);
+    same_type!(ReplaceAddResult);
+    same_type!(ReplaceAnswer);
+    same_type!(PreambleOverride);
+    same_type!(DemandDone);
+    same_type!(LookupBeforeRun);
+    same_type!(RouteAfterFirstTurn);
+    same_type!(StopAtStart);
+    same_type!(StopAtModelSelect);
+    same_type!(StopAtCompletionCall);
+    same_type!(CancelAddDispatch);
+    same_type!(CancelAddOutcome);
+    same_type!(CancelAnswer);
+    same_type!(StopAfterTurn);
+    same_type!(StopAtAnswer);
+    same_type!(StopOnTextDelta);
+    same_type!(StopOnToolCallDelta);
+    same_type!(StopOnReasoningDelta);
+    same_type!(RecordSettled);
+    same_type!(RepairToAdd);
+    same_type!(SkipUnknown);
+    same_type!(NoteAtStart);
+    same_type!(NoteAtCompletionCall);
+    same_type!(NoteAtOutcome);
+    same_type!(NoteAtSettled);
+    same_type!(NoteTwice);
+    same_type!(NoteUnserved);
+    same_type!(EmbedPrompt);
+    same_type!(NoteDeniedAtStart);
+    same_type!(NoteUnserializableAtStart);
+    same_type!(NotesAtStart);
+    same_type!(StopOnToolArgumentsDelta);
+    same_type!(PatchToolChoiceRequiredFirst);
+    same_type!(PatchToolChoiceNoneSecond);
+    same_type!(PatchExtraContext);
+    same_type!(PatchMaxTokensSecond);
+    same_type!(PatchThinkingSecond);
+    same_type!(PatchThinkingSecondWith);
+    same_type!(PatchPreambleSecond);
+    same_type!(PatchActiveToolsNoneSecond);
+    same_type!(PatchHistoryFirst);
+    same_type!(RouteOnFirstTurn);
+    same_type!(SelectLate);
+    same_type!(StopAfterTurnN);
+    same_type!(RerankDocs);
+
+    // Layers and approval world
+    same_type!(DenyAddLayer);
+    same_type!(PatchAddArgsLayer);
+    same_type!(PatchAgainLayer);
+    same_type!(ReplaceAddResultLayer);
+    same_type!(ApprovalLayer);
+    same_type!(WrongFamilyLayer);
+    same_type!(CancelStreamLayer);
+    same_type!(DenyAllLayer);
+    same_type!(Answer);
+
+    // Custom effects and causal handlers
+    same_type!(Note);
+    same_type!(NoteAck);
+    same_type!(Unserializable);
+    same_type!(RelayNote);
+    same_type!(Hold);
+    same_type!(LookupArgs);
+    same_type!(Nesting);
+    same_type!(NestedChild);
+    same_type!(Lookup);
+    same_type!(Relay);
+    same_type!(Never);
+}
