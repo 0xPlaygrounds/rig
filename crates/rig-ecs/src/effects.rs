@@ -20,7 +20,7 @@ use bevy_ecs::prelude::*;
 use bevy_tasks::ConditionalSendFuture;
 use rig_core::effect::Answered;
 use rig_core::effect::{EffectId, EffectKind};
-use rig_core::error::ErrorReport;
+use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::serve::{
     Dispatch, DispatchContext, ErasedHandler, RecordBuffer, Recorder, Reply, catch_panics,
 };
@@ -78,10 +78,28 @@ impl Effects {
         let recorder: Arc<dyn Recorder + Send + Sync> = Arc::new(self.buffer.clone());
         recorder.begin(id, handler.key().clone(), kind.clone(), origin);
         let published = PublishedContext::new();
-        let dispatch = Dispatch::new(id, kind.streams())
-            .with_scope(published.clone())
-            .recorded_by(recorder.clone());
-        let work = async move { consume(handler.handle(kind, dispatch).await).await };
+        let rec = recorder.clone();
+        let work_published = published.clone();
+        let work = async move {
+            if let EffectKind::Custom { kind: wanted, .. } = &kind
+                && !handler.serves_custom(wanted)
+            {
+                let report = ErrorReport::new(
+                    ErrorKind::HandlerUnavailable,
+                    format!(
+                        "handler `{}` does not serve the custom kind `{wanted}`",
+                        handler.key()
+                    ),
+                )
+                .with_retryable(false);
+                rec.resolve(id, Err(report.clone()));
+                return Err(report);
+            }
+            let dispatch = Dispatch::new(id, kind.streams())
+                .with_scope(work_published)
+                .recorded_by(rec);
+            consume(handler.handle(kind, dispatch).await).await
+        };
         let work = catch_panics(Some(recorder), id, work);
         async move {
             let outcome = work.await;

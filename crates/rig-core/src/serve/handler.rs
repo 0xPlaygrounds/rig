@@ -219,19 +219,8 @@ pub struct ErasedHandler {
     key: HandlerKey,
     /// Whether the handler [checks requests](Serve::checks_requests) itself.
     checks_requests: bool,
-    /// The custom kinds it is sent, cached lazily on first [`Self::serves_custom`] call.
-    custom: Arc<OnceLock<CustomKinds>>,
-}
-
-/// The custom effects an erased handler is sent, cached lazily on first check.
-#[derive(Clone, Debug)]
-enum CustomKinds {
-    /// Any: the handler [checks requests](Serve::checks_requests) itself.
-    Any,
-    /// The one its descriptor advertises.
-    Only(Arc<str>),
-    /// None: its descriptor advertises a built-in family.
-    NoCustom,
+    /// The custom kind it is sent, cached lazily on first [`Self::serves_custom`] call.
+    custom: Arc<OnceLock<Option<Arc<str>>>>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -241,7 +230,8 @@ type ErasedInner = Arc<dyn Handler>;
 
 impl ErasedHandler {
     /// Erase `handler`. Reads only [`Serve::key`] and [`Serve::checks_requests`],
-    /// never building a descriptor at erasure.
+    /// never building a descriptor at erasure; [`Self::serves_custom`] reads
+    /// the descriptor once, lazily, if needed.
     pub fn new<H: Serve + 'static>(handler: H) -> Self {
         let any: &dyn std::any::Any = &handler;
         let erased = (any.downcast_ref::<Self>())
@@ -253,12 +243,11 @@ impl ErasedHandler {
                 Arc::clone(&erased.custom),
             )
         } else {
-            let checks_requests = handler.checks_requests();
-            let custom = OnceLock::new();
-            if checks_requests {
-                let _ = custom.set(CustomKinds::Any);
-            }
-            (handler.key(), checks_requests, Arc::new(custom))
+            (
+                handler.key(),
+                handler.checks_requests(),
+                Arc::new(OnceLock::new()),
+            )
         };
         Self {
             inner: Arc::new(handler),
@@ -285,17 +274,16 @@ impl ErasedHandler {
     /// refuses any other custom effect as
     /// [`ErrorKind::HandlerUnavailable`] without running the handler.
     pub fn serves_custom(&self, kind: &str) -> bool {
-        let custom = self
+        if self.checks_requests {
+            return true;
+        }
+        let served = self
             .custom
             .get_or_init(|| match self.inner.descriptor().family {
-                FamilyDescriptor::Custom { kind } => CustomKinds::Only(kind.into()),
-                _ => CustomKinds::NoCustom,
+                FamilyDescriptor::Custom { kind } => Some(kind.into()),
+                _ => None,
             });
-        match custom {
-            CustomKinds::Any => true,
-            CustomKinds::Only(served) => **served == *kind,
-            CustomKinds::NoCustom => false,
-        }
+        served.as_deref() == Some(kind)
     }
 
     /// A handler that serves nothing: it is `descriptor`, and every effect
