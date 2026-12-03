@@ -32,9 +32,15 @@ runs:
     # reaches workspace crates only, since the manifest's
     # `[profile.dev.package."*"]` builds dependencies without debuginfo.
     # Incremental compilation buys nothing on a fresh runner.
+    # Dependencies build at CARGO_CI_DEPS_OPT_LEVEL, so tests run faster and
+    # a cold dependency build (lockfile or toolchain change) is slower. Cargo
+    # cannot read a `package."*"` override from the environment, so it is
+    # written to the user config, and the variable puts it in every
+    # rust-cache key, which hashes CARGO* variables but not that file.
     - name: Resolve toolchain and export shared cargo env
       shell: bash
       run: |
+        deps_opt_level=1
         channel=$(grep -E '^\s*channel\s*=' rust-toolchain.toml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
         if [ -z "$channel" ]; then
           echo "::error::could not read [toolchain] channel from rust-toolchain.toml"
@@ -45,7 +51,26 @@ runs:
           echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only"
           echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only"
           echo "CARGO_INCREMENTAL=0"
+          echo "CARGO_CI_DEPS_OPT_LEVEL=$deps_opt_level"
         } >> "$GITHUB_ENV"
+        # Written once per job; any other wildcard profile, or a legacy
+        # `config` that would win over it, fails here instead of saving
+        # unoptimized builds under the optimized key.
+        cargo_home=${CARGO_HOME:-$HOME/.cargo}
+        config=$cargo_home/config.toml
+        marker="# rig CI: dependencies at opt-level $deps_opt_level"
+        mkdir -p "$cargo_home"
+        if [ -e "$cargo_home/config" ]; then
+          echo "::error::$cargo_home/config would override $config"
+          exit 1
+        fi
+        if ! grep -qsxF "$marker" "$config"; then
+          if grep -qsF 'profile.dev.package."*"' "$config"; then
+            echo "::error::$config already sets profile.dev.package.\"*\""
+            exit 1
+          fi
+          printf '\n%s\n[profile.dev.package."*"]\nopt-level = %s\n' "$marker" "$deps_opt_level" >> "$config"
+        fi
 
     # The channel is passed explicitly rather than discovered from the file
     # so CI installs only the components a job asks for, not the file's
