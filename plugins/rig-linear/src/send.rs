@@ -177,9 +177,14 @@ pub(crate) struct Started {
     pub(crate) has_plan: bool,
 }
 
+/// The most non-ending activities kept ahead of [`Job::Close`], so the
+/// closing outcome, plan and links always flush within `FLUSH_WAIT`.
+const MAX_CLOSING_NOTES: usize = 20;
+
 /// Drops from `queue` each passing activity a later passing activity
-/// replaces before any lasting activity or the close comes, keeps only the
-/// last plan, and merges every queued link into the first links job.
+/// replaces before any lasting activity or the close comes, caps non-ending
+/// activities ahead of [`Job::Close`] to [`MAX_CLOSING_NOTES`], keeps only
+/// the last plan, and merges every queued link into the first links job.
 pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
     let mut replaced = false;
     let mut later_plan = false;
@@ -220,6 +225,30 @@ pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
         Job::Links(_) => false,
         _ => true,
     });
+    if let Some(close_at) = queue.iter().position(|job| matches!(job, Job::Close(_))) {
+        let non_ending = queue
+            .iter()
+            .take(close_at)
+            .filter(|job| matches!(job, Job::Activity(act) if act.outcome().is_none()))
+            .count();
+        let mut drop_budget = non_ending.saturating_sub(MAX_CLOSING_NOTES);
+        if drop_budget > 0 {
+            let mut idx = 0usize;
+            queue.retain(|job| {
+                let before_close = idx < close_at;
+                idx += 1;
+                if before_close
+                    && drop_budget > 0
+                    && matches!(job, Job::Activity(act) if act.outcome().is_none())
+                {
+                    drop_budget -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
 }
 
 /// The task: opens the webhook port when asked, starts the session, tells
@@ -295,9 +324,18 @@ pub(crate) async fn run(
     if let Some(listener) = listener {
         sender.prompts = Some((listener, prompts));
     }
+    let empty_plan = config
+        .plan
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
     let send_initial_plan = match &config.target {
-        Target::Issue(_) => true,
-        Target::Session(_) => config.external_plan || !sender.session.has_plan,
+        Target::Issue(_) => !empty_plan,
+        Target::Session(_) => match (config.external_plan, empty_plan) {
+            (true, true) => sender.session.has_plan,
+            (true, false) => true,
+            (false, _) => !sender.session.has_plan && !empty_plan,
+        },
         Target::Saved(_) => false,
     };
     if let Some(plan) = config.plan.clone()

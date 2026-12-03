@@ -1394,6 +1394,26 @@ fn webhook_session_with_print_initializes_empty_plan_skips_creation_prompt_and_s
             options: Vec::new(),
         },
     );
+    // Changing the model while `reported` is true waits for the next turn before announcing.
+    app.world_mut()
+        .entity_mut(main)
+        .insert(ModelChoice("openai/gpt-5.4".to_owned()));
+    app.update();
+    assert_eq!(
+        app.world()
+            .get_resource::<Linear>()
+            .and_then(|l| l.announced_model.as_deref()),
+        Some("anthropic/claude-opus-5-5")
+    );
+    let turn = app.world_mut().spawn(TurnOf(main)).id();
+    app.update();
+    assert_eq!(
+        app.world()
+            .get_resource::<Linear>()
+            .and_then(|l| l.announced_model.as_deref()),
+        Some("openai/gpt-5.4")
+    );
+    app.world_mut().entity_mut(turn).despawn();
     app.world_mut().write_message(AppExit::Success);
     app.update();
 

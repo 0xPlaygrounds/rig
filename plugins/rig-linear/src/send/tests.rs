@@ -101,6 +101,22 @@ fn coalesce_collapses_passing_runs_keeps_actions_keeps_last_plan_merges_links_an
     let mut closed = VecDeque::from([heartbeat("h1"), Job::Close(done), heartbeat("h2")]);
     coalesce(&mut closed);
     assert_eq!(kinds(&closed), ["passing h1", "close", "passing h2"]);
+
+    let (done_burst, _) = std::sync::mpsc::channel();
+    let mut burst: VecDeque<Job> = (0..35).map(|i| action(&format!("cmd-{i}"))).collect();
+    burst.push_back(Job::Activity(Activity::Response("Done.".to_owned())));
+    burst.push_back(Job::Close(done_burst));
+    coalesce(&mut burst);
+    assert_eq!(burst.len(), 22);
+    assert_eq!(
+        kinds(&burst).first().map(String::as_str),
+        Some("action cmd-15")
+    );
+    assert!(
+        burst
+            .iter()
+            .any(|job| matches!(job, Job::Activity(act) if act.outcome().is_some()))
+    );
 }
 
 /// A config for the stand-in at `url`, sending as soon as it may.
@@ -578,6 +594,37 @@ fn attaching_initializes_plan_only_when_remote_session_has_none() {
             .get(2)
             .and_then(|body| body.pointer("/variables/plan").cloned()),
         Some(json!([{ "content": "Initial step", "status": "pending" }]))
+    );
+
+    let clear_remote = StandIn::scripted(|request, _| {
+        request.query().starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "url": SESSION_URL,
+                    "plan": { "entries": [{ "content": "Old", "status": "inProgress" }] },
+                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
+                    "activities": { "nodes": [] },
+                    "answers": { "nodes": [] },
+                }
+            }))
+        })
+    });
+    let mut clear_cfg = config(
+        &clear_remote.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    clear_cfg.external_plan = true;
+    clear_cfg.plan = Some(json!([]));
+    run_with(clear_cfg, Vec::new());
+    assert_eq!(
+        clear_remote
+            .bodies()
+            .get(2)
+            .and_then(|body| body.pointer("/variables/plan").cloned()),
+        Some(json!([]))
     );
 }
 
