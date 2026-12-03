@@ -120,8 +120,6 @@ struct ServerModel {
 }
 
 impl Serve for ServerModel {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: model_key(&self.model),

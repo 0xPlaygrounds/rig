@@ -47,19 +47,16 @@ pub type HandlerFuture<'a> = WasmBoxedFuture<'a, Reply>;
 ///
 /// The returned future must be `Send` natively (it runs inside the driver's
 /// task; the bound is the crate's `WasmCompatSend` marker, a no-op on
-/// browser wasm). `Self::Family` is what a typed key can be proven against
-/// (a typed registration); a handler with no one
-/// family names [`crate::effect::family::Dynamic`].
+/// browser wasm).
 ///
 /// A handler holding an `Rc` or a `Cell` is refused natively:
 ///
 /// ```compile_fail
 /// use std::rc::Rc;
-/// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor, family}};
+/// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor}};
 ///
 /// struct Local(Rc<u8>);
 /// impl Serve for Local {
-///     type Family = family::Dynamic;
 ///     fn descriptor(&self) -> HandlerDescriptor { unimplemented!() }
 ///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply { unimplemented!() }
 /// }
@@ -67,19 +64,15 @@ pub type HandlerFuture<'a> = WasmBoxedFuture<'a, Reply>;
 ///
 /// ```compile_fail
 /// use std::cell::Cell;
-/// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor, family}};
+/// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor}};
 ///
 /// struct Local(Cell<u8>);
 /// impl Serve for Local {
-///     type Family = family::Dynamic;
 ///     fn descriptor(&self) -> HandlerDescriptor { unimplemented!() }
 ///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply { unimplemented!() }
 /// }
 /// ```
 pub trait Serve: WasmCompatSend + WasmCompatSync {
-    /// The family this handler serves, or `Dynamic`.
-    type Family: crate::effect::Served;
-
     /// What this handler is: the family-keyed description a typed view
     /// checks at bind time and a scene serializes.
     fn descriptor(&self) -> HandlerDescriptor;
@@ -163,8 +156,6 @@ impl<T: Serve> Handler for T {
 /// A shared handler is a handler: `Arc<H>` forwards, so one handler can be
 /// registered under several keys.
 impl<H: Serve + ?Sized> Serve for Arc<H> {
-    type Family = H::Family;
-
     fn descriptor(&self) -> HandlerDescriptor {
         (**self).descriptor()
     }
@@ -341,8 +332,6 @@ struct Unavailable {
 }
 
 impl Serve for Unavailable {
-    type Family = crate::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.descriptor.clone()
     }
@@ -357,8 +346,6 @@ impl Serve for Unavailable {
 
 /// Forwards serving to the wrapped handler; re-erasure adds another boxed future.
 impl Serve for ErasedHandler {
-    type Family = crate::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.inner.descriptor()
     }

@@ -51,7 +51,6 @@ use futures::StreamExt;
 use rig_core::ProviderResponseError;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
 use rig_core::completion::{FinishReason, ToolAnnotations};
-use rig_core::effect::family::Dynamic;
 use rig_core::effect::{
     Disposition, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor, HandlerKey,
 };
@@ -3295,8 +3294,6 @@ fn a_turn_a_plugin_fails_starts_nothing_more_and_ends_with_its_reason() {
 struct Halfway;
 
 impl Serve for Halfway {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("halfway"),
@@ -3322,8 +3319,6 @@ impl Serve for Halfway {
 struct HalfwayCall(&'static str);
 
 impl Serve for HalfwayCall {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("halfway-call"),
@@ -4110,8 +4105,6 @@ fn every_streamed_event_reaches_a_late_reader_in_order() {
 struct Stalls(Vec<StreamEvent>);
 
 impl Serve for Stalls {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("stalls"),
@@ -4136,8 +4129,6 @@ impl Serve for Stalls {
 struct Ends(Vec<StreamEvent>, Result<(), &'static str>);
 
 impl Serve for Ends {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("ends"),
@@ -4863,8 +4854,6 @@ fn a_model_that_calls_no_tools_is_sent_none() {
 struct NoSeed(ErasedHandler);
 
 impl Serve for NoSeed {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.0.descriptor()
     }
@@ -5529,8 +5518,6 @@ fn malformed_reply() -> Option<Arc<rig_core::completion::CompletionResponse>> {
 struct AnswersWhole(std::sync::atomic::AtomicBool);
 
 impl Serve for AnswersWhole {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("answers-whole"),

@@ -240,7 +240,6 @@ fn grok_and_antigravity_token_extractors_handle_real_and_edge_shapes() {
 fn drain_signals_updates_catalog_connection_and_refreshes_on_last_usage() {
     struct Stub;
     impl Serve for Stub {
-        type Family = rig_harness::rig_core::effect::family::Completion;
         fn descriptor(&self) -> HandlerDescriptor {
             HandlerDescriptor {
                 key: rig_harness::rig_core::effect::model_key("grok-build/grok-4.7"),

@@ -9,7 +9,7 @@ use futures::future::Shared;
 use rig_basics::telemetry::usage::{SessionUsage, UsagePlugin};
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Pricing, Transport};
 use rig_core::completion::Message;
-use rig_core::effect::{EffectKind, HandlerDescriptor, family};
+use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::adapters::ModelAdapter;
@@ -47,8 +47,6 @@ struct Paced {
 }
 
 impl Serve for Paced {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.inner.descriptor()
     }

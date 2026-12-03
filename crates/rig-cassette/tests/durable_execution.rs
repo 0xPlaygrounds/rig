@@ -476,8 +476,6 @@ async fn a_hooks_decision_is_program_not_record() {
 struct Echo;
 
 impl rig_core::serve::Serve for Echo {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: "echo".into(),

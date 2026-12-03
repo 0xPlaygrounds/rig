@@ -832,8 +832,6 @@ fn tagged_call(tool: &str, tag: &str) -> rig_core::message::AssistantContent {
 struct WholeReply(Vec<rig_core::message::AssistantContent>);
 
 impl rig_core::serve::Serve for WholeReply {
-    type Family = rig_core::effect::family::Completion;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::model_key("whole"),

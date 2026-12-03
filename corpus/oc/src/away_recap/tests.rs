@@ -1,7 +1,7 @@
 use std::sync::mpsc::Receiver;
 
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
-use rig_core::effect::{EffectKind, HandlerDescriptor, family};
+use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::ModelAdapter;
@@ -22,8 +22,6 @@ const RECAP: &str = "Goal: X\n- Edited src/auth.rs and src/client.rs\nPending: r
 struct Never(ErasedHandler);
 
 impl Serve for Never {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.0.descriptor()
     }

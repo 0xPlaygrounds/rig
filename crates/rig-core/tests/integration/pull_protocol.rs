@@ -4,9 +4,7 @@
 use futures::{StreamExt, channel::oneshot, executor::block_on};
 use rig_core::{
     completion::{CompletionResponse, Usage},
-    effect::{
-        Answered, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey, family,
-    },
+    effect::{Answered, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey},
     error::{ErrorKind, ErrorReport},
     message::{AssistantContent, DocumentSourceKind, Image},
     operation::Finish,
@@ -83,7 +81,6 @@ struct Answer {
     streaming: bool,
 }
 impl Serve for Answer {
-    type Family = family::Dynamic;
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("proof"),
@@ -152,7 +149,6 @@ fn policy(decision: BeforeServe, verdict: AfterServe) -> Policy {
 
 struct ImageAnswer;
 impl Serve for ImageAnswer {
-    type Family = family::Dynamic;
     fn descriptor(&self) -> HandlerDescriptor {
         Answer { streaming: false }.descriptor()
     }
@@ -215,7 +211,6 @@ fn unary_image_recording_survives_stream_projection_and_replacement() {
 fn a_layer_does_not_repoll_an_exhausted_non_fused_stream() {
     struct Empty;
     impl Serve for Empty {
-        type Family = family::Dynamic;
         fn descriptor(&self) -> HandlerDescriptor {
             HandlerDescriptor {
                 key: "empty".into(),
