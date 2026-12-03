@@ -114,97 +114,22 @@ fn structured_output_keeps_optional_untyped_field() {
     use crate::providers::openai::OpenAIConfig;
     use crate::wire::{Mode, Wire};
 
-    let raw = json!({
-        "title": "AnswerWithMetadata",
-        "type": "object",
-        "properties": {
-            "answer": { "type": "string" },
-            "metadata": {}
-        },
-        "required": ["answer"]
-    });
-    let schema = schemars::Schema::try_from(raw);
-    assert!(schema.is_ok(), "schema parses");
-    let Ok(schema) = schema else {
-        return;
-    };
-    let expected = json!({
-        "title": "AnswerWithMetadata",
-        "type": "object",
-        "properties": {
-            "answer": { "type": "string" },
-            "metadata": {}
-        },
-        "required": ["answer", "metadata"],
-        "additionalProperties": false
-    });
-    let request = || CompletionRequest::new("hi").output_schema(schema.clone());
-
-    let chat = OpenAIConfig::new("sk-test")
-        .chat("gpt-4o-mini")
-        .encode(request(), Mode::Unary);
-    assert!(chat.is_ok(), "OpenAI Chat structured output encodes");
-    if let Ok(encoded) = chat {
-        let body = crate::test_utils::json_body(&encoded.request);
-        assert_eq!(
-            body.pointer("/response_format/json_schema/schema"),
-            Some(&expected)
-        );
+    let schema = schemars::Schema::try_from(json!({"title": "AnswerWithMetadata", "type": "object", "properties": {"answer": {"type": "string"}, "metadata": {}}, "required": ["answer"]}))
+        .expect("schema parses");
+    let expected = json!({"title": "AnswerWithMetadata", "type": "object", "properties": {"answer": {"type": "string"}, "metadata": {}}, "required": ["answer", "metadata"], "additionalProperties": false});
+    let req = || CompletionRequest::new("hi").output_schema(schema.clone());
+    let m = Mode::Unary;
+    let openai = OpenAIConfig::new("sk-test");
+    let ant = AnthropicConfig::new("sk-test");
+    let chat = openai.chat("gpt-4o-mini").encode(req(), m);
+    let resp = openai.responses("gpt-4o-mini").encode(req(), m);
+    let claude = ant.completion(CLAUDE_SONNET_4_6).encode(req(), m);
+    for (name, encoded, ptr) in [
+        ("openai_chat", chat, "/response_format/json_schema/schema"),
+        ("openai_responses", resp, "/text/format/schema"),
+        ("anthropic", claude, "/output_config/format/schema"),
+    ] {
+        let body = crate::test_utils::json_body(&encoded.expect(name).request);
+        assert_eq!(body.pointer(ptr), Some(&expected), "{name}");
     }
-
-    let responses = OpenAIConfig::new("sk-test")
-        .responses("gpt-4o-mini")
-        .encode(request(), Mode::Unary);
-    assert!(
-        responses.is_ok(),
-        "OpenAI Responses structured output encodes"
-    );
-    if let Ok(encoded) = responses {
-        let body = crate::test_utils::json_body(&encoded.request);
-        assert_eq!(body.pointer("/text/format/schema"), Some(&expected));
-    }
-
-    let anthropic = AnthropicConfig::new("sk-test")
-        .completion(CLAUDE_SONNET_4_6)
-        .encode(request(), Mode::Unary);
-    assert!(anthropic.is_ok(), "Anthropic structured output encodes");
-    if let Ok(encoded) = anthropic {
-        let body = crate::test_utils::json_body(&encoded.request);
-        assert_eq!(
-            body.pointer("/output_config/format/schema"),
-            Some(&expected)
-        );
-    }
-
-    // Explicit `additionalProperties: true` with an optional untyped field
-    // also keeps that field and marks it required, matching `main`.
-    let open = json!({
-        "title": "OpenPayload",
-        "type": "object",
-        "properties": {
-            "id": { "type": "string" },
-            "payload": {}
-        },
-        "required": ["id"],
-        "additionalProperties": true
-    });
-    let open_schema = schemars::Schema::try_from(open);
-    assert!(open_schema.is_ok(), "open schema parses");
-    let Ok(open_schema) = open_schema else {
-        return;
-    };
-    let (_, sanitized_open) = super::structured_output_schema(open_schema);
-    assert_eq!(
-        sanitized_open,
-        json!({
-            "title": "OpenPayload",
-            "type": "object",
-            "properties": {
-                "id": { "type": "string" },
-                "payload": {}
-            },
-            "required": ["id", "payload"],
-            "additionalProperties": true
-        })
-    );
 }

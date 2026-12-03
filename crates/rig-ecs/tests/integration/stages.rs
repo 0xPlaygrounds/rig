@@ -5608,112 +5608,72 @@ fn a_reply_a_plugin_puts_in_place_writes_the_events_a_handlers_whole_reply_does(
     assert_eq!(ends.count(), 3, "{from_handler:?}");
 }
 
-struct FilteredIndex;
-
-impl rig_core::vector_store::VectorStoreIndex for FilteredIndex {
-    type Filter = rig_core::vector_store::request::Filter<serde_json::Value>;
-
-    async fn top_n<T: serde::de::DeserializeOwned + rig_core::wasm_compat::WasmCompatSend>(
-        &self,
-        req: rig_core::vector_store::VectorSearchRequest<Self::Filter>,
-    ) -> Result<
-        Vec<rig_core::vector_store::VectorSearchResult<T>>,
-        rig_core::vector_store::VectorStoreError,
-    > {
-        let doc = serde_json::json!({ "tag": "example", "answer": 42 });
-        if req.filter().is_some_and(|filter| !filter.satisfies(&doc)) {
-            return Ok(Vec::new());
-        }
-        let document = serde_json::from_value(doc)?;
-        Ok(vec![rig_core::vector_store::VectorSearchResult {
-            score: 0.9,
-            id: "doc-1".to_owned(),
-            document,
-        }])
-    }
-
-    async fn top_n_ids(
-        &self,
-        _req: rig_core::vector_store::VectorSearchRequest<Self::Filter>,
-    ) -> Result<
-        Vec<rig_core::vector_store::VectorSearchIdResult>,
-        rig_core::vector_store::VectorStoreError,
-    > {
-        Ok(Vec::new())
-    }
-}
-
 #[test]
 fn a_vector_store_tool_accepts_a_filter_in_rig_ecs() {
+    use rig_core::effect::Answered;
+    use rig_core::vector_store::{
+        VectorSearchIdResult, VectorSearchRequest, VectorSearchResult, VectorStoreError,
+        VectorStoreIndex, request::Filter,
+    };
+    use rig_core::wasm_compat::WasmCompatSend;
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
+
+    struct FilteredIndex;
+    impl VectorStoreIndex for FilteredIndex {
+        type Filter = Filter<Value>;
+        async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+            &self,
+            req: VectorSearchRequest<Self::Filter>,
+        ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
+            let doc = json!({"tag": "example"});
+            if req.filter().is_some_and(|f| !f.satisfies(&doc)) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![VectorSearchResult {
+                score: 0.9,
+                id: "doc-1".to_owned(),
+                document: serde_json::from_value(doc)?,
+            }])
+        }
+        async fn top_n_ids(
+            &self,
+            _: VectorSearchRequest<Self::Filter>,
+        ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
+            Ok(Vec::new())
+        }
+    }
+
     let mut app = app();
     app.add_tool(FilteredIndex);
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next()
-        .unwrap_or(Entity::PLACEHOLDER);
+    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
     let name = ToolName::new("search_vector_store");
-    assert!(name.is_ok(), "search_vector_store is a valid tool name");
-    let Ok(name) = name else {
+    assert!(agent.is_ok() && name.is_ok());
+    let (Ok(agent), Ok(name)) = (agent, name) else {
         return;
     };
-    let call = ToolCall::from_wire(
-        "search-1",
-        ToolFunction::new(
-            name.clone(),
-            serde_json::json!({
-                "query": "answer",
-                "samples": 1,
-                "filter": { "eq": ["tag", "example"] }
-            }),
-        ),
-    );
-    let entity = world.spawn((ToolRequest { call }, ForAgent(agent))).id();
-    let done = |world: &mut World| world.get::<Settled>(entity).is_some();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    let outcome = app.world().get::<Outcome>(entity).map(|outcome| &outcome.0);
+    let mut spawn = |id: &str, tag: &str| {
+        let args = json!({"query": "q", "samples": 1, "filter": {"eq": ["tag", tag]}});
+        let call = ToolCall::from_wire(id, ToolFunction::new(name.clone(), args));
+        world.spawn((ToolRequest { call }, ForAgent(agent))).id()
+    };
+    let (hit, miss) = (spawn("hit", "example"), spawn("miss", "other"));
     assert!(
-        matches!(
-            outcome,
-            Some(Ok(rig_core::effect::Answered::ToolResult { result }))
-                if result.output().as_json()
-                    == Some(&serde_json::json!([{
-                        "score": 0.9,
-                        "id": "doc-1",
-                        "document": { "tag": "example", "answer": 42 }
-                    }]))
-        ),
-        "expected filtered search_vector_store call to succeed, got {outcome:?}"
+        run_until(&mut app, |w| w.get::<Settled>(hit).is_some()
+            && w.get::<Settled>(miss).is_some()),
+        "{:?}",
+        notices(&app)
     );
-
-    let miss = ToolCall::from_wire(
-        "search-2",
-        ToolFunction::new(
-            name,
-            serde_json::json!({
-                "query": "answer",
-                "samples": 1,
-                "filter": { "eq": ["tag", "other"] }
-            }),
-        ),
-    );
-    let miss_entity = app
-        .world_mut()
-        .spawn((ToolRequest { call: miss }, ForAgent(agent)))
-        .id();
-    let miss_done = |world: &mut World| world.get::<Settled>(miss_entity).is_some();
-    assert!(run_until(&mut app, miss_done), "{:?}", notices(&app));
-    let miss_outcome = app
-        .world()
-        .get::<Outcome>(miss_entity)
-        .map(|outcome| &outcome.0);
-    assert!(
-        matches!(
-            miss_outcome,
-            Some(Ok(rig_core::effect::Answered::ToolResult { result }))
-                if result.output().as_json() == Some(&serde_json::json!([]))
-        ),
-        "expected non-matching filter to forward and return empty results, got {miss_outcome:?}"
+    let out = |e| match app.world().get::<Outcome>(e).map(|o| &o.0) {
+        Some(Ok(Answered::ToolResult { result })) => result.output().as_json().cloned(),
+        other => Some(json!(format!("{other:?}"))),
+    };
+    assert_eq!(
+        (out(hit), out(miss)),
+        (
+            Some(json!([{"score": 0.9, "id": "doc-1", "document": {"tag": "example"}}])),
+            Some(json!([]))
+        )
     );
 }

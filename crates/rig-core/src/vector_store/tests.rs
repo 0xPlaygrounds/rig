@@ -169,72 +169,46 @@ fn datastore_wraps_backend_errors() {
     assert_eq!(err.to_string(), "Datastore error: db down");
 }
 
+fn search_schema() -> Value {
+    TestIndex {
+        queries: Arc::default(),
+    }
+    .parameters()
+}
+
 #[test]
-fn search_vector_store_parameters_accepts_filter_and_keeps_samples_default() {
+fn search_vector_store_schema_declares_filter_and_keeps_samples_default() {
     use crate::message::{ToolCall, ToolFunction, ToolName};
     use crate::tool::feedback::arguments_refusal;
 
-    let index = TestIndex {
-        queries: Arc::new(Mutex::new(Vec::new())),
+    let schema = search_schema();
+    assert_eq!(
+        (
+            schema.pointer("/properties/samples/default"),
+            schema.pointer("/properties/filter/description").is_some(),
+            schema.pointer("/properties/filter/type"),
+        ),
+        (Some(&json!(5)), true, None)
+    );
+    let name = ToolName::new(<TestIndex as Tool>::NAME).expect("tool name");
+    let refusal = |args| {
+        let call = ToolCall::from_wire("c", ToolFunction::new(name.clone(), args));
+        arguments_refusal(&schema, &call)
     };
-    let schema = index.parameters();
-    let samples_default = schema
-        .get("properties")
-        .and_then(|props| props.get("samples"))
-        .and_then(|samples| samples.get("default"));
-    assert_eq!(samples_default, Some(&json!(5)));
-
-    let name = ToolName::new(<TestIndex as Tool>::NAME);
-    assert!(name.is_ok(), "search_vector_store is a valid tool name");
-    let Ok(name) = name else {
-        return;
-    };
-    let filtered = ToolCall::from_wire(
-        "call-1",
-        ToolFunction::new(
-            name.clone(),
-            json!({
-                "query": "answer",
-                "samples": 1,
-                "filter": { "eq": ["tag", "example"] }
-            }),
-        ),
-    );
-    assert_eq!(arguments_refusal(&schema, &filtered), None);
-
-    let string_filtered = ToolCall::from_wire(
-        "call-2",
-        ToolFunction::new(
-            name.clone(),
-            json!({
-                "query": "answer",
-                "samples": 1,
-                "filter": "tag = 'example'"
-            }),
-        ),
-    );
-    assert_eq!(arguments_refusal(&schema, &string_filtered), None);
-
-    let unknown = ToolCall::from_wire(
-        "call-3",
-        ToolFunction::new(
-            name,
-            json!({
-                "query": "answer",
-                "samples": 1,
-                "bogus": true
-            }),
-        ),
-    );
-    let refusal = arguments_refusal(&schema, &unknown);
+    for filter in [json!({"eq": ["tag", "a"]}), json!("tag = 'a'")] {
+        assert_eq!(
+            refusal(json!({"query": "q", "samples": 1, "filter": filter})),
+            None
+        );
+    }
     assert!(
-        refusal.as_deref().is_some_and(|msg| msg.contains("bogus")),
-        "expected refusal naming bogus, got {refusal:?}"
+        refusal(json!({"query": "q", "samples": 1, "bogus": true}))
+            .is_some_and(|msg| msg.contains("bogus"))
     );
 }
 
 #[test]
-fn search_vector_store_strict_tools_omit_filter_while_non_strict_declares_it() {
+fn strict_tools_omit_search_vector_store_filter_and_keep_custom_tool_unchanged() {
     use crate::completion::{CompletionRequest, ToolDefinition};
     use crate::message::ToolName;
     use crate::providers::anthropic::{CLAUDE_SONNET_4_6, wire::AnthropicConfig};
@@ -242,280 +216,56 @@ fn search_vector_store_strict_tools_omit_filter_while_non_strict_declares_it() {
     use crate::providers::openai::{OpenAIConfig, wire::DEEPSEEK};
     use crate::wire::{Mode, Wire};
 
-    let index = TestIndex {
-        queries: Arc::new(Mutex::new(Vec::new())),
-    };
-    let name = ToolName::new(<TestIndex as Tool>::NAME);
-    assert!(name.is_ok(), "search_vector_store is a valid tool name");
-    let Ok(name) = name else {
-        return;
-    };
-    let custom_name = ToolName::new("custom_search");
-    assert!(custom_name.is_ok(), "custom_search is a valid tool name");
-    let Ok(custom_name) = custom_name else {
-        return;
-    };
-    let custom_schema = json!({
-        "type": "object",
-        "properties": {
-            "context": {},
-            "query": { "type": "string" }
-        },
-        "required": ["query"]
-    });
-    let tool = ToolDefinition::new(name, index.description(), index.parameters());
-    let custom_tool = ToolDefinition::new(custom_name, "Custom search.", custom_schema.clone());
-    let request = || {
-        CompletionRequest::new("find relevant docs")
-            .max_tokens(64)
-            .tools(vec![tool.clone(), custom_tool.clone()])
-    };
-
-    // DeepSeek Chat: strict mode omits `filter` on `search_vector_store` and keeps
-    // `strict: true`, while the custom tool falls back to its original schema with
-    // `context`; non-strict mode declares `filter`.
-    let deepseek = OpenAIConfig::with_key(&DEEPSEEK, "sk-test").chat(DEEPSEEK_V4_FLASH);
-    let deepseek_strict_encoded = deepseek
-        .clone()
-        .with_strict_tools()
-        .encode(request(), Mode::Unary);
-    assert!(
-        deepseek_strict_encoded.is_ok(),
-        "strict DeepSeek request encodes"
+    let c_raw = json!({"type": "object", "properties": {"query": {"type": "string"}, "context": {}}, "required": ["query"]});
+    let closed = |req: &[&str]| json!({"type": "object", "properties": {"query": {"type": "string"}, "context": {}}, "required": req, "additionalProperties": false});
+    let def = |n, p| ToolDefinition::new(ToolName::new(n).expect("name"), "d", p);
+    let req = CompletionRequest::new("find docs")
+        .max_tokens(64)
+        .tools(vec![
+            def(<TestIndex as Tool>::NAME, search_schema()),
+            def("custom_search", c_raw.clone()),
+        ]);
+    let oai = OpenAIConfig::new("sk-test");
+    let ds_cfg = OpenAIConfig::with_key(&DEEPSEEK, "sk-test");
+    let ant_cfg = AnthropicConfig::new("sk-test");
+    let o_req = json!(["query", "samples", "threshold"]);
+    let a_req = json!(["query", "samples"]);
+    let (c_all, c_keep) = (closed(&["context", "query"]), closed(&["query"]));
+    let m = Mode::Unary;
+    let chat = oai.chat("gpt-4o-mini").with_strict_tools();
+    let ds = ds_cfg.chat(DEEPSEEK_V4_FLASH).with_strict_tools();
+    let resp = oai.responses("gpt-4o-mini").with_strict_tools();
+    let ant = ant_cfg.completion(CLAUDE_SONNET_4_6).with_strict_tools();
+    let (chat, ds, resp, ant) = (
+        chat.encode(req.clone(), m),
+        ds.encode(req.clone(), m),
+        resp.encode(req.clone(), m),
+        ant.encode(req, m),
     );
-    let Ok(deepseek_strict_encoded) = deepseek_strict_encoded else {
-        return;
-    };
-    let deepseek_strict = crate::test_utils::json_body(&deepseek_strict_encoded.request);
-    assert_eq!(
-        deepseek_strict.pointer("/tools/0/function/strict"),
-        Some(&json!(true))
-    );
-    assert_eq!(
-        deepseek_strict.pointer("/tools/0/function/parameters/properties/filter"),
-        None
-    );
-    assert_eq!(
-        deepseek_strict.pointer("/tools/0/function/parameters/required"),
-        Some(&json!(["query", "samples", "threshold"]))
-    );
-    assert_eq!(
-        deepseek_strict.pointer("/tools/0/function/parameters/additionalProperties"),
-        Some(&json!(false))
-    );
-    assert_eq!(deepseek_strict.pointer("/tools/1/function/strict"), None);
-    assert_eq!(
-        deepseek_strict.pointer("/tools/1/function/parameters"),
-        Some(&custom_schema)
-    );
-
-    let deepseek_plain_encoded = deepseek.encode(request(), Mode::Unary);
-    assert!(
-        deepseek_plain_encoded.is_ok(),
-        "non-strict DeepSeek request encodes"
-    );
-    let Ok(deepseek_plain_encoded) = deepseek_plain_encoded else {
-        return;
-    };
-    let deepseek_plain = crate::test_utils::json_body(&deepseek_plain_encoded.request);
-    assert_eq!(deepseek_plain.pointer("/tools/0/function/strict"), None);
-    assert!(
-        deepseek_plain
-            .pointer("/tools/0/function/parameters/properties/filter/description")
-            .and_then(Value::as_str)
-            .is_some()
-    );
-    assert_eq!(
-        deepseek_plain.pointer("/tools/0/function/parameters/required"),
-        Some(&json!(["query", "samples"]))
-    );
-
-    // OpenAI Chat: strict mode omits `filter` on `search_vector_store` before
-    // rewriting `required`, while the custom tool keeps `context` as on `main`;
-    // non-strict mode declares `filter`.
-    let openai = OpenAIConfig::new("sk-test").chat("gpt-4o-mini");
-    let openai_strict_encoded = openai
-        .clone()
-        .with_strict_tools()
-        .encode(request(), Mode::Unary);
-    assert!(
-        openai_strict_encoded.is_ok(),
-        "strict OpenAI Chat request encodes"
-    );
-    let Ok(openai_strict_encoded) = openai_strict_encoded else {
-        return;
-    };
-    let openai_strict = crate::test_utils::json_body(&openai_strict_encoded.request);
-    assert_eq!(
-        openai_strict.pointer("/tools/0/function/strict"),
-        Some(&json!(true))
-    );
-    assert_eq!(
-        openai_strict.pointer("/tools/0/function/parameters/properties/filter"),
-        None
-    );
-    assert_eq!(
-        openai_strict.pointer("/tools/0/function/parameters/required"),
-        Some(&json!(["query", "samples", "threshold"]))
-    );
-    assert_eq!(
-        openai_strict.pointer("/tools/0/function/parameters/additionalProperties"),
-        Some(&json!(false))
-    );
-    assert_eq!(
-        openai_strict.pointer("/tools/1/function/parameters/properties/context"),
-        Some(&json!({}))
-    );
-    assert_eq!(
-        openai_strict.pointer("/tools/1/function/parameters/required"),
-        Some(&json!(["context", "query"]))
-    );
-
-    let openai_plain_encoded = openai.encode(request(), Mode::Unary);
-    assert!(
-        openai_plain_encoded.is_ok(),
-        "non-strict OpenAI Chat request encodes"
-    );
-    let Ok(openai_plain_encoded) = openai_plain_encoded else {
-        return;
-    };
-    let openai_plain = crate::test_utils::json_body(&openai_plain_encoded.request);
-    assert_eq!(openai_plain.pointer("/tools/0/function/strict"), None);
-    assert!(
-        openai_plain
-            .pointer("/tools/0/function/parameters/properties/filter/description")
-            .and_then(Value::as_str)
-            .is_some()
-    );
-    assert_eq!(
-        openai_plain.pointer("/tools/0/function/parameters/required"),
-        Some(&json!(["query", "samples"]))
-    );
-
-    // OpenAI Responses: strict mode omits `filter` on `search_vector_store`,
-    // while the custom tool keeps `context` as on `main`; non-strict mode
-    // declares `filter`.
-    let responses = OpenAIConfig::new("sk-test").responses("gpt-4o-mini");
-    let responses_strict_encoded = responses
-        .clone()
-        .with_strict_tools()
-        .encode(request(), Mode::Unary);
-    assert!(
-        responses_strict_encoded.is_ok(),
-        "strict OpenAI Responses request encodes"
-    );
-    let Ok(responses_strict_encoded) = responses_strict_encoded else {
-        return;
-    };
-    let responses_strict = crate::test_utils::json_body(&responses_strict_encoded.request);
-    assert_eq!(
-        responses_strict.pointer("/tools/0/strict"),
-        Some(&json!(true))
-    );
-    assert_eq!(
-        responses_strict.pointer("/tools/0/parameters/properties/filter"),
-        None
-    );
-    assert_eq!(
-        responses_strict.pointer("/tools/0/parameters/required"),
-        Some(&json!(["query", "samples", "threshold"]))
-    );
-    assert_eq!(
-        responses_strict.pointer("/tools/0/parameters/additionalProperties"),
-        Some(&json!(false))
-    );
-    assert_eq!(
-        responses_strict.pointer("/tools/1/parameters/properties/context"),
-        Some(&json!({}))
-    );
-    assert_eq!(
-        responses_strict.pointer("/tools/1/parameters/required"),
-        Some(&json!(["context", "query"]))
-    );
-
-    let responses_plain_encoded = responses.encode(request(), Mode::Unary);
-    assert!(
-        responses_plain_encoded.is_ok(),
-        "non-strict OpenAI Responses request encodes"
-    );
-    let Ok(responses_plain_encoded) = responses_plain_encoded else {
-        return;
-    };
-    let responses_plain = crate::test_utils::json_body(&responses_plain_encoded.request);
-    assert_eq!(
-        responses_plain.pointer("/tools/0/strict"),
-        Some(&json!(false))
-    );
-    assert!(
-        responses_plain
-            .pointer("/tools/0/parameters/properties/filter/description")
-            .and_then(Value::as_str)
-            .is_some()
-    );
-    assert_eq!(
-        responses_plain.pointer("/tools/0/parameters/required"),
-        Some(&json!(["query", "samples"]))
-    );
-
-    // Anthropic: strict mode omits `filter` on `search_vector_store` and keeps
-    // optionality of `threshold`, while the custom tool keeps `context`;
-    // non-strict mode declares `filter`.
-    let anthropic = AnthropicConfig::new("sk-test").completion(CLAUDE_SONNET_4_6);
-    let anthropic_strict_encoded = anthropic
-        .clone()
-        .with_strict_tools()
-        .encode(request(), Mode::Unary);
-    assert!(
-        anthropic_strict_encoded.is_ok(),
-        "strict Anthropic request encodes"
-    );
-    let Ok(anthropic_strict_encoded) = anthropic_strict_encoded else {
-        return;
-    };
-    let anthropic_strict = crate::test_utils::json_body(&anthropic_strict_encoded.request);
-    assert_eq!(
-        anthropic_strict.pointer("/tools/0/strict"),
-        Some(&json!(true))
-    );
-    assert_eq!(
-        anthropic_strict.pointer("/tools/0/input_schema/properties/filter"),
-        None
-    );
-    assert_eq!(
-        anthropic_strict.pointer("/tools/0/input_schema/required"),
-        Some(&json!(["query", "samples"]))
-    );
-    assert_eq!(
-        anthropic_strict.pointer("/tools/0/input_schema/additionalProperties"),
-        Some(&json!(false))
-    );
-    assert_eq!(
-        anthropic_strict.pointer("/tools/1/input_schema/properties/context"),
-        Some(&json!({}))
-    );
-    assert_eq!(
-        anthropic_strict.pointer("/tools/1/input_schema/required"),
-        Some(&json!(["query"]))
-    );
-
-    let anthropic_plain_encoded = anthropic.encode(request(), Mode::Unary);
-    assert!(
-        anthropic_plain_encoded.is_ok(),
-        "non-strict Anthropic request encodes"
-    );
-    let Ok(anthropic_plain_encoded) = anthropic_plain_encoded else {
-        return;
-    };
-    let anthropic_plain = crate::test_utils::json_body(&anthropic_plain_encoded.request);
-    assert_eq!(anthropic_plain.pointer("/tools/0/strict"), None);
-    assert!(
-        anthropic_plain
-            .pointer("/tools/0/input_schema/properties/filter/description")
-            .and_then(Value::as_str)
-            .is_some()
-    );
-    assert_eq!(
-        anthropic_plain.pointer("/tools/0/input_schema/required"),
-        Some(&json!(["query", "samples"]))
-    );
+    let (p, f) = ("parameters", "/function");
+    for (name, res, sub, key, vreq, strict, cexp) in [
+        ("openai_chat", chat, f, p, &o_req, true, &c_all),
+        ("deepseek_chat", ds, f, p, &o_req, false, &c_raw),
+        ("openai_responses", resp, "", p, &o_req, true, &c_all),
+        ("anthropic", ant, "", "input_schema", &a_req, true, &c_keep),
+    ] {
+        let body = crate::test_utils::json_body(&res.expect(name).request);
+        let v = body.pointer(&format!("/tools/0{sub}")).expect(name);
+        let c = body.pointer(&format!("/tools/1{sub}")).expect(name);
+        assert_eq!(
+            (
+                v.get("strict"),
+                v.pointer(&format!("/{key}/properties/filter")),
+                v.pointer(&format!("/{key}/required")),
+                v.pointer(&format!("/{key}/additionalProperties")),
+            ),
+            (Some(&json!(true)), None, Some(vreq), Some(&json!(false))),
+            "{name}"
+        );
+        assert_eq!(
+            (c.get("strict"), c.get(key)),
+            (strict.then_some(Value::Bool(true)).as_ref(), Some(cexp)),
+            "{name}"
+        );
+    }
 }
