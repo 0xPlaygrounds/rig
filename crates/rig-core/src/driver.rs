@@ -520,8 +520,9 @@ struct Reading<F, M, D: Decoder<Op, F>, Op: Operation> {
     span: tracing::Span,
     mode: Mode,
     idle: Option<Duration>,
-    /// Started by the first wait on the opening and restarted only by a
-    /// frame, so opening the reply and its first frame share one wait.
+    /// Started by the first poll of the opening and restarted only by a
+    /// frame, so opening the reply, building its decoder and its first frame
+    /// share one wait.
     last_frame: Option<web_time::Instant>,
     /// The wait for the idle timeout while no frame is in hand.
     stall: Option<WasmBoxedFuture<'static, ()>>,
@@ -551,6 +552,7 @@ where
                     return Poll::Ready(None);
                 }
                 Phase::Opening(opening, _) => {
+                    self.last_frame.get_or_insert_with(web_time::Instant::now);
                     let polled = {
                         let _sending = (self.mode == Mode::Unary).then(|| self.span.enter());
                         Pin::new(opening).poll(cx)

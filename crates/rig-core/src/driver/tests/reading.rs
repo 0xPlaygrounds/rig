@@ -6,10 +6,11 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::StreamExt;
 
-use super::{Echo, EchoDecoder, EchoDocument, Frame, LateOpening, prompt};
+use super::{Echo, EchoDecoder, EchoDocument, Frame, LateOpening, Paced, prompt};
 use crate::completion::CompletionRequest;
 use crate::driver::{Exchange, Model, Opened, Opening, Transport};
 use crate::error::{EncodeError, ProviderError};
@@ -56,11 +57,13 @@ impl Log {
 }
 
 /// The fake wire, logging its clones and each decoder it builds with the
-/// request id recorded on the span it was built under by then.
+/// request id recorded on the span it was built under by then. It takes
+/// `decoding` to build a decoder.
 struct Watched {
     echo: Echo,
     log: Log,
     capture: TraceCapture,
+    decoding: Duration,
 }
 
 impl Clone for Watched {
@@ -70,6 +73,7 @@ impl Clone for Watched {
             echo: self.echo.clone(),
             log: self.log.clone(),
             capture: self.capture.clone(),
+            decoding: self.decoding,
         }
     }
 }
@@ -98,6 +102,7 @@ impl Wire for Watched {
             .find(|span| Some(span.id) == current)
             .and_then(|span| span.text(crate::telemetry::PROVIDER_REQUEST_ID_FIELD));
         self.log.push(format!("Decoder {request_id:?}"));
+        std::thread::sleep(self.decoding);
         WatchedDecoder(self.log.clone())
     }
 }
@@ -218,6 +223,7 @@ fn watched(
         echo,
         log: log.clone(),
         capture: capture.clone(),
+        decoding: Duration::ZERO,
     };
     let transport = Logged {
         frames,
@@ -254,6 +260,33 @@ async fn an_unpolled_stream_times_its_opening_from_its_first_poll() {
     assert!(
         matches!(first, Some(Ok(_))),
         "the first frame comes within the timeout from the first poll: {first:?}"
+    );
+}
+
+/// The idle clock starts before the opening is first polled, so time the
+/// opening and the decoder's construction take counts: a reply that opens at
+/// once but whose decoder takes longer than the timeout stalls on a first
+/// frame that is not yet in hand.
+#[tokio::test]
+async fn building_the_decoder_counts_against_the_idle_timeout() {
+    let idle = Duration::from_millis(200);
+    let (model, log, _) = watched(Echo::streaming(), Vec::new(), true);
+    let paced = Paced {
+        frames: vec![DELTA],
+        gap: idle / 4,
+    };
+    let wire = Watched {
+        decoding: idle * 5 / 4,
+        ..model.wire.clone()
+    };
+    let mut stream = Model::new(wire, paced)
+        .with_idle_timeout(Some(idle))
+        .stream(prompt())
+        .expect("the stream opens");
+    let first = stream.next().await;
+    assert!(
+        matches!(first, Some(Err(ProviderError::Stalled(after))) if after == idle),
+        "a slow decoder spends the first frame's wait: {first:?} {log:?}"
     );
 }
 

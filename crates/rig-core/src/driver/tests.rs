@@ -468,7 +468,7 @@ struct Paced {
     gap: std::time::Duration,
 }
 
-impl Transport<Echo> for Paced {
+impl<W: Wire<Payload = Encoded, Frame = WireFrame>> Transport<W> for Paced {
     fn send(&self, _payload: Encoded, _exchange: super::Exchange) -> super::Opening<WireFrame> {
         let gap = self.gap;
         let frames = futures::stream::iter(self.frames.clone())
