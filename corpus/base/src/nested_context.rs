@@ -19,14 +19,13 @@ use rig_harness::rig_core::effect::Answered;
 use rig_harness::rig_core::message::ToolResultContent;
 use rig_harness::rig_core::tool::ToolOutput;
 use rig_harness::rig_memory::summary_in;
-use rig_tools::fs::read_prefix;
 use rig_tools::workspace::{Local, Workspace};
 
 #[cfg(test)]
 mod tests;
 
 /// The most bytes of one instruction file given.
-const MAX_FILE_BYTES: usize = 32 * 1024;
+const MAX_FILE_BYTES: u64 = 32 * 1024;
 
 /// Adds nested instruction files to the results of the calls working
 /// under them.
@@ -129,10 +128,10 @@ fn nested_files(root: &Path, place: &Path) -> Vec<(String, String, String)> {
         if !file.is_file() {
             continue;
         }
-        let Ok(contents) = read_prefix(&file, MAX_FILE_BYTES) else {
+        let Ok(contents) = Local.read(&file, MAX_FILE_BYTES) else {
             continue;
         };
-        let text = contents.text.trim().to_owned();
+        let text = contents.text().trim().to_owned();
         let (Ok(key), Ok(dir)) = (file.strip_prefix(&root), at.strip_prefix(&root)) else {
             continue;
         };

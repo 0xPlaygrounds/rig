@@ -1,7 +1,7 @@
-//! File helpers the tools share: an atomic write, capped text reads, JSON
-//! files, and the [`FileChange`] a tool that writes publishes. The reads and
-//! the path rules here are this machine's ([`Local`]); a tool reads through
-//! its [`Workspace`].
+//! File helpers the tools share: an atomic write, JSON files, and the
+//! [`FileChange`] a tool that writes publishes. The path rules here are this
+//! machine's ([`Local`](crate::workspace::Local)); a tool reads through its
+//! [`Workspace`].
 
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
@@ -13,51 +13,7 @@ use rig_core::tool::{FileChange, FileState, Hunk, HunkLine, Lines, ToolExecution
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::workspace::{Contents, Listed, Listing, Local, Stat, Workspace, not_a_file, read_only};
-
-/// The start of a file read by [`read_prefix`].
-pub struct Prefix {
-    /// At most the asked number of bytes, as text, without a byte-order
-    /// mark.
-    pub text: String,
-    /// The file's size, more than `text` holds when it was cut.
-    pub size: u64,
-}
-
-impl Prefix {
-    /// Whether the file is longer than [`text`](Self::text).
-    pub fn cut(&self) -> bool {
-        self.size > self.text.len() as u64
-    }
-
-    /// `contents`, read with a limit of `cap` bytes, as text without a
-    /// byte-order mark. A character cut at the end is dropped; bad bytes
-    /// inside are replaced.
-    pub fn of(contents: Contents, cap: usize) -> Self {
-        let Contents { bytes, size } = contents;
-        let mut text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(error) => {
-                let valid = error.utf8_error().valid_up_to();
-                let mut bytes = error.into_bytes();
-                if size > cap as u64 && bytes.len().saturating_sub(valid) < 4 {
-                    bytes.truncate(valid);
-                }
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-        };
-        if let Some(rest) = text.strip_prefix('\u{feff}') {
-            text = rest.to_owned();
-        }
-        Self { text, size }
-    }
-}
-
-/// Reads at most `cap` bytes of the regular file at `path` on this machine
-/// as a [`Prefix`].
-pub fn read_prefix(path: &Path, cap: usize) -> io::Result<Prefix> {
-    Ok(Prefix::of(Local.read(path, cap as u64)?, cap))
-}
+use crate::workspace::{Contents, Listed, Listing, Stat, Workspace, not_a_file, read_only};
 
 /// Replaces the file at `path` with `contents` in one step, creating its
 /// directory: a temporary file beside it is written, synced and renamed
