@@ -20,7 +20,10 @@ use futures::StreamExt;
 use crate::lock;
 use crate::{
     completion::UnsupportedOption,
-    effect::{Answered, EffectId, EffectKind, HandlerDescriptor, HandlerKey},
+    effect::{
+        Answered, EffectFamily, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor,
+        HandlerKey, Served,
+    },
     error::{ErrorKind, ErrorReport},
     streaming::{Relayed, StreamEvents},
     tool::Touches,
@@ -114,6 +117,14 @@ pub trait Serve: WasmCompatSend + WasmCompatSync {
         let _ = kind;
         Vec::new()
     }
+
+    /// Whether this handler compares each request with the one it expects
+    /// and refuses a different one itself, as a replayer does. A dispatcher
+    /// then sends it a custom effect of any kind, rather than refusing one
+    /// its descriptor does not advertise. `false` by default.
+    fn checks_requests(&self) -> bool {
+        false
+    }
 }
 
 /// Object-safe handler interface implemented for every [`Serve`].
@@ -184,6 +195,10 @@ impl<H: Serve + ?Sized> Serve for Arc<H> {
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
         (**self).check(kind)
     }
+
+    fn checks_requests(&self) -> bool {
+        (**self).checks_requests()
+    }
 }
 
 /// One handler serving a dispatch, counted in the dispatch's handlers that
@@ -216,6 +231,20 @@ pub struct ErasedHandler {
     inner: ErasedInner,
     /// The handler's [key](Serve::key), read once.
     key: HandlerKey,
+    /// The custom kinds it is sent, read once.
+    custom: CustomKinds,
+}
+
+/// The custom effects an erased handler is sent, read once when it is
+/// erased so that a dispatcher does not call the handler's code to decide.
+#[derive(Clone, Debug)]
+enum CustomKinds {
+    /// Any: the handler [checks requests](Serve::checks_requests) itself.
+    Any,
+    /// The one its descriptor advertises.
+    Only(Arc<str>),
+    /// None: its descriptor advertises a built-in family.
+    None,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -224,11 +253,56 @@ type ErasedInner = Arc<dyn Handler + Send + Sync>;
 type ErasedInner = Arc<dyn Handler>;
 
 impl ErasedHandler {
-    /// Erase `handler`.
-    pub fn new(handler: impl Serve + 'static) -> Self {
+    /// Erase `handler`. Its descriptor is read here, once, unless its
+    /// family is a built-in one, it [checks requests](Serve::checks_requests),
+    /// or it is an erased handler already, shared or not.
+    pub fn new<H: Serve + 'static>(handler: H) -> Self {
+        let any: &dyn std::any::Any = &handler;
+        let erased = (any.downcast_ref::<Self>())
+            .or_else(|| any.downcast_ref::<Arc<Self>>().map(|shared| &**shared));
+        let built_in =
+            <H::Family as Served>::SERVED.is_some_and(|family| family != EffectFamily::Custom);
+        let (key, custom) = if let Some(erased) = erased {
+            (erased.key.clone(), erased.custom.clone())
+        } else if handler.checks_requests() {
+            (handler.key(), CustomKinds::Any)
+        } else if built_in {
+            (handler.key(), CustomKinds::None)
+        } else {
+            let descriptor = handler.descriptor();
+            let custom = match descriptor.family {
+                FamilyDescriptor::Custom { kind } => CustomKinds::Only(kind.into()),
+                _ => CustomKinds::None,
+            };
+            (descriptor.key, custom)
+        };
         Self {
-            key: handler.key(),
             inner: Arc::new(handler),
+            key,
+            custom,
+        }
+    }
+
+    /// `wrapper` around this handler: its key and custom kinds are this
+    /// handler's, so its descriptor is not read again.
+    fn wrapped(&self, wrapper: impl Serve + 'static) -> Self {
+        Self {
+            inner: Arc::new(wrapper),
+            key: self.key.clone(),
+            custom: self.custom.clone(),
+        }
+    }
+
+    /// Whether this handler is sent a custom effect of `kind`: when its
+    /// descriptor advertises that kind, or when it
+    /// [checks requests](Serve::checks_requests) itself. A dispatcher
+    /// refuses any other custom effect as
+    /// [`ErrorKind::HandlerUnavailable`] without running the handler.
+    pub fn serves_custom(&self, kind: &str) -> bool {
+        match &self.custom {
+            CustomKinds::Any => true,
+            CustomKinds::Only(served) => **served == *kind,
+            CustomKinds::None => false,
         }
     }
 
@@ -265,7 +339,7 @@ impl ErasedHandler {
     /// every dispatch before this handler does and every answer after.
     /// `handler.layered(a).layered(b)` calls `b.before` first and `a.after` first.
     pub fn layered(self, intercept: impl super::Intercept) -> Self {
-        Self::new(super::Layer::new(self, intercept))
+        self.wrapped(super::Layer::new(self.clone(), intercept))
     }
 
     /// Rewrite this handler's completion streams: every item of each reply
@@ -290,7 +364,7 @@ impl ErasedHandler {
         M: Fn(Arc<crate::tool::PublishedContext>) -> F + WasmCompatSend + WasmCompatSync + 'static,
         F: FnMut(Relayed) -> Vec<Relayed> + WasmCompatSend + 'static,
     {
-        Self::new(super::map::MapStream::new(self, name.into(), make))
+        self.wrapped(super::map::MapStream::new(self.clone(), name.into(), make))
     }
 
     /// What the erased handler is.
@@ -377,6 +451,10 @@ impl Serve for ErasedHandler {
 
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
         self.inner.check(kind)
+    }
+
+    fn checks_requests(&self) -> bool {
+        matches!(self.custom, CustomKinds::Any)
     }
 }
 

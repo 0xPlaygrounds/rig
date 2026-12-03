@@ -506,16 +506,19 @@ impl Serve for CheapKey {
     }
 }
 
-/// Sharing and erasing a handler, again and again, keeps its cheap key:
-/// no descriptor is built to learn it.
+/// Sharing and erasing a handler, again and again, keeps its cheap key and
+/// the custom kind its first erasure read: one descriptor is built, for the
+/// kind, and none to learn the key.
 #[test]
 fn sharing_and_erasing_keep_a_cheap_key() {
     let handler = Arc::new(CheapKey::default());
     let erased = ErasedHandler::new(Arc::clone(&handler));
     let again = ErasedHandler::new(Arc::new(erased.clone()));
+    let layered = ErasedHandler::new(again.clone()).map_stream("same", |_| |item| vec![item]);
     assert_eq!(Serve::key(&erased), HandlerKey::from("cheap"));
     assert_eq!(again.key(), &HandlerKey::from("cheap"));
-    assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(layered.serves_custom("test") && !layered.serves_custom("other"));
+    assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// An embedding model of unknown width is described without one, not as

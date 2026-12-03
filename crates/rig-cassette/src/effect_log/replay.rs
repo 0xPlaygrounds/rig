@@ -624,6 +624,11 @@ impl Serve for EffectLogReplayer {
         self.descriptor.clone()
     }
 
+    /// A request unlike the record is a divergence it reports itself.
+    fn checks_requests(&self) -> bool {
+        true
+    }
+
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
         let next = {
             let mut records = crate::lock(&self.records);

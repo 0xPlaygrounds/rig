@@ -237,19 +237,15 @@ fn a_key_read_from_a_log_is_checked_for_its_family_and_kind_at_bind() {
     );
 }
 
-/// Answers any custom effect, advertising `test:other`, and counts its calls.
-struct Others(Arc<std::sync::atomic::AtomicUsize>);
+/// Answers any effect with a custom answer, advertising its family, and
+/// counts its calls.
+struct Others(Arc<std::sync::atomic::AtomicUsize>, FamilyDescriptor);
 
 impl Serve for Others {
     type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
-        descriptor(
-            "notes",
-            FamilyDescriptor::Custom {
-                kind: "test:other".into(),
-            },
-        )
+        descriptor("notes", self.1.clone())
     }
 
     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
@@ -270,12 +266,15 @@ async fn custom_kind_is_checked_at_dispatch_lookup() {
     let handlers = Handlers::default();
     let calls = Arc::new(AtomicUsize::new(0));
     let key = HandlerKey::from("notes");
+    let other = FamilyDescriptor::Custom {
+        kind: "test:other".into(),
+    };
     handlers.register("notes", Notes).expect("a fresh key");
     let bound = handlers.handle::<Note>(&key).expect("serves test:note");
     let early = bound.dispatch(Note);
 
     handlers
-        .register("notes", Others(calls.clone()))
+        .register("notes", Others(calls.clone(), other.clone()))
         .expect("the same family");
     assert!(
         unavailable(early.await),
@@ -293,11 +292,28 @@ async fn custom_kind_is_checked_at_dispatch_lookup() {
 
     assert!(handlers.deregister(&key));
     handlers
-        .register("notes", Others(calls.clone()))
+        .register("notes", Others(calls.clone(), other))
         .expect("a free key again");
     assert!(
         unavailable(bound.dispatch(Note).await),
         "after re-registering"
     );
+
+    assert!(handlers.deregister(&key));
+    handlers
+        .register(
+            "notes",
+            Others(calls.clone(), FamilyDescriptor::Retrieve {}),
+        )
+        .expect("a free key again");
+    assert!(
+        unavailable(bound.dispatch(Note).await),
+        "a handler of no custom kind"
+    );
+    let raw = handlers.dispatch(&key, note(serde_json::Value::Null));
+    assert!(matches!(
+        raw.await,
+        Err(report) if report.kind == ErrorKind::HandlerUnavailable
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
