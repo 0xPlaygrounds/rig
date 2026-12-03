@@ -525,8 +525,8 @@ where
 
         // Answers are collected in call order and nothing is committed until
         // the whole batch settles. After the first termination or fail-closed
-        // error no new tool starts, started ones are drained, and the lowest
-        // call-index error wins.
+        // error no new tool starts and started ones are drained. An `answer_all`
+        // refusal returns first, else the lowest call-index error wins.
         let mut collected: Vec<Option<(ToolAnswer, Option<ToolCall>)>> =
             (0..call_count).map(|_| None).collect();
         let mut first_error: Option<(usize, ErrorReport)> = None;
@@ -1456,8 +1456,8 @@ mod tests;
 /// blocking and streaming drivers: `on_dispatch` before (patch the arguments,
 /// skip with a reason, or stop), the catalog's handler, `on_outcome` after
 /// (replace what the run sees, or stop). A hook's skip becomes
-/// [`ToolResult::skipped`], and a stop or a call no handler serves ends the run
-/// with its report; every other failure is the tool result the model sees.
+/// [`ToolResult::skipped`]. A stop, a call no handler serves, or a replay
+/// divergence ends the run with its report; other failures are tool results.
 /// Records `gen_ai.tool.*` on the current span.
 pub(crate) async fn run_single_tool(
     runner: &AgentRunner,
