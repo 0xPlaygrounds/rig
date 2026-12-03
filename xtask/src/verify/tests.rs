@@ -254,6 +254,45 @@ fn full_covers_workspace_and_example_targets() {
     }
 }
 
+/// In full, every library's doctests run in exactly one `cargo test --doc`
+/// step: the stores' in the services job, rig-derive's with its other tests,
+/// the facade's in both, split by store feature.
+#[test]
+fn full_runs_every_library_doctest_once() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let metadata = output(
+        root,
+        "cargo",
+        &["metadata", "--locked", "--no-deps", "--format-version", "1"],
+    )
+    .unwrap();
+    let graph = graph::Graph::from_metadata(&serde_json::from_str(&metadata).unwrap()).unwrap();
+    let all = checks::all();
+    let resolved = resolve(root, &graph, &all, &plan::full(&all), |_| true).unwrap();
+    let mut runs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let steps = resolved
+        .iter()
+        .flat_map(|c| c.steps.iter().map(|s| (&c.id, s)));
+    for (id, step) in steps.filter(|(_, s)| s.args.contains(&"--doc".into())) {
+        for w in step.args.windows(2).filter(|w| w[0] == "-p") {
+            runs.entry(w[1].as_str()).or_default().push(checks::job(id));
+        }
+    }
+    let libs = graph.packages.iter().filter(|p| p.lib);
+    for package in libs.filter(|p| p.name != "rig-service-tests") {
+        let name = package.name.as_str();
+        let jobs = runs.get(name).cloned().unwrap_or_default();
+        let facade = usize::from(name == "rig");
+        assert_eq!(jobs.len(), 1 + facade, "{name}: {jobs:?}");
+        let services = plan::STORES.contains(&name) || facade == 1;
+        assert_eq!(
+            jobs.last() == Some(&"services"),
+            services,
+            "{name}: {jobs:?}"
+        );
+    }
+}
+
 struct Repo(std::path::PathBuf);
 impl Repo {
     fn new() -> Self {

@@ -85,6 +85,27 @@ fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
     assert_eq!(plan.get("guard-facade-features"), Some(&Scope::Full));
 }
 
+/// A core change's doctests build what the test run builds, so its cache
+/// covers them; the store-gated doctests run in the services job.
+#[test]
+fn a_core_change_leaves_the_store_doctests_to_the_services_job() {
+    let plan = planned(&["crates/rig-core/src/lib.rs"]);
+    let graph = &checkout().0;
+    let tests = packages(&plan, "tests");
+    for (name, features) in packages(&plan, "doctests") {
+        assert!(!STORES.contains(&name.as_str()), "{name}");
+        let compiled = graph.resolve(graph.index(name).unwrap(), features, true);
+        assert!(!compiled.keys().any(|&q| STORES.contains(&graph.name(q))));
+        assert_eq!(tests.get(name), Some(features), "{name}");
+    }
+    let stores = packages(&plan, "store-doctests");
+    assert!(stores.contains_key("rig-lancedb"), "{stores:?}");
+    let Some(Features::Default(facade)) = stores.get("rig") else {
+        panic!("{stores:?}");
+    };
+    assert!(facade.contains("lancedb") && !facade.contains("bedrock"));
+}
+
 #[test]
 fn a_shared_input_or_a_path_in_no_package_runs_everything() {
     let full = full(&checks::all());

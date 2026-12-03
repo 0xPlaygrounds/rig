@@ -37,7 +37,14 @@ pub(crate) enum Scope {
 pub(crate) type Plan = BTreeMap<String, Scope>;
 
 /// The checks whose commands take a package scope.
-pub(crate) const SCOPED: [&str; 5] = ["tests", "doctests", "docs", "clippy", "service-tests"];
+pub(crate) const SCOPED: [&str; 6] = [
+    "tests",
+    "doctests",
+    "store-doctests",
+    "docs",
+    "clippy",
+    "service-tests",
+];
 
 /// Packages the main test run leaves to their own checks: the Docker suites
 /// (`service-tests`), the trybuild and proc-macro tests (`derive`), the
@@ -351,7 +358,26 @@ pub(crate) fn scoped(
                             && *features != Features::Default(BTreeSet::new()))
                 }
                 "tests" => return main_run(graph, name, features).map(|f| (name.clone(), f)),
-                "doctests" | "docs" => lib(name) && name.as_str() != "rig-service-tests",
+                // The test run's graph, which the cache it saves covers. The
+                // stores' doctests run in `store-doctests`, rig-derive's in
+                // `derive`.
+                "doctests" => {
+                    let p = graph.index(name)?;
+                    let own = OWN_CHECK.contains(&name.as_str()) || STORES.contains(&name.as_str());
+                    return (lib(name) && !own)
+                        .then(|| (name.clone(), split_stores(graph, p, features).0));
+                }
+                // Beside the service suites, which compile the stores: their
+                // doctests, and the facade's under its store features.
+                "store-doctests" => {
+                    if STORES.contains(&name.as_str()) {
+                        return lib(name).then(|| (name.clone(), features.clone()));
+                    }
+                    let p = graph.index(name).filter(|_| name.as_str() == "rig")?;
+                    let stores = split_stores(graph, p, features).1;
+                    return (!stores.is_empty()).then(|| (name.clone(), Features::Default(stores)));
+                }
+                "docs" => lib(name) && name.as_str() != "rig-service-tests",
                 _ => true,
             };
             keep.then(|| (name.clone(), features.clone()))
@@ -369,6 +395,12 @@ fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> 
     if OWN_CHECK.contains(&name) || STORES.contains(&name) || package.untested_example {
         return None;
     }
+    Some(split_stores(graph, p, features).0)
+}
+
+/// Package `p`'s `features`, without the features that bring in a store,
+/// and those store features.
+fn split_stores(graph: &Graph, p: usize, features: &Features) -> (Features, BTreeSet<String>) {
     let store = |f: &str| {
         graph
             .resolve(p, &Features::Default(BTreeSet::from([f.to_owned()])), true)
@@ -376,18 +408,23 @@ fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> 
             .any(|&q| STORES.contains(&graph.name(q)))
     };
     let requested: Vec<&str> = match features {
-        Features::All => package.feature_names().collect(),
+        Features::All => graph
+            .packages
+            .get(p)
+            .into_iter()
+            .flat_map(|package| package.feature_names())
+            .collect(),
         Features::Default(extra) => extra.iter().map(String::as_str).collect(),
     };
-    let kept: BTreeSet<String> = requested
+    let (stores, kept): (BTreeSet<String>, BTreeSet<String>) = requested
         .iter()
-        .filter(|f| !store(f))
         .map(|f| (*f).to_owned())
-        .collect();
-    match features {
-        Features::All if kept.len() == requested.len() => Some(Features::All),
-        _ => Some(Features::Default(kept)),
-    }
+        .partition(|f| store(f));
+    let kept = match features {
+        Features::All if stores.is_empty() => Features::All,
+        _ => Features::Default(kept),
+    };
+    (kept, stores)
 }
 
 /// `--features` arguments selecting `features` of each package.

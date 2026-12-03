@@ -116,6 +116,10 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   tests in the `stable / services` job, with that store's suite of
   `rig-service-tests` when it has one (surrealdb, milvus, helixdb, s3vectors
   and fastembed have none), and the facade's default tests in `tests`.
+- `doctests` builds the graph `tests` builds, so the cache `stable / test`
+  saves covers it: no store, no store feature, nor rig-derive, whose
+  doctests run in `derive`. The stores' doctests, and the facade's under its
+  store features, run in `store-doctests` in the `stable / services` job.
 - A package whose sources name a path outside it (`"../rig-cassette/fixtures"`
   from its manifest directory, or an `include_str!`) reads it: a change there
   runs that package's own tests with all features.
