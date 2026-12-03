@@ -75,6 +75,7 @@ pub mod test_utils;
 pub mod tool;
 pub mod transcription;
 pub mod vector_store;
+pub mod video_generation;
 pub use rig_http::wasm_compat;
 pub mod wire;
 pub use rig_http::ws_client;

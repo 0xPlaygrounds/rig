@@ -79,6 +79,9 @@ OpenTelemetry GenAI conventions. `rig-core` and `rig-agent` build for browser
 WASM. See [`examples/`](examples), the [guides](https://rig.rs/docs) and the
 [API reference](https://docs.rs/rig).
 
+The [video generation example](examples/domestic_video_generation/README.md)
+shows how to submit and query Ark, Jimeng, Kling, and Wan jobs with `VideoClient`.
+
 ## Crates
 
 The `rig` crate re-exports `rig-core`. Its default features add `rig-agent`,

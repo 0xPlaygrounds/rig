@@ -12,6 +12,8 @@
 //! ```
 
 pub(crate) mod anthropic;
+pub(crate) mod ark;
+pub(crate) mod bailian;
 mod cached_content;
 pub mod chatgpt_models;
 pub(crate) mod cohere;

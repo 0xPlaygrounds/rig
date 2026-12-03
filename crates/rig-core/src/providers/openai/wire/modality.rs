@@ -350,7 +350,7 @@ pub(crate) fn json_post(
     provider: &OpenAIConfig,
     path: &str,
     deployment: Option<&str>,
-    body: &serde_json::Value,
+    body: &impl serde::Serialize,
 ) -> Result<Encoded, EncodeError> {
     json_post_to(provider, provider.uri(path, deployment), body)
 }
@@ -360,7 +360,7 @@ pub(crate) fn json_post(
 fn json_post_to(
     provider: &OpenAIConfig,
     uri: String,
-    body: &serde_json::Value,
+    body: &impl serde::Serialize,
 ) -> Result<Encoded, EncodeError> {
     let bytes = serde_json::to_vec(body)?;
     let builder = http::Request::post(uri).header("Content-Type", "application/json");

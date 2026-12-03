@@ -172,6 +172,8 @@ pub const ANTHROPIC: Dialect = Dialect {
 /// Registered Messages-format dialects in declaration order.
 const ALL: &[&Dialect] = &[
     &ANTHROPIC,
+    &ARK,
+    &BAILIAN,
     &ZAI,
     &MINIMAX,
     &MOONSHOT,
@@ -234,6 +236,22 @@ impl Dialect {
         }
     }
 }
+
+/// Volcengine Ark's Anthropic-compatible endpoint.
+pub const ARK: Dialect = compatible(
+    crate::providers::ark::PROVIDER_NAME,
+    crate::providers::ark::ANTHROPIC_BASE_URL,
+    "ARK_API_KEY",
+    Some("ARK_ANTHROPIC_BASE_URL"),
+);
+
+/// Alibaba Cloud Model Studio's Anthropic-compatible endpoint.
+pub const BAILIAN: Dialect = compatible(
+    crate::providers::bailian::PROVIDER_NAME,
+    crate::providers::bailian::ANTHROPIC_BASE_URL,
+    "DASHSCOPE_API_KEY",
+    Some("DASHSCOPE_ANTHROPIC_BASE_URL"),
+);
 
 /// Z.AI's Anthropic-format endpoint.
 pub const ZAI: Dialect = compatible(

@@ -73,6 +73,26 @@ pub const AZURE: Dialect = Dialect {
     ..Dialect::gateway(crate::providers::azure::PROVIDER_NAME, "", "AZURE_API_KEY")
 };
 
+/// Volcengine Ark's OpenAI-compatible endpoint.
+pub const ARK: Dialect = Dialect {
+    base_url_env: Some("ARK_OPENAI_BASE_URL"),
+    ..Dialect::gateway(
+        crate::providers::ark::PROVIDER_NAME,
+        crate::providers::ark::OPENAI_BASE_URL,
+        "ARK_API_KEY",
+    )
+};
+
+/// Alibaba Cloud Model Studio's OpenAI-compatible endpoint.
+pub const BAILIAN: Dialect = Dialect {
+    base_url_env: Some("DASHSCOPE_OPENAI_BASE_URL"),
+    ..Dialect::gateway(
+        crate::providers::bailian::PROVIDER_NAME,
+        crate::providers::bailian::OPENAI_BASE_URL,
+        "DASHSCOPE_API_KEY",
+    )
+};
+
 /// DeepSeek.
 pub const DEEPSEEK: Dialect = Dialect {
     quirks: Quirks {
