@@ -91,8 +91,8 @@ fn secrets_straddling_truncation_cutoffs_are_scrubbed_before_cutting() {
     let act = call("shell", &args, &outcome).activity(&redactor);
     assert!(
         matches!(
-            &act.content,
-            Content::Action { parameter, .. }
+            &act,
+            Activity::Action { parameter, .. }
                 if !parameter.contains("lin_api_") && parameter.contains("[REDACTED]")
         ),
         "{act:?}"
@@ -104,8 +104,8 @@ fn secrets_straddling_truncation_cutoffs_are_scrubbed_before_cutting() {
     let act = call("shell", r#"{"command":"x"}"#, &fail).activity(&redactor);
     assert!(
         matches!(
-            &act.content,
-            Content::Action { result: Some(res), .. }
+            &act,
+            Activity::Action { result: Some(res), .. }
                 if !res.contains("TOKEN_VALUE") && res.contains("[REDACTED]")
         ),
         "{act:?}"
@@ -122,11 +122,30 @@ fn secrets_straddling_truncation_cutoffs_are_scrubbed_before_cutting() {
     for activity in activities {
         assert!(
             matches!(
-                &activity.content,
-                Content::Thought(body)
+                &activity,
+                Activity::Note(body) | Activity::Passing(body)
                     if !body.contains("lin_api_") && body.contains("[REDACTED]")
             ),
             "{activity:?}"
         );
     }
+}
+
+#[test]
+fn only_passing_thoughts_and_actions_are_ephemeral() {
+    let action = Activity::Action {
+        action: "Ran".into(),
+        parameter: "cargo test".into(),
+        result: None,
+    };
+    let question = Activity::Elicitation {
+        body: "which?".into(),
+        options: vec!["a".into()],
+    };
+    assert!(Activity::Passing("thinking".into()).ephemeral());
+    assert!(action.ephemeral());
+    assert!(!Activity::Note("note".into()).ephemeral());
+    assert!(!question.ephemeral());
+    assert!(!Activity::Response("done".into()).ephemeral());
+    assert!(!Activity::Error("failed".into()).ephemeral());
 }

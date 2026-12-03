@@ -16,7 +16,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::SessionLink;
-use crate::activity::{Activity, Content, Redactor, head};
+use crate::activity::{Activity, Redactor, head};
 use crate::api::{Api, ApiError, Credentials, Seen, Session, authorization};
 use crate::webhook::{Listener, Prompted};
 
@@ -163,7 +163,7 @@ pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
     let mut keep = vec![true; queue.len()];
     for (at, job) in queue.iter().enumerate().rev() {
         match job {
-            Job::Activity(activity) if activity.ephemeral => {
+            Job::Activity(activity) if activity.ephemeral() => {
                 if replaced && let Some(keep) = keep.get_mut(at) {
                     *keep = false;
                 }
@@ -264,7 +264,7 @@ pub(crate) async fn run(
     }
     sender.pacer.pace().await;
     sender
-        .send(Job::Activity(Activity::note(WORKING.to_owned())))
+        .send(Job::Activity(Activity::Note(WORKING.to_owned())))
         .await;
     if let Some(listener) = listener {
         sender.prompts = Some((listener, prompts));
@@ -552,7 +552,7 @@ impl Connected {
 
     /// The heartbeat: still working, and the last tool call if any.
     fn heartbeat(&self) -> Activity {
-        Activity::passing(match &self.last_action {
+        Activity::Passing(match &self.last_action {
             Some(action) => format!("{STILL_WORKING} Last: {action}"),
             None => STILL_WORKING.to_owned(),
         })
@@ -608,10 +608,10 @@ impl Connected {
             }
         }
         if let Job::Activity(activity) = &job {
-            self.ended = activity.content.ends();
-            if let Content::Action {
+            self.ended = activity.ends();
+            if let Activity::Action {
                 action, parameter, ..
-            } = &activity.content
+            } = activity
             {
                 self.last_action = Some(head(&format!("{action} {parameter}"), 200));
             }
