@@ -338,16 +338,18 @@ mod plugin {
         pid: ProviderId,
         item: Listed,
     ) -> ModelSpec {
-        let reasoning = enrich_reasoning(vendor, &item.id, item.reasoning);
-        let mut spec = ModelSpec::new(pid, item.id)
+        let Listed {
+            id,
+            name,
+            context_window,
+            reasoning,
+        } = item;
+        let reasoning = enrich_reasoning(vendor, &id, reasoning);
+        let mut spec = ModelSpec::new(pid, id)
             .with_tools(true)
             .with_reasoning(reasoning);
-        if let Some(name) = item.name {
-            spec = spec.with_display_name(name);
-        }
-        if let Some(tokens) = item.context_window {
-            spec = spec.with_context_window(tokens);
-        }
+        spec.display_name = name.unwrap_or(spec.display_name);
+        spec.context_window = context_window;
         enrich_limits(catalog, vendor, spec)
     }
 
