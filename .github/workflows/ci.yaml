@@ -81,6 +81,8 @@ jobs:
           else
             cargo xtask verify --plan --full | tee "$RUNNER_TEMP/plan.txt"
           fi
+          # A missing or unexpected shard list fails here, not as a partial matrix.
+          grep -qxE 'shards=\[("1/1"|"1/2","2/2")\]' "$RUNNER_TEMP/plan.txt"
           grep -E '^(plan|jobs|shards)=' "$RUNNER_TEMP/plan.txt" >> "$GITHUB_OUTPUT"
 
   # CHANGELOG.md, crates/*/CHANGELOG.md, MIGRATING.md and docs/migrations/ are
@@ -128,8 +130,9 @@ jobs:
   # but the Docker suites and the two packages with their own checks. No
   # provider keys anywhere in CI: cassettes replay with a dummy key and live
   # tests are `#[ignore]`. A run over the facade or rig-cassette splits into
-  # two nextest hash partitions, each building the same scope; `required`
-  # sees the matrix as one result, which fails when either shard does.
+  # two nextest hash partitions, each building the same scope; xtask fails a
+  # leg whose shard the plan does not list. `required` sees the matrix as one
+  # result, which fails when either shard does.
   test:
     name: stable / test ${{ matrix.shard }}
     needs: plan
@@ -258,7 +261,7 @@ jobs:
         with:
           protoc: "true"
           alsa: "true"
-      # The all-features entry `stable / test` saves.
+      # The all-features entry the first `stable / test` shard saves.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           shared-key: all-features

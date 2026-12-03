@@ -187,15 +187,31 @@ fn always(id: &str) -> bool {
 
 /// The shards CI splits the main test run into: two when it runs the facade
 /// or rig-cassette, which hold about half its test time, else one.
-pub(crate) fn shards(plan: &Plan) -> &'static [&'static str] {
-    let broad = match plan.get("tests") {
-        Some(Scope::Full) => true,
-        Some(Scope::Packages(packages)) => ["rig", "rig-cassette"]
-            .iter()
-            .any(|name| packages.contains_key(*name)),
-        None => false,
-    };
-    if broad { &["1/2", "2/2"] } else { &["1/1"] }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shards {
+    One,
+    Two,
+}
+
+impl Shards {
+    pub(crate) fn of(plan: &Plan) -> Self {
+        let broad = match plan.get("tests") {
+            Some(Scope::Full) => true,
+            Some(Scope::Packages(packages)) => ["rig", "rig-cassette"]
+                .iter()
+                .any(|name| packages.contains_key(*name)),
+            None => false,
+        };
+        if broad { Self::Two } else { Self::One }
+    }
+
+    /// The `K/N` names of the test job's matrix legs, every one exactly once.
+    pub(crate) fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::One => &["1/1"],
+            Self::Two => &["1/2", "2/2"],
+        }
+    }
 }
 
 pub(crate) fn full(all: &[Check]) -> Plan {
