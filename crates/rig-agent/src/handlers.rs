@@ -64,7 +64,7 @@ use rig_core::{
 /// ```
 /// use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 /// use rig_agent::handlers::Handlers;
-/// use rig_core::effect::{family, Answered, EffectKind, FamilyDescriptor, HandlerDescriptor};
+/// use rig_core::effect::{Answered, EffectKind, FamilyDescriptor, HandlerDescriptor};
 /// use rig_core::serve::{Dispatch, Reply, Serve};
 /// use tokio::sync::{Mutex, Semaphore};
 ///
@@ -77,7 +77,6 @@ use rig_core::{
 /// struct Lookup { permits: Semaphore, running: AtomicUsize, peak: Arc<AtomicUsize> }
 ///
 /// impl Serve for Lookup {
-///     type Family = family::Dynamic;
 ///     fn descriptor(&self) -> HandlerDescriptor { describe("lookup") }
 ///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
 ///         let _permit = self.permits.acquire().await;
@@ -93,7 +92,6 @@ use rig_core::{
 /// struct Counter { count: Mutex<u64> }
 ///
 /// impl Serve for Counter {
-///     type Family = family::Dynamic;
 ///     fn descriptor(&self) -> HandlerDescriptor { describe("counter") }
 ///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
 ///         let mut count = self.count.lock().await;

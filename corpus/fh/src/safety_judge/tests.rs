@@ -2,7 +2,7 @@ use std::sync::mpsc::Receiver;
 
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
-use rig_core::effect::{EffectKind, HandlerDescriptor, family};
+use rig_core::effect::{EffectKind, HandlerDescriptor};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::ModelAdapter;
@@ -41,8 +41,6 @@ impl ScriptedJudge {
 }
 
 impl Serve for ScriptedJudge {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         let first = self.routes.first().map(|(_, handler)| handler.descriptor());
         first.unwrap_or_else(|| {

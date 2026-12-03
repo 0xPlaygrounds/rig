@@ -44,8 +44,6 @@ fn custom() -> FamilyDescriptor {
 struct Notes;
 
 impl Serve for Notes {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         descriptor("notes", custom())
     }
@@ -73,8 +71,6 @@ impl Serve for Notes {
 struct Cut;
 
 impl Serve for Cut {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         descriptor(
             "cut",
@@ -138,6 +134,27 @@ async fn a_missing_key_answers_handler_unavailable_and_records_nothing() {
         [Err(report)] if report.kind == ErrorKind::HandlerUnavailable
     ));
     assert_eq!(records.in_flight() + records.resolved(), 0);
+}
+
+#[test]
+fn a_typed_handle_takes_its_family_from_the_handlers_descriptor() {
+    use rig_core::effect::family;
+
+    let handlers = Handlers::default();
+    handlers.register("notes", Notes).expect("a fresh key");
+    handlers.register("cut", Cut).expect("a fresh key");
+    let notes = HandlerKey::from("notes");
+    let cut = HandlerKey::from("cut");
+
+    assert!(handlers.handle::<family::Completion>(&cut).is_ok());
+    let refused = handlers
+        .handle::<family::Completion>(&notes)
+        .expect_err("a custom handler is no completion handler");
+    assert_eq!(refused.kind, ErrorKind::HandlerUnavailable);
+    let refused = handlers
+        .handle::<family::Tool>(&cut)
+        .expect_err("a completion handler is no tool handler");
+    assert_eq!(refused.kind, ErrorKind::HandlerUnavailable);
 }
 
 #[test]

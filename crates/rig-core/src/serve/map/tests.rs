@@ -15,8 +15,6 @@ use crate::{
 struct Streamer;
 
 impl Serve for Streamer {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("streamer"),

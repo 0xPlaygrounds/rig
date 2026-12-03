@@ -41,7 +41,6 @@ use crate::{
 };
 
 use super::{Dispatch, Reply, Serve};
-use crate::effect::family;
 
 fn wrong_family(handler: EffectFamily, kind: &EffectKind) -> ErrorReport {
     ErrorReport::new(
@@ -134,8 +133,6 @@ impl Serving {
 /// Unary and streaming completions both route here; the descriptor carries
 /// the model's label and capability snapshot.
 impl Serve for ModelAdapter<Completion> {
-    type Family = family::Completion;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: crate::effect::model_key(self.label.as_str()),
@@ -209,8 +206,6 @@ impl Serve for ModelAdapter<Completion> {
 
 /// A text embedding model embeds texts and refuses images.
 impl Serve for ModelAdapter<Embedding> {
-    type Family = family::Embed;
-
     fn descriptor(&self) -> HandlerDescriptor {
         let capabilities = self.model.capabilities();
         HandlerDescriptor {
@@ -257,8 +252,6 @@ impl Serve for ModelAdapter<Embedding> {
 
 /// A reranking model orders documents for a query.
 impl Serve for ModelAdapter<Rerank> {
-    type Family = family::Rerank;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: crate::effect::rerank_key(self.label.as_str()),
@@ -516,8 +509,6 @@ impl<T> Serve for ToolAdapter<T>
 where
     T: Tool + 'static,
 {
-    type Family = family::Tool;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: crate::effect::tool_key(T::NAME),
@@ -614,8 +605,6 @@ where
     I: VectorStoreIndex<Filter = F> + 'static,
     F: DynamicSearchFilter + WasmCompatSend + WasmCompatSync + 'static,
 {
-    type Family = family::Retrieve;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: self

@@ -234,20 +234,6 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Sealed handler-family declaration. Typed families expose `Some(F::FAMILY)`;
-/// [`family::Dynamic`] exposes `None` and requires runtime family checks.
-pub trait Served: sealed::Sealed + 'static {
-    /// The family, when the handler has one.
-    const SERVED: Option<EffectFamily>;
-}
-
-// `Served` is sealed; a handler's family is a `Family` marker or `Dynamic`,
-// and an error about it should say so rather than suggest this impl.
-#[diagnostic::do_not_recommend]
-impl<F: Family> Served for F {
-    const SERVED: Option<EffectFamily> = Some(F::FAMILY);
-}
-
 /// A tool call as a typed request: the name and the raw JSON arguments.
 /// The context the tool runs with is not part of the request: it travels
 /// beside the dispatch, attached by the driver to the handler's sink
@@ -387,17 +373,6 @@ pub mod family {
                 Answered::Documents(documents) => Ok(documents),
                 other => Err(Retrieve::mismatch(&other)),
             };
-    }
-
-    /// A handler with no one family: a replayer answering whatever its log
-    /// holds, or an erased handler forwarding to whatever it wraps.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-    pub struct Dynamic;
-
-    impl Sealed for Dynamic {}
-
-    impl super::Served for Dynamic {
-        const SERVED: Option<EffectFamily> = None;
     }
 
     /// The family of one host-defined effect `E`: dispatches

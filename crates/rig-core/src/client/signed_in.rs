@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::catalog::{Catalog, ModelFacts, ModelSpec};
 use crate::completion::UnsupportedOption;
-use crate::effect::{EffectKind, HandlerDescriptor, family};
+use crate::effect::{EffectKind, HandlerDescriptor};
 use crate::error::{ErrorKind, ErrorReport, ProviderError};
 use crate::http_client::DynHttpClient;
 use crate::operation::Completion;
@@ -163,8 +163,6 @@ pub fn failed_sign_in(error: AuthError) -> ErrorReport {
 }
 
 impl<A: CredentialSource> Serve for SignedInModel<A> {
-    type Family = family::Completion;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.unsigned.descriptor()
     }

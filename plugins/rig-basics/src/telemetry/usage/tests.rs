@@ -4,7 +4,6 @@ use std::sync::mpsc::Receiver;
 use bevy_tasks::futures_lite::{StreamExt, stream};
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::effect::family::Dynamic;
 use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
 use rig_core::error::ErrorReport;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
@@ -606,8 +605,6 @@ fn a_fork_starts_with_no_calls_and_the_context_it_copied() {
 struct Stalls(Vec<Relayed>);
 
 impl Serve for Stalls {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("stalls"),

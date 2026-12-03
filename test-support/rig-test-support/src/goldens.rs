@@ -893,8 +893,6 @@ impl rig_core::effect::CustomEffect for Note {
 pub struct NoteTaker;
 
 impl rig_core::serve::Serve for NoteTaker {
-    type Family = rig_core::effect::family::Custom<Note>;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(NOTE_KEY),
@@ -1533,8 +1531,6 @@ impl Lookup {
 }
 
 impl rig_core::serve::Serve for Lookup {
-    type Family = rig_core::effect::family::Tool;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(NESTING_TOOL_KEY),
@@ -1589,8 +1585,6 @@ impl rig_core::serve::Serve for Lookup {
 pub struct Relay;
 
 impl rig_core::serve::Serve for Relay {
-    type Family = rig_core::effect::family::Custom<RelayNote>;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(RELAY_KEY),
@@ -1641,8 +1635,6 @@ pub struct Never {
 }
 
 impl rig_core::serve::Serve for Never {
-    type Family = rig_core::effect::family::Custom<Hold>;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(NEVER_KEY),
@@ -2076,8 +2068,6 @@ pub struct NeverAsked {
 }
 
 impl rig_core::serve::Serve for NeverAsked {
-    type Family = rig_core::effect::family::Custom<Unserializable>;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::HandlerKey::from(UNSERIALIZABLE_KEY),

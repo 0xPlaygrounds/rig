@@ -484,8 +484,6 @@ const THINK_THEN_TAKEN: &str = "Think, then be taken over.";
 struct Stalls(Vec<StreamEvent>);
 
 impl rig_harness::rig_core::serve::Serve for Stalls {
-    type Family = rig_harness::rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> rig_harness::rig_core::effect::HandlerDescriptor {
         rig_harness::rig_core::effect::HandlerDescriptor {
             key: rig_harness::rig_core::effect::HandlerKey::from("stalls"),
@@ -522,8 +520,6 @@ const THINK_THEN_FAIL: &str = "Think, then fail and be taken over.";
 struct Ends(Vec<StreamEvent>, bool);
 
 impl rig_harness::rig_core::serve::Serve for Ends {
-    type Family = rig_harness::rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> rig_harness::rig_core::effect::HandlerDescriptor {
         rig_harness::rig_core::effect::HandlerDescriptor {
             key: rig_harness::rig_core::effect::HandlerKey::from("ends"),

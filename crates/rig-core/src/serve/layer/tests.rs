@@ -26,8 +26,6 @@ struct Echo {
 }
 
 impl Serve for Echo {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("echo"),
@@ -55,8 +53,6 @@ impl Serve for Echo {
 struct Streamer;
 
 impl Serve for Streamer {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("streamer"),
@@ -438,8 +434,6 @@ async fn tool_argument_patches_keep_the_bound_target_and_reach_inner_policy() {
 struct Independent;
 
 impl Serve for Independent {
-    type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("independent"),

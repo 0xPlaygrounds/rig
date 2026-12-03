@@ -1,5 +1,5 @@
 //! A type that does not implement `Serve` is told to implement `Serve` —
-//! never the handler table's boxed trait or the sealed family trait.
+//! never the handler table's boxed trait.
 
 use rig_agent::handlers::Handlers;
 

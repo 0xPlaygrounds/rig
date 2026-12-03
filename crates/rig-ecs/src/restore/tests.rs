@@ -38,7 +38,6 @@ use crate::turn::{RetryVerdict, TurnCall};
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionResponse, FinishReason};
 
-use rig_core::effect::family::Dynamic;
 use rig_core::effect::{Decider, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
 use rig_core::message::{
     AssistantContent, CallId, Origin, ToolCall, ToolFunction, ToolName, UserContent,
@@ -668,8 +667,6 @@ fn a_turn_a_plugin_carries_on_outlives_an_exit_and_is_gated_again() {
 struct Halfway;
 
 impl Serve for Halfway {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("halfway"),
