@@ -20,11 +20,9 @@
 //! carries the request's
 //! [`cache_key`](crate::completion::GenerationOptions::cache_key), or a fresh
 //! id without one. Set one key per conversation, so Go routes its turns
-//! together and reuses their prompt cache.
-//!
-//! Neither gateway maps a
+//! together and reuses their prompt cache. Neither gateway maps any other
 //! [`GenerationOptions`](crate::completion::GenerationOptions) field: as for
-//! a gateway Rig does not ship, every dialect here refuses each option set.
+//! a gateway Rig does not ship, every dialect here refuses each one set.
 //! Send such fields through `additional_params`.
 //!
 //! ```no_run

@@ -579,6 +579,35 @@ fn gateways_refuse_unverified_reasoning_and_pass_raw_keys_through() {
 }
 
 #[test]
+fn a_dialect_answers_options_by_its_policy_not_its_name() {
+    use crate::providers::anthropic::wire::{ANTHROPIC, compatible};
+    let top_p = || request(GenerationOptions::default().top_p(0.5));
+    let proxy = compatible(ANTHROPIC.name, "https://proxy.example", "PROXY_KEY", None);
+    assert_eq!(
+        refused(sent(
+            &gateway(&proxy, CLAUDE_OPUS_4_6),
+            top_p(),
+            Mode::Unary
+        )),
+        "top_p",
+        "a gateway borrowing a shipped name keeps the gateway policy"
+    );
+
+    let stated = compatible("acme", "https://api.acme.test", "ACME_API_KEY", None)
+        .with_option_policy(ANTHROPIC.quirks.option_policy);
+    let body = sent(&gateway(&stated, CLAUDE_OPUS_4_6), top_p(), Mode::Unary)
+        .expect("Anthropic's policy sends it");
+    assert_eq!(body["top_p"], 0.5);
+
+    let swapped = ANTHROPIC.with_option_policy(proxy.quirks.option_policy);
+    assert!(serde_json::to_value(ANTHROPIC).is_ok());
+    assert!(
+        serde_json::to_value(swapped).is_err(),
+        "another policy is another dialect"
+    );
+}
+
+#[test]
 fn minimax_places_block_markers_for_a_short_cache() {
     use crate::providers::anthropic::wire::MINIMAX;
     let minimax = gateway(&MINIMAX, "MiniMax-M2.7");
