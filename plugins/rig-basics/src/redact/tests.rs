@@ -1392,6 +1392,49 @@ fn a_longer_secret_learned_after_publishing_is_hidden_whole() {
     );
 }
 
+/// Two secrets learned after a record was published, each holding one side
+/// of a placeholder's secret and apart from each other, are both hidden by
+/// the late pass, as when that pass saw the record first.
+#[test]
+fn two_later_secrets_around_one_placeholder_are_both_hidden() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let secrets = app.world().resource::<Secrets>().clone();
+    assert_eq!(
+        secrets.text("DB_PASSWORD=abcdefghijkl"),
+        "DB_PASSWORD=‹SECRET_1›"
+    );
+    let kind = EffectKind::ToolCall {
+        name: "shell".to_owned(),
+        args: json!({ "command": "env" }).to_string(),
+    };
+    let printed = ToolResult::success(ToolOutput::text("left-marker-abcdefghijkl-right-marker"));
+    let record = EffectRecord::new(
+        EffectId::from_raw(1),
+        "test".into(),
+        kind,
+        Outcome::from(printed).0,
+    );
+    EffectRecorded::publish(app.world_mut().into(), record);
+    for (taught, number) in [("left-marker-abcdef", 2), ("ghijkl-right-marker", 3)] {
+        assert_eq!(
+            secrets.text(&format!("DB_PASSWORD={taught}")),
+            format!("DB_PASSWORD=‹SECRET_{number}›")
+        );
+    }
+    assert!(app.world_mut().run_system_once(redact_records).is_ok());
+    let records = published(app.world_mut());
+    let record = records.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        record.contains("‹SECRET_2›‹SECRET_3›")
+            && !record.contains("marker")
+            && !record.contains("abc")
+            && !record.contains("jkl"),
+        "{records:?}"
+    );
+}
+
 /// A placeholder in a record stays as it is, as published and after the
 /// late pass, when its secret holds a shorter one: nothing of the secret
 /// around the shorter one goes out.

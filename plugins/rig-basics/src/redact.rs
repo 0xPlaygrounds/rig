@@ -305,28 +305,43 @@ impl Secrets {
             .filter(|(_, secret)| shown.contains(secret))
             .collect();
         covering.sort_by_key(|(_, secret)| Reverse(secret.len()));
+        // Chosen where they show, so two that share a placeholder both count.
         let mut taken: Vec<(Range<usize>, usize)> = Vec::new();
         for (number, secret) in covering {
             for (at, _) in shown.match_indices(secret) {
                 let end = at + secret.len();
                 let holds = spans.iter().any(|(_, s)| at < s.end && s.start < end);
-                let within = spans.iter().any(|(_, s)| s.start <= at && end <= s.end);
-                let range = in_given(&spans, at, false)..in_given(&spans, end, true);
-                let free = taken
+                // One wholly in placeholders hides nothing they do not.
+                let inside: usize = spans
                     .iter()
-                    .all(|(t, _)| range.end <= t.start || t.end <= range.start);
-                if holds && !within && free {
-                    taken.push((range, number));
+                    .map(|(_, s)| end.min(s.end).saturating_sub(at.max(s.start)))
+                    .sum();
+                let free = taken.iter().all(|(t, _)| end <= t.start || t.end <= at);
+                if holds && inside < end - at && free {
+                    taken.push((at..end, number));
                 }
             }
         }
         drop(vault);
         taken.sort_by_key(|(range, _)| range.start);
+        // Matches whose given ranges meet in a placeholder become one span,
+        // written as their placeholders in turn.
+        let mut masked: Vec<(Range<usize>, String)> = Vec::new();
+        for (range, number) in taken {
+            let range = in_given(&spans, range.start, false)..in_given(&spans, range.end, true);
+            match masked.last_mut() {
+                Some((last, text)) if range.start < last.end => {
+                    last.end = last.end.max(range.end);
+                    text.push_str(&placeholder(number));
+                }
+                _ => masked.push((range, placeholder(number))),
+            }
+        }
         let mut out = String::with_capacity(redacted.len());
         let mut from = 0;
-        for (range, number) in taken {
+        for (range, text) in masked {
             out.push_str(redacted.get(from..range.start).unwrap_or_default());
-            out.push_str(&placeholder(number));
+            out.push_str(&text);
             from = range.end;
         }
         out.push_str(redacted.get(from..).unwrap_or_default());
