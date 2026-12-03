@@ -14,7 +14,7 @@ use rig_harness_test_support::{
 };
 
 use super::*;
-use crate::coding_tools::{AttachPlugin, EditTool, ShellTool};
+use crate::coding_tools::{AttachPlugin, EditTool, ReadTool, ShellTool};
 use crate::telemetry::effect_log::EffectLogPlugin;
 
 /// Pieces of the secrets [`a_session_with_the_plugin_holds_no_key`] puts
@@ -1205,4 +1205,136 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
         recorded.contains("‹SECRET_") && !recorded.contains("ghp_"),
         "{recorded}"
     );
+}
+
+/// What a read of a file holding a token left where plugins read it: the
+/// effect records a `PostUpdate` reader saw, which names no
+/// [`RecordRedactSystems`], and the tool outcomes `Insert<Outcome>`
+/// observers saw, one added before the plugin and one after, then an
+/// `Add<Outcome>` observer added before it. `scratch`
+/// names the run's own directory.
+fn a_printed_token_as_plugins_read_it(scratch: &str) -> (Vec<String>, Vec<String>) {
+    #[derive(Resource, Default)]
+    struct Seen {
+        records: Vec<String>,
+        outcomes: Vec<String>,
+    }
+    fn watch(inserted: On<Insert<Outcome>>, outcomes: Query<&Outcome>, seen: ResMut<Seen>) {
+        watch_at(inserted.entity, outcomes, seen);
+    }
+    fn watch_added(added: On<Add<Outcome>>, outcomes: Query<&Outcome>, seen: ResMut<Seen>) {
+        watch_at(added.entity, outcomes, seen);
+    }
+    fn watch_at(at: Entity, outcomes: Query<&Outcome>, mut seen: ResMut<Seen>) {
+        if let Ok(Outcome(Ok(Answered::ToolResult { result }))) = outcomes.get(at) {
+            seen.outcomes.push(result.output().render());
+        }
+    }
+    let model = MockCompletionModel::from_stream_turns([
+        calls("r1", "read", json!({ "path": "token.txt" })),
+        reply("Done."),
+    ]);
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(scripted_models([("test/model", &model)]))
+        .init_resource::<Seen>()
+        .init_resource::<Ended>()
+        .add_observer(log_ended)
+        .add_observer(watch)
+        .add_observer(watch_added)
+        .add_plugins((AgentPlugin, ReadTool, RedactPlugin))
+        .add_observer(watch)
+        .add_systems(
+            PostUpdate,
+            |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+                for EffectRecorded(record) in records.read() {
+                    seen.records
+                        .push(serde_json::to_string(record).unwrap_or_default());
+                }
+            },
+        );
+    app.finish();
+    app.update();
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.with_file_name(format!("{scratch}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok();
+    let token = "GITHUB_TOKEN=ghp_printedprintedprinted0000000000000\n";
+    std::fs::write(dir.join("token.txt"), token).ok();
+    let world = app.world_mut();
+    let agent = spawn_root(
+        world,
+        (ModelChoice("test/model".to_owned()), WorkDir(dir.clone())),
+    )
+    .id();
+    world.trigger(Deliver::new(agent, "Read token.txt.", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    app.update();
+    std::fs::remove_dir_all(&dir).ok();
+    let seen = app
+        .world_mut()
+        .remove_resource::<Seen>()
+        .unwrap_or_default();
+    (seen.records, seen.outcomes)
+}
+
+/// A reader of the records that does not name [`RecordRedactSystems`],
+/// such as rig-tui's `note_effects` in `PostUpdate`, reads them redacted.
+#[test]
+fn a_reader_of_records_in_post_update_sees_no_secret() {
+    let (records, _) = a_printed_token_as_plugins_read_it("redact-record-reader");
+    let read: Vec<&String> = records.iter().filter(|r| r.contains("GITHUB_TO")).collect();
+    assert!(!read.is_empty(), "{records:?}");
+    for record in read {
+        assert!(!record.contains("printedprinted"), "raw secret in {record}");
+    }
+}
+
+/// An `Insert<Outcome>` observer, whichever side of the plugin it
+/// was added on, sees a tool's outcome redacted.
+#[test]
+fn an_outcome_observer_sees_no_secret() {
+    let (_, outcomes) = a_printed_token_as_plugins_read_it("redact-outcome-observer");
+    let printed: Vec<&String> = outcomes
+        .iter()
+        .filter(|o| o.contains("GITHUB_TO"))
+        .collect();
+    assert_eq!(printed.len(), 3, "{outcomes:?}");
+    for outcome in printed {
+        assert!(
+            outcome.contains("‹SECRET_") && !outcome.contains("printedprinted"),
+            "raw secret in {outcome}; both seen: {outcomes:?}"
+        );
+    }
+}
+
+/// The seal redacts an answer and a record before anyone reads them, and the
+/// passes after it, which redact them again, change nothing more.
+#[test]
+fn redacting_twice_changes_nothing_more() {
+    let mut app = App::new();
+    app.add_plugins(RedactPlugin);
+    let seal = app.world().resource::<Seal>().clone();
+    let filter = app.world().resource::<ResultFilter>().clone();
+    let secrets = app.world().resource::<Secrets>().clone();
+    let printed = ToolResult::success(ToolOutput::text(
+        "GITHUB_TOKEN=ghp_twicetwicetwice00000000000",
+    ));
+    let once = (seal.outcome)(&Outcome::from(printed)).map(|answer| answer.tool_result());
+    let text = once.as_ref().map(|result| result.output().render());
+    assert!(text.is_some_and(|text| text.starts_with("GITHUB_TOKEN=‹SECRET_1›")));
+    let once = Outcome::from(once.unwrap_or_else(|| ToolResult::success(ToolOutput::text(""))));
+    assert!((seal.outcome)(&once).is_none());
+    assert!((filter.0)(&once).is_none());
+    assert!(redacted_answer(&once, &secrets).is_none());
+    let kind = EffectKind::ToolCall {
+        name: "shell".to_owned(),
+        args: json!({ "command": "echo ghp_twicetwicetwice00000000000" }).to_string(),
+    };
+    let mut record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, once.0);
+    (seal.record)(&mut record);
+    let sealed = serde_json::to_string(&record).unwrap_or_default();
+    assert!(!sealed.contains("twicetwice"), "{sealed}");
+    redact_record(&mut record, &secrets);
+    assert_eq!(serde_json::to_string(&record).unwrap_or_default(), sealed);
 }

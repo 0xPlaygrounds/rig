@@ -349,9 +349,10 @@ pub struct Started {
 /// reviewer edits it in place (`Query<&mut Outcome, ReadyToSettle>`), and the
 /// record keeps the first answer as its outcome and the edited one as the
 /// reviewed one. Applied to a running effect, it cancels the handler. A
-/// tool call's answer is its result: `Outcome::from(ToolResult)`.
+/// tool call's answer is its result: `Outcome::from(ToolResult)`. Each one
+/// inserted passes through the app's [`Seal`] before any observer of it runs.
 #[derive(Component, Clone, Debug)]
-#[component(on_insert = answered)]
+#[component(on_add = seal_outcome, on_insert = answered)]
 pub struct Outcome(pub Result<effect::Answered, ErrorReport>);
 
 impl Outcome {
@@ -591,13 +592,37 @@ pub fn despawn_open_children<M: Component>(
 /// kind the kernel knows, such as an [`EffectRequest`], have a record.
 ///
 /// A record holds what its effect really carried, such as tool output and
-/// the request as sent, and a log writer in [`Persist`](crate::Persist)
+/// the request as sent, but for what the app's [`Seal`] hides, and a log writer in [`Persist`](crate::Persist)
 /// writes it as given. A plugin changes records before they are written
 /// with a `MessageMutator<EffectRecorded>` system in `Last`, after
 /// [`StopTurnsOnExit`](crate::StopTurnsOnExit) so it also sees the records
 /// of turns the exit stops.
 #[derive(Message, Clone, Debug)]
 pub struct EffectRecorded(pub EffectRecord);
+
+impl EffectRecorded {
+    /// Writes `record` through the app's [`Seal`], as the kernel writes its
+    /// own, so no reader sees what the seal hides.
+    pub fn publish(mut world: DeferredWorld, mut record: EffectRecord) {
+        if let Some(seal) = world.get_resource::<Seal>() {
+            (seal.record)(&mut record);
+        }
+        world.write_message(Self(record));
+    }
+}
+
+/// What hides from every plugin what none may read, such as a secret, before
+/// any plugin reads it: `outcome` runs on each [`Outcome`] as it is inserted,
+/// before any `Add` or `Insert` observer of it, `None` keeping it, and
+/// `record` on each [`EffectRecorded`] the kernel writes or
+/// [`publish`](EffectRecorded::publish)es. Both must be idempotent: a later
+/// pass of the plugin that set them may run them again. One per app; a
+/// redaction plugin sets it.
+#[derive(Resource, Clone)]
+pub struct Seal {
+    pub outcome: Arc<dyn Fn(&Outcome) -> Option<Outcome> + Send + Sync>,
+    pub record: Arc<dyn Fn(&mut EffectRecord) + Send + Sync>,
+}
 
 /// On a call of a model's reply that waits for an earlier call of that
 /// reply it must not run beside ([`Footprint`]) to settle. The kernel sets
@@ -1084,17 +1109,32 @@ fn take_id(mut world: DeferredWorld, context: HookContext) {
 }
 
 /// Records an effect despawned before it settled as cancelled.
-fn record_unsettled(mut world: DeferredWorld, context: HookContext) {
+fn record_unsettled(world: DeferredWorld, context: HookContext) {
     if world.get::<Settled>(context.entity).is_some() {
         return;
     }
     if let Some(record) = assemble(&world, context.entity, Some(Disposition::Cancelled)) {
-        world.write_message(EffectRecorded(record));
+        EffectRecorded::publish(world, record);
     }
 }
 
-/// Notes how an effect's first answer came, and keeps it for the record.
+/// Passes an outcome as it is inserted through the app's [`Seal`], leaving
+/// its change ticks, so the seal never reads as a review.
+fn seal_outcome(mut world: DeferredWorld, context: HookContext) {
+    let sealed = world
+        .get_resource::<Seal>()
+        .zip(world.get::<Outcome>(context.entity))
+        .and_then(|(seal, outcome)| (seal.outcome)(outcome));
+    if let (Some(sealed), Some(mut outcome)) = (sealed, world.get_mut::<Outcome>(context.entity)) {
+        *outcome.bypass_change_detection() = sealed;
+    }
+}
+
+/// Seals an outcome again, as an `Add` observer or a replacement may have
+/// brought one unsealed, then notes how an effect's first answer came, and
+/// keeps it for the record.
 fn answered(mut world: DeferredWorld, context: HookContext) {
+    seal_outcome(world.reborrow(), context);
     let entity = context.entity;
     let started = world.get::<Started>(entity).is_some();
     let running = world.get::<Running>(entity).is_some();
@@ -1465,7 +1505,7 @@ fn settle_now(world: &mut World, entity: Entity, disposition: Option<Disposition
         effect.remove::<Running>().insert(Settled);
     }
     if let Some(record) = record {
-        world.write_message(EffectRecorded(record));
+        EffectRecorded::publish(world.into(), record);
     }
 }
 
@@ -1517,7 +1557,7 @@ fn record_nested(world: &mut World, live: &mut QueryState<&Effect, Without<Settl
     }
     let live: HashSet<EffectId> = live.iter(world).map(Effect::id).collect();
     for record in buffer.take_resolved_where(|id| !live.contains(&id)) {
-        world.write_message(EffectRecorded(record));
+        EffectRecorded::publish(world.into(), record);
     }
 }
 
