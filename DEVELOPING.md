@@ -180,8 +180,8 @@ compiling anything; a missing tool is a failed run.
   input runs the plan a PR from that branch into `base` would get.
 - `cd.yaml`: the full gate on every push to `main`, then release-plz. Only
   these pushes save caches; PRs restore their base branch's entries.
-  rust-cache runs at job level everywhere so a failed or cancelled job saves
-  nothing.
+  Jobs that cache run rust-cache at job level, so a failed or cancelled job
+  saves nothing.
 
 Each package links its integration tests into one binary, `integration`, with
 one module per suite (see [tests/README.md](tests/README.md)). Every

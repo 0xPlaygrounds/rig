@@ -3,8 +3,8 @@
 # keys match, and the optional tools. Caching is not in here on purpose: a
 # post step nested inside a composite action ignores its `post-if` and saves
 # even after a failed or cancelled job, which once published a partial cache
-# entry that later complete builds treated as up to date. Each job invokes
-# rust-cache itself, right after this action.
+# entry that later complete builds treated as up to date. Each job that
+# caches invokes rust-cache itself, right after this action.
 name: Rust setup
 description: Toolchain from rust-toolchain.toml, shared cargo env, optional nextest/protoc/ALSA
 
@@ -57,6 +57,22 @@ runs:
         components: ${{ inputs.components }}
         target: ${{ inputs.target }}
         cache: "false"
+
+    # rust-cache hashes every toolchain `rustup toolchain list` reports, so
+    # the runner image's preinstalled stable would split keys whenever images
+    # differ; nothing in CI uses it, and the pin becomes the default.
+    - name: Leave the pinned toolchain the only one installed
+      shell: bash
+      run: |
+        rustup default "$RIG_CI_TOOLCHAIN"
+        installed=$(rustup toolchain list --quiet)
+        while read -r toolchain _; do
+          case "$toolchain" in
+            "$RIG_CI_TOOLCHAIN"-* | "") ;;
+            *) rustup toolchain uninstall "$toolchain" ;;
+          esac
+        done <<< "$installed"
+        rustup toolchain list
 
     - name: Install nextest
       if: inputs.nextest == 'true'

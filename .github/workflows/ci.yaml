@@ -357,7 +357,9 @@ jobs:
   # Declared requirements are floors, not pins; the workspace must build at
   # the lowest versions it declares (#2195). Selected when a manifest changes;
   # a source-only change that starts using a newer API is caught on the merge
-  # queue, the schedule or the release gate instead of on its own PR.
+  # queue, the schedule or the release gate instead of on its own PR. No
+  # cache: few runs select it, and each restore would keep its entry in the
+  # 10 GB budget.
   floors:
     name: stable / dependency floors
     needs: plan
@@ -369,9 +371,6 @@ jobs:
         with:
           protoc: "true"
           alsa: "true"
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job floors
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
