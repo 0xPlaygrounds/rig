@@ -496,10 +496,12 @@ where
 }
 
 /// Where one reply's reading is: waiting for the transport to open it, with
-/// what builds its decoder once it did; decoding its frames; or done.
+/// what builds its decoder once it did; decoding its frames; ended, with its
+/// decoder held until the consumer took the last events; or done.
 enum Phase<F, M, D> {
     Opening(Opening<F>, M),
     Reading(D),
+    Ended(D),
     Done,
 }
 
@@ -547,10 +549,12 @@ where
     fn poll(&mut self, reply: &mut Shared<Op>, cx: &mut Context<'_>) -> Poll<Option<()>> {
         loop {
             match &mut self.phase {
-                Phase::Done => {
+                Phase::Ended(_) => {
+                    self.phase = Phase::Done;
                     self.frames = None;
                     return Poll::Ready(None);
                 }
+                Phase::Done => return Poll::Ready(None),
                 Phase::Opening(opening, _) => {
                     self.last_frame.get_or_insert_with(web_time::Instant::now);
                     let polled = {
@@ -597,9 +601,6 @@ where
                     };
                     return match stepped {
                         Ok(()) if reply.ended() => {
-                            // The frames stay held until the next poll,
-                            // after the consumer took this step's events.
-                            self.phase = Phase::Done;
                             record(reply, self.document.take().map(Reassemble::finish));
                             if let Some(document) = reply.raw.as_ref().or(reply.document.as_ref()) {
                                 crate::providers::internal::trace_json(
@@ -607,6 +608,14 @@ where
                                     "reply",
                                     document,
                                 );
+                            }
+                            // The decoder and the frames stay held until the
+                            // next poll, after the consumer took this step's
+                            // events.
+                            if let Phase::Reading(decoder) =
+                                std::mem::replace(&mut self.phase, Phase::Done)
+                            {
+                                self.phase = Phase::Ended(decoder);
                             }
                             Poll::Ready(Some(()))
                         }
@@ -677,11 +686,16 @@ where
     }
 
     /// The reply failed: what the document rebuilt is its `raw`, and the
-    /// error is its last item, queued before the frames are let go.
+    /// error is its last item, queued before the decoder and the frames are
+    /// let go.
     fn fail(&mut self, reply: &mut Shared<Op>, error: ProviderError) -> Poll<Option<()>> {
-        self.phase = Phase::Done;
+        let decoder = match std::mem::replace(&mut self.phase, Phase::Done) {
+            Phase::Reading(decoder) => Some(decoder),
+            _ => None,
+        };
         record(reply, self.document.take().map(Reassemble::finish));
         reply.items.push_back(Err(error));
+        drop(decoder);
         self.frames = None;
         Poll::Ready(None)
     }

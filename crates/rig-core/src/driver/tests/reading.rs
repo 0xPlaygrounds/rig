@@ -1,6 +1,6 @@
 //! When the reader starts its idle clock, builds its decoder and lets go of
-//! the transport's frames, watched through a wire and transport that log
-//! what happens to them.
+//! the decoder and the transport's frames, watched through a wire and
+//! transport that log what happens to them.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -107,7 +107,14 @@ impl Wire for Watched {
     }
 }
 
+/// A decoder that logs its drop.
 struct WatchedDecoder(Log);
+
+impl Drop for WatchedDecoder {
+    fn drop(&mut self) {
+        self.0.push("DecoderDrop");
+    }
+}
 
 impl Decoder<Completion> for WatchedDecoder {
     type Event = Frame;
@@ -298,7 +305,7 @@ fn the_decoder_is_built_only_for_a_reply_that_opened() {
     let (unpolled, log, capture) = watched(Echo::streaming(), vec![Ok(MESSAGE)], true);
     tracing::subscriber::with_default(capture.subscriber(), || {
         drop(unpolled.stream(prompt()).expect("the stream opens"));
-        assert_eq!(log.count("Decoder"), 0, "an unpolled stream: {log:?}");
+        assert_eq!(log.count("Decoder "), 0, "an unpolled stream: {log:?}");
 
         let refused = Model::new(
             unpolled.wire.clone(),
@@ -311,14 +318,14 @@ fn the_decoder_is_built_only_for_a_reply_that_opened() {
             refused.stream(prompt()).expect("the stream opens").finish(),
         );
         assert!(failed.is_err(), "the reply fails to open");
-        assert_eq!(log.count("Decoder"), 0, "a failed opening: {log:?}");
+        assert_eq!(log.count("Decoder "), 0, "a failed opening: {log:?}");
 
         let response =
             futures::executor::block_on(unpolled.stream(prompt()).expect("opens").finish());
         assert!(response.is_ok(), "the reply ends: {response:?}");
     });
     assert_eq!(
-        log.count("Decoder"),
+        log.count("Decoder "),
         1,
         "one decoder for the reply that opened: {log:?}"
     );
@@ -335,17 +342,24 @@ impl std::fmt::Debug for Log {
     }
 }
 
-/// The reply's frames outlive its document's finish and the delivery of the
-/// terminal step's events, and are let go without being polled again; a
-/// transport failure finishes the document and lets the frames go before
-/// the consumer sees the error.
+/// The reply's decoder and frames outlive its document's finish and the
+/// delivery of the terminal step's events, and are let go without the
+/// frames being polled again; a transport failure finishes the document and
+/// queues the error before the decoder and the frames go.
 #[tokio::test]
 async fn the_frames_outlive_the_documents_finish() {
     let (model, log, _) = watched(Echo::streaming(), vec![Ok(MESSAGE)], true);
     drain(model.stream(prompt()).expect("the stream opens"), &log).await;
     assert_eq!(
         log.order(),
-        ["Decoder None", "Frame", "DocumentFinish", "Event", "RxDrop"],
+        [
+            "Decoder None",
+            "Frame",
+            "DocumentFinish",
+            "Event",
+            "DecoderDrop",
+            "RxDrop"
+        ],
         "a reply that ended"
     );
 
@@ -359,6 +373,7 @@ async fn the_frames_outlive_the_documents_finish() {
             "Event",
             "RxError",
             "DocumentFinish",
+            "DecoderDrop",
             "RxDrop",
             "Error"
         ],
