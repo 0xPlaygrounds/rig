@@ -45,6 +45,9 @@ const AGENT: &str = "RIG_ACP_TEST_AGENT";
 /// When set, the line limit of the router and its sessions, in bytes.
 const LINE_LIMIT_BYTES: &str = "RIG_ACP_TEST_LINE_LIMIT";
 
+/// When set, the router's close grace period, in milliseconds.
+const GRACE_MS: &str = "RIG_ACP_TEST_GRACE_MS";
+
 /// Set in the environment of the MCP server this test binary runs as.
 const STUB: &str = "RIG_ACP_TEST_MCP";
 
@@ -274,6 +277,10 @@ fn agent() {
     let limit = std::env::var(LINE_LIMIT_BYTES).ok();
     if let Some(limit) = limit.and_then(|limit| limit.parse().ok()) {
         app.insert_resource(crate::LineLimit(limit));
+    }
+    let grace = std::env::var(GRACE_MS).ok();
+    if let Some(ms) = grace.and_then(|ms| ms.parse().ok()) {
+        app.insert_resource(crate::router::Grace(Duration::from_millis(ms)));
     }
     if !session {
         let program = std::env::current_exe().unwrap_or_default();
