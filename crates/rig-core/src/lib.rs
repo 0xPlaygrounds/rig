@@ -139,3 +139,4 @@ const _: fn() = || {
     // not `Sync`.
     assert_send_static::<streaming::CompletionStream>();
 };
+// probe
