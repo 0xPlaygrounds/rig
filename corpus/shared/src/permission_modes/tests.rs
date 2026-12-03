@@ -54,10 +54,10 @@ fn idle(world: &World, agent: Entity) -> bool {
     world.get::<ActiveTurn>(agent).is_none()
 }
 
-/// Whether a question titled `title` is open.
-fn asked(world: &World, title: &str) -> bool {
+/// Whether a question saying `text` is open.
+fn asked(world: &World, text: &str) -> bool {
     let asks = world.try_query_filtered::<&Ask, Without<Outcome>>();
-    asks.is_some_and(|mut asks| asks.iter(world).any(|ask| ask.title == title))
+    asks.is_some_and(|mut asks| asks.iter(world).any(|ask| ask.body.contains(text)))
 }
 
 /// What the model read as call `id`'s result.
@@ -148,15 +148,12 @@ fn edits_runs_edits_and_asks_before_shell_also_for_a_subagent() {
 
     // The user answers Deny, and the model reads the denial.
     let deny = Answer::choice("deny");
-    assert!(answer_open(app.world_mut(), shell_asked, &deny));
+    assert!(answer_open(app.world_mut(), "Allow `shell`?", &deny));
     run_until(&mut app, &wakes, |world| {
         model.request_count() == 2 && idle(world, agent)
     });
     let denied = output(&app, "s1");
-    assert!(
-        denied.contains("Denied: the user did not allow"),
-        "{denied}"
-    );
+    assert!(denied.contains("The user denied this."), "{denied}");
     assert!(!marker.exists());
 
     // A subagent of an agent in `edits` starts in `edits`, and its first

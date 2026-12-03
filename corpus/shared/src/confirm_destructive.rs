@@ -1,13 +1,16 @@
 //! Confirm destructive shell commands. A Gate system sees each `shell` call when it is about to
 //! run. A command that matches no [`DestructivePatterns`], or a pattern the user allowed for the
-//! session ([`SessionAllowances`]), runs as the `shell` tool's call. One that matches is held by an
-//! [`Ask`] that any front answers: allow it once, allow its pattern for the session, or deny it (a
-//! line of text denies it with that reason). With nobody to answer, it is refused at once. The
-//! user's own patterns are the `[confirm]` table of `settings.toml`: `patterns =
-//! ['\bterraform\s+destroy\b']`.
+//! session ([`SessionAllowances`]), runs as the `shell` tool's call. One that matches needs the
+//! user's approval ([`NeedsApproval`]), asked once with any other plugin's reasons: allow it once,
+//! allow its pattern for the session, or deny it (a line of text denies it with that reason). With
+//! nobody to answer, it is refused at once. The user's own patterns are the `[confirm]` table of
+//! `settings.toml`: `patterns = ['\bterraform\s+destroy\b']`.
 
 use bevy_log::warn;
 use regex::Regex;
+use rig_basics::approval::{
+    ApprovalPlugin, ApprovalReason, ApprovalSystems, Approved, NeedsApproval, Remembered,
+};
 use rig_harness::prelude::*;
 use rig_tools::{Shell, ShellArgs};
 use serde::Deserialize;
@@ -24,16 +27,9 @@ pub const BUILT_IN: &[&str] = &[
     r"(?i)\bdrop\s+(?:table|database|schema)\b",
 ];
 
-/// What the model reads for a call the user denied.
-pub const DENIED: &str = "The user denied this command";
-
 /// What the model reads for a matching call with nobody to answer.
 pub const HEADLESS: &str = "needs approval; not available non-interactively";
 
-/// Refuses the call; offered first, as the default answer.
-pub const DENY: &str = "deny";
-/// Runs the call.
-pub const ALLOW: &str = "allow";
 /// Runs the call, and any later one matching its pattern this session.
 pub const SESSION: &str = "session";
 
@@ -73,17 +69,8 @@ impl DestructivePatterns {
 #[reflect(Resource, Saved, Default)]
 pub struct SessionAllowances(pub Vec<String>);
 
-/// On an [`Ask`] about a `shell` call: the pattern its command matched.
-#[derive(Component, Clone, Debug)]
-pub struct Matched(pub String);
-
-/// On a `shell` call the user allowed: the gate lets it run.
-#[derive(Component)]
-#[component(storage = "SparseSet")]
-struct Approved;
-
-/// This plugin's Gate systems: they read each answer, then ask about or
-/// refuse each destructive `shell` call about to run.
+/// This plugin's Gate system: it wants each destructive `shell` call about
+/// to run approved, or refuses it with nobody to ask.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConfirmSystems;
 
@@ -93,18 +80,23 @@ pub struct ConfirmDestructivePlugin;
 
 impl Plugin for ConfirmDestructivePlugin {
     fn build(&self, app: &mut App) {
+        rig_harness::load::<ApprovalPlugin>(app, "rig-basics", "");
         app.add_setting::<ConfirmSettings>("confirm");
         let own = app.world().resource::<ConfirmSettings>().patterns.clone();
         let built_in = BUILT_IN.iter().copied().map(str::to_owned);
         app.insert_resource(DestructivePatterns::new(built_in.chain(own)))
             .init_resource::<SessionAllowances>()
-            .configure_sets(AgentPass, ConfirmSystems.in_set(Stage::Gate))
-            .add_systems(AgentPass, (answered, gate).chain().in_set(ConfirmSystems));
+            .configure_sets(
+                AgentPass,
+                ConfirmSystems.in_set(Stage::Gate).before(ApprovalSystems),
+            )
+            .add_systems(AgentPass, gate.in_set(ConfirmSystems))
+            .add_observer(remember);
     }
 }
 
-/// Asks about each destructive `shell` call about to run, holding it, or
-/// refuses it with nobody to ask; any other runs.
+/// Wants each destructive `shell` call about to run approved, or refuses it
+/// with nobody to ask; any other runs.
 fn gate(
     mut calls: Query<
         (Entity, &ToolRequest, &ForAgent, &mut Decision),
@@ -139,45 +131,32 @@ fn gate(
             );
             continue;
         }
-        let ask = Ask::new(format!("Allow `{command}`?"))
-            .body(format!(
-                "It matches `{pattern}`. Type a reason to deny it with."
-            ))
-            .choice(DENY, "Deny")
-            .choice(ALLOW, "Allow once")
-            .choice(SESSION, "Allow for this session")
-            .free_text();
-        commands.spawn((ask, Matched(pattern), ForAgent(agent), HoldOf(call)));
+        let reason = ApprovalReason::new("confirm-destructive", format!("It matches `{pattern}`."))
+            .remember(SESSION, "Allow for this session");
+        commands
+            .entity(call)
+            .queue(NeedsApproval::add_reason(reason));
     }
 }
 
-/// Carries out each answer: the call runs, or is refused with the reason
-/// typed, and the question lets go of it.
-fn answered(
-    asks: Query<(Entity, &Outcome, &HoldOf, &Matched), (With<Ask>, Added<Outcome>)>,
-    mut calls: Query<&mut Decision, ToolCalls>,
+/// Keeps the pattern of a call the user allowed for the session.
+fn remember(
+    remembered: On<Remembered>,
+    calls: Query<&ToolRequest>,
+    patterns: Res<DestructivePatterns>,
     mut allowed: ResMut<SessionAllowances>,
-    mut commands: Commands,
 ) {
-    for (ask, outcome, &HoldOf(call), Matched(pattern)) in &asks {
-        let answer = Answer::of(outcome);
-        if let Some(answer) = answer.as_ref().filter(|a| a.is(ALLOW) || a.is(SESSION)) {
-            if answer.is(SESSION) && !allowed.0.contains(pattern) {
-                allowed.0.push(pattern.clone());
-            }
-            commands.entity(call).insert(Approved);
-        } else if let Ok(mut decision) = calls.get_mut(call) {
-            let reason = answer.and_then(|answer| answer.text);
-            let why = match reason.as_deref().map(str::trim) {
-                Some(reason) if !reason.is_empty() => format!("{DENIED}: {reason}"),
-                _ => format!("{DENIED}."),
-            };
-            decision.decide(
-                Decider::plugin("confirm-destructive"),
-                Outcome::refused(why),
-            );
-        }
-        commands.entity(ask).remove::<HoldOf>();
+    let Ok(ToolRequest { call }) = calls.get(remembered.entity) else {
+        return;
+    };
+    let Ok(ShellArgs { command, .. }) = ShellArgs::deserialize(&call.function.arguments) else {
+        return;
+    };
+    if let Some(pattern) = patterns.matching(&command).map(Regex::as_str)
+        && remembered.key == SESSION
+        && !allowed.0.iter().any(|it| it == pattern)
+    {
+        allowed.0.push(pattern.to_owned());
     }
 }
 

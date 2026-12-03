@@ -4,10 +4,11 @@
 //! neither offers nor runs a tool that changes anything. `/mode <name>`
 //! sets the agent's mode, `/mode` alone and shift+tab cycle it, and the
 //! status line shows it. A subagent starts in its parent's mode, or in the
-//! configured one when that is stricter. A call that needs approval is
-//! held by a question (Allow, Always for this tool, Deny); "Always" is kept
-//! per agent. A run nobody answers denies such calls. Modes and "Always"
-//! answers are saved with the session.
+//! configured one when that is stricter. A call that needs approval waits
+//! on [`NeedsApproval`], asked once with any other plugin's reasons (Allow,
+//! Always for this tool, Deny); "Always" is kept per agent. A run nobody
+//! answers denies such calls. Modes and "Always" answers are saved with the
+//! session.
 //!
 //! The `[permissions]` settings table:
 //!
@@ -23,6 +24,9 @@ use std::collections::HashMap;
 use crate::confirm_destructive::ConfirmSystems;
 use crate::plan_mode::PlanModeSystems;
 use crate::protected_paths::ProtectedPathsSystems;
+use rig_basics::approval::{
+    ApprovalPlugin, ApprovalReason, ApprovalSystems, Approved, NeedsApproval, Remembered,
+};
 use rig_basics::subagents::{SpawnSubagent, SpawnedAgent};
 use rig_harness::prelude::*;
 use rig_tui::{
@@ -174,14 +178,8 @@ impl Permissions {
 #[reflect(Component, Saved, Default, Clone)]
 pub struct AlwaysAllowed(pub Vec<String>);
 
-/// On a question asking to approve a call of `0`, the tool.
-#[derive(Component, Clone, Debug)]
-pub struct Approval(pub String);
-
-/// On a call the user allowed.
-#[derive(Component)]
-#[component(storage = "SparseSet")]
-struct Approved;
+/// The choice that adds the call's tool to its agent's [`AlwaysAllowed`].
+pub const ALWAYS: &str = "always";
 
 /// The plugin's stage systems, for other plugins to order against.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -190,7 +188,7 @@ pub enum PermissionSystems {
     /// agent's requests, after the default prompt went in and plan mode
     /// took its own out, and before compaction measures them.
     Offer,
-    /// Gate: refuses, holds and lets go of calls by their agent's mode,
+    /// Gate: refuses calls by their agent's mode or wants them approved,
     /// after the protected-paths guard and before confirm-destructive.
     Gate,
 }
@@ -201,6 +199,7 @@ pub struct PermissionModesPlugin;
 
 impl Plugin for PermissionModesPlugin {
     fn build(&self, app: &mut App) {
+        rig_harness::load::<ApprovalPlugin>(app, "rig-basics", "");
         app.add_setting::<Permissions>("permissions")
             .register_type::<PermissionMode>()
             .register_type::<AlwaysAllowed>()
@@ -218,17 +217,19 @@ impl Plugin for PermissionModesPlugin {
                     PermissionSystems::Gate
                         .in_set(Stage::Gate)
                         .after(ProtectedPathsSystems::Gate)
-                        .before(ConfirmSystems),
+                        .before(ConfirmSystems)
+                        .before(ApprovalSystems),
                 ),
             )
             .add_systems(
                 AgentPass,
                 (
                     offer.in_set(PermissionSystems::Offer),
-                    (answered, ask).chain().in_set(PermissionSystems::Gate),
+                    ask.in_set(PermissionSystems::Gate),
                 ),
             )
             .add_observer(inherit)
+            .add_observer(remember)
             .add_systems(PostUpdate, show_mode.in_set(StatusSystems::Show));
         app.add_key_binding(
             KeyBinding::new(KeyPress::key(KeyCode::BackTab), "Cycle the permission mode"),
@@ -259,8 +260,8 @@ fn offer(
 }
 
 /// Decides each call about to run by its agent's mode: lets it run,
-/// refuses it, or holds it with a question, refused when nobody can
-/// answer. A call another gate decided is left alone.
+/// refuses it, or wants it approved, refused when nobody can answer. A
+/// call another gate decided is left alone.
 fn ask(
     mut calls: Query<
         (Entity, &ToolRequest, &Footprint, &ForAgent, &mut Decision),
@@ -303,13 +304,12 @@ fn ask(
                     Some(name) => format!("Subagent \"{name}\""),
                     None => "The agent".to_owned(),
                 };
-                let question = Ask::new(format!("{who} wants to run `{tool}`"))
-                    .body(request.call.function.raw_arguments())
-                    .choice("allow", "Allow")
-                    .choice("always", format!("Always allow `{tool}` for this agent"))
-                    .choice("deny", "Deny");
-                let approval = Approval(tool.to_owned());
-                commands.spawn((question, approval, ForAgent(agent), HoldOf(call)));
+                let text = format!("{who} wants to run `{tool}` in {} mode.", mode.name());
+                let reason = ApprovalReason::new("permission-modes", text)
+                    .remember(ALWAYS, format!("Always allow `{tool}` for this agent"));
+                commands
+                    .entity(call)
+                    .queue(NeedsApproval::add_reason(reason));
                 continue;
             }
         };
@@ -317,40 +317,21 @@ fn ask(
     }
 }
 
-/// Lets a call run, or refuses it, once its question is answered, and
-/// remembers "Always" for the agent; the question lets go of the call
-/// either way. A question closed unanswered denies.
-fn answered(
-    asks: Query<(Entity, &Approval, &Outcome, &HoldOf, &ForAgent), (Added<Outcome>, PluginEffects)>,
-    mut calls: Query<&mut Decision, ToolCalls>,
-    mut always: Query<&mut AlwaysAllowed>,
+/// Adds the tool of a call the user allowed "Always" to its agent's
+/// [`AlwaysAllowed`].
+fn remember(
+    remembered: On<Remembered>,
+    calls: Query<(&ToolRequest, &ForAgent)>,
     mut commands: Commands,
 ) {
-    for (ask, Approval(tool), outcome, &HoldOf(call), &ForAgent(agent)) in &asks {
-        let answer = Answer::of(outcome);
-        let is = |id: &str| answer.as_ref().is_some_and(|answer| answer.is(id));
-        if is("always") {
-            match always.get_mut(agent) {
-                Ok(mut always) => always.0.push(tool.clone()),
-                Err(_) => {
-                    commands
-                        .entity(agent)
-                        .insert(AlwaysAllowed(vec![tool.clone()]));
-                }
-            }
-        }
-        if is("allow") || is("always") {
-            commands.entity(call).insert(Approved);
-        } else {
-            let why = format!(
-                "Denied: the user did not allow this `{tool}` call. Nothing was changed; ask the \
-                 user or do something else."
-            );
-            if let Ok(mut decision) = calls.get_mut(call) {
-                decision.decide(Decider::plugin("permission-modes"), Outcome::refused(why));
-            }
-        }
-        commands.entity(ask).remove::<HoldOf>();
+    let Ok((request, &ForAgent(agent))) = calls.get(remembered.entity) else {
+        return;
+    };
+    if remembered.key == ALWAYS {
+        let tool = request.call.function.name.as_str().to_owned();
+        let mut agent = commands.entity(agent);
+        let mut always = agent.entry::<AlwaysAllowed>();
+        always.or_default().and_modify(|mut it| it.0.push(tool));
     }
 }
 

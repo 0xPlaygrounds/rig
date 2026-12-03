@@ -8,8 +8,10 @@ use rig_harness_test_support::MemoryStore;
 use serde_json::json;
 
 use super::*;
+use crate::permission_modes::{ALWAYS, AlwaysAllowed, PermissionModesPlugin};
+use rig_basics::approval::ALLOW;
 use rig_harness_test_support::{
-    AnswerAsks, Answers, Ended, app_on, connect, first_agent, log_ended, reply, run_until,
+    AnswerAsks, Answers, Ended, app_on, calls, connect, first_agent, log_ended, reply, run_until,
 };
 
 /// The kernel with the real `shell` tool and this plugin, a front that
@@ -101,7 +103,7 @@ fn a_command_denied_with_a_reason_does_not_run_and_its_sibling_does() {
     let asked = &app.world().resource::<Answers>().asked;
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(
-        asked.iter().all(|title| title.starts_with("Allow `rm -rf")),
+        asked.iter().all(|title| title == "Allow `shell`?"),
         "{asked:?}"
     );
     assert!(dir.join("build").is_dir(), "build/ was removed");
@@ -110,7 +112,7 @@ fn a_command_denied_with_a_reason_does_not_run_and_its_sibling_does() {
     assert_eq!(sent.len(), 2, "{sent:?}");
     let denied = sent
         .first()
-        .is_some_and(|denied| denied.contains(&format!("{DENIED}: we need it")));
+        .is_some_and(|denied| denied.contains("The user denied this: we need it"));
     assert!(denied, "{sent:?}");
     assert!(
         sent.get(1)
@@ -157,6 +159,44 @@ fn with_nobody_at_the_terminal_a_destructive_command_is_denied_at_once() {
     assert!(
         matches!(ended.as_slice(), [TurnOutcome::Answered(_)]),
         "{ended:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_destructive_command_in_ask_mode_is_asked_about_once() {
+    let dir = workspace("once");
+    let remove = format!("rm -rf {}/build/", dir.display());
+    let model = MockCompletionModel::from_stream_turns([
+        calls("c1", "shell", json!({ "command": remove })),
+        reply("Done."),
+    ]);
+    let answers = Answers::new([Answer::choice(ALWAYS), Answer::choice(ALLOW)]);
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.add_plugins(AnswerAsks).insert_resource(answers);
+    app.add_plugins((AgentPlugin, SessionLogPlugin, ShellTool))
+        .add_plugins((PermissionModesPlugin, ConfirmDestructivePlugin))
+        .init_resource::<Ended>()
+        .add_observer(log_ended);
+    app.finish();
+    app.update();
+    let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
+    if let Some(connection) = connect(&model) {
+        app.world_mut().entity_mut(agent).insert(connection);
+    }
+    app.world_mut()
+        .trigger(Deliver::new(agent, "clean up", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+
+    let asked = &app.world().resource::<Answers>().asked;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(!dir.join("build").exists(), "build/ was kept");
+    let always = app.world().get::<AlwaysAllowed>(agent);
+    assert_eq!(
+        always.map(|it| it.0.as_slice()),
+        Some(&["shell".to_owned()][..])
     );
     std::fs::remove_dir_all(&dir).ok();
 }
