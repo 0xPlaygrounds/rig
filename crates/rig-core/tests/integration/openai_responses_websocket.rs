@@ -847,7 +847,12 @@ async fn a_turn_dropped_after_its_create_is_accepted_holds_the_session_until_its
     }
     assert_eq!(script.sent().len(), 1, "the create was accepted");
     // Whether the early turn fails or waits is not pinned; it sends nothing.
-    let _early = session.send(CompletionRequest::new("early")).await;
+    // Polled once and dropped, so a session that waits for the delimiter
+    // passes as well as one that refuses.
+    {
+        let mut early = Box::pin(session.send(CompletionRequest::new("early")));
+        let _ = futures::poll!(early.as_mut());
+    }
     assert_eq!(
         script.sent().len(),
         1,
