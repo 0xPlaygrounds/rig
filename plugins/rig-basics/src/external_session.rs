@@ -100,7 +100,7 @@ pub enum OutcomeKind {
     Done,
     /// The task cannot be completed.
     GaveUp,
-    /// A person must answer before continuing.
+    /// A person must answer first.
     NeedsInput,
 }
 
