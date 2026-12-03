@@ -205,14 +205,67 @@ impl<T> Drop for ReceiverStream<T> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub(crate) async fn acquire_concurrency(
+/// Validated admission gate shared by completion and pose models.
+/// Native builds enforce the limit through a Tokio semaphore; WASM builds
+/// run synchronously and keep a zero-sized placeholder.
+#[derive(Clone)]
+pub(crate) struct ConcurrencyGate {
+    #[cfg(not(target_family = "wasm"))]
     semaphore: Arc<tokio::sync::Semaphore>,
-) -> Result<tokio::sync::OwnedSemaphorePermit, CandleError> {
-    semaphore
-        .acquire_owned()
-        .await
-        .map_err(|_| CandleError::ConcurrencyControllerClosed)
+}
+
+impl ConcurrencyGate {
+    pub(crate) const DEFAULT_LIMIT: usize = 1;
+
+    pub(crate) fn new(limit: usize) -> Result<Self, CandleError> {
+        if limit == 0 {
+            return Err(CandleError::InvalidConcurrencyLimit);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if limit > tokio::sync::Semaphore::MAX_PERMITS {
+                return Err(CandleError::InvalidConcurrencyLimit);
+            }
+            Ok(Self {
+                semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
+            })
+        }
+        #[cfg(target_family = "wasm")]
+        Ok(Self {})
+    }
+
+    pub(crate) fn check_open(&self) -> Result<(), CandleError> {
+        #[cfg(not(target_family = "wasm"))]
+        if self.semaphore.is_closed() {
+            return Err(CandleError::ConcurrencyControllerClosed);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, CandleError> {
+        Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| CandleError::ConcurrencyControllerClosed)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+impl ConcurrencyGate {
+    pub(crate) fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    pub(crate) fn close(&self) {
+        self.semaphore.close();
+    }
+
+    pub(crate) fn try_acquire(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
+        Arc::clone(&self.semaphore).try_acquire_owned()
+    }
 }
 
 impl RuntimeDevice {

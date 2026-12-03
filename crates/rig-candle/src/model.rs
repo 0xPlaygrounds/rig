@@ -44,16 +44,15 @@ use crate::profile::{ArtifactFormat, LoaderBackend, definition_for};
 #[cfg(test)]
 use crate::profile::{BEGIN_OF_TEXT, END_HEADER, END_OF_TURN, IM_END, IM_START, START_HEADER};
 use crate::profile::{ConversationProtocol, ModelArchitecture, Quantization};
-use crate::runtime::CancellationSignal;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::runtime::TestControl;
 #[cfg(not(target_family = "wasm"))]
-use crate::runtime::{CancelOnDrop, ReceiverStream, acquire_concurrency};
+use crate::runtime::{CancelOnDrop, ReceiverStream};
+use crate::runtime::{CancellationSignal, ConcurrencyGate};
 use crate::types::*;
 #[cfg(test)]
 use crate::validation::*;
 
-const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 1;
 #[cfg(not(target_family = "wasm"))]
 const STREAM_CHANNEL_CAPACITY: usize = 8;
 
@@ -118,7 +117,7 @@ impl CandleModel {
             source: ModelSource::Owned(artifacts),
             family: None,
             generation: GenerationConfig::default(),
-            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_concurrent_requests: ConcurrencyGate::DEFAULT_LIMIT,
         }
     }
 
@@ -132,7 +131,7 @@ impl CandleModel {
             source: ModelSource::BorrowedGguf(data),
             family: None,
             generation: GenerationConfig::default(),
-            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_concurrent_requests: ConcurrencyGate::DEFAULT_LIMIT,
         }
     }
 
@@ -226,22 +225,14 @@ impl<'a> CandleModelBuilder<'a> {
     /// Validates all artifacts and loads model tensors onto the CPU.
     pub fn build(self) -> Result<CandleModel, CandleError> {
         validate_generation(&self.generation, None)?;
-        if self.max_concurrent_requests == 0 {
-            return Err(CandleError::InvalidConcurrencyLimit);
-        }
+        let concurrency = ConcurrencyGate::new(self.max_concurrent_requests)?;
         let loaded = match self.source {
-            ModelSource::Owned(artifacts) => load_model_with_family(
-                artifacts,
-                self.family,
-                self.generation,
-                self.max_concurrent_requests,
-            )?,
-            ModelSource::BorrowedGguf(data) => load_gguf_model(
-                data,
-                self.family,
-                self.generation,
-                self.max_concurrent_requests,
-            )?,
+            ModelSource::Owned(artifacts) => {
+                load_model_with_family(artifacts, self.family, self.generation, concurrency)?
+            }
+            ModelSource::BorrowedGguf(data) => {
+                load_gguf_model(data, self.family, self.generation, concurrency)?
+            }
         };
         Ok(CandleModel {
             state: Arc::new(loaded),
@@ -617,9 +608,8 @@ impl Transport<Generation> for CandleModel {
         let mode = exchange.mode;
         // A closed admission controller refuses before anything runs, as
         // opening a completion or a stream always has.
-        #[cfg(not(target_family = "wasm"))]
-        if self.state.concurrency.is_closed() {
-            return Opening::failed(CandleError::ConcurrencyControllerClosed.into());
+        if let Err(error) = self.state.concurrency.check_open() {
+            return Opening::failed(error.into());
         }
         let model = self.clone();
         Opening::new(async move {
@@ -653,7 +643,7 @@ impl CandleModel {
         {
             let cancellation = CancellationSignal::default();
             let mut cancel_on_drop = CancelOnDrop::new(cancellation.clone());
-            let permit = acquire_concurrency(Arc::clone(&loaded.concurrency)).await?;
+            let permit = loaded.concurrency.acquire().await?;
             let loaded = Arc::clone(loaded);
             let result = tokio::task::spawn_blocking(move || {
                 let result = loaded
@@ -690,7 +680,7 @@ impl CandleModel {
         {
             let cancellation = CancellationSignal::default();
             let mut cancel_on_drop = CancelOnDrop::new(cancellation.clone());
-            let permit = acquire_concurrency(Arc::clone(&loaded.concurrency)).await?;
+            let permit = loaded.concurrency.acquire().await?;
             let loaded = Arc::clone(loaded);
             let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
             let producer_sender = sender.clone();
