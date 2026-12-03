@@ -295,18 +295,17 @@ impl Linear {
     /// stop as the run's end, mutes everything after it, and exits the app
     /// as a signal does, which stops the turn and its tool calls.
     fn stop(&mut self, by: Option<&str>, commands: &mut Commands) {
-        if self.halted {
-            return;
+        if !self.halted {
+            let by = by.unwrap_or("a person on Linear");
+            let stopped = Activity::Error(format!("Stopped at the request of {by}."));
+            if !self.external_plan && stopped.outcome().is_some_and(|end| self.plan.end(end)) {
+                self.send_plan();
+            }
+            self.queue(Job::Activity(stopped));
+            self.reported = true;
+            self.halted = true;
+            commands.trigger(Exit(ExitReason::Signal));
         }
-        if !self.external_plan && self.plan.end(OutcomeKind::GaveUp) {
-            self.send_plan();
-        }
-        let by = by.unwrap_or("a person on Linear");
-        let stopped = Activity::Error(format!("Stopped at the request of {by}."));
-        self.queue(Job::Activity(stopped));
-        self.reported = true;
-        self.halted = true;
-        commands.trigger(Exit(ExitReason::Signal));
     }
 
     /// Queues `activity`, unless the agent reported the outcome since its
@@ -324,7 +323,8 @@ impl Linear {
         }
     }
 
-    /// Posts the run's end and closes the plan to match; ignores non-ending activities.
+    /// Posts the run's end and closes the plan to match. Non-ending activities are ignored
+    /// because only `outcome` and `fallback` call it, and both produce ending activities.
     fn end(&mut self, activity: Activity) {
         if let Some(outcome) = activity.outcome() {
             self.queue(Job::Activity(activity));

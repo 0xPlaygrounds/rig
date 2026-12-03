@@ -132,7 +132,7 @@ fn secrets_straddling_truncation_cutoffs_are_scrubbed_before_cutting() {
 }
 
 #[test]
-fn only_passing_thoughts_and_actions_are_ephemeral() {
+fn ephemerality_and_outcome_per_activity() {
     use OutcomeKind::{Done, GaveUp, NeedsInput};
     let action = Activity::Action {
         action: "Ran".into(),

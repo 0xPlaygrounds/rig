@@ -582,7 +582,7 @@ fn call_outcome(app: &mut App, agent: Entity, args: OutcomeArgs) -> Option<Entit
 }
 
 #[test]
-fn a_reported_outcome_posts_at_once_and_mutes_the_rest_of_the_turn() {
+fn a_reported_outcome_posts_at_once_closes_the_plan_to_match_and_mutes_the_turn() {
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return;
     };
@@ -594,9 +594,9 @@ fn a_reported_outcome_posts_at_once_and_mutes_the_rest_of_the_turn() {
         let linear = StandIn::start();
         let mut app = active_app(&linear.url, PLAN, &runtime);
         wait_until_started(&mut app);
-        let Some(main) = main_agent_of(&mut app) else {
-            return;
-        };
+        let main = main_agent_of(&mut app);
+        assert!(main.is_some(), "active_app spawns a main agent");
+        let Some(main) = main else { return };
         let args = OutcomeArgs {
             status,
             summary: " The tests need a database. ".to_owned(),
