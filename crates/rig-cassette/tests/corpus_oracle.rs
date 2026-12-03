@@ -150,7 +150,7 @@ fn the_header_sets_nest_as_stated() {
             );
         }
         for key in log.header.signature.keys() {
-            if key.parts().owner.as_deref() == Some("host") {
+            if key.owner() == Some("host") {
                 assert!(!log.header.required.contains_key(key), "{name}: `{key}`");
             }
         }

@@ -53,6 +53,20 @@ impl fmt::Display for EffectId {
 }
 
 /// String identifier for a registered handler, serializable without a live handle.
+///
+/// Keys follow one grammar:
+///
+/// ```text
+/// [<owner>/]<name>[#<generation>]     where <name> is [<kind>:]<label>
+/// ```
+///
+/// `golden/tool:add#2` has owner `golden`, kind `tool`, label `add`,
+/// generation `2`; `host/note` has owner `host`, no kind, label `note`;
+/// `model:fast` has no owner, kind `model`, label `fast`. The owner is the
+/// text before the first `/`, the kind the text before the first `:` of
+/// what follows, the generation the canonical `u64` digits after the last
+/// `#`; a label holds anything else, including leading-zero or overflowing
+/// numeric suffixes.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HandlerKey(Arc<str>);
@@ -63,54 +77,62 @@ impl HandlerKey {
         Self(key.into())
     }
 
+    /// Build a key from its grammar parts:
+    /// `[<owner>/][<kind>:]<label>[#<generation>]`.
+    pub fn from_parts(
+        owner: Option<&str>,
+        kind: Option<&str>,
+        label: &str,
+        generation: Option<u64>,
+    ) -> Self {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        if let Some(owner) = owner {
+            out.push_str(owner);
+            out.push('/');
+        }
+        if let Some(kind) = kind {
+            out.push_str(kind);
+            out.push(':');
+        }
+        out.push_str(label);
+        if let Some(generation) = generation {
+            let _ = write!(out, "#{generation}");
+        }
+        Self::from(out)
+    }
+
     /// The key as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Parses the key into [`KeyParts`] without failure. Formatting the parts
-    /// reproduces the original key.
-    pub fn parts(&self) -> KeyParts {
-        KeyParts::parse(&self.0)
-    }
-}
-
-/// A key's parts, by the grammar every key the tree mints follows:
-///
-/// ```text
-/// [<owner>/]<name>[#<generation>]     where <name> is [<kind>:]<label>
-/// ```
-///
-/// `golden/tool:add#2` is owner `golden`, kind `tool`, label `add`,
-/// generation `2`; `host/note` is owner `host`, no kind, label `note`;
-/// `model:fast` is no owner, kind `model`, label `fast`. The owner is the
-/// text before the first `/`, the kind the text before the first `:` of
-/// what follows, the generation the digits after the last `#`; a label
-/// holds anything else, so a key whose label contains one of those
-/// separators is read as its grammar says, not as its author meant. The
-/// string is the wire form; this is how a reader takes it apart without
-/// a hand parser of its own.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct KeyParts {
     /// The program or host the key belongs to (`golden`, `host`).
-    pub owner: Option<Arc<str>>,
-    /// The family-shaped prefix of the name (`model`, `tool`, `retrieve`).
-    pub kind: Option<Arc<str>>,
-    /// The name proper: a model label, a tool name, `retrieve`, `note`.
-    pub label: Arc<str>,
-    /// The disambiguating generation (`#2`): the same tool registered
-    /// again under a fresh key. Only canonical `u64` decimal suffixes are
-    /// generations; leading zeroes and overflow remain literal label text.
-    pub generation: Option<u64>,
-}
+    pub fn owner(&self) -> Option<&str> {
+        self.split().0
+    }
 
-impl KeyParts {
-    /// Read `key` by the grammar.
-    pub fn parse(key: &str) -> Self {
+    /// The family-shaped prefix of the name (`model`, `tool`, `retrieve`).
+    pub fn kind(&self) -> Option<&str> {
+        self.split().1
+    }
+
+    /// The name proper: a model label, a tool name, `retrieve`, `note`.
+    pub fn label(&self) -> &str {
+        self.split().2
+    }
+
+    /// The disambiguating generation (`#2`): only canonical `u64` decimal
+    /// suffixes after the last `#` parse as generations.
+    pub fn generation(&self) -> Option<u64> {
+        self.split().3
+    }
+
+    fn split(&self) -> (Option<&str>, Option<&str>, &str, Option<u64>) {
+        let key: &str = &self.0;
         let (owner, rest) = match key.split_once('/') {
-            Some((owner, rest)) if !owner.is_empty() && !rest.is_empty() => {
-                (Some(Arc::from(owner)), rest)
-            }
+            Some((owner, rest)) if !owner.is_empty() && !rest.is_empty() => (Some(owner), rest),
             _ => (None, key),
         };
         let (rest, generation) = match rest.rsplit_once('#') {
@@ -127,33 +149,10 @@ impl KeyParts {
             _ => (rest, None),
         };
         let (kind, label) = match rest.split_once(':') {
-            Some((kind, label)) if !kind.is_empty() && !label.is_empty() => {
-                (Some(Arc::from(kind)), label)
-            }
+            Some((kind, label)) if !kind.is_empty() && !label.is_empty() => (Some(kind), label),
             _ => (None, rest),
         };
-        Self {
-            owner,
-            kind,
-            label: Arc::from(label),
-            generation,
-        }
-    }
-}
-
-impl fmt::Display for KeyParts {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(owner) = &self.owner {
-            write!(f, "{owner}/")?;
-        }
-        if let Some(kind) = &self.kind {
-            write!(f, "{kind}:")?;
-        }
-        f.write_str(&self.label)?;
-        if let Some(generation) = self.generation {
-            write!(f, "#{generation}")?;
-        }
-        Ok(())
+        (owner, kind, label, generation)
     }
 }
 

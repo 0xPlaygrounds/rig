@@ -44,8 +44,7 @@ fn handler_key_is_a_transparent_string() {
 
 #[test]
 fn a_key_is_read_by_its_grammar_and_written_back() {
-    use super::KeyParts;
-    for (key, owner, kind, label, generation) in [
+    for (raw, owner, kind, label, generation) in [
         (
             "golden/tool:add#2",
             Some("golden"),
@@ -73,23 +72,20 @@ fn a_key_is_read_by_its_grammar_and_written_back() {
         ("retrieve", None, None, "retrieve", None),
         ("not-a-model", None, None, "not-a-model", None),
     ] {
-        let parts = HandlerKey::from(key).parts();
-        assert_eq!(parts.owner.as_deref(), owner, "{key}: owner");
-        assert_eq!(parts.kind.as_deref(), kind, "{key}: kind");
-        assert_eq!(parts.label.as_ref(), label, "{key}: label");
-        assert_eq!(parts.generation, generation, "{key}: generation");
-        assert_eq!(
-            HandlerKey::from(parts.to_string()),
-            HandlerKey::from(key),
-            "{key}: round trip"
-        );
-        assert_eq!(parts.to_string(), key);
-        assert_eq!(KeyParts::parse(key), parts);
+        let key = HandlerKey::from(raw);
+        assert_eq!(key.owner(), owner, "{raw}: owner");
+        assert_eq!(key.kind(), kind, "{raw}: kind");
+        assert_eq!(key.label(), label, "{raw}: label");
+        assert_eq!(key.generation(), generation, "{raw}: generation");
+        let rebuilt =
+            HandlerKey::from_parts(key.owner(), key.kind(), key.label(), key.generation());
+        assert_eq!(rebuilt, key, "{raw}: round trip");
+        assert_eq!(rebuilt.as_str(), raw);
     }
     // A generation is digits after the last `#`; anything else is label.
-    let odd = HandlerKey::from("host/tool:a#b").parts();
-    assert_eq!(odd.label.as_ref(), "a#b");
-    assert_eq!(odd.generation, None);
+    let odd = HandlerKey::from("host/tool:a#b");
+    assert_eq!(odd.label(), "a#b");
+    assert_eq!(odd.generation(), None);
 }
 
 #[test]
@@ -97,18 +93,27 @@ fn noncanonical_numeric_generations_preserve_the_key() {
     for suffix in ["00", "01", "0009", "18446744073709551616", "+1", "-1"] {
         let raw = format!("host/tool:a#{suffix}");
         let key = HandlerKey::from(raw.as_str());
-        let parts = key.parts();
+        let rebuilt =
+            HandlerKey::from_parts(key.owner(), key.kind(), key.label(), key.generation());
         assert_eq!(
-            parts.to_string(),
+            rebuilt.as_str(),
             raw,
             "a literal suffix must survive parsing"
         );
-        assert_eq!(parts.generation, None);
-        assert_eq!(parts.label.as_ref(), format!("a#{suffix}"));
+        assert_eq!(key.generation(), None);
+        assert_eq!(key.label(), format!("a#{suffix}"));
     }
     let maximum = HandlerKey::from("tool:a#18446744073709551615");
-    assert_eq!(maximum.parts().generation, Some(u64::MAX));
-    assert_eq!(maximum.parts().to_string(), maximum.as_str());
+    assert_eq!(maximum.generation(), Some(u64::MAX));
+    assert_eq!(
+        HandlerKey::from_parts(
+            maximum.owner(),
+            maximum.kind(),
+            maximum.label(),
+            maximum.generation()
+        ),
+        maximum
+    );
 }
 
 #[test]
