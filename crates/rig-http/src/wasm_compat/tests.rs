@@ -1,3 +1,5 @@
+#![cfg(not(target_family = "wasm"))]
+
 use super::{Elapsed, timeout};
 use std::time::Duration;
 
