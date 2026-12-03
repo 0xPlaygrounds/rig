@@ -412,3 +412,67 @@ fn a_recording_keeps_every_event_whatever_its_ids_copy() {
     events.extend(framer.finish_recording().events);
     assert_eq!(events.len(), 10);
 }
+
+/// A framer that once parsed a recording still refuses, on a later `push`, an
+/// event whose copy of the last id takes it past the limit, before yielding it,
+/// as a framer that never recorded does.
+#[test]
+fn a_push_after_a_recording_keeps_the_limit() {
+    let body = format!("id: {}\ndata: x\n\n", "i".repeat(20));
+    let yields = |framer: &mut SseFramer| -> Vec<Result<String, usize>> {
+        framer
+            .push(body.as_bytes())
+            .map(|event| {
+                event
+                    .map(|event| event.data)
+                    .map_err(|refused| refused.asked)
+            })
+            .collect()
+    };
+    let fresh = yields(&mut SseFramer::with_limit(30));
+    let mut recorded = SseFramer::with_limit(30);
+    recorded.push_recording(b"");
+    assert_eq!(yields(&mut recorded), fresh);
+
+    let mut finished = SseFramer::with_limit(30);
+    finished.finish_recording();
+    assert_eq!(yields(&mut finished), fresh);
+}
+
+/// A recording may leave an id or event type larger than the live limit; a
+/// later `push` still refuses once and yields nothing after.
+#[test]
+fn a_push_after_an_over_limit_recording_refuses_once() {
+    for field in ["id", "event"] {
+        let mut framer = SseFramer::with_limit(30);
+        let line = format!("{field}: {}\n", "x".repeat(40));
+        framer.push_recording(line.as_bytes());
+        let events: Vec<_> = framer.push(b"\n").collect();
+        assert_eq!(
+            events,
+            [Err(TooLarge {
+                limit: 30,
+                asked: 40,
+            })],
+            "field {field}"
+        );
+        assert_eq!(framer.push(b"data: after\n\n").count(), 0, "field {field}");
+    }
+}
+
+/// A refused framer stays refused for recording methods too: neither
+/// `push_recording` nor `finish_recording` yields events or lines afterward.
+#[test]
+fn a_refused_sse_framer_records_nothing_more() {
+    let mut framer = SseFramer::with_limit(1);
+    let events: Vec<_> = framer.push(b"xx").collect();
+    assert_eq!(events, [Err(TooLarge { limit: 1, asked: 2 })]);
+
+    let recorded = framer.push_recording(b"data: x\n\ndata: tail");
+    assert!(recorded.events.is_empty());
+    assert!(recorded.lines.is_empty());
+
+    let finished = framer.finish_recording();
+    assert!(finished.events.is_empty());
+    assert!(finished.lines.is_empty());
+}
