@@ -5,7 +5,9 @@
 //! a reason's [`ApprovalReason::remember`] choice does too, and triggers
 //! [`Remembered`] for its plugin to keep; [`DENY`], or a text alone, refuses
 //! it with the user's note; with nobody to answer ([`Answerers`]) it is
-//! refused at once.
+//! refused at once. An [`Approved`] from elsewhere, such as a batch or a
+//! grant, does not approve a reason that offers a remembered choice: only
+//! this question, showing that reason, does.
 //!
 //! ```
 //! use rig_basics::approval::{Approved, NeedsApproval};
@@ -61,7 +63,8 @@ pub struct ApprovalReason {
     pub text: String,
     /// A further choice, by key and label, that approves the effect and
     /// that the plugin keeps for later ones, such as `("session", "Allow
-    /// for this session")`.
+    /// for this session")`. A key of [`ALLOW`] or [`DENY`] is reserved:
+    /// that choice is not offered.
     pub remember: Option<(String, String)>,
 }
 
@@ -75,22 +78,33 @@ impl ApprovalReason {
         }
     }
 
-    /// Offers the choice `label`, answered by its `key`, which is neither
-    /// [`ALLOW`] nor [`DENY`]: it approves the effect and triggers
-    /// [`Remembered`] with `key` on it.
+    /// Offers the choice `label`: it approves the effect and triggers
+    /// [`Remembered`] with this reason's `by` and `key`. Only a question
+    /// offering it approves this reason. A `key` of [`ALLOW`] or [`DENY`]
+    /// offers nothing.
     pub fn remember(mut self, key: impl Into<String>, label: impl Into<String>) -> Self {
         self.remember = Some((key.into(), label.into()));
         self
     }
+
+    /// The remembered choice offered: its id in the question, key and label.
+    fn choice(&self) -> Option<(String, &str, &str)> {
+        let (key, label) = self.remember.as_ref()?;
+        let reserved = key == ALLOW || key == DENY;
+        (!reserved).then(|| (format!("{}:{key}", self.by), key.as_str(), label.as_str()))
+    }
 }
 
-/// Triggered on an effect the user approved with the choice `key` of a
-/// reason's [`ApprovalReason::remember`].
+/// Triggered on an effect the user approved with the choice `key` of the
+/// plugin `by`'s [`ApprovalReason::remember`]. A plugin acts only on its
+/// own `by`.
 #[derive(EntityEvent, Clone, Debug)]
 pub struct Remembered {
     /// The effect.
     pub entity: Entity,
-    /// The choice.
+    /// The plugin whose reason offered the choice.
+    pub by: String,
+    /// The choice's key.
     pub key: String,
 }
 
@@ -134,9 +148,20 @@ pub struct Approved;
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ApprovalSystems;
 
-/// On an [`Ask`] about approving the effect it holds.
+/// On an [`Ask`] about approving the effect it holds: the plugins whose
+/// reasons it shows, and its remembered choices by id, with their plugin
+/// and key.
 #[derive(Component)]
-struct Approving;
+struct Approving {
+    by: Vec<String>,
+    remembered: Vec<(String, String, String)>,
+}
+
+/// On an effect the harness's question approved: the plugins whose reasons
+/// it showed.
+#[derive(Component)]
+#[component(storage = "SparseSet")]
+struct ApprovedFor(Vec<String>);
 
 /// Asks the user to approve each effect that [`NeedsApproval`]. A plugin
 /// that asks loads it ([`rig_harness::load`]).
@@ -157,7 +182,9 @@ impl Plugin for ApprovalPlugin {
 }
 
 /// Asks about each undecided, unheld effect that needs approval, holding
-/// it, or refuses it with nobody to ask.
+/// it, or refuses it with nobody to ask. An approved one is asked about
+/// only for a reason with a remembered choice that no question of this
+/// plugin showed.
 fn ask(
     mut effects: Query<
         (
@@ -166,15 +193,21 @@ fn ask(
             Option<&ForAgent>,
             Option<&ToolRequest>,
             Option<&EffectRequest>,
+            (Has<Approved>, Option<&ApprovedFor>),
             &mut Decision,
         ),
-        (ReadyToStart, Without<Approved>, Without<Ask>),
+        (ReadyToStart, Without<Ask>),
     >,
     answerers: Answerers,
     mut commands: Commands,
 ) {
-    for (effect, needs, agent, tool, request, mut decision) in &mut effects {
-        if decision.is_decided() || needs.reasons.is_empty() {
+    for (effect, needs, agent, tool, request, (approved, approved_for), mut decision) in
+        &mut effects
+    {
+        let shown = |by: &String| approved_for.is_some_and(|it| it.0.contains(by));
+        let pending =
+            |reason: &ApprovalReason| !approved || reason.choice().is_some() && !shown(&reason.by);
+        if decision.is_decided() || !needs.reasons.iter().any(pending) {
             continue;
         }
         let agent = agent.map(|&ForAgent(agent)| agent);
@@ -211,11 +244,19 @@ fn ask(
             .body(body)
             .choice(DENY, "Deny")
             .choice(ALLOW, "Allow");
-        for (key, label) in needs.reasons.iter().filter_map(|it| it.remember.as_ref()) {
-            ask = ask.choice(key.as_str(), label.as_str());
+        let mut remembered = Vec::new();
+        for reason in &needs.reasons {
+            let Some((id, key, label)) = reason.choice() else {
+                continue;
+            };
+            if remembered.iter().all(|(it, _, _)| *it != id) {
+                ask = ask.choice(id.as_str(), label);
+                remembered.push((id, reason.by.clone(), key.to_owned()));
+            }
         }
-        let ask = ask.free_text();
-        let mut asking = commands.spawn((ask, Approving, HoldOf(effect)));
+        let by = needs.reasons.iter().map(|it| it.by.clone()).collect();
+        let approving = Approving { by, remembered };
+        let mut asking = commands.spawn((ask.free_text(), approving, HoldOf(effect)));
         if let Some(agent) = agent {
             asking.insert(ForAgent(agent));
         }
@@ -226,24 +267,25 @@ fn ask(
 /// [`Remembered`], or it is refused with the reason typed, and the question
 /// lets go of it.
 fn answered(
-    asks: Query<(Entity, &Outcome, &HoldOf), (With<Approving>, Added<Outcome>)>,
-    mut effects: Query<(&mut Decision, Option<&NeedsApproval>), Without<Ask>>,
+    asks: Query<(Entity, &Outcome, &HoldOf, &Approving), Added<Outcome>>,
+    mut effects: Query<&mut Decision, Without<Ask>>,
     mut commands: Commands,
 ) {
-    for (ask, outcome, &HoldOf(effect)) in &asks {
+    for (ask, outcome, &HoldOf(effect), approving) in &asks {
         let answer = Answer::of(outcome);
         let remembered = answer.as_ref().and_then(|answer| {
-            let needs = effects.get(effect).ok().and_then(|(_, needs)| needs)?;
-            let keys = needs.reasons.iter().filter_map(|it| it.remember.as_ref());
-            keys.map(|(key, _)| key).find(|key| answer.is(key)).cloned()
+            let mut offered = approving.remembered.iter();
+            offered.find(|(id, _, _)| answer.is(id))
         });
         match answer {
             Some(answer) if answer.is(ALLOW) || remembered.is_some() => {
-                commands.entity(effect).insert(Approved);
-                if let Some(key) = remembered {
+                let approved_for = ApprovedFor(approving.by.clone());
+                commands.entity(effect).insert((Approved, approved_for));
+                if let Some((_, by, key)) = remembered {
                     commands.trigger(Remembered {
                         entity: effect,
-                        key,
+                        by: by.clone(),
+                        key: key.clone(),
                     });
                 }
             }
@@ -253,7 +295,7 @@ fn answered(
                     Some(reason) if !reason.is_empty() => format!("The user denied this: {reason}"),
                     _ => "The user denied this.".to_owned(),
                 };
-                if let Ok((mut decision, _)) = effects.get_mut(effect) {
+                if let Ok(mut decision) = effects.get_mut(effect) {
                     decision.decide(Decider::Person, Outcome::refused(why));
                 }
             }

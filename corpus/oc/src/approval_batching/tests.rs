@@ -7,12 +7,13 @@ use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_harness::ask::AskPlugin;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
-    Ended, MemoryStore, app_on, connect, first_agent, log_ended, reply, run_until, scratch_dir,
-    tui_view,
+    Ended, MemoryStore, answer_open, app_on, connect, first_agent, log_ended, reply, run_until,
+    scratch_dir, tui_view,
 };
 use serde_json::json;
 
 use super::*;
+use rig_basics::approval::ApprovalReason;
 
 const RULES: &str = r#"
 [[ask]]
@@ -236,6 +237,52 @@ fn with_nobody_to_answer_every_call_needing_approval_is_denied_without_a_questio
     }
     assert!(dir.join("a.txt").exists() && dir.join("b.txt").exists());
     assert!(!dir.join("git.log").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Wants `git push` approved with a remembered choice offered.
+fn remembering(
+    calls: Query<(Entity, &ToolRequest), (ToolCalls, Added<Admitted>)>,
+    mut commands: Commands,
+) {
+    for (call, request) in &calls {
+        if request.call.function.arguments.get("command") == Some(&json!("git push")) {
+            let reason = ApprovalReason::new("test", "It pushes.").remember("always", "Always");
+            commands
+                .entity(call)
+                .queue(NeedsApproval::add_reason(reason));
+        }
+    }
+}
+
+#[test]
+fn a_call_offering_a_remembered_choice_is_asked_about_alone_with_it() {
+    let dir = project("remembered");
+    let model = MockCompletionModel::from_stream_turns([reply_one(), reply("Done.")]);
+    let (mut app, wakes, agent) = start(&dir, &model, false);
+    app.add_systems(AgentPass, remembering.in_set(Stage::Prepare));
+    app.world_mut().spawn(Answerer::default());
+    app.world_mut()
+        .trigger(Deliver::new(agent, "clean up", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| world.resource::<Opened>().0 > 0);
+
+    let mut batches = app.world_mut().query::<&ApprovalBatch>();
+    let rows: Vec<String> = batches
+        .iter(app.world())
+        .flat_map(|batch| batch.rows.iter().map(|row| row.summary.clone()))
+        .collect();
+    assert_eq!(rows, ["rm a.txt", "rm b.txt"]);
+    // Once the batch is answered, `git push` gets its own question.
+    let deny = Answer::text("no");
+    assert!(answer_open(app.world_mut(), "Approve 2 tool calls?", &deny));
+    let offered = |world: &World| {
+        let asks = world.try_query_filtered::<&Ask, (Without<Outcome>, Without<ApprovalBatch>)>();
+        let asks = asks.map(|mut asks| asks.iter(world).cloned().collect::<Vec<_>>());
+        let choices = asks.into_iter().flatten().flat_map(|ask| ask.choices);
+        choices.map(|it| it.id).collect::<Vec<_>>()
+    };
+    run_until(&mut app, &wakes, |world| !offered(world).is_empty());
+    assert_eq!(offered(app.world()), ["deny", "allow", "test:always"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 

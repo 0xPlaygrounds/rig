@@ -334,11 +334,12 @@ fn a_new_sessions_automatic_pick_is_never_the_default() {
 }
 
 #[test]
-fn an_allowed_call_runs_and_a_denied_one_does_not() {
+fn an_allowed_or_always_allowed_call_runs_and_a_denied_one_does_not() {
     let place = Place::new("permission");
     let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
         for (answering, status) in [
             (Answering::Allow, acp::ToolCallStatus::Completed),
+            (Answering::Always, acp::ToolCallStatus::Completed),
             (Answering::Deny, acp::ToolCallStatus::Failed),
         ] {
             driven.answering(answering);

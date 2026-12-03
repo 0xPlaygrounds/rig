@@ -25,7 +25,7 @@ use crate::confirm_destructive::ConfirmSystems;
 use crate::plan_mode::PlanModeSystems;
 use crate::protected_paths::ProtectedPathsSystems;
 use rig_basics::approval::{
-    ApprovalPlugin, ApprovalReason, ApprovalSystems, Approved, NeedsApproval, Remembered,
+    ApprovalPlugin, ApprovalReason, ApprovalSystems, NeedsApproval, Remembered,
 };
 use rig_basics::subagents::{SpawnSubagent, SpawnedAgent};
 use rig_harness::prelude::*;
@@ -178,8 +178,12 @@ impl Permissions {
 #[reflect(Component, Saved, Default, Clone)]
 pub struct AlwaysAllowed(pub Vec<String>);
 
-/// The choice that adds the call's tool to its agent's [`AlwaysAllowed`].
+/// The key of the choice that adds the call's tool to its agent's
+/// [`AlwaysAllowed`].
 pub const ALWAYS: &str = "always";
+
+/// This plugin's name, on its reasons and refusals.
+const NAME: &str = "permission-modes";
 
 /// The plugin's stage systems, for other plugins to order against.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -261,11 +265,13 @@ fn offer(
 
 /// Decides each call about to run by its agent's mode: lets it run,
 /// refuses it, or wants it approved, refused when nobody can answer. A
-/// call another gate decided is left alone.
+/// call another gate decided is left alone. An approval from elsewhere
+/// never lifts a refusal, and only the question that showed this reason
+/// approves it.
 fn ask(
     mut calls: Query<
         (Entity, &ToolRequest, &Footprint, &ForAgent, &mut Decision),
-        (ReadyToStart, ToolCalls, Without<Approved>),
+        (ReadyToStart, ToolCalls),
     >,
     agents: Query<(
         Option<&Name>,
@@ -305,7 +311,7 @@ fn ask(
                     None => "The agent".to_owned(),
                 };
                 let text = format!("{who} wants to run `{tool}` in {} mode.", mode.name());
-                let reason = ApprovalReason::new("permission-modes", text)
+                let reason = ApprovalReason::new(NAME, text)
                     .remember(ALWAYS, format!("Always allow `{tool}` for this agent"));
                 commands
                     .entity(call)
@@ -313,7 +319,7 @@ fn ask(
                 continue;
             }
         };
-        decision.decide(Decider::plugin("permission-modes"), Outcome::refused(why));
+        decision.decide(Decider::plugin(NAME), Outcome::refused(why));
     }
 }
 
@@ -327,7 +333,7 @@ fn remember(
     let Ok((request, &ForAgent(agent))) = calls.get(remembered.entity) else {
         return;
     };
-    if remembered.key == ALWAYS {
+    if remembered.by == NAME && remembered.key == ALWAYS {
         let tool = request.call.function.name.as_str().to_owned();
         let mut agent = commands.entity(agent);
         let mut always = agent.entry::<AlwaysAllowed>();

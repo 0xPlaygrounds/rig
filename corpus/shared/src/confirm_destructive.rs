@@ -9,7 +9,7 @@
 use bevy_log::warn;
 use regex::Regex;
 use rig_basics::approval::{
-    ApprovalPlugin, ApprovalReason, ApprovalSystems, Approved, NeedsApproval, Remembered,
+    ApprovalPlugin, ApprovalReason, ApprovalSystems, NeedsApproval, Remembered,
 };
 use rig_harness::prelude::*;
 use rig_tools::{Shell, ShellArgs};
@@ -30,8 +30,12 @@ pub const BUILT_IN: &[&str] = &[
 /// What the model reads for a matching call with nobody to answer.
 pub const HEADLESS: &str = "needs approval; not available non-interactively";
 
-/// Runs the call, and any later one matching its pattern this session.
-pub const SESSION: &str = "session";
+/// The key of the choice that runs the call and any later one matching its
+/// pattern this session, before the pattern shown: `session:<pattern>`.
+pub const SESSION: &str = "session:";
+
+/// This plugin's name, on its reasons and refusals.
+const NAME: &str = "confirm-destructive";
 
 /// The `[confirm]` table of `settings.toml`.
 #[derive(Resource, Deserialize, Default)]
@@ -96,12 +100,10 @@ impl Plugin for ConfirmDestructivePlugin {
 }
 
 /// Wants each destructive `shell` call about to run approved, or refuses it
-/// with nobody to ask; any other runs.
+/// with nobody to ask; any other runs. Only the question that showed this
+/// reason approves it.
 fn gate(
-    mut calls: Query<
-        (Entity, &ToolRequest, &ForAgent, &mut Decision),
-        (ReadyToStart, ToolCalls, Without<Approved>),
-    >,
+    mut calls: Query<(Entity, &ToolRequest, &ForAgent, &mut Decision), (ReadyToStart, ToolCalls)>,
     patterns: Res<DestructivePatterns>,
     allowed: Res<SessionAllowances>,
     answerers: Answerers,
@@ -126,34 +128,24 @@ fn gate(
         };
         if !answerers.can_answer(Some(agent)) {
             decision.decide(
-                Decider::plugin("confirm-destructive"),
+                Decider::plugin(NAME),
                 Outcome::refused(format!("`{command}` {HEADLESS}")),
             );
             continue;
         }
-        let reason = ApprovalReason::new("confirm-destructive", format!("It matches `{pattern}`."))
-            .remember(SESSION, "Allow for this session");
+        let reason = ApprovalReason::new(NAME, format!("It matches `{pattern}`."))
+            .remember(format!("{SESSION}{pattern}"), "Allow for this session");
         commands
             .entity(call)
             .queue(NeedsApproval::add_reason(reason));
     }
 }
 
-/// Keeps the pattern of a call the user allowed for the session.
-fn remember(
-    remembered: On<Remembered>,
-    calls: Query<&ToolRequest>,
-    patterns: Res<DestructivePatterns>,
-    mut allowed: ResMut<SessionAllowances>,
-) {
-    let Ok(ToolRequest { call }) = calls.get(remembered.entity) else {
-        return;
-    };
-    let Ok(ShellArgs { command, .. }) = ShellArgs::deserialize(&call.function.arguments) else {
-        return;
-    };
-    if let Some(pattern) = patterns.matching(&command).map(Regex::as_str)
-        && remembered.key == SESSION
+/// Keeps the pattern the question showed, for the session, when the user
+/// allowed it so.
+fn remember(remembered: On<Remembered>, mut allowed: ResMut<SessionAllowances>) {
+    let pattern = remembered.key.strip_prefix(SESSION);
+    if let Some(pattern) = pattern.filter(|_| remembered.by == NAME)
         && !allowed.0.iter().any(|it| it == pattern)
     {
         allowed.0.push(pattern.to_owned());

@@ -298,13 +298,20 @@ fn want(
 /// as a choice of the open question when it shows the call's reply (a new
 /// question supersedes it), else of the next one. Asks the next question
 /// once none is open. With nobody to answer, it leaves the call to the
-/// harness, which refuses it.
+/// harness, which refuses it; a call a reason offers a remembered choice
+/// for, it leaves to the harness's question, which offers it.
 fn gather(
     calls: Query<
-        (Entity, &ToolRequest, &ForAgent, &Effect, &Decision),
+        (
+            Entity,
+            &ToolRequest,
+            &ForAgent,
+            &Effect,
+            &Decision,
+            &NeedsApproval,
+        ),
         (
             ToolCalls,
-            With<NeedsApproval>,
             Without<Approved>,
             With<Admitted>,
             Without<Started>,
@@ -323,10 +330,11 @@ fn gather(
 ) {
     // In the order the calls were asked for, so rows keep the reply's order.
     let mut calls: Vec<_> = calls.iter().collect();
-    calls.sort_unstable_by_key(|(_, _, _, effect, _)| effect.id());
+    calls.sort_unstable_by_key(|(_, _, _, effect, _, _)| effect.id());
     let mut grown = None;
-    for (call, request, &ForAgent(agent), effect, decision) in calls {
-        if decision.is_decided() || !answerers.can_answer(Some(agent)) {
+    for (call, request, &ForAgent(agent), effect, decision, needs) in calls {
+        let remembers = needs.reasons.iter().any(|it| it.remember.is_some());
+        if decision.is_decided() || remembers || !answerers.can_answer(Some(agent)) {
             continue;
         }
         let arguments = &request.call.function.arguments;

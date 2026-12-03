@@ -89,25 +89,37 @@ impl Asking<'_, '_> {
             let why = reasons.join("\n");
             let tool =
                 translate::tool_asked(&request.call, call_id, &cwd, &*self.workspace.0, &why);
-            let options = vec![
+            // A plugin's remembered choice, such as "Allow for this session".
+            let remembered = ask
+                .choices
+                .iter()
+                .filter(|it| it.id != ALLOW && it.id != DENY);
+            let remembered = remembered.map(|choice| {
+                let kind = acp::PermissionOptionKind::AllowAlways;
+                acp::PermissionOption::new(choice.id.clone(), choice.label.clone(), kind)
+            });
+            let options: Vec<_> = [
                 acp::PermissionOption::new(ALLOW, "Allow", acp::PermissionOptionKind::AllowOnce),
                 acp::PermissionOption::new(DENY, "Deny", acp::PermissionOptionKind::RejectOnce),
-            ];
+            ]
+            .into_iter()
+            .chain(remembered)
+            .collect();
+            let offered: Vec<String> = options.iter().map(|it| it.option_id.to_string()).collect();
             let asked = acp::RequestPermissionRequest::new(id, tool, options);
             session.runtime.spawn(async move {
                 let chosen = match cx.send_request(asked).block_task().await {
                     Ok(answer) => match answer.outcome {
-                        acp::RequestPermissionOutcome::Selected(selected)
-                            if selected.option_id.to_string() == ALLOW =>
-                        {
-                            ALLOW
+                        acp::RequestPermissionOutcome::Selected(selected) => {
+                            let chosen = selected.option_id.to_string();
+                            offered.into_iter().find(|it| *it == chosen)
                         }
-                        _ => DENY,
+                        _ => None,
                     },
-                    Err(_) => DENY,
+                    Err(_) => None,
                 };
                 let answer = Answer {
-                    choices: vec![chosen.to_owned()],
+                    choices: vec![chosen.unwrap_or_else(|| DENY.to_owned())],
                     text: None,
                 };
                 Session::post(&sender, &wake, Request::Answered(entity, Some(answer))).await;

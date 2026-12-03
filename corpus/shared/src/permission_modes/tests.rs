@@ -14,6 +14,7 @@ use rig_tui::{KeyPressed, Keys};
 use serde_json::json;
 
 use super::*;
+use rig_basics::approval::Approved;
 
 /// An app with the coding tools, subagents and permission modes, someone
 /// at it who answers questions, after its first frame, and an agent in
@@ -170,6 +171,32 @@ fn edits_runs_edits_and_asks_before_shell_also_for_a_subagent() {
     assert_eq!(mode, Some(&PermissionMode::Edits));
     assert!(asked(app.world(), sub_asked));
     assert!(!marker.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Approves each tool call as it is admitted, as a batch row may.
+fn approve_all(calls: Query<Entity, (ToolCalls, Added<Admitted>)>, mut commands: Commands) {
+    for call in &calls {
+        commands.entity(call).insert(Approved);
+    }
+}
+
+#[test]
+fn an_approval_from_elsewhere_does_not_lift_read_only() {
+    let dir = scratch("approved-read-only");
+    let file = dir.join("new.txt");
+    let write = json!({ "path": file.display().to_string(), "content": "hi" });
+    let model = MockCompletionModel::from_stream_turns([calls("w1", "write", write), reply("Ok.")]);
+    let (mut app, wakes, agent) = session(PermissionMode::ReadOnly, &model);
+    app.add_systems(AgentPass, approve_all.in_set(Stage::Prepare));
+    tell(&mut app, agent, "Write a file.");
+    run_until(&mut app, &wakes, |world| {
+        model.request_count() == 2 && idle(world, agent)
+    });
+
+    let refused = output(&app, "w1");
+    assert!(refused.contains("read-only mode"), "{refused}");
+    assert!(!file.exists());
     std::fs::remove_dir_all(&dir).ok();
 }
 

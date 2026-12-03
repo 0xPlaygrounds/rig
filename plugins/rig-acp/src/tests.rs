@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use agent_client_protocol::schema::{ProtocolVersion, v1 as acp};
 use agent_client_protocol::{Agent, Client, ConnectionTo};
-use rig_basics::approval::{ApprovalPlugin, ApprovalSystems, NeedsApproval};
+use rig_basics::approval::{ApprovalPlugin, ApprovalReason, ApprovalSystems, NeedsApproval};
 use rig_core::catalog::{Catalog, ModelStatus, SignIn, Transport};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ConnectError;
@@ -381,15 +381,18 @@ fn asked(
 }
 
 /// A call that reads `guarded.txt`, or runs [`GUARDED`], needs the user's
-/// approval.
+/// approval, with a remembered choice offered.
 fn guard(calls: Query<(Entity, &ToolRequest), (ReadyToStart, ToolCalls)>, mut commands: Commands) {
     for (call, request) in &calls {
         let args = request.call.function.arguments_value();
         if args.get("path") == Some(&json!("guarded.txt"))
             || args.get("command") == Some(&json!(GUARDED))
         {
-            let reason = NeedsApproval::add("test", "It reads the guarded file.");
-            commands.entity(call).queue(reason);
+            let reason = ApprovalReason::new("test", "It reads the guarded file.")
+                .remember("always", "Always allow");
+            commands
+                .entity(call)
+                .queue(NeedsApproval::add_reason(reason));
         }
     }
 }
@@ -838,6 +841,8 @@ impl Drop for Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answering {
     Allow,
+    /// Picks the remembered choice, such as "Always allow".
+    Always,
     Deny,
     /// Keeps the question, for the test to answer ([`Seen::later`]).
     Later,
@@ -1142,6 +1147,7 @@ fn drive(
                     };
                     let outcome = match answering {
                         Some(Answering::Allow) => chosen(acp::PermissionOptionKind::AllowOnce),
+                        Some(Answering::Always) => chosen(acp::PermissionOptionKind::AllowAlways),
                         Some(Answering::Deny) => chosen(acp::PermissionOptionKind::RejectOnce),
                         _ => return Ok(()),
                     };
