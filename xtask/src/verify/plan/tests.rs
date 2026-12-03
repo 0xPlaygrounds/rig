@@ -474,3 +474,15 @@ fn test_support_members_select_observers_and_the_fixture_selects_its_guard() {
     );
     assert_ne!(fixture_manifest, full(&checks::all()));
 }
+
+#[test]
+fn a_facade_or_cassette_test_run_is_split_in_two_shards() {
+    assert_eq!(
+        shards(&planned(&["crates/rig-core/src/lib.rs"])),
+        ["1/2", "2/2"]
+    );
+    assert_eq!(
+        shards(&planned(&["plugins/rig-linear/src/lib.rs"])),
+        ["1/1"]
+    );
+}

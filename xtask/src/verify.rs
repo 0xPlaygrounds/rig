@@ -42,7 +42,7 @@ const CI_ONLY: [&str; 2] = ["services", "macos"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
-    /// Print the plan for CI: `plan=<json>` and `jobs=<json>`.
+    /// Print the plan for CI: `plan=<json>`, `jobs=<json>` and `shards=<json>`.
     Plan,
     /// Run the checks of one CI job that the plan in `RIG_CI_PLAN` selects.
     Job(String),
@@ -157,7 +157,8 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
             let text = std::env::var("RIG_CI_PLAN")
                 .map_err(|_| invalid("--job reads the plan from RIG_CI_PLAN, which is unset"))?;
             let plan = plan::decode(&text)?;
-            let checks = resolve(root, &graph, &all, &plan, |id| checks::job(id) == job)?;
+            let mut checks = resolve(root, &graph, &all, &plan, |id| checks::job(id) == job)?;
+            partition(&mut checks, std::env::var("RIG_CI_SHARD").ok().as_deref())?;
             if checks.is_empty() {
                 return Err(invalid(format!("the plan selects no check of job {job}")));
             }
@@ -226,6 +227,35 @@ fn print_plan(plan: &plan::Plan, full: bool) -> Result<()> {
     jobs.dedup();
     println!("plan={}", plan::encode(plan));
     println!("jobs={}", serde_json::to_string(&jobs)?);
+    println!("shards={}", serde_json::to_string(plan::shards(plan))?);
+    Ok(())
+}
+
+/// Runs only shard `K/N` (CI's `RIG_CI_SHARD`) of the main test run's tests
+/// when `N > 1`. A shard may get no tests; the run's `--no-tests warn` allows it.
+fn partition(checks: &mut [Check], shard: Option<&str>) -> Result<()> {
+    let Some(shard) = shard else {
+        return Ok(());
+    };
+    let parsed = shard
+        .split_once('/')
+        .and_then(|(k, n)| Some((k.parse::<u32>().ok()?, n.parse::<u32>().ok()?)));
+    let Some((k, n)) = parsed.filter(|&(k, n)| (1..=n).contains(&k)) else {
+        return Err(invalid(format!(
+            "RIG_CI_SHARD {shard} is not K/N with 1 <= K <= N"
+        )));
+    };
+    if n == 1 {
+        return Ok(());
+    }
+    for step in checks
+        .iter_mut()
+        .filter(|c| c.id == "tests")
+        .flat_map(|c| &mut c.steps)
+    {
+        step.args
+            .extend(["--partition".to_owned(), format!("hash:{k}/{n}")]);
+    }
     Ok(())
 }
 
