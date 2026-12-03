@@ -2119,7 +2119,7 @@ pub fn unserializable_key()
 }
 
 /// Assert that `report` is the serialization failure returned for [`Unserializable`].
-pub fn assert_unserializable(report: &rig_core::error::ErrorReport) {
+fn assert_unserializable(report: &rig_core::error::ErrorReport) {
     assert_eq!(
         report.kind,
         rig_core::error::ErrorKind::Request,

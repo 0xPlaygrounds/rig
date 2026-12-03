@@ -60,9 +60,8 @@ pub use rig_test_support::goldens::{
     STOP_ON_TOOL_ARGUMENTS_DELTA, STOP_ON_TOOL_CALL_DELTA, SelectLate, SkipUnknown, StopAfterTurn,
     StopAfterTurnN, StopAtAnswer, StopAtCompletionCall, StopAtModelSelect, StopAtStart,
     StopOnReasoningDelta, StopOnTextDelta, StopOnToolArgumentsDelta, StopOnToolCallDelta,
-    UNSERIALIZABLE_KEY, Unserializable, WrongFamilyLayer, assert_unserializable, embed_key,
-    note_key, rerank_key, rerank_request, retry_feedback, spawn_world, stop_after_turn_reason,
-    unserializable_key,
+    UNSERIALIZABLE_KEY, Unserializable, WrongFamilyLayer, embed_key, note_key, rerank_key,
+    rerank_request, retry_feedback, spawn_world, stop_after_turn_reason, unserializable_key,
 };
 
 /// A hook the producer added, by type: the header names hooks by their
@@ -1860,7 +1859,13 @@ async fn hand_drive(program: &Program, resume: Resume) {
         let report = within(host.dispatch(Unserializable))
             .await
             .expect_err("no wire form, no dispatch");
-        assert_unserializable(&report);
+        assert_eq!(report.kind, ErrorKind::Request, "{report:?}");
+        assert!(
+            report.message.contains("did not serialize")
+                && report.message.contains("refuses to serialize"),
+            "{}",
+            report.message
+        );
     }
     if program.hooks.contains(&Hook::NoteDeniedAtStart) {
         // The host's layer denies the note: the hook sees `Denied`.
