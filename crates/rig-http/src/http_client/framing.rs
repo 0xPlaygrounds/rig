@@ -236,6 +236,13 @@ pub struct SseBatch {
     pub lines: Vec<SseLine>,
 }
 
+/// Whether one SSE push enforces the live frame limit or records an in-memory
+/// body with source spans.
+enum SseMode<'a> {
+    Live,
+    Recording(&'a mut SseBatch),
+}
+
 /// The optional leading byte-order mark, which the grammar ignores.
 const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
 
@@ -269,9 +276,6 @@ pub struct SseFramer {
     copied: usize,
     /// Whether it refused an event, after which it reads nothing more.
     refused: bool,
-    /// Whether it parses a recording: text in memory already, which no
-    /// limit applies to.
-    recording: bool,
 }
 
 impl Default for SseFramer {
@@ -306,7 +310,6 @@ impl SseFramer {
             limit,
             copied: 0,
             refused: false,
-            recording: false,
         }
     }
 
@@ -322,7 +325,7 @@ impl SseFramer {
         while !self.refused && !rest.is_empty() {
             let room = self.limit.saturating_sub(self.held()).saturating_add(1);
             let (piece, after) = rest.split_at(room.min(rest.len()));
-            self.push_inner(piece, None);
+            self.push_inner(piece, &mut SseMode::Live);
             rest = after;
             if self.held() > self.limit {
                 self.refuse(self.held());
@@ -356,16 +359,14 @@ impl SseFramer {
 
     /// Feed a chunk and retain parsed events with source ranges for recording.
     pub fn push_recording(&mut self, chunk: &[u8]) -> SseBatch {
-        self.recording = true;
         let mut batch = SseBatch::default();
-        self.push_inner(chunk, Some(&mut batch));
+        self.push_inner(chunk, &mut SseMode::Recording(&mut batch));
         batch
     }
 
     /// Retain an incomplete final event for a recording, without changing
     /// the normal SSE rule that EOF does not dispatch it.
     pub fn finish_recording(&mut self) -> SseBatch {
-        self.recording = true;
         let mut batch = SseBatch::default();
         if self.bom_prefix > 0 {
             self.buffer
@@ -377,7 +378,10 @@ impl SseFramer {
             let buffer = std::mem::take(&mut self.buffer);
             let start = self.offset;
             self.offset = self.offset.saturating_add(buffer.len());
-            let (field, value) = self.line(&String::from_utf8_lossy(&buffer));
+            let (field, value) = self.line(
+                &String::from_utf8_lossy(&buffer),
+                &mut SseMode::Recording(&mut batch),
+            );
             batch.lines.push(SseLine {
                 span: start..self.offset,
                 content: start..self.offset,
@@ -385,14 +389,11 @@ impl SseFramer {
                 field,
             });
         }
-        self.dispatch();
-        if let Some(Ok(event)) = self.ready.pop() {
-            batch.events.push((event, self.offset));
-        }
+        self.dispatch(&mut SseMode::Recording(&mut batch));
         batch
     }
 
-    fn push_inner(&mut self, chunk: &[u8], mut recording: Option<&mut SseBatch>) {
+    fn push_inner(&mut self, chunk: &[u8], mode: &mut SseMode<'_>) {
         let mut chunk = self.strip_bom(chunk);
         if self.after_cr
             && let Some((&first, rest)) = chunk.split_first()
@@ -419,30 +420,33 @@ impl SseFramer {
             self.after_cr = next.is_empty() && rest.last() == Some(&b'\r');
             // A byte that is not UTF-8 becomes a three-byte replacement:
             // refuse before a line grows past the limit that way.
-            let decoded = self.held().saturating_add(decoded_len(line));
-            if recording.is_none() && decoded > self.limit {
-                self.refuse(decoded);
-                return;
+            if matches!(mode, SseMode::Live) {
+                let decoded = self.held().saturating_add(decoded_len(line));
+                if decoded > self.limit {
+                    self.refuse(decoded);
+                    return;
+                }
             }
-            let (field, value) = self.line(&String::from_utf8_lossy(line));
-            if self.refused {
-                return;
-            }
-            // Past the limit, read no further line, so `push` refuses.
-            if recording.is_none() && self.held() > self.limit {
-                rest = next;
-                break;
-            }
-            if let Some(batch) = recording.as_deref_mut() {
-                batch.lines.push(SseLine {
-                    span: start..self.offset,
-                    content: start..start.saturating_add(line.len()),
-                    value: value
-                        .map(|at| start.saturating_add(at)..start.saturating_add(line.len())),
-                    field,
-                });
-                if let Some(Ok(event)) = self.ready.pop() {
-                    batch.events.push((event, self.offset));
+            let (field, value) = self.line(&String::from_utf8_lossy(line), mode);
+            match mode {
+                SseMode::Live => {
+                    if self.refused {
+                        return;
+                    }
+                    // Past the limit, read no further line, so `push` refuses.
+                    if self.held() > self.limit {
+                        rest = next;
+                        break;
+                    }
+                }
+                SseMode::Recording(batch) => {
+                    batch.lines.push(SseLine {
+                        span: start..self.offset,
+                        content: start..start.saturating_add(line.len()),
+                        value: value
+                            .map(|at| start.saturating_add(at)..start.saturating_add(line.len())),
+                        field,
+                    });
                 }
             }
             rest = next;
@@ -488,9 +492,9 @@ impl SseFramer {
     }
 
     /// Process one complete line of the grammar.
-    fn line(&mut self, line: &str) -> (SseField, Option<usize>) {
+    fn line(&mut self, line: &str, mode: &mut SseMode<'_>) -> (SseField, Option<usize>) {
         if line.is_empty() {
-            self.dispatch();
+            self.dispatch(mode);
             return (SseField::Blank, None);
         }
         // A line starting with a colon is a comment.
@@ -537,32 +541,38 @@ impl SseFramer {
 
     /// A blank line ends an event. An event with no data is not dispatched:
     /// it only resets the event type, as the grammar says.
-    fn dispatch(&mut self) {
+    fn dispatch(&mut self, mode: &mut SseMode<'_>) {
         self.since_dispatch = 0;
         if self.data.is_empty() {
             self.event_type.clear();
             return;
         }
         self.data.pop();
-        // The event copies the last id: refuse before a copy passes the
-        // limit.
-        let asked = self.held().saturating_add(self.last_event_id.len());
-        if !self.recording && asked > self.limit {
-            return self.refuse(asked);
+        if matches!(mode, SseMode::Live) {
+            // The event copies the last id: refuse before a copy passes the
+            // limit.
+            let asked = self.held().saturating_add(self.last_event_id.len());
+            if asked > self.limit {
+                return self.refuse(asked);
+            }
+            self.copied = self.copied.saturating_add(self.last_event_id.len());
         }
         let event = if self.event_type.is_empty() {
             Cow::Borrowed("message")
         } else {
             Cow::Owned(std::mem::take(&mut self.event_type))
         };
-        self.copied = self.copied.saturating_add(self.last_event_id.len());
-        self.ready.push(Ok(SseEvent {
+        let event = SseEvent {
             event,
             data: std::mem::take(&mut self.data),
             id: self.last_event_id.clone(),
             retry: self.retry.take(),
-        }));
+        };
         self.event_type.clear();
+        match mode {
+            SseMode::Live => self.ready.push(Ok(event)),
+            SseMode::Recording(batch) => batch.events.push((event, self.offset)),
+        }
     }
 }
 

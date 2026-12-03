@@ -412,3 +412,29 @@ fn a_recording_keeps_every_event_whatever_its_ids_copy() {
     events.extend(framer.finish_recording().events);
     assert_eq!(events.len(), 10);
 }
+
+/// A framer that once parsed a recording still refuses, on a later `push`, an
+/// event whose copy of the last id takes it past the limit, before yielding it,
+/// as a framer that never recorded does.
+#[test]
+fn a_push_after_a_recording_keeps_the_limit() {
+    let body = format!("id: {}\ndata: x\n\n", "i".repeat(20));
+    let yields = |framer: &mut SseFramer| -> Vec<Result<String, usize>> {
+        framer
+            .push(body.as_bytes())
+            .map(|event| {
+                event
+                    .map(|event| event.data)
+                    .map_err(|refused| refused.asked)
+            })
+            .collect()
+    };
+    let fresh = yields(&mut SseFramer::with_limit(30));
+    let mut recorded = SseFramer::with_limit(30);
+    recorded.push_recording(b"");
+    assert_eq!(yields(&mut recorded), fresh);
+
+    let mut finished = SseFramer::with_limit(30);
+    finished.finish_recording();
+    assert_eq!(yields(&mut finished), fresh);
+}
