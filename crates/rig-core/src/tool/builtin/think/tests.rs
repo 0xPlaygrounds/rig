@@ -24,7 +24,7 @@ async fn test_think_tool_call() {
     let result = tool
         .call(&mut crate::tool::ToolContext::default(), args)
         .await
-        .unwrap();
+        .unwrap_or_else(|never| match never {});
     assert_eq!(
         result,
         "I need to verify the user's identity before proceeding"

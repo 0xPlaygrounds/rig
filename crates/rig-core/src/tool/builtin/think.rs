@@ -10,18 +10,13 @@ pub struct ThinkArgs {
     pub thought: String,
 }
 
-/// Error type for the Think tool.
-#[derive(Debug, thiserror::Error)]
-#[error("Think tool error: {0}")]
-pub struct ThinkError(String);
-
 /// Returns the supplied thought unchanged, without I/O or state mutation.
 #[derive(Deserialize, Serialize)]
 pub struct ThinkTool;
 
 impl Tool for ThinkTool {
     const NAME: &'static str = "think";
-    type Error = ThinkError;
+    type Error = std::convert::Infallible;
     type Args = ThinkArgs;
     type Output = String;
 
