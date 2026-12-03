@@ -8,7 +8,12 @@
 # it selected none. `stable / required` is the one context to require: it
 # fails unless every planned job succeeded and every other job was skipped.
 # Each job restores its warm entry and saves only on a trusted push (cd.yaml
-# on main), so fork PRs never write shared caches.
+# on main), so fork PRs never write shared caches. Every rust-cache entry
+# also carries the whole lockfile's registry (about 280 MB), and the
+# repository has 10 GB, so only the jobs on or near the slowest path cache:
+# guards (shared with plan), test (shared with doctest), services, test
+# guards, compile guards, doc and clippy. The others take under eight
+# minutes cold and run beside a test job of twenty.
 name: Lint & Test
 
 on:
@@ -63,9 +68,12 @@ jobs:
         with:
           fetch-depth: ${{ (github.event_name == 'pull_request' || inputs.base != '') && '0' || '1' }}
       - uses: ./.github/actions/rust-setup
+      # The entry `stable / guards` saves: it holds this job's registry and
+      # xtask build, and a second copy of the registry would not fit.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
+          shared-key: guards
+          save-if: "false"
       # `shell: bash` gives pipefail: a planner failure fails this job, and
       # `stable / required` then fails too.
       - id: plan
@@ -115,8 +123,11 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           components: rustfmt, clippy
+      # Saved by this job on push to main and restored by the plan, which
+      # every other job waits on.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
+          shared-key: guards
           save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job guards
         env:
@@ -202,12 +213,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # No cache: about seven minutes cold, off the slowest path.
       - uses: ./.github/actions/rust-setup
         with:
           nextest: "true"
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job effect-corpus
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
@@ -305,10 +314,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # No cache: about three minutes cold, off the slowest path.
       - uses: ./.github/actions/rust-setup
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job check-default
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
@@ -327,9 +334,7 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           target: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
+      # No cache: about three minutes cold, off the slowest path.
       - run: cargo xtask verify --job wasm
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
@@ -347,9 +352,7 @@ jobs:
         with:
           nextest: "true"
           target: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
+      # No cache: about three minutes cold, off the slowest path.
       - run: cargo xtask verify --job kernel-only
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
@@ -383,12 +386,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+      # No cache: about six minutes cold, off the slowest path.
       - uses: ./.github/actions/rust-setup
         with:
           nextest: "true"
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job macos
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}

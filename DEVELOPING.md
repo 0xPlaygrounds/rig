@@ -181,7 +181,8 @@ compiling anything; a missing tool is a failed run.
 - `cd.yaml`: the full gate on every push to `main`, then release-plz. Only
   these pushes save caches; PRs restore their base branch's entries.
   Jobs that cache run rust-cache at job level, so a failed or cancelled job
-  saves nothing.
+  saves nothing. Only the jobs on or near the slowest path cache, to stay
+  within the repository's 10 GB.
 
 Each package links its integration tests into one binary, `integration`, with
 one module per suite (see [tests/README.md](tests/README.md)). Every
