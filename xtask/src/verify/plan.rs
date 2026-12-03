@@ -40,7 +40,7 @@ pub(crate) type Plan = BTreeMap<String, Scope>;
 pub(crate) const SCOPED: [&str; 5] = ["tests", "doctests", "docs", "clippy", "service-tests"];
 
 /// Packages the main test run leaves to their own checks: the Docker suites
-/// (`service-tests`), the trybuild and proc-macro tests (`derive`) and the
+/// (`service-tests`), the trybuild and proc-macro tests (`derive`), the
 /// replay runner built without the facade's graph (`bus-verification`), and
 /// xtask, which always runs in `tooling`.
 pub(crate) const OWN_CHECK: [&str; 4] = [
