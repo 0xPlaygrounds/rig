@@ -40,6 +40,7 @@ pub const PROVIDER_NAME: &str = "xai";
 pub const DIALECT: Dialect = Dialect {
     request_id_header: Some("x-request-id"),
     quirks: Quirks {
+        option_policy: &crate::providers::openai::options::XAI,
         completion_route: Route::Responses,
         completion_path: "/v1/chat/completions",
         embeddings_path: "/v1/embeddings",

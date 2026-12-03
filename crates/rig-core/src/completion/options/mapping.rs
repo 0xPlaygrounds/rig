@@ -168,6 +168,20 @@ impl Mapping {
     }
 }
 
+/// A dialect's [`map_options`](crate::completion::ReplayTarget::map_options)
+/// on the wire `W`. Keep it in a `static`: two policies are equal only as
+/// the same static, since a function's address does not identify it.
+#[derive(Debug)]
+pub struct OptionPolicy<W>(pub fn(&W, &CompletionRequest, OptionFields<'_>) -> OptionMap);
+
+impl<W> PartialEq for OptionPolicy<W> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl<W> Eq for OptionPolicy<W> {}
+
 /// One [`Mapping`] per option, by field name. Not `#[non_exhaustive]` and no
 /// `Default`, so a wire writes every field.
 #[derive(Clone, Debug, PartialEq)]

@@ -486,6 +486,8 @@ each is answered `Unsupported` until a recording confirms it.
 lists their parameters. `top_p`, `seed`, `stop` as OpenAI [unverified];
 every other cell unsupported [unverified].
 **Mira** (`"mira"`): every cell unsupported.
+**OpenCode Zen and Go** (`"opencode"`, `"opencode-go"`, on Chat and
+Messages): every cell unsupported, as for a gateway rig does not ship.
 **A gateway rig does not ship** (`Dialect::gateway(..)`, and a Messages-format
 `compatible(..)` dialect): every cell unsupported, with the reason that no
 mapping is known for it; its fields go through `additional_params`.

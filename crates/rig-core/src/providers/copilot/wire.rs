@@ -40,6 +40,7 @@ pub const DIALECT: Dialect = Dialect {
     base_url_env: Some("GITHUB_COPILOT_API_BASE"),
     request_id_header: REQUEST_ID_HEADER,
     quirks: Quirks {
+        option_policy: &crate::providers::openai::options::COPILOT,
         hooks: Some(&HOOKS),
         verify_path: "",
         // Copilot bills a subscription, not the catalog's API rates.

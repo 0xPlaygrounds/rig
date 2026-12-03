@@ -22,6 +22,11 @@
 //! id without one. Set one key per conversation, so Go routes its turns
 //! together and reuses their prompt cache.
 //!
+//! Neither gateway maps a
+//! [`GenerationOptions`](crate::completion::GenerationOptions) field: as for
+//! a gateway Rig does not ship, every dialect here refuses each option set.
+//! Send such fields through `additional_params`.
+//!
 //! ```no_run
 //! use rig_core::catalog::Catalog;
 //! use rig_core::providers::opencode;

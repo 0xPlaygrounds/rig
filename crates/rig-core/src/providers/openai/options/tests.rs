@@ -703,6 +703,30 @@ fn a_gateway_rig_does_not_know_refuses_every_option() {
     assert!(body.get("top_p").is_none(), "{body}");
 }
 
+#[test]
+fn a_dialect_answers_options_by_its_policy_not_its_name() {
+    let top_p = || GenerationOptions::default().top_p(0.5);
+    let proxy = Dialect::gateway(OPENROUTER.name, "https://proxy.example/v1", "PROXY_KEY");
+    assert_eq!(
+        refused(sent(&chat(&proxy, "model"), top_p())),
+        Some("top_p"),
+        "a gateway borrowing a shipped name keeps the gateway policy"
+    );
+
+    let mut stated = Dialect::gateway("mygw", "https://gateway.example/v1", "MYGW_KEY");
+    stated.quirks.option_policy = OPENROUTER.quirks.option_policy;
+    let body = sent(&chat(&stated, "model"), top_p()).expect("OpenRouter's policy sends it");
+    assert_eq!(body["top_p"], 0.5);
+
+    let mut swapped = OPENROUTER;
+    swapped.quirks.option_policy = proxy.quirks.option_policy;
+    assert!(serde_json::to_value(OPENROUTER).is_ok());
+    assert!(
+        serde_json::to_value(swapped).is_err(),
+        "another policy is another dialect"
+    );
+}
+
 mod responses {
     use crate::json_utils::remove_preserving_order;
     use serde_json::{Value, json};

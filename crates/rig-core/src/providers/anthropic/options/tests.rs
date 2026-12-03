@@ -8,7 +8,7 @@ use crate::providers::anthropic::completion::{
     CLAUDE_FABLE_5, CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_8,
     CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5,
 };
-use crate::providers::anthropic::wire::AnthropicConfig;
+use crate::providers::anthropic::wire::{AnthropicConfig, XIAOMIMIMO};
 use crate::wire::{Body, Mode, Operation, Wire};
 
 fn wire(model: &str) -> Messages {

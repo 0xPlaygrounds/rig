@@ -844,13 +844,13 @@ impl crate::completion::ReplayTarget for Chat {
         self.provider.dialect.quirks.catalog_priced
     }
 
-    /// Section 6.2 of the typed-options design, by dialect.
+    /// The dialect's [`Quirks::option_policy`](super::Quirks::option_policy).
     fn map_options(
         &self,
         request: &CompletionRequest,
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap {
-        crate::providers::openai::options::chat_options(self, request, fields)
+        (self.provider.dialect.quirks.option_policy.0)(self, request, fields)
     }
 
     fn facts(&self) -> Option<&ModelFacts> {

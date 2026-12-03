@@ -7,7 +7,9 @@
 use serde_json::json;
 
 use crate::catalog::{ChatTools, ModelFacts, ModelSpec, ReasoningSupport, Sampling};
-use crate::completion::options::{BodyRefusal, FinalBody, Mapping, OptionFields, OptionMap};
+use crate::completion::options::{
+    BodyRefusal, FinalBody, Mapping, OptionFields, OptionMap, OptionPolicy,
+};
 use crate::completion::{
     CacheRetention, CompletionRequest, Effort, Reasoning, ReplayTarget, ServiceTier, Verbosity,
 };
@@ -16,6 +18,8 @@ use crate::providers::internal::refuse_all;
 use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family};
 
 use super::wire::Chat;
+
+type Policy = OptionPolicy<Chat>;
 
 /// The catalog entry of OpenAI's `model`, read past a `vendor/` prefix and
 /// a dated snapshot suffix. `None` for a model the catalog does not list (an
@@ -494,54 +498,47 @@ fn automatic_cache(cache: &CacheRetention) -> Mapping {
     }
 }
 
-/// How the Chat Completions wire answers `fields` for `request`, by
-/// dialect (section 2.2 of `TYPED_OPTIONS.md`).
-pub(crate) fn chat_options(
-    chat: &Chat,
-    request: &CompletionRequest,
-    fields: OptionFields<'_>,
-) -> OptionMap {
-    use crate::providers::{
-        azure, cohere, copilot, deepseek, doubleword, groq, huggingface, hyperbolic, llamacpp,
-        minimax, mira, mistral, moonshot, ollama, openai, openrouter, perplexity, together, venice,
-        xai, xiaomimimo, zai,
-    };
-    let model = request.model.as_deref().unwrap_or(&chat.model);
-    let facts = &chat.facts;
-    match chat.provider.dialect.name {
-        openai::PROVIDER_NAME => openai_chat(facts, model, fields, None),
-        azure::PROVIDER_NAME => openai_chat(
-            facts,
-            model,
-            fields,
-            Some(chat.provider.api_version.as_deref()),
-        ),
-        openrouter::PROVIDER_NAME => openrouter(facts, model, fields),
-        deepseek::PROVIDER_NAME => deepseek(fields),
-        mistral::PROVIDER_NAME => mistral(facts, model, fields),
-        groq::PROVIDER_NAME => groq(facts, model, fields),
-        xai::PROVIDER_NAME => xai(facts, model, fields),
-        together::PROVIDER_NAME => together(fields),
-        venice::PROVIDER_NAME => venice(facts, model, fields),
-        moonshot::PROVIDER_NAME => moonshot(model, fields),
-        zai::PROVIDER_NAME => zai(model, fields),
-        llamacpp::PROVIDER_NAME => llamacpp(fields),
-        ollama::PROVIDER_NAME => ollama(fields),
-        cohere::PROVIDER_NAME => cohere(facts, model, fields),
-        perplexity::PROVIDER_NAME => perplexity(model, fields),
-        minimax::PROVIDER_NAME => minimax(model, fields),
-        xiaomimimo::PROVIDER_NAME => xiaomimimo(fields),
-        mira::PROVIDER_NAME => refuse_all(fields, "Mira rejects every pass-through parameter"),
-        huggingface::PROVIDER_NAME | hyperbolic::PROVIDER_NAME | doubleword::PROVIDER_NAME => {
-            refuse_all(fields, "unverified for this provider")
-        }
-        copilot::PROVIDER_NAME => refuse_all(fields, "unverified for copilot"),
-        _ => refuse_all(
-            fields,
-            "no option mapping is known for this gateway; send it through `additional_params`",
-        ),
-    }
+/// The model `request` names, else the one `chat` was built for.
+fn model<'a>(chat: &'a Chat, request: &'a CompletionRequest) -> &'a str {
+    request.model.as_deref().unwrap_or(&chat.model)
 }
+
+// Each dialect's Chat Completions option policy (section 2.2 of
+// `TYPED_OPTIONS.md`), which its `Quirks::option_policy` names.
+pub(crate) static OPENAI: Policy =
+    OptionPolicy(|c, r, f| openai_chat(&c.facts, model(c, r), f, None));
+pub(crate) static AZURE: Policy = OptionPolicy(|chat, request, fields| {
+    let version = Some(chat.provider.api_version.as_deref());
+    openai_chat(&chat.facts, model(chat, request), fields, version)
+});
+pub(crate) static OPENROUTER: Policy = OptionPolicy(|c, r, f| openrouter(&c.facts, model(c, r), f));
+pub(crate) static DEEPSEEK: Policy = OptionPolicy(|_, _, fields| deepseek(fields));
+pub(crate) static MISTRAL: Policy = OptionPolicy(|c, r, f| mistral(&c.facts, model(c, r), f));
+pub(crate) static GROQ: Policy = OptionPolicy(|c, r, f| groq(&c.facts, model(c, r), f));
+pub(crate) static XAI: Policy = OptionPolicy(|c, r, f| xai(&c.facts, model(c, r), f));
+pub(crate) static TOGETHER: Policy = OptionPolicy(|_, _, fields| together(fields));
+pub(crate) static VENICE: Policy = OptionPolicy(|c, r, f| venice(&c.facts, model(c, r), f));
+pub(crate) static MOONSHOT: Policy = OptionPolicy(|c, r, f| moonshot(model(c, r), f));
+pub(crate) static ZAI: Policy = OptionPolicy(|c, r, f| zai(model(c, r), f));
+pub(crate) static LLAMACPP: Policy = OptionPolicy(|_, _, fields| llamacpp(fields));
+pub(crate) static OLLAMA: Policy = OptionPolicy(|_, _, fields| ollama(fields));
+pub(crate) static COHERE: Policy = OptionPolicy(|c, r, f| cohere(&c.facts, model(c, r), f));
+pub(crate) static PERPLEXITY: Policy = OptionPolicy(|c, r, f| perplexity(model(c, r), f));
+pub(crate) static MINIMAX: Policy = OptionPolicy(|c, r, f| minimax(model(c, r), f));
+pub(crate) static XIAOMIMIMO: Policy = OptionPolicy(|_, _, fields| xiaomimimo(fields));
+pub(crate) static MIRA: Policy =
+    OptionPolicy(|_, _, fields| refuse_all(fields, "Mira rejects every pass-through parameter"));
+pub(crate) static UNVERIFIED: Policy =
+    OptionPolicy(|_, _, fields| refuse_all(fields, "unverified for this provider"));
+pub(crate) static COPILOT: Policy =
+    OptionPolicy(|_, _, fields| refuse_all(fields, "unverified for copilot"));
+/// A gateway's: no option mapping is known, so every option set is refused.
+pub(crate) static GATEWAY: Policy = OptionPolicy(|_, _, fields| {
+    refuse_all(
+        fields,
+        "no option mapping is known for this gateway; send it through `additional_params`",
+    )
+});
 
 /// OpenAI's own Chat Completions, and Azure's when `azure` names the
 /// deployment's `api-version`.

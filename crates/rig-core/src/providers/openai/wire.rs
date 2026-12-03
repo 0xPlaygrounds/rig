@@ -293,6 +293,10 @@ impl Eq for DialectHooks {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Quirks {
+    /// How Chat Completions answers a request's typed options for this
+    /// dialect. [`Quirks::openai`] refuses every option set, since no
+    /// mapping is known for a gateway Rig does not ship.
+    pub option_policy: &'static crate::completion::options::OptionPolicy<Chat>,
     /// Provider-owned extensions for defaults and completion headers.
     pub hooks: Option<&'static DialectHooks>,
     /// How the dialect authenticates.
@@ -426,6 +430,7 @@ impl Quirks {
     /// the legacy `max_tokens` cap. Dialects override supported differences.
     pub const fn openai() -> Self {
         Self {
+            option_policy: &super::options::GATEWAY,
             hooks: None,
             auth: Auth::Bearer,
             routing: Routing::Path,

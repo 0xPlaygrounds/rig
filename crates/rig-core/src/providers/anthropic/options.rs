@@ -9,12 +9,15 @@
 use serde_json::json;
 
 use crate::catalog::ModelSpec;
-use crate::completion::options::{Mapping, OptionFields, OptionMap};
+use crate::completion::history::declares_tools;
+use crate::completion::options::{Mapping, OptionFields, OptionMap, OptionPolicy};
 use crate::completion::{CacheRetention, CompletionRequest, Effort, Reasoning, ServiceTier};
 use crate::message::ToolChoice;
 use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family};
 
-use super::wire::{ANTHROPIC, MINIMAX, MOONSHOT, Messages, OLLAMA, XIAOMIMIMO, ZAI};
+use super::wire::Messages;
+
+type Policy = OptionPolicy<Messages>;
 
 /// The `thinking` and `output_config` Anthropic's Messages API takes for
 /// `reasoning` on the model `spec` describes (`None`: a model the catalog
@@ -133,37 +136,31 @@ fn stop_sequences(stop: &[String]) -> Mapping {
     Mapping::Send(json!({"stop_sequences": stop}))
 }
 
-/// How `wire` answers `fields` for `request`.
-pub(super) fn map_options(
-    wire: &Messages,
-    request: &CompletionRequest,
-    fields: OptionFields<'_>,
-) -> OptionMap {
+// Each Messages-format dialect's option policy, which its
+// `Quirks::option_policy` names.
+pub(super) static ANTHROPIC: Policy = OptionPolicy(anthropic);
+pub(super) static MINIMAX: Policy = OptionPolicy(|wire, request, fields| {
+    minimax(request.model.as_deref().unwrap_or(&wire.model), fields)
+});
+pub(super) static XIAOMIMIMO: Policy =
+    OptionPolicy(|_, request, fields| xiaomimimo(request, declares_tools(request), fields));
+pub(super) static OLLAMA: Policy = OptionPolicy(|_, _, fields| ollama(fields));
+pub(super) static IMPLICIT_CACHE: Policy =
+    OptionPolicy(|_, _, fields| implicit_cache_gateway(fields));
+/// A gateway's: no option mapping is known, so every option set is refused.
+pub(super) static GATEWAY: Policy = OptionPolicy(|_, _, fields| {
+    crate::providers::internal::refuse_all(
+        fields,
+        "no option mapping is known for this Messages-format provider",
+    )
+});
+
+/// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
+fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
     let model = request.model.as_deref().unwrap_or(&wire.model);
     let max_tokens = wire.max_tokens(request, model);
     // Not `options::param`, which calls `map_options`.
-    let has_tools = crate::completion::history::declares_tools(request);
-    match wire.provider.dialect.name {
-        name if name == ANTHROPIC.name => {
-            anthropic(wire, request, model, max_tokens, has_tools, fields)
-        }
-        name if name == MINIMAX.name => minimax(model, fields),
-        name if name == XIAOMIMIMO.name => xiaomimimo(request, has_tools, fields),
-        name if name == OLLAMA.name => ollama(fields),
-        name if name == ZAI.name || name == MOONSHOT.name => implicit_cache_gateway(fields),
-        _ => unknown(fields),
-    }
-}
-
-/// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
-fn anthropic(
-    wire: &Messages,
-    request: &CompletionRequest,
-    model: &str,
-    max_tokens: Option<u64>,
-    has_tools: bool,
-    fields: OptionFields<'_>,
-) -> OptionMap {
+    let has_tools = declares_tools(request);
     let spec = super::completion::spec(&wire.facts, model);
     let places = wire.prompt_caching || wire.static_prefix_cache_ttl.is_some();
     OptionMap {
@@ -352,15 +349,6 @@ fn implicit_cache_gateway(fields: OptionFields<'_>) -> OptionMap {
         stop: Mapping::of_stop(fields.stop, |_| Mapping::unsupported(UNVERIFIED)),
         cache_key: Mapping::unrouted(fields.cache_key),
     }
-}
-
-/// A Messages-format dialect this build does not know: no option is known
-/// to reach it.
-fn unknown(fields: OptionFields<'_>) -> OptionMap {
-    crate::providers::internal::refuse_all(
-        fields,
-        "no option mapping is known for this Messages-format provider",
-    )
 }
 
 #[cfg(test)]
