@@ -24,10 +24,10 @@ mod recorder;
 mod writer;
 
 pub use handler::{
-    Dispatch, ErasedHandler, HandlerFuture, Reply, Serve, SinkClosed, StreamTap, cancelled,
-    serve_inline, serve_inline_with, stream_truncated,
+    Dispatch, ErasedHandler, HandlerFuture, Reply, Serve, SinkClosed, cancelled, serve_inline,
+    serve_inline_with, stream_truncated,
 };
-pub use layer::{AfterServe, BeforeServe, Intercept, Layer};
+pub use layer::{AfterServe, BeforeServe, Intercept};
 pub use record_buffer::RecordBuffer;
 pub use recorder::{DispatchContext, Recorder, catch_panics};
 pub use writer::StreamWriter;
