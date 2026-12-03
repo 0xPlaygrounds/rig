@@ -132,7 +132,8 @@ fn secrets_straddling_truncation_cutoffs_are_scrubbed_before_cutting() {
 }
 
 #[test]
-fn only_passing_thoughts_and_actions_are_ephemeral() {
+fn ephemerality_and_outcome_per_activity() {
+    use OutcomeKind::{Done, GaveUp, NeedsInput};
     let action = Activity::Action {
         action: "Ran".into(),
         parameter: "cargo test".into(),
@@ -142,10 +143,14 @@ fn only_passing_thoughts_and_actions_are_ephemeral() {
         body: "which?".into(),
         options: vec!["a".into()],
     };
-    assert!(Activity::Passing("thinking".into()).ephemeral());
-    assert!(action.ephemeral());
-    assert!(!Activity::Note("note".into()).ephemeral());
-    assert!(!question.ephemeral());
-    assert!(!Activity::Response("done".into()).ephemeral());
-    assert!(!Activity::Error("failed".into()).ephemeral());
+    for (activity, expected) in [
+        (Activity::Passing("thinking".into()), (true, None)),
+        (action, (true, None)),
+        (Activity::Note("note".into()), (false, None)),
+        (question, (false, Some(NeedsInput))),
+        (Activity::Response("done".into()), (false, Some(Done))),
+        (Activity::Error("failed".into()), (false, Some(GaveUp))),
+    ] {
+        assert_eq!((activity.ephemeral(), activity.outcome()), expected);
+    }
 }

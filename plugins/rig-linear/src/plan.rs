@@ -2,7 +2,7 @@
 //! along as the agent reads its skill or runs its command, and closed as
 //! the run ends.
 
-use rig_basics::external_session::{PlanItem, PlanStatus};
+use rig_basics::external_session::{OutcomeKind, PlanItem, PlanStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,18 +29,6 @@ pub(crate) enum Status {
     InProgress,
     Completed,
     Canceled,
-}
-
-/// How the run ended, for the plan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum End {
-    /// Done: every step is completed.
-    Done,
-    /// Given up or failed: the current step and those after it are
-    /// canceled.
-    Failed,
-    /// Waiting on a person: the plan stays as it is.
-    NeedsInput,
 }
 
 /// The plan and where each step stands.
@@ -131,15 +119,15 @@ impl Plan {
     }
 
     /// Closes the plan as the run ended. Whether it changed.
-    pub(crate) fn end(&mut self, end: End) -> bool {
+    pub(crate) fn end(&mut self, outcome: OutcomeKind) -> bool {
         let before = self.steps.clone();
-        match end {
-            End::Done => {
+        match outcome {
+            OutcomeKind::Done => {
                 for (_, status) in &mut self.steps {
                     *status = Status::Completed;
                 }
             }
-            End::Failed => {
+            OutcomeKind::GaveUp => {
                 let from = self.current.unwrap_or(0);
                 for (_, status) in self.steps.iter_mut().skip(from) {
                     if *status != Status::Completed {
@@ -147,7 +135,7 @@ impl Plan {
                     }
                 }
             }
-            End::NeedsInput => {}
+            OutcomeKind::NeedsInput => {}
         }
         self.steps != before
     }

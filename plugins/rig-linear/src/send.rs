@@ -608,7 +608,7 @@ impl Connected {
             }
         }
         if let Job::Activity(activity) = &job {
-            self.ended = activity.ends();
+            self.ended = activity.outcome().is_some();
             if let Activity::Action {
                 action, parameter, ..
             } = activity

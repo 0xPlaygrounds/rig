@@ -39,7 +39,7 @@ pub use rig_basics::external_session::{
 
 use crate::activity::{Activity, Call, Redactor, Reply, head, pull_request};
 use crate::api::Credentials;
-use crate::plan::{End, Plan};
+use crate::plan::Plan;
 use crate::send::{Config, Job, Listen, Started, Target, Told};
 
 mod activity;
@@ -295,18 +295,17 @@ impl Linear {
     /// stop as the run's end, mutes everything after it, and exits the app
     /// as a signal does, which stops the turn and its tool calls.
     fn stop(&mut self, by: Option<&str>, commands: &mut Commands) {
-        if self.halted {
-            return;
+        if !self.halted {
+            let by = by.unwrap_or("a person on Linear");
+            let stopped = Activity::Error(format!("Stopped at the request of {by}."));
+            if !self.external_plan && stopped.outcome().is_some_and(|end| self.plan.end(end)) {
+                self.send_plan();
+            }
+            self.queue(Job::Activity(stopped));
+            self.reported = true;
+            self.halted = true;
+            commands.trigger(Exit(ExitReason::Signal));
         }
-        if !self.external_plan && self.plan.end(End::Failed) {
-            self.send_plan();
-        }
-        let by = by.unwrap_or("a person on Linear");
-        let stopped = Activity::Error(format!("Stopped at the request of {by}."));
-        self.queue(Job::Activity(stopped));
-        self.reported = true;
-        self.halted = true;
-        commands.trigger(Exit(ExitReason::Signal));
     }
 
     /// Queues `activity`, unless the agent reported the outcome since its
@@ -324,13 +323,16 @@ impl Linear {
         }
     }
 
-    /// Posts the run's end and closes the plan to match.
-    fn end(&mut self, activity: Activity, end: End) {
-        self.queue(Job::Activity(activity));
-        if !self.external_plan && self.plan.end(end) {
-            self.send_plan();
+    /// Posts the run's end and closes the plan to match. Non-ending activities are ignored
+    /// because only `outcome` and `fallback` call it, and both produce ending activities.
+    fn end(&mut self, activity: Activity) {
+        if let Some(outcome) = activity.outcome() {
+            self.queue(Job::Activity(activity));
+            if !self.external_plan && self.plan.end(outcome) {
+                self.send_plan();
+            }
+            self.reported = true;
         }
-        self.reported = true;
     }
 
     /// Takes in one effect record: the main agent's replies and tool calls
@@ -868,7 +870,7 @@ fn report_outcome(
     } else if summary.is_empty() {
         ToolResult::failed(ToolExecutionError::refused("`summary` must not be empty."))
     } else {
-        let (activity, end) = outcome(
+        let activity = outcome(
             called.args.status,
             summary.to_owned(),
             &called.args.options,
@@ -883,7 +885,7 @@ fn report_outcome(
             summary: linear.redactor.text(summary),
             options,
         });
-        linear.end(activity, end);
+        linear.end(activity);
         ToolResult::success(ToolOutput::text(
             "Posted to the Linear issue. End the run now, without a comment of your own.",
         ))
@@ -893,18 +895,18 @@ fn report_outcome(
     }
 }
 
-/// The activity and plan end of a reported outcome. A question offers
-/// `options`, scrubbed, trimmed, without blanks or repeats, at most
-/// [`OPTIONS_MOST`]; any other outcome leaves them out.
+/// The activity of a reported outcome. A question offers `options`,
+/// scrubbed, trimmed, without blanks or repeats, at most [`OPTIONS_MOST`];
+/// any other outcome leaves them out.
 fn outcome(
     status: OutcomeKind,
     summary: String,
     options: &[String],
     redactor: &Redactor,
-) -> (Activity, End) {
+) -> Activity {
     match status {
-        OutcomeKind::Done => (Activity::Response(summary), End::Done),
-        OutcomeKind::GaveUp => (Activity::Error(summary), End::Failed),
+        OutcomeKind::Done => Activity::Response(summary),
+        OutcomeKind::GaveUp => Activity::Error(summary),
         OutcomeKind::NeedsInput => {
             let (most, longest) = OPTIONS_MOST;
             let mut offered: Vec<String> = Vec::new();
@@ -916,22 +918,21 @@ fn outcome(
                     offered.push(option);
                 }
             }
-            let question = Activity::Elicitation {
+            Activity::Elicitation {
                 body: summary,
                 options: offered,
-            };
-            (question, End::NeedsInput)
+            }
         }
     }
 }
 
 /// The run's end when the agent did not report one: stopped while it
 /// worked, else its last failure, else its last reply.
-fn fallback(stopped: bool, error: Option<&str>, reply: Option<&str>) -> (Activity, End) {
+fn fallback(stopped: bool, error: Option<&str>, reply: Option<&str>) -> Activity {
     match (stopped, error, reply) {
-        (false, Some(error), _) => (Activity::Error(error.to_owned()), End::Failed),
-        (false, None, Some(reply)) => (Activity::Response(reply.to_owned()), End::Done),
-        _ => (Activity::Error(STOPPED.to_owned()), End::Failed),
+        (false, Some(error), _) => Activity::Error(error.to_owned()),
+        (false, None, Some(reply)) => Activity::Response(reply.to_owned()),
+        _ => Activity::Error(STOPPED.to_owned()),
     }
 }
 
@@ -960,12 +961,12 @@ fn close(
     let goes_on = matches!(reason.as_deref(), Some(ExitReason::Reload));
     if !linear.reported && !goes_on {
         let stopped = linear.working || matches!(reason.as_deref(), Some(ExitReason::Signal));
-        let (activity, end) = fallback(
+        let activity = fallback(
             stopped,
             linear.last_error.as_deref(),
             linear.last_reply.as_deref(),
         );
-        linear.end(activity, end);
+        linear.end(activity);
     }
     let (done, wait) = std::sync::mpsc::channel();
     linear.queue(Job::Close(done));

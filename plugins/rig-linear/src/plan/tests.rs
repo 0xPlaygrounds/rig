@@ -54,20 +54,20 @@ fn ending_a_run_completes_cancels_or_preserves_remaining_steps() {
     let mut active = plan();
     assert!(active.read("/x/skills/review/SKILL.md"));
     let before = active.clone();
-    assert!(!active.end(End::NeedsInput));
+    assert!(!active.end(OutcomeKind::NeedsInput));
     assert_eq!(active, before);
 
-    assert!(active.end(End::Failed));
+    assert!(active.end(OutcomeKind::GaveUp));
     assert_eq!(active.statuses(), [Completed, Canceled, Canceled]);
 
     let mut unstarted = plan();
-    assert!(unstarted.end(End::Failed));
+    assert!(unstarted.end(OutcomeKind::GaveUp));
     assert_eq!(unstarted.statuses(), [Canceled, Canceled, Canceled]);
 
     let mut finished = plan();
-    assert!(finished.end(End::Done));
+    assert!(finished.end(OutcomeKind::Done));
     assert_eq!(finished.statuses(), [Completed, Completed, Completed]);
-    assert!(!finished.end(End::Done));
+    assert!(!finished.end(OutcomeKind::Done));
 }
 
 #[test]
