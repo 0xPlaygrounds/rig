@@ -5,8 +5,10 @@
 # every job that restores one prints it under `Cache Key:`, so the keys this
 # run used are read from its own job logs. In a family this run used, every
 # other entry goes, but only once the used key is on main (a revert that hit an
-# older generation keeps it). When the gate succeeded, every caching job ran,
-# so a family no job used has been retired, and its entries go too.
+# older generation keeps it). When the gate succeeded and every caching job's
+# key was read, a family no job used has been retired, and its entries go too;
+# a log that cannot be fetched, or a job that runs rust-cache but logged no key,
+# leaves retired families alone, since a live family might be the one missing.
 #
 # Needs GH_TOKEN (actions: write), REPO, RUN_ID, RUN_ATTEMPT and GATE_RESULT
 # (the result of the gate's reusable-workflow job).
@@ -16,20 +18,37 @@ set -euo pipefail
 : "${REPO:?}" "${RUN_ID:?}" "${RUN_ATTEMPT:?}" "${GATE_RESULT:?}"
 
 declare -A used=()
+complete=true
+# Skipped jobs have no log.
 jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
-  --jq '.jobs[] | select(.name | startswith("run-ci / ")) | .id')
+  --jq '.jobs[] | select((.name | startswith("run-ci / ")) and .conclusion != "skipped") | .id')
 for job in $jobs; do
   # curl, not `gh api`: gh refuses to print logs with terminal escapes.
   if ! log=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
     "https://api.github.com/repos/$REPO/actions/jobs/$job/logs"); then
-    echo "no log for job $job"
+    echo "::warning::could not fetch the log of job $job"
+    complete=false
     continue
   fi
   key=$(grep -A1 'Cache Key:' <<< "$log" | grep -oE 'v0-rust-[A-Za-z0-9_.-]+' | head -1 || true)
   if [ -n "$key" ]; then
     used[${key%-*-*}]=$key
+  elif grep -qF '##[group]Run Swatinem/rust-cache@' <<< "$log"; then
+    # The header of a rust-cache step that ran; a download line alone is not
+    # one, since setup-rust-toolchain bundles rust-cache.
+    echo "::warning::job $job runs rust-cache but logged no cache key"
+    complete=false
   fi
 done
+
+retire=false
+if [ "$GATE_RESULT" != success ]; then
+  echo "keeping families no job used: the gate ended $GATE_RESULT"
+elif [ "$complete" != true ]; then
+  echo "keeping families no job used: not every caching job's key was read"
+else
+  retire=true
+fi
 
 if [ "${#used[@]}" -eq 0 ]; then
   echo "::error::no job of run $RUN_ID logged a cache key; deleting nothing"
@@ -57,7 +76,7 @@ while read -r id key; do
       continue
     fi
     echo "deleting $key (this gate used $current)"
-  elif [ "$GATE_RESULT" = success ]; then
+  elif [ "$retire" = true ]; then
     echo "deleting $key (no job of the gate uses $family)"
   else
     continue
