@@ -233,7 +233,7 @@ fn a_question_offers_its_options_trimmed_without_blanks_or_repeats() {
     let options = [" sqlite ", "", "postgres", "sqlite", "  "].map(str::to_owned);
     let long = "x".repeat(300);
     let redactor = Redactor::default();
-    let (activity, _) = outcome(
+    let activity = outcome(
         OutcomeKind::NeedsInput,
         "Which?".to_owned(),
         &[options.as_slice(), &[long]].concat(),
@@ -254,7 +254,7 @@ fn a_question_offers_its_options_trimmed_without_blanks_or_repeats() {
             .is_some_and(|long| long.chars().count() == 256)
     );
     let many: Vec<String> = (0..150).map(|at| at.to_string()).collect();
-    let (activity, _) = outcome(
+    let activity = outcome(
         OutcomeKind::NeedsInput,
         "Which?".to_owned(),
         &many,
@@ -617,11 +617,9 @@ fn a_reported_outcome_posts_at_once_and_mutes_the_rest_of_the_turn() {
         let mut expected = vec![
             json!({ "id": "session-1", "content": { "type": kind, "body": "The tests need a database." } }),
         ];
-        if let Some(step) = plan_after {
-            expected.push(
-                json!({ "id": "session-1", "plan": plan(&[("Triage", step), ("Ship", step)]) }),
-            );
-        }
+        expected.extend(plan_after.map(
+            |step| json!({ "id": "session-1", "plan": plan(&[("Triage", step), ("Ship", step)]) }),
+        ));
         assert_eq!(variables(&linear, 4), expected, "{:#?}", linear.bodies());
     }
 }

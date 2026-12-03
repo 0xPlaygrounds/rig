@@ -2,7 +2,7 @@
 //! to size and redacted, and the pull request link a `gh pr create`
 //! command printed.
 
-use crate::SessionLink;
+use crate::{OutcomeKind, SessionLink};
 use rig_core::completion::CompletionResponse;
 use rig_core::effect::Answered;
 use rig_core::error::ErrorReport;
@@ -101,13 +101,14 @@ impl Activity {
         }
     }
 
-    /// Whether this ends the run on Linear's side: a response, an error or
-    /// a question.
-    pub(crate) fn ends(&self) -> bool {
-        matches!(
-            self,
-            Self::Response(_) | Self::Error(_) | Self::Elicitation { .. }
-        )
+    /// The run outcome this activity reports, if it ends the session on Linear.
+    pub(crate) fn outcome(&self) -> Option<OutcomeKind> {
+        match self {
+            Self::Response(_) => Some(OutcomeKind::Done),
+            Self::Error(_) => Some(OutcomeKind::GaveUp),
+            Self::Elicitation { .. } => Some(OutcomeKind::NeedsInput),
+            Self::Note(_) | Self::Passing(_) | Self::Action { .. } => None,
+        }
     }
 }
 
