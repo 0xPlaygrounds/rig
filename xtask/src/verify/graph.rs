@@ -367,8 +367,16 @@ pub(super) struct Read {
 /// String literals that start with `../`, and whether each is the argument
 /// of an `include_str!` or `include_bytes!`. The text is tokenized, so
 /// comments, escapes and raw strings cannot shift what counts as a literal;
-/// text that does not tokenize names nothing.
+/// text that does not tokenize names nothing. A literal's token is its
+/// source text, so a file without `../` has none and is not tokenized.
 fn relative_literals(text: &str) -> Vec<(String, bool)> {
+    if !text.contains("../") {
+        return Vec::new();
+    }
+    tokenized_literals(text)
+}
+
+fn tokenized_literals(text: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     match text.parse::<proc_macro2::TokenStream>() {
         Ok(tokens) => literals(tokens, false, &mut out),

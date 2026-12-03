@@ -40,9 +40,15 @@ pub(crate) type Plan = BTreeMap<String, Scope>;
 pub(crate) const SCOPED: [&str; 5] = ["tests", "doctests", "docs", "clippy", "service-tests"];
 
 /// Packages the main test run leaves to their own checks: the Docker suites
-/// (`service-tests`), the trybuild and proc-macro tests (`derive`) and the
-/// replay runner built without the facade's graph (`bus-verification`).
-pub(crate) const OWN_CHECK: [&str; 3] = ["rig-service-tests", "rig-derive", "rig-cassette-minimal"];
+/// (`service-tests`), the trybuild and proc-macro tests (`derive`), the
+/// replay runner built without the facade's graph (`bus-verification`), and
+/// xtask, which always runs in `tooling`.
+pub(crate) const OWN_CHECK: [&str; 4] = [
+    "rig-service-tests",
+    "rig-derive",
+    "rig-cassette-minimal",
+    "xtask",
+];
 
 /// The vector-store crates. Their unit tests run beside the Docker suites
 /// (`service-tests`), which compile them anyway, and the main test run

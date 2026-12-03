@@ -123,7 +123,7 @@ jobs:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
 
   # The runtime suite under all features: in full, every workspace package
-  # but the Docker suites and the two packages with their own checks. No
+  # but the Docker suites and the packages with checks of their own. No
   # provider keys anywhere in CI: cassettes replay with a dummy key and live
   # tests are `#[ignore]`.
   test:

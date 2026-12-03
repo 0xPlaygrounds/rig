@@ -1,6 +1,6 @@
 use super::*;
 use crate::{support::output, verify::checks};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -18,24 +18,32 @@ fn planned_with(
     paths: &[&str],
     read_pair: impl Fn(&str) -> Result<(String, String)>,
 ) -> (Plan, Vec<String>) {
-    let root = root();
-    let metadata: serde_json::Value = serde_json::from_str(
-        &output(
-            &root,
-            "cargo",
-            &["metadata", "--locked", "--no-deps", "--format-version", "1"],
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let graph = Graph::from_metadata(&metadata).unwrap();
-    let files: Vec<String> = output(&root, "git", &["ls-files"])
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let (graph, files) = checkout();
     let paths = paths.iter().map(|p| (*p).to_owned()).collect();
-    plan(&root, &graph, &checks::all(), &files, &paths, read_pair).unwrap()
+    plan(&root(), graph, &checks::all(), files, &paths, read_pair).unwrap()
+}
+
+/// This checkout's graph and tracked files, read once per test process.
+fn checkout() -> &'static (Graph, Vec<String>) {
+    static CHECKOUT: OnceLock<(Graph, Vec<String>)> = OnceLock::new();
+    CHECKOUT.get_or_init(|| {
+        let root = root();
+        let metadata: serde_json::Value = serde_json::from_str(
+            &output(
+                &root,
+                "cargo",
+                &["metadata", "--locked", "--no-deps", "--format-version", "1"],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let files = output(&root, "git", &["ls-files"])
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        (Graph::from_metadata(&metadata).unwrap(), files)
+    })
 }
 
 fn packages<'a>(plan: &'a Plan, id: &str) -> &'a BTreeMap<String, Features> {
@@ -144,6 +152,8 @@ fn a_core_change_runs_the_isolated_graphs_and_every_store() {
     ] {
         assert!(plan.contains_key(id), "{id}");
     }
+    // xtask dev-depends on rig-core; its tests run once, in `tooling`.
+    assert!(!packages(&plan, "tests").contains_key("xtask"));
     let Features::Default(stores) = packages(&plan, "service-tests")
         .get("rig-service-tests")
         .unwrap()

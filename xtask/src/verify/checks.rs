@@ -547,6 +547,8 @@ pub(super) fn all() -> Vec<Check> {
                 "rig-derive",
                 "--exclude",
                 "rig-service-tests",
+                "--exclude",
+                "xtask",
                 "--all-features",
                 "--retries",
                 "2",
