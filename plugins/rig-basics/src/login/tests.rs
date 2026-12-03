@@ -567,6 +567,7 @@ fn pace(retries: u32, cooldown: std::time::Duration) -> offered::Pace {
             ..rig_ecs::retry::RetryPolicy::DEFAULT
         },
         cooldown,
+        ..offered::Pace::default()
     }
 }
 
@@ -597,6 +598,7 @@ fn a_sign_in_during_a_retrys_wait_stops_the_old_fetch() {
     let offered = Arc::new(offered::Offered::paced(offered::Pace {
         retry,
         cooldown: std::time::Duration::from_secs(600),
+        ..offered::Pace::default()
     }));
     let http = DynHttpClient::new(backend.clone());
     let sol = Catalog::builtin().resolve("chatgpt/gpt-6.1-sol").ok();
@@ -779,6 +781,10 @@ fn a_list_refused_with_a_long_wait_refuses_the_next_request_at_once() {
 
 #[test]
 fn a_credential_refresh_that_never_answers_ends_with_the_lists_deadline() {
+    assert_eq!(
+        offered::Pace::default().deadline,
+        rig_core::client::chatgpt_models::LIST_TIMEOUT
+    );
     let backend = Backend {
         stalls: true,
         ..Backend::default()
@@ -786,24 +792,29 @@ fn a_credential_refresh_that_never_answers_ends_with_the_lists_deadline() {
     let lists = [(200, SOL)];
     // Expired: asking first refreshes it, which the backend never answers.
     let (app, _, _) = signed_in("login-stalled", (&backend, &lists), 0, |_| {});
+    let offered = Arc::new(offered::Offered::paced(offered::Pace {
+        deadline: std::time::Duration::from_millis(200),
+        ..offered::Pace::default()
+    }));
     let gate = gate_on_sol(&app, &backend);
     assert!(gate.is_some(), "the catalog lists GPT-6.1 Sol");
-    let Some(gate) = gate else { return };
+    let Some(mut gate) = gate else { return };
+    gate.offered = Arc::clone(&offered);
     let started = std::time::Instant::now();
     let refused = denied(&gate);
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     // A timeout, which may be retried and which signing in again would not
     // mend.
     let timed_out = refused.as_ref().is_some_and(|report| {
         report.kind == rig_core::error::ErrorKind::Timeout
             && report.retryable
-            && report.message.contains("no answer in 10 s")
+            && report.message.contains("no answer in 0 s")
             && !report.message.contains("sign in")
     });
     assert!(timed_out, "{refused:?}");
-    let sol = status(app.world(), "gpt-6.1-sol");
-    let said = matches!(&sol, Some(ModelStatus::Unavailable(why))
-        if why.contains("no answer in 10 s") && !why.contains("sign in"));
+    let sol = offered.status(&gate.spec, &gate.auth, &gate.http);
+    let said = matches!(&sol, ModelStatus::Unavailable(why)
+        if why.contains("no answer in 0 s") && !why.contains("sign in"));
     assert!(said, "{sol:?}");
     assert_eq!(backend.listed.load(Ordering::SeqCst), 0);
 }

@@ -229,30 +229,40 @@ fn a_port_taken_only_on_ipv6_is_passed_over() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Connects and sends one byte of a request head every 300 ms, never
-/// finishing it, until `stop` is set or 20 seconds pass.
-fn trickle(address: SocketAddr, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+/// Connects and sends one byte of a request head every 50 ms, never
+/// finishing it, until `stop` is set or 20 seconds pass. Signals on the
+/// returned receiver once the first byte has been sent.
+fn trickle(
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
         let Ok(mut stream) = TcpStream::connect(address) else {
             return;
         };
+        let mut ready = Some(ready_tx);
         let started = Instant::now();
         while !stop.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(20) {
             if stream.write_all(b"G").is_err() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(300));
+            if let Some(tx) = ready.take() {
+                tx.send(()).ok();
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-    })
+    });
+    (handle, ready_rx)
 }
 
 #[tokio::test]
 async fn a_trickling_client_does_not_hold_the_listener_past_its_deadline() -> anyhow::Result<()> {
     let started = Instant::now();
     let listener = Loopback::new("Example", LoopbackHost::Ipv4, [0], "/callback")
-        .listen("s1".into(), started + Duration::from_secs(2))?;
+        .listen("s1".into(), started + Duration::from_millis(400))?;
     let stop = Arc::new(AtomicBool::new(false));
-    let client = trickle(ipv4(listener.redirect_uri())?, stop.clone());
+    let (client, _) = trickle(ipv4(listener.redirect_uri())?, stop.clone());
     let result = listener.code().await;
     let waited = started.elapsed();
     stop.store(true, Ordering::Relaxed);
@@ -264,22 +274,21 @@ async fn a_trickling_client_does_not_hold_the_listener_past_its_deadline() -> an
         "{:?}",
         result.err()
     );
-    anyhow::ensure!(waited < Duration::from_secs(4), "{waited:?}");
+    anyhow::ensure!(waited < Duration::from_secs(2), "{waited:?}");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_callback_after_a_stalled_client_is_taken() -> anyhow::Result<()> {
     let started = Instant::now();
-    let listener = Loopback::new("Example", LoopbackHost::Ipv4, [0], "/callback")
-        .listen("s1".into(), started + Duration::from_secs(30))?;
+    let mut loopback = Loopback::new("Example", LoopbackHost::Ipv4, [0], "/callback");
+    loopback.stream_timeout = Duration::from_millis(400);
+    let listener = loopback.listen("s1".into(), started + Duration::from_secs(30))?;
     let address = ipv4(listener.redirect_uri())?;
     let stop = Arc::new(AtomicBool::new(false));
-    let client = trickle(address, stop.clone());
-    let browser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        get(address, "/callback?state=s1&code=c1")
-    });
+    let (client, ready) = trickle(address, stop.clone());
+    anyhow::ensure!(ready.recv_timeout(Duration::from_secs(5)).is_ok());
+    let browser = std::thread::spawn(move || get(address, "/callback?state=s1&code=c1"));
     let received = listener.code().await?;
     let waited = started.elapsed();
     stop.store(true, Ordering::Relaxed);
@@ -291,6 +300,6 @@ async fn a_callback_after_a_stalled_client_is_taken() -> anyhow::Result<()> {
     client
         .join()
         .map_err(|_| anyhow::anyhow!("client thread"))?;
-    anyhow::ensure!(waited < Duration::from_secs(15), "{waited:?}");
+    anyhow::ensure!(waited < Duration::from_secs(5), "{waited:?}");
     Ok(())
 }

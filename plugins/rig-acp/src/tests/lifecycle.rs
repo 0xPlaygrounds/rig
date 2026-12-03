@@ -327,7 +327,9 @@ fn a_line_past_the_limit_ends_the_input_and_the_open_prompt_is_answered() {
 
 #[test]
 fn a_stopped_session_process_closes_within_its_grace() {
-    let place = Place::new("stopped");
+    let grace = Duration::from_millis(400);
+    let mut place = Place::new("stopped");
+    place.env.push((GRACE_MS.into(), "400".into()));
     let place = &place;
     let router = drive(place, acp::ClientCapabilities::new(), async |driven| {
         let new = driven.new_session(Vec::new()).await;
@@ -349,7 +351,7 @@ fn a_stopped_session_process_closes_within_its_grace() {
             .cx
             .send_request(acp::CloseSessionRequest::new(id.clone()));
         // Its answer's grace, then its connection's, then it is killed.
-        let bound = crate::router::GRACE * 3;
+        let bound = grace * 3 + Duration::from_secs(2);
         let closed = tokio::time::timeout(bound, close.block_task()).await;
         assert!(closed.is_ok_and(|closed| closed.is_ok()));
         assert!(eventually(|| process_of(place, &id).is_none()));
@@ -360,9 +362,10 @@ fn a_stopped_session_process_closes_within_its_grace() {
 
 #[test]
 fn a_close_sent_while_its_session_loads_closes_it() {
-    let place = Place::new("closing");
-    let place = &place;
-    let router = drive(place, acp::ClientCapabilities::new(), async |driven| {
+    let mut place = Place::new("closing");
+    let saved = Arc::new(Mutex::new(None));
+    let keep = saved.clone();
+    let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
         let new = driven.new_session(Vec::new()).await;
         assert!(new.is_some(), "no session");
         let Some(new) = new else { return };
@@ -381,14 +384,26 @@ fn a_close_sent_while_its_session_loads_closes_it() {
         // Sent together: the close comes before the session's process runs.
         let (loaded, closed) = tokio::join!(load(), close());
         assert!(loaded.is_ok() && closed.is_ok());
-        assert!(process_of(place, &id).is_none());
+        assert!(process_of(&place, &id).is_none());
         // A second load while the first opens is refused; the close still
         // waits for the first.
         let (first, second, closed) = tokio::join!(load(), load(), close());
         assert!(first.is_ok() && second.is_err() && closed.is_ok());
-        assert!(process_of(place, &id).is_none());
-        // A process stopped while it opens never answers: the close ends it
-        // after its graces.
+        assert!(process_of(&place, &id).is_none());
+        if let Ok(mut slot) = keep.lock() {
+            *slot = Some(id);
+        }
+    });
+    assert!(router.is_some());
+    let id = saved.lock().ok().and_then(|slot| slot.clone());
+    assert!(id.is_some(), "session id saved");
+    let Some(id) = id else { return };
+    // A process stopped while it opens never answers: the close ends it
+    // after its graces.
+    let grace = Duration::from_millis(400);
+    place.env.push((GRACE_MS.into(), "400".into()));
+    let place = &place;
+    let router = drive(place, acp::ClientCapabilities::new(), async |driven| {
         let slow = stub_with("files", vec![acp::EnvVariable::new(SLOW, "10000")]);
         let load_slowly =
             acp::LoadSessionRequest::new(id.clone(), &driven.project).mcp_servers(vec![slow]);
@@ -399,12 +414,16 @@ fn a_close_sent_while_its_session_loads_closes_it() {
             .args(["-STOP", &pid.to_string()])
             .status();
         assert!(stopped.is_ok_and(|stopped| stopped.success()));
-        let bound = crate::router::GRACE * 4;
-        let closed = tokio::time::timeout(bound, close()).await;
+        let close = driven
+            .cx
+            .send_request(acp::CloseSessionRequest::new(id.clone()))
+            .block_task();
+        let closed = tokio::time::timeout(grace * 4 + Duration::from_secs(2), close).await;
         assert!(closed.is_ok_and(|closed| closed.is_ok()));
         assert!(loading.block_task().await.is_err());
         assert!(eventually(|| process_of(place, &id).is_none()));
-        assert!(load().await.is_ok());
+        let reload = acp::LoadSessionRequest::new(id.clone(), &driven.project);
+        assert!(driven.cx.send_request(reload).block_task().await.is_ok());
     });
     assert!(router.is_some());
 }

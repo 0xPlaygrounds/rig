@@ -397,8 +397,18 @@ fn look<W: Workspace + ?Sized>(
 ///
 /// When the system's watcher cannot be made.
 pub(crate) fn notified(root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
+    notified_every(root, recursive, listing, EVERY)
+}
+
+fn notified_every(
+    root: &Path,
+    recursive: bool,
+    listing: Listing,
+    every: Duration,
+) -> io::Result<Watch> {
     let Ok(meta) = fs::metadata(root) else {
-        return poll(Arc::new(crate::workspace::Local), root, recursive, listing);
+        let local = Arc::new(crate::workspace::Local);
+        return poll_every(local, root, recursive, listing, every);
     };
     // The system's events name absolute paths, which a relative root never matches.
     let root = std::path::absolute(root)?;
@@ -440,7 +450,7 @@ pub(crate) fn notified(root: &Path, recursive: bool, listing: Listing) -> io::Re
     let (sender, events) = unbounded();
     thread::Builder::new()
         .name("rig-watch".to_owned())
-        .spawn(move || send_batches(&raw, &sender, &tree, &mut armed))?;
+        .spawn(move || send_batches(&raw, &sender, &tree, &mut armed, every))?;
     Ok(Watch::new(events, watcher))
 }
 
@@ -692,6 +702,7 @@ pub(crate) fn send_batches(
     sender: &UnboundedSender<WatchEvent>,
     tree: &Tree,
     armed: &mut Armed,
+    every: Duration,
 ) {
     let wide = tree.wide_rules();
     let mut seen = Baseline::new();
@@ -741,7 +752,7 @@ pub(crate) fn send_batches(
         // there, is tried again every second.
         let first = match seen.known() && armed.watching() && failed.0.is_empty() {
             true => raw.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            false => raw.recv_timeout(EVERY),
+            false => raw.recv_timeout(every),
         };
         let first = match first {
             Ok(first) => first,

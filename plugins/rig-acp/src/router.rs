@@ -44,6 +44,10 @@ use crate::{Pending, Reply, session};
 /// killed.
 pub(crate) const GRACE: Duration = Duration::from_secs(5);
 
+/// Overrides [`GRACE`] when inserted as a resource in tests.
+#[derive(Resource, Clone, Copy, Debug)]
+pub(crate) struct Grace(pub(crate) Duration);
+
 /// How the router starts a session's process: the program, and the
 /// arguments before `acp-session`'s. The tests point it at their binary.
 #[derive(Resource, Clone, Debug)]
@@ -77,6 +81,8 @@ struct Router {
     writer: Writer,
     /// The most bytes of a line it reads ([`crate::LINE_LIMIT`]).
     limit: usize,
+    /// How long a session process gets to end once asked ([`GRACE`]).
+    grace: Duration,
     /// How the router was started, which each session's process starts
     /// from, with no launcher, which the router stands for.
     launch: Launch,
@@ -243,7 +249,7 @@ impl Router {
             let (ended, late) = tokio::select! {
                 ended = &mut connection => (ended, false),
                 () = asked(stopping) => {
-                    match tokio::time::timeout(GRACE, &mut connection).await {
+                    match tokio::time::timeout(router.grace, &mut connection).await {
                         Ok(ended) => (ended, false),
                         Err(_) => (Err(internal("it did not close in time")), true),
                     }
@@ -255,7 +261,7 @@ impl Router {
             }
             // One that did not close in time had its grace.
             if late
-                || tokio::time::timeout(GRACE, exited(&mut process))
+                || tokio::time::timeout(router.grace, exited(&mut process))
                     .await
                     .is_err()
             {
@@ -711,7 +717,7 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
                         let key = request.session_id.0.as_ref();
                         let opening = locked(&router.opening).get(key).cloned();
                         if let Some(opening) = opening {
-                            tokio::time::timeout(GRACE, opening).await.ok();
+                            tokio::time::timeout(router.grace, opening).await.ok();
                         }
                         let Ok(child) = router.child(&request.session_id) else {
                             return Ok(acp::CloseSessionResponse::new());
@@ -719,7 +725,7 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
                         // Done once the process ended and its lock is free,
                         // whatever another close of it did meanwhile.
                         let asked = child.cx.send_request(request).block_task();
-                        tokio::time::timeout(GRACE, asked).await.ok();
+                        tokio::time::timeout(router.grace, asked).await.ok();
                         child.end().await;
                         Ok(acp::CloseSessionResponse::new())
                     };
@@ -743,7 +749,8 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
                     () = router.writer.gone() => {}
                     _ = stopped => {}
                 }
-                tokio::time::timeout(GRACE * 2, router.end()).await.ok();
+                let limit = router.grace * 2;
+                tokio::time::timeout(limit, router.end()).await.ok();
                 Ok(())
             },
         )
@@ -944,6 +951,7 @@ pub(crate) fn install(app: &mut App) {
         wake.clone(),
         interrupted,
     );
+    let grace = app.world().get_resource::<Grace>().map_or(GRACE, |g| g.0);
     let router = Arc::new(Router {
         home,
         stores,
@@ -957,6 +965,7 @@ pub(crate) fn install(app: &mut App) {
         stopping: AtomicBool::new(false),
         writer: writer.clone(),
         limit: crate::LineLimit::of(app.world()),
+        grace,
         launch,
         warnings: Mutex::new(warnings),
     });

@@ -77,6 +77,7 @@ pub struct Loopback {
     host: LoopbackHost,
     ports: Vec<u16>,
     path: String,
+    stream_timeout: Duration,
 }
 
 impl Loopback {
@@ -96,6 +97,7 @@ impl Loopback {
             host,
             ports: ports.into_iter().collect(),
             path: path.into(),
+            stream_timeout: STREAM_TIMEOUT,
         }
     }
 
@@ -135,6 +137,7 @@ impl Loopback {
             path: self.path.clone(),
             state,
             deadline,
+            stream_timeout: self.stream_timeout,
         };
         std::thread::Builder::new()
             .name("sign-in-listener".into())
@@ -305,6 +308,7 @@ struct Serving {
     path: String,
     state: String,
     deadline: Instant,
+    stream_timeout: Duration,
 }
 
 impl Serving {
@@ -341,7 +345,7 @@ impl Serving {
                 continue;
             };
             // A browser that stalls or sends garbage only loses its own request.
-            let until = (Instant::now() + STREAM_TIMEOUT).min(self.deadline);
+            let until = (Instant::now() + self.stream_timeout).min(self.deadline);
             let Ok(line) = read_request_line(&mut stream, until, || sender.is_canceled()) else {
                 continue;
             };
