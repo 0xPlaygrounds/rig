@@ -484,3 +484,21 @@ fn test_support_members_select_observers_and_the_fixture_selects_its_guard() {
     );
     assert_ne!(fixture_manifest, full(&checks::all()));
 }
+
+#[test]
+fn a_facade_or_cassette_test_run_is_split_in_two_shards() {
+    let tests_of = |name: &str| {
+        Plan::from([(
+            "tests".to_owned(),
+            Scope::Packages(BTreeMap::from([(name.to_owned(), Features::All)])),
+        )])
+    };
+    assert_eq!(Shards::of(&tests_of("rig")), Shards::Two);
+    assert_eq!(Shards::of(&tests_of("rig-cassette")), Shards::Two);
+    assert_eq!(Shards::of(&full(&checks::all())), Shards::Two);
+    let plugin = planned(&["plugins/rig-linear/src/lib.rs"]);
+    assert!(plugin.contains_key("tests"), "{plugin:?}");
+    assert_eq!(Shards::of(&plugin), Shards::One);
+    assert_eq!(Shards::Two.names(), ["1/2", "2/2"]);
+    assert_eq!(Shards::One.names(), ["1/1"]);
+}

@@ -42,7 +42,7 @@ const CI_ONLY: [&str; 2] = ["services", "macos"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
-    /// Print the plan for CI: `plan=<json>` and `jobs=<json>`.
+    /// Print the plan for CI: `plan=<json>`, `jobs=<json>` and `shards=<json>`.
     Plan,
     /// Run the checks of one CI job that the plan in `RIG_CI_PLAN` selects.
     Job(String),
@@ -157,7 +157,9 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
             let text = std::env::var("RIG_CI_PLAN")
                 .map_err(|_| invalid("--job reads the plan from RIG_CI_PLAN, which is unset"))?;
             let plan = plan::decode(&text)?;
-            let checks = resolve(root, &graph, &all, &plan, |id| checks::job(id) == job)?;
+            let mut checks = resolve(root, &graph, &all, &plan, |id| checks::job(id) == job)?;
+            let shard = std::env::var("RIG_CI_SHARD").ok();
+            partition(&mut checks, shard.as_deref(), plan::Shards::of(&plan))?;
             if checks.is_empty() {
                 return Err(invalid(format!("the plan selects no check of job {job}")));
             }
@@ -226,6 +228,38 @@ fn print_plan(plan: &plan::Plan, full: bool) -> Result<()> {
     jobs.dedup();
     println!("plan={}", plan::encode(plan));
     println!("jobs={}", serde_json::to_string(&jobs)?);
+    println!(
+        "shards={}",
+        serde_json::to_string(plan::Shards::of(plan).names())?
+    );
+    Ok(())
+}
+
+/// Runs only shard `K/N` (CI's `RIG_CI_SHARD`) of the main test run's tests
+/// when the plan splits it. A shard the plan does not list is an error, so a
+/// leg cannot disagree with the plan about the split. A shard may get no
+/// tests; the run's `--no-tests warn` allows it.
+fn partition(checks: &mut [Check], shard: Option<&str>, shards: plan::Shards) -> Result<()> {
+    let Some(shard) = shard else {
+        return Ok(());
+    };
+    if !shards.names().contains(&shard) {
+        return Err(invalid(format!(
+            "RIG_CI_SHARD {shard} is not one of the plan's shards {:?}",
+            shards.names()
+        )));
+    }
+    if shards == plan::Shards::One {
+        return Ok(());
+    }
+    for step in checks
+        .iter_mut()
+        .filter(|c| c.id == "tests")
+        .flat_map(|c| &mut c.steps)
+    {
+        step.args
+            .extend(["--partition".to_owned(), format!("hash:{shard}")]);
+    }
     Ok(())
 }
 

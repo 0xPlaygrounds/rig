@@ -983,3 +983,30 @@ fn guard_agent_stepper_seeds_its_lockfile_from_the_workspace_root() {
         "standalone fixtures must gitignore Cargo.lock and seed from the root lockfile: {extra_locks:?}"
     );
 }
+
+#[test]
+fn a_shard_of_the_plan_partitions_only_the_test_run() {
+    use plan::Shards::{One, Two};
+    let args = |shard: Option<&str>, shards| {
+        let mut checks = vec![fake_check("tests", "true"), fake_check("clippy", "true")];
+        partition(&mut checks, shard, shards).map(|()| {
+            checks
+                .iter()
+                .flat_map(|c| &c.steps)
+                .map(|s| s.args.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let plain = ["-c", "true"];
+    let first = ["-c", "true", "--partition", "hash:1/2"];
+    let second = ["-c", "true", "--partition", "hash:2/2"];
+    assert_eq!(args(Some("1/2"), Two).unwrap(), [&first[..], &plain]);
+    assert_eq!(args(Some("2/2"), Two).unwrap(), [&second[..], &plain]);
+    for (shard, shards) in [(Some("1/1"), One), (None, One), (None, Two)] {
+        assert_eq!(args(shard, shards).unwrap(), [plain, plain]);
+    }
+    // A leg that disagrees with the plan about the split fails.
+    for (shard, shards) in [("1/1", Two), ("1/2", One), ("2/2", One), ("3/2", Two)] {
+        assert!(args(Some(shard), shards).is_err(), "{shard}");
+    }
+}
