@@ -94,7 +94,7 @@ impl AgentReplayExt for Agent {
         if let Err(gap) = self.required_row().is_subset_of(&log.header.handlers) {
             return Err(rig_core::error::ErrorReport::new(
                 rig_core::error::ErrorKind::HandlerUnavailable,
-                format!("replay refused: the log does not serve this agent's row: {gap}"),
+                format!("replay refused: this agent needs a handler the log never served: {gap}"),
             ));
         }
         let mine = self.required_row();
