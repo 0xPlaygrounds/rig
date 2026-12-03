@@ -1,13 +1,18 @@
 //! The keys an empty input lists over its text: Enter sends, `/` for
 //! commands and the rest, or while a turn runs, Enter steers and Esc
-//! stops. Without [`KeyHintsPlugin`] that row stays empty, and the input
-//! still says how to get out of where the keys are: a panel that has
-//! them, a question answered in it, an earlier prompt shown.
+//! stops. A plugin appends its own keys after them, with
+//! [`AppKeyHintsExt::add_key_hint`] in its `build`. Without
+//! [`KeyHintsPlugin`] that row lists only what plugins appended, and the
+//! input still says how to get out of where the keys are: a panel that
+//! has them, a question answered in it, an earlier prompt shown.
 //!
 //! ```no_run
 //! use rig_harness::prelude::*;
+//! use rig_tui::hints::{AppKeyHintsExt, HintWhen, KeyHint};
 //!
-//! App::new().add_plugins((rig_tui::TuiPlugin, rig_tui::hints::KeyHintsPlugin));
+//! App::new()
+//!     .add_plugins((rig_tui::TuiPlugin, rig_tui::hints::KeyHintsPlugin))
+//!     .add_key_hint(KeyHint::new("Ctrl+G desktop", 5).when(HintWhen::Idle));
 //! ```
 
 use bevy_app::prelude::*;
@@ -40,6 +45,86 @@ pub(crate) struct KeyHints;
 /// A key hint, with how much it matters: a row too narrow for every hint
 /// drops those that matter least first.
 pub(crate) type Key = (&'static str, u8);
+
+/// When a [`KeyHint`] shows over an empty input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HintWhen {
+    /// Idle and while a turn runs.
+    #[default]
+    Always,
+    /// Only while no turn runs.
+    Idle,
+    /// Only while a turn runs.
+    Running,
+}
+
+/// A plugin's hint in the row over an empty input, after the default keys
+/// and the hints added before it. Spawn it with
+/// [`AppKeyHintsExt::add_key_hint`]; `Disabled` on it, or despawning it,
+/// takes it out of the row.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct KeyHint {
+    /// What it says, such as `Ctrl+G desktop`.
+    pub text: &'static str,
+    /// How much it matters, as the default keys' 1 to 10: a row too narrow
+    /// for every hint drops the lowest first, default or added alike.
+    pub keep: u8,
+    /// When it shows.
+    pub when: HintWhen,
+    order: usize,
+}
+
+impl KeyHint {
+    /// A hint saying `text` that stays by `keep`, idle and while a turn
+    /// runs.
+    pub const fn new(text: &'static str, keep: u8) -> Self {
+        Self {
+            text,
+            keep,
+            when: HintWhen::Always,
+            order: 0,
+        }
+    }
+
+    /// This hint, shown only `when`.
+    pub const fn when(mut self, when: HintWhen) -> Self {
+        self.when = when;
+        self
+    }
+}
+
+/// Appends key hints on an [`App`].
+pub trait AppKeyHintsExt {
+    /// Spawns `hint` after every hint added before it and returns its
+    /// entity. Call it in the plugin's `build`.
+    fn add_key_hint(&mut self, hint: KeyHint) -> Entity;
+}
+
+impl AppKeyHintsExt for App {
+    fn add_key_hint(&mut self, mut hint: KeyHint) -> Entity {
+        let world = self.world_mut();
+        hint.order = world.query::<&KeyHint>().iter(world).count();
+        let name = Name::new(format!("hint:{}", hint.text));
+        world.spawn((name, hint)).id()
+    }
+}
+
+/// The row over an empty input, idle or `busy`: the default keys when
+/// `defaults`, then the `added` hints for it, in the order they were added.
+pub(crate) fn row<'a>(
+    defaults: bool,
+    busy: bool,
+    added: impl IntoIterator<Item = &'a KeyHint>,
+) -> Vec<Key> {
+    let mut added: Vec<&KeyHint> = added.into_iter().collect();
+    use HintWhen::{Idle, Running};
+    let hidden = if busy { Idle } else { Running };
+    added.retain(|hint| hint.when != hidden);
+    added.sort_by_key(|hint| hint.order);
+    let defaults = if defaults { keys(busy) } else { &[] };
+    let added = added.into_iter().map(|hint| (hint.text, hint.keep));
+    defaults.iter().copied().chain(added).collect()
+}
 
 /// The keys of an empty input that has them, for a message: with Enter
 /// steering and Tab and Esc for the turn while one runs.

@@ -226,7 +226,11 @@ plugin adds to it with ordinary systems and entities:
   schedule that writes their lines;
 - a status line item, shown in `StatusSystems::Show`;
 - a panel, a `TuiPanel` entity drawn in `TuiSystems::Draw`;
-- a key binding, `app.add_key_binding(binding, observer)`.
+- a key binding, `app.add_key_binding(binding, observer)`;
+- a hint for its key in the row over an empty input, after the default
+  keys, `app.add_key_hint(KeyHint::new("Ctrl+G desktop", 5))`
+  (`rig_tui::AppKeyHintsExt`); `.when(HintWhen::Running)` shows it only
+  while a turn runs.
 
 The mouse comes in with the keys, in `rig_tui::PendingInput`, whose
 documentation says what the view does with it. A plugin that takes a drag
@@ -239,10 +243,11 @@ readers. A plugin declares each part it draws, with a short label, in its
 `build`, so `/plugins` can show and hide it before it is first drawn:
 `app.add_status_part(&PINNED, "Pinned notes")` (`rig_tui::AppStatusPartsExt`),
 `PINNED` being the part's `StatusItem`. A part drawn without one shows in
-`/plugins` by its name once it is drawn. The key list over an empty input is
-a plugin of its own too, `rig_tui::hints::KeyHintsPlugin`, and so is the
-sticky prompt bar that pins the most recent off-screen user message over the
-top row of a transcript pane, `rig_tui::sticky::StickyPromptPlugin`. Code
+`/plugins` by its name once it is drawn. The default keys over an empty
+input are a plugin of its own too, `rig_tui::hints::KeyHintsPlugin`, and so
+is the sticky prompt bar that pins the most recent off-screen user message
+over the top row of a transcript pane, `rig_tui::sticky::StickyPromptPlugin`.
+With the key hints off, that row lists only the hints plugins add. Code
 that adds `rig_tui::TuiPlugin` itself gets the view without them;
 `rig_tui::TuiPlugins` adds the view with its optional parts, each unless the
 app already has it.

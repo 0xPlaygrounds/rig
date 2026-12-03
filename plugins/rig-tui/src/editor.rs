@@ -11,7 +11,7 @@ use rig_harness::main_agent::ShownAgent;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::hints::{self, Key, KeyHints, fit_keys};
+use super::hints::{self, Key, KeyHint, KeyHints, fit_keys};
 use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::panel::PanelCanvas;
@@ -679,10 +679,11 @@ fn place((index, text): &(usize, String), history: &[String]) -> usize {
 /// keep its cursor in sight. The one the keys type into is titled by the
 /// question it answers, if any, and while nothing is typed says over its
 /// text the question's keys, how to take the keys back from a panel, what
-/// the keys do with [`KeyHints`] on, or while it shows a prompt of the
-/// history, that Down goes back; it places the caret, unless a picker or a panel
-/// without an editor has the keys. An editor with a [`StatusLine`] draws
-/// it in its bottom row while nothing is typed.
+/// the keys do with [`KeyHints`] on and then each [`KeyHint`], or while it
+/// shows a prompt of the history, that Down goes back; it places the
+/// caret, unless a picker or a panel without an editor has the keys. An
+/// editor with a [`StatusLine`] draws it in its bottom row while nothing
+/// is typed.
 pub(crate) fn draw_editors(
     mut editors: Query<(
         Entity,
@@ -694,9 +695,11 @@ pub(crate) fn draw_editors(
     (state, choices, focus): (Res<InputContext>, Choices, Res<KeyFocus>),
     (shown, active): (Res<ShownAgent>, Query<(), With<ActiveTurn>>),
     (theme, status, key_hints): (Res<Theme>, StatusSources, Option<Res<KeyHints>>),
+    added: Query<&KeyHint>,
 ) {
     let answering = state.answering().and_then(|ask| choices.shown(ask));
     let busy = shown.0.is_some_and(|agent| active.contains(agent));
+    let idle_keys = hints::row(key_hints.is_some(), busy, added);
     for (entity, editor, line, mut canvas, mut caret) in &mut editors {
         let caret = &mut caret.bypass_change_detection().0;
         *caret = None;
@@ -719,8 +722,7 @@ pub(crate) fn draw_editors(
                     ]
                 }
                 None if elsewhere => &[("A panel has the keys", 1), ("Esc gives them back", 2)],
-                None if key_hints.is_some() => hints::keys(busy),
-                None => &[],
+                None => &idle_keys,
             };
             let keyed = !elsewhere && state.picking().is_none();
             if editor.recalled() && answering.is_none() && keyed {
