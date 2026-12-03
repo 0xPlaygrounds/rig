@@ -41,3 +41,10 @@ fn an_image_costs_about_twelve_hundred_tokens() {
     );
     assert_eq!(user_tokens(&image), ATTACHMENT_TOKENS);
 }
+
+/// A byte length above 2^24 is not representable as `f32`; its token count
+/// still rounds up.
+#[test]
+fn a_large_byte_length_rounds_up() {
+    assert_eq!(bytes_to_tokens((1 << 24) + 1), 4_194_305);
+}
