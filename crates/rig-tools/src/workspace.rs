@@ -276,6 +276,28 @@ pub struct Contents {
     pub size: u64,
 }
 
+impl Contents {
+    /// Whether the file holds bytes past [`bytes`](Self::bytes).
+    pub fn cut(&self) -> bool {
+        self.size > self.bytes.len() as u64
+    }
+
+    /// [`bytes`](Self::bytes) as text without a byte-order mark, bytes
+    /// that are not UTF-8 replaced. When the read was [`cut`](Self::cut),
+    /// a character it split at the end is dropped.
+    pub fn text(&self) -> String {
+        let mut kept = self.bytes.as_slice();
+        if let Some(last) = kept.utf8_chunks().last().map(|chunk| chunk.invalid())
+            && self.cut()
+            && std::str::from_utf8(last).is_err_and(|error| error.error_len().is_none())
+        {
+            kept = kept.strip_suffix(last).unwrap_or(kept);
+        }
+        let kept = kept.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(kept);
+        String::from_utf8_lossy(kept).into_owned()
+    }
+}
+
 /// What [`Workspace::excerpt`] read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Excerpt {
