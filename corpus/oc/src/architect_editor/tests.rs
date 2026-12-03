@@ -1,11 +1,11 @@
 use rig_basics::coding_tools::{EditTool, ReadTool, ShellTool, WriteTool};
 use rig_basics::telemetry::usage::{SessionUsage, UsagePlugin};
 use rig_core::completion::CompletionRequest;
-use rig_core::effect::EffectKind;
+use rig_core::effect::{EffectKind, EffectRecord};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_harness_test_support::{
-    Collected, MemoryStore, ToolOutputs, app_on, calls, collect, log_tool_outputs, reply,
-    run_until, scratch_dir, scripted_models,
+    Collected, MemoryStore, ToolOutputs, app_on, calls, collect, collect_records, log_tool_outputs,
+    reply, run_until, scratch_dir, scripted_models,
 };
 use serde_json::json;
 
@@ -94,7 +94,7 @@ fn the_architect_plans_and_the_editor_edits() {
         .add_plugins((ReadTool, EditTool, WriteTool, ShellTool))
         .add_plugins((UsagePlugin, ArchitectEditorPlugin));
     collect::<Notice>(&mut app);
-    collect::<EffectRecorded>(&mut app);
+    collect_records(&mut app);
     let agent = spawn_root(app.world_mut(), ()).id();
     app.finish();
     app.update();
@@ -139,21 +139,15 @@ fn the_architect_plans_and_the_editor_edits() {
     assert!(result.contains("applied"), "{result}");
     // The editor's `edit` is recorded under the `implement` call, where
     // the terminal view nests it.
-    let records = &app.world().resource::<Collected<EffectRecorded>>().0;
+    let records = &app.world().resource::<Collected<EffectRecord>>().0;
     let named = |name: &str| {
-        records
-            .iter()
-            .map(EffectRecorded::record)
-            .find_map(|record| match &record.kind {
-                EffectKind::ToolCall { name: tool, .. } if tool == name => Some(record.id),
-                _ => None,
-            })
+        records.iter().find_map(|record| match &record.kind {
+            EffectKind::ToolCall { name: tool, .. } if tool == name => Some(record.id),
+            _ => None,
+        })
     };
     let parent = |id| {
-        let record = records
-            .iter()
-            .map(EffectRecorded::record)
-            .find(|record| record.id == id);
+        let record = records.iter().find(|record| record.id == id);
         record.and_then(|record| record.parent)
     };
     let under = std::iter::successors(named("edit"), |&id| parent(id));

@@ -1163,13 +1163,13 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
     struct Seen(Vec<String>);
 
     let mut app = App::new();
-    app.add_message::<EffectRecorded>()
+    app.record_effects()
         .init_resource::<Seen>()
         .add_plugins(RedactPlugin)
         .add_systems(
             Last,
-            |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
-                for record in records.read().map(EffectRecorded::record) {
+            |mut records: EffectRecorded, mut seen: ResMut<Seen>| {
+                for record in records.read() {
                     if let Ok(text) = serde_json::to_string(record) {
                         seen.0.push(text);
                     }
@@ -1230,8 +1230,8 @@ fn a_printed_token_as_plugins_read_it(test: &str) -> (Vec<String>, Vec<String>) 
         .add_observer(added)
         .add_systems(
             PostUpdate,
-            |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
-                for record in records.read().map(EffectRecorded::record) {
+            |mut records: EffectRecorded, mut seen: ResMut<Seen>| {
+                for record in records.read() {
                     seen.records
                         .push(serde_json::to_string(record).unwrap_or_default());
                 }
@@ -1295,31 +1295,36 @@ fn an_outcome_observer_sees_no_secret() {
     }
 }
 
-/// The records the effect log would write this frame, as a `Persist`
-/// reader in an app with the plugin reads them, after `configure`.
-fn records_as_persisted(configure: impl FnOnce(&mut App)) -> Vec<String> {
+/// The records of the frame after `configure`, in an app with the
+/// plugin, as a reader reads them in `PostUpdate`, in `Last` after
+/// [`StopTurnsOnExit`] and in `Persist`, where the effect log writes them.
+fn records_as_read(configure: impl FnOnce(&mut App)) -> [Vec<String>; 3] {
     #[derive(Resource, Default)]
-    struct Persisted(Vec<String>);
+    struct Read([Vec<String>; 3]);
 
+    fn reader(at: usize) -> impl FnMut(EffectRecorded, ResMut<Read>) {
+        move |mut records, mut read| {
+            if let Some(read) = read.0.get_mut(at) {
+                read.extend(
+                    records
+                        .read()
+                        .map(|record| serde_json::to_string(record).unwrap_or_default()),
+                );
+            }
+        }
+    }
     let store = MemoryStore::default();
     let (mut app, _) = app_on(&store);
     app.add_plugins((AgentPlugin, SessionLogPlugin, RedactPlugin))
-        .init_resource::<Persisted>()
-        .add_systems(
-            rig_ecs::Persist,
-            |mut records: MessageReader<EffectRecorded>, mut persisted: ResMut<Persisted>| {
-                for record in records.read().map(EffectRecorded::record) {
-                    persisted
-                        .0
-                        .push(serde_json::to_string(record).unwrap_or_default());
-                }
-            },
-        );
+        .init_resource::<Read>()
+        .add_systems(PostUpdate, reader(0))
+        .add_systems(Last, reader(1).after(StopTurnsOnExit))
+        .add_systems(rig_ecs::Persist, reader(2));
     configure(&mut app);
     app.finish();
     app.update();
     app.world_mut()
-        .remove_resource::<Persisted>()
+        .remove_resource::<Read>()
         .unwrap_or_default()
         .0
 }
@@ -1335,10 +1340,11 @@ fn shell_record(text: &str) -> EffectRecord {
 }
 
 /// A secret learned after a record was published, later in the frame, is
-/// hidden in that record before the logs keep it.
+/// hidden in that record for a `Last` reader ordered after
+/// [`StopTurnsOnExit`], as rig-linear's is, and before the logs keep it.
 #[test]
 fn a_secret_learned_after_a_record_is_hidden_in_it_when_persisted() {
-    let persisted = records_as_persisted(|app| {
+    let [_, last, persisted] = records_as_read(|app| {
         let publish = |world: &mut World, mut done: Local<bool>| {
             if !std::mem::replace(&mut *done, true) {
                 EffectRecorded::publish(world, shell_record("hunter2hunter2"));
@@ -1354,41 +1360,78 @@ fn a_secret_learned_after_a_record_is_hidden_in_it_when_persisted() {
         app.add_systems(Update, publish)
             .add_systems(PostUpdate, learn);
     });
-    assert!(
-        persisted.iter().any(|record| record.contains("‹SECRET_")),
-        "{persisted:?}"
-    );
-    for record in &persisted {
-        assert!(!record.contains("hunter2"), "raw secret in {record}");
+    for (at, read) in [("Last", &last), ("Persist", &persisted)] {
+        assert!(
+            read.iter().any(|record| record.contains("‹SECRET_")),
+            "{at}: {read:?}"
+        );
+        for record in read {
+            assert!(!record.contains("hunter2"), "{at}: raw secret in {record}");
+        }
     }
 }
 
-/// A record another app published without the plugin and this app was sent
-/// is hidden before this app's logs keep it.
+/// A record another app published without the plugin reaches this app's
+/// readers only through this app's editors: every reader, live ones too,
+/// reads it sealed.
 #[test]
-fn a_record_forwarded_from_another_app_is_hidden_when_persisted() {
+fn a_record_forwarded_from_another_app_is_sealed_for_every_reader() {
     let mut source = App::new();
-    source.add_message::<EffectRecorded>();
+    source.record_effects();
     let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
     EffectRecorded::publish(source.world_mut(), shell_record(token));
-    let sent: Vec<EffectRecorded> = source
-        .world()
-        .resource::<Messages<EffectRecorded>>()
-        .iter_current_update_messages()
-        .cloned()
-        .collect();
-    let raw = |it: &EffectRecorded| serde_json::to_string(it.record()).unwrap_or_default();
+    let sent = source
+        .world_mut()
+        .run_system_once(|mut records: EffectRecorded| {
+            records.read().cloned().collect::<Vec<EffectRecord>>()
+        })
+        .unwrap_or_default();
+    let raw = |it: &EffectRecord| serde_json::to_string(it).unwrap_or_default();
     assert!(!sent.is_empty() && sent.iter().all(|it| raw(it).contains(token)));
-    let persisted = records_as_persisted(move |app| {
-        for recorded in sent {
-            app.world_mut().write_message(recorded);
+    let read = records_as_read(move |app| {
+        for record in sent {
+            EffectRecorded::publish(app.world_mut(), record);
         }
     });
-    assert!(
-        persisted.iter().any(|record| record.contains("‹SECRET_")),
-        "{persisted:?}"
-    );
-    for record in &persisted {
-        assert!(!record.contains("ghp_"), "raw secret in {record}");
+    for (at, read) in ["PostUpdate", "Last", "Persist"].iter().zip(&read) {
+        assert!(
+            read.iter().any(|record| record.contains("‹SECRET_")),
+            "{at}: {read:?}"
+        );
+        for record in read {
+            assert!(!record.contains("ghp_"), "{at}: raw secret in {record}");
+        }
     }
+}
+
+/// A number a record's seal hands out after `keep_count` ran on the frame
+/// the app exits on is saved with the session, so the run after a restart
+/// gives a new secret the next number.
+#[test]
+fn a_number_a_record_hands_out_on_the_exit_frame_is_kept() {
+    let store = MemoryStore::default();
+    let (mut app, _) = app_on(&store);
+    app.add_plugins((AgentPlugin, SessionLogPlugin, RedactPlugin));
+    app.finish();
+    app.update();
+    // A session with something to save.
+    let agent = spawn_root(app.world_mut(), ()).id();
+    let exit = move |mut commands: Commands, mut exits: MessageWriter<AppExit>| {
+        commands.trigger(Deliver::new(agent, "hello", DeliveryMode::Queue));
+        exits.write(AppExit::Success);
+    };
+    let publish = |world: &mut World| {
+        let record = shell_record("GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+        EffectRecorded::publish(world, record);
+    };
+    app.add_systems(Update, exit)
+        .add_systems(Last, publish.after(keep_count));
+    app.update();
+    let (mut restarted, _) = app_on(&store);
+    restarted.add_plugins((AgentPlugin, SessionLogPlugin, RedactPlugin));
+    restarted.finish();
+    restarted.update();
+    let secrets = restarted.world().resource::<Secrets>().clone();
+    let text = secrets.text("TOKEN=abcdefgh12345678").into_owned();
+    assert_eq!(text, "TOKEN=‹SECRET_2›");
 }

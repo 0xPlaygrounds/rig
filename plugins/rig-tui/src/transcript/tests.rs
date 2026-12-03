@@ -19,7 +19,8 @@ use rig_ecs::agent::{AgentId, CallOf, Conversation, Partial, TurnOf};
 use rig_ecs::fork::{Ancestor, ForkedFrom};
 use rig_ecs::prelude::{Aside, AsideId, Author, Entry, Halt, MessageId};
 use rig_ecs::stage::{
-    Effect, EffectRecorded, EffectRequest, ForAgent, HoldOf, Outcome, Started, SupersededBy,
+    AppSealExt, Effect, EffectRecorded, EffectRequest, ForAgent, HoldOf, Outcome, Started,
+    SupersededBy,
 };
 use rig_ecs::tools::ToolRequest;
 use rig_ecs::turn::{ModelRequest, TurnCall};
@@ -1275,7 +1276,7 @@ fn layout_app() -> (App, Entity) {
         .init_resource::<crate::view::Notices>()
         .init_resource::<crate::Theme>()
         .init_resource::<rig_ecs::effects::Effects>()
-        .add_message::<EffectRecorded>()
+        .record_effects()
         .add_message::<PastEffects>()
         .add_systems(Update, super::note_effects)
         .add_observer(super::note_agent_name);
@@ -1371,10 +1372,8 @@ fn consult_rows(app: &mut App, agent: Entity) -> Vec<String> {
 #[test]
 fn a_renderer_sees_the_calls_under_its_call_through_any_effect_and_after_a_resume() {
     let (mut app, agent) = view_app();
-    let keep = |mut read: MessageReader<EffectRecorded>, mut records: ResMut<Records>| {
-        records
-            .0
-            .extend(read.read().map(|recorded| recorded.record().clone()));
+    let keep = |mut read: EffectRecorded, mut records: ResMut<Records>| {
+        records.0.extend(read.read().cloned());
     };
     app.init_resource::<Records>().add_systems(Last, keep);
     let looks = |app: &mut App| {

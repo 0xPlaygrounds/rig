@@ -89,9 +89,13 @@ pub(crate) enum Fork {
 impl ReflectSaved {
     fn of<T: Component + Reflect + TypePath>(fork: Fork) -> Self {
         // `Changed` also sees an immutable value inserted in place of
-        // another.
+        // another. After the records' last seal, so a number it handed out
+        // is counted.
         let watch = |app: &mut App| {
-            app.add_systems(SaveFrame, log_changed::<T>);
+            app.add_systems(
+                SaveFrame,
+                log_changed::<T>.after(super::stage::reseal_records),
+            );
         };
         Self { watch, fork }
     }

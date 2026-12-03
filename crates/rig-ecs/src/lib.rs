@@ -128,7 +128,10 @@ pub(crate) fn single_threaded(schedule: &mut Schedule) {
 
 /// The system in `Last`, on exit, that stops the running turns as the
 /// user's stop does, for the [`Exiting`](turn::Exiting) reason, in Bevy's
-/// `OnAppExitSystems`. What they leave is saved after `Last`.
+/// `OnAppExitSystems`. What they leave is saved after `Last`. It ends, on
+/// every frame, by sealing the frame's records again
+/// ([`RecordPhase::Seal`](stage::RecordPhase::Seal)), so a reader ordered
+/// after it reads them sealed with what the frame learned before it.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StopTurnsOnExit;
 
@@ -213,7 +216,11 @@ impl Plugin for AgentPlugin {
             .edit_schedule(SaveConversations, single_threaded)
             .edit_schedule(SaveFrame, single_threaded)
             .add_systems(SaveConversations, save_conversations)
-            .add_systems(SaveFrame, (save_now.map(drop), stage::reseal_records))
+            // Sealed before anything is saved, such as what a seal counts.
+            .add_systems(
+                SaveFrame,
+                (stage::reseal_records, save_now.map(drop)).chain(),
+            )
             .init_resource::<Wake>()
             .init_resource::<model::Models>()
             .init_resource::<retry::RetryPolicy>()
@@ -245,9 +252,12 @@ impl Plugin for AgentPlugin {
                 Last,
                 (
                     run_settle_frames,
-                    turn::stop_turns_on_exit
-                        .in_set(StopTurnsOnExit)
-                        .run_if(on_message::<AppExit>),
+                    (
+                        turn::stop_turns_on_exit.run_if(on_message::<AppExit>),
+                        stage::reseal_records,
+                    )
+                        .chain()
+                        .in_set(StopTurnsOnExit),
                 ),
             )
             .add_observer(session_log::retire)

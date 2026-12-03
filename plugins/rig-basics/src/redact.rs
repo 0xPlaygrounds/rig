@@ -124,8 +124,16 @@ impl Plugin for RedactPlugin {
         let (outcomes, records) = (secrets.clone(), secrets.clone());
         app.insert_resource(secrets)
             .seal_outcomes(move |answer| redacted_answer(answer, &outcomes).map(Outcome))
-            .edit_records(RecordPhase::Seal, move |record, _| {
+            .edit_records(RecordPhase::Seal, move |record, world| {
                 seal_record(record, &records);
+                // A record sealed after `keep_count`, such as by the
+                // kernel's last pass, may have handed out a number.
+                let handed = records.vault().secrets.len();
+                if let Some(mut issued) = world.get_resource_mut::<Issued>()
+                    && issued.0 < handed
+                {
+                    issued.0 = handed;
+                }
             })
             .init_resource::<Issued>()
             .register_type::<Issued>()

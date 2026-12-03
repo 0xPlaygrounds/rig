@@ -689,8 +689,8 @@ fn a_superseded_question_keeps_the_users_ticks() {
         .add_observer(record_answers)
         .add_systems(
             Last,
-            |mut recorded: MessageReader<EffectRecorded>, mut seen: ResMut<Dispositions>| {
-                let records = recorded.read().map(|record| record.record().disposition);
+            |mut recorded: EffectRecorded, mut seen: ResMut<Dispositions>| {
+                let records = recorded.read().map(|record| record.disposition);
                 seen.0.extend(records);
             },
         );

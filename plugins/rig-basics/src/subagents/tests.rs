@@ -4,6 +4,7 @@ use std::io;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
+use bevy_ecs::system::RunSystemOnce;
 use rig_core::catalog::{Catalog, Connector};
 use rig_core::completion::{CompletionResponse, Message, Usage};
 use rig_core::message::{AssistantContent, Origin, Text};
@@ -754,6 +755,26 @@ fn a_plugin_shapes_a_tasks_subagent_through_the_stages_and_the_record_shows_it()
     assert!(said.starts_with("Started subagent"), "{said}");
 
     let child = session.last_child(session.parent);
+    // The spawn is an effect of its own, nested under the call, recorded
+    // with the request as it started and the agent's id.
+    let spawn = session
+        .app
+        .world_mut()
+        .run_system_once(|mut records: EffectRecorded| {
+            records
+                .read()
+                .find_map(|record| match (&record.kind, &record.outcome) {
+                    (
+                        rig_core::effect::EffectKind::Custom { kind, payload },
+                        Ok(rig_core::effect::Answered::Custom { payload: answer }),
+                    ) if &**kind == SUBAGENT => {
+                        Some((payload.clone(), answer.clone(), record.parent))
+                    }
+                    _ => None,
+                })
+        })
+        .ok()
+        .flatten();
     let world = session.app.world();
     let access = world.get::<ToolAccess>(child);
     let only_look =
@@ -770,20 +791,7 @@ fn a_plugin_shapes_a_tasks_subagent_through_the_stages_and_the_record_shows_it()
         .get::<AgentSections>(child)
         .map_or(0, |of| of.iter().count());
     assert_eq!(sections, 2, "its role and the profile's");
-    // The spawn is an effect of its own, nested under the call, recorded
-    // with the request as it started and the agent's id.
     let id = world.get::<AgentId>(child).map(|id| id.0.clone());
-    let records = world.resource::<Messages<EffectRecorded>>();
-    let spawn = records
-        .iter_current_update_messages()
-        .map(EffectRecorded::record)
-        .find_map(|record| match (&record.kind, &record.outcome) {
-            (
-                rig_core::effect::EffectKind::Custom { kind, payload },
-                Ok(rig_core::effect::Answered::Custom { payload: answer }),
-            ) if &**kind == SUBAGENT => Some((payload.clone(), answer.clone(), record.parent)),
-            _ => None,
-        });
     let (request, answer, parent) = spawn.unwrap_or_default();
     assert_eq!(request.get("tools"), Some(&json!(["look"])));
     assert_eq!(

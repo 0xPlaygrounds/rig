@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::io;
 
 use bevy_app::prelude::*;
+use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
 use bevy_ecs::reflect::{AppTypeRegistry, ReflectComponent};
+use bevy_ecs::system::RunSystemOnce;
 use bevy_reflect::prelude::{ReflectDefault, ReflectDeserialize, ReflectSerialize};
 use bevy_reflect::serde::TypedReflectSerializer;
 use bevy_reflect::{Reflect, TypePath};
@@ -1180,8 +1182,8 @@ fn a_seal_runs_once_on_each_answer() {
                 )
                 .add_systems(
                     Last,
-                    |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
-                        for record in records.read().map(EffectRecorded::record) {
+                    |mut records: EffectRecorded, mut seen: ResMut<Seen>| {
+                        for record in records.read() {
                             let answers = [Some(&record.outcome), record.reviewed.as_ref()];
                             for answer in answers.into_iter().flatten() {
                                 seen.note("record", &Outcome(answer.clone()));
@@ -1244,8 +1246,8 @@ fn note_answers(app: &mut App) {
         )
         .add_systems(
             Last,
-            |mut records: MessageReader<EffectRecorded>, mut answers: ResMut<Answers>| {
-                for record in records.read().map(EffectRecorded::record) {
+            |mut records: EffectRecorded, mut answers: ResMut<Answers>| {
+                for record in records.read() {
                     if !matches!(record.kind, EffectKind::ToolCall { .. }) {
                         continue;
                     }
@@ -1313,6 +1315,73 @@ fn a_reviewed_answer_settles_sealed() {
     ];
     let expected = expected.map(|(at, text)| (at, text.to_owned()));
     assert_eq!(answers.as_slice(), expected.as_slice());
+}
+
+/// Edits an outcome as it is added, in the hooks of the outcome's insert.
+#[derive(Component)]
+#[component(on_add = edit_outcome)]
+struct EditsOutcome;
+
+fn edit_outcome(mut world: bevy_ecs::world::DeferredWorld, context: HookContext) {
+    if let Some(mut answer) = world.get_mut::<Outcome>(context.entity) {
+        *answer = rig_core::tool::ToolResult::success("edited".into()).into();
+    }
+}
+
+/// The text of a tool's answer.
+fn tool_text(answer: &Outcome) -> String {
+    answer.tool_result().output().render()
+}
+
+/// An app whose seal prefixes every answer, so a second run shows.
+fn sealing_app() -> App {
+    let mut app = App::new();
+    app.seal_outcomes(|answer| {
+        let text = format!("sealed:{}", tool_text(answer));
+        Some(rig_core::tool::ToolResult::success(text.into()).into())
+    });
+    app
+}
+
+fn put() -> Outcome {
+    Outcome::from(rig_core::tool::ToolResult::success("put".into()))
+}
+
+/// An answer edited at the change tick it was sealed at is sealed again:
+/// one exclusive system that puts it and then edits it before it settles,
+/// and a hook of the insert that edits it before `Insert` observers run.
+/// The seal is not idempotent, so each reads the edit sealed once.
+#[test]
+fn an_answer_edited_at_the_tick_it_was_sealed_is_sealed_again() {
+    let put_then_edit = |world: &mut World| {
+        let call = world.spawn(put()).id();
+        if let Some(mut answer) = world.get_mut::<Outcome>(call) {
+            *answer = rig_core::tool::ToolResult::success("edited".into()).into();
+        }
+        // As settling does.
+        crate::stage::seal_in_place(&mut world.into(), call);
+        world.get::<Outcome>(call).map(tool_text)
+    };
+    let settled = sealing_app()
+        .world_mut()
+        .run_system_once(put_then_edit)
+        .ok()
+        .flatten();
+    assert_eq!(settled.as_deref(), Some("sealed:edited"));
+
+    #[derive(Resource, Default)]
+    struct Inserted(Vec<String>);
+    let mut app = sealing_app();
+    app.init_resource::<Inserted>().add_observer(
+        |inserted: On<Insert<Outcome>>, answers: Query<&Outcome>, mut seen: ResMut<Inserted>| {
+            seen.0.extend(answers.get(inserted.entity).map(tool_text));
+        },
+    );
+    let world = app.world_mut();
+    world.spawn((put(), EditsOutcome));
+    world.spawn((EditsOutcome, put()));
+    let seen = &world.resource::<Inserted>().0;
+    assert_eq!(seen, &["sealed:edited", "sealed:edited"]);
 }
 
 /// A stopped call that never answered settles with one cancellation,

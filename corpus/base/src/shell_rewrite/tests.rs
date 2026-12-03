@@ -1,12 +1,12 @@
 use std::path::Path;
 
 use corpus_shared::confirm_destructive::ConfirmDestructivePlugin;
-use rig_core::effect::EffectKind;
+use rig_core::effect::{EffectKind, EffectRecord};
 use rig_core::message::Message;
 use rig_core::test_utils::MockCompletionModel;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
-    AnswerAsks, Answers, Collected, Ended, ToolOutputs, app_in, calls, collect, connect,
+    AnswerAsks, Answers, Collected, Ended, ToolOutputs, app_in, calls, collect_records, connect,
     first_agent, log_ended, log_tool_outputs, reply, run_until, scratch_home,
 };
 
@@ -70,7 +70,7 @@ fn rm_runs_as_trash_the_guard_judges_it_and_the_conversation_keeps_the_models_ca
             ShellRewritePlugin,
             AnswerAsks,
         ));
-    collect::<EffectRecorded>(&mut app);
+    collect_records(&mut app);
     app.finish();
     app.update();
     let model = MockCompletionModel::from_stream_turns([
@@ -124,10 +124,9 @@ fn rm_runs_as_trash_the_guard_judges_it_and_the_conversation_keeps_the_models_ca
     );
     // The effect log records what ran.
     let logged: Vec<&str> = world
-        .resource::<Collected<EffectRecorded>>()
+        .resource::<Collected<EffectRecord>>()
         .0
         .iter()
-        .map(EffectRecorded::record)
         .filter_map(|record| match &record.kind {
             EffectKind::ToolCall { args, .. } => Some(args.as_str()),
             _ => None,

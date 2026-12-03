@@ -10,14 +10,15 @@ use rig_basics::subagents::SubagentsPlugin;
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::completion::{ModelRef, Usage};
-use rig_core::effect::{FamilyDescriptor, model_key};
+use rig_core::effect::{EffectRecord, FamilyDescriptor, model_key};
 use rig_core::error::ErrorKind;
 use rig_core::message::{Origin as Made, Reasoning, ToolName};
 use rig_core::providers::registry::ConnectError;
 use rig_harness::harness_protocol::{Home, SessionDir, SessionId};
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_test_support::{
-    Collected, Ended, app_in, collect, first_agent, log_ended, run_until, scratch_home,
+    Collected, Ended, app_in, collect, collect_records, first_agent, log_ended, run_until,
+    scratch_home,
 };
 use serde_json::json;
 
@@ -211,7 +212,7 @@ fn start(home: &Home, id: &SessionId, server: &Server, style: &str) -> (App, Rec
         .init_resource::<Ended>()
         .add_observer(log_ended);
     collect::<Notice>(&mut app);
-    collect::<EffectRecorded>(&mut app);
+    collect_records(&mut app);
     app.world_mut()
         .spawn(PromptSection::new(50, "style", style));
     app.finish();
@@ -325,15 +326,11 @@ fn sends_only_the_new_part_while_the_server_holds_the_rest() {
         Some((Some("resp_2".to_owned()), vec!["And now?".to_owned()]))
     );
     // The effect log keeps the logical request, the whole conversation.
-    let records = &app.world().resource::<Collected<EffectRecorded>>().0;
-    let logged = records
-        .iter()
-        .rev()
-        .map(EffectRecorded::record)
-        .find_map(|record| match &record.kind {
-            EffectKind::Completion { request, .. } => Some(body(request).len()),
-            _ => None,
-        });
+    let records = &app.world().resource::<Collected<EffectRecord>>().0;
+    let logged = records.iter().rev().find_map(|record| match &record.kind {
+        EffectKind::Completion { request, .. } => Some(body(request).len()),
+        _ => None,
+    });
     assert_eq!(logged, Some(5));
 
     // The server forgets: the incremental attempt is refused, the full one

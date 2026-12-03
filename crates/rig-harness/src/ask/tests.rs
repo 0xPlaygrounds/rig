@@ -26,10 +26,8 @@ fn app() -> (App, Entity) {
         .init_resource::<Records>()
         .add_systems(
             Last,
-            |mut recorded: MessageReader<EffectRecorded>, mut records: ResMut<Records>| {
-                records
-                    .0
-                    .extend(recorded.read().map(|recorded| recorded.record().clone()));
+            |mut recorded: EffectRecorded, mut records: ResMut<Records>| {
+                records.0.extend(recorded.read().cloned());
             },
         );
     app.update();

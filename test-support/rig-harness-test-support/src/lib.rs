@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bevy_time::TimeUpdateStrategy;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
-use rig_core::effect::EffectId;
+use rig_core::effect::{EffectId, EffectRecord};
 use rig_core::http_client::{
     self, Bytes, DynHttpClient, HttpClientExt, LazyBody, Method, MultipartForm, Request, Response,
     StreamingResponse, Uri,
@@ -256,13 +256,23 @@ impl HttpClientExt for Offline {
 #[derive(Resource)]
 pub struct Collected<M>(pub Vec<M>);
 
-/// Keeps every message `M` the app writes, such as [`Notice`] or
-/// [`EffectRecorded`], in [`Collected<M>`], read in `Last`.
+/// Keeps every message `M` the app writes, such as [`Notice`], in
+/// [`Collected<M>`], read in `Last`.
 pub fn collect<M: Message + Clone>(app: &mut App) -> &mut App {
     let keep = |mut read: MessageReader<M>, mut kept: ResMut<Collected<M>>| {
         kept.0.extend(read.read().cloned());
     };
     app.insert_resource(Collected::<M>(Vec::new()))
+        .add_systems(Last, keep)
+}
+
+/// Keeps every effect record the app writes ([`EffectRecorded`]) in
+/// [`Collected<EffectRecord>`], read in `Last`.
+pub fn collect_records(app: &mut App) -> &mut App {
+    let keep = |mut read: EffectRecorded, mut kept: ResMut<Collected<EffectRecord>>| {
+        kept.0.extend(read.read().cloned());
+    };
+    app.insert_resource(Collected::<EffectRecord>(Vec::new()))
         .add_systems(Last, keep)
 }
 

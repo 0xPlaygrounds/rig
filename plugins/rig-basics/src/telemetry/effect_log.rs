@@ -174,11 +174,11 @@ fn describe_model(
 /// is shown once.
 fn write_effects(
     mut log: ResMut<EffectLogFile>,
-    mut recorded: MessageReader<EffectRecorded>,
+    mut recorded: EffectRecorded,
     mut failed: Local<bool>,
     mut notices: MessageWriter<Notice>,
 ) {
-    let mut records: Vec<&EffectRecord> = recorded.read().map(EffectRecorded::record).collect();
+    let mut records: Vec<&EffectRecord> = recorded.read().collect();
     if records.is_empty() {
         return;
     }

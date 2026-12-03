@@ -175,10 +175,10 @@ fn app() -> App {
         .init_resource::<Written>()
         .add_systems(
             Last,
-            |mut records: MessageReader<EffectRecorded>,
+            |mut records: EffectRecorded,
              mut notices: MessageReader<Notice>,
              mut written: ResMut<Written>| {
-                let records = records.read().map(|recorded| recorded.record().clone());
+                let records = records.read().cloned();
                 written.records.extend(records);
                 let notices = notices.read().map(|notice| notice.text.clone());
                 written.notices.extend(notices);

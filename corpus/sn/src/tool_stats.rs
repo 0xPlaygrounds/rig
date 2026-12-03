@@ -259,13 +259,13 @@ fn today() -> u64 {
 /// Counts each tool call recorded this frame, in the session's table and,
 /// through the worker, the project's.
 fn count(
-    mut recorded: MessageReader<EffectRecorded>,
+    mut recorded: EffectRecorded,
     agents: Query<(&AgentId, &Name, Has<SpawnedBy>)>,
     mut session: ResMut<SessionStats>,
     worker: Option<Res<Worker>>,
 ) {
     let mut project = Vec::new();
-    for record in recorded.read().map(EffectRecorded::record) {
+    for record in recorded.read() {
         let Some((tool, totals)) = Totals::of(record) else {
             continue;
         };

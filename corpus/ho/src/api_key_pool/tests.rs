@@ -2,9 +2,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::Receiver;
 
+use rig_core::effect::EffectRecord;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness_test_support::{
-    Collected, Ended, app_in, collect, first_agent, log_ended, run_until, scratch_home,
+    Collected, Ended, app_in, collect, collect_records, first_agent, log_ended, run_until,
+    scratch_home,
 };
 
 use super::*;
@@ -124,7 +126,7 @@ fn a_rate_limited_and_a_refused_key_fail_over_to_the_spare() {
         .init_resource::<Ended>()
         .add_observer(log_ended);
     collect::<Notice>(&mut app);
-    collect::<EffectRecorded>(&mut app);
+    collect_records(&mut app);
     app.finish();
     app.update();
     let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
@@ -192,11 +194,8 @@ fn a_rate_limited_and_a_refused_key_fail_over_to_the_spare() {
     );
 
     // No key's value in a notice, an effect record or the session's files.
-    let records = &app.world().resource::<Collected<EffectRecorded>>().0;
-    let records: Vec<String> = records
-        .iter()
-        .map(|record| format!("{:?}", record.record()))
-        .collect();
+    let records = &app.world().resource::<Collected<EffectRecord>>().0;
+    let records: Vec<String> = records.iter().map(|record| format!("{record:?}")).collect();
     let mut saved = String::new();
     for entry in walk(home.session(&id).path()) {
         saved.push_str(&std::fs::read_to_string(entry).unwrap_or_default());

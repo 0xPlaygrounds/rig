@@ -839,7 +839,7 @@ fn turn_started(
 
 /// Takes in the records written since the last frame.
 fn read_records(
-    mut records: MessageReader<EffectRecorded>,
+    mut records: EffectRecorded,
     agents: MainAgentQuery,
     ids: Query<&AgentId>,
     mut linear: ResMut<Linear>,
@@ -848,7 +848,7 @@ fn read_records(
     let main = main_agent(&agents)
         .and_then(|agent| ids.get(agent).ok())
         .map(|id| id.0.as_str());
-    for record in records.read().map(EffectRecorded::record) {
+    for record in records.read() {
         let is_main = main.is_some() && record.scope.as_deref() == main;
         linear.record(record, is_main, &mut commands);
     }

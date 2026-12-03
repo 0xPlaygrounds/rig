@@ -1,12 +1,12 @@
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
 use rig_core::catalog::ReasoningSupport;
 use rig_core::completion::{CompletionRequest, Effort as Level, Reasoning};
-use rig_core::effect::model_key;
+use rig_core::effect::{EffectRecord, model_key};
 use rig_core::test_utils::MockCompletionModel;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
-    Collected, Ended, app_on, calls, collect, first_agent, log_ended, reply, run_until,
-    scripted_models,
+    Collected, Ended, app_on, calls, collect, collect_records, first_agent, log_ended, reply,
+    run_until, scripted_models,
 };
 
 use super::*;
@@ -55,7 +55,7 @@ fn a_plan_goes_to_the_strong_model_and_its_read_only_follow_up_to_the_cheap_one(
         )
         .init_resource::<Ended>()
         .add_observer(log_ended);
-    collect::<EffectRecorded>(&mut app);
+    collect_records(&mut app);
     collect::<Notice>(&mut app);
     app.finish();
     app.update();
@@ -108,10 +108,9 @@ fn a_plan_goes_to_the_strong_model_and_its_read_only_follow_up_to_the_cheap_one(
     );
     let completions: Vec<_> = app
         .world()
-        .resource::<Collected<EffectRecorded>>()
+        .resource::<Collected<EffectRecord>>()
         .0
         .iter()
-        .map(EffectRecorded::record)
         .filter(|record| record.kind.name() == "completion")
         .map(|record| record.key.clone())
         .collect();

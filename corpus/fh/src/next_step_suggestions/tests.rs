@@ -1,12 +1,12 @@
 use std::sync::mpsc::Receiver;
 
-use rig_core::effect::Disposition;
+use rig_core::effect::{Disposition, EffectRecord};
 use rig_core::test_utils::MockCompletionModel;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::pick::PickPlugin;
 use rig_harness_test_support::{
-    Collected, Ended, app_in, collect, first_agent, log_ended, reply, run_until, scratch_home,
-    scripted_models,
+    Collected, Ended, app_in, collect_records, first_agent, log_ended, reply, run_until,
+    scratch_home, scripted_models,
 };
 
 use super::*;
@@ -58,7 +58,7 @@ fn start(
         .add_observer(count_asks)
         .init_resource::<Ended>()
         .add_observer(log_ended);
-    collect::<EffectRecorded>(&mut app);
+    collect_records(&mut app);
     app.finish();
     app.update();
     let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
@@ -195,10 +195,9 @@ fn a_message_sent_first_cancels_the_suggesting_call() {
     app.world_mut().trigger(typed);
     let cancelled = |world: &World| {
         world
-            .resource::<Collected<EffectRecorded>>()
+            .resource::<Collected<EffectRecord>>()
             .0
             .iter()
-            .map(EffectRecorded::record)
             .any(|record| {
                 record.purpose.as_deref() == Some(NAME)
                     && record.disposition == Disposition::Cancelled

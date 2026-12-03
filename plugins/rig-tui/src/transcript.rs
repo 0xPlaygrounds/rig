@@ -460,7 +460,7 @@ impl PastEffects {
 /// Notes every effect that settled since the last frame, and takes over
 /// those [`PastEffects`] brought.
 pub(crate) fn note_effects(
-    mut recorded: MessageReader<EffectRecorded>,
+    mut recorded: EffectRecorded,
     mut past: MessageReader<PastEffects>,
     mut facts: ResMut<CallFacts>,
 ) {
@@ -470,7 +470,7 @@ pub(crate) fn note_effects(
     for PastEffects(settled) in past.read() {
         facts.take_past(Arc::clone(settled));
     }
-    for record in recorded.read().map(EffectRecorded::record) {
+    for record in recorded.read() {
         facts.note(record);
     }
 }

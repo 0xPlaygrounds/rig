@@ -3,13 +3,14 @@
 use std::time::SystemTime;
 
 use rig_core::catalog::{Catalog, ModelSpec};
+use rig_core::effect::EffectRecord;
 use rig_core::providers::registry::ConnectOptions;
 use rig_core::test_utils::MockCompletionModel;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::prelude::*;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, ToolOutputs, advance, answer_open, app_in, app_on, calls,
-    collect, first_agent, log_ended, log_tool_outputs, pass_wall_clock, reply, run_until,
+    collect_records, first_agent, log_ended, log_tool_outputs, pass_wall_clock, reply, run_until,
     scratch_home, scripted_models,
 };
 
@@ -35,7 +36,7 @@ fn a_scripted_catalog_model_answers_in_a_session_directory_and_its_work_is_colle
         .add_observer(log_tool_outputs)
         .init_resource::<Ended>()
         .add_observer(log_ended);
-    collect::<EffectRecorded>(&mut app);
+    collect_records(&mut app);
     app.finish();
     app.update();
     let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
@@ -57,10 +58,9 @@ fn a_scripted_catalog_model_answers_in_a_session_directory_and_its_work_is_colle
     assert_eq!(model.request_count(), 2);
     let kinds: Vec<String> = app
         .world()
-        .resource::<Collected<EffectRecorded>>()
+        .resource::<Collected<EffectRecord>>()
         .0
         .iter()
-        .map(EffectRecorded::record)
         .map(|record| record.kind.name().to_owned())
         .collect();
     assert!(kinds.iter().any(|kind| kind == "tool_call"), "{kinds:?}");

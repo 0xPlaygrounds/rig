@@ -51,6 +51,7 @@ use bevy_ecs::message::{MessageCursor, Messages};
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::QueryData;
 use bevy_ecs::schedule::{InternedSystemSet, LogLevel, ScheduleBuildSettings, ScheduleLabel};
+use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_log::tracing::Instrument;
 use bevy_log::{info_span, warn};
@@ -596,31 +597,68 @@ pub fn despawn_open_children<M: Component>(
     }
 }
 
-/// The record of every effect that settled or was cancelled, in settle
-/// order, and of the dispatches nested in their handlers. Only effects of a
-/// kind the kernel knows, such as an [`EffectRequest`], have a record.
+/// A record as the kernel writes it, sealed. Only [`publish`] writes one,
+/// and only the kernel names it, so no plugin writes or changes one.
+#[derive(Message, Debug)]
+pub(crate) struct Recorded(EffectRecord);
+
+/// Reads the record of every effect that settled or was cancelled, in
+/// settle order, and of the dispatches nested in their handlers. Only
+/// effects of a kind the kernel knows, such as an [`EffectRequest`], have a
+/// record. An app without [`AgentPlugin`](crate::AgentPlugin) carries them
+/// once it calls [`AppSealExt::record_effects`].
 ///
 /// A record holds what its effect really carried, such as tool output and
 /// the request as sent, after every editor added with
 /// [`AppSealExt::edit_records`] ran on it. A reader in any schedule, with no
-/// ordering, reads it sealed: only [`EffectRecorded::publish`] makes one,
-/// and no reader can change it. Before [`Persist`](crate::Persist), the
-/// kernel runs the [`RecordPhase::Seal`] editors again on every record
-/// written since, so a secret learned later in the frame, or a record
-/// written into this app from another, is sealed before any log keeps it.
-#[derive(Message, Clone, Debug)]
-pub struct EffectRecorded(EffectRecord);
+/// ordering, reads it sealed: only [`EffectRecorded::publish`] writes one,
+/// also one another app sent, and a reader gets it only by `&`. The kernel
+/// runs the [`RecordPhase::Seal`] editors again on every record at the end
+/// of [`StopTurnsOnExit`](crate::StopTurnsOnExit) in `Last`, and before
+/// [`Persist`](crate::Persist), so a secret learned earlier in the frame
+/// is sealed for a `Last` reader ordered after that set, and one learned
+/// later in `Last` is sealed before any log keeps it.
+///
+/// A reader cannot change a record:
+///
+/// ```compile_fail,E0594
+/// # use rig_ecs::stage::EffectRecorded;
+/// fn edit(mut records: EffectRecorded) {
+///     for record in records.read() {
+///         record.parent = None;
+///     }
+/// }
+/// ```
+///
+/// nor write one past the editors, such as one read in another app:
+///
+/// ```compile_fail,E0277
+/// # use bevy_ecs::prelude::*;
+/// # use rig_ecs::stage::EffectRecorded;
+/// fn forward(mut records: MessageReader<EffectRecorded>, mut out: MessageWriter<EffectRecorded>) {
+///     out.write_batch(records.read().cloned());
+/// }
+/// ```
+#[derive(SystemParam)]
+pub struct EffectRecorded<'w, 's> {
+    records: MessageReader<'w, 's, Recorded>,
+}
 
-impl EffectRecorded {
-    /// Writes `record`, such as one a remote worker holds, through the
-    /// app's editors, as the kernel writes its own.
+impl EffectRecorded<'_, '_> {
+    /// Writes `record`, such as one a remote worker or another app holds,
+    /// through the app's editors, as the kernel writes its own.
     pub fn publish(world: &mut World, record: EffectRecord) {
         publish(&mut world.into(), record);
     }
 
-    /// The record, sealed.
-    pub fn record(&self) -> &EffectRecord {
-        &self.0
+    /// The records written since this reader last read, sealed.
+    pub fn read(&mut self) -> impl ExactSizeIterator<Item = &EffectRecord> {
+        self.records.read().map(|Recorded(record)| record)
+    }
+
+    /// Whether no record was written since this reader last read.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
     }
 }
 
@@ -631,9 +669,9 @@ pub enum RecordPhase {
     /// Changes a record, such as to shorten it.
     Edit,
     /// Hides what no reader may see, such as credentials, after every edit.
-    /// It runs again on each record before [`Persist`](crate::Persist), so
-    /// it must be idempotent: running it on a record it sealed changes
-    /// nothing it already hid.
+    /// It runs again on each record in `Last` and before
+    /// [`Persist`](crate::Persist), so it must be idempotent: running it on
+    /// a record it sealed changes nothing it already hid.
     Seal,
 }
 
@@ -648,7 +686,9 @@ pub(crate) struct Seals {
     records: Vec<(RecordPhase, RecordEditor)>,
     outcomes: Vec<OutcomeSeal>,
     /// When each entity's [`Outcome`] was last sealed, so one the seals
-    /// passed is not sealed again until it changes.
+    /// passed is not sealed again until it changes. The world's change
+    /// tick moves on after each seal ([`Seals::note`]), so a later edit,
+    /// even in the same system, never has this tick.
     sealed: HashMap<Entity, Tick>,
 }
 
@@ -669,6 +709,16 @@ impl Seals {
     pub(crate) fn passed(&self, entity: Entity, outcome: &Ref<Outcome>) -> bool {
         self.sealed.get(&entity) == Some(&outcome.last_changed())
     }
+
+    /// Notes `entity`'s outcome sealed as it stood at `tick`, and moves the
+    /// world's change tick on, so an edit after this, even one the same
+    /// exclusive system or observer makes, changes it at a later tick.
+    fn note(world: &mut DeferredWorld, entity: Entity, tick: Tick) {
+        if let Some(mut seals) = world.get_resource_mut::<Seals>() {
+            seals.sealed.insert(entity, tick);
+        }
+        world.as_unsafe_world_cell().increment_change_tick();
+    }
 }
 
 /// Changes what readers see of effects before any reader sees it.
@@ -681,6 +731,10 @@ pub trait AppSealExt {
         phase: RecordPhase,
         edit: impl Fn(&mut EffectRecord, &mut DeferredWorld) + Send + Sync + 'static,
     ) -> &mut Self;
+
+    /// Carries effect records, as [`AgentPlugin`](crate::AgentPlugin) does,
+    /// for an app that publishes or reads them without it.
+    fn record_effects(&mut self) -> &mut Self;
 
     /// Passes each [`Outcome`] through `seal` as it is inserted, before any
     /// observer of it runs, and an unsettled call's answer when a stop or
@@ -710,6 +764,10 @@ impl AppSealExt for App {
         self
     }
 
+    fn record_effects(&mut self) -> &mut Self {
+        self.add_message::<Recorded>()
+    }
+
     fn seal_outcomes(
         &mut self,
         seal: impl Fn(&Outcome) -> Option<Outcome> + Send + Sync + 'static,
@@ -729,14 +787,14 @@ fn publish(world: &mut DeferredWorld, mut record: EffectRecord) {
     for edit in editors {
         edit(&mut record, world);
     }
-    world.write_message(EffectRecorded(record));
+    world.write_message(Recorded(record));
 }
 
 /// Runs the [`RecordPhase::Seal`] editors again on every record written
-/// since the last run, before [`Persist`](crate::Persist) writes the logs:
-/// they now know what was learned after a record was published, and seal a
-/// record another app wrote into this one's messages.
-pub(crate) fn reseal_records(world: &mut World, mut cursor: Local<MessageCursor<EffectRecorded>>) {
+/// since the last run, at the end of [`StopTurnsOnExit`](crate::StopTurnsOnExit)
+/// in `Last` and before [`Persist`](crate::Persist) writes the logs: they
+/// now know what was learned after a record was published.
+pub(crate) fn reseal_records(world: &mut World, mut cursor: Local<MessageCursor<Recorded>>) {
     let seals: Vec<RecordEditor> = world
         .get_resource::<Seals>()
         .map(|seals| {
@@ -745,9 +803,9 @@ pub(crate) fn reseal_records(world: &mut World, mut cursor: Local<MessageCursor<
             seals.map(|(_, seal)| seal.clone()).collect()
         })
         .unwrap_or_default();
-    world.try_resource_scope(|world, mut messages: Mut<Messages<EffectRecorded>>| {
+    world.try_resource_scope(|world, mut messages: Mut<Messages<Recorded>>| {
         let mut world = DeferredWorld::from(world);
-        for EffectRecorded(record) in cursor.read_mut(&mut messages) {
+        for Recorded(record) in cursor.read_mut(&mut messages) {
             for seal in &seals {
                 seal(record, &mut world);
             }
@@ -848,7 +906,7 @@ thread_local! {
 pub(crate) fn build(app: &mut App) {
     app.init_resource::<Passes>()
         .init_resource::<Seals>()
-        .add_message::<EffectRecorded>()
+        .record_effects()
         .add_message::<StreamDelta>()
         .edit_schedule(BetweenStages, super::single_threaded)
         .edit_schedule(AgentPass, |pass| {
@@ -1266,9 +1324,14 @@ pub(crate) fn seal_in_place(world: &mut DeferredWorld, entity: Entity) {
         .get_entity(entity)
         .ok()
         .and_then(|entity| entity.get_ref::<Outcome>());
-    let Some(outcome) = outcome.filter(|outcome| !seals.passed(entity, outcome)) else {
+    let Some(outcome) = outcome else {
         return;
     };
+    if seals.passed(entity, &outcome) {
+        // An edit after this has a later tick.
+        world.as_unsafe_world_cell().increment_change_tick();
+        return;
+    }
     if let Some(sealed) = seals.outcome(&outcome)
         && let Some(mut outcome) = world.get_mut::<Outcome>(entity)
     {
@@ -1278,8 +1341,8 @@ pub(crate) fn seal_in_place(world: &mut DeferredWorld, entity: Entity) {
         .get_entity(entity)
         .ok()
         .and_then(|entity| entity.get_change_ticks::<Outcome>());
-    if let (Some(ticks), Some(mut seals)) = (changed, world.get_resource_mut::<Seals>()) {
-        seals.sealed.insert(entity, ticks.changed);
+    if let Some(ticks) = changed {
+        Seals::note(world, entity, ticks.changed);
     }
 }
 
@@ -1312,6 +1375,7 @@ pub(crate) fn answer_sealed(world: &mut World, entity: Entity, sealed: Outcome, 
     if let (Some(by), Some(mut effect)) = (by, world.get_mut::<Effect>(entity)) {
         effect.decided_by = Some(by);
     }
+    // Inserted at this tick; its `on_add` hook moves the tick on.
     let tick = world.change_tick();
     if let Some(mut seals) = world.get_resource_mut::<Seals>() {
         seals.sealed.insert(entity, tick);
@@ -1329,9 +1393,7 @@ pub(crate) fn reseal_with(world: &mut World, entity: Entity, sealed: Outcome) {
     };
     *outcome = sealed;
     let tick = outcome.last_changed();
-    if let Some(mut seals) = world.get_resource_mut::<Seals>() {
-        seals.sealed.insert(entity, tick);
-    }
+    Seals::note(&mut world.into(), entity, tick);
 }
 
 /// Seals an outcome an `Add` observer changed or a replacement, then notes

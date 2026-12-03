@@ -274,7 +274,7 @@ fn active_app_for(url: &str, issue: &str, plan: &str, runtime: &tokio::runtime::
     .insert_resource(Secrets::from_iter([(TOKEN_SECRET, "lin_api_key")]))
     .insert_resource(invoked(&[(ISSUE_FLAG, issue)]))
     .insert_resource(TokioRuntime(runtime.handle().clone()))
-    .add_message::<EffectRecorded>()
+    .record_effects()
     .add_plugins(LinearPlugin);
     if let Some(mut linear) = app.world_mut().get_resource_mut::<Linear>()
         && let Some((config, ..)) = &mut linear.pending
@@ -1105,7 +1105,7 @@ fn attaching_or_reloading_with_static_plan_keeps_remote_plan_unless_session_plan
         .insert_resource(Secrets::from_iter([(TOKEN_SECRET, "lin_api_key")]))
         .insert_resource(invoked(&[(SESSION_FLAG, SESSION_ID)]))
         .insert_resource(TokioRuntime(runtime.handle().clone()))
-        .add_message::<EffectRecorded>()
+        .record_effects()
         .add_plugins(LinearPlugin);
     if let Some(mut linear_res) = attached.world_mut().get_resource_mut::<Linear>()
         && let Some((config, ..)) = &mut linear_res.pending
@@ -1211,7 +1211,7 @@ fn report_outcome_and_started_session_populate_shared_resources() {
     .insert_resource(Secrets::from_iter([(TOKEN_SECRET, "lin_api_key")]))
     .insert_resource(invoked(&[(SESSION_FLAG, SESSION_ID)]))
     .insert_resource(TokioRuntime(runtime.handle().clone()))
-    .add_message::<EffectRecorded>()
+    .record_effects()
     .add_plugins(LinearPlugin);
     if let Some(mut linear_res) = app.world_mut().get_resource_mut::<Linear>()
         && let Some((config, ..)) = &mut linear_res.pending

@@ -90,10 +90,8 @@ fn kernel(store: &MemoryStore) -> (App, Receiver<()>) {
         .init_resource::<Settles>()
         .add_systems(
             Last,
-            |mut recorded: MessageReader<EffectRecorded>, mut settles: ResMut<Settles>| {
-                settles
-                    .0
-                    .extend(recorded.read().map(|record| record.record().clone()));
+            |mut recorded: EffectRecorded, mut settles: ResMut<Settles>| {
+                settles.0.extend(recorded.read().cloned());
             },
         )
         .add_observer(

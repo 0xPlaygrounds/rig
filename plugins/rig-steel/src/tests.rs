@@ -19,9 +19,8 @@ use super::*;
 #[derive(Resource, Default)]
 struct Kept(Vec<EffectRecord>);
 
-fn keep(mut recorded: MessageReader<EffectRecorded>, mut kept: ResMut<Kept>) {
-    kept.0
-        .extend(recorded.read().map(EffectRecorded::record).cloned());
+fn keep(mut recorded: EffectRecorded, mut kept: ResMut<Kept>) {
+    kept.0.extend(recorded.read().cloned());
 }
 
 /// The arguments of the test's tools, which take none.
