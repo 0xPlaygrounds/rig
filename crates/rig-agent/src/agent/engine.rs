@@ -529,7 +529,7 @@ where
         // call-index error wins.
         let mut collected: Vec<Option<(ToolAnswer, Option<ToolCall>)>> =
             (0..call_count).map(|_| None).collect();
-        let mut first_error: Option<(usize, ToolExit)> = None;
+        let mut first_error: Option<(usize, ErrorReport)> = None;
 
         {
             // Bounded by `tool_concurrency` (`0`/`1` poll strictly in call
@@ -650,15 +650,13 @@ where
             ran.push((answer.index, executed));
             answers.push(answer);
         }
-        if let Err(err) = run.answer_all(answers) {
-            first_error = Some((0, ToolExit::Fail(err)));
-        }
+        run.answer_all(answers)?;
 
-        // On termination return only the deterministic error.
-        if let Some((_, exit)) = first_error {
-            return Err(match exit {
-                ToolExit::Stop(reason) => run.cancel_error(reason),
-                ToolExit::Fail(err) => err,
+        // On termination return only the deterministic error; a stop keeps history.
+        if let Some((_, report)) = first_error {
+            return Err(match report.kind {
+                ErrorKind::Cancelled => run.cancel_error(report.message),
+                _ => PromptError::Report(report),
             });
         }
 
@@ -1306,13 +1304,6 @@ pub(crate) async fn dispatch_effect(
     }
 }
 
-/// Why a tool call ended the run instead of answering: a hook stopped it,
-/// cancelling with the run's own history, or a failure the run returns.
-pub(crate) enum ToolExit {
-    Stop(String),
-    Fail(PromptError),
-}
-
 /// Outcome of [`run_single_tool`]: the tool result plus whether the tool's
 /// body ran (and the effective call) or the call was skipped or denied.
 pub(crate) struct ToolCallOutcome {
@@ -1465,15 +1456,15 @@ mod tests;
 /// blocking and streaming drivers: `on_dispatch` before (patch the arguments,
 /// skip with a reason, or stop), the catalog's handler, `on_outcome` after
 /// (replace what the run sees, or stop). A hook's skip becomes
-/// [`ToolResult::skipped`], a stop is [`ToolExit::Stop`], and a call no handler
-/// serves fails the run; every other failure is the tool result the model
-/// sees. Records `gen_ai.tool.*` on the current span.
+/// [`ToolResult::skipped`], and a stop or a call no handler serves ends the run
+/// with its report; every other failure is the tool result the model sees.
+/// Records `gen_ai.tool.*` on the current span.
 pub(crate) async fn run_single_tool(
     runner: &AgentRunner,
     ctx: &HookContext,
     tool_snapshot: &ToolCatalog,
     tool_call: &ToolCall,
-) -> Result<ToolCallOutcome, ToolExit> {
+) -> Result<ToolCallOutcome, ErrorReport> {
     let record_content = runner.config.record_telemetry_content;
     let (tool_name, call_id) = (tool_call.function.name.as_str(), &tool_call.id);
     let model_args = tool_call.function.arguments_json();
@@ -1497,9 +1488,7 @@ pub(crate) async fn run_single_tool(
         .await
     {
         Ok(scope) => (scope, None),
-        Err((_, report)) if report.kind == ErrorKind::Cancelled => {
-            return Err(ToolExit::Stop(report.message));
-        }
+        Err((_, report)) if report.kind == ErrorKind::Cancelled => return Err(report),
         Err((scope, report)) => {
             tracing::info!(tool_name = tool_name, reason = %report.message, "Tool call rejected");
             (scope, Some(report))
@@ -1564,27 +1553,22 @@ pub(crate) async fn run_single_tool(
     };
     let result = match outcome.and_then(family::Tool::unwrap) {
         Ok(result) => result,
-        // A hook that observed the result stopped the run.
-        Err(report) if report.kind == ErrorKind::Cancelled => {
-            return Err(ToolExit::Stop(report.message));
+        // A hook that observed the result stopped the run, no handler could
+        // serve the call, or a replayer refused it as a divergence: the run ends
+        // rather than continuing on an answer the record never gave.
+        Err(report)
+            if matches!(
+                report.kind,
+                ErrorKind::Cancelled | ErrorKind::HandlerUnavailable | ErrorKind::Divergence
+            ) =>
+        {
+            return Err(report);
         }
         // A layer on the tool's key denied the call: a refusal, as for a
         // hook's denial and in the kernel.
         Err(report) if report.kind == ErrorKind::Denied => {
             tracing::info!(tool_name = tool_name, reason = %report.message, "Tool call denied");
             ToolResult::failed(report.refused().into())
-        }
-        // No handler could serve the call, or a replayer refused it as a
-        // divergence: the run fails with the report rather than telling the model
-        // its tool failed, since a replay continuing on an answer the record never
-        // gave would pass with a different trace.
-        Err(report)
-            if matches!(
-                report.kind,
-                ErrorKind::HandlerUnavailable | ErrorKind::Divergence
-            ) =>
-        {
-            return Err(ToolExit::Fail(PromptError::Report(report)));
         }
         Err(report) => ToolResult::failed(report.into()),
     };

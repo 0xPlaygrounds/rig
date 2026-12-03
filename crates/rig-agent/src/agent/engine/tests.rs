@@ -2553,6 +2553,21 @@ async fn a_stop_mid_batch_cancels_with_the_settled_result_and_the_rest_closed() 
     );
 }
 
+/// A tool's `Cancelled` report, here an outcome hook's stop, cancels the run
+/// with its history: it is never routed as a plain failure.
+#[tokio::test]
+async fn a_cancelled_tool_report_cancels_the_run() {
+    let err = AgentBuilder::new(two_terminating_tools_blocking_model())
+        .tool(MockAddTool)
+        .build()
+        .prompt("go")
+        .add_hook(TerminateOn(TerminatePoint::ToolOutcome))
+        .run()
+        .await
+        .expect_err("the run cancels");
+    assert!(matches!(err, PromptError::Cancelled { .. }), "{err:?}");
+}
+
 /// A dispatch hook `DispatchAction::skip` surfaces the skip result as a `ToolResult`
 /// (the model sees it, and it is committed to history) but produces **no**
 /// `ToolExecutionCommitted` — nothing actually ran.
