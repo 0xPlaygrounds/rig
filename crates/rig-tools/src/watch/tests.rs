@@ -518,7 +518,7 @@ fn an_edited_exclude_file_shows_what_it_hid() {
     assert!(watch.is_ok(), "{watch:?}");
     let Ok(watch) = watch else { return };
     let events = batches(watch);
-    seen(&events, Duration::from_millis(150));
+    seen(&events, Duration::from_millis(500));
     std::fs::write(top.join(".git/info/exclude"), "").ok();
     let secret = top.join("secret.txt");
     let reported = seen_want(&events, NATIVE_QUIET, &[&secret]);
@@ -1127,9 +1127,9 @@ enum Expect {
 
 /// The events of each watch since the last call, until `expect` holds, each
 /// pair of watches (the system's and the polling one of a root) told the
-/// same, and none came for a quiet window (outlasting `LONGEST` when empty),
-/// or for at most [`WAIT`]: each watch's paths, a failed listing as the path
-/// `!unavailable`.
+/// same, and none came for a quiet window (outlasting `LONGEST` when none
+/// came at all), or for at most [`WAIT`], failing if `expect` never held:
+/// each watch's paths, a failed listing as the path `!unavailable`.
 fn settled(watches: &[Receiver<WatchEvent>], expect: Expect) -> Vec<BTreeSet<PathBuf>> {
     let mut told = vec![BTreeSet::new(); watches.len()];
     let mut received = vec![false; watches.len()];
@@ -1155,8 +1155,14 @@ fn settled(watches: &[Receiver<WatchEvent>], expect: Expect) -> Vec<BTreeSet<Pat
             Expect::Any => any,
             Expect::MaybeEmpty => true,
         };
+        // After an event a short tail is enough: a pair's late batch lands in
+        // the next step or the trailing drain, where its pair must agree again.
         let quiet = if any { POLL_QUIET } else { NATIVE_QUIET };
-        if (ready && agree(&told) && last.elapsed() >= quiet) || started.elapsed() >= WAIT {
+        if ready && agree(&told) && last.elapsed() >= quiet {
+            return told;
+        }
+        if started.elapsed() >= WAIT {
+            assert!(ready, "not every watch that had to report did: {told:?}");
             return told;
         }
         std::thread::sleep(Duration::from_millis(10));

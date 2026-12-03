@@ -77,7 +77,11 @@ pub struct Loopback {
     host: LoopbackHost,
     ports: Vec<u16>,
     path: String,
+    /// How long one connection may take to send its request line.
+    #[cfg(test)]
     stream_timeout: Duration,
+    /// Told each time a connection is accepted.
+    #[cfg(test)]
     accepted: Option<mpsc::Sender<()>>,
 }
 
@@ -98,7 +102,9 @@ impl Loopback {
             host,
             ports: ports.into_iter().collect(),
             path: path.into(),
+            #[cfg(test)]
             stream_timeout: STREAM_TIMEOUT,
+            #[cfg(test)]
             accepted: None,
         }
     }
@@ -139,7 +145,9 @@ impl Loopback {
             path: self.path.clone(),
             state,
             deadline,
+            #[cfg(test)]
             stream_timeout: self.stream_timeout,
+            #[cfg(test)]
             accepted: self.accepted.clone(),
         };
         std::thread::Builder::new()
@@ -311,11 +319,23 @@ struct Serving {
     path: String,
     state: String,
     deadline: Instant,
+    #[cfg(test)]
     stream_timeout: Duration,
+    #[cfg(test)]
     accepted: Option<mpsc::Sender<()>>,
 }
 
 impl Serving {
+    #[cfg(test)]
+    fn stream_timeout(&self) -> Duration {
+        self.stream_timeout
+    }
+
+    #[cfg(not(test))]
+    fn stream_timeout(&self) -> Duration {
+        STREAM_TIMEOUT
+    }
+
     fn serve(
         &self,
         listeners: &[TcpListener],
@@ -329,11 +349,11 @@ impl Serving {
             if Instant::now() >= self.deadline {
                 break Err(LoopbackError::TimedOut);
             }
-            let mut accepted = None;
+            let mut incoming = None;
             for listener in listeners {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        accepted = Some(stream);
+                        incoming = Some(stream);
                         break;
                     }
                     Err(error)
@@ -344,13 +364,16 @@ impl Serving {
                     Err(error) => break 'serve Err(LoopbackError::Io(error)),
                 }
             }
-            let Some(mut stream) = accepted else {
+            let Some(mut stream) = incoming else {
                 std::thread::sleep(ACCEPT_POLL);
                 continue;
             };
-            self.accepted.as_ref().and_then(|tx| tx.send(()).ok());
+            #[cfg(test)]
+            if let Some(accepted) = &self.accepted {
+                accepted.send(()).ok();
+            }
             // A browser that stalls or sends garbage only loses its own request.
-            let until = (Instant::now() + self.stream_timeout).min(self.deadline);
+            let until = (Instant::now() + self.stream_timeout()).min(self.deadline);
             let Ok(line) = read_request_line(&mut stream, until, || sender.is_canceled()) else {
                 continue;
             };
