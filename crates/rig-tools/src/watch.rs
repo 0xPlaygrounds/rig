@@ -400,21 +400,15 @@ pub(crate) fn notified(root: &Path, recursive: bool, listing: Listing) -> io::Re
     notified_every(root, recursive, listing, EVERY)
 }
 
-fn notified_every(
-    root: &Path,
-    recursive: bool,
-    listing: Listing,
-    every: Duration,
-) -> io::Result<Watch> {
+fn notified_every(root: &Path, rec: bool, listing: Listing, every: Duration) -> io::Result<Watch> {
     let Ok(meta) = fs::metadata(root) else {
-        let local = Arc::new(crate::workspace::Local);
-        return poll_every(local, root, recursive, listing, every);
+        return poll_every(Arc::new(crate::workspace::Local), root, rec, listing, every);
     };
     // The system's events name absolute paths, which a relative root never matches.
     let root = std::path::absolute(root)?;
     let tree = Tree {
         root,
-        recursive: recursive && meta.is_dir(),
+        recursive: rec && meta.is_dir(),
         listing,
     };
     let (heard, raw) = std::sync::mpsc::channel::<Heard>();

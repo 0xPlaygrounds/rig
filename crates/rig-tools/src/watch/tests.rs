@@ -47,10 +47,21 @@ fn batches(watch: Watch) -> Receiver<Vec<PathBuf>> {
 
 /// Failure timeout when waiting for an expected watch event under load.
 const WAIT: Duration = Duration::from_secs(5);
-/// Quiet tail after an expected event to catch unexpected follow-up batches.
-const QUIET_CHECK: Duration = Duration::from_millis(120);
+/// Quiet tail for native absence checks: outlasts `LONGEST` (500 ms) with margin.
+const NATIVE_QUIET: Duration = super::LONGEST.saturating_add(Duration::from_millis(250));
 /// Fast poll/retry interval used by tests that exercise periodic re-listing.
 const FAST: Duration = Duration::from_millis(50);
+/// Quiet tail for polled-only checks (four `FAST` poll cycles).
+const POLL_QUIET: Duration = Duration::from_millis(200);
+
+/// Writes `text` to a scratch file in `outside` and renames it to `dest`, so
+/// a polling watch never observes a truncated intermediate file.
+fn write_atomic(outside: &Path, dest: &Path, text: &str) {
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = outside.join(format!(".tmp-{}-{name}", std::process::id()));
+    std::fs::write(&tmp, text).ok();
+    std::fs::rename(&tmp, dest).ok();
+}
 
 /// Receives from `rx` into `acc` until `ready` holds (up to [`WAIT`]), then
 /// drains any more within `quiet`.
@@ -89,9 +100,9 @@ fn seen_until(
     recv_until(batches, quiet, Vec::new(), Vec::extend, ready)
 }
 
-/// The paths of the batches until every path in `want` appears, plus [`QUIET_CHECK`].
-fn seen_want(batches: &Receiver<Vec<PathBuf>>, want: &[&PathBuf]) -> Vec<PathBuf> {
-    seen_until(batches, QUIET_CHECK, |got| {
+/// The paths of the batches until every path in `want` appears, plus `quiet`.
+fn seen_want(batches: &Receiver<Vec<PathBuf>>, quiet: Duration, want: &[&PathBuf]) -> Vec<PathBuf> {
+    seen_until(batches, quiet, |got| {
         want.iter().all(|path| got.contains(path))
     })
 }
@@ -125,7 +136,7 @@ fn a_local_watch_reports_what_files_would_list() {
         std::fs::write(root.join(name), "x").ok();
     }
     let src = root.join("src.rs");
-    let seen = seen_want(&batches, &[&src]);
+    let seen = seen_want(&batches, NATIVE_QUIET, &[&src]);
     assert_eq!(seen, [src]);
     std::fs::remove_dir_all(root).ok();
 }
@@ -149,11 +160,11 @@ fn a_recursive_watch_reports_the_files_of_a_directory_moved_in() {
     let batches = batches(watch);
     let (deep, top) = (root.join("moved/nested/deep.rs"), root.join("moved/top.rs"));
     std::fs::rename(base.join("staging"), root.join("moved")).ok();
-    let mut moved_in = seen_want(&batches, &[&deep, &top]);
+    let mut moved_in = seen_want(&batches, NATIVE_QUIET, &[&deep, &top]);
     moved_in.sort();
     moved_in.dedup();
     std::fs::write(&deep, "edited").ok();
-    let mut edited = seen_want(&batches, &[&deep]);
+    let mut edited = seen_want(&batches, NATIVE_QUIET, &[&deep]);
     edited.dedup();
     std::fs::remove_dir_all(&base).ok();
     assert_eq!((moved_in, edited), (vec![deep.clone(), top], vec![deep]));
@@ -201,7 +212,9 @@ fn the_default_watch_sees_a_same_size_edit() {
     let memory = Arc::new(Memory::default());
     let note = Path::new("/project/note.txt");
     memory.write(note, b"one").ok();
-    let watch = poll_fast(&memory);
+    let watch = memory
+        .clone()
+        .watch(Path::new("/project"), true, Listing::Visible);
     assert!(watch.is_ok(), "{watch:?}");
     let Ok(watch) = watch else { return };
     let batches = batches(watch);
@@ -229,7 +242,7 @@ fn a_watch_of_an_ignored_directory_reports_what_files_lists_there() {
     let Ok(watch) = watch else { return };
     let batches = batches(watch);
     std::fs::write(&made, "x").ok();
-    let seen = seen_want(&batches, &[&made]);
+    let seen = seen_want(&batches, NATIVE_QUIET, &[&made]);
     let listed = Local
         .files(&root, None, Listing::Visible)
         .map(|listed| listed.files)
@@ -296,7 +309,7 @@ fn a_local_watch_follows_edited_rules_and_waits_for_a_missing_root() {
     std::fs::write(top.join("scratch.tmp"), "x").ok();
     std::fs::write(top.join("sub/new.rs"), "x").ok();
     let (keep, new_rs) = (top.join("keep.log"), top.join("sub/new.rs"));
-    let mut reported = seen_want(&events, &[&keep, &new_rs]);
+    let mut reported = seen_want(&events, NATIVE_QUIET, &[&keep, &new_rs]);
     reported.sort();
     assert_eq!(reported, [keep, new_rs]);
 
@@ -307,8 +320,8 @@ fn a_local_watch_follows_edited_rules_and_waits_for_a_missing_root() {
     let events = batches(watch);
     std::fs::create_dir_all(&later).ok();
     let made = later.join("made.rs");
-    std::fs::write(&made, "x").ok();
-    let reported = seen_want(&events, &[&made]);
+    write_atomic(&top, &made, "x");
+    let reported = seen_want(&events, POLL_QUIET, &[&made]);
     std::fs::remove_dir_all(&top).ok();
     assert_eq!(reported, [made]);
 }
@@ -331,6 +344,7 @@ fn a_directory_moved_in_where_another_was_follows_its_own_rules() {
     let events = batches(watch);
     let reused = top.join("reused");
     let visible_path = reused.join("inner/visible.txt");
+    let hide_path = reused.join("hide.tmp");
     let new_path = reused.join("inner/new.rs");
     let (mut edited, mut replaced) = (Vec::new(), Vec::new());
     for (name, ignore) in [("bare", None), ("own", Some(""))] {
@@ -339,13 +353,17 @@ fn a_directory_moved_in_where_another_was_follows_its_own_rules() {
         std::fs::write(old.join(".gitignore"), "*.log\n").ok();
         std::fs::write(old.join("inner/.gitignore"), "*.rs\n").ok();
         std::fs::write(old.join("inner/visible.txt"), "x").ok();
+        std::fs::write(old.join("hide.tmp"), "x").ok();
         std::fs::rename(&old, &reused).ok();
-        seen_until(&events, Duration::ZERO, |got| got.contains(&visible_path));
+        seen_until(&events, Duration::ZERO, |got| {
+            got.contains(&visible_path) && got.contains(&hide_path)
+        });
         // An edit inside reads the moved-in directories' rules.
         std::fs::write(&visible_path, "edited").ok();
-        edited.push(seen_want(&events, &[&visible_path]));
+        edited.push(seen_want(&events, NATIVE_QUIET, &[&visible_path]));
         std::fs::write(reused.join(".gitignore"), "*.log\n*.tmp\n").ok();
-        seen(&events, Duration::from_millis(150));
+        let hidden = seen_until(&events, Duration::ZERO, |got| got.contains(&hide_path));
+        assert!(hidden.contains(&hide_path), "{hidden:?}");
         std::fs::rename(&reused, base.join(format!("{name}-parked"))).ok();
         seen_until(&events, Duration::ZERO, |got| got.contains(&visible_path));
         let new = base.join(name);
@@ -355,7 +373,7 @@ fn a_directory_moved_in_where_another_was_follows_its_own_rules() {
             std::fs::write(new.join("inner/.gitignore"), rules).ok();
         }
         std::fs::rename(&new, &reused).ok();
-        replaced.push(seen_want(&events, &[&new_path]));
+        replaced.push(seen_want(&events, NATIVE_QUIET, &[&new_path]));
         std::fs::rename(&reused, base.join(format!("{name}-out"))).ok();
         seen_until(&events, Duration::ZERO, |got| got.contains(&new_path));
     }
@@ -443,7 +461,7 @@ fn an_edited_ignore_file_reports_the_files_it_hides_or_shows() {
                 None => std::fs::remove_file(path).ok(),
             };
         }
-        let mut seen = seen_until(&events, QUIET_CHECK, |got| {
+        let mut seen = seen_until(&events, NATIVE_QUIET, |got| {
             want.iter().all(|path| got.contains(path))
         });
         seen.sort();
@@ -473,7 +491,10 @@ fn rules_read_for_an_edit_go_with_their_moved_directory() {
     let Ok(watch) = watch else { return };
     let events = batches(watch);
     std::fs::write(top.join("a/b/.gitignore"), "*.rs\n").ok();
-    seen(&events, Duration::from_millis(150));
+    let ack = top.join("ack.txt");
+    std::fs::write(&ack, "x").ok();
+    let acked = seen_until(&events, Duration::ZERO, |got| got.contains(&ack));
+    assert!(acked.contains(&ack), "{acked:?}");
     std::fs::rename(top.join("a"), base.join("parked")).ok();
     std::fs::rename(base.join("new"), top.join("a")).ok();
     std::fs::write(top.join(".gitignore"), "").ok();
@@ -500,7 +521,7 @@ fn an_edited_exclude_file_shows_what_it_hid() {
     seen(&events, Duration::from_millis(150));
     std::fs::write(top.join(".git/info/exclude"), "").ok();
     let secret = top.join("secret.txt");
-    let reported = seen_want(&events, &[&secret]);
+    let reported = seen_want(&events, NATIVE_QUIET, &[&secret]);
     std::fs::remove_dir_all(&top).ok();
     assert_eq!(reported, [secret]);
 }
@@ -530,17 +551,17 @@ fn told_until(
     )
 }
 
-/// At least `count` events (plus [`QUIET_CHECK`]) when `cond` holds, else none.
-fn told_if(cond: bool, events: &Receiver<WatchEvent>, count: usize) -> Told {
+/// At least `count` events (plus `quiet`) when `cond` holds, else none.
+fn told_if(cond: bool, events: &Receiver<WatchEvent>, count: usize, quiet: Duration) -> Told {
     match cond {
-        true => told_until(events, QUIET_CHECK, |got| got.len() >= count),
+        true => told_until(events, quiet, |got| got.len() >= count),
         false => Vec::new(),
     }
 }
 
-/// At least one event, then any more within [`QUIET_CHECK`].
-fn told_one(events: &Receiver<WatchEvent>) -> Told {
-    told_if(true, events, 1)
+/// At least one event, then any more within `quiet`.
+fn told_one(events: &Receiver<WatchEvent>, quiet: Duration) -> Told {
+    told_if(true, events, 1, quiet)
 }
 
 /// A polling watch whose workspace fails to list once reports no file
@@ -557,12 +578,12 @@ fn a_failed_look_reports_no_change() {
     assert!(watch.is_ok(), "{watch:?}");
     let Ok(watch) = watch else { return };
     let events = events(watch);
-    let started = told_one(&events);
+    let started = told_one(&events, POLL_QUIET);
     memory.1.store(true, std::sync::atomic::Ordering::SeqCst);
-    let failing = told_until(&events, FAST * 4, |got| !got.is_empty());
+    let failing = told_until(&events, POLL_QUIET, |got| !got.is_empty());
     memory.write(&b, b"edited").ok();
     memory.1.store(false, std::sync::atomic::Ordering::SeqCst);
-    let recovered = told_until(&events, QUIET_CHECK, |got| got.len() >= 2);
+    let recovered = told_until(&events, POLL_QUIET, |got| got.len() >= 2);
     assert_eq!(
         (started, failing, recovered),
         (
@@ -587,11 +608,11 @@ fn a_failed_start_is_not_an_empty_directory() {
     assert!(watch.is_ok(), "{watch:?}");
     let Ok(watch) = watch else { return };
     let memory_events = events(watch);
-    let failed = told_until(&memory_events, FAST * 3, |got| !got.is_empty());
+    let failed = told_until(&memory_events, POLL_QUIET, |got| !got.is_empty());
     memory.1.store(false, std::sync::atomic::Ordering::SeqCst);
-    let listed = told_one(&memory_events);
+    let listed = told_one(&memory_events, POLL_QUIET);
     memory.write(note, b"edited").ok();
-    let edited = told_one(&memory_events);
+    let edited = told_one(&memory_events, POLL_QUIET);
     assert_eq!(
         (failed, listed, edited),
         (
@@ -610,10 +631,10 @@ fn a_failed_start_is_not_an_empty_directory() {
     assert!(watch.is_ok(), "{watch:?}");
     let Ok(watch) = watch else { return };
     let later_events = events(watch);
-    let before = told_one(&later_events);
+    let before = told_one(&later_events, POLL_QUIET);
     std::fs::create_dir_all(&later).ok();
-    std::fs::write(later.join("made.rs"), "x").ok();
-    let after = told_one(&later_events);
+    write_atomic(&base, &later.join("made.rs"), "x");
+    let after = told_one(&later_events, POLL_QUIET);
     std::fs::remove_dir_all(&base).ok();
     assert_eq!(
         (before, after),
@@ -652,11 +673,11 @@ fn a_local_watch_of_a_locked_root_starts_once_it_opens() {
         assert!(watch.is_ok(), "{root:?}: {watch:?}");
         let Ok(watch) = watch else { return };
         let events = events(watch);
-        let failed = told_one(&events);
+        let failed = told_one(&events, POLL_QUIET);
         mode(0o755).ok();
-        let listed = told_if(refused, &events, 1);
-        std::fs::write(&file, "two").ok();
-        let edited = told_one(&events);
+        let listed = told_if(refused, &events, 1, NATIVE_QUIET);
+        write_atomic(&base, &file, "two");
+        let edited = told_one(&events, NATIVE_QUIET);
         std::fs::remove_file(&file).ok();
         if refused {
             assert_eq!(
@@ -681,7 +702,7 @@ fn a_watched_file_that_cannot_be_looked_at_is_unavailable() {
     assert!(watch.is_ok(), "{watch:?}");
     let Ok(watch) = watch else { return };
     let events = events(watch);
-    assert_eq!(told_one(&events), [("unavailable", vec![])]);
+    assert_eq!(told_one(&events, POLL_QUIET), [("unavailable", vec![])]);
 }
 
 /// A workspace that lists the file it is asked about and cannot look at
@@ -764,21 +785,27 @@ fn an_edit_made_while_a_listing_fails_is_reported_once_it_works() {
     };
     std::thread::spawn(move || send_batches(&raw, &sender, &tree));
     let events = events(Watch::new(watch, ()));
-    let started = told_one(&events);
-    // Written to, not listed: the edit's event names the file.
+    let started = told_one(&events, POLL_QUIET);
+    // Written to, not listed: the edit's event names the file. A second event
+    // on `a` confirms `send_batches` attempted the failed listing of `sub`
+    // before permissions are restored.
     mode(&sub, 0o300).ok();
     let unreadable = std::fs::read_dir(&sub).is_err();
     std::fs::write(&f, "two").ok();
     raw_sender.send(super::Heard::Paths(vec![f.clone()])).ok();
-    let sub_failing = told_until(&events, FAST * 4, |_| true);
+    std::fs::write(&a, "probe").ok();
+    raw_sender.send(super::Heard::Paths(vec![a.clone()])).ok();
+    let sub_failing = told_until(&events, POLL_QUIET, |got| {
+        got.iter().any(|(_, paths)| paths.contains(&a))
+    });
     mode(&sub, 0o755).ok();
-    let sub_back = told_if(unreadable, &events, 1);
+    let sub_back = told_if(unreadable, &events, 1, POLL_QUIET);
     mode(&root, 0o300).ok();
     std::fs::write(&a, "two").ok();
     raw_sender.send(super::Heard::Paths(vec![a.clone()])).ok();
-    let root_failing = told_if(unreadable, &events, 1);
+    let root_failing = told_if(unreadable, &events, 1, POLL_QUIET);
     mode(&root, 0o755).ok();
-    let root_back = told_if(unreadable, &events, 2);
+    let root_back = told_if(unreadable, &events, 2, POLL_QUIET);
     std::fs::remove_dir_all(&root).ok();
     if !unreadable {
         return;
@@ -787,7 +814,7 @@ fn an_edit_made_while_a_listing_fails_is_reported_once_it_works() {
         (started, sub_failing, sub_back, root_failing, root_back),
         (
             vec![("snapshot", vec![a.clone(), f.clone()])],
-            vec![],
+            vec![("changed", vec![a.clone()])],
             vec![("changed", vec![f.clone()])],
             vec![("unavailable", vec![])],
             vec![("snapshot", vec![a.clone(), f]), ("changed", vec![a])],
@@ -816,15 +843,15 @@ fn a_root_locked_for_a_while_is_watched_again() {
     assert!(watch.is_ok(), "{watch:?}");
     let Ok(watch) = watch else { return };
     let events = events(watch);
-    let started = told_one(&events);
+    let started = told_one(&events, NATIVE_QUIET);
     mode(0o000).ok();
     // Whoever may enter it anyway (root) never sees it fail.
     let locked = std::fs::metadata(&root).is_err();
-    let failing = told_if(locked, &events, 1);
+    let failing = told_if(locked, &events, 1, POLL_QUIET);
     mode(0o755).ok();
-    let back = told_if(locked, &events, 1);
+    let back = told_if(locked, &events, 1, NATIVE_QUIET);
     std::fs::write(&file, "two").ok();
-    let edited = told_one(&events);
+    let edited = told_one(&events, NATIVE_QUIET);
     std::fs::remove_dir_all(&top).ok();
     if !locked {
         return;
@@ -861,10 +888,10 @@ fn a_rescan_reports_a_file_edited_unheard() {
     };
     std::thread::spawn(move || send_batches(&raw, &sender, &tree));
     let events = events(Watch::new(watch, ()));
-    let started = told_one(&events);
+    let started = told_one(&events, POLL_QUIET);
     std::fs::write(&a, "two").ok();
     raw_sender.send(super::Heard::Everything).ok();
-    let rescanned = told_one(&events);
+    let rescanned = told_one(&events, POLL_QUIET);
     std::fs::remove_dir_all(&root).ok();
     assert_eq!(
         (started, rescanned),
@@ -901,7 +928,7 @@ fn a_directory_swapped_in_with_the_same_names_reports_its_files() {
     std::fs::rename(top.join("dir"), base.join("old")).ok();
     std::fs::rename(base.join("new"), top.join("dir")).ok();
     let swapped = top.join("dir/x.rs");
-    let mut reported = seen_want(&events, &[&swapped]);
+    let mut reported = seen_want(&events, NATIVE_QUIET, &[&swapped]);
     reported.dedup();
     std::fs::remove_dir_all(&base).ok();
     assert_eq!(reported, [swapped]);
@@ -929,16 +956,16 @@ fn a_replaced_root_is_watched_again() {
     std::fs::rename(&root, base.join("root.old")).ok();
     std::fs::create_dir_all(&root).ok();
     std::fs::write(&new, "new").ok();
-    let replaced = seen_want(&events, &[&old, &new]);
+    let replaced = seen_want(&events, NATIVE_QUIET, &[&old, &new]);
     std::fs::write(&new, "edited").ok();
-    let edited = seen_want(&events, &[&new]);
+    let edited = seen_want(&events, NATIVE_QUIET, &[&new]);
     std::fs::remove_dir_all(&root).ok();
-    let removed = seen_want(&events, &[&new]);
+    let removed = seen_want(&events, NATIVE_QUIET, &[&new]);
     std::fs::create_dir_all(&root).ok();
     std::fs::write(&old, "again").ok();
-    let remade = seen_want(&events, &[&old]);
+    let remade = seen_want(&events, NATIVE_QUIET, &[&old]);
     std::fs::write(&old, "edited again").ok();
-    let edited_again = seen_want(&events, &[&old]);
+    let edited_again = seen_want(&events, NATIVE_QUIET, &[&old]);
     std::fs::remove_dir_all(&base).ok();
     let set = |paths: Vec<PathBuf>| paths.into_iter().collect::<BTreeSet<_>>();
     assert_eq!(
@@ -1090,21 +1117,29 @@ fn generated(seed: u64, count: usize) -> Vec<Op> {
         .collect()
 }
 
-/// The events of each watch since the last call, until none came for a
-/// while and each pair of watches (the system's and the polling one of a
-/// root) told the same, or for at most five seconds: each watch's paths, a
-/// failed listing as the path `!unavailable`. A loaded machine may take
-/// longer than the quiet while to tell what a pair agrees on.
-fn settled(watches: &[Receiver<WatchEvent>]) -> Vec<BTreeSet<PathBuf>> {
+/// What `settled` requires before accepting agreement across watch pairs.
+#[derive(Clone, Copy)]
+enum Expect {
+    All,
+    Any,
+    MaybeEmpty,
+}
+
+/// The events of each watch since the last call, until `expect` holds, each
+/// pair of watches (the system's and the polling one of a root) told the
+/// same, and none came for a quiet window (outlasting `LONGEST` when empty),
+/// or for at most [`WAIT`]: each watch's paths, a failed listing as the path
+/// `!unavailable`.
+fn settled(watches: &[Receiver<WatchEvent>], expect: Expect) -> Vec<BTreeSet<PathBuf>> {
     let mut told = vec![BTreeSet::new(); watches.len()];
+    let mut received = vec![false; watches.len()];
     let started = std::time::Instant::now();
     let mut last = started;
     let agree = |told: &[BTreeSet<PathBuf>]| told.chunks(2).all(|pair| pair.first() == pair.last());
-    while (last.elapsed() < Duration::from_millis(150) || !agree(&told))
-        && started.elapsed() < Duration::from_secs(5)
-    {
-        for (events, told) in watches.iter().zip(&mut told) {
+    loop {
+        for ((events, told), seen) in watches.iter().zip(&mut told).zip(&mut received) {
             while let Ok(event) = events.try_recv() {
+                *seen = true;
                 last = std::time::Instant::now();
                 match event {
                     WatchEvent::Unavailable(_) => {
@@ -1114,13 +1149,22 @@ fn settled(watches: &[Receiver<WatchEvent>]) -> Vec<BTreeSet<PathBuf>> {
                 }
             }
         }
+        let any = received.iter().any(|&seen| seen);
+        let ready = match expect {
+            Expect::All => received.iter().all(|&seen| seen),
+            Expect::Any => any,
+            Expect::MaybeEmpty => true,
+        };
+        let quiet = if any { POLL_QUIET } else { NATIVE_QUIET };
+        if (ready && agree(&told) && last.elapsed() >= quiet) || started.elapsed() >= WAIT {
+            return told;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
-    told
 }
 
 /// The system's watch tells what listing again would: run beside a watch
-/// that lists every 100 ms, on the same steps (files made, edited, removed
+/// that lists every 30 ms, on the same steps (files made, edited, removed
 /// and moved, a directory moved in, out and replaced, also by one with
 /// the same names, `.gitignore`, `.ignore` and `.git/info/exclude`
 /// edited, a watched directory replaced, removed and made again), of the
@@ -1163,13 +1207,38 @@ fn the_system_watch_tells_what_listing_again_would() {
         };
         watches.extend([events(native), events(polled)]);
     }
-    let mut steps: Vec<Vec<Op>> = SCRIPT.iter().map(|step| step.to_vec()).collect();
-    steps.extend(generated(0x5eed, 16).into_iter().map(|op| vec![op]));
-    let mut told = vec![(String::from("snapshot"), settled(&watches))];
-    for step in steps {
+    let mut steps: Vec<(Vec<Op>, Expect)> = SCRIPT
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let expect = match index {
+                8 | 9 | 20 => Expect::MaybeEmpty,
+                _ => Expect::Any,
+            };
+            (step.to_vec(), expect)
+        })
+        .collect();
+    steps.extend(
+        generated(0x5eed, 16)
+            .into_iter()
+            .map(|op| (vec![op], Expect::MaybeEmpty)),
+    );
+    let mut told = vec![(String::from("snapshot"), settled(&watches, Expect::All))];
+    for (step, expect) in steps {
         step.iter().for_each(|op| op.apply(&base));
-        told.push((format!("{step:?}"), settled(&watches)));
+        let got = settled(&watches, expect);
+        if matches!(expect, Expect::Any) {
+            assert!(
+                got.iter().any(|paths| !paths.is_empty()),
+                "step produced no changes: {step:?}"
+            );
+        }
+        told.push((format!("{step:?}"), got));
     }
+    told.push((
+        String::from("trailing"),
+        settled(&watches, Expect::MaybeEmpty),
+    ));
     std::fs::remove_dir_all(&base).ok();
     let pairs = |told: &[BTreeSet<PathBuf>], at: usize| {
         let pick = |index| told.get(index).cloned().unwrap_or_default();
@@ -1220,10 +1289,11 @@ fn the_system_watch_tells_what_listing_again_would() {
 #[test]
 fn a_watch_the_system_cannot_arm_lists_instead() {
     use std::os::unix::fs::PermissionsExt as _;
-    let root = std::env::temp_dir().join(format!("rig-tools-watch-unarmed-{}", std::process::id()));
-    std::fs::remove_dir_all(&root).ok();
-    std::fs::create_dir_all(root.join("locked")).ok();
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let base = std::env::temp_dir().join(format!("rig-tools-watch-unarmed-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    std::fs::create_dir_all(base.join("root/locked")).ok();
+    let base = std::fs::canonicalize(&base).unwrap_or(base);
+    let root = base.join("root");
     let file = root.join("a.txt");
     std::fs::write(&file, "one").ok();
     let locked = root.join("locked");
@@ -1233,12 +1303,12 @@ fn a_watch_the_system_cannot_arm_lists_instead() {
     let watch = super::notified_every(&root, true, Listing::Visible, FAST);
     let started = watch.map(|watch| {
         let events = events(watch);
-        let started = told_one(&events);
-        std::fs::write(&file, "two").ok();
-        (started, told_one(&events))
+        let started = told_one(&events, POLL_QUIET);
+        write_atomic(&base, &file, "two");
+        (started, told_one(&events, POLL_QUIET))
     });
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).ok();
-    std::fs::remove_dir_all(&root).ok();
+    std::fs::remove_dir_all(&base).ok();
     if refused {
         assert_eq!(
             started.ok(),
@@ -1271,12 +1341,12 @@ fn an_unarmed_watch_tells_a_root_moved_away_and_back() {
     let watch = super::notified_every(&root, true, Listing::Visible, FAST);
     let told_all = watch.map(|watch| {
         let events = events(watch);
-        let started = told_one(&events);
+        let started = told_one(&events, POLL_QUIET);
         std::fs::rename(&root, &away).ok();
-        let gone = told_one(&events);
+        let gone = told_one(&events, POLL_QUIET);
         std::fs::create_dir(&root).ok();
-        std::fs::write(&file, "two").ok();
-        (started, gone, told_one(&events))
+        write_atomic(&base, &file, "two");
+        (started, gone, told_one(&events, POLL_QUIET))
     });
     let unlock = |dir: &Path| {
         std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755))

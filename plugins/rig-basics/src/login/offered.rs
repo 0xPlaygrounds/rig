@@ -42,8 +42,6 @@ pub(super) struct Pace {
     pub(super) retry: RetryPolicy,
     /// How long after a failure a listing asks again, at least.
     pub(super) cooldown: Duration,
-    /// How long one fetch waits before timing out.
-    pub(super) deadline: Duration,
 }
 
 /// Two retries, as a model call is retried, and a listing asks again 10 s
@@ -57,7 +55,6 @@ impl Default for Pace {
                 ..RetryPolicy::DEFAULT
             },
             cooldown: LIST_TIMEOUT,
-            deadline: LIST_TIMEOUT,
         }
     }
 }
@@ -73,6 +70,8 @@ pub(super) struct Offered {
     answers: AtomicU64,
     /// Wakes the app's loop when an answer comes.
     wake: Mutex<Option<Wake>>,
+    #[cfg(test)]
+    pub(super) deadline_secs: AtomicU64,
 }
 
 #[derive(Default)]
@@ -268,7 +267,10 @@ impl Offered {
         state.asked = Asking::Running(waiting);
         let (epoch, offered) = (state.epoch, Arc::clone(self));
         let (auth, http) = (auth.clone(), http.clone());
-        let (policy, deadline) = (self.pace.retry, self.pace.deadline);
+        let (policy, deadline) = (self.pace.retry, LIST_TIMEOUT);
+        #[cfg(test)]
+        let deadline = std::num::NonZeroU64::new(self.deadline_secs.load(Ordering::Acquire))
+            .map_or(deadline, |s| Duration::from_secs(s.get()));
         let pool = IoTaskPool::get_or_init(TaskPool::default);
         let asking = async move {
             let mut retried = 0;

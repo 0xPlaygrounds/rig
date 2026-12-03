@@ -78,6 +78,7 @@ pub struct Loopback {
     ports: Vec<u16>,
     path: String,
     stream_timeout: Duration,
+    accepted: Option<mpsc::Sender<()>>,
 }
 
 impl Loopback {
@@ -98,6 +99,7 @@ impl Loopback {
             ports: ports.into_iter().collect(),
             path: path.into(),
             stream_timeout: STREAM_TIMEOUT,
+            accepted: None,
         }
     }
 
@@ -138,6 +140,7 @@ impl Loopback {
             state,
             deadline,
             stream_timeout: self.stream_timeout,
+            accepted: self.accepted.clone(),
         };
         std::thread::Builder::new()
             .name("sign-in-listener".into())
@@ -309,6 +312,7 @@ struct Serving {
     state: String,
     deadline: Instant,
     stream_timeout: Duration,
+    accepted: Option<mpsc::Sender<()>>,
 }
 
 impl Serving {
@@ -344,6 +348,7 @@ impl Serving {
                 std::thread::sleep(ACCEPT_POLL);
                 continue;
             };
+            self.accepted.as_ref().and_then(|tx| tx.send(()).ok());
             // A browser that stalls or sends garbage only loses its own request.
             let until = (Instant::now() + self.stream_timeout).min(self.deadline);
             let Ok(line) = read_request_line(&mut stream, until, || sender.is_canceled()) else {

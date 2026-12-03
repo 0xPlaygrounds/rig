@@ -258,17 +258,23 @@ fn trickle(
 
 #[tokio::test]
 async fn a_trickling_client_does_not_hold_the_listener_past_its_deadline() -> anyhow::Result<()> {
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let mut loopback = Loopback::new("Example", LoopbackHost::Ipv4, [0], "/callback");
+    loopback.accepted = Some(accepted_tx);
     let started = Instant::now();
-    let listener = Loopback::new("Example", LoopbackHost::Ipv4, [0], "/callback")
-        .listen("s1".into(), started + Duration::from_millis(400))?;
+    let listener = loopback.listen("s1".into(), started + Duration::from_millis(600))?;
     let stop = Arc::new(AtomicBool::new(false));
-    let (client, _) = trickle(ipv4(listener.redirect_uri())?, stop.clone());
+    let (client, ready) = trickle(ipv4(listener.redirect_uri())?, stop.clone());
     let result = listener.code().await;
     let waited = started.elapsed();
     stop.store(true, Ordering::Relaxed);
     client
         .join()
         .map_err(|_| anyhow::anyhow!("client thread"))?;
+    anyhow::ensure!(
+        ready.try_recv().is_ok() && accepted_rx.try_recv().is_ok(),
+        "listener did not accept the trickling client before the deadline"
+    );
     anyhow::ensure!(
         matches!(result, Err(LoopbackError::TimedOut)),
         "{:?}",
@@ -280,14 +286,20 @@ async fn a_trickling_client_does_not_hold_the_listener_past_its_deadline() -> an
 
 #[tokio::test]
 async fn a_callback_after_a_stalled_client_is_taken() -> anyhow::Result<()> {
-    let started = Instant::now();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let stream_timeout = Duration::from_millis(400);
     let mut loopback = Loopback::new("Example", LoopbackHost::Ipv4, [0], "/callback");
-    loopback.stream_timeout = Duration::from_millis(400);
+    loopback.stream_timeout = stream_timeout;
+    loopback.accepted = Some(accepted_tx);
+    let started = Instant::now();
     let listener = loopback.listen("s1".into(), started + Duration::from_secs(30))?;
     let address = ipv4(listener.redirect_uri())?;
     let stop = Arc::new(AtomicBool::new(false));
     let (client, ready) = trickle(address, stop.clone());
-    anyhow::ensure!(ready.recv_timeout(Duration::from_secs(5)).is_ok());
+    anyhow::ensure!(
+        ready.recv_timeout(Duration::from_secs(5)).is_ok()
+            && accepted_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+    );
     let browser = std::thread::spawn(move || get(address, "/callback?state=s1&code=c1"));
     let received = listener.code().await?;
     let waited = started.elapsed();
@@ -300,6 +312,7 @@ async fn a_callback_after_a_stalled_client_is_taken() -> anyhow::Result<()> {
     client
         .join()
         .map_err(|_| anyhow::anyhow!("client thread"))?;
+    anyhow::ensure!(waited >= stream_timeout, "{waited:?}");
     anyhow::ensure!(waited < Duration::from_secs(5), "{waited:?}");
     Ok(())
 }

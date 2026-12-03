@@ -44,7 +44,7 @@ use crate::{Pending, Reply, session};
 /// killed.
 pub(crate) const GRACE: Duration = Duration::from_secs(5);
 
-/// Overrides [`GRACE`] when inserted as a resource in tests.
+#[cfg(test)]
 #[derive(Resource, Clone, Copy, Debug)]
 pub(crate) struct Grace(pub(crate) Duration);
 
@@ -81,7 +81,6 @@ struct Router {
     writer: Writer,
     /// The most bytes of a line it reads ([`crate::LINE_LIMIT`]).
     limit: usize,
-    /// How long a session process gets to end once asked ([`GRACE`]).
     grace: Duration,
     /// How the router was started, which each session's process starts
     /// from, with no launcher, which the router stands for.
@@ -749,8 +748,7 @@ async fn serve(router: Arc<Router>, stopped: oneshot::Receiver<()>) -> Result<()
                     () = router.writer.gone() => {}
                     _ = stopped => {}
                 }
-                let limit = router.grace * 2;
-                tokio::time::timeout(limit, router.end()).await.ok();
+                tokio::time::timeout(GRACE * 2, router.end()).await.ok();
                 Ok(())
             },
         )
@@ -951,7 +949,6 @@ pub(crate) fn install(app: &mut App) {
         wake.clone(),
         interrupted,
     );
-    let grace = app.world().get_resource::<Grace>().map_or(GRACE, |g| g.0);
     let router = Arc::new(Router {
         home,
         stores,
@@ -965,7 +962,10 @@ pub(crate) fn install(app: &mut App) {
         stopping: AtomicBool::new(false),
         writer: writer.clone(),
         limit: crate::LineLimit::of(app.world()),
-        grace,
+        #[cfg(test)]
+        grace: app.world().get_resource::<Grace>().map_or(GRACE, |g| g.0),
+        #[cfg(not(test))]
+        grace: GRACE,
         launch,
         warnings: Mutex::new(warnings),
     });
