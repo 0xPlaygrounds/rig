@@ -221,7 +221,7 @@ impl ReplyLedger {
                     .finish_recording()
                     .events
                     .into_iter()
-                    .map(|recorded| recorded.event),
+                    .map(|(event, _)| event),
             ),
             Some(Frames::Lines(framer)) => line_documents(framer.finish()),
             None => response_documents(body),
