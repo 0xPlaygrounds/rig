@@ -216,3 +216,60 @@ fn every_golden_has_exactly_one_producer_and_every_producer_a_golden() {
         problems.join("\n")
     );
 }
+
+/// `crates/rig-cassette/tests/corpus/mod.rs` must import every corpus hook,
+/// layer, custom effect, and causal handler from
+/// `test-support/rig-test-support/src/goldens.rs` instead of defining local
+/// copies.
+#[test]
+fn corpus_replay_defines_no_local_producer_impls() {
+    let path = root().join("crates/rig-cassette/tests/corpus/mod.rs");
+    let source = std::fs::read_to_string(&path).expect("corpus/mod.rs reads");
+    let file = syn::parse_file(&source).expect("corpus/mod.rs parses");
+    let forbidden = ["AgentHook", "Intercept", "Serve", "CustomEffect"];
+    let mut local_impls = Vec::new();
+    for item in &file.items {
+        match item {
+            syn::Item::Impl(item_impl) => {
+                if let Some((trait_path, _)) = &item_impl.trait_
+                    && let Some(segment) = trait_path.segments.last()
+                {
+                    let trait_name = segment.ident.to_string();
+                    if forbidden.contains(&trait_name.as_str()) {
+                        let ty = match item_impl.self_ty.as_ref() {
+                            syn::Type::Path(path) => path
+                                .path
+                                .segments
+                                .iter()
+                                .map(|segment| segment.ident.to_string())
+                                .collect::<Vec<_>>()
+                                .join("::"),
+                            _ => "<non-path type>".to_owned(),
+                        };
+                        local_impls.push(format!("impl {trait_name} for {ty}"));
+                    }
+                }
+            }
+            syn::Item::Macro(item_macro) => {
+                let tokens = item_macro.mac.tokens.to_string();
+                for trait_name in forbidden {
+                    if tokens.contains(trait_name) {
+                        let name = item_macro
+                            .ident
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| "<macro>".to_owned());
+                        local_impls.push(format!("macro {name} mentions {trait_name}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        local_impls.is_empty(),
+        "corpus/mod.rs must import producer types from rig_test_support::goldens, found {} local impl(s):\n{}",
+        local_impls.len(),
+        local_impls.join("\n"),
+    );
+}

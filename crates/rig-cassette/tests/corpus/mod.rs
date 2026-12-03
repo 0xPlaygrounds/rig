@@ -19,41 +19,54 @@ use rig_cassette::agent::AgentReplayExt;
 use std::time::Duration;
 
 use futures::StreamExt;
-use rig_agent::agent::{
-    ModelSelection, ModelSelectionAction, ObservationAction, ReasoningDelta, TextDelta,
-    ToolCallDelta,
-};
 use rig_agent::handlers::{Handlers, ModelHandle, ToolHandle};
 use rig_agent::run::{OutputMode, UnhandledInvalidToolCall};
 use rig_agent::{
-    AgentBuilder, AgentHook, HookContext,
-    agent::{
-        CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent, ModelTurnAction,
-        ModelTurnFinished, MultiTurnStreamItem, OutcomeAction, OutcomeEvent, RequestPatch,
-        RetryRequest, RunSettled, RunStart, RunStartAction, StepEventKind,
-    },
+    AgentBuilder,
+    agent::{MultiTurnStreamItem, RequestPatch, RetryRequest},
     completion::PromptError,
     run::{
-        AgentRun, AgentRunStep, InvalidToolCallAction, InvalidToolCallContext, ModelTurn,
-        ModelTurnOutcome, PendingToolCall, PromptResponse, RunSpec, StreamedResolution,
-        StreamedTurnAssembler, StreamedTurnEvent, ToolAnswer, prepare_request,
+        AgentRun, AgentRunStep, InvalidToolCallAction, ModelTurn, ModelTurnOutcome,
+        PendingToolCall, PromptResponse, RunSpec, StreamedResolution, StreamedTurnAssembler,
+        StreamedTurnEvent, ToolAnswer, prepare_request,
     },
     tool::{RegisteredTool, server::ToolServer},
 };
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder, EffectLogReplayer, RequestCheck};
 use rig_core::{
-    completion::{CompletionRequest, Document},
-    effect::{EffectFamily, EffectRecord, HandlerKey, Key, family},
+    completion::Document,
+    effect::{EffectFamily, EffectRecord, HandlerKey},
     error::{ErrorKind, ErrorReport},
-    message::ToolChoice,
-    message::{AssistantContent, Message},
+    message::{AssistantContent, Message, ToolChoice},
     streaming::{Item, StreamEvent},
     tool::{ToolContext, ToolOutput},
 };
+pub use rig_test_support::goldens::{
+    Answer, ApprovalLayer, Asks, CANCEL_ADD_DISPATCH, CANCEL_ADD_OUTCOME, CANCEL_ANSWER,
+    CancelAddDispatch, CancelAddOutcome, CancelAnswer, CancelStreamLayer, DENY_REASON,
+    DONE_FEEDBACK, DemandDone, DenyAdd, DenyAddLayer, DenyAllLayer, EmbedPrompt, Hold, LATE_ROUTE,
+    LOOKUP_ARGS, Lookup, LookupArgs, LookupBeforeRun, NESTING_TOOL_KEY, NEVER_KEY, NOTE_KEY,
+    NestedChild, Nesting, Never, Note, NoteAck, NoteAtCompletionCall, NoteAtOutcome, NoteAtSettled,
+    NoteAtStart, NoteDeniedAtStart, NoteTwice, NoteUnserializableAtStart, NoteUnserved,
+    NotesAtStart, ObserveEverything, PATCHED_AGAIN_ARGS, PATCHED_ARGS, PIRATE_PREAMBLE,
+    PatchActiveToolsNoneSecond, PatchAddArgs, PatchAddArgsLayer, PatchAgainLayer,
+    PatchExtraContext, PatchHistoryFirst, PatchMaxTokensSecond, PatchPreambleSecond,
+    PatchThinkingSecond, PatchThinkingSecondWith, PatchToolChoiceNoneSecond,
+    PatchToolChoiceRequiredFirst, PreambleOverride, RELAY_KEY, REPLACED_ANSWER, REPLACED_RESULT,
+    RERANK_KEY, ROUTE, RecordSettled, Relay, RelayNote, RepairToAdd, ReplaceAddResult,
+    ReplaceAddResultLayer, ReplaceAnswer, RerankDocs, RetryUnknownTool, RouteAfterFirstTurn,
+    RouteOnFirstTurn, SKIP_REASON, STOP_AFTER_TURN, STOP_AT_ANSWER, STOP_AT_COMPLETION_CALL,
+    STOP_AT_MODEL_SELECT, STOP_AT_START, STOP_ON_REASONING_DELTA, STOP_ON_TEXT_DELTA,
+    STOP_ON_TOOL_ARGUMENTS_DELTA, STOP_ON_TOOL_CALL_DELTA, SelectLate, SkipUnknown, StopAfterTurn,
+    StopAfterTurnN, StopAtAnswer, StopAtCompletionCall, StopAtModelSelect, StopAtStart,
+    StopOnReasoningDelta, StopOnTextDelta, StopOnToolArgumentsDelta, StopOnToolCallDelta,
+    UNSERIALIZABLE_KEY, Unserializable, WrongFamilyLayer, embed_key, note_key, rerank_key,
+    rerank_request, retry_feedback, spawn_world, stop_after_turn_reason, unserializable_key,
+};
 
 /// A hook the producer added, by type: the header names hooks by their
-/// type's last path segment, so the replay's hook is a type of the same
-/// name (defined here) making the same decision.
+/// type's last path segment, and this module imports the producer's types
+/// directly from `rig_test_support::goldens`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hook {
     /// `on_invalid_tool_call` → retry with feedback naming `add`.
@@ -159,9 +172,6 @@ pub enum Hook {
     /// (Matrix T, L2: two hundred records beside the streamed one).
     NotesAtStart(usize),
 }
-
-pub const SKIP_REASON: &str = "no such tool; skipped";
-
 /// The builder's `output_mode`, as data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
@@ -187,29 +197,6 @@ pub enum Unhandled {
     /// goes on.
     Ignore,
 }
-
-pub const STOP_AT_START: &str = "stopped at run start";
-pub const STOP_AT_MODEL_SELECT: &str = "stopped at model selection";
-pub const STOP_AT_COMPLETION_CALL: &str = "stopped before the completion call";
-pub const CANCEL_ADD_DISPATCH: &str = "add is cancelled before the bus";
-pub const CANCEL_ADD_OUTCOME: &str = "add is cancelled after the bus";
-pub const CANCEL_ANSWER: &str = "the answer is cancelled";
-pub const STOP_AFTER_TURN: &str = "stopped after the model turn";
-pub const STOP_AT_ANSWER: &str = "stopped at the answer turn";
-pub const STOP_ON_TEXT_DELTA: &str = "stopped on the first text delta";
-pub const STOP_ON_TOOL_CALL_DELTA: &str = "stopped on the first tool-call delta";
-pub const STOP_ON_REASONING_DELTA: &str = "stopped on the first reasoning delta";
-
-pub const PIRATE_PREAMBLE: &str = "You are a pirate. Answer in one short sentence.";
-pub const DENY_REASON: &str = "add is disabled for this run";
-pub const REPLACED_RESULT: &str = "99";
-pub const REPLACED_ANSWER: &str = "REPLACED";
-pub const DONE_FEEDBACK: &str = "End your answer with the word DONE.";
-pub const LOOKUP_ARGS: &str = r#"{"x":1,"y":2}"#;
-pub const LOOKUP_KEY: &str = "golden/tool:add#0";
-pub const PATCHED_ARGS: &str = r#"{"x":40,"y":2}"#;
-pub const ROUTE: &str = "fast";
-
 /// How the producer's run ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
@@ -388,8 +375,8 @@ pub enum LayerAt {
     Note,
 }
 
-/// The layers of the corpus, by name: each is a hand-written `Intercept`
-/// in this module (and, verbatim, in the producers' `goldens.rs`).
+/// The layers of the corpus, by name: each is an `Intercept` imported
+/// from `rig_test_support::goldens`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind {
     /// `before` → `deny(DENY_REASON)` for `add`: the hook `DenyAdd` as a layer.
@@ -408,53 +395,6 @@ pub enum LayerKind {
     CancelStream,
     /// `before` → `deny(HOST_DENY_REASON)` for everything.
     DenyAll,
-}
-
-/// What the world answers a suspended dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Answer {
-    Approve,
-    Deny,
-    /// Never: the world signals it was asked and holds the channel; the
-    /// producer drops the run (`cancel_when_reached`).
-    Never,
-}
-
-pub const PATCHED_AGAIN_ARGS: &str = r#"{"x":30,"y":12}"#;
-pub const HOST_DENY_REASON: &str = "denied by the host";
-pub const WORLD_DENY_REASON: &str = "blocked by the world";
-pub const CANCEL_STREAM_REASON: &str = "the answer is cancelled by a layer";
-
-/// What the `lookup` tool dispatches from inside its own service, through
-/// the handlers its dispatch is served with (`Handlers::serving`), so the child
-/// record names the tool's record as its parent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Nesting {
-    pub child: NestedChild,
-    /// The tool detaches its sink and a spawned task answers, dispatching
-    /// the child through the detached sink's dispatcher.
-    pub detached: bool,
-    /// The nested completion carries no temperature: a wire whose model
-    /// takes only its default temperature (the gpt-5 family) asks without
-    /// one; the corpus's own cells ask at 0.
-    pub no_temperature: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NestedChild {
-    /// A completion on the agent's model key: the question in the args.
-    Completion,
-    /// A host note (`host/note`).
-    Note,
-    /// The tool's own key, with `leaf: true` so the child does not nest
-    /// again: refused under serial serving, served under concurrent.
-    Same,
-    /// The host's relay (`host/relay`), which itself dispatches a note:
-    /// a chain of three.
-    Relay,
-    /// The host's handler that never answers (`host/never`): the child is
-    /// in flight when the run is dropped.
-    Never,
 }
 
 pub const NESTING: Nesting = Nesting {
@@ -524,311 +464,7 @@ impl Program {
 }
 
 // ---------------------------------------------------------------------------
-// The hooks, by name.
-
-/// The producer's hook, verbatim (`test-support/rig-test-support/src/goldens.rs`): the header
-/// names it by type name, so the replay's hook is the same type.
-struct RetryUnknownTool;
-
-impl AgentHook for RetryUnknownTool {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        context: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        Some(retry_feedback(&context.tool_name))
-    }
-}
-
-pub fn retry_feedback(tool_name: &str) -> InvalidToolCallAction {
-    InvalidToolCallAction::Retry {
-        feedback: format!("there is no tool named {tool_name}; use add"),
-    }
-}
-
-struct ObserveEverything;
-
-impl AgentHook for ObserveEverything {
-    fn observes(&self, _kind: StepEventKind) -> bool {
-        true
-    }
-}
-
-pub struct PatchAddArgs;
-
-impl AgentHook for PatchAddArgs {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event.tool_name() == Some("add") {
-            DispatchAction::rewrite_tool_args(event.kind, serde_json::json!({"x": 40, "y": 2}))
-        } else {
-            DispatchAction::proceed()
-        }
-    }
-}
-
-struct DenyAdd;
-
-impl AgentHook for DenyAdd {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event.tool_name() == Some("add") {
-            DispatchAction::skip(DENY_REASON)
-        } else {
-            DispatchAction::proceed()
-        }
-    }
-}
-
-struct ReplaceAddResult;
-
-impl AgentHook for ReplaceAddResult {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if event.tool_name() == Some("add") && event.tool_result().is_some() {
-            OutcomeAction::rewrite_tool_result(&event, REPLACED_RESULT)
-        } else {
-            OutcomeAction::proceed()
-        }
-    }
-}
-
-struct ReplaceAnswer;
-
-impl AgentHook for ReplaceAnswer {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        let Some(response) = event.completion() else {
-            return OutcomeAction::proceed();
-        };
-        if response
-            .choice
-            .iter()
-            .any(|content| matches!(content, AssistantContent::ToolCall(_)))
-        {
-            return OutcomeAction::proceed();
-        }
-        let mut replacement = response.clone();
-        replacement.choice = vec![AssistantContent::text(REPLACED_ANSWER)];
-        OutcomeAction::replace(Ok(rig_core::effect::Answered::Completion(
-            replacement.into(),
-        )))
-    }
-}
-
-struct PreambleOverride;
-
-impl AgentHook for PreambleOverride {
-    async fn on_completion_call(
-        &self,
-        _ctx: &HookContext,
-        _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(RequestPatch::new().preamble(PIRATE_PREAMBLE))
-    }
-}
-
-struct DemandDone;
-
-impl AgentHook for DemandDone {
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
-        if AssistantContent::concat_text(event.content).contains("DONE") {
-            ModelTurnAction::continue_run()
-        } else {
-            ModelTurnAction::retry_with_feedback(DONE_FEEDBACK)
-        }
-    }
-}
-
-struct LookupBeforeRun;
-
-impl AgentHook for LookupBeforeRun {
-    async fn on_run_start(&self, ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-        let tool = ctx
-            .bind(&Key::<family::Tool>::new_unchecked(HandlerKey::from(
-                LOOKUP_KEY,
-            )))
-            .expect("the run's bus serves add");
-        let answer = tool
-            .dispatch(rig_core::effect::ToolCallRequest {
-                name: "add".to_owned(),
-                args: LOOKUP_ARGS.to_owned(),
-            })
-            .await
-            .expect("add answers");
-        assert_eq!(answer.output().render(), "3");
-        RunStartAction::continue_run()
-    }
-}
-
-struct RouteAfterFirstTurn;
-
-impl AgentHook for RouteAfterFirstTurn {
-    fn on_model_select(
-        &self,
-        _ctx: &HookContext,
-        event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
-        if event.previous_model.is_some() {
-            ModelSelectionAction::select(ROUTE)
-        } else {
-            ModelSelectionAction::continue_run()
-        }
-    }
-}
-
-struct StopAtStart;
-impl AgentHook for StopAtStart {
-    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-        RunStartAction::stop(STOP_AT_START)
-    }
-}
-
-struct StopAtModelSelect;
-impl AgentHook for StopAtModelSelect {
-    fn on_model_select(
-        &self,
-        _ctx: &HookContext,
-        _event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
-        ModelSelectionAction::stop(STOP_AT_MODEL_SELECT)
-    }
-}
-
-struct StopAtCompletionCall;
-impl AgentHook for StopAtCompletionCall {
-    async fn on_completion_call(
-        &self,
-        _ctx: &HookContext,
-        _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::stop(STOP_AT_COMPLETION_CALL)
-    }
-}
-
-struct CancelAddDispatch;
-impl AgentHook for CancelAddDispatch {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        if event.tool_name() == Some("add") {
-            DispatchAction::stop(CANCEL_ADD_DISPATCH)
-        } else {
-            DispatchAction::proceed()
-        }
-    }
-}
-
-struct CancelAddOutcome;
-impl AgentHook for CancelAddOutcome {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if event.tool_name() == Some("add") && event.tool_result().is_some() {
-            OutcomeAction::stop(CANCEL_ADD_OUTCOME)
-        } else {
-            OutcomeAction::proceed()
-        }
-    }
-}
-
-struct CancelAnswer;
-impl AgentHook for CancelAnswer {
-    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        match event.completion() {
-            Some(response)
-                if !response
-                    .choice
-                    .iter()
-                    .any(|c| matches!(c, AssistantContent::ToolCall(_))) =>
-            {
-                OutcomeAction::stop(CANCEL_ANSWER)
-            }
-            _ => OutcomeAction::proceed(),
-        }
-    }
-}
-
-struct StopAfterTurn;
-impl AgentHook for StopAfterTurn {
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
-        ModelTurnAction::stop(STOP_AFTER_TURN)
-    }
-}
-
-struct StopAtAnswer;
-impl AgentHook for StopAtAnswer {
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
-        if event
-            .content
-            .iter()
-            .any(|c| matches!(c, AssistantContent::ToolCall(_)))
-        {
-            ModelTurnAction::continue_run()
-        } else {
-            ModelTurnAction::stop(STOP_AT_ANSWER)
-        }
-    }
-}
-
-struct StopOnTextDelta;
-impl AgentHook for StopOnTextDelta {
-    async fn on_text_delta(&self, _ctx: &HookContext, _event: TextDelta<'_>) -> ObservationAction {
-        ObservationAction::stop(STOP_ON_TEXT_DELTA)
-    }
-}
-
-struct StopOnToolCallDelta;
-impl AgentHook for StopOnToolCallDelta {
-    async fn on_tool_call_delta(
-        &self,
-        _ctx: &HookContext,
-        _event: ToolCallDelta<'_>,
-    ) -> ObservationAction {
-        ObservationAction::stop(STOP_ON_TOOL_CALL_DELTA)
-    }
-}
-
-struct StopOnReasoningDelta;
-impl AgentHook for StopOnReasoningDelta {
-    async fn on_reasoning_delta(
-        &self,
-        _ctx: &HookContext,
-        _event: ReasoningDelta<'_>,
-    ) -> ObservationAction {
-        ObservationAction::stop(STOP_ON_REASONING_DELTA)
-    }
-}
-
-/// The producer's settled observer, by name; observes nothing here.
-struct RecordSettled;
-impl AgentHook for RecordSettled {}
-
-struct RepairToAdd;
-impl AgentHook for RepairToAdd {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        _context: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        Some(InvalidToolCallAction::repair("add"))
-    }
-}
-
-struct SkipUnknown;
-impl AgentHook for SkipUnknown {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        _context: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        Some(InvalidToolCallAction::skip(SKIP_REASON))
-    }
-}
+// Hook and layer assembly over the producer's types from `rig_test_support::goldens`.
 
 /// The builder with `hooks` added in order, by name.
 pub fn with_hooks(builder: AgentBuilder, hooks: &[Hook]) -> AgentBuilder {
@@ -838,450 +474,6 @@ pub fn with_hooks(builder: AgentBuilder, hooks: &[Hook]) -> AgentBuilder {
 /// Install the program's hooks with its wire-specific thinking patch.
 pub fn with_program_hooks(builder: AgentBuilder, program: &Program) -> AgentBuilder {
     add_hooks(builder, program.hooks, program.thinking_params)
-}
-
-// ---------------------------------------------------------------------------
-// Matrix I: a host's own effect, the same type the producer dispatched.
-
-/// The host's key for its custom handler.
-pub const NOTE_KEY: &str = "host/note";
-/// The host's key for its embedding model.
-pub const EMBED_KEY: &str = "host/embed";
-
-/// A host-defined effect: a note of where in the run it was taken. The
-/// producer's type of the same kind label; the payload is data.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct Note {
-    pub at: String,
-}
-
-/// The host's answer to a [`Note`].
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct NoteAck {
-    pub accepted: bool,
-    pub at: String,
-}
-
-impl rig_core::effect::CustomEffect for Note {
-    const KIND: &'static str = "corpus:note";
-    type Answer = NoteAck;
-}
-
-pub fn note_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Note>> {
-    rig_core::effect::Key::new_unchecked(HandlerKey::from(NOTE_KEY))
-}
-
-pub fn embed_key() -> rig_core::effect::Key<rig_core::effect::family::Embed> {
-    rig_core::effect::Key::new_unchecked(HandlerKey::from(EMBED_KEY))
-}
-
-async fn take_note(ctx: &HookContext, at: &str) {
-    let host = ctx.bind(&note_key()).expect("the host serves notes");
-    let ack = host
-        .dispatch(Note { at: at.to_owned() })
-        .await
-        .expect("the host acknowledges");
-    assert!(ack.accepted && ack.at == at, "{ack:?}");
-}
-
-struct NoteAtStart;
-
-impl AgentHook for NoteAtStart {
-    async fn on_run_start(&self, ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-        take_note(ctx, "start").await;
-        RunStartAction::continue_run()
-    }
-}
-
-struct NoteAtCompletionCall;
-
-impl AgentHook for NoteAtCompletionCall {
-    async fn on_completion_call(
-        &self,
-        ctx: &HookContext,
-        _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        take_note(ctx, "completion_call").await;
-        CompletionCallAction::Continue
-    }
-}
-
-struct NoteAtOutcome;
-
-impl AgentHook for NoteAtOutcome {
-    async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if event.kind.family() == EffectFamily::Tool {
-            take_note(ctx, "outcome").await;
-        }
-        OutcomeAction::proceed()
-    }
-}
-
-struct NoteAtSettled;
-
-impl AgentHook for NoteAtSettled {
-    async fn on_run_settled(&self, ctx: &HookContext, _event: RunSettled<'_>) {
-        take_note(ctx, "settled").await;
-    }
-}
-
-struct NoteTwice;
-
-impl AgentHook for NoteTwice {
-    async fn on_run_start(&self, ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-        let host = ctx.bind(&note_key()).expect("the host serves notes");
-        let first = host.dispatch(Note {
-            at: "first".to_owned(),
-        });
-        let second = host.dispatch(Note {
-            at: "second".to_owned(),
-        });
-        let (first, second) = futures::join!(first, second);
-        assert_eq!(first.expect("acknowledged").at, "first");
-        assert_eq!(second.expect("acknowledged").at, "second");
-        RunStartAction::continue_run()
-    }
-}
-
-struct NoteUnserved;
-
-impl AgentHook for NoteUnserved {
-    async fn on_run_start(&self, ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-        let refused = ctx.bind(&note_key()).expect_err("no host serves notes");
-        assert_eq!(
-            refused.kind,
-            rig_core::error::ErrorKind::HandlerUnavailable,
-            "{refused:?}"
-        );
-        RunStartAction::continue_run()
-    }
-}
-
-struct EmbedPrompt;
-
-impl AgentHook for EmbedPrompt {
-    async fn on_run_start(&self, ctx: &HookContext, event: RunStart<'_>) -> RunStartAction {
-        let host = ctx.bind(&embed_key()).expect("the host serves embeddings");
-        let text = event.prompt.rag_text().expect("a text prompt");
-        let outputs = host
-            .dispatch(rig_core::effect::EmbedInputs::Texts(vec![text]))
-            .await
-            .expect("the host embeds");
-        match outputs {
-            rig_core::effect::EmbedOutputs::Texts(response) => {
-                assert_eq!(response.embeddings.len(), 1, "{response:?}")
-            }
-            rig_core::effect::EmbedOutputs::Images(_) => panic!("a text embedding"),
-        }
-        RunStartAction::continue_run()
-    }
-}
-
-struct NoteDeniedAtStart;
-
-impl AgentHook for NoteDeniedAtStart {
-    async fn on_run_start(&self, ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-        let host = ctx.bind(&note_key()).expect("the host serves notes");
-        let report = host
-            .dispatch(Note {
-                at: "start".to_owned(),
-            })
-            .await
-            .expect_err("the host's layer denies the note");
-        assert_eq!(report.kind, ErrorKind::Denied, "{report:?}");
-        assert_eq!(report.message, HOST_DENY_REASON);
-        RunStartAction::continue_run()
-    }
-}
-
-/// A host effect whose `Serialize` fails: it never has a wire form, so it
-/// never reaches the bus (L3).
-#[derive(Debug)]
-pub struct Unserializable;
-
-impl serde::Serialize for Unserializable {
-    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
-        Err(serde::ser::Error::custom(
-            "this effect refuses to serialize",
-        ))
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Unserializable {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        <()>::deserialize(deserializer).map(|()| Self)
-    }
-}
-
-impl rig_core::effect::CustomEffect for Unserializable {
-    const KIND: &'static str = "corpus:unserializable";
-    type Answer = NoteAck;
-}
-
-pub const UNSERIALIZABLE_KEY: &str = "host/unserializable";
-
-pub fn unserializable_key()
--> rig_core::effect::Key<rig_core::effect::family::Custom<Unserializable>> {
-    rig_core::effect::Key::new_unchecked(HandlerKey::from(UNSERIALIZABLE_KEY))
-}
-
-/// What the hook sees when its effect has no wire form.
-pub fn assert_unserializable(report: &rig_core::error::ErrorReport) {
-    assert_eq!(report.kind, ErrorKind::Request, "{report:?}");
-    assert!(
-        report.message.contains("did not serialize")
-            && report.message.contains("refuses to serialize"),
-        "{}",
-        report.message
-    );
-}
-
-struct NoteUnserializableAtStart;
-
-impl AgentHook for NoteUnserializableAtStart {
-    async fn on_run_start(&self, ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-        let host = ctx
-            .bind(&unserializable_key())
-            .expect("the host serves the kind");
-        let report = host
-            .dispatch(Unserializable)
-            .await
-            .expect_err("no wire form, no dispatch");
-        assert_unserializable(&report);
-        RunStartAction::continue_run()
-    }
-}
-
-struct NotesAtStart(usize);
-
-impl AgentHook for NotesAtStart {
-    fn name(&self) -> Option<String> {
-        Some(format!("NotesAtStart({})", self.0))
-    }
-
-    async fn on_run_start(&self, ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-        for n in 0..self.0 {
-            take_note(ctx, &format!("start-{n}")).await;
-        }
-        RunStartAction::continue_run()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Matrix P: the layers, hand-written `Intercept`s. Program, not record:
-// the producers' `goldens.rs` holds the same types verbatim.
-
-fn is_add(kind: &rig_core::effect::EffectKind) -> bool {
-    matches!(kind, rig_core::effect::EffectKind::ToolCall { name, .. } if name == "add")
-}
-
-fn patch_add(kind: &rig_core::effect::EffectKind, args: &str) -> rig_core::serve::BeforeServe {
-    match kind {
-        rig_core::effect::EffectKind::ToolCall { name, .. } if name == "add" => {
-            rig_core::serve::BeforeServe::Patch(rig_core::effect::EffectKind::ToolCall {
-                name: name.clone(),
-                args: args.to_owned(),
-            })
-        }
-        _ => rig_core::serve::BeforeServe::Proceed,
-    }
-}
-
-/// The hook `DenyAdd`, as a layer.
-pub struct DenyAddLayer;
-
-impl rig_core::serve::Intercept for DenyAddLayer {
-    fn name(&self) -> String {
-        "DenyAddLayer".to_owned()
-    }
-    async fn before(
-        &self,
-        _id: rig_core::effect::EffectId,
-        kind: &rig_core::effect::EffectKind,
-    ) -> rig_core::serve::BeforeServe {
-        if is_add(kind) {
-            rig_core::serve::BeforeServe::deny(DENY_REASON)
-        } else {
-            rig_core::serve::BeforeServe::Proceed
-        }
-    }
-}
-
-/// The hook `PatchAddArgs`, as a layer.
-pub struct PatchAddArgsLayer;
-
-impl rig_core::serve::Intercept for PatchAddArgsLayer {
-    fn name(&self) -> String {
-        "PatchAddArgsLayer".to_owned()
-    }
-    async fn before(
-        &self,
-        _id: rig_core::effect::EffectId,
-        kind: &rig_core::effect::EffectKind,
-    ) -> rig_core::serve::BeforeServe {
-        patch_add(kind, PATCHED_ARGS)
-    }
-}
-
-/// The host's own patch of `add`'s arguments, beneath the agent's.
-pub struct PatchAgainLayer;
-
-impl rig_core::serve::Intercept for PatchAgainLayer {
-    fn name(&self) -> String {
-        "PatchAgainLayer".to_owned()
-    }
-    async fn before(
-        &self,
-        _id: rig_core::effect::EffectId,
-        kind: &rig_core::effect::EffectKind,
-    ) -> rig_core::serve::BeforeServe {
-        patch_add(kind, PATCHED_AGAIN_ARGS)
-    }
-}
-
-/// The hook `ReplaceAddResult`, as a layer.
-pub struct ReplaceAddResultLayer;
-
-impl rig_core::serve::Intercept for ReplaceAddResultLayer {
-    fn name(&self) -> String {
-        "ReplaceAddResultLayer".to_owned()
-    }
-    async fn after(
-        &self,
-        _id: rig_core::effect::EffectId,
-        kind: &rig_core::effect::EffectKind,
-        outcome: &Result<rig_core::effect::Answered, rig_core::error::ErrorReport>,
-    ) -> rig_core::serve::AfterServe {
-        match outcome {
-            Ok(rig_core::effect::Answered::ToolResult { result }) if is_add(kind) => {
-                rig_core::serve::AfterServe::Replace(Ok(rig_core::effect::Answered::ToolResult {
-                    result: result
-                        .clone()
-                        .with_output(ToolOutput::text(REPLACED_RESULT)),
-                }))
-            }
-            _ => rig_core::serve::AfterServe::Keep,
-        }
-    }
-}
-
-/// An approval gate: `before` sends the dispatch to the world and waits.
-pub struct ApprovalLayer {
-    pub asks: tokio::sync::mpsc::UnboundedSender<(
-        rig_core::effect::EffectId,
-        futures::channel::oneshot::Sender<rig_core::serve::BeforeServe>,
-    )>,
-}
-
-impl rig_core::serve::Intercept for ApprovalLayer {
-    fn name(&self) -> String {
-        "ApprovalLayer".to_owned()
-    }
-    async fn before(
-        &self,
-        id: rig_core::effect::EffectId,
-        _kind: &rig_core::effect::EffectKind,
-    ) -> rig_core::serve::BeforeServe {
-        let (decide, decided) = futures::channel::oneshot::channel();
-        self.asks.send((id, decide)).expect("the world listens");
-        match decided.await {
-            Ok(decision) => decision,
-            Err(futures::channel::oneshot::Canceled) => {
-                rig_core::serve::BeforeServe::Deny(rig_core::error::ErrorReport::new(
-                    ErrorKind::Internal,
-                    "layer `ApprovalLayer`: the world closed the answer channel without deciding",
-                ))
-            }
-        }
-    }
-}
-
-/// A patch of another family: never a dispatch.
-pub struct WrongFamilyLayer;
-
-impl rig_core::serve::Intercept for WrongFamilyLayer {
-    fn name(&self) -> String {
-        "WrongFamilyLayer".to_owned()
-    }
-    async fn before(
-        &self,
-        _id: rig_core::effect::EffectId,
-        kind: &rig_core::effect::EffectKind,
-    ) -> rig_core::serve::BeforeServe {
-        if is_add(kind) {
-            rig_core::serve::BeforeServe::Patch(rig_core::effect::EffectKind::Custom {
-                kind: std::sync::Arc::from("corpus:wrong"),
-                payload: serde_json::Value::Null,
-            })
-        } else {
-            rig_core::serve::BeforeServe::Proceed
-        }
-    }
-}
-
-/// `after` on a completion → the answer is cancelled.
-pub struct CancelStreamLayer;
-
-impl rig_core::serve::Intercept for CancelStreamLayer {
-    fn name(&self) -> String {
-        "CancelStreamLayer".to_owned()
-    }
-    async fn after(
-        &self,
-        _id: rig_core::effect::EffectId,
-        _kind: &rig_core::effect::EffectKind,
-        _outcome: &Result<rig_core::effect::Answered, rig_core::error::ErrorReport>,
-    ) -> rig_core::serve::AfterServe {
-        rig_core::serve::AfterServe::Replace(Err(rig_core::error::ErrorReport::new(
-            ErrorKind::Cancelled,
-            CANCEL_STREAM_REASON,
-        )))
-    }
-}
-
-/// The host denies everything on the key.
-pub struct DenyAllLayer;
-
-impl rig_core::serve::Intercept for DenyAllLayer {
-    fn name(&self) -> String {
-        "DenyAllLayer".to_owned()
-    }
-    async fn before(
-        &self,
-        _id: rig_core::effect::EffectId,
-        _kind: &rig_core::effect::EffectKind,
-    ) -> rig_core::serve::BeforeServe {
-        rig_core::serve::BeforeServe::deny(HOST_DENY_REASON)
-    }
-}
-
-/// The world the suspending layers ask: answers as the program says, and
-/// signals `reached` when it holds an answer forever.
-pub type Asks = tokio::sync::mpsc::UnboundedSender<(
-    rig_core::effect::EffectId,
-    futures::channel::oneshot::Sender<rig_core::serve::BeforeServe>,
-)>;
-
-pub fn spawn_world(answer: Answer, reached: std::sync::Arc<tokio::sync::Notify>) -> Asks {
-    let (asks, mut asked): (Asks, _) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Some((_, decide)) = asked.recv().await {
-            match answer {
-                Answer::Approve => {
-                    let _ = decide.send(rig_core::serve::BeforeServe::Proceed);
-                }
-                Answer::Deny => {
-                    let _ = decide.send(rig_core::serve::BeforeServe::deny(WORLD_DENY_REASON));
-                }
-                Answer::Never => {
-                    reached.notify_one();
-                    held.push(decide);
-                }
-            }
-        }
-    });
-    asks
 }
 
 /// `handler` under the program's layers at `at`, outermost first as the
@@ -1340,336 +532,18 @@ pub fn layer_names(program: &Program, owner: &str) -> Vec<String> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Matrix Q: the nesting tool and the host's relay and never-answering
-// handlers. Program, not record: the producer's copies live in
-// `test-support/rig-test-support/src/goldens.rs`; both interpreters register these.
-
-pub const NESTING_TOOL_KEY: &str = "golden/tool:lookup#0";
-pub const RELAY_KEY: &str = "host/relay";
-pub const NEVER_KEY: &str = "host/never";
-pub const NESTED_PREAMBLE: &str = "Answer in one word.";
-
-/// The relay's effect: it takes a note on the host's behalf.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct RelayNote {
-    pub at: String,
-}
-
-impl rig_core::effect::CustomEffect for RelayNote {
-    const KIND: &'static str = "corpus:relay";
-    type Answer = NoteAck;
-}
-
-/// The never-answering effect.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct Hold;
-
-impl rig_core::effect::CustomEffect for Hold {
-    const KIND: &'static str = "corpus:hold";
-    type Answer = NoteAck;
-}
-
-pub fn relay_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<RelayNote>> {
-    rig_core::effect::Key::new_unchecked(HandlerKey::from(RELAY_KEY))
-}
-
-pub fn never_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Hold>> {
-    rig_core::effect::Key::new_unchecked(HandlerKey::from(NEVER_KEY))
-}
-
-/// The `lookup` tool's arguments: a question, or a leaf marker.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct LookupArgs {
-    #[serde(default)]
-    pub q: String,
-    #[serde(default)]
-    pub leaf: bool,
-}
-
-pub fn lookup_parameters() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "properties": {
-            "q": {"type": "string", "description": "The question to look up"},
-            "leaf": {"type": "boolean", "description": "Answer directly, without looking further"}
-        },
-        "required": ["q"]
-    })
-}
-
-/// A tool that dispatches from inside its own service, through the
-/// dispatcher its sink carries: every child names this call as its
-/// parent. Which child, and from where, is the program's `Nesting`.
-pub struct Lookup {
-    pub nesting: Nesting,
-    pub model_key: HandlerKey,
-}
-
-fn tool_text(text: String) -> rig_core::effect::Answered {
-    rig_core::effect::Answered::ToolResult {
-        result: rig_core::tool::ToolResult::success(ToolOutput::text(text)),
-    }
-}
-
-impl Lookup {
-    /// The child's answer as the tool's text, dispatched through
-    /// `dispatcher` (the sink's, parented by this call).
-    async fn nest(&self, handlers: Handlers, args: LookupArgs) -> String {
-        match self.nesting.child {
-            NestedChild::Completion => {
-                let model: ModelHandle = handlers.handle(&self.model_key).expect("the model");
-                let mut request = CompletionRequest::new(args.q.as_str()).preamble(NESTED_PREAMBLE);
-                if !self.nesting.no_temperature {
-                    request = request.temperature(0.0);
-                }
-                let response = model.call(request).await.expect("the nested completion");
-                response
-                    .choice
-                    .iter()
-                    .filter_map(|content| match content {
-                        AssistantContent::Text(text) => Some(text.text.trim().to_owned()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }
-            NestedChild::Note => {
-                let ack = handlers
-                    .bind(&note_key())
-                    .expect("the host serves notes")
-                    .dispatch(Note {
-                        at: "lookup".to_owned(),
-                    })
-                    .await
-                    .expect("acknowledged");
-                format!("noted:{}", ack.at)
-            }
-            NestedChild::Same => {
-                let handle: ToolHandle = handlers
-                    .handle(&HandlerKey::from(NESTING_TOOL_KEY))
-                    .expect("the tool's own key");
-                let call = handle.call("lookup", r#"{"q":"","leaf":true}"#, ToolContext::new());
-                match call.await {
-                    Ok(answer) => format!("served:{}", answer.result.output().render()),
-                    Err(report) => format!("refused:{:?}", report.kind),
-                }
-            }
-            NestedChild::Relay => {
-                let ack = handlers
-                    .bind(&relay_key())
-                    .expect("the host serves the relay")
-                    .dispatch(RelayNote {
-                        at: "lookup".to_owned(),
-                    })
-                    .await
-                    .expect("relayed");
-                format!("relayed:{}", ack.at)
-            }
-            NestedChild::Never => {
-                let held = handlers
-                    .bind(&never_key())
-                    .expect("the host holds")
-                    .dispatch(Hold);
-                match held.await {
-                    Ok(ack) => format!("answered:{}", ack.at),
-                    Err(report) => format!("failed:{:?}", report.kind),
-                }
-            }
-        }
-    }
-}
-
-impl rig_core::serve::Serve for Lookup {
-    fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
-        rig_core::effect::HandlerDescriptor {
-            key: HandlerKey::from(NESTING_TOOL_KEY),
-            family: rig_core::effect::FamilyDescriptor::Tool {
-                name: "lookup".to_owned(),
-                description: "Look a question up".to_owned(),
-                parameters: lookup_parameters(),
-                embedding: None,
-            },
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(
-        &self,
-        kind: rig_core::effect::EffectKind,
-        dispatch: rig_core::serve::Dispatch,
-    ) -> rig_core::serve::Reply {
-        let rig_core::effect::EffectKind::ToolCall { args, .. } = kind else {
-            return rig_core::serve::Reply::Outcome(Err(rig_core::error::ErrorReport::new(
-                rig_core::error::ErrorKind::Request,
-                "a tool call",
-            )));
-        };
-        let args: LookupArgs = serde_json::from_str(&args).unwrap_or_default();
-        if args.leaf {
-            return rig_core::serve::Reply::Outcome(Ok(tool_text("leaf".to_owned())));
-        }
-        if self.nesting.detached {
-            // Answered later, by a task holding the detached sink: the
-            // child is dispatched through the detached sink's dispatcher.
-            let dispatcher = Handlers::serving(&dispatch).expect("a scoped sink");
-            assert_eq!(dispatcher.parent(), Some(dispatch.id()));
-            let lookup = Lookup {
-                nesting: Nesting {
-                    detached: false,
-                    ..self.nesting
-                },
-                model_key: self.model_key.clone(),
-            };
-            let text = tokio::spawn(async move { lookup.nest(dispatcher, args).await });
-            let text = text.await.expect("the detached lookup answers");
-            return rig_core::serve::Reply::Outcome(Ok(tool_text(text)));
-        }
-        let dispatcher = Handlers::serving(&dispatch).expect("a scoped sink");
-        assert_eq!(dispatcher.parent(), Some(dispatch.id()));
-        let text = self.nest(dispatcher, args).await;
-        rig_core::serve::Reply::Outcome(Ok(tool_text(text)))
-    }
-}
-
-/// The host's relay: takes a note through its own sink's dispatcher and
-/// answers with the acknowledgement — the middle of a chain of three.
-pub struct Relay;
-
-impl rig_core::serve::Serve for Relay {
-    fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
-        rig_core::effect::HandlerDescriptor {
-            key: HandlerKey::from(RELAY_KEY),
-            family: rig_core::effect::FamilyDescriptor::Custom {
-                kind: <RelayNote as rig_core::effect::CustomEffect>::KIND.to_owned(),
-            },
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(
-        &self,
-        kind: rig_core::effect::EffectKind,
-        dispatch: rig_core::serve::Dispatch,
-    ) -> rig_core::serve::Reply {
-        let rig_core::effect::EffectKind::Custom { payload, .. } = kind else {
-            return rig_core::serve::Reply::Outcome(Err(rig_core::error::ErrorReport::new(
-                rig_core::error::ErrorKind::Request,
-                "a relay note",
-            )));
-        };
-        let note: RelayNote = serde_json::from_value(payload).expect("a relay note");
-        let handlers = Handlers::serving(&dispatch).expect("a scoped dispatch");
-        let ack = handlers
-            .bind(&note_key())
-            .expect("the host serves notes")
-            .dispatch(Note {
-                at: format!("relay<{}", note.at),
-            })
-            .await
-            .expect("acknowledged");
-        rig_core::serve::Reply::Outcome(Ok(rig_core::effect::Answered::Custom {
-            payload: serde_json::to_value(NoteAck {
-                accepted: ack.accepted,
-                at: ack.at,
-            })
-            .expect("an ack serializes"),
-        }))
-    }
-}
-
-/// The host's handler that never answers: it signals that it was reached
-/// and holds the dispatch until the consumer goes.
-pub struct Never {
-    pub reached: std::sync::Arc<tokio::sync::Notify>,
-}
-
-impl rig_core::serve::Serve for Never {
-    fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
-        rig_core::effect::HandlerDescriptor {
-            key: HandlerKey::from(NEVER_KEY),
-            family: rig_core::effect::FamilyDescriptor::Custom {
-                kind: <Hold as rig_core::effect::CustomEffect>::KIND.to_owned(),
-            },
-            layers: Vec::new(),
-        }
-    }
-
-    async fn serve(
-        &self,
-        _kind: rig_core::effect::EffectKind,
-        _dispatch: rig_core::serve::Dispatch,
-    ) -> rig_core::serve::Reply {
-        self.reached.notify_one();
-        std::future::pending().await
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Matrix K: stops on the delta wire.
-
-pub const STOP_ON_TOOL_ARGUMENTS_DELTA: &str = "stop on the tool's arguments delta";
-
-struct StopOnToolArgumentsDelta;
-
-impl AgentHook for StopOnToolArgumentsDelta {
-    async fn on_tool_call_delta(
-        &self,
-        _ctx: &HookContext,
-        event: ToolCallDelta<'_>,
-    ) -> ObservationAction {
-        if !event.delta.is_empty() {
-            ObservationAction::stop(STOP_ON_TOOL_ARGUMENTS_DELTA)
-        } else {
-            ObservationAction::continue_run()
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Matrix M: per-turn shaping.
-
-pub const SHAPING_CONTEXT_ID: &str = "shaping-context";
-pub const SHAPING_CONTEXT: &str =
-    "Definition of a glarb-glarb: an ancient farming tool from planet Jiro.";
-pub const LATE_ROUTE: &str = "late";
-
-fn shaping_document() -> Document {
-    Document {
-        id: SHAPING_CONTEXT_ID.to_owned(),
-        text: SHAPING_CONTEXT.to_owned(),
-        additional_props: Default::default(),
-    }
-}
-
-/// The patch one of the corpus's hooks makes on `turn`, as the hook makes it.
+/// The patch one of the corpus's hooks makes on `turn`, delegated to the
+/// producer's hook definitions in `rig_test_support::goldens`.
 pub fn hook_patch(hook: Hook, turn: usize) -> Option<RequestPatch> {
     match hook {
-        Hook::PatchToolChoiceRequiredFirst => {
-            (turn == 1).then(|| RequestPatch::new().tool_choice(ToolChoice::Required))
-        }
-        Hook::PatchToolChoiceNoneSecond => {
-            (turn == 2).then(|| RequestPatch::new().tool_choice(ToolChoice::None))
-        }
-        Hook::PatchExtraContext => Some(RequestPatch::new().context(shaping_document())),
-        Hook::PatchMaxTokensSecond => (turn == 2).then(|| RequestPatch::new().max_tokens(5)),
-        Hook::PatchThinkingSecond => (turn == 2).then(|| {
-            RequestPatch::new().temperature(1.0).additional_params(
-                serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } }),
-            )
-        }),
-        Hook::PatchPreambleSecond => {
-            (turn == 2).then(|| RequestPatch::new().preamble(PIRATE_PREAMBLE))
-        }
-        Hook::PatchActiveToolsNoneSecond => {
-            (turn == 2).then(|| RequestPatch::new().active_tools(Vec::<String>::new()))
-        }
-        Hook::PatchHistoryFirst => (turn == 1).then(|| {
-            RequestPatch::new().history(vec![
-                Message::user("My name is Ada."),
-                Message::assistant("Hello, Ada."),
-            ])
-        }),
+        Hook::PatchToolChoiceRequiredFirst => PatchToolChoiceRequiredFirst::patch(turn),
+        Hook::PatchToolChoiceNoneSecond => PatchToolChoiceNoneSecond::patch(turn),
+        Hook::PatchExtraContext => PatchExtraContext::patch(turn),
+        Hook::PatchMaxTokensSecond => PatchMaxTokensSecond::patch(turn),
+        Hook::PatchThinkingSecond => PatchThinkingSecond::patch(turn),
+        Hook::PatchPreambleSecond => PatchPreambleSecond::patch(turn),
+        Hook::PatchActiveToolsNoneSecond => PatchActiveToolsNoneSecond::patch(turn),
+        Hook::PatchHistoryFirst => PatchHistoryFirst::patch(turn),
         Hook::PreambleOverride => Some(RequestPatch::new().preamble(PIRATE_PREAMBLE)),
         Hook::RetryUnknownTool
         | Hook::ObserveEverything
@@ -1731,140 +605,9 @@ pub fn hook_patch_with_thinking(
     if hook == Hook::PatchThinkingSecond
         && let Some(params) = thinking_params
     {
-        return (turn == 2).then(|| RequestPatch::new().additional_params(params()));
+        return PatchThinkingSecondWith(params).patch(turn);
     }
     hook_patch(hook, turn)
-}
-
-macro_rules! patch_hook {
-    ($name:ident, $hook:expr) => {
-        struct $name;
-
-        impl AgentHook for $name {
-            async fn on_completion_call(
-                &self,
-                _ctx: &HookContext,
-                event: CompletionCallEvent<'_>,
-            ) -> CompletionCallAction {
-                match hook_patch($hook, event.turn) {
-                    Some(patch) => CompletionCallAction::patch(patch),
-                    None => CompletionCallAction::Continue,
-                }
-            }
-        }
-    };
-}
-
-patch_hook!(
-    PatchToolChoiceRequiredFirst,
-    Hook::PatchToolChoiceRequiredFirst
-);
-patch_hook!(PatchToolChoiceNoneSecond, Hook::PatchToolChoiceNoneSecond);
-patch_hook!(PatchExtraContext, Hook::PatchExtraContext);
-patch_hook!(PatchMaxTokensSecond, Hook::PatchMaxTokensSecond);
-struct PatchThinkingSecond(Option<fn() -> serde_json::Value>);
-
-impl AgentHook for PatchThinkingSecond {
-    async fn on_completion_call(
-        &self,
-        _ctx: &HookContext,
-        event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        match hook_patch_with_thinking(Hook::PatchThinkingSecond, event.turn, self.0) {
-            Some(patch) => CompletionCallAction::patch(patch),
-            None => CompletionCallAction::Continue,
-        }
-    }
-}
-patch_hook!(PatchPreambleSecond, Hook::PatchPreambleSecond);
-patch_hook!(PatchActiveToolsNoneSecond, Hook::PatchActiveToolsNoneSecond);
-patch_hook!(PatchHistoryFirst, Hook::PatchHistoryFirst);
-
-struct RouteOnFirstTurn;
-
-impl AgentHook for RouteOnFirstTurn {
-    fn on_model_select(
-        &self,
-        _ctx: &HookContext,
-        event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
-        if event.previous_model.is_none() {
-            ModelSelectionAction::select(ROUTE)
-        } else {
-            ModelSelectionAction::continue_run()
-        }
-    }
-}
-
-struct SelectLate;
-
-impl AgentHook for SelectLate {
-    fn on_model_select(
-        &self,
-        _ctx: &HookContext,
-        _event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
-        ModelSelectionAction::select(LATE_ROUTE)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Matrix O: a stateful hook, a host's reranker.
-
-pub fn stop_after_turn_reason(n: usize) -> String {
-    format!("stopped after turn {n}")
-}
-
-struct StopAfterTurnN(usize);
-
-impl AgentHook for StopAfterTurnN {
-    fn name(&self) -> Option<String> {
-        Some(format!("StopAfterTurn({})", self.0))
-    }
-
-    async fn on_model_turn_finished(
-        &self,
-        _ctx: &HookContext,
-        event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
-        if event.turn == self.0 {
-            ModelTurnAction::stop(stop_after_turn_reason(self.0))
-        } else {
-            ModelTurnAction::continue_run()
-        }
-    }
-}
-
-pub const RERANK_KEY: &str = "host/rerank";
-pub const RERANK_DOCUMENTS: [&str; 2] = ["the harbor label", "the orchard label"];
-
-pub fn rerank_key() -> rig_core::effect::Key<rig_core::effect::family::Rerank> {
-    rig_core::effect::Key::new_unchecked(HandlerKey::from(RERANK_KEY))
-}
-
-pub fn rerank_request(query: &str) -> rig_core::operation::RerankRequest {
-    rig_core::operation::RerankRequest {
-        query: query.to_owned(),
-        documents: RERANK_DOCUMENTS
-            .iter()
-            .map(|doc| (*doc).to_owned())
-            .collect(),
-    }
-}
-
-struct RerankDocs;
-
-impl AgentHook for RerankDocs {
-    async fn on_run_start(&self, ctx: &HookContext, event: RunStart<'_>) -> RunStartAction {
-        let host = ctx.bind(&rerank_key()).expect("the host serves reranking");
-        let query = event.prompt.rag_text().expect("a text prompt");
-        let ranked = host
-            .dispatch(rerank_request(&query))
-            .await
-            .expect("the host reranks");
-        assert_eq!(ranked.results.len(), 2, "{ranked:?}");
-        RunStartAction::continue_run()
-    }
 }
 
 fn add_hooks(
@@ -1895,7 +638,7 @@ fn add_hooks(
             Hook::StopOnTextDelta => builder.add_hook(StopOnTextDelta),
             Hook::StopOnToolCallDelta => builder.add_hook(StopOnToolCallDelta),
             Hook::StopOnReasoningDelta => builder.add_hook(StopOnReasoningDelta),
-            Hook::RecordSettled => builder.add_hook(RecordSettled),
+            Hook::RecordSettled => builder.add_hook(RecordSettled::default()),
             Hook::RepairToAdd => builder.add_hook(RepairToAdd),
             Hook::SkipUnknown => builder.add_hook(SkipUnknown),
             Hook::NoteAtStart => builder.add_hook(NoteAtStart),
@@ -1910,7 +653,10 @@ fn add_hooks(
             Hook::PatchToolChoiceNoneSecond => builder.add_hook(PatchToolChoiceNoneSecond),
             Hook::PatchExtraContext => builder.add_hook(PatchExtraContext),
             Hook::PatchMaxTokensSecond => builder.add_hook(PatchMaxTokensSecond),
-            Hook::PatchThinkingSecond => builder.add_hook(PatchThinkingSecond(thinking_params)),
+            Hook::PatchThinkingSecond => match thinking_params {
+                Some(params) => builder.add_hook(PatchThinkingSecondWith(params)),
+                None => builder.add_hook(PatchThinkingSecond),
+            },
             Hook::PatchPreambleSecond => builder.add_hook(PatchPreambleSecond),
             Hook::PatchActiveToolsNoneSecond => builder.add_hook(PatchActiveToolsNoneSecond),
             Hook::PatchHistoryFirst => builder.add_hook(PatchHistoryFirst),
@@ -1925,7 +671,6 @@ fn add_hooks(
     }
     builder
 }
-
 // ---------------------------------------------------------------------------
 // Goldens and the oracle.
 
@@ -3114,7 +1859,13 @@ async fn hand_drive(program: &Program, resume: Resume) {
         let report = within(host.dispatch(Unserializable))
             .await
             .expect_err("no wire form, no dispatch");
-        assert_unserializable(&report);
+        assert_eq!(report.kind, ErrorKind::Request, "{report:?}");
+        assert!(
+            report.message.contains("did not serialize")
+                && report.message.contains("refuses to serialize"),
+            "{}",
+            report.message
+        );
     }
     if program.hooks.contains(&Hook::NoteDeniedAtStart) {
         // The host's layer denies the note: the hook sees `Denied`.

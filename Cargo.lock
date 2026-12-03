@@ -14031,6 +14031,7 @@ dependencies = [
  "rig-agent",
  "rig-cassette",
  "rig-core",
+ "rig-test-support",
  "serde",
  "serde_json",
  "tokio",

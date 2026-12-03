@@ -15,6 +15,7 @@ workspace = true
 rig-core = { path = "../../../rig-core", features = ["test-utils"] }
 rig-agent = { path = "../../../rig-agent" }
 rig-cassette = { path = "../..", default-features = false, features = ["agent"] }
+rig-test-support = { path = "../../../../test-support/rig-test-support", default-features = false }
 futures.workspace = true
 proptest = "1"
 serde = { workspace = true, features = ["derive"] }

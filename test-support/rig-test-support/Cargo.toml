@@ -11,23 +11,44 @@ workspace = true
 [lib]
 doctest = false
 
+[features]
+default = ["full"]
+full = [
+    "rig-agent/test-utils",
+    "rig-cassette/bedrock",
+    "dep:rig-reqwest",
+    "dep:anyhow",
+    "dep:http",
+    "dep:proc-macro2",
+    "dep:quote",
+    "dep:schemars",
+    "serde_json/float_roundtrip",
+    "serde_json/preserve_order",
+    "dep:syn",
+    "dep:thiserror",
+    "dep:base64",
+    "dep:bytes",
+    "dep:serde_yaml",
+    "dep:reqwest",
+]
+
 [dependencies]
 rig-core = { path = "../../crates/rig-core", default-features = false, features = ["test-utils"] }
-rig-agent = { path = "../../crates/rig-agent", default-features = false, features = ["test-utils"] }
-rig-reqwest = { path = "../../crates/rig-reqwest", default-features = false }
-rig-cassette = { path = "../../crates/rig-cassette", features = ["agent", "bedrock"] }
-anyhow.workspace = true
+rig-agent = { path = "../../crates/rig-agent", default-features = false }
+rig-reqwest = { path = "../../crates/rig-reqwest", default-features = false, optional = true }
+rig-cassette = { path = "../../crates/rig-cassette", default-features = false, features = ["agent"] }
+anyhow = { workspace = true, optional = true }
 futures.workspace = true
-http.workspace = true
-proc-macro2.workspace = true
-quote.workspace = true
-schemars.workspace = true
+http = { workspace = true, optional = true }
+proc-macro2 = { workspace = true, optional = true }
+quote = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["float_roundtrip", "preserve_order"] }
-syn = { workspace = true, features = ["full", "visit"] }
+serde_json.workspace = true
+syn = { workspace = true, features = ["full", "visit"], optional = true }
 tokio = { workspace = true, features = ["full"] }
-thiserror.workspace = true
-base64.workspace = true
-bytes.workspace = true
-serde_yaml.workspace = true
-reqwest = { workspace = true, features = ["json", "stream"] }
+thiserror = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+serde_yaml = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["json", "stream"], optional = true }
