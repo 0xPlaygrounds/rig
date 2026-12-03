@@ -490,9 +490,12 @@ every other cell unsupported [unverified].
 Messages): the gateway policy below. OpenCode Go still sends `cache_key` as
 the `x-opencode-session` header.
 **A gateway rig does not ship** (`Dialect::gateway(..)`, and a Messages-format
-`compatible(..)` dialect): every cell but `cache_key` unsupported, with the
-reason that no mapping is known for it; `cache_key` is left out of the body.
-Its fields go through `additional_params`.
+`compatible(..)` dialect) gets the default gateway policy: every cell but
+`cache_key` unsupported, with the reason that no mapping is known for it, and
+`cache_key` omitted from the request body (a configured session header can
+still carry it). Such a dialect may install its own policy with
+`with_option_policy`; with the default, raw keys go through
+`additional_params`.
 
 ### 2.3 OpenAI Responses and its dialects
 
