@@ -168,3 +168,63 @@ fn datastore_wraps_backend_errors() {
     assert!(matches!(err, VectorStoreError::DatastoreError(_)));
     assert_eq!(err.to_string(), "Datastore error: db down");
 }
+
+#[test]
+fn search_vector_store_parameters_accepts_filter_and_keeps_samples_default() {
+    use crate::message::{ToolCall, ToolFunction, ToolName};
+    use crate::tool::feedback::arguments_refusal;
+
+    let index = TestIndex {
+        queries: Arc::new(Mutex::new(Vec::new())),
+    };
+    let schema = index.parameters();
+    let samples_default = schema
+        .get("properties")
+        .and_then(|props| props.get("samples"))
+        .and_then(|samples| samples.get("default"));
+    assert_eq!(samples_default, Some(&json!(5)));
+
+    let name = ToolName::new(<TestIndex as Tool>::NAME);
+    assert!(name.is_ok(), "search_vector_store is a valid tool name");
+    let Ok(name) = name else {
+        return;
+    };
+    let filtered = ToolCall::from_wire(
+        "call-1",
+        ToolFunction::new(
+            name.clone(),
+            json!({
+                "query": "answer",
+                "samples": 1,
+                "filter": { "eq": ["tag", "example"] }
+            }),
+        ),
+    );
+    assert_eq!(arguments_refusal(&schema, &filtered), None);
+
+    let string_filtered = ToolCall::from_wire(
+        "call-2",
+        ToolFunction::new(
+            name.clone(),
+            json!({
+                "query": "answer",
+                "samples": 1,
+                "filter": "tag = 'example'"
+            }),
+        ),
+    );
+    assert_eq!(arguments_refusal(&schema, &string_filtered), None);
+
+    let unknown = ToolCall::from_wire(
+        "call-3",
+        ToolFunction::new(
+            name,
+            json!({
+                "query": "answer",
+                "samples": 1,
+                "bogus": true
+            }),
+        ),
+    );
+    assert!(arguments_refusal(&schema, &unknown).is_some());
+}

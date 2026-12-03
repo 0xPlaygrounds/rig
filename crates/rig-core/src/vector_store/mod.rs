@@ -222,6 +222,9 @@ where
                 "threshold": {
                     "type": "number",
                     "description": "Similarity search threshold. If present, any result with a distance less than this may be omitted from the final result."
+                },
+                "filter": {
+                    "description": "Optional filter expression to narrow results by metadata."
                 }
             },
             "required": ["query", "samples"]

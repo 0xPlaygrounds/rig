@@ -5607,3 +5607,83 @@ fn a_reply_a_plugin_puts_in_place_writes_the_events_a_handlers_whole_reply_does(
         .filter(|event| matches!(event, StreamEvent::End { .. }));
     assert_eq!(ends.count(), 3, "{from_handler:?}");
 }
+
+struct FilteredIndex;
+
+impl rig_core::vector_store::VectorStoreIndex for FilteredIndex {
+    type Filter = rig_core::vector_store::request::Filter<serde_json::Value>;
+
+    async fn top_n<T: serde::de::DeserializeOwned + rig_core::wasm_compat::WasmCompatSend>(
+        &self,
+        req: rig_core::vector_store::VectorSearchRequest<Self::Filter>,
+    ) -> Result<
+        Vec<rig_core::vector_store::VectorSearchResult<T>>,
+        rig_core::vector_store::VectorStoreError,
+    > {
+        let doc = serde_json::json!({ "tag": "example", "answer": 42 });
+        if req.filter().is_some_and(|filter| !filter.satisfies(&doc)) {
+            return Ok(Vec::new());
+        }
+        let document = serde_json::from_value(doc)?;
+        Ok(vec![rig_core::vector_store::VectorSearchResult {
+            score: 0.9,
+            id: "doc-1".to_owned(),
+            document,
+        }])
+    }
+
+    async fn top_n_ids(
+        &self,
+        _req: rig_core::vector_store::VectorSearchRequest<Self::Filter>,
+    ) -> Result<
+        Vec<rig_core::vector_store::VectorSearchIdResult>,
+        rig_core::vector_store::VectorStoreError,
+    > {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_vector_store_tool_accepts_a_filter_in_rig_ecs() {
+    let mut app = app();
+    app.add_tool(FilteredIndex);
+    let world = app.world_mut();
+    let agent = world
+        .query_filtered::<Entity, With<Agent>>()
+        .iter(world)
+        .next()
+        .unwrap_or(Entity::PLACEHOLDER);
+    let name = ToolName::new("search_vector_store");
+    assert!(name.is_ok(), "search_vector_store is a valid tool name");
+    let Ok(name) = name else {
+        return;
+    };
+    let call = ToolCall::from_wire(
+        "search-1",
+        ToolFunction::new(
+            name,
+            serde_json::json!({
+                "query": "answer",
+                "samples": 1,
+                "filter": { "eq": ["tag", "example"] }
+            }),
+        ),
+    );
+    let entity = world.spawn((ToolRequest { call }, ForAgent(agent))).id();
+    let done = |world: &mut World| world.get::<Settled>(entity).is_some();
+    assert!(run_until(&mut app, done), "{:?}", notices(&app));
+    let outcome = app.world().get::<Outcome>(entity).map(|outcome| &outcome.0);
+    assert!(
+        matches!(
+            outcome,
+            Some(Ok(rig_core::effect::Answered::ToolResult { result }))
+                if result.output().as_json()
+                    == Some(&serde_json::json!([{
+                        "score": 0.9,
+                        "id": "doc-1",
+                        "document": { "tag": "example", "answer": 42 }
+                    }]))
+        ),
+        "expected filtered search_vector_store call to succeed, got {outcome:?}"
+    );
+}
