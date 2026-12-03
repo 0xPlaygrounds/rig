@@ -31,8 +31,8 @@ use crate::providers::internal::{
     with_query_pairs,
 };
 use crate::wire::{
-    Body, Call, Decoder, Descriptor, Encoded, Flow, Framing, Free, Mode, Operation, Out, Wire,
-    WireEvent, WireFrame,
+    Body, Call, Decoder, Descriptor, Encoded, Framing, Free, Mode, Operation, Out, Wire, WireEvent,
+    WireFrame,
 };
 
 /// The `cachedContents` collection path.
@@ -453,7 +453,6 @@ impl Wire for CachedContents {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = CachedContentReply;
-    type Decoder<'id> = CachedContentsDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -494,7 +493,11 @@ impl Wire for CachedContents {
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         CachedContentsDecoder
     }
 }
@@ -502,7 +505,7 @@ impl Wire for CachedContents {
 /// Decodes one `cachedContents` reply.
 pub struct CachedContentsDecoder;
 
-impl<'id> Decoder<'id, ContextCache> for CachedContentsDecoder {
+impl Decoder<ContextCache> for CachedContentsDecoder {
     type Event = CachedContentReply;
 
     /// Classify a page, empty acknowledgement, or resource.
@@ -514,18 +517,20 @@ impl<'id> Decoder<'id, ContextCache> for CachedContentsDecoder {
         })
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         reply: Self::Event,
         out: Out<'id, ContextCache>,
-    ) -> Result<Flow, ProviderError> {
-        Ok(out.end(reply))
+    ) -> Result<(), ProviderError> {
+        out.end(reply);
+        Ok(())
     }
 
     /// A reply with no body at all is an acknowledgement: the status
     /// already answered.
-    fn eof(&mut self, out: Out<'id, ContextCache>) -> Result<Flow, ProviderError> {
-        Ok(out.end(CachedContentReply::Acknowledged))
+    fn eof<'id>(&mut self, out: Out<'id, ContextCache>) -> Result<(), ProviderError> {
+        out.end(CachedContentReply::Acknowledged);
+        Ok(())
     }
 }
 

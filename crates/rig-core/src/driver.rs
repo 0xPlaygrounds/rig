@@ -32,8 +32,8 @@ use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::document::Reassemble;
 use crate::wire::{
-    Call, Capabilities, Decoder, Descriptor, Flow, Mode, Operation, Out, Request, Response, Shared,
-    Wire, WireEvent,
+    Call, Capabilities, Decoder, Descriptor, Mode, Operation, Out, Request, Response, Shared, Wire,
+    WireEvent,
 };
 
 mod dyn_model;
@@ -524,31 +524,31 @@ fn read<W: Wire>(
                     next
                 }
                 Err(stalled) => {
-                    record(reply, reassembler.map(|document| document.finish()));
+                    record(&mut lock(reply), reassembler.map(|document| document.finish()));
                     fail(reply, stalled);
                     return;
                 }
             };
-            let flow = match next {
-                Some(Ok(frame)) => step(&mut decoder, reassembler.as_mut(), reply, frame),
+            let stepped = match next {
+                Some(Ok(frame)) => step(&mut decoder, reassembler.as_mut(), &mut lock(reply), frame),
                 Some(Err(error)) => {
-                    record(reply, reassembler.map(|document| document.finish()));
+                    record(&mut lock(reply), reassembler.map(|document| document.finish()));
                     fail(reply, error);
                     return;
                 }
-                None => eof(&mut decoder, reply),
+                None => eof(&mut decoder, &mut lock(reply)),
             };
-            match flow {
-                Ok(Flow::More) => yield (),
-                Ok(Flow::Ended(_)) => break,
+            match stepped {
+                Ok(()) if lock(reply).ended() => break,
+                Ok(()) => yield (),
                 Err(error) => {
-                    record(reply, reassembler.map(|document| document.finish()));
+                    record(&mut lock(reply), reassembler.map(|document| document.finish()));
                     fail(reply, enrich(error));
                     return;
                 }
             }
         }
-        record(reply, reassembler.map(|document| document.finish()));
+        record(&mut lock(reply), reassembler.map(|document| document.finish()));
         {
             let state = lock(reply);
             if let Some(document) = state.raw.as_ref().or(state.document.as_ref()) {
@@ -618,16 +618,17 @@ pub(crate) fn triage<E>(event: WireEvent<E>) -> Result<Item<E>, ProviderError> {
 }
 
 /// Classify one frame and decode it into `reply`, handing a known event to
-/// `reassembler` first.
-pub(crate) fn step<'id, Op, F, D, R>(
+/// `reassembler` first. Whether the step ended the reply is the reply's own
+/// state ([`Shared::ended`]), read after an error is ruled out.
+pub(crate) fn step<Op, F, D, R>(
     decoder: &mut D,
     reassembler: Option<&mut R>,
-    reply: &'id Mutex<Shared<Op>>,
+    reply: &mut Shared<Op>,
     frame: F,
-) -> Result<Flow, ProviderError>
+) -> Result<(), ProviderError>
 where
     Op: Operation,
-    D: Decoder<'id, Op, F>,
+    D: Decoder<Op, F>,
     R: Reassemble<D::Event>,
 {
     match triage(decoder.classify(frame))? {
@@ -639,45 +640,47 @@ where
         }
         Item::Unknown(value) => {
             Out::new(reply).unknown(value);
-            Ok(Flow::More)
+            Ok(())
         }
     }
 }
 
 /// The frames ran out: a decoder that saw the provider's end ends the reply
 /// here; otherwise it is [`ProviderError::Truncated`].
-fn eof<'id, Op, F, D>(decoder: &mut D, reply: &'id Mutex<Shared<Op>>) -> Result<Flow, ProviderError>
+fn eof<Op, F, D>(decoder: &mut D, reply: &mut Shared<Op>) -> Result<(), ProviderError>
 where
     Op: Operation,
-    D: Decoder<'id, Op, F>,
+    D: Decoder<Op, F>,
 {
-    match decoder.eof(Out::new(reply)) {
-        Ok(Flow::More) => Err(ProviderError::Truncated),
-        step => step,
+    decoder.eof(Out::new(reply))?;
+    match reply.ended() {
+        true => Ok(()),
+        false => Err(ProviderError::Truncated),
     }
 }
 
 /// Feed frames already in hand through `reassembler` and `decoder` into
 /// `reply`, as [`read`] does: the reply ends at the provider's end, or the
 /// decoder decides at EOF, and what the reassembler rebuilt is recorded.
-pub(crate) fn feed<'id, Op, F, D, R>(
+pub(crate) fn feed<Op, F, D, R>(
     decoder: &mut D,
     mut reassembler: Option<R>,
-    reply: &'id Mutex<Shared<Op>>,
+    reply: &mut Shared<Op>,
     frames: impl IntoIterator<Item = F>,
 ) -> Result<(), ProviderError>
 where
     Op: Operation,
-    D: Decoder<'id, Op, F>,
+    D: Decoder<Op, F>,
     R: Reassemble<D::Event>,
 {
     let feed_frames = || {
         for frame in frames {
-            if let Flow::Ended(_) = step(decoder, reassembler.as_mut(), reply, frame)? {
+            step(decoder, reassembler.as_mut(), reply, frame)?;
+            if reply.ended() {
                 return Ok(());
             }
         }
-        eof(decoder, reply).map(drop)
+        eof(decoder, reply)
     };
     let fed = feed_frames();
     record(reply, reassembler.map(|document| document.finish()));
@@ -686,12 +689,9 @@ where
 
 /// Record `document`, what a reassembler rebuilt, as the reply's `raw`. A
 /// `Null` document records nothing.
-pub(crate) fn record<Op: Operation>(
-    reply: &Mutex<Shared<Op>>,
-    document: Option<serde_json::Value>,
-) {
+pub(crate) fn record<Op: Operation>(reply: &mut Shared<Op>, document: Option<serde_json::Value>) {
     if let Some(document) = document.filter(|document| !document.is_null()) {
-        lock(reply).raw = Some(document);
+        reply.raw = Some(document);
     }
 }
 
@@ -699,13 +699,10 @@ pub(crate) fn record<Op: Operation>(
 /// error that ended it. `reply.raw` stands unless it is null, when the
 /// decoder's record does.
 pub(crate) fn settle<Op: Operation>(
-    shared: Mutex<Shared<Op>>,
+    mut shared: Shared<Op>,
     fed: Result<(), ProviderError>,
     reply: crate::wire::Reply,
 ) -> Decoded<Op> {
-    let mut shared = shared
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(error) = fed {
         shared.items.push_back(Err(error));
     }
@@ -748,11 +745,11 @@ pub(crate) fn decode_reply<W: Wire>(
 ) -> Result<Response<W>, ProviderError> {
     let describe = wire.describe();
     let fold = <W::Op as Operation>::fold(request, &mut Call::new(&describe, mode));
-    let shared = Mutex::new(Shared::new(fold));
+    let mut shared = Shared::new(fold);
     let fed = feed(
         &mut wire.decoder(),
         Some(wire.reassembler()),
-        &shared,
+        &mut shared,
         frames,
     );
     let reply = crate::wire::Reply {
@@ -777,13 +774,11 @@ where
     use crate::streaming::Relayed;
 
     let provider = wire.describe().name.to_owned();
-    let shared = Mutex::new(Shared::new(crate::operation::ReplyFold::relayed(
-        provider.clone(),
-    )));
+    let mut shared = Shared::new(crate::operation::ReplyFold::relayed(provider.clone()));
     let fed = feed(
         &mut wire.decoder(),
         Some(wire.reassembler()),
-        &shared,
+        &mut shared,
         frames,
     );
     let decoded = settle(
@@ -854,15 +849,15 @@ macro_rules! decode_events {
             |reply| {
                 let mut decoder = $decoder;
                 for event in $events {
-                    if let $crate::wire::Flow::Ended(_) =
-                        $crate::wire::Decoder::decode(&mut decoder, event, reply.out())?
-                    {
+                    $crate::wire::Decoder::decode(&mut decoder, event, reply.out())?;
+                    if reply.ended() {
                         return Ok(());
                     }
                 }
-                match $crate::wire::Decoder::eof(&mut decoder, reply.out())? {
-                    $crate::wire::Flow::Ended(_) => Ok(()),
-                    $crate::wire::Flow::More => Err($crate::error::ProviderError::Truncated),
+                $crate::wire::Decoder::eof(&mut decoder, reply.out())?;
+                match reply.ended() {
+                    true => Ok(()),
+                    false => Err($crate::error::ProviderError::Truncated),
                 }
             },
         )
@@ -905,25 +900,21 @@ macro_rules! feed_frames {
 #[cfg(test)]
 pub(crate) use feed_frames;
 
-/// One reply's writer, for a test that drives a decoder by hand.
 #[cfg(test)]
-pub(crate) struct Replying<'id, Op: Operation>(&'id Mutex<Shared<Op>>);
-
-#[cfg(test)]
-impl<'id, Op: Operation> Replying<'id, Op> {
-    /// A writer for the next event.
-    pub(crate) fn out(&self) -> Out<'id, Op> {
-        Out::new(self.0)
+impl<Op: Operation> Shared<Op> {
+    /// A writer for the next event, for a test that drives a decoder by hand.
+    pub(crate) fn out(&mut self) -> Out<'_, Op> {
+        Out::new(self)
     }
 
     /// Feed frames through `reassembler` and `decoder`, as the driver does.
-    pub(crate) fn feed<F, D: Decoder<'id, Op, F>, R: Reassemble<D::Event>>(
-        &self,
+    pub(crate) fn feed<F, D: Decoder<Op, F>, R: Reassemble<D::Event>>(
+        &mut self,
         decoder: &mut D,
         reassembler: Option<R>,
         frames: impl IntoIterator<Item = F>,
     ) -> Result<(), ProviderError> {
-        feed(decoder, reassembler, self.0, frames)
+        feed(decoder, reassembler, self, frames)
     }
 }
 
@@ -934,10 +925,10 @@ impl<'id, Op: Operation> Replying<'id, Op> {
 pub(crate) fn decode_with<Op: Operation>(
     fold: Op::Fold,
     provider: &str,
-    run: impl for<'id> FnOnce(Replying<'id, Op>) -> Result<(), ProviderError>,
+    run: impl FnOnce(&mut Shared<Op>) -> Result<(), ProviderError>,
 ) -> Decoded<Op> {
-    let shared = Mutex::new(Shared::new(fold));
-    let fed = run(Replying(&shared));
+    let mut shared = Shared::new(fold);
+    let fed = run(&mut shared);
     settle(
         shared,
         fed,

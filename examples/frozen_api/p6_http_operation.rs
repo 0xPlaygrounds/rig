@@ -71,7 +71,6 @@ impl Wire for Jev {
     type Frame = WireFrame;
     type Event = (EvalResponse, serde_json::Value);
     // One JSON document in, the reply's end out, the document kept as `raw`.
-    type Decoder<'id> = Json;
     type Reassembler = rig::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -91,7 +90,11 @@ impl Wire for Jev {
             .with_request_id_header(Some("x-typesafe-request-id")))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl rig::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + rig::wasm_compat::WasmCompatSend
+    + 'static {
         Json
     }
 }

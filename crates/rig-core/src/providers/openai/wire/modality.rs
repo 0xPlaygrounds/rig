@@ -6,7 +6,6 @@
 //! let wire = OpenAI::new("key").embedding(TEXT_EMBEDDING_3_SMALL, None);
 //! ```
 
-use crate::wire::Flow;
 use serde::{Deserialize, Serialize};
 
 use crate::embeddings;
@@ -525,18 +524,18 @@ pub struct EmbeddingsDecoder {
     model: String,
 }
 
-impl<'id> Decoder<'id, Embedding> for EmbeddingsDecoder {
+impl Decoder<Embedding> for EmbeddingsDecoder {
     type Event = CompatibleEmbeddingResponse;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
         classify_untyped_line(frame.as_str().as_bytes())
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         event: Self::Event,
         out: Out<'id, Embedding>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         if event.usage.is_none() && self.requires_usage {
             return Err(ProviderError::Response(format!(
                 "{} embedding response omitted required usage",
@@ -550,11 +549,12 @@ impl<'id> Decoder<'id, Embedding> for EmbeddingsDecoder {
         } else {
             event.model
         };
-        Ok(out.end(embeddings::EmbeddingResponse {
+        out.end(embeddings::EmbeddingResponse {
             model: Some(model),
             usage,
             ..embeddings::EmbeddingResponse::from_vectors(vectors)
-        }))
+        });
+        Ok(())
     }
 }
 
@@ -563,7 +563,6 @@ impl Wire for Embeddings {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = CompatibleEmbeddingResponse;
-    type Decoder<'id> = EmbeddingsDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     /// Only an explicit nonzero declaration permits reply-width mismatch checks.
@@ -604,7 +603,11 @@ impl Wire for Embeddings {
         )
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         EmbeddingsDecoder {
             requires_usage: self.provider.dialect.quirks.embedding.requires_usage,
             provider: self.provider.dialect.name,
@@ -754,7 +757,6 @@ impl Wire for Transcriptions {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = crate::providers::openai::transcription::TranscriptionResponse;
-    type Decoder<'id> = DocumentDecoder<Transcription, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -781,8 +783,12 @@ impl Wire for Transcriptions {
         encoded(&self.provider, builder, body)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        DocumentDecoder::<Self::Op, Self::Event>::new(
             |body| classify_untyped_line(body.as_bytes()),
             |event| event.normalize(),
         )
@@ -887,7 +893,7 @@ pub enum ImagesEvent {
     MiniMax(Vec<u8>),
 }
 
-impl<'id> Decoder<'id, crate::operation::ImageGeneration> for ImagesDecoder {
+impl Decoder<crate::operation::ImageGeneration> for ImagesDecoder {
     type Event = ImagesEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
@@ -901,11 +907,11 @@ impl<'id> Decoder<'id, crate::operation::ImageGeneration> for ImagesDecoder {
         }
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         event: Self::Event,
         out: Out<'id, crate::operation::ImageGeneration>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         use crate::image_generation::ImageGenerationResponse;
         use base64::Engine;
 
@@ -913,13 +919,15 @@ impl<'id> Decoder<'id, crate::operation::ImageGeneration> for ImagesDecoder {
             // The image is already the payload, and the reply is not a
             // document, so `raw` stays null rather than restating the bytes.
             ImagesEvent::Raw(image) => {
-                return Ok(out.end(ImageGenerationResponse::new(image)));
+                out.end(ImageGenerationResponse::new(image));
+                return Ok(());
             }
             ImagesEvent::MiniMax(body) => {
                 let reply = crate::providers::minimax::decode_reply::<
                     crate::providers::minimax::image_generation::ImageGenerationReply,
                 >(&body)?;
-                return Ok(out.end(reply.into_response()?));
+                out.end(reply.into_response()?);
+                return Ok(());
             }
             ImagesEvent::Json(reply) => reply,
         };
@@ -929,7 +937,8 @@ impl<'id> Decoder<'id, crate::operation::ImageGeneration> for ImagesDecoder {
         let image = base64::prelude::BASE64_STANDARD
             .decode(encoded)
             .map_err(|error| ProviderError::Response(error.to_string()))?;
-        Ok(out.end(ImageGenerationResponse::new(image)))
+        out.end(ImageGenerationResponse::new(image));
+        Ok(())
     }
 }
 
@@ -938,7 +947,6 @@ impl Wire for Images {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ImagesEvent;
-    type Decoder<'id> = ImagesDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -1014,7 +1022,11 @@ impl Wire for Images {
         json_post_to(&self.provider, uri, &body)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         ImagesDecoder {
             body: self.provider.dialect.quirks.image_body,
         }
@@ -1055,7 +1067,7 @@ pub struct SpeechReply {
     pub audio: String,
 }
 
-impl<'id> Decoder<'id, crate::operation::AudioGeneration> for SpeechDecoder {
+impl Decoder<crate::operation::AudioGeneration> for SpeechDecoder {
     type Event = Vec<u8>;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
@@ -1063,11 +1075,11 @@ impl<'id> Decoder<'id, crate::operation::AudioGeneration> for SpeechDecoder {
         WireEvent::Known(frame.into_bytes())
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         event: Self::Event,
         out: Out<'id, crate::operation::AudioGeneration>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         use base64::Engine;
 
         let audio = match self.body {
@@ -1077,7 +1089,8 @@ impl<'id> Decoder<'id, crate::operation::AudioGeneration> for SpeechDecoder {
                 let reply = crate::providers::minimax::decode_reply::<
                     crate::providers::minimax::audio_generation::SpeechReply,
                 >(&event)?;
-                return Ok(out.end(reply.into_response()?));
+                out.end(reply.into_response()?);
+                return Ok(());
             }
             // Hyperbolic wraps it, base64-encoded, in a JSON envelope.
             SpeechBody::Hyperbolic => {
@@ -1088,7 +1101,8 @@ impl<'id> Decoder<'id, crate::operation::AudioGeneration> for SpeechDecoder {
                     .map_err(|error| ProviderError::Response(error.to_string()))?
             }
         };
-        Ok(out.end(crate::audio_generation::AudioGenerationResponse::new(audio)))
+        out.end(crate::audio_generation::AudioGenerationResponse::new(audio));
+        Ok(())
     }
 }
 
@@ -1097,7 +1111,6 @@ impl Wire for Speech {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = Vec<u8>;
-    type Decoder<'id> = SpeechDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -1171,7 +1184,11 @@ impl Wire for Speech {
         json_post_to(&self.provider, uri, &body)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         SpeechDecoder {
             body: self.provider.dialect.quirks.speech_body,
         }
@@ -1261,7 +1278,7 @@ pub struct ModelsReply {
 /// the `{ "data": [...] }` envelope when the dialect has none.
 pub struct ModelsDecoder(Option<super::ModelCatalogue>);
 
-impl<'id> Decoder<'id, ModelListing> for ModelsDecoder {
+impl Decoder<ModelListing> for ModelsDecoder {
     type Event = ModelList;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
@@ -1274,12 +1291,13 @@ impl<'id> Decoder<'id, ModelListing> for ModelsDecoder {
         }
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         models: Self::Event,
         out: Out<'id, ModelListing>,
-    ) -> Result<Flow, ProviderError> {
-        Ok(out.end(models))
+    ) -> Result<(), ProviderError> {
+        out.end(models);
+        Ok(())
     }
 }
 
@@ -1288,7 +1306,6 @@ impl Wire for Models {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ModelList;
-    type Decoder<'id> = ModelsDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -1300,7 +1317,11 @@ impl Wire for Models {
         get(&self.provider, self.provider.dialect.quirks.models_path)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         ModelsDecoder(
             self.provider
                 .dialect
@@ -1384,7 +1405,6 @@ impl Wire for Rerank {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = RerankReply;
-    type Decoder<'id> = DocumentDecoder<RerankOp, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -1428,8 +1448,12 @@ impl Wire for Rerank {
         )
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        DocumentDecoder::<Self::Op, Self::Event>::new(
             |body| classify_untyped_line(body.as_bytes()),
             |event| {
                 let usage = event
@@ -1480,7 +1504,6 @@ impl Wire for Verify {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ();
-    type Decoder<'id> = VerifyDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -1498,7 +1521,11 @@ impl Wire for Verify {
         get(&self.provider, path)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         VerifyDecoder
     }
 }

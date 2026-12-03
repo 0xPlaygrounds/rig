@@ -74,7 +74,7 @@ fn events_after_each(model: &str, records: &[Value]) -> Vec<Vec<StreamEvent>> {
         &CompletionRequest::new("hi"),
         &mut Call::new(&describe, Mode::Streaming),
     );
-    let shared = std::sync::Mutex::new(Shared::new(fold));
+    let mut shared = Shared::new(fold);
     let mut decoder = wire.decoder();
     let mut seen = Vec::new();
     let mut taken = Vec::new();
@@ -82,12 +82,10 @@ fn events_after_each(model: &str, records: &[Value]) -> Vec<Vec<StreamEvent>> {
         crate::driver::step(
             &mut decoder,
             None::<&mut crate::wire::document::Unreassembled>,
-            &shared,
+            &mut shared,
             frame,
         )
-        .map(drop)
         .expect("the record decodes");
-        let mut shared = shared.lock().expect("the reply is not poisoned");
         while let Some(item) = shared.take() {
             if let Ok(Item::Event(event)) = item {
                 taken.push(event);

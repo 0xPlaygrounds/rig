@@ -267,8 +267,8 @@ fn websocket_frame_to_text_maps_control_frames() {
 #[test]
 fn a_turn_records_the_response_its_events_rebuild() {
     let wire = test_wire("wss://api.openai.com/v1");
-    let reply = std::sync::Mutex::new(Shared::new(ReplyFold::relayed("openai")));
-    let mut decoder = wire.decoder();
+    let mut reply = Shared::new(ReplyFold::relayed("openai"));
+    let mut decoder = ResponsesDecoder::new();
     let mut document = wire.reassembler();
     let item = json!({
         "type": "message",
@@ -286,7 +286,7 @@ fn a_turn_records_the_response_its_events_rebuild() {
     ];
     let mut ended = false;
     for event in events {
-        ended = feed(&mut decoder, &mut document, &reply, event.to_string())
+        ended = feed(&mut decoder, &mut document, &mut reply, event.to_string())
             .expect("the turn's events decode");
     }
     assert!(ended, "the terminal event ends the turn");

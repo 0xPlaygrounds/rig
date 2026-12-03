@@ -23,7 +23,7 @@ use rig_core::message::AssistantContent;
 #[cfg(test)]
 use rig_core::message::{Message, UserContent};
 use rig_core::operation::{Block, Completion, Finish};
-use rig_core::wire::{Flow, Mode, Out, WireEvent};
+use rig_core::wire::{Mode, Out, WireEvent};
 #[cfg(test)]
 use tokenizers::Tokenizer;
 
@@ -367,7 +367,6 @@ impl rig_core::wire::Wire for Generation {
     type Payload = CandleRequest;
     type Frame = CandleFrame;
     type Event = CandleFrame;
-    type Decoder<'id> = CandleAdapter<'id>;
     type Reassembler = CandleDocument;
 
     fn describe(&self) -> rig_core::wire::Descriptor<'_> {
@@ -403,8 +402,12 @@ impl rig_core::wire::Wire for Generation {
         Ok(CandleRequest { request, params })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        CandleAdapter::default()
+    fn decoder(
+        &self,
+    ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + rig_core::wasm_compat::WasmCompatSend
+    + 'static {
+        CandleAdapter
     }
 }
 
@@ -528,22 +531,20 @@ impl rig_core::wire::document::Reassemble<CandleFrame> for CandleDocument {
 /// reply is truncated. Local generation has no provider items: every block
 /// is canonical.
 #[derive(Default)]
-pub struct CandleAdapter<'id> {
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
-}
+pub struct CandleAdapter;
 
-impl<'id> rig_core::wire::Decoder<'id, Completion, CandleFrame> for CandleAdapter<'id> {
+impl rig_core::wire::Decoder<Completion, CandleFrame> for CandleAdapter {
     type Event = CandleFrame;
 
     fn classify(&self, frame: CandleFrame) -> WireEvent<Self::Event> {
         WireEvent::Known(frame)
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         frame: CandleFrame,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let event = match frame {
             CandleFrame::Event(event) => event,
             CandleFrame::Whole(inferred) => {
@@ -567,14 +568,15 @@ impl<'id> rig_core::wire::Decoder<'id, Completion, CandleFrame> for CandleAdapte
             }
             GenerationEvent::Final(response) => {
                 out.end_run()?;
-                return Ok(out.end(Finish {
+                out.end(Finish {
                     usage: (&response).into(),
                     reason: Some(response.finish_reason.into()),
                     ..Finish::default()
-                }));
+                });
+                return Ok(());
             }
         }
-        Ok(Flow::More)
+        Ok(())
     }
 }
 

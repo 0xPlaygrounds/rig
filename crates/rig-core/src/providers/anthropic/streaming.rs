@@ -23,7 +23,7 @@ use crate::message::{CallId, DocumentRange, Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire;
-use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
+use crate::wire::{Decoder, Out, WireCitation, WireEvent, WireFrame};
 
 /// Recognized Messages event tags; any other tag classifies as unknown.
 /// `message` is the whole message a unary reply is.
@@ -554,7 +554,7 @@ impl MessagesDecoder {
         stop_reason: Option<&str>,
         details: Option<&Value>,
         mut out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let (reason, error) = stop_reason.map_or((None, None), |reason| finish_of(reason, details));
         let cut = reason.as_ref().is_some_and(FinishReason::truncated_output);
         let open: Vec<usize> = self
@@ -586,13 +586,14 @@ impl MessagesDecoder {
                     pricing.cost_with_cache_write(&counted, write)
                 });
         }
-        Ok(out.end(Finish {
+        out.end(Finish {
             usage: counted,
             reason,
             response_id: self.message_id.clone(),
             model: self.response_model.clone(),
             error,
-        }))
+        });
+        Ok(())
     }
 
     /// A whole message, written block by block through the calls a stream
@@ -602,7 +603,7 @@ impl MessagesDecoder {
         &mut self,
         mut message: Value,
         mut out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         self.metadata(&message);
         let content = match message.get_mut("content").map(Value::take) {
             Some(Value::Array(content)) => content,
@@ -652,7 +653,7 @@ impl MessagesDecoder {
     }
 }
 
-impl<'id> Decoder<'id, Completion> for MessagesDecoder {
+impl Decoder<Completion> for MessagesDecoder {
     type Event = MessagesEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<MessagesEvent> {
@@ -667,11 +668,11 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
             })
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         event: MessagesEvent,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         match event.kind() {
             "message" => return self.whole(event.fields, out),
             // A `message_start` without a message body (a Bedrock-compatible
@@ -709,7 +710,7 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
                         self.start = self.terminal(Some(usage));
                         self.report(&mut out);
                     }
-                    return Ok(Flow::More);
+                    return Ok(());
                 };
                 let usage = self.terminal(event.fields.get("usage"));
                 let details = delta.and_then(|delta| delta.get("stop_details"));
@@ -726,7 +727,7 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
             // passes only the listed tags.
             _ => {}
         }
-        Ok(Flow::More)
+        Ok(())
     }
 }
 

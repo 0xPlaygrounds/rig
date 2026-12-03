@@ -80,7 +80,7 @@ async fn anthropic_partial_usage_reaches_the_relay_before_content() {
             serde_json::json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 3}}),
         ] {
             if let WireEvent::Known(event) = decoder.classify(WireFrame::Text(frame.to_string())) {
-                let result = decoder.decode(event, Out::new(&writer));
+                let result = decoder.decode(event, Out::new(&mut crate::lock(&writer)));
                 assert!(result.is_ok(), "{result:?}");
             }
             yield ();

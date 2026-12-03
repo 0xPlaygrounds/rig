@@ -356,7 +356,6 @@ impl Wire for Speech {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = Value;
-    type Decoder<'id> = DocumentDecoder<AudioGeneration, Value>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -383,8 +382,12 @@ impl Wire for Speech {
 
     /// The last audio item of an interaction, with its usage and identity.
     /// An interaction with no inline audio is a response error.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        DocumentDecoder::<Self::Op, Self::Event>::new(
             |body| classify_marker_keyed_frame(body, &["steps", "status", "usage", "id"]),
             speech_of,
         )

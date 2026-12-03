@@ -22,7 +22,7 @@ use crate::json_utils::Lenient;
 use crate::message::{CallId, Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
-use crate::wire::{Decoder, Flow, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
+use crate::wire::{Decoder, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
 
 /// The stream's event tags; any other tag classifies as unknown.
 const KNOWN_EVENT_TYPES: &[&str] = &[
@@ -335,7 +335,7 @@ impl ChatDecoder {
         reason: Option<&str>,
         error: Option<&str>,
         mut out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let open: Vec<usize> = self
             .open
             .iter()
@@ -361,22 +361,19 @@ impl ChatDecoder {
                 .catalog_pricing(None)
                 .and_then(|pricing| pricing.cost(&billed));
         }
-        Ok(out.end(Finish {
+        out.end(Finish {
             usage,
             reason: reason.map(finish_of),
             response_id: self.message_id.clone(),
             model: None,
             error,
-        }))
+        });
+        Ok(())
     }
 
     /// A whole reply, written block by block through the calls a stream
     /// makes, then ended.
-    fn whole(
-        &mut self,
-        reply: &Value,
-        mut out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    fn whole(&mut self, reply: &Value, mut out: Out<'_, Completion>) -> Result<(), ProviderError> {
         self.message_id = reply.str("id").map(str::to_owned);
         // Cohere's error body, sent with a success status, as `classify` kept it.
         if let Value::String(body) = reply {
@@ -491,7 +488,7 @@ fn usage_of(usage: Option<&Value>) -> Result<Usage, ProviderError> {
     })
 }
 
-impl<'id> Decoder<'id, Completion> for ChatDecoder {
+impl Decoder<Completion> for ChatDecoder {
     type Event = ChatEvent;
 
     /// A stream event by its `type`; a frame without one is the whole
@@ -518,11 +515,11 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
         })
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         event: ChatEvent,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         match event.kind() {
             "" => return self.whole(&event.fields, out),
             "message-start" => self.message_id = event.fields.str("id").map(str::to_owned),
@@ -576,7 +573,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
             // listed tags.
             _ => {}
         }
-        Ok(Flow::More)
+        Ok(())
     }
 }
 

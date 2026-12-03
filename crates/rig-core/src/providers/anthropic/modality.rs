@@ -65,7 +65,6 @@ impl Wire for Models {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ModelsPage;
-    type Decoder<'id> = DocumentDecoder<ModelListing, ModelsPage>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -79,8 +78,12 @@ impl Wire for Models {
         ))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        DocumentDecoder::<Self::Op, Self::Event>::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["data"]),
             |page| {
                 // Missing or empty cursors would repeatedly fetch page one, even with has_more.
@@ -131,7 +134,6 @@ impl Wire for Verify {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ();
-    type Decoder<'id> = VerifyDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -145,7 +147,11 @@ impl Wire for Verify {
         ))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         VerifyDecoder
     }
 }

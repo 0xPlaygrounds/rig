@@ -21,9 +21,7 @@ use crate::test_utils::{
     MockHttpResponse, MockStreamingClient, NonSuccessStreamingClient, PacedStreamingClient,
     RecordingHttpClient, SequencedHttpClient, SilentStreamingClient, TraceCapture,
 };
-use crate::wire::{
-    Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame,
-};
+use crate::wire::{Body, Decoder, Descriptor, Encoded, Mode, Out, Wire, WireEvent, WireFrame};
 
 /// Fold one reply of `wire` over `http`.
 pub(crate) async fn call<W, H>(
@@ -148,11 +146,9 @@ struct Usage {
 }
 
 #[derive(Default)]
-struct EchoDecoder<'id> {
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
-}
+struct EchoDecoder;
 
-impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
+impl Decoder<Completion> for EchoDecoder {
     type Event = Frame;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
@@ -164,11 +160,11 @@ impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
         })
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         event: Frame,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         match event {
             // A whole message is the stream's text and end in one frame.
             Frame::Message { text, usage } => {
@@ -181,7 +177,7 @@ impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
             Frame::Stop { usage } => return self.end(out, usage),
             Frame::Error { message } => return Err(ProviderError::Provider(message)),
             Frame::EndThenError { message } => {
-                let _ended = self.end(out, Usage { output_tokens: 1 })?;
+                self.end(out, Usage { output_tokens: 1 })?;
                 return Err(ProviderError::Provider(message));
             }
             Frame::Tool {
@@ -207,21 +203,22 @@ impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
                 }
             }
         }
-        Ok(Flow::More)
+        Ok(())
     }
 }
 
-impl<'id> EchoDecoder<'id> {
-    fn end(&mut self, mut out: Out<'id, Completion>, usage: Usage) -> Result<Flow, ProviderError> {
+impl EchoDecoder {
+    fn end(&mut self, mut out: Out<'_, Completion>, usage: Usage) -> Result<(), ProviderError> {
         out.end_run()?;
-        Ok(out.end(Finish {
+        out.end(Finish {
             usage: crate::completion::Usage {
                 output_tokens: Some(usage.output_tokens),
                 ..crate::completion::Usage::default()
             },
             model: Some("echo-1".to_owned()),
             ..Finish::default()
-        }))
+        });
+        Ok(())
     }
 }
 
@@ -309,7 +306,6 @@ impl Wire for Echo {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = Frame;
-    type Decoder<'id> = EchoDecoder<'id>;
     type Reassembler = EchoDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -331,8 +327,12 @@ impl Wire for Echo {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        EchoDecoder::default()
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        EchoDecoder
     }
 }
 
@@ -894,7 +894,6 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
         type Payload = Encoded;
         type Frame = WireFrame;
         type Event = Frame;
-        type Decoder<'id> = EchoDecoder<'id>;
         type Reassembler = EchoDocument;
         fn describe(&self) -> Descriptor<'_> {
             Descriptor::new("echo").replay(self)
@@ -904,8 +903,12 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
                 .body(Body::Multipart(crate::http_client::MultipartForm::new()))?;
             Ok(Encoded::new(request, Framing::Sse))
         }
-        fn decoder<'id>(&self) -> Self::Decoder<'id> {
-            EchoDecoder::default()
+        fn decoder(
+            &self,
+        ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+        + crate::wasm_compat::WasmCompatSend
+        + 'static {
+            EchoDecoder
         }
     }
 

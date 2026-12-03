@@ -22,7 +22,7 @@ use crate::json_utils::Lenient;
 use crate::message::{CallId, ToolName};
 use crate::operation::{Block, Completion, Finish};
 use crate::providers::internal::wire;
-use crate::wire::{Decoder, Flow, Out, WireEvent, WireFrame};
+use crate::wire::{Decoder, Out, WireEvent, WireFrame};
 
 /// The keys that make a JSON line a chat record: every record carries
 /// `message` or `done`, and an in-band failure carries `error`.
@@ -94,7 +94,7 @@ fn partial_suffix(text: &str, tag: &str) -> usize {
         .unwrap_or(0)
 }
 
-impl<'id> Decoder<'id, Completion> for ChatDecoder {
+impl Decoder<Completion> for ChatDecoder {
     type Event = ChatRecord;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatRecord> {
@@ -103,11 +103,11 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
 
     /// Fields are read leniently: one the record leaves out or sends with
     /// another type is absent, so only `error` and `done` steer the reply.
-    fn decode(
+    fn decode<'id>(
         &mut self,
         ChatRecord(fields): ChatRecord,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let record = Value::Object(fields);
         if let Some(error) = record.get("error").filter(|error| !error.is_null()) {
             let body = serde_json::json!({ "error": error }).to_string();
@@ -135,7 +135,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
             self.call(call, &mut out)?;
         }
         if record.bool("done") != Some(true) {
-            return Ok(Flow::More);
+            return Ok(());
         }
         self.release(&mut out)?;
         out.end_run()?;
@@ -156,12 +156,13 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
             cached_input_tokens: record.u64("prompt_eval_cached_count"),
             ..Usage::default()
         };
-        Ok(out.end(Finish {
+        out.end(Finish {
             usage,
             reason,
             model: self.model.take(),
             ..Finish::default()
-        }))
+        });
+        Ok(())
     }
 }
 

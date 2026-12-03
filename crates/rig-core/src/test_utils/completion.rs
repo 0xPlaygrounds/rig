@@ -360,7 +360,6 @@ impl Wire for MockScript {
     type Payload = CompletionRequest;
     type Frame = MockFrame;
     type Event = MockFrame;
-    type Decoder<'id> = MockDecoder<'id>;
     type Reassembler = MockDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -381,7 +380,11 @@ impl Wire for MockScript {
         Ok(request)
     }
 
-    fn decoder<'id>(&self) -> MockDecoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         MockDecoder::default()
     }
 }

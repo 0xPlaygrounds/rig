@@ -19,8 +19,8 @@ use crate::serve::{Dispatch, DispatchContext, ErasedHandler, RecordBuffer, Recor
 use crate::streaming::{Item, Part, PartKind, Relayed, StreamEvent, Streamed};
 use crate::test_utils::{MockStreamingClient, RecordingHttpClient};
 use crate::wire::{
-    Call, Decoder, Descriptor, Encoded, Flow, Fold, Free, Mode, Operation, Out, Reply, Wire,
-    WireEvent, WireFrame,
+    Call, Decoder, Descriptor, Encoded, Fold, Free, Mode, Operation, Out, Reply, Wire, WireEvent,
+    WireFrame,
 };
 
 const DELTA: &str = r#"{"type":"delta","text":"hi"}"#;
@@ -190,21 +190,25 @@ async fn an_error_from_the_step_that_wrote_the_end_fails_the_reply() {
 #[derive(Clone)]
 struct MoreAtEof(Echo);
 
-struct MoreAtEofDecoder<'id>(EchoDecoder<'id>);
+struct MoreAtEofDecoder(EchoDecoder);
 
-impl<'id> Decoder<'id, Completion> for MoreAtEofDecoder<'id> {
+impl Decoder<Completion> for MoreAtEofDecoder {
     type Event = Frame;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Frame> {
         self.0.classify(frame)
     }
 
-    fn decode(&mut self, event: Frame, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn decode<'id>(
+        &mut self,
+        event: Frame,
+        out: Out<'id, Completion>,
+    ) -> Result<(), ProviderError> {
         self.0.decode(event, out)
     }
 
-    fn eof(&mut self, _out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
-        Ok(Flow::More)
+    fn eof<'id>(&mut self, _out: Out<'id, Completion>) -> Result<(), ProviderError> {
+        Ok(())
     }
 }
 
@@ -213,7 +217,6 @@ impl Wire for MoreAtEof {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = Frame;
-    type Decoder<'id> = MoreAtEofDecoder<'id>;
     type Reassembler = EchoDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -224,8 +227,12 @@ impl Wire for MoreAtEof {
         self.0.encode(request, mode)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        MoreAtEofDecoder(self.0.decoder())
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        MoreAtEofDecoder(EchoDecoder)
     }
 }
 

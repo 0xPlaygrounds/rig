@@ -350,7 +350,6 @@ impl Wire for Chat {
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = super::streaming::ChatRecord;
-    type Decoder<'id> = ChatDecoder;
     type Reassembler = super::streaming::document::ChatResponse;
 
     /// The output schema is deferred while tools are unanswered, so it
@@ -383,7 +382,11 @@ impl Wire for Chat {
         Ok(Encoded::new(request, framing))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         ChatDecoder::default()
     }
 }

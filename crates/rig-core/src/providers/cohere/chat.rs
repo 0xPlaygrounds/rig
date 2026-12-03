@@ -403,7 +403,6 @@ impl Wire for NativeChat {
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = super::streaming::ChatEvent;
-    type Decoder<'id> = ChatDecoder;
     type Reassembler = super::streaming::document::ChatResponse;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -431,7 +430,11 @@ impl Wire for NativeChat {
         Ok(Encoded::new(request, framing).with_request_id_header(Some(REQUEST_ID_HEADER)))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         ChatDecoder::default()
     }
 }

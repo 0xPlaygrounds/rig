@@ -18,7 +18,7 @@ use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::image_generation::ImageGenerationRequest;
 use rig_core::operation::ImageGeneration;
-use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Decoder, Descriptor, Mode, Out, Wire, WireEvent};
 
 /// `amazon.nova-canvas-v1:0`
 pub const AMAZON_NOVA_CANVAS: &str = "amazon.nova-canvas-v1:0";
@@ -61,7 +61,6 @@ impl Wire for Images {
     type Payload = InvokeModel;
     type Frame = Vec<u8>;
     type Event = Vec<u8>;
-    type Decoder<'id> = ImagesDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -87,7 +86,11 @@ impl Wire for Images {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + rig_core::wasm_compat::WasmCompatSend
+    + 'static {
         ImagesDecoder
     }
 }
@@ -123,24 +126,25 @@ impl Transport<Images> for BedrockRuntime {
 /// Decodes the one `TextToImageResponse` an image request returns.
 pub struct ImagesDecoder;
 
-impl<'id> Decoder<'id, ImageGeneration, Vec<u8>> for ImagesDecoder {
+impl Decoder<ImageGeneration, Vec<u8>> for ImagesDecoder {
     type Event = Vec<u8>;
 
     fn classify(&self, body: Vec<u8>) -> WireEvent<Vec<u8>> {
         WireEvent::Known(body)
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         body: Vec<u8>,
         mut out: Out<'id, ImageGeneration>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let body =
             String::from_utf8(body).map_err(|error| ProviderError::Response(error.to_string()))?;
         let response = serde_json::from_str::<TextToImageResponse>(&body)
             .map_err(|error| ProviderError::Response(error.to_string()))?;
         out.raw(serde_json::to_value(&response)?);
-        Ok(out.end(response.normalize()?))
+        out.end(response.normalize()?);
+        Ok(())
     }
 }
 

@@ -19,7 +19,7 @@ use crate::json_utils::Lenient;
 use crate::message::{CallId, DocumentSourceKind, Image, ImageMediaType, MimeType, ToolName};
 use crate::operation::{Block, Completion, Finish};
 use crate::providers::internal::wire;
-use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
+use crate::wire::{Decoder, Out, WireCitation, WireEvent, WireFrame};
 
 /// The recognizability markers of a `streamGenerateContent` chunk: every
 /// genuine frame carries `candidates`, `usageMetadata` and/or
@@ -76,7 +76,7 @@ pub struct GenerateContentDecoder {
     recitations: Vec<(usize, WireCitation)>,
 }
 
-impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
+impl Decoder<Completion> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<GenerateContentChunk> {
@@ -90,11 +90,11 @@ impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
         }
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         GenerateContentChunk(data): GenerateContentChunk,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let mut data = Value::Object(data);
         // The parts move into their blocks; the rest of the chunk is read
         // in place.
@@ -135,7 +135,7 @@ impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
             .get("candidates")
             .map(|candidates| (candidates, candidates.get(0)))
         {
-            None | Some((Value::Null, _) | (Value::Array(_), None)) => return Ok(Flow::More),
+            None | Some((Value::Null, _) | (Value::Array(_), None)) => return Ok(()),
             Some((Value::Array(_), Some(candidate @ Value::Object(_)))) => candidate,
             Some((Value::Array(_), Some(_))) => {
                 return Err(malformed("a candidate that is not an object"));
@@ -180,36 +180,36 @@ impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
         use crate::completion::FinishReason::{Length, Stop};
         let reason = self.finish.as_deref().map(map_google_finish_reason);
         match (reason, candidate.get("finishReason")) {
-            (None | Some(Stop | Length), _) | (_, None) => Ok(Flow::More),
+            (None | Some(Stop | Length), _) | (_, None) => Ok(()),
             _ => self.end(out),
         }
     }
 
     /// Gemini ends a reply at EOF, not at its first finish reason: a
     /// hosted-tool round can report one before more content arrives.
-    fn eof(&mut self, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn eof<'id>(&mut self, out: Out<'id, Completion>) -> Result<(), ProviderError> {
         self.end(out)
     }
 }
 
 /// A transport that delivers each reply message as its REST chunk, such as
 /// an SDK's reply transcoded once, hands the decoder the chunk itself.
-impl<'id> Decoder<'id, Completion, GenerateContentChunk> for GenerateContentDecoder {
+impl Decoder<Completion, GenerateContentChunk> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
 
     fn classify(&self, chunk: GenerateContentChunk) -> WireEvent<GenerateContentChunk> {
         WireEvent::Known(chunk)
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         chunk: GenerateContentChunk,
         out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
-        Decoder::<'id, Completion>::decode(self, chunk, out)
+    ) -> Result<(), ProviderError> {
+        Decoder::<Completion>::decode(self, chunk, out)
     }
 
-    fn eof(&mut self, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn eof<'id>(&mut self, out: Out<'id, Completion>) -> Result<(), ProviderError> {
         self.end(out)
     }
 }
@@ -217,7 +217,7 @@ impl<'id> Decoder<'id, Completion, GenerateContentChunk> for GenerateContentDeco
 impl GenerateContentDecoder {
     /// End the reply on the finish reason the candidate holds. Without one
     /// the reply did not end.
-    fn end(&mut self, mut out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
+    fn end(&mut self, mut out: Out<'_, Completion>) -> Result<(), ProviderError> {
         let Some(reason) = self.finish.take() else {
             return Err(ProviderError::Truncated);
         };
@@ -231,13 +231,14 @@ impl GenerateContentDecoder {
         let usage = self.usage.as_ref().map(usage_of).unwrap_or_default();
         let model = self.model_version.take();
         let response_id = self.response_id.take();
-        Ok(out.end(Finish {
+        out.end(Finish {
             usage,
             reason: Some(map_google_finish_reason(&reason)),
             response_id,
             model,
             ..Finish::default()
-        }))
+        });
+        Ok(())
     }
 
     /// Finish the open text or thought run: Gemini states each part whole.

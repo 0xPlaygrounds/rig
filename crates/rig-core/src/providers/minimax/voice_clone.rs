@@ -27,7 +27,7 @@ use crate::operation::Whole;
 use crate::providers::openai::OpenAI;
 use crate::providers::openai::wire::OpenAIConfig;
 use crate::wire::{
-    Body, Call, Decoder, Descriptor, Encoded, Flow, Free, Mode, Operation, Out, Wire, WireEvent,
+    Body, Call, Decoder, Descriptor, Encoded, Free, Mode, Operation, Out, Wire, WireEvent,
     WireFrame,
 };
 
@@ -258,7 +258,6 @@ impl Wire for VoiceClones {
     type Event = Vec<u8>;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder<'id> = VoiceClonesDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -306,7 +305,11 @@ impl Wire for VoiceClones {
         }
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         VoiceClonesDecoder
     }
 }
@@ -314,18 +317,19 @@ impl Wire for VoiceClones {
 /// Decodes either voice-cloning reply after checking its status envelope.
 pub struct VoiceClonesDecoder;
 
-impl<'id> Decoder<'id, VoiceCloning> for VoiceClonesDecoder {
+impl Decoder<VoiceCloning> for VoiceClonesDecoder {
     type Event = Vec<u8>;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
         WireEvent::Known(frame.into_bytes())
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         body: Vec<u8>,
         out: Out<'id, VoiceCloning>,
-    ) -> Result<Flow, ProviderError> {
-        Ok(out.end(super::decode_reply(&body)?))
+    ) -> Result<(), ProviderError> {
+        out.end(super::decode_reply(&body)?);
+        Ok(())
     }
 }

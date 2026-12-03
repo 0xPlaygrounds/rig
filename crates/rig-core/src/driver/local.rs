@@ -27,9 +27,7 @@ use std::marker::PhantomData;
 
 use crate::error::{EncodeError, ProviderError};
 use crate::streaming::UnknownPayload;
-use crate::wire::{
-    Capabilities, Decoder, Descriptor, Flow, Free, Mode, Operation, Out, Wire, WireEvent,
-};
+use crate::wire::{Capabilities, Decoder, Descriptor, Free, Mode, Operation, Out, Wire, WireEvent};
 
 /// A wire whose payload is the request and whose frames are the reply's
 /// steps, for an operation whose events the runtime builds itself.
@@ -106,7 +104,6 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
     type Payload = Op::Request;
     type Frame = Step<Op>;
     type Event = Step<Op>;
-    type Decoder<'id> = Steps;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -119,7 +116,11 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
         Ok(request)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         Steps
     }
 }
@@ -128,24 +129,19 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
 #[derive(Debug, Default)]
 pub struct Steps;
 
-impl<'id, Op: Operation<Emit = Free>> Decoder<'id, Op, Step<Op>> for Steps {
+impl<Op: Operation<Emit = Free>> Decoder<Op, Step<Op>> for Steps {
     type Event = Step<Op>;
 
     fn classify(&self, step: Step<Op>) -> WireEvent<Step<Op>> {
         WireEvent::Known(step)
     }
 
-    fn decode(&mut self, step: Step<Op>, mut out: Out<'id, Op>) -> Result<Flow, ProviderError> {
-        Ok(match step {
-            Step::Event(event) => {
-                out.event(event);
-                Flow::More
-            }
-            Step::Unknown(payload) => {
-                out.unknown(payload);
-                Flow::More
-            }
+    fn decode<'id>(&mut self, step: Step<Op>, mut out: Out<'id, Op>) -> Result<(), ProviderError> {
+        match step {
+            Step::Event(event) => out.event(event),
+            Step::Unknown(payload) => out.unknown(payload),
             Step::End(end) => out.end(end),
-        })
+        }
+        Ok(())
     }
 }

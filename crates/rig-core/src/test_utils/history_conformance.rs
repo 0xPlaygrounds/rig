@@ -4,8 +4,6 @@
 //! suite (the unpublished `rig-history-conformance` crate) and provider
 //! tests build on these.
 
-use std::sync::Mutex;
-
 use serde_json::Value;
 
 use crate::completion::{CompletionRequest, CompletionResponse};
@@ -35,14 +33,14 @@ pub fn cut<W: Wire<Op = Completion>>(
     let describe = wire.describe();
     let request = CompletionRequest::new("restate");
     let fold = Completion::fold(&request, &mut Call::new(&describe, mode));
-    let shared = Mutex::new(Shared::new(fold));
+    let mut shared = Shared::new(fold);
     let mut decoder = wire.decoder();
     let mut reassembler = wire.reassembler();
     let mut failure = None;
     for frame in frames {
-        match crate::driver::step(&mut decoder, Some(&mut reassembler), &shared, frame) {
-            Ok(crate::wire::Flow::More) => {}
-            Ok(crate::wire::Flow::Ended(_)) => break,
+        match crate::driver::step(&mut decoder, Some(&mut reassembler), &mut shared, frame) {
+            Ok(()) if shared.ended() => break,
+            Ok(()) => {}
             Err(error) => {
                 failure = Some(error);
                 break;
@@ -50,10 +48,7 @@ pub fn cut<W: Wire<Op = Completion>>(
         }
     }
     drop(decoder);
-    crate::driver::record(&shared, Some(reassembler.finish()));
-    let mut shared = shared
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::driver::record(&mut shared, Some(reassembler.finish()));
     let mut items = Vec::new();
     while let Some(item) = shared.take() {
         match item {

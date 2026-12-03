@@ -27,8 +27,7 @@ use crate::providers::internal::object;
 use crate::providers::internal::wire::classify_chat_completions_frame;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::wire::{
-    Capabilities, Decoder, Descriptor, Encoded, Flow, Framing, Mode, Out, Wire, WireEvent,
-    WireFrame,
+    Capabilities, Decoder, Descriptor, Encoded, Framing, Mode, Out, Wire, WireEvent, WireFrame,
 };
 use finish::{finish_reason, native_finish_reason, provider_error_envelope};
 
@@ -748,7 +747,6 @@ impl Wire for Chat {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ChatEvent;
-    type Decoder<'id> = ChatDecoder;
     type Reassembler = document::ChatCompletion;
 
     /// Format deferral permits tool composition; dialects without schema
@@ -832,7 +830,11 @@ impl Wire for Chat {
             .with_request_id_header(self.provider.dialect.request_id_header))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
         ChatDecoder::new(self.provider.dialect.quirks)
     }
 }
@@ -1229,7 +1231,7 @@ pub struct ChatDecoder {
 }
 
 impl ChatDecoder {
-    fn new(quirks: Quirks) -> Self {
+    pub(crate) fn new(quirks: Quirks) -> Self {
         Self {
             quirks,
             ..Self::default()
@@ -1673,11 +1675,7 @@ impl ChatDecoder {
 
     /// The `chat.completion` body: the one chunk whose delta is its whole
     /// message, each call at its position in the list, then the end.
-    fn whole(
-        &mut self,
-        frame: &Value,
-        mut out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    fn whole(&mut self, frame: &Value, mut out: Out<'_, Completion>) -> Result<(), ProviderError> {
         let Some(choice) = self.absorb(frame) else {
             return Err(ProviderError::Response(
                 "Response contained no choices".to_owned(),
@@ -1703,7 +1701,7 @@ impl ChatDecoder {
 
     /// Write the provider's end of the reply. Its `raw` is the wire's
     /// reassembler's.
-    fn end(&mut self, mut out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
+    fn end(&mut self, mut out: Out<'_, Completion>) -> Result<(), ProviderError> {
         self.close_writing(&mut out)?;
         self.close_reasoning(&mut out)?;
         self.cite_turn(&mut out);
@@ -1719,18 +1717,19 @@ impl ChatDecoder {
             .map(|usage| normalized_usage(usage, &self.quirks))
             .unwrap_or_default()
             .cost(cost);
-        Ok(out.end(Finish {
+        out.end(Finish {
             usage,
             reason: self.finish.take(),
             response_id: self.response_id.take(),
             model: self.response_model.take(),
             ..Finish::default()
-        }))
+        });
+        Ok(())
     }
 
     /// The stream ended: flush the calls the provider delivered, then end
     /// the reply. A stream no finish reason ended was cut short.
-    fn finish(&mut self, mut out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
+    fn finish(&mut self, mut out: Out<'_, Completion>) -> Result<(), ProviderError> {
         if !self.ended {
             return Err(ProviderError::Truncated);
         }
@@ -1741,7 +1740,7 @@ impl ChatDecoder {
     /// The `[DONE]` sentinel. A dialect whose streams omit the finish reason
     /// ends a turn that streamed a chunk as a tool call when it holds one,
     /// else a stop.
-    fn done(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
+    fn done(&mut self, out: Out<'_, Completion>) -> Result<(), ProviderError> {
         if !self.ended && self.chunked && self.quirks.done_without_finish_reason {
             self.finish = Some(if self.calls.is_empty() {
                 FinishReason::Stop
@@ -1810,7 +1809,7 @@ fn merge_details(block: &mut Map<String, Value>, key: &str, details: Vec<Value>)
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-impl<'id> Decoder<'id, Completion> for ChatDecoder {
+impl Decoder<Completion> for ChatDecoder {
     type Event = ChatEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatEvent> {
@@ -1850,16 +1849,16 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
         }
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         event: ChatEvent,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         match event {
             ChatEvent::Chunk(frame) => {
                 self.chunked = true;
                 self.chunk(&frame, &mut out)?;
-                Ok(Flow::More)
+                Ok(())
             }
             ChatEvent::Whole(frame) => self.whole(&frame, out),
             ChatEvent::Done => self.done(out),
@@ -1877,7 +1876,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
 
     /// A stream that stops after a finish reason without `[DONE]` still
     /// ended: some dialects (Perplexity) never send the sentinel.
-    fn eof(&mut self, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn eof<'id>(&mut self, out: Out<'id, Completion>) -> Result<(), ProviderError> {
         self.finish(out)
     }
 }

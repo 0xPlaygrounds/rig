@@ -112,7 +112,6 @@ impl Wire for Embeddings {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = Result<EmbeddingResponse, String>;
-    type Decoder<'id> = DocumentDecoder<Embedding, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -135,8 +134,12 @@ impl Wire for Embeddings {
     }
 
     /// The vectors, or the error envelope Cohere can answer a **200** with.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        DocumentDecoder::<Self::Op, Self::Event>::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
             |reply| {
                 let reply = reply.map_err(ProviderError::from_provider_body)?;
@@ -166,7 +169,6 @@ impl Wire for ImageEmbeddings {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = Result<ImageEmbeddingResponse, String>;
-    type Decoder<'id> = DocumentDecoder<ImageEmbedding, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -199,8 +201,12 @@ impl Wire for ImageEmbeddings {
     }
 
     /// The vector, or the error envelope Cohere can answer a **200** with.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        DocumentDecoder::<Self::Op, Self::Event>::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
             |reply| {
                 let reply = reply.map_err(ProviderError::from_provider_body)?;

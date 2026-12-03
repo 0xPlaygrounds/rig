@@ -23,7 +23,7 @@ use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::operation::Completion;
-use rig_core::providers::anthropic::streaming::{MessagesDecoder, MessagesDocument, MessagesEvent};
+use rig_core::providers::anthropic::streaming::{MessagesDocument, MessagesEvent};
 use rig_core::providers::anthropic::{ANTHROPIC, Addressing, AnthropicConfig, Messages, Prepared};
 use rig_core::providers::registry::ProviderId;
 use rig_core::wire::{Descriptor, Encoded, Mode, Secret, Wire, WireFrame};
@@ -116,7 +116,6 @@ impl Wire for RawPredict {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = MessagesEvent;
-    type Decoder<'id> = MessagesDecoder;
     type Reassembler = MessagesDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -143,7 +142,11 @@ impl Wire for RawPredict {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + rig_core::wasm_compat::WasmCompatSend
+    + 'static {
         self.messages.decoder()
     }
 

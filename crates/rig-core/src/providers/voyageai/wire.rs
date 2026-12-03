@@ -160,7 +160,6 @@ impl Wire for Embeddings {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = VoyageEmbeddingResponse;
-    type Decoder<'id> = DocumentDecoder<Embedding, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -191,8 +190,12 @@ impl Wire for Embeddings {
     }
 
     /// Decodes one `/embeddings` reply.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        DocumentDecoder::<Self::Op, Self::Event>::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["data"]),
             |reply| {
                 let usage = input_usage(reply.usage.total_tokens);
@@ -237,7 +240,6 @@ impl Wire for Rerank {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = Result<RerankApiResponse, String>;
-    type Decoder<'id> = DocumentDecoder<RerankOp, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -270,8 +272,12 @@ impl Wire for Rerank {
 
     /// Decodes one `/rerank` reply.
     /// The ordering, or the error envelope Voyage can answer a **200** with.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        DocumentDecoder::<Self::Op, Self::Event>::new(
             |body| {
                 crate::providers::internal::wire::classify_reply_or_message_envelope(body, "data")
             },

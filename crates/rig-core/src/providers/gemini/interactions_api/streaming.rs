@@ -23,7 +23,7 @@ use crate::message::{
 use crate::operation::completion::merge;
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
-use crate::wire::{Decoder, Flow, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
+use crate::wire::{Decoder, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
 
 /// Recognized Interactions SSE tags; unlisted tags classify as unknown.
 const KNOWN_EVENT_TYPES: &[&str] = &[
@@ -404,7 +404,7 @@ impl InteractionsDecoder {
         &mut self,
         interaction: Map<String, Value>,
         out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let interaction = Value::Object(interaction);
         let field = |key: &str| interaction.str(key).map(str::to_owned);
         // An agent interaction names its agent in place of a model.
@@ -420,7 +420,8 @@ impl InteractionsDecoder {
             model,
             error,
         };
-        Ok(out.end(finish))
+        out.end(finish);
+        Ok(())
     }
 }
 
@@ -552,7 +553,7 @@ fn call_fields(
 
 /// EOF without `interaction.completed` is truncation, not successful
 /// completion, so the decoder has nothing to add at the end of the reply.
-impl<'id> Decoder<'id, Completion> for InteractionsDecoder {
+impl Decoder<Completion> for InteractionsDecoder {
     type Event = InteractionsEvent;
 
     /// Classify a frame by its `event_type` tag, or as a whole resource by
@@ -571,11 +572,11 @@ impl<'id> Decoder<'id, Completion> for InteractionsDecoder {
         )
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         event: InteractionsEvent,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let SseEvent {
             event_type,
             fields: event,
@@ -666,7 +667,7 @@ impl<'id> Decoder<'id, Completion> for InteractionsDecoder {
             };
             out.unknown(cursor.payload());
         }
-        Ok(Flow::More)
+        Ok(())
     }
 }
 

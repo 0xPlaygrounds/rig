@@ -22,7 +22,7 @@ use rig_core::message::{
     DocumentRange, DocumentSourceKind, Image, ImageMediaType, Source, SourceLocation,
 };
 use rig_core::operation::{Block, CallFragment, Completion, Finish, merge};
-use rig_core::wire::{Flow, Out, WireCitation, WireEvent};
+use rig_core::wire::{Out, WireCitation, WireEvent};
 use serde_json::{Map, Value, json};
 
 use crate::completion::ConverseFrame;
@@ -291,7 +291,7 @@ impl StreamState {
         &mut self,
         document: &Value,
         mut out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let content = document
             .at("/output/message")
             .map_or(&[][..], |message| message.arr("content"));
@@ -348,10 +348,10 @@ impl StreamState {
         }
         self.reason = document.str("stopReason").map(str::to_owned);
         let end = json!({ "metadata": { "usage": document.get("usage") } });
-        Ok(match self.event(&end, &mut out)? {
-            Some(end) => out.end(end),
-            None => Flow::More,
-        })
+        if let Some(end) = self.event(&end, &mut out)? {
+            out.end(end);
+        }
+        Ok(())
     }
 }
 
@@ -449,7 +449,7 @@ fn usage(usage: &Value) -> Usage {
         .cache_creation_input_tokens(cache_write)
 }
 
-impl<'id> rig_core::wire::Decoder<'id, Completion, ConverseFrame> for StreamState {
+impl rig_core::wire::Decoder<Completion, ConverseFrame> for StreamState {
     type Event = ConverseFrame;
 
     fn classify(&self, frame: ConverseFrame) -> WireEvent<Self::Event> {
@@ -457,19 +457,20 @@ impl<'id> rig_core::wire::Decoder<'id, Completion, ConverseFrame> for StreamStat
     }
 
     /// EOF without Bedrock's `metadata` event is truncation.
-    fn decode(
+    fn decode<'id>(
         &mut self,
         frame: ConverseFrame,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let event = match frame {
             ConverseFrame::Whole(document) => return self.whole(&document, out),
             ConverseFrame::Event(event) => event,
         };
         let Some(end) = self.event(&event, &mut out)? else {
-            return Ok(Flow::More);
+            return Ok(());
         };
-        Ok(out.end(end))
+        out.end(end);
+        Ok(())
     }
 }
 

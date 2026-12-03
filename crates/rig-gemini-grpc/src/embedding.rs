@@ -17,7 +17,7 @@ use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::embeddings;
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::operation::Embedding;
-use rig_core::wire::{Capabilities, Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Capabilities, Decoder, Descriptor, Mode, Out, Wire, WireEvent};
 
 use super::GeminiGrpc;
 use super::proto::{self, EmbedContentRequest};
@@ -53,7 +53,6 @@ impl Wire for Embeddings {
     type Payload = Vec<(String, EmbedContentRequest)>;
     type Frame = (String, proto::EmbedContentResponse);
     type Event = (String, proto::EmbedContentResponse);
-    type Decoder<'id> = EmbeddingsDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -94,7 +93,11 @@ impl Wire for Embeddings {
             .collect())
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + rig_core::wasm_compat::WasmCompatSend
+    + 'static {
         EmbeddingsDecoder::default()
     }
 }
@@ -131,7 +134,7 @@ pub struct EmbeddingsDecoder {
     failure: Option<ProviderError>,
 }
 
-impl<'id> Decoder<'id, Embedding, (String, proto::EmbedContentResponse)> for EmbeddingsDecoder {
+impl Decoder<Embedding, (String, proto::EmbedContentResponse)> for EmbeddingsDecoder {
     type Event = (String, proto::EmbedContentResponse);
 
     fn classify(
@@ -141,11 +144,11 @@ impl<'id> Decoder<'id, Embedding, (String, proto::EmbedContentResponse)> for Emb
         WireEvent::Known(frame)
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         (document, response): Self::Event,
         _out: Out<'id, Embedding>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         match response.embedding {
             Some(embedding) => self.embeddings.push(embeddings::Embedding {
                 document,
@@ -157,20 +160,21 @@ impl<'id> Decoder<'id, Embedding, (String, proto::EmbedContentResponse)> for Emb
                 ));
             }
         }
-        Ok(Flow::More)
+        Ok(())
     }
 
     /// The transport sends every text before its frames end, so the batch
     /// ends there.
-    fn eof(&mut self, out: Out<'id, Embedding>) -> Result<Flow, ProviderError> {
+    fn eof<'id>(&mut self, out: Out<'id, Embedding>) -> Result<(), ProviderError> {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
         // gRPC: the native answers are prost messages, not JSON, and
         // `EmbedContent` reports no usage or response id; `raw` stays `Null`.
-        Ok(out.end(embeddings::EmbeddingResponse::new(std::mem::take(
+        out.end(embeddings::EmbeddingResponse::new(std::mem::take(
             &mut self.embeddings,
-        ))))
+        )));
+        Ok(())
     }
 }
 

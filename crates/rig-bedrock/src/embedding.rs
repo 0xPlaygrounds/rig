@@ -12,7 +12,7 @@ use aws_smithy_types::Blob;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::embeddings::{self, Embedding};
 use rig_core::error::{EncodeError, ProviderError};
-use rig_core::wire::{Capabilities, Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Capabilities, Decoder, Descriptor, Mode, Out, Wire, WireEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::client::BedrockRuntime;
@@ -94,7 +94,6 @@ impl Wire for Embeddings {
     type Payload = EmbeddingBatch;
     type Frame = EmbeddingFrame;
     type Event = EmbeddingFrame;
-    type Decoder<'id> = EmbeddingsDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -124,7 +123,11 @@ impl Wire for Embeddings {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + rig_core::wasm_compat::WasmCompatSend
+    + 'static {
         EmbeddingsDecoder::default()
     }
 }
@@ -175,23 +178,23 @@ pub struct EmbeddingsDecoder {
     failure: Option<ProviderError>,
 }
 
-impl<'id> Decoder<'id, rig_core::operation::Embedding, EmbeddingFrame> for EmbeddingsDecoder {
+impl Decoder<rig_core::operation::Embedding, EmbeddingFrame> for EmbeddingsDecoder {
     type Event = EmbeddingFrame;
 
     fn classify(&self, frame: EmbeddingFrame) -> WireEvent<EmbeddingFrame> {
         WireEvent::Known(frame)
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         frame: EmbeddingFrame,
         _out: Out<'id, rig_core::operation::Embedding>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let (document, response) = match frame {
             EmbeddingFrame::Embedded { document, response } => (document, response),
             EmbeddingFrame::Failed(error) => {
                 self.failure.get_or_insert(error);
-                return Ok(Flow::More);
+                return Ok(());
             }
         };
         let tokens = response.input_text_token_count as u64;
@@ -203,21 +206,22 @@ impl<'id> Decoder<'id, rig_core::operation::Embedding, EmbeddingFrame> for Embed
             document,
             vec: response.embedding,
         });
-        Ok(Flow::More)
+        Ok(())
     }
 
-    fn eof(
+    fn eof<'id>(
         &mut self,
         mut out: Out<'id, rig_core::operation::Embedding>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }
         out.raw(serde_json::Value::Array(std::mem::take(&mut self.raw)));
-        Ok(out.end(embeddings::EmbeddingResponse {
+        out.end(embeddings::EmbeddingResponse {
             usage: self.usage,
             ..embeddings::EmbeddingResponse::new(std::mem::take(&mut self.embeddings))
-        }))
+        });
+        Ok(())
     }
 }
 

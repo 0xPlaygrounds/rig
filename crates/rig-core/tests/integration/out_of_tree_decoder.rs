@@ -15,7 +15,7 @@ use rig_core::error::{EncodeError, ProviderError};
 use rig_core::message::{Api, AssistantContent};
 use rig_core::operation::{Block, CallFragment, Completion, Finish};
 use rig_core::wire::document::{Reassemble, Serves};
-use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Decoder, Descriptor, Mode, Out, Wire, WireEvent};
 use serde_json::{Map, Value, json};
 
 /// One frame of a made-up vendor's reply.
@@ -36,22 +36,20 @@ enum Frame {
 struct Vendor;
 
 #[derive(Default)]
-struct VendorDecoder<'id> {
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
-}
+struct VendorDecoder;
 
-impl<'id> Decoder<'id, Completion, Frame> for VendorDecoder<'id> {
+impl Decoder<Completion, Frame> for VendorDecoder {
     type Event = Frame;
 
     fn classify(&self, frame: Frame) -> WireEvent<Frame> {
         WireEvent::Known(frame)
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         frame: Frame,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         match frame {
             Frame::Text(text) => {
                 out.run(Block::Text, text)?;
@@ -72,14 +70,15 @@ impl<'id> Decoder<'id, Completion, Frame> for VendorDecoder<'id> {
             Frame::Done => {
                 out.end_run()?;
                 out.finish_open()?;
-                return Ok(out.end(Finish {
+                out.end(Finish {
                     usage: Usage::default(),
                     reason: Some(FinishReason::ToolCalls),
                     ..Finish::default()
-                }));
+                });
+                return Ok(());
             }
         }
-        Ok(Flow::More)
+        Ok(())
     }
 }
 
@@ -200,7 +199,6 @@ impl Wire for Vendor {
     type Payload = CompletionRequest;
     type Frame = Frame;
     type Event = Frame;
-    type Decoder<'id> = VendorDecoder<'id>;
     type Reassembler = VendorDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -215,8 +213,12 @@ impl Wire for Vendor {
         Ok(request)
     }
 
-    fn decoder<'id>(&self) -> VendorDecoder<'id> {
-        VendorDecoder::default()
+    fn decoder(
+        &self,
+    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + rig_core::wasm_compat::WasmCompatSend
+    + 'static {
+        VendorDecoder
     }
 }
 

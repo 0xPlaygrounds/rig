@@ -25,7 +25,7 @@ use crate::message::{Source, SourceLocation};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
 use crate::providers::openai::wire::chat::reported;
-use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
+use crate::wire::{Decoder, Out, WireCitation, WireEvent, WireFrame};
 
 /// Whether `kind` is a Responses event type this decoder reads. A frame of
 /// any other type passes through as unknown. `keepalive` is ChatGPT's idle
@@ -780,7 +780,7 @@ impl ResponsesDecoder {
         &mut self,
         mut response: Value,
         mut out: Out<'_, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         let output = match response.get_mut("output") {
             Some(Value::Array(output)) => std::mem::take(output),
             _ => Vec::new(),
@@ -858,7 +858,8 @@ impl ResponsesDecoder {
                 .map(str::to_owned),
             error,
         };
-        Ok(out.end(end))
+        out.end(end);
+        Ok(())
     }
 }
 
@@ -948,18 +949,18 @@ fn output_index(frame: &Value) -> Result<Option<usize>, ProviderError> {
         .transpose()
 }
 
-impl<'id> Decoder<'id, Completion> for ResponsesDecoder {
+impl Decoder<Completion> for ResponsesDecoder {
     type Event = ResponsesEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ResponsesEvent> {
         classify_responses_payload(&frame.as_str())
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         event: ResponsesEvent,
         mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         // A terminal may state items the stream never announced; they take
         // their place by output index.
         out.order_by_index();
@@ -988,18 +989,18 @@ impl<'id> Decoder<'id, Completion> for ResponsesDecoder {
                 "response.failed" => {
                     Err(ProviderError::from_provider_body(raw.unwrap_or_default()))
                 }
-                "keepalive" => Ok(Flow::More),
-                kind if is_lifecycle_event(kind) => Ok(Flow::More),
+                "keepalive" => Ok(()),
+                kind if is_lifecycle_event(kind) => Ok(()),
                 kind => {
                     self.item_event(kind, frame, &mut out)?;
-                    Ok(Flow::More)
+                    Ok(())
                 }
             },
             // The unary reply is the terminal response with no stream before it.
             ResponsesEvent::Whole(body) => self.finish(body, out),
             ResponsesEvent::Failure(raw) => Err(ProviderError::from_provider_body(raw)),
             // Nothing to write: the provider's end is `response.completed`.
-            ResponsesEvent::Sentinel => Ok(Flow::More),
+            ResponsesEvent::Sentinel => Ok(()),
         }
     }
 }

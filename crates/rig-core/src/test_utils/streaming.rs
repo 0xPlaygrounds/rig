@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use crate::completion::{CompletionResponse, Usage};
 use crate::error::ProviderError;
 use crate::operation::{Block, CallFragment, Completion, Finish};
-use crate::wire::{Decoder, Flow, Out, WireEvent};
+use crate::wire::{Decoder, Out, WireEvent};
 
 /// Provider descriptor name reported by the test doubles.
 pub const MOCK_PROVIDER: &str = "mock";
@@ -260,12 +260,11 @@ impl crate::wire::document::Reassemble<MockFrame> for MockDocument {
 /// The decoder of [`MockScript`](super::MockScript): each scripted step is
 /// written through the completion writer.
 #[derive(Default)]
-pub struct MockDecoder<'id> {
+pub struct MockDecoder {
     /// The reasoning item each scripted id streams into, in start order.
     reasoning: Vec<(String, usize)>,
     /// The item index each scripted call id streams under.
     calls: HashMap<String, usize>,
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
 }
 
 /// The provider item a scripted id names, when it names one.
@@ -276,8 +275,8 @@ fn id_item(id: &str) -> serde_json::Value {
     )
 }
 
-impl<'id> MockDecoder<'id> {
-    fn call_index(&mut self, out: &mut Out<'id, Completion>, id: &str) -> usize {
+impl MockDecoder {
+    fn call_index(&mut self, out: &mut Out<'_, Completion>, id: &str) -> usize {
         if let Some(index) = self.calls.get(id) {
             return *index;
         }
@@ -291,8 +290,8 @@ impl<'id> MockDecoder<'id> {
     fn event(
         &mut self,
         event: MockStreamEvent,
-        mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+        mut out: Out<'_, Completion>,
+    ) -> Result<(), ProviderError> {
         match event {
             MockStreamEvent::Text(text) => {
                 out.run(Block::Text, &text)?;
@@ -420,43 +419,45 @@ impl<'id> MockDecoder<'id> {
                 for (_, index) in std::mem::take(&mut self.reasoning) {
                     out.finish(index)?;
                 }
-                return Ok(out.end(finish));
+                out.end(finish);
+                return Ok(());
             }
             MockStreamEvent::Error(error) => return Err(error.into_completion_error()),
         }
-        Ok(Flow::More)
+        Ok(())
     }
 
     fn response(
         &mut self,
         response: CompletionResponse,
-        mut out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+        mut out: Out<'_, Completion>,
+    ) -> Result<(), ProviderError> {
         for content in response.choice.iter().cloned() {
             out.content(content)?;
         }
-        Ok(out.end(Finish {
+        out.end(Finish {
             usage: response.usage,
             reason: response.finish_reason(),
             response_id: response.response_id().map(str::to_owned),
             model: response.model().map(str::to_owned),
             error: response.error.clone(),
-        }))
+        });
+        Ok(())
     }
 }
 
-impl<'id> Decoder<'id, Completion, MockFrame> for MockDecoder<'id> {
+impl Decoder<Completion, MockFrame> for MockDecoder {
     type Event = MockFrame;
 
     fn classify(&self, frame: MockFrame) -> WireEvent<MockFrame> {
         WireEvent::Known(frame)
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         frame: MockFrame,
         out: Out<'id, Completion>,
-    ) -> Result<Flow, ProviderError> {
+    ) -> Result<(), ProviderError> {
         match frame {
             MockFrame::Event(event) => self.event(event, out),
             MockFrame::Response(response) => self.response(*response, out),

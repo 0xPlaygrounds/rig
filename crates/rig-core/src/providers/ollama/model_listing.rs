@@ -59,7 +59,6 @@ impl Wire for Models {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ListModelsResponse;
-    type Decoder<'id> = DocumentDecoder<ModelListing, Self::Event>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -76,8 +75,12 @@ impl Wire for Models {
 
     /// Decodes `GET /api/tags`. The daemon answers with every installed model at
     /// once, so there is no cursor to follow.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(
+        &self,
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    + crate::wasm_compat::WasmCompatSend
+    + 'static {
+        DocumentDecoder::<Self::Op, Self::Event>::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["models"]),
             |reply| {
                 Ok(ModelList::new(

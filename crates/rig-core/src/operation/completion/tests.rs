@@ -17,7 +17,7 @@ fn write(
     decode_with(ReplyFold::relayed("test"), "test", |reply| {
         let mut out = reply.out();
         write(&mut out)?;
-        let _ = out.end(Finish::default());
+        out.end(Finish::default());
         Ok(())
     })
 }
@@ -221,7 +221,7 @@ fn write_on_wire(
     decode_with(turn, "test", |reply| {
         let mut out = reply.out();
         write(&mut out)?;
-        let _ = out.end(finish);
+        out.end(finish);
         Ok(())
     })
 }
@@ -288,7 +288,7 @@ fn a_reply_records_where_each_item_keeps_its_blob() {
             name: name("lookup"),
         };
         out.whole(3, call, json!({"id": "call_1", "sig": "c"}), "{}")?;
-        let _ = out.end(stop(FinishReason::ToolCalls));
+        out.end(stop(FinishReason::ToolCalls));
         Ok(())
     });
     let blob = |block: &AssistantContent| {
@@ -1055,7 +1055,7 @@ fn write_from(
     response(decode_with(ReplyFold::new(origin), "test", |reply| {
         let mut out = reply.out();
         write(&mut out)?;
-        let _ = out.end(end);
+        out.end(end);
         Ok(())
     }))
 }
@@ -1390,7 +1390,7 @@ fn a_reply_is_priced_by_the_wire_facts() {
             ..Finish::default()
         };
         let response = response(decode_with(turn, "test", |reply| {
-            let _ = reply.out().end(end);
+            reply.out().end(end);
             Ok(())
         }));
         let cost = response.usage.cost.expect("the facts price the model");
@@ -1453,7 +1453,7 @@ fn subscription_and_local_providers_have_no_catalog_cost() {
         let unpriced = |usage: Usage| {
             let fold = ReplyFold::new(origin(vendor, model));
             response(decode_with(fold, "test", |reply| {
-                let _ = reply.out().end(Finish {
+                reply.out().end(Finish {
                     usage,
                     ..Finish::default()
                 });
@@ -1500,7 +1500,7 @@ fn calls_closed_unfinished_at_one_index_both_end_with_the_reply() {
             out.push(0, arguments)?;
             out.close(0)?;
         }
-        let _ = out.end(Finish {
+        out.end(Finish {
             reason: Some(crate::completion::FinishReason::Length),
             ..Finish::default()
         });
