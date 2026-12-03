@@ -231,6 +231,9 @@ impl fmt::Display for EffectFamily {
 pub trait Family: sealed::Sealed + Clone + Copy + Send + Sync + 'static {
     /// The family this marker names.
     const FAMILY: EffectFamily;
+    /// The [`EffectKind::Custom`] label a handler must serve, for a
+    /// [`CustomEffect`]; `None` for the built-in families.
+    const CUSTOM_KIND: Option<&'static str> = None;
     /// What a typed dispatch of this family takes.
     type Request: WasmCompatSend + 'static;
     /// What it resolves to.
@@ -252,6 +255,15 @@ pub trait Family: sealed::Sealed + Clone + Copy + Send + Sync + 'static {
                 outcome.family()
             ),
         )
+    }
+    /// Whether a handler described by `family` serves this family: the
+    /// same family and, for a [`CustomEffect`], the same kind label.
+    fn served_by(family: &FamilyDescriptor) -> bool {
+        family.family() == Self::FAMILY
+            && match (Self::CUSTOM_KIND, family) {
+                (Some(wanted), FamilyDescriptor::Custom { kind }) => kind == wanted,
+                _ => true,
+            }
     }
 }
 
@@ -442,6 +454,7 @@ pub mod family {
 
     impl<E: CustomEffect> Family for Custom<E> {
         const FAMILY: EffectFamily = EffectFamily::Custom;
+        const CUSTOM_KIND: Option<&'static str> = Some(E::KIND);
         type Request = E;
         type Answer = E::Answer;
 

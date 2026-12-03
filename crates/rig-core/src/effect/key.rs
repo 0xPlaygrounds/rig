@@ -18,7 +18,15 @@ use super::{Family, HandlerKey};
 /// A handler key tagged with its effect family. Serializes as the underlying
 /// string without the family tag. Deserialization and [`Self::new_unchecked`]
 /// do not validate a registration; hosts must ensure the key serves `F`.
-/// Implements `Send + Sync` independently of `F`.
+/// Implements `Send + Sync` independently of `F`. Keys of two families are
+/// two types:
+///
+/// ```compile_fail,E0308
+/// use rig_core::effect::{Key, family};
+///
+/// fn model(_: &Key<family::Completion>) {}
+/// model(&Key::<family::Tool>::new_unchecked("tool:add".into()));
+/// ```
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent, bound = "")]
 pub struct Key<F: Family> {
@@ -30,8 +38,8 @@ pub struct Key<F: Family> {
 impl<F: Family> Key<F> {
     /// Assert that `raw` serves `F`. The one place a family is asserted
     /// rather than proven: for a host that registered the handler itself
-    /// and knows what it serves. A wrong assertion fails at bind time
-    /// (`HandlerUnavailable`) or at the first dispatch, not silently.
+    /// and knows what it serves. A wrong assertion, of the family or of a
+    /// custom effect's kind, fails at bind time (`HandlerUnavailable`).
     pub const fn new_unchecked(raw: HandlerKey) -> Self {
         Self {
             raw,

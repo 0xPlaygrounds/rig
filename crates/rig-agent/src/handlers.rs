@@ -34,8 +34,8 @@ use tracing::Instrument;
 use rig_core::{
     completion::{CompletionRequest, ModelRef, ProviderCapabilities},
     effect::{
-        Answered, CustomEffect, EffectFamily, EffectId, EffectKind, Family, FamilyDescriptor,
-        HandlerDescriptor, HandlerKey, Key, RetrieveQuery, RetrievedDocuments, family,
+        Answered, CustomEffect, EffectId, EffectKind, Family, FamilyDescriptor, HandlerDescriptor,
+        HandlerKey, Key, RetrieveQuery, RetrievedDocuments, family,
     },
     error::{ErrorKind, ErrorReport},
     serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Serve, catch_panics},
@@ -458,14 +458,15 @@ impl Handlers {
     }
 
     /// Bind a typed view to `key`, checking the handler's family against
-    /// `F` now rather than at first dispatch.
+    /// `F` now rather than at first dispatch. For a
+    /// [`CustomEffect`](rig_core::effect::CustomEffect) the
+    /// handler must also serve its kind label.
     pub fn handle<F: Family>(&self, key: &HandlerKey) -> Result<Handle<F>, ErrorReport> {
         let descriptor = self
             .descriptor(key)
             .ok_or_else(|| handler_unavailable(key))?;
-        let found = descriptor.family.family();
-        if found != F::FAMILY {
-            return Err(family_mismatch(key, F::FAMILY, found));
+        if !F::served_by(&descriptor.family) {
+            return Err(family_mismatch::<F>(key, &descriptor.family));
         }
         Ok(Handle {
             handlers: self.clone(),
@@ -474,7 +475,27 @@ impl Handlers {
         })
     }
 
-    /// Bind a typed key, checking that a handler of its family serves it.
+    /// Bind a typed key, checking that a handler of its family (and, for a
+    /// custom effect, its kind) serves it: a key read from a string or a log
+    /// asserts its family, and the assertion is checked here. A typed key
+    /// of another family does not bind to this family's handle:
+    ///
+    /// ```compile_fail,E0308
+    /// use rig_agent::handlers::{Handlers, ModelHandle};
+    /// use rig_core::effect::{Key, family};
+    ///
+    /// let key = Key::<family::Tool>::new_unchecked("tool:add".into());
+    /// let model: ModelHandle = Handlers::default().bind(&key)?;
+    /// # Ok::<(), rig_core::error::ErrorReport>(())
+    /// ```
+    ///
+    /// and a type that is no family is no key:
+    ///
+    /// ```compile_fail,E0277
+    /// use rig_core::effect::Key;
+    ///
+    /// let key = Key::<String>::new_unchecked("model".into());
+    /// ```
     pub fn bind<F: Family>(&self, key: &Key<F>) -> Result<Handle<F>, ErrorReport> {
         self.handle(key.raw())
     }
@@ -485,18 +506,7 @@ impl Handlers {
         &self,
         key: &HandlerKey,
     ) -> Result<Handle<family::Custom<E>>, ErrorReport> {
-        let handle = self.handle::<family::Custom<E>>(key)?;
-        match &handle.descriptor.family {
-            FamilyDescriptor::Custom { kind } if kind == E::KIND => Ok(handle),
-            FamilyDescriptor::Custom { kind } => Err(ErrorReport::new(
-                ErrorKind::HandlerUnavailable,
-                format!(
-                    "handler `{key}` serves the custom kind `{kind}`, not `{}`",
-                    E::KIND
-                ),
-            )),
-            other => Err(family_mismatch(key, EffectFamily::Custom, other.family())),
-        }
+        self.handle(key)
     }
 }
 
@@ -569,11 +579,18 @@ fn handler_unavailable(key: &HandlerKey) -> ErrorReport {
     .with_retryable(false)
 }
 
-fn family_mismatch(key: &HandlerKey, wanted: EffectFamily, found: EffectFamily) -> ErrorReport {
-    ErrorReport::new(
-        ErrorKind::HandlerUnavailable,
-        format!("handler `{key}` serves the {found} family, not {wanted}"),
-    )
+fn family_mismatch<F: Family>(key: &HandlerKey, found: &FamilyDescriptor) -> ErrorReport {
+    let message = match (F::CUSTOM_KIND, found) {
+        (Some(wanted), FamilyDescriptor::Custom { kind }) => {
+            format!("handler `{key}` serves the custom kind `{kind}`, not `{wanted}`")
+        }
+        _ => format!(
+            "handler `{key}` serves the {} family, not {}",
+            found.family(),
+            F::FAMILY
+        ),
+    };
+    ErrorReport::new(ErrorKind::HandlerUnavailable, message)
 }
 
 /// A typed view over a [`Handlers`] key for the family `F`.

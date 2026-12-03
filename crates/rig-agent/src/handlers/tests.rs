@@ -190,3 +190,49 @@ async fn dropping_a_dispatch_cancels_it_and_records_the_cancellation() {
         [record] if record.outcome.as_ref().err().map(|report| report.kind) == Some(ErrorKind::Cancelled)
     ));
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Note;
+
+impl rig_core::effect::CustomEffect for Note {
+    const KIND: &'static str = "test:note";
+    type Answer = serde_json::Value;
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Other;
+
+impl rig_core::effect::CustomEffect for Other {
+    const KIND: &'static str = "test:other";
+    type Answer = serde_json::Value;
+}
+
+#[test]
+fn a_key_read_from_a_log_is_checked_for_its_family_and_kind_at_bind() {
+    use rig_core::effect::{Key, family};
+
+    let handlers = Handlers::default();
+    handlers.register("notes", Notes).expect("a fresh key");
+    let read = |json: &str| -> HandlerKey { serde_json::from_str(json).expect("a key") };
+
+    let note: Key<family::Custom<Note>> = Key::new_unchecked(read("\"notes\""));
+    assert!(handlers.bind(&note).is_ok());
+
+    let other: Key<family::Custom<Other>> = Key::new_unchecked(read("\"notes\""));
+    let report = handlers.bind(&other).expect_err("another custom kind");
+    assert_eq!(report.kind, ErrorKind::HandlerUnavailable);
+    assert!(
+        report.message.contains("`test:note`, not `test:other`"),
+        "{}",
+        report.message
+    );
+
+    let model: Key<family::Completion> = serde_json::from_str("\"notes\"").expect("a key");
+    let report = handlers.bind(&model).expect_err("another family");
+    assert_eq!(report.kind, ErrorKind::HandlerUnavailable);
+    assert!(
+        report.message.contains("custom family, not completion"),
+        "{}",
+        report.message
+    );
+}
