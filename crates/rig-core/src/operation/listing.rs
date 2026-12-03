@@ -3,9 +3,8 @@
 //!
 //! ```
 //! use rig_core::model::ModelList;
-//! use rig_core::operation::ModelPage;
 //!
-//! let page = ModelPage { models: ModelList::new(Vec::new()), next: None };
+//! let page = ModelList::new(Vec::new());
 //! assert!(page.next.is_none());
 //! ```
 
@@ -19,21 +18,12 @@ use crate::wire::{Call, Free, Operation, Wire};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelListing;
 
-/// One page of a model listing, and the cursor of the page after it.
-#[derive(Debug, Clone)]
-pub struct ModelPage {
-    /// The page's models, in the order the provider listed them.
-    pub models: ModelList,
-    /// The next page's cursor. `None` on the last page.
-    pub next: Option<String>,
-}
-
 impl Operation for ModelListing {
     /// The cursor of the page to read: `None` for the first.
     type Request = Option<String>;
     type Event = std::convert::Infallible;
-    type End = ModelPage;
-    type Response = ModelPage;
+    type End = ModelList;
+    type Response = ModelList;
     type Fold = Whole<Self>;
     type Emit = Free;
 
@@ -58,7 +48,7 @@ where
             let page = self.call_routed(cursor).await.map_err(|(error, path)| {
                 crate::model::listing::with_route(error, provider, &path)
             })?;
-            Ok((page.models, page.next))
+            Ok((page.data, page.next))
         })
         .await?;
         Ok(ModelList::new(pages.into_iter().flatten().collect()))
