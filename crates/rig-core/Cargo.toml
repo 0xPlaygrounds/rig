@@ -84,16 +84,18 @@ anyhow = { workspace = true }
 # sequence laws panic in ALL of rig's own suites while staying log-only in
 # downstream builds. `reqwest` gives the doc examples their clients.
 rig-core = { path = ".", features = ["reqwest", "test-utils"] }
+futures = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+base64 = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 # streaming identity/merge law property tests
 proptest = "1"
 assert_fs = { workspace = true }
 divan = { workspace = true }
-futures = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tokio-test = { workspace = true }
 redis = { workspace = true, features = ["tokio-comp", "aio", "vector-sets"] }
-base64 = { workspace = true }
 # required for otel
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["rt-tokio"] }

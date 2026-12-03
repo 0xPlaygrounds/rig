@@ -18,8 +18,11 @@ impl ContextValue for Tag {
 
 #[tokio::test]
 async fn dynamic_tool_borrows_context_across_await_and_is_send_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<DynamicTool>();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DynamicTool>();
+    }
 
     let tool = DynamicTool::new_with_context(
         ToolName::new("borrow_ctx").expect("valid name"),

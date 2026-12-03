@@ -48,7 +48,8 @@ mod tests;
 /// (a typed registration); a handler with no one
 /// family names [`crate::effect::family::Dynamic`].
 ///
-/// A handler holding an `Rc` or a `Cell` is refused natively:
+/// A handler holding an `Rc` or a `Cell`, or keeping an `Rc` across an
+/// await, is refused natively (wasm accepts local-only handlers and futures):
 ///
 /// ```compile_fail
 /// use std::rc::Rc;

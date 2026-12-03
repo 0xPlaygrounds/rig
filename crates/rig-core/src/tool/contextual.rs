@@ -14,6 +14,7 @@
 use std::{future::Future, sync::Arc};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     completion::{ToolAnnotations, ToolDefinition, message::ToolName},
@@ -151,7 +152,7 @@ pub struct DynamicTool {
     callback: Arc<
         dyn for<'a> Fn(
                 &'a mut ToolContext,
-                serde_json::Value,
+                Value,
             ) -> WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>
             + Send
             + Sync,
@@ -160,7 +161,7 @@ pub struct DynamicTool {
     callback: Arc<
         dyn for<'a> Fn(
             &'a mut ToolContext,
-            serde_json::Value,
+            Value,
         ) -> WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>,
     >,
     liveness: Option<LivenessFn>,
@@ -171,13 +172,11 @@ impl DynamicTool {
     pub fn new<F>(
         name: ToolName,
         description: impl Into<String>,
-        parameters: serde_json::Value,
+        parameters: Value,
         callback: F,
     ) -> Self
     where
-        F: Fn(
-                serde_json::Value,
-            ) -> WasmBoxedFuture<'static, Result<ToolOutput, ToolExecutionError>>
+        F: Fn(Value) -> WasmBoxedFuture<'static, Result<ToolOutput, ToolExecutionError>>
             + WasmCompatSend
             + WasmCompatSync
             + 'static,
@@ -194,13 +193,13 @@ impl DynamicTool {
     pub fn new_with_context<F>(
         name: ToolName,
         description: impl Into<String>,
-        parameters: serde_json::Value,
+        parameters: Value,
         callback: F,
     ) -> Self
     where
         F: for<'a> Fn(
                 &'a mut ToolContext,
-                serde_json::Value,
+                Value,
             ) -> WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>
             + WasmCompatSend
             + WasmCompatSync
