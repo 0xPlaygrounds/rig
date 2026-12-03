@@ -218,7 +218,7 @@ fn a_key_read_from_a_log_is_checked_for_its_family_and_kind_at_bind() {
     let note: Key<Note> = Key::new_unchecked(read("\"notes\""));
     assert!(handlers.bind(&note).is_ok());
 
-    let other: Key<Other> = Key::new_unchecked(read("\"notes\""));
+    let other: Key<Other> = serde_json::from_str("\"notes\"").expect("a key");
     let report = handlers.bind(&other).expect_err("another custom kind");
     assert_eq!(report.kind, ErrorKind::HandlerUnavailable);
     assert!(
@@ -235,4 +235,69 @@ fn a_key_read_from_a_log_is_checked_for_its_family_and_kind_at_bind() {
         "{}",
         report.message
     );
+}
+
+/// Answers any custom effect, advertising `test:other`, and counts its calls.
+struct Others(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Serve for Others {
+    type Family = rig_core::effect::Dynamic;
+
+    fn descriptor(&self) -> HandlerDescriptor {
+        descriptor(
+            "notes",
+            FamilyDescriptor::Custom {
+                kind: "test:other".into(),
+            },
+        )
+    }
+
+    async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Reply::Outcome(Ok(Answered::Custom {
+            payload: serde_json::Value::Null,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn custom_kind_is_checked_at_dispatch_lookup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let unavailable = |outcome: Result<serde_json::Value, rig_core::error::ErrorReport>| {
+        outcome.err().map(|report| report.kind) == Some(ErrorKind::HandlerUnavailable)
+    };
+    let handlers = Handlers::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let key = HandlerKey::from("notes");
+    handlers.register("notes", Notes).expect("a fresh key");
+    let bound = handlers.handle::<Note>(&key).expect("serves test:note");
+    let early = bound.dispatch(Note);
+
+    handlers
+        .register("notes", Others(calls.clone()))
+        .expect("the same family");
+    assert!(
+        unavailable(early.await),
+        "a dispatch made before the replacement"
+    );
+    assert!(
+        unavailable(bound.dispatch(Note).await),
+        "a handle bound before it"
+    );
+    let raw = handlers.dispatch(&key, note(serde_json::Value::Null));
+    assert!(matches!(
+        raw.await,
+        Err(report) if report.kind == ErrorKind::HandlerUnavailable
+    ));
+
+    assert!(handlers.deregister(&key));
+    handlers
+        .register("notes", Others(calls.clone()))
+        .expect("a free key again");
+    assert!(
+        unavailable(bound.dispatch(Note).await),
+        "after re-registering"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

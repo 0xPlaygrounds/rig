@@ -304,16 +304,30 @@ impl Handlers {
         EffectId::from_raw(self.shared.next_id.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
-    /// The handler under `key` and the recorder, read under one lock.
+    /// The handler under `key` and the recorder, read under one lock. A
+    /// custom `kind` whose label differs from the one the handler advertises
+    /// is refused here, so a handle bound before a replacement cannot reach
+    /// a handler of another kind.
     fn lookup(
         &self,
         key: &HandlerKey,
+        kind: &EffectKind,
     ) -> Result<(ErasedHandler, Option<Arc<dyn Recorder + Send + Sync>>), ErrorReport> {
         let table = self.read();
-        let (handler, _) = table
+        let (handler, descriptor) = table
             .handlers
             .get(key)
             .ok_or_else(|| handler_unavailable(key))?;
+        if let (EffectKind::Custom { kind: wanted, .. }, FamilyDescriptor::Custom { kind: served }) =
+            (kind, &descriptor.family)
+            && **wanted != **served
+        {
+            return Err(ErrorReport::new(
+                ErrorKind::HandlerUnavailable,
+                format!("handler `{key}` serves the custom kind `{served}`, not `{wanted}`"),
+            )
+            .with_retryable(false));
+        }
         Ok((handler.clone(), table.recorder.clone()))
     }
 
@@ -322,7 +336,7 @@ impl Handlers {
     fn open(&self, id: EffectId, key: &HandlerKey, kind: &EffectKind, beside: Beside) -> Opened {
         let (handler, recorder) = match &beside.handler {
             Some(handler) => (handler.clone(), self.read().recorder.clone()),
-            None => self.lookup(key)?,
+            None => self.lookup(key, kind)?,
         };
         let mut dispatch = Dispatch::new(id, kind.streams());
         #[cfg(not(target_family = "wasm"))]
