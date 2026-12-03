@@ -173,6 +173,21 @@ fn read(reader: &mut BufReader<TcpStream>) -> Option<Request> {
     Some(request)
 }
 
+/// Default workflow states for the stand-in team.
+pub(crate) fn team_states() -> Value {
+    json!([
+        { "id": "state-triage", "name": "Triage", "type": "triage", "position": 0.0 },
+        { "id": "state-todo", "name": "Todo", "type": "unstarted", "position": 0.5 },
+        { "id": "state-progress", "name": "In Progress", "type": "started", "position": 1.0 },
+        { "id": "state-waiting", "name": "Waiting for Input", "type": "started", "position": 1.5 },
+        { "id": "state-diagnostic", "name": "Diagnostic Done", "type": "started", "position": 1.8 },
+        { "id": "state-review", "name": "In Review", "type": "started", "position": 2.0 },
+        { "id": "state-ready", "name": "Ready For Merge", "type": "started", "position": 3.0 },
+        { "id": "state-done", "name": "Done", "type": "completed", "position": 4.0 },
+        { "id": "state-canceled", "name": "Canceled", "type": "canceled", "position": 5.0 },
+    ])
+}
+
 /// What Linear answers `request`.
 pub(crate) fn linear(request: &Request) -> Reply {
     if request.path == "/oauth/token" {
@@ -196,23 +211,62 @@ pub(crate) fn linear(request: &Request) -> Reply {
             },
         })
     } else if query.contains("issue(id:") {
-        json!({ "issue": {
-            "id": "issue-uuid",
-            "identifier": "ENG-1",
-            "url": "https://linear.example/acme/issue/ENG-1",
-        } })
+        json!({
+            "viewer": { "id": APP_USER },
+            "issue": {
+                "id": "issue-uuid",
+                "identifier": "ENG-1",
+                "url": "https://linear.example/acme/issue/ENG-1",
+                "title": "Fix widget crash",
+                "description": null,
+                "branchName": null,
+                "priorityLabel": null,
+                "delegate": null,
+                "state": { "id": "state-todo", "name": "Todo", "type": "unstarted" },
+                "assignee": null,
+                "parent": null,
+                "project": null,
+                "labels": { "nodes": [] },
+                "attachments": { "nodes": [] },
+                "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                "team": { "states": { "nodes": team_states() } },
+            },
+        })
     } else if query.contains("agentSessionCreateOnIssue") {
         json!({ "agentSessionCreateOnIssue": {
             "success": true,
             "agentSession": { "id": SESSION_ID, "url": SESSION_URL },
         } })
     } else if query.contains("agentSession(id:") {
-        json!({ "agentSession": {
-            "id": SESSION_ID,
-            "url": SESSION_URL,
-            "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
-            "activities": { "nodes": [] },
-        } })
+        json!({
+            "viewer": { "id": APP_USER },
+            "agentSession": {
+                "id": SESSION_ID,
+                "url": SESSION_URL,
+                "creator": { "id": "human-1", "name": "Alice", "app": false },
+                "sourceComment": null,
+                "issue": {
+                    "id": "issue-uuid",
+                    "identifier": "ENG-1",
+                    "url": "https://linear.example/acme/issue/ENG-1",
+                    "title": "Fix widget crash",
+                    "description": null,
+                    "branchName": null,
+                    "priorityLabel": null,
+                    "delegate": null,
+                    "state": { "id": "state-todo", "name": "Todo", "type": "unstarted" },
+                    "assignee": null,
+                    "parent": null,
+                    "project": null,
+                    "labels": { "nodes": [] },
+                    "attachments": { "nodes": [] },
+                    "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                    "team": { "states": { "nodes": team_states() } },
+                },
+                "activities": { "nodes": [] },
+                "answers": { "nodes": [] },
+            },
+        })
     } else if query.contains("agentSessionUpdate") {
         json!({ "agentSessionUpdate": { "success": true } })
     } else if query.contains("agentActivityCreate") {

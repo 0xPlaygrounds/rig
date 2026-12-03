@@ -19,9 +19,11 @@
 //! `std::process::Command` passes its secrets on: start processes with
 //! `Processes`, and one that opens the user's browser starts
 //! [`browser_opener`]. What this protects from: tools, the model's commands,
-//! build scripts and proc macros, and helper programs. What it does not:
-//! the same user reading the agent's environment (`/proc/<pid>/environ`),
-//! and plugin code, which is trusted as all Bevy plugin code is.
+//! build scripts and proc macros, and helper programs. On Linux, loading a
+//! non-empty secret also marks the process non-dumpable (`PR_SET_DUMPABLE = 0`),
+//! preventing unprivileged child processes from reading `/proc/<pid>/environ`.
+//! What it does not protect from: a privileged (`root` / `CAP_SYS_PTRACE`)
+//! inspector or plugin code itself, which is trusted as all Bevy plugin code is.
 //!
 //! ```
 //! use rig_harness::prelude::*;
@@ -75,15 +77,17 @@ pub struct Secrets(BTreeMap<String, String>);
 
 impl Secrets {
     /// Every secret in this process's environment.
+    ///
+    /// On Linux, when at least one non-empty secret is present, marks the
+    /// process non-dumpable (`PR_SET_DUMPABLE = 0`) so unprivileged child
+    /// processes cannot read `/proc/<ppid>/environ`.
     pub fn from_env() -> Self {
-        Self(
-            std::env::vars_os()
-                .filter_map(|(name, value)| {
-                    Some((name.into_string().ok()?, value.into_string().ok()?))
-                })
-                .filter(|(name, _)| name.starts_with(env::SECRET_PREFIX))
-                .collect(),
-        )
+        let map: BTreeMap<String, String> = std::env::vars_os()
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+            .filter(|(name, _)| name.starts_with(env::SECRET_PREFIX))
+            .collect();
+        lock_dumpable_if_non_empty(&map);
+        Self(map)
     }
 
     /// The secret `name`, if given.
@@ -125,3 +129,21 @@ pub fn browser_opener(url: &str) -> std::process::Command {
     rig_harness_protocol::without_secrets(&mut command);
     command
 }
+
+#[cfg(target_os = "linux")]
+fn lock_dumpable_if_non_empty(map: &BTreeMap<String, String>) {
+    if map.values().any(|value| !value.is_empty()) {
+        // SAFETY: `PR_SET_DUMPABLE` with value `0` takes no pointers and marks
+        // this process non-dumpable so unprivileged child processes cannot read
+        // `/proc/<ppid>/environ`.
+        unsafe {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lock_dumpable_if_non_empty(_map: &BTreeMap<String, String>) {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

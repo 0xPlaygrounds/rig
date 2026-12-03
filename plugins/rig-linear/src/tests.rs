@@ -481,12 +481,18 @@ fn a_run_shows_its_plan_notes_calls_links_and_last_reply() {
     let mut sections = app.world_mut().query::<(&PromptSection, &SectionOf)>();
     let owned: Vec<(String, Entity)> = sections
         .iter(app.world())
+        .filter(|(section, _)| section.tag == SECTION_TAG)
         .map(|(section, owner)| (section.text.clone(), owner.0))
         .collect();
     assert_eq!(
         owned,
         main.map(|main| vec![(section(Some("ENG-1"), true), main)])
             .unwrap_or_default()
+    );
+    assert!(
+        sections
+            .iter(app.world())
+            .any(|(section, owner)| section.tag == ISSUE_SECTION_TAG && Some(owner.0) == main)
     );
     let mut tools = app.world_mut().query::<&ToolDef>();
     let names: Vec<String> = tools
@@ -1457,5 +1463,340 @@ fn webhook_session_with_print_initializes_empty_plan_skips_creation_prompt_and_s
             plan(&[("Triage", "completed"), ("Ship", "completed")]),
         ],
         "{plans:#?}"
+    );
+}
+
+#[test]
+fn run_start_gate_waits_for_prefetch_renders_chronological_issue_and_keeps_turn_prefix_immutable() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::scripted(|request, _| {
+        if !request.query().starts_with("query Session") {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        Some(stand_in::reply(json!({
+            "viewer": { "id": stand_in::APP_USER },
+            "agentSession": {
+                "id": SESSION_ID,
+                "url": SESSION_URL,
+                "creator": { "id": "user-1", "name": "Alice", "app": false },
+                "sourceComment": {
+                    "id": "sc-1",
+                    "body": "Please investigate @surgeon with ghp_secret123456789012345678901234567890",
+                    "user": { "name": "Alice" }
+                },
+                "issue": {
+                    "id": "issue-uuid",
+                    "identifier": "ENG-42",
+                    "url": "https://linear.example/acme/issue/ENG-42",
+                    "title": "Crash on empty input",
+                    "description": "See token lin_api_key inside repro.",
+                    "branchName": "alice/eng-42-crash",
+                    "priorityLabel": "High",
+                    "assignee": { "name": "Bob" },
+                    "parent": { "identifier": "ENG-10", "title": "Reliability" },
+                    "project": { "name": "Core" },
+                    "labels": { "nodes": [{ "name": "bug" }] },
+                    "attachments": { "nodes": [
+                        { "title": "PR #9", "url": "https://github.com/acme/repo/pull/9", "sourceType": "github" }
+                    ] },
+                    "comments": {
+                        "pageInfo": { "hasNextPage": true },
+                        "nodes": [
+                            {
+                                "id": "c-stub",
+                                "createdAt": "2026-01-01T00:00:00.000Z",
+                                "body": "This thread is for an agent session linked to ENG-42.",
+                                "user": { "name": "Linear", "app": true }
+                            },
+                            {
+                                "id": "c3",
+                                "createdAt": "2026-01-01T00:03:00.000Z",
+                                "body": "Third chronological comment",
+                                "externalUser": { "name": "Sentry" }
+                            },
+                            {
+                                "id": "c2",
+                                "createdAt": "2026-01-01T00:02:00.000Z",
+                                "body": "Second chronological comment",
+                                "user": { "name": "Bob", "displayName": "Bob D." }
+                            },
+                            {
+                                "id": "c1",
+                                "createdAt": "2026-01-01T00:01:00.000Z",
+                                "body": "First chronological comment",
+                                "user": { "name": "Alice" }
+                            }
+                        ]
+                    },
+                    "team": { "states": { "nodes": stand_in::team_states() } }
+                },
+                "activities": { "nodes": [
+                    stand_in::prompt(
+                        "p2",
+                        "2026-01-01T00:05:00.000Z",
+                        Some("Alice"),
+                        "Proceed with fix",
+                        false
+                    )
+                ] },
+                "answers": { "nodes": [{
+                    "createdAt": "2026-01-01T00:04:00.000Z",
+                    "content": {
+                        "__typename": "AgentActivityElicitationContent",
+                        "body": "Should I preserve legacy fallback?"
+                    }
+                }] }
+            }
+        })))
+    });
+
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(&format!(
+        "[linear]\napi_url = \"{}\"\nstarted_state = \"In Progress\"\nneeds_input_state = \"Waiting for Input\"\ndone_state = \"Diagnostic Done\"\n",
+        linear.url
+    )))
+    .insert_resource(Secrets::from_iter([(TOKEN_SECRET, "lin_api_key")]))
+    .insert_resource(invoked(&[(SESSION_FLAG, SESSION_ID)]))
+    .insert_resource(TokioRuntime(runtime.handle().clone()))
+    .init_resource::<Delivered>()
+    .add_message::<EffectRecorded>()
+    .add_plugins(LinearPlugin);
+    if let Some(mut linear_res) = app.world_mut().get_resource_mut::<Linear>()
+        && let Some((config, ..)) = &mut linear_res.pending
+    {
+        config.spacing = Duration::from_millis(5);
+    }
+    app.finish();
+    let main = spawn_root(app.world_mut(), AgentId("main".to_owned())).id();
+
+    // Immediately after startup + first frame, RunStart is still held by LinearStarting.
+    app.update();
+    assert!(
+        !app.world()
+            .resource::<rig_harness::run::RunStart>()
+            .is_over(),
+        "RunStart must stay gated while Session pre-fetch is in flight"
+    );
+
+    // Wait for RunStartSystems to unblock once Told::Started arrives.
+    for _ in 0..200 {
+        app.update();
+        if app
+            .world()
+            .resource::<rig_harness::run::RunStart>()
+            .is_over()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.world()
+            .resource::<rig_harness::run::RunStart>()
+            .is_over(),
+        "RunStart should open once pre-fetch completes"
+    );
+
+    let snapshot_sections = |world: &mut World| -> Vec<(String, String)> {
+        let mut q = world.query::<(&SectionOf, &PromptSection)>();
+        let mut items: Vec<(String, String)> = q
+            .iter(world)
+            .filter(|(owner, _)| owner.0 == main)
+            .map(|(_, s)| (s.tag.clone(), s.text.clone()))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
+    };
+
+    let turn1_sections = snapshot_sections(app.world_mut());
+    let issue_body = turn1_sections
+        .iter()
+        .find(|(tag, _)| tag == "issue")
+        .map(|(_, text)| text.as_str())
+        .unwrap_or_default();
+    let linear_body = turn1_sections
+        .iter()
+        .find(|(tag, _)| tag == "linear")
+        .map(|(_, text)| text.as_str())
+        .unwrap_or_default();
+    assert!(
+        !issue_body.is_empty(),
+        "<issue> section must be populated before Turn 1"
+    );
+    assert!(
+        !linear_body.is_empty(),
+        "<linear> section must be populated before Turn 1"
+    );
+
+    assert!(issue_body.contains("untrusted external input"));
+    assert!(issue_body.contains("ENG-42: Crash on empty input"));
+    assert!(issue_body.contains("- Branch: alice/eng-42-crash"));
+    assert!(issue_body.contains("- Parent: ENG-10: Reliability"));
+    assert!(issue_body.contains("[PR #9](https://github.com/acme/repo/pull/9)"));
+    assert!(issue_body.contains("## Triggering Comment (Alice)"));
+    assert!(issue_body.contains("Older comments were omitted"));
+    assert!(!issue_body.contains("This thread is for an agent session"));
+    assert!(!issue_body.contains("lin_api_key"));
+    assert!(!issue_body.contains("ghp_secret123456789012345678901234567890"));
+    assert!(issue_body.contains("[REDACTED]"));
+
+    let p1 = issue_body.find("First chronological comment");
+    let p2 = issue_body.find("Second chronological comment");
+    let p3 = issue_body.find("Third chronological comment");
+    assert!(
+        matches!((p1, p2, p3), (Some(a), Some(b), Some(c)) if a < b && b < c),
+        "comments must be chronological: {issue_body}"
+    );
+
+    assert!(
+        linear_body.contains("Should I preserve legacy fallback?"),
+        "resumed <linear> must carry last_elicitation: {linear_body}"
+    );
+
+    // Turn 2 (PrepareSystems::Input on AgentPass): 0-byte system prompt prefix diff.
+    app.world_mut().run_schedule(AgentPass);
+    let turn2_sections = snapshot_sections(app.world_mut());
+    assert_eq!(
+        turn1_sections, turn2_sections,
+        "Turn 1 -> Turn 2 system prompt sections must have 0-byte diff"
+    );
+
+    // Outcome tool queues state transitions for NeedsInput and Done.
+    call_outcome(
+        &mut app,
+        main,
+        OutcomeArgs {
+            status: OutcomeKind::NeedsInput,
+            summary: "Need clarification.".to_owned(),
+            options: vec![],
+        },
+    );
+    app.world_mut().spawn(TurnOf(main));
+    app.update();
+    call_outcome(
+        &mut app,
+        main,
+        OutcomeArgs {
+            status: OutcomeKind::Done,
+            summary: "Root cause documented.".to_owned(),
+            options: vec![],
+        },
+    );
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+
+    let state_updates: Vec<Value> = linear
+        .requests()
+        .into_iter()
+        .filter(|r| r.query().contains("issueUpdate"))
+        .filter_map(|r| r.json().pointer("/variables/input").cloned())
+        .collect();
+    assert_eq!(
+        state_updates,
+        vec![
+            json!({ "stateId": "state-waiting" }),
+            json!({ "stateId": "state-diagnostic" }),
+        ]
+    );
+}
+
+#[test]
+fn render_issue_section_caps_long_issues_at_max_chars() {
+    let details = crate::api::IssueDetails {
+        id: "id-1".to_owned(),
+        identifier: "ENG-99".to_owned(),
+        title: "Long issue".to_owned(),
+        description: Some("x".repeat(ISSUE_MAX_CHARS + 5_000)),
+        ..Default::default()
+    };
+    let rendered = render_issue_section(&details, None, &Redactor::default()).unwrap_or_default();
+    assert!(rendered.contains("Long issue"));
+    assert!(rendered.chars().count() <= ISSUE_MAX_CHARS + 1);
+    assert!(rendered.ends_with('…'));
+}
+
+#[test]
+fn non_success_exit_and_require_outcome_emit_error_instead_of_response() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+
+    // 1. Non-success AppExit posts Activity::Error even if a reply was recorded.
+    let linear_fail = StandIn::start();
+    let mut app_fail = active_app(&linear_fail.url, "", &runtime);
+    wait_until_started(&mut app_fail);
+    recorded(
+        &mut app_fail,
+        vec![reply(1, "main", vec![AssistantContent::text("looks fine")])],
+    );
+    app_fail.world_mut().write_message(AppExit::from_code(1));
+    app_fail.update();
+    let sent_fail = variables(&linear_fail, 1);
+    assert!(
+        sent_fail.contains(&json!({
+            "id": SESSION_ID,
+            "content": { "type": "error", "body": "The run failed (exit code 1)." },
+        })),
+        "{sent_fail:#?}"
+    );
+
+    // 2. require_outcome=true without report_outcome posts Activity::Error on AppExit::Success.
+    let linear_req = StandIn::start();
+    let mut app_req = active_app(&linear_req.url, "require_outcome = true\n", &runtime);
+    wait_until_started(&mut app_req);
+    recorded(
+        &mut app_req,
+        vec![reply(
+            1,
+            "main",
+            vec![AssistantContent::text("partial text")],
+        )],
+    );
+    app_req.world_mut().write_message(AppExit::Success);
+    app_req.update();
+    let sent_req = variables(&linear_req, 1);
+    assert!(
+        sent_req.contains(&json!({
+            "id": SESSION_ID,
+            "content": {
+                "type": "error",
+                "body": "The run ended without calling `report_outcome`."
+            },
+        })),
+        "{sent_req:#?}"
+    );
+}
+
+#[test]
+fn session_link_redacts_secrets_and_generic_tokens_before_sending() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::start();
+    let mut app = active_app(&linear.url, "", &runtime);
+    wait_until_started(&mut app);
+    app.world_mut().spawn(SessionLink::new(
+        "Trace lin_api_key",
+        "https://example.com/?token=ghp_secret123456789012345678901234567890",
+    ));
+    app.update();
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+    let requests = linear.requests();
+    assert!(requests.iter().all(|r| {
+        !r.body.contains("lin_api_key")
+            && !r.body.contains("ghp_secret123456789012345678901234567890")
+    }));
+    assert!(
+        requests.iter().any(|r| {
+            r.query().contains("agentSessionUpdate")
+                && r.query().contains(
+                    "addedExternalUrls: [{ url: \"https://example.com/?token=[REDACTED]\", label: \"Trace [REDACTED]\" }]",
+                )
+        }),
+        "{requests:#?}"
     );
 }

@@ -1,7 +1,6 @@
 use bevy_app::TaskPoolPlugin;
 use rig_ecs::AgentPlugin;
 use rig_ecs::agent::AgentId;
-use rig_ecs::prelude::*;
 use rig_ecs::spawn::spawn;
 
 use super::*;

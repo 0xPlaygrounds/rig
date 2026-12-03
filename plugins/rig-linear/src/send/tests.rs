@@ -63,6 +63,7 @@ fn kinds(queue: &VecDeque<Job>) -> Vec<String> {
                 let labels: Vec<&str> = links.iter().map(|link| link.label.as_str()).collect();
                 format!("links {}", labels.join(","))
             }
+            Job::TransitionState(state) => format!("state {state}"),
             Job::Close(_) => "close".to_owned(),
         })
         .collect()
@@ -133,6 +134,8 @@ fn config(url: &str, credentials: Credentials, target: Target) -> Config {
         spacing: Duration::from_millis(5),
         listen: None,
         claim: false,
+        started_state: Some("In Progress".to_owned()),
+        needs_input_state: Some("Waiting for Input".to_owned()),
     }
 }
 
@@ -245,17 +248,18 @@ fn an_issue_gets_a_session_then_the_plan_then_the_coalesced_activities() {
     config.plan = Some(json!([{ "content": "Fix it", "status": "pending" }]));
     let started = run_with(config, vec![note("Looking."), action("ls"), action("make")]);
     assert_eq!(
-        started,
-        Some(Started {
-            id: SESSION_ID.to_owned(),
-            url: Some(SESSION_URL.to_owned()),
-            issue: Some("ENG-1".to_owned()),
-            has_plan: false,
-        })
+        started.as_ref().map(|s| (
+            s.id.as_str(),
+            s.url.as_deref(),
+            s.issue.as_deref(),
+            s.has_plan
+        )),
+        Some((SESSION_ID, Some(SESSION_URL), Some("ENG-1"), false))
     );
+    assert!(started.and_then(|s| s.issue_details).is_some());
     let expected = vec![
         json!({
-            "query": "query Issue($id: String!) { issue(id: $id) { id identifier url } }",
+            "query": format!("query Issue($id: String!) {{ viewer {{ id }} issue(id: $id) {{ {} }} }}", crate::api::ISSUE_FIELDS),
             "variables": { "id": "ENG-1" },
         }),
         json!({
@@ -303,13 +307,13 @@ fn client_credentials_are_exchanged_once_for_a_bearer_token() {
     let target = Target::Session(SESSION_ID.to_owned());
     let started = run_with(config(&linear.url, credentials, target), vec![note("Hi.")]);
     assert_eq!(
-        started,
-        Some(Started {
-            id: SESSION_ID.to_owned(),
-            url: Some(SESSION_URL.to_owned()),
-            issue: Some("ENG-1".to_owned()),
-            has_plan: false,
-        })
+        started.as_ref().map(|s| (
+            s.id.as_str(),
+            s.url.as_deref(),
+            s.issue.as_deref(),
+            s.has_plan
+        )),
+        Some((SESSION_ID, Some(SESSION_URL), Some("ENG-1"), false))
     );
     let requests = linear.requests();
     let paths: Vec<&str> = requests
@@ -336,12 +340,18 @@ fn client_credentials_are_exchanged_once_for_a_bearer_token() {
     assert_eq!(
         bodies.get(1),
         Some(&json!({
-            "query": "query Session($id: String!) { agentSession(id: $id) { id createdAt url plan \
-                      issue { id identifier } activities(first: 50, filter: { type: { eq: \
-                      \"prompt\" } }) { nodes { id createdAt signal user { name app } content { \
-                      __typename ... on AgentActivityPromptContent { body } } } } answers: \
-                      activities(first: 1, filter: { type: { in: [\"response\", \"error\", \
-                      \"elicitation\"] } }) { nodes { createdAt } } } }",
+            "query": format!(
+                "query Session($id: String!) {{ viewer {{ id }} agentSession(id: $id) {{ \
+                 id createdAt url plan creator {{ id name app }} \
+                 sourceComment {{ id body user {{ name }} externalUser {{ name }} }} \
+                 issue {{ {} }} \
+                 activities(first: 50, filter: {{ type: {{ eq: \"prompt\" }} }}) {{ nodes {{ \
+                 id createdAt signal user {{ name app }} content {{ __typename \
+                 ... on AgentActivityPromptContent {{ body }} }} }} }} \
+                 answers: activities(first: 1, filter: {{ type: {{ in: [\"response\", \"error\", \"elicitation\"] }} }}) {{ \
+                 nodes {{ createdAt content {{ __typename ... on AgentActivityElicitationContent {{ body }} }} }} }} }} }}",
+                crate::api::ISSUE_FIELDS
+            ),
             "variables": { "id": SESSION_ID },
         }))
     );
@@ -1038,5 +1048,256 @@ fn skip_creation_prompt_omits_delegation_prompt_at_creation_but_keeps_follow_ups
             body: "Proceed with option A.".to_owned(),
             by: Some("Ana".to_owned()),
         }]
+    );
+}
+
+#[test]
+fn workflow_claim_respects_human_vs_automation_and_never_regresses_review_or_terminal() {
+    let claim_with_state = |state_id: &str,
+                            state_name: &str,
+                            state_type: &str,
+                            creator: Value,
+                            delegate: Value|
+     -> Vec<Value> {
+        let state_id = state_id.to_owned();
+        let state_name = state_name.to_owned();
+        let state_type = state_type.to_owned();
+        let linear = StandIn::scripted(move |request, _| {
+            request.query().starts_with("query Session").then(|| {
+                stand_in::reply(json!({
+                    "viewer": { "id": APP_USER },
+                    "agentSession": {
+                        "id": SESSION_ID,
+                        "url": SESSION_URL,
+                        "creator": creator,
+                        "issue": {
+                            "id": "issue-uuid",
+                            "identifier": "ENG-1",
+                            "url": "https://linear.example/acme/issue/ENG-1",
+                            "title": "Sample",
+                            "delegate": delegate,
+                            "state": { "id": state_id, "name": state_name, "type": state_type },
+                            "team": { "states": { "nodes": stand_in::team_states() } },
+                        },
+                        "activities": { "nodes": [] },
+                        "answers": { "nodes": [] },
+                    }
+                }))
+            })
+        });
+        let mut cfg = config(
+            &linear.url,
+            Credentials::Token("lin_api_key".to_owned()),
+            Target::Session(SESSION_ID.to_owned()),
+        );
+        cfg.claim = true;
+        run_with(cfg, Vec::new());
+        linear
+            .requests()
+            .into_iter()
+            .filter(|r| r.query().contains("issueUpdate"))
+            .filter_map(|r| r.json().pointer("/variables/input").cloned())
+            .collect()
+    };
+
+    let human = json!({ "id": "user-1", "name": "Alice", "app": false });
+    let app_creator = json!({ "id": APP_USER, "name": "Bot", "app": true });
+
+    // Human delegation moves Triage -> In Progress (+ delegateId).
+    assert_eq!(
+        claim_with_state(
+            "state-triage",
+            "Triage",
+            "triage",
+            human.clone(),
+            Value::Null
+        ),
+        vec![json!({ "delegateId": APP_USER, "stateId": "state-progress" })]
+    );
+
+    // Automation (app creator or null creator) leaves Triage untouched, setting delegate if unset.
+    assert_eq!(
+        claim_with_state(
+            "state-triage",
+            "Triage",
+            "triage",
+            app_creator.clone(),
+            Value::Null
+        ),
+        vec![json!({ "delegateId": APP_USER })]
+    );
+    assert_eq!(
+        claim_with_state(
+            "state-triage",
+            "Triage",
+            "triage",
+            Value::Null,
+            json!({ "id": APP_USER })
+        ),
+        Vec::<Value>::new()
+    );
+
+    // Automation / Surgeon starting on Diagnostic Done moves -> In Progress.
+    assert_eq!(
+        claim_with_state(
+            "state-diagnostic",
+            "Diagnostic Done",
+            "started",
+            app_creator,
+            json!({ "id": APP_USER }),
+        ),
+        vec![json!({ "stateId": "state-progress" })]
+    );
+
+    // Review and terminal states never regress.
+    for (sid, name, kind) in [
+        ("state-review", "In Review", "started"),
+        ("state-ready", "Ready For Merge", "started"),
+        ("state-done", "Done", "completed"),
+        ("state-canceled", "Canceled", "canceled"),
+        ("state-dup", "Duplicate", "canceled"),
+    ] {
+        assert_eq!(
+            claim_with_state(sid, name, kind, human.clone(), json!({ "id": APP_USER })),
+            Vec::<Value>::new(),
+            "state {name} must never regress on claim"
+        );
+    }
+}
+
+#[test]
+fn waiting_for_input_moves_back_to_in_progress_on_resume_and_live_reply() {
+    let waiting_session = || {
+        StandIn::scripted(|request, _| {
+            request.query().starts_with("query Session").then(|| {
+                stand_in::reply(json!({
+                    "viewer": { "id": APP_USER },
+                    "agentSession": {
+                        "id": SESSION_ID,
+                        "url": SESSION_URL,
+                        "creator": { "id": "user-1", "name": "Alice", "app": false },
+                        "issue": {
+                            "id": "issue-uuid",
+                            "identifier": "ENG-1",
+                            "url": "https://linear.example/acme/issue/ENG-1",
+                            "title": "Sample",
+                            "delegate": { "id": APP_USER },
+                            "state": { "id": "state-waiting", "name": "Waiting for Input", "type": "started" },
+                            "team": { "states": { "nodes": stand_in::team_states() } },
+                        },
+                        "activities": { "nodes": [
+                            stand_in::prompt("p1", "2026-01-01T00:05:00.000Z", Some("Alice"), "Yes, ship it.", false)
+                        ] },
+                        "answers": { "nodes": [{
+                            "createdAt": "2026-01-01T00:01:00.000Z",
+                            "content": { "__typename": "AgentActivityElicitationContent", "body": "Which option?" }
+                        }] },
+                    }
+                }))
+            })
+        })
+    };
+
+    // 1. Cold resume without claim moves Waiting for Input -> In Progress.
+    let linear_resume = waiting_session();
+    let cfg_resume = config(
+        &linear_resume.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    let _ = run_while(cfg_resume, || ());
+    assert_eq!(
+        linear_resume
+            .requests()
+            .into_iter()
+            .filter(|r| r.query().contains("issueUpdate"))
+            .filter_map(|r| r.json().pointer("/variables/input").cloned())
+            .collect::<Vec<_>>(),
+        vec![json!({ "stateId": "state-progress" })]
+    );
+
+    // 2. Live prompt during an active session moves Waiting for Input -> In Progress.
+    let linear_live = StandIn::scripted(|request, _| {
+        request.query().starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "viewer": { "id": APP_USER },
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "url": SESSION_URL,
+                    "creator": { "id": "user-1", "name": "Alice", "app": false },
+                    "issue": {
+                        "id": "issue-uuid",
+                        "identifier": "ENG-1",
+                        "url": "https://linear.example/acme/issue/ENG-1",
+                        "title": "Sample",
+                        "delegate": { "id": APP_USER },
+                        "state": { "id": "state-progress", "name": "In Progress", "type": "started" },
+                        "team": { "states": { "nodes": stand_in::team_states() } },
+                    },
+                    "activities": { "nodes": [] },
+                    "answers": { "nodes": [] },
+                }
+            }))
+        })
+    });
+    let mut cfg_live = config(
+        &linear_live.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    cfg_live.started_state = Some("in progress".to_owned());
+    cfg_live.needs_input_state = Some("Waiting for Input".to_owned());
+    let (queue, queued) = async_channel::unbounded();
+    let (tell, told) = async_channel::unbounded();
+    let addr = stand_in::free_addr();
+    cfg_live.listen = Some(Listen {
+        addr: addr.clone(),
+        secret: WEBHOOK_SECRET.to_owned(),
+    });
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    runtime.spawn(run(
+        cfg_live,
+        rig_reqwest::shared(),
+        Redactor::default(),
+        queued,
+        tell,
+    ));
+    // Wait until session starts
+    while let Ok(Ok(msg)) =
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), told.recv()).await })
+    {
+        if matches!(msg, Told::Started(_)) {
+            break;
+        }
+    }
+    // Transition to Waiting for Input first, then post a live prompt webhook.
+    queue
+        .try_send(Job::TransitionState("Waiting for Input".to_owned()))
+        .ok();
+    std::thread::sleep(Duration::from_millis(80));
+    let event = stand_in::prompted(SESSION_ID, "p-live", "Alice", "Go ahead.", false);
+    assert_eq!(
+        stand_in::post(&addr, &event, Some(WEBHOOK_SECRET)),
+        Some(202)
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let (done, closed) = std::sync::mpsc::channel();
+    queue.try_send(Job::Close(done)).ok();
+    closed.recv_timeout(Duration::from_secs(10)).ok();
+
+    let updates: Vec<Value> = linear_live
+        .requests()
+        .into_iter()
+        .filter(|r| r.query().contains("issueUpdate"))
+        .filter_map(|r| r.json().pointer("/variables/input").cloned())
+        .collect();
+    assert_eq!(
+        updates,
+        vec![
+            json!({ "stateId": "state-waiting" }),
+            json!({ "stateId": "state-progress" }),
+        ]
     );
 }

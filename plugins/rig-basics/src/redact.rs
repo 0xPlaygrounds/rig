@@ -91,6 +91,11 @@ pub struct RedactSystems;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RecordRedactSystems;
 
+/// `text` with every secret [`redact::find`] detects replaced by `[REDACTED]`.
+pub fn scrub(text: &str) -> Cow<'_, str> {
+    redact::text(text)
+}
+
 /// The run's secrets, shared with the calls that stream and run off the
 /// main thread. Never saved.
 #[derive(Resource, Clone, Default)]
