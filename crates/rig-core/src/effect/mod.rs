@@ -206,10 +206,23 @@ impl fmt::Display for EffectFamily {
 pub trait Family: sealed::Sealed + Clone + Copy + Send + Sync + 'static {
     /// The family this marker names.
     const FAMILY: EffectFamily;
+    /// The custom kind label for a [`CustomEffect`], or `None` for the
+    /// built-in families.
+    const CUSTOM_KIND: Option<&'static str> = None;
     /// What a typed dispatch of this family takes.
     type Request: WasmCompatSend + 'static;
     /// What it resolves to.
     type Answer: WasmCompatSend + 'static;
+    /// Whether a handler advertising `descriptor` serves this family (and,
+    /// for a [`CustomEffect`], its kind label).
+    fn served_by(descriptor: &FamilyDescriptor) -> bool {
+        match Self::CUSTOM_KIND {
+            Some(wanted) => {
+                matches!(descriptor, FamilyDescriptor::Custom { kind } if kind == wanted)
+            }
+            None => descriptor.family() == Self::FAMILY,
+        }
+    }
     /// The wire form of a request, or the report for a request that has
     /// none (a [`CustomEffect`] whose `Serialize` fails). The in-tree
     /// families always have one; a typed dispatch of a request without one
@@ -392,6 +405,7 @@ pub mod family {
 
     impl<E: CustomEffect> Family for Custom<E> {
         const FAMILY: EffectFamily = EffectFamily::Custom;
+        const CUSTOM_KIND: Option<&'static str> = Some(E::KIND);
         type Request = E;
         type Answer = E::Answer;
 

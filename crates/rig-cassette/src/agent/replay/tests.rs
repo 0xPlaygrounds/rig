@@ -361,7 +361,7 @@ impl Serve for Ordered {
         HandlerDescriptor {
             key: HandlerKey::from("ordered"),
             family: FamilyDescriptor::Custom {
-                kind: "test:ordered".into(),
+                kind: "test:echo".into(),
             },
             layers: Vec::new(),
         }
@@ -637,6 +637,21 @@ async fn replaying_a_changed_payload_is_a_divergence_not_a_guess() {
     assert_eq!(report.kind, ErrorKind::Divergence);
     assert!(report.message.contains("replay divergence"), "{report:?}");
     assert!(report.message.contains("differs"), "{report:?}");
+
+    let replay_handlers = Handlers::default();
+    super::register_all(&log, &replay_handlers).expect("fresh keys");
+    let relabelled = EffectKind::Custom {
+        kind: Arc::from("test:other"),
+        payload: json!("recorded"),
+    };
+    let report = within(replay_handlers.dispatch(&key, relabelled))
+        .await
+        .expect_err("another kind does not replay the recorded answer");
+    assert_eq!(report.kind, ErrorKind::Divergence, "{report:?}");
+    let report = within(replay_handlers.dispatch(&key, custom(json!("recorded"))))
+        .await
+        .expect_err("the diverging dispatch took the record");
+    assert!(report.message.contains("ran out"), "{report:?}");
 }
 
 #[tokio::test]
@@ -1069,7 +1084,7 @@ impl Serve for Nesting {
         HandlerDescriptor {
             key: HandlerKey::from("nesting"),
             family: FamilyDescriptor::Custom {
-                kind: "test:nesting".into(),
+                kind: "test:echo".into(),
             },
             layers: Vec::new(),
         }

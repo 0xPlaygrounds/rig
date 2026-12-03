@@ -8,6 +8,15 @@
 //! let key = Key::<family::Completion>::new_unchecked("model".into());
 //! assert_eq!(key.as_str(), "model");
 //! ```
+//!
+//! A key of one family is not a key of another:
+//!
+//! ```compile_fail,E0308
+//! use rig_core::effect::{Key, family};
+//!
+//! let tool: Key<family::Tool> = Key::new_unchecked("tool:add".into());
+//! let _model: Key<family::Completion> = tool;
+//! ```
 
 use std::{fmt, hash::Hash, marker::PhantomData};
 

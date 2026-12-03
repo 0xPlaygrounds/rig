@@ -1131,6 +1131,149 @@ fn every_way_an_effect_ends_is_recorded() {
     );
 }
 
+/// Counts calls and fails if its descriptor is read a second time.
+struct CustomCheckHandler {
+    family: FamilyDescriptor,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    described: std::sync::atomic::AtomicBool,
+}
+
+impl CustomCheckHandler {
+    fn advertising(family: FamilyDescriptor, calls: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            family,
+            calls: Arc::clone(calls),
+            described: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl Serve for CustomCheckHandler {
+    fn descriptor(&self) -> HandlerDescriptor {
+        assert!(
+            !self
+                .described
+                .swap(true, std::sync::atomic::Ordering::SeqCst),
+            "descriptor must be read at most once"
+        );
+        HandlerDescriptor {
+            key: HandlerKey::from("notes"),
+            family: self.family.clone(),
+            layers: Vec::new(),
+        }
+    }
+
+    fn key(&self) -> HandlerKey {
+        HandlerKey::from("notes")
+    }
+
+    async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Reply::Outcome(Ok(rig_core::effect::Answered::Custom {
+            payload: serde_json::Value::Null,
+        }))
+    }
+}
+
+struct PanickingDescriptorHandler {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Serve for PanickingDescriptorHandler {
+    #[allow(clippy::panic)]
+    fn descriptor(&self) -> HandlerDescriptor {
+        panic!("plugin descriptor exploded")
+    }
+
+    fn key(&self) -> HandlerKey {
+        HandlerKey::from("broken")
+    }
+
+    async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Reply::Outcome(Ok(rig_core::effect::Answered::Custom {
+            payload: serde_json::Value::Null,
+        }))
+    }
+}
+
+fn settle_custom_erased(
+    kind: &str,
+    handler: ErasedHandler,
+) -> (Option<Option<ErrorKind>>, Vec<Option<ErrorKind>>) {
+    let mut app = app();
+    let request = EffectRequest {
+        kind: EffectKind::Custom {
+            kind: Arc::from(kind),
+            payload: serde_json::Value::Null,
+        },
+        handler: Some(Handler(handler)),
+    };
+    let effect = app.world_mut().spawn(request).id();
+    assert!(run_until(&mut app, |world| world
+        .get::<Settled>(effect)
+        .is_some()));
+    let error = app
+        .world()
+        .get::<Outcome>(effect)
+        .map(|outcome| outcome.0.as_ref().err().map(|report| report.kind));
+    let records = records(&app)
+        .iter()
+        .map(|record| record.outcome.as_ref().err().map(|report| report.kind))
+        .collect();
+    (error, records)
+}
+
+#[test]
+fn an_effect_of_another_custom_kind_than_its_handler_is_refused_and_recorded() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let note = || FamilyDescriptor::Custom {
+        kind: "test:note".into(),
+    };
+    let refused = (
+        Some(Some(ErrorKind::HandlerUnavailable)),
+        vec![Some(ErrorKind::HandlerUnavailable)],
+    );
+    let note_handler = ErasedHandler::new(CustomCheckHandler::advertising(note(), &calls));
+    assert_eq!(
+        settle_custom_erased("test:other", note_handler.clone()),
+        refused,
+        "another custom kind"
+    );
+    assert_eq!(
+        settle_custom_erased(
+            "test:note",
+            ErasedHandler::new(CustomCheckHandler::advertising(
+                FamilyDescriptor::Retrieve {},
+                &calls,
+            ))
+        ),
+        refused,
+        "no custom kind"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        settle_custom_erased("test:note", note_handler),
+        (Some(None), vec![None]),
+        "its own kind reuses the cached descriptor"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let panic_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let panicking = ErasedHandler::new(PanickingDescriptorHandler {
+        calls: Arc::clone(&panic_calls),
+    });
+    assert_eq!(
+        settle_custom_erased("test:note", panicking),
+        (
+            Some(Some(ErrorKind::Internal)),
+            vec![Some(ErrorKind::Internal)]
+        ),
+        "a panicking descriptor settles as an internal error without unwinding Start"
+    );
+    assert_eq!(panic_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 /// Answers at once; changes nothing, so its calls run side by side.
 struct Look;
 
