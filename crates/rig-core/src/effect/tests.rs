@@ -480,18 +480,31 @@ fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
     let gap = row
         .is_subset_of(&served[..1])
         .expect_err("the tool is not served");
-    assert_eq!(gap.key, HandlerKey::from("a/tool:add#0"));
-    assert_eq!(gap.needed, EffectFamily::Tool);
-    assert_eq!(gap.served, None);
-    assert_eq!(gap.to_string(), "`a/tool:add#0` (tool_call) is not served");
+    let tool = HandlerKey::from("a/tool:add#0");
+    assert_eq!(
+        gap,
+        RowDiff::Missing {
+            key: tool.clone(),
+            family: EffectFamily::Tool
+        }
+    );
+    assert_eq!(gap.key(), &tool);
+    assert_eq!(gap.to_string(), "`a/tool:add#0` (tool_call) is missing");
     let wrong = vec![descriptor("a/model:default", FamilyDescriptor::Retrieve {})];
     let gap = row
         .is_subset_of(&wrong)
         .expect_err("served as another family");
-    assert_eq!(gap.served, Some(EffectFamily::Retrieve));
+    assert_eq!(
+        gap,
+        RowDiff::Family {
+            key: HandlerKey::from("a/model:default"),
+            this: EffectFamily::Completion,
+            other: EffectFamily::Retrieve,
+        }
+    );
     assert_eq!(
         gap.to_string(),
-        "`a/model:default` is needed as completion but served as retrieve"
+        "`a/model:default` is completion here and retrieve there"
     );
 }
 

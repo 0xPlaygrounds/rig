@@ -914,32 +914,8 @@ impl Disposition {
 #[serde(transparent)]
 pub struct EffectRow(std::collections::BTreeMap<HandlerKey, EffectFamily>);
 
-/// The first entry of a row a set of handlers does not serve: the key,
-/// the family the row needs, and what serves the key instead, if anything.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowGap {
-    /// The key the row names.
-    pub key: HandlerKey,
-    /// The family the row needs it as.
-    pub needed: EffectFamily,
-    /// The family a handler serves it as, or `None` when nothing serves it.
-    pub served: Option<EffectFamily>,
-}
-
-impl std::fmt::Display for RowGap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.served {
-            Some(served) => write!(
-                f,
-                "`{}` is needed as {} but served as {served}",
-                self.key, self.needed
-            ),
-            None => write!(f, "`{}` ({}) is not served", self.key, self.needed),
-        }
-    }
-}
-
-/// One difference between two rows.
+/// One difference between two rows, or between a required row and a set of
+/// served handlers (`this` is needed, `other` is served).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowDiff {
     /// The other row lacks this entry.
@@ -962,8 +938,18 @@ pub enum RowDiff {
         key: HandlerKey,
         /// This row's family for it.
         this: EffectFamily,
+        /// The other row's family for it.
         other: EffectFamily,
     },
+}
+
+impl RowDiff {
+    /// The handler key this difference names.
+    pub fn key(&self) -> &HandlerKey {
+        match self {
+            Self::Missing { key, .. } | Self::Extra { key, .. } | Self::Family { key, .. } => key,
+        }
+    }
 }
 
 impl std::fmt::Display for RowDiff {
@@ -1030,20 +1016,27 @@ impl EffectRow {
     }
 
     /// Validates that every key is served with the required family, returning
-    /// the first gap in key order. Uses the first descriptor matching each key.
-    pub fn is_subset_of(&self, handlers: &[HandlerDescriptor]) -> Result<(), RowGap> {
+    /// the first [`RowDiff::Missing`] or [`RowDiff::Family`] in key order.
+    /// Uses the first descriptor matching each key.
+    pub fn is_subset_of(&self, handlers: &[HandlerDescriptor]) -> Result<(), RowDiff> {
         for (key, needed) in &self.0 {
-            let served = handlers
+            match handlers
                 .iter()
                 .find(|descriptor| &descriptor.key == key)
-                .map(|descriptor| descriptor.family.family());
-            match served {
+                .map(|descriptor| descriptor.family.family())
+            {
                 Some(served) if served == *needed => {}
-                served => {
-                    return Err(RowGap {
+                Some(other) => {
+                    return Err(RowDiff::Family {
                         key: key.clone(),
-                        needed: *needed,
-                        served,
+                        this: *needed,
+                        other,
+                    });
+                }
+                None => {
+                    return Err(RowDiff::Missing {
+                        key: key.clone(),
+                        family: *needed,
                     });
                 }
             }
