@@ -606,7 +606,7 @@ pub fn hook_patch_with_thinking(
     if hook == Hook::PatchThinkingSecond
         && let Some(params) = thinking_params
     {
-        return (turn == 2).then(|| RequestPatch::new().additional_params(params()));
+        return PatchThinkingSecondWith(params).patch(turn);
     }
     hook_patch(hook, turn)
 }

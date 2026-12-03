@@ -1219,6 +1219,13 @@ patch_hook!(
 /// `PatchThinkingSecond` shared with [`PatchThinkingSecond`].
 pub struct PatchThinkingSecondWith(pub fn() -> serde_json::Value);
 
+impl PatchThinkingSecondWith {
+    /// Request patch produced by this hook on `turn`, if any.
+    pub fn patch(&self, turn: usize) -> Option<rig_agent::agent::RequestPatch> {
+        (turn == 2).then(|| rig_agent::agent::RequestPatch::new().additional_params((self.0)()))
+    }
+}
+
 impl rig_agent::agent::AgentHook for PatchThinkingSecondWith {
     fn name(&self) -> Option<String> {
         Some("PatchThinkingSecond".to_owned())
@@ -1229,9 +1236,7 @@ impl rig_agent::agent::AgentHook for PatchThinkingSecondWith {
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::CompletionCallEvent<'_>,
     ) -> rig_agent::agent::CompletionCallAction {
-        match (event.turn == 2)
-            .then(|| rig_agent::agent::RequestPatch::new().additional_params((self.0)()))
-        {
+        match self.patch(event.turn) {
             Some(patch) => rig_agent::agent::CompletionCallAction::patch(patch),
             None => rig_agent::agent::CompletionCallAction::Continue,
         }
