@@ -359,23 +359,13 @@ where
     ) -> impl Future<Output = Result<<W::Op as Operation>::Response, ProviderError>>
     + WasmCompatSend
     + 'static {
-        self.finished(request.into(), http::Extensions::new())
-    }
-
-    /// The call opens when first polled, so its span is created under the
-    /// caller's instrumented context.
-    pub(crate) fn finished(
-        &self,
-        request: <W::Op as Operation>::Request,
-        extensions: http::Extensions,
-    ) -> impl Future<Output = Result<<W::Op as Operation>::Response, ProviderError>>
-    + WasmCompatSend
-    + 'static {
+        let request = request.into();
         let model = self.clone();
+        // The call opens when first polled, so its span is created under the
+        // caller's instrumented context.
         async move {
-            let (reading, shared, provider) = model.open(request, Mode::Unary, extensions)?;
-            shared
-                .read_to_end(Some(reading), &provider)
+            model
+                .call_routed(request, http::Extensions::new())
                 .await
                 .map_err(|(error, _)| error)
         }
@@ -398,18 +388,22 @@ where
         request: <W::Op as Operation>::Request,
         extensions: http::Extensions,
     ) -> Result<Streamed<W::Op>, ProviderError> {
-        let (reading, shared, provider) = self.open(request, Mode::Streaming, extensions)?;
+        let wire = self.wire.clone();
+        let (reading, shared, provider) =
+            self.open(request, Mode::Streaming, extensions, move || wire.decoder())?;
         Ok(Streamed::new(reading, shared, provider))
     }
 
-    /// [`Self::call`], with a failure paired with the request path of the
+    /// [`Self::call`] on this model, with `extensions` in the request the
+    /// transport sends and a failure paired with the request path of the
     /// reply that failed, for an operation whose errors name their route.
     pub(crate) async fn call_routed(
         &self,
         request: <W::Op as Operation>::Request,
+        extensions: http::Extensions,
     ) -> Result<<W::Op as Operation>::Response, (ProviderError, String)> {
         let (reading, shared, provider) = self
-            .open(request, Mode::Unary, http::Extensions::new())
+            .open(request, Mode::Unary, extensions, || self.wire.decoder())
             .map_err(|error| (error, String::new()))?;
         shared.read_to_end(Some(reading), &provider).await
     }
@@ -433,23 +427,29 @@ where
     /// the encoded payload, and the transport's reply, in `mode`, as the
     /// reading that advances the reply, its state under the call's span,
     /// and the provider's name. A request the operation rejects fails here,
-    /// before it is encoded.
+    /// before it is encoded. `decoder` builds the wire's decoder once the
+    /// reply opened, so the reading lives as long as it does.
     #[allow(clippy::type_complexity)]
-    fn open(
+    fn open<M, D>(
         &self,
         request: <W::Op as Operation>::Request,
         mode: Mode,
         extensions: http::Extensions,
+        decoder: M,
     ) -> Result<
         (
             impl FnMut(&mut Shared<W::Op>, &mut Context<'_>) -> Poll<Option<()>>
             + WasmCompatSend
-            + 'static,
+            + use<W, T, M, D>,
             Shared<W::Op>,
             String,
         ),
         ProviderError,
-    > {
+    >
+    where
+        M: FnOnce() -> D + WasmCompatSend,
+        D: Decoder<W::Op, W::Frame> + WasmCompatSend,
+    {
         let describe = Descriptor {
             prepared: Some(&self.prepared),
             ..self.wire.describe()
@@ -467,13 +467,13 @@ where
             Mode::Unary => None,
         };
         let mut reading = Reading {
-            phase: Phase::Opening(opening),
-            decoder: self.wire.decoder(),
+            phase: Phase::Opening(opening, decoder),
+            frames: None,
             document: None,
             span: span.clone(),
             mode,
             idle,
-            last_frame: web_time::Instant::now(),
+            last_frame: None,
             stall: None,
             reported: (None, None, None),
         };
@@ -495,11 +495,11 @@ where
     }
 }
 
-/// Where one reply's reading is: waiting for the transport to open it,
-/// reading its frames, or done.
-enum Phase<F> {
-    Opening(Opening<F>),
-    Reading(WasmBoxedStream<'static, Result<F, ProviderError>>),
+/// Where one reply's reading is: waiting for the transport to open it, with
+/// what builds its decoder once it did; decoding its frames; or done.
+enum Phase<F, M, D> {
+    Opening(Opening<F>, M),
+    Reading(D),
     Done,
 }
 
@@ -510,16 +510,19 @@ enum Phase<F> {
 /// the decoder's document sees every known event before the decoder
 /// decodes it, and what it rebuilds is the reply's `raw` however the reply
 /// ends.
-struct Reading<F, D: Decoder<Op, F>, Op: Operation> {
-    phase: Phase<F>,
-    decoder: D,
+struct Reading<F, M, D: Decoder<Op, F>, Op: Operation> {
+    phase: Phase<F, M, D>,
+    /// The opened reply's frames, held past its end until the reading is
+    /// done, so a transport's drop follows the reply's last delivery. They
+    /// are never polled once the reply ended.
+    frames: Option<WasmBoxedStream<'static, Result<F, ProviderError>>>,
     document: Option<D::Document>,
     span: tracing::Span,
     mode: Mode,
     idle: Option<Duration>,
-    /// Timed from the send and restarted only by a frame, so opening the
-    /// reply and its first frame share one wait.
-    last_frame: web_time::Instant,
+    /// Started by the first wait on the opening and restarted only by a
+    /// frame, so opening the reply and its first frame share one wait.
+    last_frame: Option<web_time::Instant>,
     /// The wait for the idle timeout while no frame is in hand.
     stall: Option<WasmBoxedFuture<'static, ()>>,
     /// What the transport reported: status, headers and request id, which
@@ -531,8 +534,9 @@ struct Reading<F, D: Decoder<Op, F>, Op: Operation> {
     ),
 }
 
-impl<F, D, Op> Reading<F, D, Op>
+impl<F, M, D, Op> Reading<F, M, D, Op>
 where
+    M: FnOnce() -> D,
     D: Decoder<Op, F>,
     Op: Operation,
 {
@@ -542,8 +546,11 @@ where
     fn poll(&mut self, reply: &mut Shared<Op>, cx: &mut Context<'_>) -> Poll<Option<()>> {
         loop {
             match &mut self.phase {
-                Phase::Done => return Poll::Ready(None),
-                Phase::Opening(opening) => {
+                Phase::Done => {
+                    self.frames = None;
+                    return Poll::Ready(None);
+                }
+                Phase::Opening(opening, _) => {
                     let polled = {
                         let _sending = (self.mode == Mode::Unary).then(|| self.span.enter());
                         Pin::new(opening).poll(cx)
@@ -559,12 +566,20 @@ where
                         Ok(opened) => opened,
                         Err(error) => return self.fail(reply, error),
                     };
-                    self.open(reply, opened);
+                    if let Phase::Opening(_, decoder) =
+                        std::mem::replace(&mut self.phase, Phase::Done)
+                    {
+                        self.open(reply, opened, decoder);
+                    }
                 }
-                Phase::Reading(frames) => {
-                    let next = match frames.as_mut().poll_next(cx) {
+                Phase::Reading(decoder) => {
+                    let polled = match &mut self.frames {
+                        Some(frames) => frames.as_mut().poll_next(cx),
+                        None => Poll::Ready(None),
+                    };
+                    let next = match polled {
                         Poll::Ready(next) => {
-                            self.last_frame = web_time::Instant::now();
+                            self.last_frame = Some(web_time::Instant::now());
                             self.stall = None;
                             next
                         }
@@ -574,14 +589,14 @@ where
                         },
                     };
                     let stepped = match next {
-                        Some(Ok(frame)) => {
-                            step(&mut self.decoder, self.document.as_mut(), reply, frame)
-                        }
+                        Some(Ok(frame)) => step(decoder, self.document.as_mut(), reply, frame),
                         Some(Err(error)) => return self.fail(reply, error),
-                        None => eof(&mut self.decoder, reply),
+                        None => eof(decoder, reply),
                     };
                     return match stepped {
                         Ok(()) if reply.ended() => {
+                            // The frames stay held until the next poll,
+                            // after the consumer took this step's events.
                             self.phase = Phase::Done;
                             record(reply, self.document.take().map(Reassemble::finish));
                             if let Some(document) = reply.raw.as_ref().or(reply.document.as_ref()) {
@@ -615,9 +630,9 @@ where
         }
     }
 
-    /// The transport opened the reply: record what it reported and read
-    /// its frames.
-    fn open(&mut self, reply: &mut Shared<Op>, opened: Opened<F>) {
+    /// The transport opened the reply: record what it reported, build the
+    /// decoder, and read its frames.
+    fn open(&mut self, reply: &mut Shared<Op>, opened: Opened<F>, decoder: M) {
         let Opened {
             frames,
             request_id,
@@ -627,8 +642,9 @@ where
             document,
         } = opened;
         record_request_id(&self.span, request_id.as_deref());
+        let decoder = decoder();
         if document.is_none() {
-            self.document = Some(self.decoder.document());
+            self.document = Some(decoder.document());
         }
         reply.request_id.clone_from(&request_id);
         reply.document = document;
@@ -636,7 +652,8 @@ where
         if self.mode == Mode::Unary {
             self.reported = (status, headers, request_id);
         }
-        self.phase = Phase::Reading(frames);
+        self.frames = Some(frames);
+        self.phase = Phase::Reading(decoder);
     }
 
     /// Whether the idle timeout passed since the last frame while nothing
@@ -645,7 +662,7 @@ where
         let Some(idle) = self.idle else {
             return Poll::Pending;
         };
-        let since = self.last_frame;
+        let since = *self.last_frame.get_or_insert_with(web_time::Instant::now);
         let stall = self.stall.get_or_insert_with(|| {
             Box::pin(crate::wasm_compat::sleep(
                 idle.saturating_sub(since.elapsed()),
@@ -658,11 +675,12 @@ where
     }
 
     /// The reply failed: what the document rebuilt is its `raw`, and the
-    /// error is its last item.
+    /// error is its last item, queued before the frames are let go.
     fn fail(&mut self, reply: &mut Shared<Op>, error: ProviderError) -> Poll<Option<()>> {
         self.phase = Phase::Done;
         record(reply, self.document.take().map(Reassemble::finish));
         reply.items.push_back(Err(error));
+        self.frames = None;
         Poll::Ready(None)
     }
 }

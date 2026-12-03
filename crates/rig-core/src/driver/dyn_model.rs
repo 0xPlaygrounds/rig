@@ -17,8 +17,9 @@ use crate::wire::{Capabilities, Descriptor, Operation, Wire};
 pub(crate) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
     fn describe(&self) -> Descriptor<'_>;
 
+    /// The call drives this model, held by the future it returns.
     fn call(
-        &self,
+        self: Arc<Self>,
         request: Op::Request,
         extensions: http::Extensions,
     ) -> WasmBoxedFuture<'static, Result<Op::Response, ProviderError>>;
@@ -42,11 +43,15 @@ where
     }
 
     fn call(
-        &self,
+        self: Arc<Self>,
         request: <W::Op as Operation>::Request,
         extensions: http::Extensions,
     ) -> WasmBoxedFuture<'static, Result<<W::Op as Operation>::Response, ProviderError>> {
-        Box::pin(self.finished(request, extensions))
+        Box::pin(async move {
+            self.call_routed(request, extensions)
+                .await
+                .map_err(|(error, _)| error)
+        })
     }
 
     fn stream(
@@ -188,7 +193,7 @@ impl<Op: Operation> DynModel<Op> {
         request: Op::Request,
         extensions: http::Extensions,
     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        self.inner.call(request, extensions)
+        Arc::clone(&self.inner).call(request, extensions)
     }
 
     /// Open a streamed reply; [`Model::stream`] with the model erased.

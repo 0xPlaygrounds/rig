@@ -482,8 +482,9 @@ impl Transport<Echo> for Paced {
 }
 
 /// A streamed reply that keeps sending within the idle timeout ends as the
-/// provider ends it however long it takes; one that falls silent fails as
-/// a retryable stall.
+/// provider ends it however long it takes, and however long it was held
+/// before it was first polled; one that falls silent fails as a retryable
+/// stall.
 #[tokio::test]
 async fn a_streamed_reply_that_falls_silent_stalls() {
     let idle = std::time::Duration::from_millis(200);
@@ -493,12 +494,12 @@ async fn a_streamed_reply_that_falls_silent_stalls() {
         frames: vec![delta, delta, delta, delta, stop],
         gap: idle / 4,
     };
-    let response = Model::new(Echo::streaming(), steady)
+    let stream = Model::new(Echo::streaming(), steady)
         .with_idle_timeout(Some(idle))
         .stream(prompt())
-        .expect("the stream opens")
-        .finish()
-        .await;
+        .expect("the stream opens");
+    tokio::time::sleep(idle * 2).await;
+    let response = stream.finish().await;
     assert!(response.is_ok(), "a steady reply ends: {response:?}");
 
     let silent = Paced {
@@ -1380,4 +1381,5 @@ async fn embeddings_pair_inputs_in_order_and_check_count_and_width() -> anyhow::
     Ok(())
 }
 
+mod reading;
 mod terminal;

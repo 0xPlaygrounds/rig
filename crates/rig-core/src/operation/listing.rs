@@ -45,9 +45,12 @@ where
     pub async fn list(&self) -> Result<ModelList, ProviderError> {
         let provider = self.name();
         let pages = crate::driver::follow_cursors(provider, "model_listing", |cursor| async move {
-            let page = self.call_routed(cursor).await.map_err(|(error, path)| {
-                crate::model::listing::with_route(error, provider, &path)
-            })?;
+            let page = self
+                .call_routed(cursor, http::Extensions::new())
+                .await
+                .map_err(|(error, path)| {
+                    crate::model::listing::with_route(error, provider, &path)
+                })?;
             Ok((page.data, page.next))
         })
         .await?;
