@@ -58,6 +58,21 @@ runs:
         target: ${{ inputs.target }}
         cache: "false"
 
+    # rust-cache hashes every toolchain `rustup toolchain list` reports, so
+    # the runner image's preinstalled stable would split keys whenever images
+    # differ; nothing in CI uses it, and the pin becomes the default.
+    - name: Leave the pinned toolchain the only one installed
+      shell: bash
+      run: |
+        rustup default "$RIG_CI_TOOLCHAIN"
+        for toolchain in $(rustup toolchain list --quiet); do
+          case "$toolchain" in
+            "$RIG_CI_TOOLCHAIN"-*) ;;
+            *) rustup toolchain uninstall "$toolchain" ;;
+          esac
+        done
+        rustup toolchain list
+
     - name: Install nextest
       if: inputs.nextest == 'true'
       uses: taiki-e/install-action@v2
