@@ -604,7 +604,12 @@ macro_rules! http_client_ext {
             ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes>>>>>
             + WasmCompatSend {
                 let (parts, body) = req.into_parts();
-                send_with(self, parts, Ok(Payload::Bytes(body)), into_streaming_response)
+                send_with(
+                    self,
+                    parts,
+                    Ok(Payload::Bytes(body)),
+                    into_streaming_response,
+                )
             }
         }
     };
