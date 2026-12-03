@@ -431,3 +431,106 @@ fn transport_errors_surface_unchanged() {
         Some(http::StatusCode::TOO_MANY_REQUESTS)
     );
 }
+
+#[test]
+fn lazy_body_is_not_polled_early_and_stream_obeys_order_and_backpressure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
+
+    use futures::StreamExt;
+
+    #[derive(Clone, Default)]
+    struct CountingClient {
+        body_polls: Arc<AtomicUsize>,
+        chunk_polls: Arc<AtomicUsize>,
+    }
+
+    impl HttpClientExt for CountingClient {
+        fn send(
+            &self,
+            _req: Request<Bytes>,
+        ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+        + WasmCompatSend
+        + 'static {
+            let polls = Arc::clone(&self.body_polls);
+            std::future::ready(
+                Response::builder()
+                    .status(http::StatusCode::OK)
+                    .body(Box::pin(async move {
+                        polls.fetch_add(1, Ordering::SeqCst);
+                        Ok(Bytes::from_static(b"lazy"))
+                    })
+                        as WasmBoxedFuture<'static, Result<Bytes>>)
+                    .map_err(crate::http_client::Error::Protocol),
+            )
+        }
+
+        fn send_multipart(
+            &self,
+            _req: Request<MultipartForm>,
+        ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+        + WasmCompatSend
+        + 'static {
+            std::future::ready(Err(crate::http_client::Error::StreamEnded))
+        }
+
+        async fn send_streaming(
+            &self,
+            _req: Request<Bytes>,
+        ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes>>>> {
+            let polls = Arc::clone(&self.chunk_polls);
+            let mut items = vec![
+                Bytes::from_static(b"first"),
+                Bytes::from_static(b"second"),
+                Bytes::from_static(b"third"),
+            ]
+            .into_iter();
+            let stream: WasmBoxedStream<'static, Result<Bytes>> =
+                Box::pin(futures::stream::poll_fn(move |_| {
+                    polls.fetch_add(1, Ordering::SeqCst);
+                    Poll::Ready(items.next().map(Ok))
+                }));
+            Response::builder()
+                .status(http::StatusCode::OK)
+                .body(stream)
+                .map_err(crate::http_client::Error::Protocol)
+        }
+    }
+
+    let client = CountingClient::default();
+    let erased = DynHttpClient::new(client.clone());
+
+    let response = block_on(erased.send(request("a"))).expect("unary response");
+    assert_eq!(
+        client.body_polls.load(Ordering::SeqCst),
+        0,
+        "lazy body must not be polled before the caller awaits it"
+    );
+    let body = block_on(response.into_body()).expect("body resolves");
+    assert_eq!(body, Bytes::from_static(b"lazy"));
+    assert_eq!(client.body_polls.load(Ordering::SeqCst), 1);
+
+    let streamed = block_on(erased.send_streaming(request("b"))).expect("streaming response");
+    assert_eq!(
+        client.chunk_polls.load(Ordering::SeqCst),
+        0,
+        "stream must not be polled before the caller pulls"
+    );
+    let mut chunks = streamed.into_body();
+    assert_eq!(
+        block_on(chunks.next()).transpose().expect("first chunk"),
+        Some(Bytes::from_static(b"first"))
+    );
+    assert_eq!(client.chunk_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        block_on(chunks.next()).transpose().expect("second chunk"),
+        Some(Bytes::from_static(b"second"))
+    );
+    assert_eq!(client.chunk_polls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        block_on(chunks.next()).transpose().expect("third chunk"),
+        Some(Bytes::from_static(b"third"))
+    );
+    assert_eq!(client.chunk_polls.load(Ordering::SeqCst), 3);
+    assert_eq!(block_on(chunks.next()).transpose().expect("eof"), None);
+}

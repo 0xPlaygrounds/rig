@@ -5,10 +5,9 @@
 
 use bytes::Bytes;
 use rig_core::http_client::{
-    DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response, Result,
-    StreamingResponse,
+    DynHttpClient, HttpClientExt, MultipartForm, Request, Response, Result,
 };
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 
 /// Requests under `from` are sent under `to` through `inner`; any other
 /// request is sent unchanged.
@@ -44,21 +43,26 @@ impl HttpClientExt for Rebased {
     fn send(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         self.inner.send(self.rebase(req))
     }
 
     fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         self.inner.send_multipart(self.rebase(req))
     }
 
     fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
+    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes>>>>> + WasmCompatSend
+    {
         self.inner.send_streaming(self.rebase(req))
     }
 }

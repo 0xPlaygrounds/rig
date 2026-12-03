@@ -641,13 +641,22 @@ impl crate::http_client::HttpClientExt for OkWithStatus {
         &self,
         _req: http::Request<bytes::Bytes>,
     ) -> impl Future<
-        Output = crate::http_client::Result<http::Response<crate::http_client::LazyBody>>,
+        Output = crate::http_client::Result<
+            http::Response<
+                crate::wasm_compat::WasmBoxedFuture<
+                    'static,
+                    crate::http_client::Result<bytes::Bytes>,
+                >,
+            >,
+        >,
     > + crate::wasm_compat::WasmCompatSend
     + 'static {
         let (status, body) = (self.0, self.1);
         async move {
-            let body: crate::http_client::LazyBody =
-                Box::pin(async move { Ok(bytes::Bytes::from_static(body.as_bytes())) });
+            let body: crate::wasm_compat::WasmBoxedFuture<
+                'static,
+                crate::http_client::Result<bytes::Bytes>,
+            > = Box::pin(async move { Ok(bytes::Bytes::from_static(body.as_bytes())) });
             http::Response::builder()
                 .status(status)
                 .body(body)
@@ -659,7 +668,14 @@ impl crate::http_client::HttpClientExt for OkWithStatus {
         &self,
         _req: http::Request<crate::http_client::MultipartForm>,
     ) -> impl Future<
-        Output = crate::http_client::Result<http::Response<crate::http_client::LazyBody>>,
+        Output = crate::http_client::Result<
+            http::Response<
+                crate::wasm_compat::WasmBoxedFuture<
+                    'static,
+                    crate::http_client::Result<bytes::Bytes>,
+                >,
+            >,
+        >,
     > + crate::wasm_compat::WasmCompatSend
     + 'static {
         std::future::ready(Err(crate::http_client::Error::StreamEnded))
@@ -668,8 +684,16 @@ impl crate::http_client::HttpClientExt for OkWithStatus {
     fn send_streaming(
         &self,
         _req: http::Request<bytes::Bytes>,
-    ) -> impl Future<Output = crate::http_client::Result<crate::http_client::StreamingResponse>>
-    + crate::wasm_compat::WasmCompatSend {
+    ) -> impl Future<
+        Output = crate::http_client::Result<
+            http::Response<
+                crate::wasm_compat::WasmBoxedStream<
+                    'static,
+                    crate::http_client::Result<bytes::Bytes>,
+                >,
+            >,
+        >,
+    > + crate::wasm_compat::WasmCompatSend {
         std::future::ready(Err(crate::http_client::Error::StreamEnded))
     }
 }

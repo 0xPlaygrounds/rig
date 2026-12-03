@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use rig_core::effect::{EffectId, HandlerKey};
 use rig_core::http_client::{
-    self, BoxedStream, Bytes, HeaderMap, HeaderValue, HttpClientExt, LazyBody, MultipartForm,
-    Request, Response, StatusCode, StreamingResponse,
+    self, Bytes, HeaderMap, HeaderValue, HttpClientExt, MultipartForm, Request, Response,
+    StatusCode,
 };
 use rig_core::serve::Serving;
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use serde_json::{Value, json};
 
 use super::TrafficLog;
@@ -40,8 +40,12 @@ impl HttpClientExt for Scripted {
     fn send(
         &self,
         _req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         let (status, headers, body) = (self.status, self.reply(), self.chunks.concat());
         async move {
             if !status.is_success() {
@@ -49,7 +53,8 @@ impl HttpClientExt for Scripted {
                     status, headers, body,
                 ));
             }
-            let body: LazyBody = Box::pin(async move { Ok(Bytes::from(body)) });
+            let body: WasmBoxedFuture<'static, http_client::Result<Bytes>> =
+                Box::pin(async move { Ok(Bytes::from(body)) });
             let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = headers;
@@ -60,15 +65,23 @@ impl HttpClientExt for Scripted {
     fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         self.send(req.map(|_| Bytes::new()))
     }
 
     fn send_streaming(
         &self,
         _req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend {
         let (status, headers) = (self.status, self.reply());
         let chunks: Vec<http_client::Result<Bytes>> = self
             .chunks
@@ -76,7 +89,8 @@ impl HttpClientExt for Scripted {
             .map(|chunk| Ok(Bytes::from(chunk.clone())))
             .collect();
         async move {
-            let body: BoxedStream = Box::pin(futures::stream::iter(chunks));
+            let body: WasmBoxedStream<'static, http_client::Result<Bytes>> =
+                Box::pin(futures::stream::iter(chunks));
             let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = headers;

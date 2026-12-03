@@ -161,15 +161,6 @@ pub const fn retryable_status(status: Option<u16>) -> bool {
     }
 }
 
-/// A response body that is read when awaited.
-pub type LazyBody = WasmBoxedFuture<'static, Result<Bytes>>;
-
-/// The body of a streaming response: the transport's own chunks, boxed.
-pub type BoxedStream = WasmBoxedStream<'static, Result<Bytes>>;
-
-/// A response whose body streams.
-pub type StreamingResponse = Response<BoxedStream>;
-
 /// The empty body of a WebSocket handshake request. An HTTP request with no
 /// body sends `Bytes::new()`.
 #[derive(Debug, Clone, Copy)]
@@ -182,7 +173,7 @@ impl From<NoBody> for Bytes {
 }
 
 /// Reads `response`'s body as text, replacing invalid UTF-8.
-pub async fn text(response: Response<LazyBody>) -> Result<String> {
+pub async fn text(response: Response<WasmBoxedFuture<'static, Result<Bytes>>>) -> Result<String> {
     let text = response.into_body().await?;
     Ok(String::from(String::from_utf8_lossy(&text)))
 }
@@ -201,19 +192,23 @@ pub trait HttpClientExt: WasmCompatSend + WasmCompatSync {
     fn send(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static;
+    ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+    + WasmCompatSend
+    + 'static;
 
     /// Sends a multipart request and returns headers with a lazy body.
     fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static;
+    ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+    + WasmCompatSend
+    + 'static;
 
     /// Sends a request and returns headers with a stream of transport byte chunks.
     fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend;
+    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes>>>>> + WasmCompatSend;
 }
 
 #[cfg(test)]

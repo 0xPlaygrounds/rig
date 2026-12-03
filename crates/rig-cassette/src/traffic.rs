@@ -61,11 +61,11 @@ use std::time::{Duration, Instant};
 
 use futures::Stream;
 use rig_core::http_client::{
-    self, BoxedStream, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, LazyBody,
-    MultipartForm, Request, Response, StatusCode, StreamingResponse,
+    self, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, MultipartForm, Request,
+    Response, Result as HttpResult, StatusCode,
 };
 use rig_core::serve::Serving;
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 
 mod line;
 #[cfg(test)]
@@ -479,18 +479,18 @@ struct Recorded {
 /// The reply `sent` ended with, recorded: a unary body once it is read.
 async fn unary(
     opening: Opening,
-    sent: impl Future<Output = http_client::Result<Response<LazyBody>>>,
-) -> http_client::Result<Response<LazyBody>> {
+    sent: impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>,
+) -> HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>> {
     let mut recording = opening.begin();
     match sent.await {
         Ok(response) => {
             recording.response(&response, false);
-            Ok(response.map(|body| -> LazyBody {
+            Ok(response.map(|body| {
                 Box::pin(async move {
                     let body = body.await;
                     recording.body(&body);
                     body
-                })
+                }) as _
             }))
         }
         Err(error) => {
@@ -515,8 +515,9 @@ impl HttpClientExt for Recorded {
     fn send(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         let req = uncompressed(req);
         let opening = Opening::of(&self.sink, &req, RequestBody::Bytes(req.body().clone()));
         unary(opening, self.inner.send(req))
@@ -525,34 +526,29 @@ impl HttpClientExt for Recorded {
     fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         let req = uncompressed(req);
         let opening = Opening::of(&self.sink, &req, RequestBody::Multipart(req.body().clone()));
         unary(opening, self.inner.send_multipart(req))
     }
 
-    fn send_streaming(
+    async fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
+    ) -> HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
         let req = uncompressed(req);
         let opening = Opening::of(&self.sink, &req, RequestBody::Bytes(req.body().clone()));
-        let sent = self.inner.send_streaming(req);
-        async move {
-            let mut recording = opening.begin();
-            match sent.await {
-                Ok(response) => {
-                    recording.response(&response, true);
-                    Ok(
-                        response
-                            .map(|body| -> BoxedStream { Box::pin(Tapped { body, recording }) }),
-                    )
-                }
-                Err(error) => {
-                    recording.failed(&error);
-                    Err(error)
-                }
+        let mut recording = opening.begin();
+        match self.inner.send_streaming(req).await {
+            Ok(response) => {
+                recording.response(&response, true);
+                Ok(response.map(|body| Box::pin(Tapped { body, recording }) as _))
+            }
+            Err(error) => {
+                recording.failed(&error);
+                Err(error)
             }
         }
     }
@@ -560,7 +556,7 @@ impl HttpClientExt for Recorded {
 
 /// A streamed body whose chunks are recorded as they pass.
 struct Tapped {
-    body: BoxedStream,
+    body: WasmBoxedStream<'static, HttpResult<Bytes>>,
     recording: Recording,
 }
 

@@ -5,12 +5,11 @@ use rig_basics::models::ModelsPlugin;
 use rig_basics::subagents::SubagentsPlugin;
 use rig_core::completion::CompletionRequest;
 use rig_core::http_client::{
-    Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response, StatusCode,
-    StreamingResponse,
+    Bytes, DynHttpClient, HttpClientExt, MultipartForm, Request, Response, StatusCode,
 };
 use rig_core::providers::registry::ConnectOptions;
 use rig_core::test_utils::MockCompletionModel;
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{
     Collected, Ended, app_on, calls, collect, first_agent, log_ended, reply, run_until,
@@ -255,23 +254,35 @@ impl HttpClientExt for Refusing {
     fn send(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         std::future::ready(self.refuse(req))
     }
 
     fn send_multipart(
         &self,
         _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         std::future::ready(Err(http_client::Error::StreamEnded))
     }
 
     fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend {
         std::future::ready(self.refuse(req))
     }
 }

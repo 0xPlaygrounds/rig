@@ -1,10 +1,8 @@
 //! The middleware client: a `reqwest_middleware` client the transport sends
 //! through.
 
-use rig_http::http_client::{
-    HttpClientExt, LazyBody, MultipartForm, Request, Response, Result, StreamingResponse,
-};
-use rig_http::wasm_compat::WasmCompatSend;
+use rig_http::http_client::{HttpClientExt, MultipartForm, Request, Response, Result};
+use rig_http::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 
 use super::{
     Bytes, Error, Execute, Payload, from_reqwest, into_response, into_streaming_response,

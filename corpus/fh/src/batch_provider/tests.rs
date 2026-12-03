@@ -3,10 +3,8 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::Pricing;
-use rig_core::http_client::{
-    self, LazyBody, MultipartForm, Response, StatusCode, StreamingResponse,
-};
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::http_client::{self, MultipartForm, Response, StatusCode};
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use rig_harness::clock::ClockPlugin;
 use rig_harness::host::exit::ExitPlugin;
 use rig_harness_test_support::MemoryStore;
@@ -121,15 +119,20 @@ impl HttpClientExt for Fake {
     fn send(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         let (parts, body) = req.into_parts();
         let answer = self.answer(parts.method.as_str(), &parts.uri.to_string(), &body);
         let bytes = match answer {
             Value::String(lines) => Bytes::from(lines),
             other => Bytes::from(other.to_string()),
         };
-        let body: LazyBody = Box::pin(async move { Ok(bytes) });
+        let body: WasmBoxedFuture<'static, http_client::Result<Bytes>> =
+            Box::pin(async move { Ok(bytes) });
         let response = Response::builder().status(StatusCode::OK).body(body);
         future::ready(response.map_err(http_client::Error::Protocol))
     }
@@ -137,15 +140,23 @@ impl HttpClientExt for Fake {
     fn send_multipart(
         &self,
         _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         future::ready(Err(http_client::Error::permanent("not scripted")))
     }
 
     fn send_streaming(
         &self,
         _: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend {
         future::ready(Err(http_client::Error::permanent("not scripted")))
     }
 }

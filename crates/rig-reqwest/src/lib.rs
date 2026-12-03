@@ -182,8 +182,8 @@ impl From<reqwest::Client> for ReqwestClient {
 
 use bytes::Bytes;
 use rig_http::http_client::{
-    BoxedStream, DynHttpClient, Error, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    Result, StreamingResponse, multipart::PartContent, retryable_status,
+    DynHttpClient, Error, HttpClientExt, MultipartForm, Request, Response, Result,
+    multipart::PartContent, retryable_status,
 };
 use rig_http::wasm_compat::*;
 use std::sync::Arc;
@@ -327,7 +327,9 @@ async fn decode_error_body(bytes: Vec<u8>, _headers: &http::HeaderMap) -> String
 }
 
 /// Keep successful bodies lazy and owned by the response on every executor.
-async fn into_response(mut response: reqwest::Response) -> Result<Response<LazyBody>> {
+async fn into_response(
+    mut response: reqwest::Response,
+) -> Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>> {
     if !response.status().is_success() {
         return Err(non_success_status_error(response).await);
     }
@@ -336,8 +338,7 @@ async fn into_response(mut response: reqwest::Response) -> Result<Response<LazyB
     let body = async { response.bytes().await.map_err(from_reqwest) };
     #[cfg(not(target_family = "wasm"))]
     let body = rig_http::runtime::bind(body)?;
-    let body: LazyBody = Box::pin(body);
-    res.body(body).map_err(Error::Protocol)
+    res.body(Box::pin(body) as _).map_err(Error::Protocol)
 }
 
 /// The status, headers (moved out) and, on native, HTTP version of `response`.
@@ -356,10 +357,12 @@ fn response_head(response: &mut reqwest::Response) -> http::response::Builder {
     res
 }
 
-/// Convert an already-sent streaming response into the transport-agnostic
-/// [`StreamingResponse`], rejecting non-success statuses with the
+/// Convert an already-sent streaming response into a transport-agnostic
+/// streamed [`Response`], rejecting non-success statuses with the
 /// headers-preserving error. The body retains the request's reactor context.
-async fn into_streaming_response(mut response: reqwest::Response) -> Result<StreamingResponse> {
+async fn into_streaming_response(
+    mut response: reqwest::Response,
+) -> Result<Response<WasmBoxedStream<'static, Result<Bytes>>>> {
     if !response.status().is_success() {
         return Err(non_success_status_error(response).await);
     }
@@ -371,8 +374,7 @@ async fn into_streaming_response(mut response: reqwest::Response) -> Result<Stre
         .map(|chunk| chunk.map_err(from_reqwest));
     #[cfg(not(target_family = "wasm"))]
     let stream = rig_http::runtime::bind_stream(stream)?;
-    let stream: BoxedStream = Box::pin(stream);
-    res.body(stream).map_err(Error::Protocol)
+    res.body(Box::pin(stream) as _).map_err(Error::Protocol)
 }
 
 /// A part's content type was not a MIME type reqwest would accept.
@@ -577,7 +579,9 @@ macro_rules! http_client_ext {
             fn send(
                 &self,
                 req: Request<Bytes>,
-            ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+            ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+            + WasmCompatSend
+            + 'static {
                 let (parts, body) = req.into_parts();
                 send_with(self, parts, Ok(Payload::Bytes(body)), into_response)
             }
@@ -585,20 +589,27 @@ macro_rules! http_client_ext {
             fn send_multipart(
                 &self,
                 req: Request<MultipartForm>,
-            ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+            ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+            + WasmCompatSend
+            + 'static {
                 let (parts, form) = req.into_parts();
                 // Reject invalid MIME types locally rather than sending incomplete metadata.
                 let payload = multipart_form(form).map(Payload::Form);
                 send_with(self, parts, payload, into_response)
             }
 
-            fn send_streaming(
+            async fn send_streaming(
                 &self,
                 req: Request<Bytes>,
-            ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
+            ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes>>>> {
                 let (parts, body) = req.into_parts();
-                let payload = Ok(Payload::Bytes(body));
-                send_with(self, parts, payload, into_streaming_response)
+                send_with(
+                    self,
+                    parts,
+                    Ok(Payload::Bytes(body)),
+                    into_streaming_response,
+                )
+                .await
             }
         }
     };

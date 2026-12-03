@@ -26,9 +26,7 @@ use rig_harness::rig_core::catalog::{Catalog, ModelSpec, Pricing, Transport};
 use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::effect::{EffectId, EffectKind};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
-use rig_harness::rig_core::http_client::{
-    Bytes, DynHttpClient, HttpClientExt, LazyBody, Method, Request, Response,
-};
+use rig_harness::rig_core::http_client::{Bytes, DynHttpClient, HttpClientExt, Method, Request};
 use rig_harness::rig_core::operation::Completion;
 use rig_harness::rig_core::providers::registry::{ConnectError, ConnectOptions, ProviderId};
 use rig_harness::rig_core::providers::{llamacpp, ollama};
@@ -359,7 +357,7 @@ async fn fetch(
         .header("content-type", "application/json")
         .body(Bytes::from(bytes))
         .map_err(|error| error.to_string())?;
-    let response: Response<LazyBody> = http
+    let response = http
         .send(request)
         .await
         .map_err(|error| error.to_string())?;

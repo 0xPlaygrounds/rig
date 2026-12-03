@@ -23,12 +23,12 @@ use futures::StreamExt as _;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::http_client::{
-    self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request,
-    Response, StreamingResponse,
+    self, Bytes, DynHttpClient, HttpClientExt, MultipartForm, Request, Response,
+    Result as HttpResult,
 };
 use rig_harness::rig_core::redact;
 use rig_harness::rig_core::serve::Serving;
-use rig_harness::rig_core::wasm_compat::WasmCompatSend;
+use rig_harness::rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use serde_json::{Value, json};
 
 #[cfg(test)]
@@ -414,20 +414,21 @@ impl HttpClientExt for Tee {
     fn send(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         let tap = Tap::begin(&self.recorded, &req);
         let sent = self.inner.send(req);
         async move {
             let sent = sent.await;
             tap.sent(&sent);
             sent.map(|response| {
-                response.map(|body| -> LazyBody {
+                response.map(|body| {
                     Box::pin(async move {
                         let body = body.await;
                         tap.chunk(&body);
                         body
-                    })
+                    }) as _
                 })
             })
         }
@@ -436,26 +437,22 @@ impl HttpClientExt for Tee {
     fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         self.inner.send_multipart(req)
     }
 
-    fn send_streaming(
+    async fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
+    ) -> HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
         let tap = Tap::begin(&self.recorded, &req);
-        let sent = self.inner.send_streaming(req);
-        async move {
-            let sent = sent.await;
-            tap.sent(&sent);
-            sent.map(|response| {
-                response.map(|body| -> BoxedStream {
-                    Box::pin(body.inspect(move |chunk| tap.chunk(chunk)))
-                })
-            })
-        }
+        let sent = self.inner.send_streaming(req).await;
+        tap.sent(&sent);
+        sent.map(|response| {
+            response.map(|body| Box::pin(body.inspect(move |chunk| tap.chunk(chunk))) as _)
+        })
     }
 }
 

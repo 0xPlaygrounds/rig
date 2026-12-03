@@ -38,9 +38,10 @@ use axum::response::Response;
 use axum::{Router, routing::any};
 use futures::{StreamExt, stream};
 use rig_core::http_client::{
-    self, BoxedStream, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, StreamingResponse,
+    self, DynHttpClient, HttpClientExt, MultipartForm, Response as HttpResponse,
+    Result as HttpResult,
 };
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use rig_reqwest::reqwest;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -169,9 +170,9 @@ impl Handing {
 /// while the provider sends nothing, such as after its final frame on a
 /// connection it keeps open.
 fn drained(
-    mut body: BoxedStream,
+    mut body: WasmBoxedStream<'static, HttpResult<Bytes>>,
     handing: Handing,
-) -> impl futures::Stream<Item = http_client::Result<Bytes>> {
+) -> impl futures::Stream<Item = HttpResult<Bytes>> {
     let (sender, receiver) = mpsc::channel(16);
     let ends_with_client = handing == Handing::Frames;
     tokio::spawn(async move {
@@ -318,19 +319,19 @@ async fn read_whole(mut response: reqwest::Response) -> http_client::Result<Byte
 
 /// `request`'s reply, its body read whole when awaited.
 async fn unary(
-    request: http_client::Result<reqwest::RequestBuilder>,
-) -> http_client::Result<http_client::Response<LazyBody>> {
+    request: HttpResult<reqwest::RequestBuilder>,
+) -> HttpResult<HttpResponse<WasmBoxedFuture<'static, HttpResult<Bytes>>>> {
     let mut response = request?.send().await.map_err(rig_reqwest::from_reqwest)?;
     let head = head(&mut response);
-    let body: LazyBody = Box::pin(read_whole(response));
-    head.body(body).map_err(http_client::Error::Protocol)
+    head.body(Box::pin(read_whole(response)) as _)
+        .map_err(http_client::Error::Protocol)
 }
 
 impl HttpClientExt for Raw {
     fn send(
         &self,
         req: http_client::Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>
+    ) -> impl Future<Output = HttpResult<HttpResponse<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
     + WasmCompatSend
     + 'static {
         let (parts, body) = req.into_parts();
@@ -340,7 +341,7 @@ impl HttpClientExt for Raw {
     fn send_multipart(
         &self,
         req: http_client::Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>
+    ) -> impl Future<Output = HttpResult<HttpResponse<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
     + WasmCompatSend
     + 'static {
         let (parts, form) = req.into_parts();
@@ -348,22 +349,23 @@ impl HttpClientExt for Raw {
         unary(rig_reqwest::multipart_form(form).map(|form| request.multipart(form)))
     }
 
-    fn send_streaming(
+    async fn send_streaming(
         &self,
         req: http_client::Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
+    ) -> HttpResult<HttpResponse<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
         let (parts, body) = req.into_parts();
-        let request = self.request(parts).body(body);
-        async move {
-            let mut response = request.send().await.map_err(rig_reqwest::from_reqwest)?;
-            let head = head(&mut response);
-            let body: BoxedStream = Box::pin(
-                response
-                    .bytes_stream()
-                    .map(|chunk| chunk.map_err(rig_reqwest::from_reqwest)),
-            );
-            head.body(body).map_err(http_client::Error::Protocol)
-        }
+        let mut response = self
+            .request(parts)
+            .body(body)
+            .send()
+            .await
+            .map_err(rig_reqwest::from_reqwest)?;
+        let head = head(&mut response);
+        let stream = response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(rig_reqwest::from_reqwest));
+        head.body(Box::pin(stream) as _)
+            .map_err(http_client::Error::Protocol)
     }
 }
 
@@ -377,8 +379,8 @@ pub(crate) struct ProviderErrors(pub(crate) DynHttpClient);
 
 /// `sent`'s reply, or the provider error of a non-success one.
 async fn checked(
-    sent: impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>,
-) -> http_client::Result<http_client::Response<LazyBody>> {
+    sent: impl Future<Output = HttpResult<HttpResponse<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>,
+) -> HttpResult<HttpResponse<WasmBoxedFuture<'static, HttpResult<Bytes>>>> {
     let (parts, body) = sent.await?.into_parts();
     if !parts.status.is_success() {
         // The body as it was read: its bytes, or those that came before the
@@ -399,19 +401,20 @@ async fn checked(
     // A framed stream is read as its client reads it. Any other body is read
     // to its end here, as the proxy reads it, so a reply checked only by its
     // status (a 204, a `HEAD`) is recorded whole.
-    let body: LazyBody = if traffic::framing(&parts.headers).is_some() {
-        body
-    } else {
-        Box::pin(std::future::ready(body.await))
-    };
-    Ok(http_client::Response::from_parts(parts, body))
+    let body: WasmBoxedFuture<'static, HttpResult<Bytes>> =
+        if traffic::framing(&parts.headers).is_some() {
+            body
+        } else {
+            Box::pin(std::future::ready(body.await))
+        };
+    Ok(HttpResponse::from_parts(parts, body))
 }
 
 impl HttpClientExt for ProviderErrors {
     fn send(
         &self,
         req: http_client::Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>
+    ) -> impl Future<Output = HttpResult<HttpResponse<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
     + WasmCompatSend
     + 'static {
         checked(self.0.send(req))
@@ -420,29 +423,26 @@ impl HttpClientExt for ProviderErrors {
     fn send_multipart(
         &self,
         req: http_client::Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>
+    ) -> impl Future<Output = HttpResult<HttpResponse<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
     + WasmCompatSend
     + 'static {
         checked(self.0.send_multipart(req))
     }
 
-    fn send_streaming(
+    async fn send_streaming(
         &self,
         req: http_client::Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        let sent = self.0.send_streaming(req);
-        async move {
-            let response = sent.await?;
-            if response.status().is_success() {
-                return Ok(response);
-            }
-            let (parts, mut body) = response.into_parts();
-            let error =
-                rig_reqwest::non_success_body_error(parts.status, parts.headers, &mut body).await;
-            // The recorder keeps a reply only when it was read to its end.
-            while let Some(Ok(_)) = body.next().await {}
-            Err(error)
+    ) -> HttpResult<HttpResponse<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
+        let response = self.0.send_streaming(req).await?;
+        if response.status().is_success() {
+            return Ok(response);
         }
+        let (parts, mut body) = response.into_parts();
+        let error =
+            rig_reqwest::non_success_body_error(parts.status, parts.headers, &mut body).await;
+        // The recorder keeps a reply only when it was read to its end.
+        while let Some(Ok(_)) = body.next().await {}
+        Err(error)
     }
 }
 

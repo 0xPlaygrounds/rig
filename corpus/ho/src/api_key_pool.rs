@@ -30,12 +30,12 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::{
-    self, Bytes, DynHttpClient, HeaderValue, HttpClientExt, LazyBody, MultipartForm, Request,
-    Response, StreamingResponse,
+    self, Bytes, DynHttpClient, HeaderValue, HttpClientExt, MultipartForm, Request, Response,
+    Result as HttpResult,
 };
 use rig_harness::rig_core::providers::registry::{ConnectOptions, Format};
 use rig_harness::rig_core::serve::Serving;
-use rig_harness::rig_core::wasm_compat::WasmCompatSend;
+use rig_harness::rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use rig_harness::rig_core::wire::Secret;
 use rig_harness::rig_ecs::retry::Verdict;
 use serde::Deserialize;
@@ -514,8 +514,9 @@ impl HttpClientExt for Rotating {
     fn send(
         &self,
         request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         self.clone()
             .send_keyed(request, |inner, request| async move {
                 inner.send(request).await
@@ -527,19 +528,21 @@ impl HttpClientExt for Rotating {
     fn send_multipart(
         &self,
         request: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         self.inner.send_multipart(request)
     }
 
-    fn send_streaming(
+    async fn send_streaming(
         &self,
         request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
+    ) -> HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
         self.clone()
             .send_keyed(request, |inner, request| async move {
                 inner.send_streaming(request).await
             })
+            .await
     }
 }
 

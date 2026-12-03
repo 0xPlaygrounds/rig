@@ -6,10 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::{Catalog, Connector, ModelStatus};
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    StreamingResponse,
+    self, Bytes, DynHttpClient, HttpClientExt, MultipartForm, Request, Response,
 };
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use rig_ecs::prelude::*;
 use rig_harness::commands::RunCommand;
 use rig_harness::harness_protocol::SessionId;
@@ -55,8 +54,12 @@ impl HttpClientExt for Backend {
     fn send(
         &self,
         _: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         // A credential refresh.
         let stalls = self.stalls;
         async move {
@@ -70,15 +73,23 @@ impl HttpClientExt for Backend {
     fn send_multipart(
         &self,
         _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         ready(Err(http_client::Error::StreamEnded))
     }
 
     fn send_streaming(
         &self,
         request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend {
         let listing = request.uri().path().ends_with("/models");
         let (status, body) = match listing {
             true => {
@@ -106,7 +117,7 @@ impl HttpClientExt for Backend {
             sender
                 .try_send(Ok(Bytes::from_static(body.as_bytes())))
                 .ok();
-            let chunks: http_client::BoxedStream = Box::pin(chunks);
+            let chunks: WasmBoxedStream<'static, http_client::Result<Bytes>> = Box::pin(chunks);
             Ok(Response::builder().status(status).body(chunks)?)
         }
     }

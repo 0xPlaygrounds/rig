@@ -335,7 +335,9 @@ const REJECTED_CHUNK_LIMIT: usize = 4096;
 /// body to its end (bounded in bytes and chunks) so the provider's payload
 /// and the transport's headers ride on the error.
 async fn reject_response(
-    response: http::Response<crate::http_client::BoxedStream>,
+    response: http::Response<
+        crate::wasm_compat::WasmBoxedStream<'static, http_client::Result<Bytes>>,
+    >,
 ) -> http_client::Error {
     let status = response.status();
     let headers = response.headers().clone();

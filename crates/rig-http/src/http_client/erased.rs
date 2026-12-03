@@ -17,8 +17,8 @@ use bytes::Bytes;
 use http::{Request, Response};
 
 use super::middleware::{Exchange, HttpMiddleware};
-use super::{HttpClientExt, LazyBody, MultipartForm, Result, StreamingResponse};
-use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
+use super::{HttpClientExt, MultipartForm, Result};
+use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 
 /// Object-safe mirror of [`HttpClientExt`] with boxed futures. Private: the
 /// only way to reach it is through [`DynHttpClient`].
@@ -26,19 +26,19 @@ pub(crate) trait ErasedHttpClient: WasmCompatSend + WasmCompatSync {
     fn send_boxed(
         &self,
         req: Request<Bytes>,
-    ) -> WasmBoxedFuture<'static, Result<Response<LazyBody>>>;
+    ) -> WasmBoxedFuture<'static, Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>;
 
     fn send_multipart_boxed(
         &self,
         req: Request<MultipartForm>,
-    ) -> WasmBoxedFuture<'static, Result<Response<LazyBody>>>;
+    ) -> WasmBoxedFuture<'static, Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>;
 
     /// Borrows `self`: [`HttpClientExt::send_streaming`] does not promise a
     /// `'static` future, so neither can its erasure.
     fn send_streaming_boxed(
         &self,
         req: Request<Bytes>,
-    ) -> WasmBoxedFuture<'_, Result<StreamingResponse>>;
+    ) -> WasmBoxedFuture<'_, Result<Response<WasmBoxedStream<'static, Result<Bytes>>>>>;
 }
 
 impl<H> ErasedHttpClient for H
@@ -48,21 +48,21 @@ where
     fn send_boxed(
         &self,
         req: Request<Bytes>,
-    ) -> WasmBoxedFuture<'static, Result<Response<LazyBody>>> {
+    ) -> WasmBoxedFuture<'static, Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>> {
         Box::pin(self.send(req))
     }
 
     fn send_multipart_boxed(
         &self,
         req: Request<MultipartForm>,
-    ) -> WasmBoxedFuture<'static, Result<Response<LazyBody>>> {
+    ) -> WasmBoxedFuture<'static, Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>> {
         Box::pin(self.send_multipart(req))
     }
 
     fn send_streaming_boxed(
         &self,
         req: Request<Bytes>,
-    ) -> WasmBoxedFuture<'_, Result<StreamingResponse>> {
+    ) -> WasmBoxedFuture<'_, Result<Response<WasmBoxedStream<'static, Result<Bytes>>>>> {
         Box::pin(self.send_streaming(req))
     }
 }
@@ -217,7 +217,9 @@ impl HttpClientExt for DynHttpClient {
     fn send(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         let this = self.clone();
         let (mut parts, body) = req.into_parts();
         async move {
@@ -230,7 +232,9 @@ impl HttpClientExt for DynHttpClient {
     fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<Response<WasmBoxedFuture<'static, Result<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         let this = self.clone();
         let (mut parts, body) = req.into_parts();
         async move {
@@ -242,18 +246,16 @@ impl HttpClientExt for DynHttpClient {
         }
     }
 
-    fn send_streaming(
+    async fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
+    ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes>>>> {
         let (mut parts, body) = req.into_parts();
-        async move {
-            let body = self.apply_request_middleware(&mut parts, body).await?;
-            self.observe(parts, body, |request| {
-                self.inner.send_streaming_boxed(request)
-            })
-            .await
-        }
+        let body = self.apply_request_middleware(&mut parts, body).await?;
+        self.observe(parts, body, |request| {
+            self.inner.send_streaming_boxed(request)
+        })
+        .await
     }
 }
 

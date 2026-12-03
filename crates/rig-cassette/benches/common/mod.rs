@@ -15,9 +15,7 @@ use rig_core::completion::{
     ToolDefinition,
 };
 use rig_core::error::ProviderError;
-use rig_core::http_client::{
-    self, Bytes, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
-};
+use rig_core::http_client::{self, Bytes, HttpClientExt, MultipartForm, Request, Response};
 use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Origin, StopReason};
 use rig_core::operation::Completion;
 use rig_core::providers::anthropic::AnthropicConfig;
@@ -25,7 +23,7 @@ use rig_core::providers::cohere::CohereConfig;
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use serde_json::json;
 
 /// `result`'s value, or the process ends saying what failed: a bench whose
@@ -68,23 +66,35 @@ impl HttpClientExt for Replay {
     fn send(
         &self,
         _req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         std::future::ready(Err(refused()))
     }
 
     fn send_multipart(
         &self,
         _req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend
+    + 'static {
         std::future::ready(Err(refused()))
     }
 
     fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
+    ) -> impl Future<
+        Output = http_client::Result<
+            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
+        >,
+    > + WasmCompatSend {
         let body = req.into_body();
         if let Ok(mut sent) = self.sent.lock() {
             *sent = body;
@@ -93,7 +103,8 @@ impl HttpClientExt for Replay {
         async move {
             let reply = reply.ok_or_else(refused)?;
             let chunks: Vec<http_client::Result<Bytes>> = reply.iter().cloned().map(Ok).collect();
-            let stream: http_client::BoxedStream = Box::pin(futures::stream::iter(chunks));
+            let stream: WasmBoxedStream<'static, http_client::Result<Bytes>> =
+                Box::pin(futures::stream::iter(chunks));
             Response::builder()
                 .status(http_client::StatusCode::OK)
                 .header("content-type", "text/event-stream")

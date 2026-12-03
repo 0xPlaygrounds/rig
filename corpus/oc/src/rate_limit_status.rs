@@ -20,11 +20,11 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::{self, RateLimits};
 use rig_harness::rig_core::http_client::{
-    self, Bytes, DynHttpClient, HeaderMap, HttpClientExt, LazyBody, MultipartForm, Request,
-    Response, StreamingResponse,
+    self, Bytes, DynHttpClient, HeaderMap, HttpClientExt, MultipartForm, Request, Response,
+    Result as HttpResult,
 };
 use rig_harness::rig_core::serve::Serving;
-use rig_harness::rig_core::wasm_compat::WasmCompatSend;
+use rig_harness::rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 
 // The test drives the status item, which only the terminal view has.
 #[cfg(all(test, feature = "tui"))]
@@ -260,8 +260,9 @@ impl HttpClientExt for Observing {
     fn send(
         &self,
         request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         self.clone().observe(request, |inner, request| async move {
             inner.send(request).await
         })
@@ -271,18 +272,21 @@ impl HttpClientExt for Observing {
     fn send_multipart(
         &self,
         request: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
+    + 'static {
         self.inner.send_multipart(request)
     }
 
-    fn send_streaming(
+    async fn send_streaming(
         &self,
         request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        self.clone().observe(request, |inner, request| async move {
-            inner.send_streaming(request).await
-        })
+    ) -> HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
+        self.clone()
+            .observe(request, |inner, request| async move {
+                inner.send_streaming(request).await
+            })
+            .await
     }
 }
 
