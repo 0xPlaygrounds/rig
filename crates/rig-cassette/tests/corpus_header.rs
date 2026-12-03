@@ -86,7 +86,7 @@ async fn the_agent_names_a_required_key_the_log_never_served() {
     assert_eq!(
         refusal,
         format!(
-            "replay refused: this agent needs `{ADD}` (tool_call), which the log never served: `{ADD}` (tool_call) is missing"
+            "replay refused: the log does not serve this agent's row: `{ADD}` (tool_call) is missing"
         )
     );
 }

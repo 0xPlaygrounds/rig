@@ -92,16 +92,9 @@ impl AgentReplayExt for Agent {
             }
         }
         if let Err(gap) = self.required_row().is_subset_of(&log.header.handlers) {
-            let (key, needed) = match &gap {
-                rig_core::effect::RowDiff::Missing { key, family }
-                | rig_core::effect::RowDiff::Extra { key, family } => (key, *family),
-                rig_core::effect::RowDiff::Family { key, this, .. } => (key, *this),
-            };
             return Err(rig_core::error::ErrorReport::new(
                 rig_core::error::ErrorKind::HandlerUnavailable,
-                format!(
-                    "replay refused: this agent needs `{key}` ({needed}), which the log never served: {gap}"
-                ),
+                format!("replay refused: the log does not serve this agent's row: {gap}"),
             ));
         }
         let mine = self.required_row();

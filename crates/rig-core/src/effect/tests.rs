@@ -506,6 +506,15 @@ fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
         gap.to_string(),
         "`a/model:default` is completion here and retrieve there"
     );
+    let missing_first = vec![descriptor("a/tool:add#0", FamilyDescriptor::Retrieve {})];
+    assert_eq!(
+        row.is_subset_of(&missing_first)
+            .expect_err("earlier missing key precedes later family mismatch"),
+        RowDiff::Missing {
+            key: HandlerKey::from("a/model:default"),
+            family: EffectFamily::Completion,
+        }
+    );
 }
 
 /// A diff names what the other row lacks, what it has extra, and the keys
