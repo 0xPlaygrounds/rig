@@ -586,39 +586,44 @@ fn a_reported_outcome_posts_at_once_and_mutes_the_rest_of_the_turn() {
     let Ok(runtime) = tokio::runtime::Runtime::new() else {
         return;
     };
-    let linear = StandIn::start();
-    let mut app = active_app(&linear.url, PLAN, &runtime);
-    wait_until_started(&mut app);
-    let Some(main) = main_agent_of(&mut app) else {
-        return;
-    };
-    let args = OutcomeArgs {
-        status: OutcomeKind::GaveUp,
-        summary: " The tests need a database. ".to_owned(),
-        options: Vec::new(),
-    };
-    let call = call_outcome(&mut app, main, args);
-    let answered = call
-        .and_then(|call| app.world().get::<Decision>(call))
-        .and_then(Decision::get)
-        .is_some_and(|outcome| matches!(&outcome.0, Ok(Answered::ToolResult { result }) if result.is_success()));
-    assert!(answered);
-    recorded(
-        &mut app,
-        vec![reply(1, "main", vec![AssistantContent::text("Bye.")])],
-    );
-    app.world_mut().write_message(AppExit::Success);
-    app.update();
-    let sent = variables(&linear, 4);
-    assert_eq!(
-        sent,
-        [
-            json!({ "id": "session-1", "content": { "type": "error", "body": "The tests need a database." } }),
-            json!({ "id": "session-1", "plan": plan(&[("Triage", "canceled"), ("Ship", "canceled")]) }),
-        ],
-        "{:#?}",
-        linear.bodies()
-    );
+    for (status, kind, plan_after) in [
+        (OutcomeKind::Done, "response", Some("completed")),
+        (OutcomeKind::GaveUp, "error", Some("canceled")),
+        (OutcomeKind::NeedsInput, "elicitation", None),
+    ] {
+        let linear = StandIn::start();
+        let mut app = active_app(&linear.url, PLAN, &runtime);
+        wait_until_started(&mut app);
+        let Some(main) = main_agent_of(&mut app) else {
+            return;
+        };
+        let args = OutcomeArgs {
+            status,
+            summary: " The tests need a database. ".to_owned(),
+            options: Vec::new(),
+        };
+        let call = call_outcome(&mut app, main, args);
+        let answered = call
+            .and_then(|call| app.world().get::<Decision>(call))
+            .and_then(Decision::get)
+            .is_some_and(|outcome| matches!(&outcome.0, Ok(Answered::ToolResult { result }) if result.is_success()));
+        assert!(answered);
+        recorded(
+            &mut app,
+            vec![reply(1, "main", vec![AssistantContent::text("Bye.")])],
+        );
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        let mut expected = vec![
+            json!({ "id": "session-1", "content": { "type": kind, "body": "The tests need a database." } }),
+        ];
+        if let Some(step) = plan_after {
+            expected.push(
+                json!({ "id": "session-1", "plan": plan(&[("Triage", step), ("Ship", step)]) }),
+            );
+        }
+        assert_eq!(variables(&linear, 4), expected, "{:#?}", linear.bodies());
+    }
 }
 
 #[test]

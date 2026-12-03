@@ -142,10 +142,15 @@ fn only_passing_thoughts_and_actions_are_ephemeral() {
         body: "which?".into(),
         options: vec!["a".into()],
     };
-    assert!(Activity::Passing("thinking".into()).ephemeral());
-    assert!(action.ephemeral());
-    assert!(!Activity::Note("note".into()).ephemeral());
-    assert!(!question.ephemeral());
-    assert!(!Activity::Response("done".into()).ephemeral());
-    assert!(!Activity::Error("failed".into()).ephemeral());
+    for (activity, ephemeral, ends) in [
+        (Activity::Passing("thinking".into()), true, false),
+        (action, true, false),
+        (Activity::Note("note".into()), false, false),
+        (question, false, true),
+        (Activity::Response("done".into()), false, true),
+        (Activity::Error("failed".into()), false, true),
+    ] {
+        assert_eq!(activity.ephemeral(), ephemeral);
+        assert_eq!(activity.ends(), ends);
+    }
 }
