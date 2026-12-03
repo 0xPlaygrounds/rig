@@ -358,8 +358,8 @@ jobs:
   # the lowest versions it declares (#2195). Selected when a manifest changes;
   # a source-only change that starts using a newer API is caught on the merge
   # queue, the schedule or the release gate instead of on its own PR. No
-  # cache: it runs only on dependency changes and at the full gates, and each
-  # restore would keep its entry in the 10 GB budget.
+  # cache: few runs select it, and each restore would keep its entry in the
+  # 10 GB budget.
   floors:
     name: stable / dependency floors
     needs: plan
