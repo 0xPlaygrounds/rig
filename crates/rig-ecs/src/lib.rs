@@ -213,7 +213,7 @@ impl Plugin for AgentPlugin {
             .edit_schedule(SaveConversations, single_threaded)
             .edit_schedule(SaveFrame, single_threaded)
             .add_systems(SaveConversations, save_conversations)
-            .add_systems(SaveFrame, save_now.map(drop))
+            .add_systems(SaveFrame, (save_now.map(drop), stage::reseal_records))
             .init_resource::<Wake>()
             .init_resource::<model::Models>()
             .init_resource::<retry::RetryPolicy>()

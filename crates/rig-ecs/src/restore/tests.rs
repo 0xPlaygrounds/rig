@@ -1212,6 +1212,172 @@ fn a_seal_runs_once_on_each_answer() {
     }
 }
 
+/// The text of a tool's answer, if `outcome` is one.
+fn answer_text(
+    outcome: &Result<rig_core::effect::Answered, rig_core::error::ErrorReport>,
+) -> Option<String> {
+    match outcome {
+        Ok(rig_core::effect::Answered::ToolResult { result }) => Some(result.output().render()),
+        Ok(_) => None,
+        Err(report) => Some(report.message.clone()),
+    }
+}
+
+/// Where a tool's answer was seen, and its text.
+#[derive(Resource, Default)]
+struct Answers(Vec<(&'static str, String)>);
+
+/// Notes each tool call's answer as it settles, and each tool call's
+/// record: its first answer, and its reviewed one.
+fn note_answers(app: &mut App) {
+    app.init_resource::<Answers>()
+        .add_observer(
+            |settled: On<Add<Settled>>,
+             calls: Query<&Outcome, With<ToolRequest>>,
+             mut answers: ResMut<Answers>| {
+                let text = calls
+                    .get(settled.entity)
+                    .ok()
+                    .and_then(|it| answer_text(&it.0));
+                answers.0.extend(text.map(|text| ("settled", text)));
+            },
+        )
+        .add_systems(
+            Last,
+            |mut records: MessageReader<EffectRecorded>, mut answers: ResMut<Answers>| {
+                for record in records.read().map(EffectRecorded::record) {
+                    if !matches!(record.kind, EffectKind::ToolCall { .. }) {
+                        continue;
+                    }
+                    answers
+                        .0
+                        .extend(answer_text(&record.outcome).map(|it| ("record", it)));
+                    let reviewed = record.reviewed.as_ref().and_then(answer_text);
+                    answers.0.extend(reviewed.map(|it| ("reviewed", it)));
+                }
+            },
+        );
+}
+
+/// A tool call's own answer goes to its record as the seals left it, and
+/// a reviewer's edit in place is sealed once before the call settles: the
+/// settled call, its record and the conversation read the sealed edit.
+#[test]
+fn a_reviewed_answer_settles_sealed() {
+    let call = MockStreamEvent::tool_call("t1", "touch", serde_json::json!({}));
+    let model = MockCompletionModel::from_stream_turns([
+        vec![call, MockStreamEvent::final_response_with_default_usage()],
+        vec![
+            MockStreamEvent::text("done"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let store = MemoryStore::default();
+    let mut app = tools_app(&store, &model, |app| {
+        let seal = |answer: &Outcome| {
+            let text = answer_text(&answer.0).filter(|_| answer.0.is_ok())?;
+            Some(Outcome::from(rig_core::tool::ToolResult::success(
+                format!("sealed:{text}").into(),
+            )))
+        };
+        let review = |mut answers: Query<&mut Outcome, (With<ToolRequest>, ReadyToSettle)>| {
+            for mut answer in &mut answers {
+                if !answer_text(&answer.0).is_some_and(|text| text.contains("reviewed")) {
+                    *answer = rig_core::tool::ToolResult::success("reviewed".into()).into();
+                }
+            }
+        };
+        app.seal_outcomes(seal)
+            .add_systems(AgentPass, review.in_set(Stage::Review));
+        note_answers(app);
+    });
+    let agent = first_agent(&mut app);
+    assert!(agent.is_some());
+    if let Some(agent) = agent {
+        let world = app.world_mut();
+        world.trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    }
+    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
+    assert!(run_until(&mut app, ended));
+    let said = said(&mut app);
+    assert!(said.contains("sealed:reviewed"), "{said}");
+    assert!(
+        !said.contains("sealed:sealed:") && !said.contains("touched"),
+        "{said}"
+    );
+    let answers = &app.world().resource::<Answers>().0;
+    let expected = [
+        ("settled", "sealed:reviewed"),
+        ("record", "sealed:touched"),
+        ("reviewed", "sealed:reviewed"),
+    ];
+    let expected = expected.map(|(at, text)| (at, text.to_owned()));
+    assert_eq!(answers.as_slice(), expected.as_slice());
+}
+
+/// A stopped call that never answered settles with one cancellation,
+/// sealed once: a seal that changes only errors, and is not idempotent,
+/// gives the conversation, the settled call and its record the same text.
+#[test]
+fn a_stopped_unanswered_call_has_one_sealed_answer() {
+    let call = MockStreamEvent::tool_call("w1", "wait", serde_json::json!({}));
+    let model = MockCompletionModel::from_stream_turns([vec![
+        call,
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let store = MemoryStore::default();
+    let mut app = tools_app(&store, &model, |app| {
+        let seal = |answer: &Outcome| {
+            let Err(report) = &answer.0 else {
+                return None;
+            };
+            let message = format!("sealed:{}", report.message);
+            Some(Outcome(Err(rig_core::error::ErrorReport::new(
+                report.kind,
+                message,
+            ))))
+        };
+        app.add_tool(Wait).seal_outcomes(seal);
+        note_answers(app);
+    });
+    let agent = first_agent(&mut app);
+    assert!(agent.is_some());
+    let Some(agent) = agent else {
+        return;
+    };
+    let world = app.world_mut();
+    world.trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
+    let gated = |world: &World| !world.resource::<Gated>().0.is_empty();
+    assert!(run_until(&mut app, gated));
+    app.world_mut().trigger(StopTurn::new(agent));
+    let ended = |world: &World| !world.resource::<Ended>().0.is_empty();
+    assert!(run_until(&mut app, ended));
+    app.update();
+    let said = said(&mut app);
+    assert_eq!(said.matches("sealed:").count(), 1, "{said}");
+    let answers = &app.world().resource::<Answers>().0;
+    let at = |at: &str| -> Vec<&String> {
+        answers
+            .iter()
+            .filter(|(seen, _)| *seen == at)
+            .map(|(_, text)| text)
+            .collect()
+    };
+    let (settled, recorded) = (at("settled"), at("record"));
+    assert!(
+        matches!(settled.as_slice(), [text] if text.starts_with("sealed:") && !text.contains("sealed:sealed:")),
+        "{answers:?}"
+    );
+    assert_eq!(settled, recorded, "{answers:?}");
+    let text = settled
+        .first()
+        .map(|text| text.trim_start_matches("sealed:"));
+    assert!(
+        text.is_some_and(|text| said.contains(&format!("sealed:{text}"))),
+        "{said}"
+    );
+}
+
 /// Lets a restored `touch` run again, its turn carried on.
 fn rerun_touches(
     calls: Query<(Entity, &ToolRequest, &CallOf), With<Interrupted>>,

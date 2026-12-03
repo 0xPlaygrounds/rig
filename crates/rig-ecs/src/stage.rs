@@ -47,6 +47,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::change_detection::Tick;
 use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler};
 use bevy_ecs::lifecycle::HookContext;
+use bevy_ecs::message::{MessageCursor, Messages};
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::QueryData;
 use bevy_ecs::schedule::{InternedSystemSet, LogLevel, ScheduleBuildSettings, ScheduleLabel};
@@ -365,6 +366,11 @@ impl Outcome {
         Self(Err(ErrorReport::new(ErrorKind::Denied, why).refused()))
     }
 
+    /// The answer of an effect stopped for `why` before it answered.
+    pub(crate) fn stopped(why: impl Into<String>) -> Self {
+        Self(Err(ErrorReport::new(ErrorKind::Cancelled, why)))
+    }
+
     /// The response a model call answered with, if it did.
     pub fn completion(&self) -> Option<&CompletionResponse> {
         match &self.0 {
@@ -598,7 +604,10 @@ pub fn despawn_open_children<M: Component>(
 /// the request as sent, after every editor added with
 /// [`AppSealExt::edit_records`] ran on it. A reader in any schedule, with no
 /// ordering, reads it sealed: only [`EffectRecorded::publish`] makes one,
-/// and no reader can change it.
+/// and no reader can change it. Before [`Persist`](crate::Persist), the
+/// kernel runs the [`RecordPhase::Seal`] editors again on every record
+/// written since, so a secret learned later in the frame, or a record
+/// written into this app from another, is sealed before any log keeps it.
 #[derive(Message, Clone, Debug)]
 pub struct EffectRecorded(EffectRecord);
 
@@ -622,6 +631,9 @@ pub enum RecordPhase {
     /// Changes a record, such as to shorten it.
     Edit,
     /// Hides what no reader may see, such as credentials, after every edit.
+    /// It runs again on each record before [`Persist`](crate::Persist), so
+    /// it must be idempotent: running it on a record it sealed changes
+    /// nothing it already hid.
     Seal,
 }
 
@@ -672,7 +684,7 @@ pub trait AppSealExt {
 
     /// Passes each [`Outcome`] through `seal` as it is inserted, before any
     /// observer of it runs, and an unsettled call's answer when a stop or
-    /// the exit commits it. `None` keeps the outcome.
+    /// the exit commits it, or it settles. `None` keeps the outcome.
     ///
     /// The seals run once on each answer: every observer, the record and
     /// the conversation get the same sealed value, so a seal need not be
@@ -718,6 +730,29 @@ fn publish(world: &mut DeferredWorld, mut record: EffectRecord) {
         edit(&mut record, world);
     }
     world.write_message(EffectRecorded(record));
+}
+
+/// Runs the [`RecordPhase::Seal`] editors again on every record written
+/// since the last run, before [`Persist`](crate::Persist) writes the logs:
+/// they now know what was learned after a record was published, and seal a
+/// record another app wrote into this one's messages.
+pub(crate) fn reseal_records(world: &mut World, mut cursor: Local<MessageCursor<EffectRecorded>>) {
+    let seals: Vec<RecordEditor> = world
+        .get_resource::<Seals>()
+        .map(|seals| {
+            let seals = seals.records.iter();
+            let seals = seals.filter(|(phase, _)| *phase == RecordPhase::Seal);
+            seals.map(|(_, seal)| seal.clone()).collect()
+        })
+        .unwrap_or_default();
+    world.try_resource_scope(|world, mut messages: Mut<Messages<EffectRecorded>>| {
+        let mut world = DeferredWorld::from(world);
+        for EffectRecorded(record) in cursor.read_mut(&mut messages) {
+            for seal in &seals {
+                seal(record, &mut world);
+            }
+        }
+    });
 }
 
 /// On a call of a model's reply that waits for an earlier call of that
@@ -1210,6 +1245,7 @@ fn record_unsettled(mut world: DeferredWorld, context: HookContext) {
     if world.get::<Settled>(context.entity).is_some() {
         return;
     }
+    // The outcome's own hook, which runs first, sealed an edit made in place.
     if let Some(record) = assemble(&world, context.entity, Some(Disposition::Cancelled)) {
         publish(&mut world, record);
     }
@@ -1247,8 +1283,11 @@ pub(crate) fn seal_in_place(world: &mut DeferredWorld, entity: Entity) {
     }
 }
 
-/// Forgets when an outcome replaced or removed was sealed.
+/// Seals an outcome being replaced or removed if it changed in place since,
+/// so an effect despawned unsettled is recorded with it sealed, then
+/// forgets when it was sealed.
 fn unseal_outcome(mut world: DeferredWorld, context: HookContext) {
+    seal_in_place(&mut world, context.entity);
     if let Some(mut seals) = world.get_resource_mut::<Seals>() {
         seals.sealed.remove(&context.entity);
     }
@@ -1646,6 +1685,8 @@ fn settle(
 /// `disposition`: a task still running is dropped, which cancels it, it is
 /// [`Settled`], and its record is written.
 fn settle_now(world: &mut World, entity: Entity, disposition: Option<Disposition>) {
+    // A reviewer's edit in place settles sealed.
+    seal_in_place(&mut world.into(), entity);
     let record = assemble(world, entity, disposition);
     if let Ok(mut effect) = world.get_entity_mut(entity) {
         effect.remove::<Running>().insert(Settled);
@@ -1682,7 +1723,7 @@ pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str) {
     if !effect.contains::<Outcome>() {
         let stopped = match effect.get::<IfStopped>() {
             Some(IfStopped(outcome)) => outcome.clone(),
-            None => Outcome(Err(ErrorReport::new(ErrorKind::Cancelled, why))),
+            None => Outcome::stopped(why),
         };
         effect.insert(stopped);
     }
@@ -1750,9 +1791,11 @@ fn assemble(
     });
     let mut record = match handled {
         Some(mut record) => {
-            if disposition != Disposition::Ran {
-                record.outcome = outcome;
-            }
+            // A handler's own answer as the seals left it.
+            record.outcome = match (disposition, &effect.raw) {
+                (Disposition::Ran, Some(raw)) => raw.clone(),
+                _ => outcome,
+            };
             record
         }
         None => {

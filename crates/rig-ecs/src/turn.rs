@@ -765,8 +765,8 @@ impl Stopper<'_, '_> {
         // conversation keeps it, so what observes the call settle reads
         // the same: a decided call's decision, as Start would apply it, a
         // running one's answer if stopped, a restored one's result, and an
-        // answer a reviewer changed in place. Any other call is cancelled
-        // with the same text.
+        // answer a reviewer changed in place, and any other call's
+        // cancellation.
         let answers: Vec<(Entity, (Outcome, Put))> = reply
             .iter()
             .filter_map(|call| {
@@ -834,7 +834,7 @@ impl Stopper<'_, '_> {
                 match put {
                     Put::Answer { decided } => answer_sealed(world, call, answer, decided),
                     Put::InPlace => reseal_with(world, call, answer),
-                    Put::Kept | Put::Cancelled => {}
+                    Put::Kept => {}
                 }
             }
             // Another call's answer a reviewer changed in place settles
@@ -905,8 +905,6 @@ enum Put {
     InPlace,
     /// As its answer, unless it has one; `decided`, its decision.
     Answer { decided: bool },
-    /// It is cancelled with the stop's text instead.
-    Cancelled,
 }
 
 /// The answer committed for `call`, a call of the reply that may not have
@@ -915,9 +913,9 @@ enum Put {
 /// sealed again. A call with none gets what it says if stopped
 /// ([`IfStopped`]), and, stopped for `why`, else what a gate decided, else
 /// the result a call a restore carried over ([`Interrupted`]) settled with
-/// before the session stopped, else what
-/// [`not_finished`](feedback::not_finished) says. `None` when that leaves
-/// none.
+/// before the session stopped, else the cancellation the call settles with,
+/// saying what [`not_finished`](feedback::not_finished) says. `None` when
+/// that leaves none.
 fn unsettled_answer(
     call: &ReplyCallItem,
     why: Option<&str>,
@@ -945,8 +943,8 @@ fn unsettled_answer(
                     call.restored,
                     call.footprint,
                 );
-                let result = not_finished(why, ran, call.footprint);
-                (result.into(), Put::Cancelled)
+                let text = not_finished_text(why, ran, call.footprint);
+                (Outcome::stopped(text), Put::Answer { decided: false })
             }
         },
     };

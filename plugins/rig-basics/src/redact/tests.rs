@@ -1263,19 +1263,21 @@ fn a_printed_token_as_plugins_read_it(test: &str) -> (Vec<String>, Vec<String>) 
     (seen.records, seen.outcomes)
 }
 
-/// E5: a reader of the records in any schedule, such as rig-tui's
+/// A reader of the records in any schedule, such as rig-tui's
 /// `note_effects` in `PostUpdate`, reads them redacted.
 #[test]
 fn a_reader_of_records_in_post_update_sees_no_secret() {
     let (records, _) = a_printed_token_as_plugins_read_it("records");
-    let read: Vec<&String> = records.iter().filter(|r| r.contains("GITHUB_TO")).collect();
-    assert!(!read.is_empty(), "{records:?}");
-    for record in read {
+    assert!(
+        records.iter().any(|r| r.contains("GITHUB_TO")),
+        "{records:?}"
+    );
+    for record in &records {
         assert!(!record.contains("printedprinted"), "raw secret in {record}");
     }
 }
 
-/// sb13: an observer of a tool's outcome, whichever side of the plugin it
+/// An observer of a tool's outcome, whichever side of the plugin it
 /// was added on, sees it redacted.
 #[test]
 fn an_outcome_observer_sees_no_secret() {
@@ -1288,7 +1290,105 @@ fn an_outcome_observer_sees_no_secret() {
     for outcome in printed {
         assert!(
             outcome.contains("‹SECRET_") && !outcome.contains("printedprinted"),
-            "raw secret in {outcome}; both seen: {outcomes:?}"
+            "raw secret in {outcome}; all seen: {outcomes:?}"
         );
+    }
+}
+
+/// The records the effect log would write this frame, as a `Persist`
+/// reader in an app with the plugin reads them, after `configure`.
+fn records_as_persisted(configure: impl FnOnce(&mut App)) -> Vec<String> {
+    #[derive(Resource, Default)]
+    struct Persisted(Vec<String>);
+
+    let store = MemoryStore::default();
+    let (mut app, _) = app_on(&store);
+    app.add_plugins((AgentPlugin, SessionLogPlugin, RedactPlugin))
+        .init_resource::<Persisted>()
+        .add_systems(
+            rig_ecs::Persist,
+            |mut records: MessageReader<EffectRecorded>, mut persisted: ResMut<Persisted>| {
+                for record in records.read().map(EffectRecorded::record) {
+                    persisted
+                        .0
+                        .push(serde_json::to_string(record).unwrap_or_default());
+                }
+            },
+        );
+    configure(&mut app);
+    app.finish();
+    app.update();
+    app.world_mut()
+        .remove_resource::<Persisted>()
+        .unwrap_or_default()
+        .0
+}
+
+/// A record of a shell command that names `text`.
+fn shell_record(text: &str) -> EffectRecord {
+    let kind = EffectKind::ToolCall {
+        name: "shell".to_owned(),
+        args: json!({ "command": format!("echo {text}") }).to_string(),
+    };
+    let outcome = Outcome::from(ToolResult::success(ToolOutput::text("ok"))).0;
+    EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, outcome)
+}
+
+/// A secret learned after a record was published, later in the frame, is
+/// hidden in that record before the logs keep it.
+#[test]
+fn a_secret_learned_after_a_record_is_hidden_in_it_when_persisted() {
+    let persisted = records_as_persisted(|app| {
+        let publish = |world: &mut World, mut done: Local<bool>| {
+            if !std::mem::replace(&mut *done, true) {
+                EffectRecorded::publish(world, shell_record("hunter2hunter2"));
+            }
+        };
+        // As a running command's output so far teaches it.
+        let learn = |mut commands: Commands, mut done: Local<bool>| {
+            if !std::mem::replace(&mut *done, true) {
+                let output = ToolResult::success(ToolOutput::text("DB_PASSWORD=hunter2hunter2"));
+                commands.spawn(IfStopped(Outcome::from(output)));
+            }
+        };
+        app.add_systems(Update, publish)
+            .add_systems(PostUpdate, learn);
+    });
+    assert!(
+        persisted.iter().any(|record| record.contains("‹SECRET_")),
+        "{persisted:?}"
+    );
+    for record in &persisted {
+        assert!(!record.contains("hunter2"), "raw secret in {record}");
+    }
+}
+
+/// A record another app published without the plugin and this app was sent
+/// is hidden before this app's logs keep it.
+#[test]
+fn a_record_forwarded_from_another_app_is_hidden_when_persisted() {
+    let mut source = App::new();
+    source.add_message::<EffectRecorded>();
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    EffectRecorded::publish(source.world_mut(), shell_record(token));
+    let sent: Vec<EffectRecorded> = source
+        .world()
+        .resource::<Messages<EffectRecorded>>()
+        .iter_current_update_messages()
+        .cloned()
+        .collect();
+    let raw = |it: &EffectRecorded| serde_json::to_string(it.record()).unwrap_or_default();
+    assert!(!sent.is_empty() && sent.iter().all(|it| raw(it).contains(token)));
+    let persisted = records_as_persisted(move |app| {
+        for recorded in sent {
+            app.world_mut().write_message(recorded);
+        }
+    });
+    assert!(
+        persisted.iter().any(|record| record.contains("‹SECRET_")),
+        "{persisted:?}"
+    );
+    for record in &persisted {
+        assert!(!record.contains("ghp_"), "raw secret in {record}");
     }
 }
