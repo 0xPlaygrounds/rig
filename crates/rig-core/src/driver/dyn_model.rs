@@ -5,11 +5,11 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::{Model, Sending, Transport};
+use super::{Model, Transport};
 use crate::error::ProviderError;
 use crate::streaming::Streamed;
-use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
-use crate::wire::{Capabilities, Descriptor, Mode, Operation, Wire};
+use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
+use crate::wire::{Capabilities, Descriptor, Operation, Wire};
 
 /// Object-safe mirror of the calls a [`Model`] answers, with the wire and
 /// transport fixed. Private: the only way to reach it is through
@@ -17,11 +17,16 @@ use crate::wire::{Capabilities, Descriptor, Mode, Operation, Wire};
 pub(crate) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
     fn describe(&self) -> Descriptor<'_>;
 
-    fn open(
+    fn call(
         &self,
         request: Op::Request,
-        mode: Mode,
-        sending: Sending,
+        extensions: http::Extensions,
+    ) -> WasmBoxedFuture<'static, Result<Op::Response, ProviderError>>;
+
+    fn stream(
+        &self,
+        request: Op::Request,
+        extensions: http::Extensions,
     ) -> Result<Streamed<Op>, ProviderError>;
 
     fn dry_run(&self, request: Op::Request) -> Result<(), ProviderError>;
@@ -36,13 +41,20 @@ where
         self.wire.describe()
     }
 
-    fn open(
+    fn call(
         &self,
         request: <W::Op as Operation>::Request,
-        mode: Mode,
-        sending: Sending,
+        extensions: http::Extensions,
+    ) -> WasmBoxedFuture<'static, Result<<W::Op as Operation>::Response, ProviderError>> {
+        Box::pin(self.finished(request, extensions))
+    }
+
+    fn stream(
+        &self,
+        request: <W::Op as Operation>::Request,
+        extensions: http::Extensions,
     ) -> Result<Streamed<W::Op>, ProviderError> {
-        Model::open(self, request, mode, sending)
+        self.opened(request, extensions)
     }
 
     fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {
@@ -166,31 +178,32 @@ impl<Op: Operation> DynModel<Op> {
         &self,
         request: impl Into<Op::Request>,
     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        self.finished(request.into(), Sending::default())
+        self.finished(request.into(), http::Extensions::new())
     }
 
-    /// The call opens when first polled, as [`Model::call`] does.
+    /// The call opens when first polled, as [`Model::call`] does, with
+    /// `extensions` in the request the transport sends.
     pub(crate) fn finished(
         &self,
         request: Op::Request,
-        sending: Sending,
+        extensions: http::Extensions,
     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        let inner = self.inner.clone();
-        async move { inner.open(request, Mode::Unary, sending)?.finish().await }
+        self.inner.call(request, extensions)
     }
 
     /// Open a streamed reply; [`Model::stream`] with the model erased.
     pub fn stream(&self, request: impl Into<Op::Request>) -> Result<Streamed<Op>, ProviderError> {
-        self.opened(request.into(), Sending::default())
+        self.opened(request.into(), http::Extensions::new())
     }
 
-    /// Open a streamed reply, sent as `sending` says.
+    /// Open a streamed reply, with `extensions` in the request the
+    /// transport sends.
     pub(crate) fn opened(
         &self,
         request: Op::Request,
-        sending: Sending,
+        extensions: http::Extensions,
     ) -> Result<Streamed<Op>, ProviderError> {
-        self.inner.open(request, Mode::Streaming, sending)
+        self.inner.stream(request, extensions)
     }
 }
 

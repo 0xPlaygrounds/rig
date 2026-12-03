@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     completion::{CompletionRequest, ModelRef, UnsupportedOption},
-    driver::{DynModel, Sending, without_messages},
+    driver::{DynModel, without_messages},
     effect::{
         Answered, EffectFamily, EffectId, EffectKind, EmbedInputs, EmbedModality, EmbedOutputs,
         FamilyDescriptor, HandlerDescriptor, HandlerKey, RetrieveQuery, RetrievedDocuments,
@@ -76,14 +76,14 @@ impl<Op: Operation> ModelAdapter<Op> {
 
     /// How the model sends for `dispatch` under `handler`: its HTTP request
     /// carries the [`Serving`].
-    fn sending(&self, handler: HandlerKey, dispatch: &Dispatch) -> Sending {
+    fn sending(&self, handler: HandlerKey, dispatch: &Dispatch) -> http::Extensions {
         let mut extensions = http::Extensions::new();
         extensions.insert(Serving {
             effect: dispatch.id(),
             handler,
             provider: self.model.spec().map(|spec| spec.provider),
         });
-        Sending { extensions }
+        extensions
     }
 }
 

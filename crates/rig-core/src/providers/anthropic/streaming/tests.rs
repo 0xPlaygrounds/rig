@@ -3,13 +3,20 @@ use super::*;
 use crate::completion::CompletionRequest;
 use crate::completion::Message as RigMessage;
 use crate::completion::request::Document as RigDocument;
-use crate::driver::{Decoded, decode_events};
+use crate::driver::{decode_events, events};
 use crate::message::{
     AssistantContent, DocumentRange, Opaque, Reasoning, Source, SourceLocation, StopReason,
 };
 use crate::providers::anthropic::wire::{AnthropicConfig, Quirks};
 use crate::wire::Mode;
 use serde_json::json;
+
+/// A decoded reply: its items, the last the error that ended it, if one
+/// did; then its response, or that error.
+type Decoded = (
+    Vec<Result<crate::streaming::Item<crate::streaming::StreamEvent>, ProviderError>>,
+    Result<crate::completion::CompletionResponse, ProviderError>,
+);
 
 mod envelope_regressions;
 #[cfg(not(target_family = "wasm"))]
@@ -21,7 +28,7 @@ fn adapter() -> MessagesDecoder {
 }
 
 /// Decode `events` through one decoder as one reply, then EOF.
-fn decode(events: impl IntoIterator<Item = MessagesEvent>) -> Decoded<Completion> {
+fn decode(events: impl IntoIterator<Item = MessagesEvent>) -> Decoded {
     decode_events!(
         MessagesDecoder::new(Quirks::anthropic()),
         "anthropic",
@@ -499,7 +506,7 @@ fn cache_usage_from_message_start_survives_output_only_terminal_delta() {
         "anthropic",
         frames.map(|frame| WireFrame::Text(frame.to_owned()))
     );
-    let response = decoded.outcome.expect("the message_delta ends the reply");
+    let response = decoded.1.expect("the message_delta ends the reply");
     assert_eq!(response.usage.input_tokens, Some(10 + 6 + 4));
     assert_eq!(response.usage.cache_creation_input_tokens, Some(4));
     assert_eq!(response.usage.cached_input_tokens, Some(6));
@@ -540,7 +547,7 @@ fn a_delta_without_its_type_or_text_fails_the_reply() {
 fn message_start_with_null_message_is_a_known_noop() {
     let decoded = decode([classified(r#"{"type":"message_start","message":null}"#)]);
     assert!(
-        decoded.events().is_empty(),
+        events(&decoded.0).is_empty(),
         "a message-less message_start is a no-op"
     );
 }
@@ -1433,7 +1440,7 @@ fn cost_of(quirks: Quirks, requested: &str, frames: &[Value]) -> Option<crate::c
                 .map(|frame| WireFrame::Text(frame.to_string())),
         )
     });
-    let response = match decoded.outcome {
+    let response = match decoded.1 {
         Ok(response) => response,
         Err(error) => panic!("the reply ends: {error}"),
     };
@@ -1471,7 +1478,7 @@ fn the_default_decoder_prices_each_cache_lifetime() {
             )
         },
     );
-    let cost = match decoded.outcome {
+    let cost = match decoded.1 {
         Ok(response) => response.usage.cost,
         Err(error) => panic!("the reply ends: {error}"),
     };

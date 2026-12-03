@@ -1,6 +1,6 @@
 use super::{ResponsesDecoder, classify_responses_payload};
 use crate::completion::CompletionRequest;
-use crate::driver::{Decoded, feed_frames};
+use crate::driver::{ended, feed_frames};
 use crate::error::{ErrorKind, ErrorReport};
 use crate::json_utils::remove_preserving_order;
 use crate::message::AssistantContent;
@@ -14,6 +14,13 @@ use crate::test_utils::MockStreamingClient;
 use crate::wire::{Mode, WireEvent, WireFrame};
 use futures::StreamExt;
 use serde_json::{self, json};
+
+/// A decoded reply: its items, the last the error that ended it, if one
+/// did; then its response, or that error.
+type Decoded = (
+    Vec<Result<crate::streaming::Item<crate::streaming::StreamEvent>, crate::error::ProviderError>>,
+    Result<crate::completion::CompletionResponse, crate::error::ProviderError>,
+);
 
 #[test]
 fn classify_unknown_event_type_is_unknown() {
@@ -215,7 +222,7 @@ async fn responses_stream_of(
 
 /// Decode a Responses SSE body, its `data:` lines, through the decoder a
 /// buffered replay runs.
-fn decoded_body(body: &str) -> Decoded<Completion> {
+fn decoded_body(body: &str) -> Decoded {
     let frames: Vec<WireFrame> = body
         .lines()
         .filter_map(|line| line.strip_prefix("data:").map(str::trim))
@@ -306,9 +313,12 @@ fn raw_reasoning_text_is_not_written_into_the_item_as_a_summary() {
             "item": done.clone()}),
         completed_with(4, json!([done.clone()])),
     ]));
-    let ended = decoded.ended();
+    let ended = ended(&decoded.0);
     let [AssistantContent::Reasoning(reasoning)] = ended.as_slice() else {
-        panic!("one reasoning part: {:?}", decoded.events());
+        panic!(
+            "one reasoning part: {:?}",
+            crate::driver::events(&decoded.0)
+        );
     };
     assert_eq!(reasoning.text, "raw chain");
     assert_eq!(ended[0].native_item(), Some(&done));
@@ -448,8 +458,11 @@ async fn refusal_content_part_frames_are_no_ops_and_refusal_text_streams() {
         }),
     ];
     let decoded = decoded_body(&body_of(&events));
-    assert_eq!(texts_of(&decoded.events()), ["I can't help with that."]);
-    assert!(decoded.outcome.is_ok(), "the terminal must still arrive");
+    assert_eq!(
+        texts_of(&crate::driver::events(&decoded.0)),
+        ["I can't help with that."]
+    );
+    assert!(decoded.1.is_ok(), "the terminal must still arrive");
 }
 
 /// The `max_output_tokens`-mid-tool-call shape: `arguments_delta` frames
@@ -485,8 +498,7 @@ fn a_cut_off_call_keeps_what_its_arguments_state() {
     let end = json!({"type": "response.incomplete", "sequence_number": 3, "response": response});
     for events in [vec![delta, done.clone(), end.clone()], vec![done, end]] {
         let decoded = decoded_body(&body_of(&events));
-        let calls: Vec<_> = decoded
-            .ended()
+        let calls: Vec<_> = ended(&decoded.0)
             .into_iter()
             .filter_map(|content| match content {
                 AssistantContent::ToolCall(call) => Some((
@@ -500,7 +512,7 @@ fn a_cut_off_call_keeps_what_its_arguments_state() {
             calls,
             [(json!({"x": 481}), Some("{\"x\":481".to_owned()))],
             "{:?}",
-            decoded.events()
+            crate::driver::events(&decoded.0)
         );
     }
 }
@@ -509,7 +521,7 @@ fn a_cut_off_call_keeps_what_its_arguments_state() {
 fn streaming_error_event_preserves_full_payload() {
     let payload = r#"{"type":"error","error":{"message":"boom","code":"server_error","type":"server_error"}}"#;
     let err = decoded_body(&format!("data: {payload}\n"))
-        .outcome
+        .1
         .expect_err("error event should surface as a provider response error");
 
     assert_eq!(err.provider_response_status(), None);
@@ -671,7 +683,7 @@ fn empty_item_ids_identify_nothing_and_do_not_panic() {
             },
         }),
     ]));
-    assert_eq!(texts_of(&decoded.events()), ["still text"]);
+    assert_eq!(texts_of(&crate::driver::events(&decoded.0)), ["still text"]);
 }
 
 /// The `output_item.done` restating `item` at `output_index`.
@@ -1545,9 +1557,8 @@ fn response_incomplete_is_incomplete_whatever_its_status_says() {
 
 /// The compact shape of a decoded stream's events: each event's part and
 /// payload.
-fn call_events(decoded: &Decoded<Completion>) -> Vec<String> {
-    decoded
-        .events()
+fn call_events(decoded: &Decoded) -> Vec<String> {
+    crate::driver::events(&decoded.0)
         .into_iter()
         .map(|event| match event {
             StreamEvent::Start { part, name, .. } => format!(
@@ -1666,8 +1677,7 @@ fn custom_tool_input_streams_as_its_json_object() {
         json!({"type": "response.completed", "response": sample_response("completed")}),
     ];
     let decoded = decoded_body(&body_of(&events));
-    let fragments: Vec<&str> = decoded
-        .events()
+    let fragments: Vec<&str> = crate::driver::events(&decoded.0)
         .into_iter()
         .filter_map(|event| match event {
             StreamEvent::Arguments { json, .. } => Some(json.as_str()),

@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::{Block, CallFragment, Completion, Finish, ReplyFold, events_of};
 use crate::completion::{CompletionResponse, Cost, Usage};
-use crate::driver::{Decoded, decode_with};
+use crate::driver::decode_with;
 use crate::error::ProviderError;
 use crate::message::{
     AssistantContent, CallId, Reasoning, Source, SourceLocation, ToolCall, ToolName,
@@ -10,10 +10,17 @@ use crate::message::{
 use crate::streaming::{Item, StreamEvent, StreamRecord};
 use crate::wire::{Out, SpanUnit, WireCitation, WireSpan};
 
+/// A decoded reply: its items, the last the error that ended it, if one
+/// did; then its response, or that error.
+type Decoded = (
+    Vec<Result<crate::streaming::Item<crate::streaming::StreamEvent>, ProviderError>>,
+    Result<crate::completion::CompletionResponse, ProviderError>,
+);
+
 /// One reply written by `write`, then ended.
 fn write(
     write: impl for<'id> FnOnce(&mut Out<'id, Completion>) -> Result<(), ProviderError>,
-) -> Decoded<Completion> {
+) -> Decoded {
     decode_with(ReplyFold::relayed("test"), "test", |reply| {
         let mut out = reply.out();
         write(&mut out)?;
@@ -22,8 +29,8 @@ fn write(
     })
 }
 
-fn response(decoded: Decoded<Completion>) -> CompletionResponse {
-    decoded.outcome.expect("the reply ends")
+fn response(decoded: Decoded) -> CompletionResponse {
+    decoded.1.expect("the reply ends")
 }
 
 fn name(name: &str) -> ToolName {
@@ -156,7 +163,7 @@ fn a_reused_call_id_is_renamed_and_loses_its_item() {
 #[test]
 fn writing_to_an_item_that_is_not_open_is_an_error() {
     let decoded = write(|out| out.push(9, "orphan"));
-    assert!(matches!(decoded.outcome, Err(ProviderError::Response(_))));
+    assert!(matches!(decoded.1, Err(ProviderError::Response(_))));
 }
 
 #[test]
@@ -212,7 +219,7 @@ fn write_on_wire(
     slot: Option<&'static str>,
     finish: Finish,
     write: impl for<'id> FnOnce(&mut Out<'id, Completion>) -> Result<(), ProviderError>,
-) -> Decoded<Completion> {
+) -> Decoded {
     let turn = ReplyFold {
         wire: true,
         call_id_slot: slot,
@@ -516,9 +523,9 @@ fn an_empty_or_null_id_names_no_call() {
 
 /// The events a decoded reply carried, in order, checked as a stream that
 /// may have stopped early.
-fn events(decoded: &Decoded<Completion>) -> Vec<StreamEvent> {
+fn events(decoded: &Decoded) -> Vec<StreamEvent> {
     let items: Vec<Item<StreamEvent>> = decoded
-        .items
+        .0
         .iter()
         .filter_map(|item| item.as_ref().ok().cloned())
         .collect();
@@ -765,7 +772,7 @@ fn a_reply_that_fails_mid_call_never_ends_the_call() {
         Err(ProviderError::Response("the connection dropped".to_owned()))
     });
     assert_eq!(shape(&events(&decoded)), ["0:start:add", r#"0:args:{"x":"#]);
-    assert!(decoded.outcome.is_err());
+    assert!(decoded.1.is_err());
 }
 
 #[test]
@@ -1009,7 +1016,7 @@ fn every_item_the_writer_emits_reads_back_on_its_own() {
         out.finish(3)
     });
     let items: Vec<Item<StreamEvent>> = decoded
-        .items
+        .0
         .iter()
         .filter_map(|item| item.as_ref().ok().cloned())
         .collect();
@@ -1389,7 +1396,7 @@ fn a_reply_is_priced_by_the_wire_facts() {
             usage: tokens(1_000_000, 1_000_000),
             ..Finish::default()
         };
-        let response = response(decode_with(turn, "test", |reply| {
+        let response = response(decode_with::<Completion>(turn, "test", |reply| {
             reply.out().end(end);
             Ok(())
         }));
@@ -1452,7 +1459,7 @@ fn subscription_and_local_providers_have_no_catalog_cost() {
         );
         let unpriced = |usage: Usage| {
             let fold = ReplyFold::new(origin(vendor, model));
-            response(decode_with(fold, "test", |reply| {
+            response(decode_with::<Completion>(fold, "test", |reply| {
                 reply.out().end(Finish {
                     usage,
                     ..Finish::default()

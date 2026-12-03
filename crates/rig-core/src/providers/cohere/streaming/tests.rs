@@ -1,11 +1,18 @@
 use super::*;
 use crate::completion::{AssistantContent, CompletionResponse};
-use crate::driver::{Decoded, feed_frames};
+use crate::driver::feed_frames;
 use crate::streaming::{Item, StreamEvent};
 use serde_json::json;
 
+/// A decoded reply: its items, the last the error that ended it, if one
+/// did; then its response, or that error.
+type Decoded = (
+    Vec<Result<crate::streaming::Item<crate::streaming::StreamEvent>, ProviderError>>,
+    Result<crate::completion::CompletionResponse, ProviderError>,
+);
+
 /// `frames` decoded, classifier included, as one native reply.
-fn fed(frames: &[Value]) -> Decoded<Completion> {
+fn fed(frames: &[Value]) -> Decoded {
     feed_frames!(
         ChatDecoder::default(),
         document::ChatResponse::default(),
@@ -29,7 +36,7 @@ fn rebuilt(frames: &[Value]) -> Value {
 
 /// The response `frames` fold into.
 fn folded(frames: &[Value]) -> Result<CompletionResponse, ProviderError> {
-    fed(frames).outcome
+    fed(frames).1
 }
 
 /// The response `frames` fold into as a streamed reply on the native wire,
@@ -215,7 +222,7 @@ fn streamed_tool_calls_stream_each_argument_fragment() {
         "TOOL_CALL",
     ));
     let events: Vec<StreamEvent> = decoded
-        .items
+        .0
         .iter()
         .filter_map(|item| match item {
             Ok(Item::Event(event)) => Some(event.clone()),
@@ -241,7 +248,7 @@ fn streamed_tool_calls_stream_each_argument_fragment() {
         })
         .collect();
     assert_eq!(reasoning, "I will look.");
-    let response = decoded.outcome.expect("the stream folds");
+    let response = decoded.1.expect("the stream folds");
     let [
         AssistantContent::Reasoning(plan),
         AssistantContent::ToolCall(paris),

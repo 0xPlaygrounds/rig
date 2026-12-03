@@ -67,29 +67,30 @@ async fn anthropic_partial_usage_reaches_the_relay_before_content() {
     use crate::providers::anthropic::wire::Quirks;
     use crate::wire::{Decoder, Out, WireEvent, WireFrame};
 
-    let shared = Arc::new(Mutex::new(Shared::new(ReplyFold::relayed("anthropic"))));
-    let writer = Arc::clone(&shared);
-    let reading = async_stream::stream! {
-        let mut decoder = MessagesDecoder::new(Quirks::anthropic());
-        for frame in [
-            serde_json::json!({"type": "message_start", "message": {
-                "id": "msg_1", "type": "message", "role": "assistant",
-                "model": "claude-sonnet-4-6", "content": [],
-                "usage": {"input_tokens": 10, "output_tokens": 0}
-            }}),
-            serde_json::json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 3}}),
-        ] {
-            if let WireEvent::Known(event) = decoder.classify(WireFrame::Text(frame.to_string())) {
-                let result = decoder.decode(event, Out::new(&mut crate::lock(&writer)));
-                assert!(result.is_ok(), "{result:?}");
-            }
-            yield ();
+    let mut decoder = MessagesDecoder::new(Quirks::anthropic());
+    let mut frames = vec![
+        serde_json::json!({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-4-6", "content": [],
+            "usage": {"input_tokens": 10, "output_tokens": 0}
+        }}),
+        serde_json::json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 3}}),
+    ]
+    .into_iter();
+    // Each poll decodes one frame; then the transport sends nothing more.
+    let reading = move |shared: &mut Shared<Completion>, _: &mut std::task::Context<'_>| {
+        let Some(frame) = frames.next() else {
+            return std::task::Poll::Pending;
+        };
+        if let WireEvent::Known(event) = decoder.classify(WireFrame::Text(frame.to_string())) {
+            let result = decoder.decode(event, Out::new(shared));
+            assert!(result.is_ok(), "{result:?}");
         }
-        futures::future::pending::<()>().await;
+        std::task::Poll::Ready(Some(()))
     };
     let stream = Streamed::<Completion>::new(
-        Box::pin(reading),
-        shared,
+        reading,
+        Shared::new(ReplyFold::relayed("anthropic")),
         tracing::Span::none(),
         "anthropic",
     );

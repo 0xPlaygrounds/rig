@@ -753,7 +753,7 @@ fn fold_reply(
         // The websocket carries no reply headers past the handshake.
         provider_request_id: None,
     };
-    crate::driver::settle(reply, fed, reply_of).outcome
+    crate::driver::settle(reply, fed, reply_of).1
 }
 
 fn terminal_response_result(response: Value) -> Result<Value, ProviderError> {
