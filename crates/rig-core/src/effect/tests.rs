@@ -89,6 +89,38 @@ fn a_key_is_read_by_its_grammar_and_written_back() {
 }
 
 #[test]
+fn a_built_key_reports_the_parts_of_its_text_not_of_its_inputs() {
+    // Parts holding the grammar's own separators build a key whose text
+    // reads differently: the accessors answer for the text, the only form a
+    // key has once built, serialized or logged.
+    let key = HandlerKey::from_parts(Some("a/b"), Some("c:d"), "e#1", None);
+    assert_eq!(key.as_str(), "a/b/c:d:e#1");
+    assert_eq!(key.owner(), Some("a"));
+    assert_eq!(key.kind(), Some("b/c"));
+    assert_eq!(key.label(), "d:e");
+    assert_eq!(key.generation(), Some(1));
+    let reread: HandlerKey = serde_json::from_value(serde_json::to_value(&key).unwrap()).unwrap();
+    assert_eq!(
+        (
+            reread.owner(),
+            reread.kind(),
+            reread.label(),
+            reread.generation()
+        ),
+        (key.owner(), key.kind(), key.label(), key.generation())
+    );
+    // Empty parts around a separator are not parts.
+    for raw in ["/x", "x/", ":x", "x:"] {
+        let key = HandlerKey::from(raw);
+        assert_eq!(
+            (key.owner(), key.kind(), key.label()),
+            (None, None, raw),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
 fn noncanonical_numeric_generations_preserve_the_key() {
     for suffix in ["00", "01", "0009", "18446744073709551616", "+1", "-1"] {
         let raw = format!("host/tool:a#{suffix}");
