@@ -111,10 +111,17 @@ impl NativeChat {
                 _ => true,
             })
             .map(|tool| {
+                let mut parameters = tool.parameters.clone();
+                if self.strict_tools {
+                    crate::vector_store::omit_filter_for_strict_tool(
+                        tool.name.as_str(),
+                        &mut parameters,
+                    );
+                }
                 json!({"type": "function", "function": {
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.parameters,
+                    "parameters": parameters,
                 }})
             })
             .collect();

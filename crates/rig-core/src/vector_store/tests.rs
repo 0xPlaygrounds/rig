@@ -212,12 +212,13 @@ fn strict_tools_omit_search_vector_store_filter_and_keep_custom_tool_unchanged()
     use crate::completion::{CompletionRequest, ToolDefinition};
     use crate::message::ToolName;
     use crate::providers::anthropic::{CLAUDE_SONNET_4_6, wire::AnthropicConfig};
+    use crate::providers::cohere::{COMMAND_A_03_2025, CohereConfig, NativeChat};
     use crate::providers::deepseek::DEEPSEEK_V4_FLASH;
     use crate::providers::openai::{OpenAIConfig, wire::DEEPSEEK};
     use crate::wire::{Mode, Wire};
 
-    let c_raw = json!({"type": "object", "properties": {"query": {"type": "string"}, "context": {}}, "required": ["query"]});
-    let closed = |req: &[&str]| json!({"type": "object", "properties": {"query": {"type": "string"}, "context": {}}, "required": req, "additionalProperties": false});
+    let c_raw = json!({"type": "object", "properties": {"context": {}, "query": {"type": "string"}}, "required": ["query"]});
+    let closed = |req: &[&str]| json!({"type": "object", "properties": {"context": {}, "query": {"type": "string"}}, "required": req, "additionalProperties": false});
     let def = |n, p| ToolDefinition::new(ToolName::new(n).expect("name"), "d", p);
     let req = CompletionRequest::new("find docs")
         .max_tokens(64)
@@ -228,6 +229,7 @@ fn strict_tools_omit_search_vector_store_filter_and_keep_custom_tool_unchanged()
     let oai = OpenAIConfig::new("sk-test");
     let ds_cfg = OpenAIConfig::with_key(&DEEPSEEK, "sk-test");
     let ant_cfg = AnthropicConfig::new("sk-test");
+    let coh_wire = NativeChat::new(CohereConfig::new("sk-test"), COMMAND_A_03_2025);
     let o_req = json!(["query", "samples", "threshold"]);
     let a_req = json!(["query", "samples"]);
     let (c_all, c_keep) = (closed(&["context", "query"]), closed(&["query"]));
@@ -236,11 +238,14 @@ fn strict_tools_omit_search_vector_store_filter_and_keep_custom_tool_unchanged()
     let ds = ds_cfg.chat(DEEPSEEK_V4_FLASH).with_strict_tools();
     let resp = oai.responses("gpt-4o-mini").with_strict_tools();
     let ant = ant_cfg.completion(CLAUDE_SONNET_4_6).with_strict_tools();
-    let (chat, ds, resp, ant) = (
+    let coh = coh_wire.clone().with_strict_tools();
+    let (chat, ds, resp, ant, coh, coh_plain) = (
         chat.encode(req.clone(), m),
         ds.encode(req.clone(), m),
         resp.encode(req.clone(), m),
-        ant.encode(req, m),
+        ant.encode(req.clone(), m),
+        coh.encode(req.clone(), m),
+        coh_wire.encode(req, m),
     );
     let (p, f) = ("parameters", "/function");
     for (name, res, sub, key, vreq, strict, cexp) in [
@@ -265,6 +270,28 @@ fn strict_tools_omit_search_vector_store_filter_and_keep_custom_tool_unchanged()
         assert_eq!(
             (c.get("strict"), c.get(key)),
             (strict.then_some(Value::Bool(true)).as_ref(), Some(cexp)),
+            "{name}"
+        );
+    }
+    for (name, res, is_strict) in [
+        ("cohere_strict", coh, true),
+        ("cohere_plain", coh_plain, false),
+    ] {
+        let body = crate::test_utils::json_body(&res.expect(name).request);
+        assert_eq!(
+            (
+                body.get("strict_tools"),
+                body.pointer("/tools/0/function/parameters/properties/filter")
+                    .is_some(),
+                body.pointer("/tools/0/function/parameters/required"),
+                body.pointer("/tools/1/function/parameters"),
+            ),
+            (
+                is_strict.then_some(Value::Bool(true)).as_ref(),
+                !is_strict,
+                Some(&a_req),
+                Some(&c_raw),
+            ),
             "{name}"
         );
     }
