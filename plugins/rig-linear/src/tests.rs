@@ -234,7 +234,7 @@ fn a_question_offers_its_options_trimmed_without_blanks_or_repeats() {
     let long = "x".repeat(300);
     let redactor = Redactor::default();
     let (content, _) = outcome(
-        OutcomeStatus::NeedsInput,
+        OutcomeKind::NeedsInput,
         "Which?".to_owned(),
         &[options.as_slice(), &[long]].concat(),
         &redactor,
@@ -255,7 +255,7 @@ fn a_question_offers_its_options_trimmed_without_blanks_or_repeats() {
     );
     let many: Vec<String> = (0..150).map(|at| at.to_string()).collect();
     let (content, _) = outcome(
-        OutcomeStatus::NeedsInput,
+        OutcomeKind::NeedsInput,
         "Which?".to_owned(),
         &many,
         &redactor,
@@ -593,7 +593,7 @@ fn a_reported_outcome_posts_at_once_and_mutes_the_rest_of_the_turn() {
         return;
     };
     let args = OutcomeArgs {
-        status: OutcomeStatus::GaveUp,
+        status: OutcomeKind::GaveUp,
         summary: " The tests need a database. ".to_owned(),
         options: Vec::new(),
     };
@@ -632,7 +632,7 @@ fn only_the_main_agent_may_report_the_outcome() {
     // Not the main agent: it has no `Agent` of its own.
     let helper = app.world_mut().spawn(AgentId("helper".to_owned())).id();
     let args = OutcomeArgs {
-        status: OutcomeStatus::Done,
+        status: OutcomeKind::Done,
         summary: "Done.".to_owned(),
         options: Vec::new(),
     };
@@ -692,7 +692,7 @@ fn a_question_with_options_is_posted_as_a_select() {
         return;
     };
     let args = OutcomeArgs {
-        status: OutcomeStatus::NeedsInput,
+        status: OutcomeKind::NeedsInput,
         summary: "Which database?".to_owned(),
         options: vec!["sqlite".to_owned(), "postgres".to_owned()],
     };
@@ -1129,7 +1129,7 @@ fn attaching_or_reloading_with_static_plan_keeps_remote_plan_unless_session_plan
             &mut attached,
             main,
             OutcomeArgs {
-                status: OutcomeStatus::Done,
+                status: OutcomeKind::Done,
                 summary: "Finished.".to_owned(),
                 options: Vec::new(),
             },
@@ -1232,23 +1232,34 @@ fn report_outcome_and_started_session_populate_shared_resources() {
     let Some(main) = main_agent_of(&mut app) else {
         return;
     };
-    call_outcome(
-        &mut app,
-        main,
-        OutcomeArgs {
-            status: OutcomeStatus::NeedsInput,
-            summary: " Choose backend. ".to_owned(),
-            options: vec!["sqlite".to_owned(), "postgres".to_owned()],
-        },
-    );
-    assert_eq!(
-        app.world().get_resource::<ReportedOutcome>(),
-        Some(&ReportedOutcome {
-            status: OutcomeKind::NeedsInput,
-            summary: "Choose backend.".to_owned(),
-            options: vec!["sqlite".to_owned(), "postgres".to_owned()],
-        })
-    );
+    for kind in [
+        OutcomeKind::Done,
+        OutcomeKind::GaveUp,
+        OutcomeKind::NeedsInput,
+    ] {
+        let (wire, options) = match kind {
+            OutcomeKind::Done => (r#""done""#, vec![]),
+            OutcomeKind::GaveUp => (r#""gave_up""#, vec![]),
+            OutcomeKind::NeedsInput => {
+                (r#""needs_input""#, vec!["sqlite".into(), "postgres".into()])
+            }
+        };
+        let raw =
+            format!(r#"{{"status":{wire},"summary":" Pick. ","options":["sqlite","postgres"]}}"#);
+        if let Ok(args) = serde_json::from_str::<OutcomeArgs>(&raw) {
+            assert_eq!(args.status, kind);
+            call_outcome(&mut app, main, args);
+        }
+        assert_eq!(
+            app.world().get_resource::<ReportedOutcome>(),
+            Some(&ReportedOutcome {
+                status: kind,
+                summary: "Pick.".into(),
+                options
+            })
+        );
+        assert_eq!(serde_json::to_string(&kind).ok().as_deref(), Some(wire));
+    }
     app.world_mut().write_message(AppExit::Success);
     app.update();
 }

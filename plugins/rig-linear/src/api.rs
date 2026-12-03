@@ -8,6 +8,7 @@ use rig_core::http_client::{Bytes, DynHttpClient, HttpClientExt, Request, Status
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::SessionLink;
 use crate::activity::Activity;
 
 /// How long one request may take.
@@ -111,13 +112,6 @@ impl Session {
         unanswered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         unanswered
     }
-}
-
-/// One external link of a session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Link {
-    pub(crate) label: String,
-    pub(crate) url: String,
 }
 
 /// The API at one endpoint, signed one way.
@@ -303,7 +297,7 @@ impl Api {
         &self,
         session: &str,
         plan: Option<&Value>,
-        links: &[Link],
+        links: &[SessionLink],
     ) -> Result<(), ApiError> {
         // The links are written into the query as literals: a JSON string is
         // a GraphQL string, so no input type needs naming.

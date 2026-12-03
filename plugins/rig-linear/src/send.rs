@@ -15,8 +15,9 @@ use rig_core::http_client::DynHttpClient;
 use serde_json::Value;
 use tokio::time::Instant;
 
+use crate::SessionLink;
 use crate::activity::{Activity, Content, Redactor, head};
-use crate::api::{Api, ApiError, Credentials, Link, Seen, Session, authorization};
+use crate::api::{Api, ApiError, Credentials, Seen, Session, authorization};
 use crate::webhook::{Listener, Prompted};
 
 #[cfg(test)]
@@ -75,7 +76,7 @@ pub(crate) enum Job {
     /// Replace the plan.
     Plan(Value),
     /// Add external links.
-    Links(Vec<Link>),
+    Links(Vec<SessionLink>),
     /// Send what came before, then end, telling `done`.
     Close(std::sync::mpsc::Sender<()>),
 }
@@ -562,15 +563,13 @@ impl Connected {
     async fn send(&mut self, job: Job) {
         let job = match job {
             Job::Activity(activity) => Job::Activity(self.redactor.activity(activity)),
-            Job::Links(links) => Job::Links(
-                links
-                    .into_iter()
-                    .map(|link| Link {
-                        label: self.redactor.text(&link.label),
-                        url: self.redactor.text(&link.url),
-                    })
-                    .collect(),
-            ),
+            Job::Links(mut links) => {
+                for link in &mut links {
+                    link.label = self.redactor.text(&link.label);
+                    link.url = self.redactor.text(&link.url);
+                }
+                Job::Links(links)
+            }
             Job::Plan(mut plan) => {
                 self.redactor.json(&mut plan);
                 Job::Plan(plan)

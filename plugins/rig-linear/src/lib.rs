@@ -38,7 +38,7 @@ pub use rig_basics::external_session::{
 };
 
 use crate::activity::{Activity, Call, Content, Redactor, Reply, head, pull_request};
-use crate::api::{Credentials, Link};
+use crate::api::Credentials;
 use crate::plan::{End, Plan};
 use crate::send::{Config, Job, Listen, Started, Target, Told};
 
@@ -184,25 +184,13 @@ struct PlanFile {
 #[derive(Deserialize, JsonSchema, Debug)]
 struct OutcomeArgs {
     /// How the run ended.
-    status: OutcomeStatus,
+    status: OutcomeKind,
     /// What to tell the people watching the issue, in Markdown.
     summary: String,
     /// With `needs_input` only: short answers the people watching may pick
     /// from. They may still answer otherwise.
     #[serde(default)]
     options: Vec<String>,
-}
-
-/// How the run ended, as the agent reports it.
-#[derive(Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum OutcomeStatus {
-    /// The task is complete.
-    Done,
-    /// The task cannot be completed.
-    GaveUp,
-    /// A person must answer first.
-    NeedsInput,
 }
 
 /// What the plugin needs to start, once it has a token and a target.
@@ -829,10 +817,7 @@ fn publish_link(
     {
         return;
     }
-    linear.queue(Job::Links(vec![Link {
-        label: link.label.clone(),
-        url: link.url.clone(),
-    }]));
+    linear.queue(Job::Links(vec![link.clone()]));
 }
 
 /// A turn of the main agent starts: what it does shows again, and it may
@@ -893,13 +878,8 @@ fn report_outcome(
             Content::Elicitation { options, .. } => options.clone(),
             _ => Vec::new(),
         };
-        let status = match called.args.status {
-            OutcomeStatus::Done => OutcomeKind::Done,
-            OutcomeStatus::GaveUp => OutcomeKind::GaveUp,
-            OutcomeStatus::NeedsInput => OutcomeKind::NeedsInput,
-        };
         commands.insert_resource(ReportedOutcome {
-            status,
+            status: called.args.status,
             summary: linear.redactor.text(summary),
             options,
         });
@@ -917,15 +897,15 @@ fn report_outcome(
 /// `options`, scrubbed, trimmed, without blanks or repeats, at most
 /// [`OPTIONS_MOST`]; any other outcome leaves them out.
 fn outcome(
-    status: OutcomeStatus,
+    status: OutcomeKind,
     summary: String,
     options: &[String],
     redactor: &Redactor,
 ) -> (Content, End) {
     match status {
-        OutcomeStatus::Done => (Content::Response(summary), End::Done),
-        OutcomeStatus::GaveUp => (Content::Error(summary), End::Failed),
-        OutcomeStatus::NeedsInput => {
+        OutcomeKind::Done => (Content::Response(summary), End::Done),
+        OutcomeKind::GaveUp => (Content::Error(summary), End::Failed),
+        OutcomeKind::NeedsInput => {
             let (most, longest) = OPTIONS_MOST;
             let mut offered: Vec<String> = Vec::new();
             for option in options
