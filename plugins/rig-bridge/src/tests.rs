@@ -5,8 +5,8 @@ use rig_harness::rig_core::catalog::{Catalog, ModelSpec, ReasoningSupport};
 use rig_harness::rig_core::completion::{Effort, Reasoning};
 use rig_harness::rig_core::providers::registry::ProviderId;
 
-use crate::harness::Vendor;
-use crate::plugin::{enrich_limits, enrich_reasoning, expand_home_with};
+use crate::harness::{Listed, Vendor};
+use crate::plugin::{enrich_limits, enrich_reasoning, expand_home_with, spec};
 
 #[test]
 fn enrich_limits_populates_context_windows_across_bridge_vendors() {
@@ -178,4 +178,22 @@ fn enrich_reasoning_populates_expected_controls_across_bridge_vendors() {
     assert_eq!(agy.default_effort(), Some(Effort::High));
     assert!(agy.refusal(&Reasoning::Effort(Effort::Low)).is_some());
     assert!(agy.refusal(&Reasoning::Off).is_some());
+}
+
+#[test]
+fn spec_keeps_the_fields_a_harness_lists() {
+    let bare = Listed::id("bridge-test-bare".to_owned());
+    assert_eq!(bare.reasoning, ReasoningSupport::Unknown { default: None });
+    let named = Listed {
+        name: Some("Named".to_owned()),
+        context_window: Some(123_456),
+        ..Listed::id("bridge-test-named".to_owned())
+    };
+    let kept = |item| {
+        let pid = ProviderId::declare(Vendor::Codex.as_str()).ok()?;
+        let spec = spec(Catalog::builtin(), Vendor::Codex, pid, item);
+        Some((spec.display_name, spec.context_window))
+    };
+    assert_eq!(kept(named), Some(("Named".to_owned(), Some(123_456))));
+    assert_eq!(kept(bare), Some(("bridge-test-bare".to_owned(), None)));
 }

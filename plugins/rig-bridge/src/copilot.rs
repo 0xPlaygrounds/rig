@@ -16,7 +16,7 @@ use rig_harness::rig_core::completion::Effort;
 use serde_json::{Value, json};
 
 use crate::acp::{Agent, Opening, SERVER, config_option, set_effort_request};
-use crate::harness::{effort_wire, parse_effort};
+use crate::harness::{Listed, effort_wire, parse_effort};
 use crate::rpc;
 use crate::session::Dir;
 
@@ -25,14 +25,6 @@ mod tests;
 
 /// The custom agent name written into `COPILOT_HOME/agents/`.
 const AGENT: &str = "rig";
-
-/// A model Copilot advertises in `session/new`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Listed {
-    pub id: String,
-    pub name: String,
-    pub reasoning: ReasoningSupport,
-}
 
 /// GitHub Copilot CLI.
 pub(crate) struct Copilot;
@@ -250,9 +242,9 @@ pub(crate) fn models_from_session(result: &Value) -> Vec<Listed> {
             base_reasoning.clone()
         };
         listed.push(Listed {
-            id: id.to_owned(),
-            name,
+            name: Some(name),
             reasoning,
+            ..Listed::id(id.to_owned())
         });
     }
     listed
