@@ -20,6 +20,37 @@ jobs:
   run-ci:
     uses: ./.github/workflows/ci.yaml
 
+  # A cache key ends in hashes of the toolchain and the manifests, so a change
+  # to either saves a new generation beside the old one and pushes the
+  # repository past its 10 GB, where eviction drops entries at random. Keeps
+  # the newest entry of each key prefix on main and deletes the rest.
+  prune-caches:
+    name: Prune superseded caches
+    needs: run-ci
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          entries=$(gh api --paginate \
+            "repos/$REPO/actions/caches?ref=refs/heads/main&sort=created_at&direction=desc&per_page=100" \
+            --jq '.actions_caches[] | "\(.id) \(.key)"')
+          declare -A newest
+          while read -r id key; do
+            [ -n "$id" ] || continue
+            prefix=${key%-*-*}
+            if [ -n "${newest[$prefix]:-}" ]; then
+              echo "deleting $key (superseded by ${newest[$prefix]})"
+              gh api -X DELETE "repos/$REPO/actions/caches/$id"
+            else
+              newest[$prefix]=$key
+            fi
+          done <<< "$entries"
+
   release-plz:
     name: Release-plz
     needs: run-ci
