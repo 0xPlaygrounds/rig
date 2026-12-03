@@ -228,3 +228,187 @@ fn search_vector_store_parameters_accepts_filter_and_keeps_samples_default() {
     );
     assert!(arguments_refusal(&schema, &unknown).is_some());
 }
+
+#[test]
+fn search_vector_store_strict_tools_drop_opaque_filter_while_non_strict_declares_it() {
+    use crate::completion::{CompletionRequest, ToolDefinition};
+    use crate::message::ToolName;
+    use crate::providers::anthropic::{CLAUDE_SONNET_4_6, wire::AnthropicConfig};
+    use crate::providers::deepseek::DEEPSEEK_V4_FLASH;
+    use crate::providers::openai::{OpenAIConfig, wire::DEEPSEEK};
+    use crate::wire::{Mode, Wire};
+
+    let index = TestIndex {
+        queries: Arc::new(Mutex::new(Vec::new())),
+    };
+    let name = ToolName::new(<TestIndex as Tool>::NAME);
+    assert!(name.is_ok(), "search_vector_store is a valid tool name");
+    let Ok(name) = name else {
+        return;
+    };
+    let tool = ToolDefinition::new(name, index.description(), index.parameters());
+    let request = || {
+        CompletionRequest::new("find relevant docs")
+            .max_tokens(64)
+            .tools(vec![tool.clone()])
+    };
+
+    // DeepSeek Chat: strict mode drops opaque `filter` and keeps `strict: true`;
+    // non-strict mode declares `filter`.
+    let deepseek = OpenAIConfig::with_key(&DEEPSEEK, "sk-test").chat(DEEPSEEK_V4_FLASH);
+    let deepseek_strict_encoded = deepseek
+        .clone()
+        .with_strict_tools()
+        .encode(request(), Mode::Unary);
+    assert!(
+        deepseek_strict_encoded.is_ok(),
+        "strict DeepSeek request encodes"
+    );
+    let Ok(deepseek_strict_encoded) = deepseek_strict_encoded else {
+        return;
+    };
+    let deepseek_strict = crate::test_utils::json_body(&deepseek_strict_encoded.request);
+    assert_eq!(
+        deepseek_strict.pointer("/tools/0/function/strict"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        deepseek_strict.pointer("/tools/0/function/parameters/properties/filter"),
+        None
+    );
+    assert_eq!(
+        deepseek_strict.pointer("/tools/0/function/parameters/required"),
+        Some(&json!(["query", "samples", "threshold"]))
+    );
+    assert_eq!(
+        deepseek_strict.pointer("/tools/0/function/parameters/additionalProperties"),
+        Some(&json!(false))
+    );
+
+    let deepseek_plain_encoded = deepseek.encode(request(), Mode::Unary);
+    assert!(
+        deepseek_plain_encoded.is_ok(),
+        "non-strict DeepSeek request encodes"
+    );
+    let Ok(deepseek_plain_encoded) = deepseek_plain_encoded else {
+        return;
+    };
+    let deepseek_plain = crate::test_utils::json_body(&deepseek_plain_encoded.request);
+    assert_eq!(deepseek_plain.pointer("/tools/0/function/strict"), None);
+    assert!(
+        deepseek_plain
+            .pointer("/tools/0/function/parameters/properties/filter/description")
+            .and_then(Value::as_str)
+            .is_some()
+    );
+    assert_eq!(
+        deepseek_plain.pointer("/tools/0/function/parameters/required"),
+        Some(&json!(["query", "samples"]))
+    );
+
+    // OpenAI Chat: strict mode drops opaque `filter` before rewriting `required`;
+    // non-strict mode declares `filter`.
+    let openai = OpenAIConfig::new("sk-test").chat("gpt-4o-mini");
+    let openai_strict_encoded = openai
+        .clone()
+        .with_strict_tools()
+        .encode(request(), Mode::Unary);
+    assert!(
+        openai_strict_encoded.is_ok(),
+        "strict OpenAI Chat request encodes"
+    );
+    let Ok(openai_strict_encoded) = openai_strict_encoded else {
+        return;
+    };
+    let openai_strict = crate::test_utils::json_body(&openai_strict_encoded.request);
+    assert_eq!(
+        openai_strict.pointer("/tools/0/function/strict"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        openai_strict.pointer("/tools/0/function/parameters/properties/filter"),
+        None
+    );
+    assert_eq!(
+        openai_strict.pointer("/tools/0/function/parameters/required"),
+        Some(&json!(["query", "samples", "threshold"]))
+    );
+    assert_eq!(
+        openai_strict.pointer("/tools/0/function/parameters/additionalProperties"),
+        Some(&json!(false))
+    );
+
+    let openai_plain_encoded = openai.encode(request(), Mode::Unary);
+    assert!(
+        openai_plain_encoded.is_ok(),
+        "non-strict OpenAI Chat request encodes"
+    );
+    let Ok(openai_plain_encoded) = openai_plain_encoded else {
+        return;
+    };
+    let openai_plain = crate::test_utils::json_body(&openai_plain_encoded.request);
+    assert_eq!(openai_plain.pointer("/tools/0/function/strict"), None);
+    assert!(
+        openai_plain
+            .pointer("/tools/0/function/parameters/properties/filter/description")
+            .and_then(Value::as_str)
+            .is_some()
+    );
+    assert_eq!(
+        openai_plain.pointer("/tools/0/function/parameters/required"),
+        Some(&json!(["query", "samples"]))
+    );
+
+    // Anthropic: strict mode drops opaque `filter` and keeps optionality of `threshold`;
+    // non-strict mode declares `filter`.
+    let anthropic = AnthropicConfig::new("sk-test").completion(CLAUDE_SONNET_4_6);
+    let anthropic_strict_encoded = anthropic
+        .clone()
+        .with_strict_tools()
+        .encode(request(), Mode::Unary);
+    assert!(
+        anthropic_strict_encoded.is_ok(),
+        "strict Anthropic request encodes"
+    );
+    let Ok(anthropic_strict_encoded) = anthropic_strict_encoded else {
+        return;
+    };
+    let anthropic_strict = crate::test_utils::json_body(&anthropic_strict_encoded.request);
+    assert_eq!(
+        anthropic_strict.pointer("/tools/0/strict"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        anthropic_strict.pointer("/tools/0/input_schema/properties/filter"),
+        None
+    );
+    assert_eq!(
+        anthropic_strict.pointer("/tools/0/input_schema/required"),
+        Some(&json!(["query", "samples"]))
+    );
+    assert_eq!(
+        anthropic_strict.pointer("/tools/0/input_schema/additionalProperties"),
+        Some(&json!(false))
+    );
+
+    let anthropic_plain_encoded = anthropic.encode(request(), Mode::Unary);
+    assert!(
+        anthropic_plain_encoded.is_ok(),
+        "non-strict Anthropic request encodes"
+    );
+    let Ok(anthropic_plain_encoded) = anthropic_plain_encoded else {
+        return;
+    };
+    let anthropic_plain = crate::test_utils::json_body(&anthropic_plain_encoded.request);
+    assert_eq!(anthropic_plain.pointer("/tools/0/strict"), None);
+    assert!(
+        anthropic_plain
+            .pointer("/tools/0/input_schema/properties/filter/description")
+            .and_then(Value::as_str)
+            .is_some()
+    );
+    assert_eq!(
+        anthropic_plain.pointer("/tools/0/input_schema/required"),
+        Some(&json!(["query", "samples"]))
+    );
+}

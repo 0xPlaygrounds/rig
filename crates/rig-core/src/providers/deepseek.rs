@@ -78,6 +78,7 @@ fn close(node: &mut Value) -> Result<(), &'static str> {
     if object.get("type").and_then(Value::as_str) == Some("object")
         || object.contains_key("properties")
     {
+        crate::providers::internal::schema::drop_optional_opaque_properties(object);
         let properties = object
             .entry("properties")
             .or_insert_with(|| Value::Object(Map::new()));

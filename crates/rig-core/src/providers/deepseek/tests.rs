@@ -563,3 +563,53 @@ fn image_parts_reach_only_the_models_the_catalog_says_read_them() {
         );
     }
 }
+
+/// An optional opaque property beside typed properties is dropped in strict
+/// mode so the tool keeps `strict: true`, while a required opaque property
+/// still sends the tool as written without strict mode.
+#[test]
+fn an_optional_opaque_property_is_dropped_while_a_required_one_goes_without_strict() {
+    let optional = json!({
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "filter": {"description": "any filter"}
+        },
+        "required": ["query"]
+    });
+    let required = json!({
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "filter": {"description": "any filter"}
+        },
+        "required": ["query", "filter"]
+    });
+    let (_, functions) = sent(
+        None,
+        true,
+        vec![
+            tool("optional", optional),
+            tool("required", required.clone()),
+        ],
+    );
+    assert_eq!(
+        functions.first(),
+        Some(&json!({
+            "name": "optional",
+            "description": "d",
+            "strict": true,
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        }))
+    );
+    assert_eq!(functions.get(1).and_then(|f| f.get("strict")), None);
+    assert_eq!(
+        functions.get(1).and_then(|f| f.get("parameters")),
+        Some(&required)
+    );
+}

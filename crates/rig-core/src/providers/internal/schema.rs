@@ -1,8 +1,9 @@
 //! Shared JSON-schema sanitizer for providers with strict structured-output
-//! restrictions (OpenAI, Anthropic). The common core enforces
-//! `additionalProperties: false`, all-properties-required, recursion into
-//! `$defs`/`properties`/`items`/combinators, and the oneOf→anyOf merge;
-//! [`SanitizeOptions`] flags carry the per-provider deltas.
+//! restrictions (OpenAI, Anthropic). The common core drops optional opaque
+//! properties, enforces `additionalProperties: false`, marks all remaining
+//! properties required, recurses into `$defs`/`properties`/`items`/combinators,
+//! and merges `oneOf` into `anyOf`; [`SanitizeOptions`] flags carry the
+//! per-provider deltas.
 
 /// Per-provider deltas applied by [`sanitize_schema`].
 #[derive(Debug, Clone, Copy)]
@@ -16,6 +17,75 @@ pub(crate) struct SanitizeOptions {
     /// types (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
     /// `multipleOf`).
     pub(crate) strip_numeric_constraints: bool,
+}
+
+/// Whether `schema` is opaque: it states no JSON type, combinator, reference,
+/// object properties, enum, or constant value, so strict constrained-decoding
+/// modes cannot compile it.
+fn is_opaque_schema(schema: &serde_json::Value) -> bool {
+    match schema {
+        serde_json::Value::Bool(true) => true,
+        serde_json::Value::Object(obj) => ![
+            "type",
+            "anyOf",
+            "oneOf",
+            "allOf",
+            "$ref",
+            "properties",
+            "enum",
+            "const",
+        ]
+        .iter()
+        .any(|key| obj.contains_key(*key)),
+        _ => false,
+    }
+}
+
+/// Drops optional opaque properties from an object schema before strict
+/// encoders rewrite `required`.
+///
+/// Properties listed in `required` are never dropped. If every property in a
+/// non-empty `properties` map is opaque, all of them are kept so strict
+/// encoders that fall back to non-strict still do so instead of stripping a
+/// tool's only parameters.
+pub(crate) fn drop_optional_opaque_properties(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let required: Vec<String> = obj
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let Some(serde_json::Value::Object(properties)) = obj.get_mut("properties") else {
+        return;
+    };
+
+    if properties.is_empty() {
+        return;
+    }
+
+    let keeps_any = properties
+        .iter()
+        .any(|(name, prop)| required.iter().any(|req| req == name) || !is_opaque_schema(prop));
+    if !keeps_any {
+        return;
+    }
+
+    let to_remove: Vec<String> = properties
+        .iter()
+        .filter(|(name, prop)| !required.iter().any(|req| req == *name) && is_opaque_schema(prop))
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    for key in to_remove {
+        crate::json_utils::remove_preserving_order(properties, &key);
+    }
 }
 
 /// Recursively rewrites `schema` in place to respect a provider's structured
@@ -39,6 +109,10 @@ pub(crate) fn sanitize_schema(schema: &mut serde_json::Value, options: SanitizeO
 
         if is_object_schema && !obj.contains_key("additionalProperties") {
             obj.insert("additionalProperties".to_string(), Value::Bool(false));
+        }
+
+        if is_object_schema {
+            drop_optional_opaque_properties(obj);
         }
 
         if let Some(Value::Object(properties)) = obj.get("properties") {

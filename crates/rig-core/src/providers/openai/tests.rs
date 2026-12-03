@@ -106,3 +106,43 @@ fn test_sanitize_recurses_into_nested_objects() {
         .unwrap();
     assert!(inner_required.contains(&json!("value")));
 }
+
+#[test]
+fn test_sanitize_drops_optional_opaque_properties_before_required() {
+    let mut optional = json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string" },
+            "filter": { "description": "optional filter" }
+        },
+        "required": ["query"]
+    });
+    sanitize_schema(&mut optional);
+    assert_eq!(optional.pointer("/properties/filter"), None);
+    assert_eq!(optional.get("required"), Some(&json!(["query"])));
+    assert_eq!(optional.get("additionalProperties"), Some(&json!(false)));
+
+    let mut required = json!({
+        "type": "object",
+        "properties": {
+            "query": { "type": "string" },
+            "value": {}
+        },
+        "required": ["query", "value"]
+    });
+    sanitize_schema(&mut required);
+    assert_eq!(required.pointer("/properties/value"), Some(&json!({})));
+    assert_eq!(required.get("required"), Some(&json!(["query", "value"])));
+
+    let mut only_opaque = json!({
+        "type": "object",
+        "properties": {
+            "value": { "description": "anything" }
+        }
+    });
+    sanitize_schema(&mut only_opaque);
+    assert_eq!(
+        only_opaque.pointer("/properties/value"),
+        Some(&json!({ "description": "anything" }))
+    );
+}
