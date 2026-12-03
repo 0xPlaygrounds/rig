@@ -276,18 +276,61 @@ impl Secrets {
         Self::redacted_by(data, &|text| owned(self.text(text)))
     }
 
-    /// `input` redacted as [`text`](Self::text) redacts it once each
-    /// placeholder of a secret found again ([`Vault::findable`]) holds its
-    /// secret again, so one learned since that holds it, such as a longer
-    /// one, is replaced whole; `None` when that gives `input` back.
+    /// `input` redacted as [`text`](Self::text) redacts it, then each secret
+    /// found again ([`Vault::findable`]) that holds a placeholder's secret
+    /// and more, such as a longer one learned since, replaced whole with
+    /// what it covers; `None` when that gives `input` back.
+    ///
+    /// A placeholder this run issued holds its secret only to find such a
+    /// match, whatever names came since, and no character of it goes out.
     fn again(&self, input: &str) -> Option<String> {
-        let restored = {
-            let vault = self.vault();
-            let findable: Vec<(usize, &str)> = vault.findable().collect();
-            let secret = |number| findable.iter().find(|(at, _)| *at == number);
-            Self::revealed(input, |number| secret(number).map(|(_, secret)| *secret)).into_owned()
-        };
-        Some(self.text(&restored).into_owned()).filter(|redacted| redacted != input)
+        let redacted = self.text(input);
+        let vault = self.vault();
+        // Each placeholder's span in `redacted` and in `shown`, where it
+        // holds its secret.
+        let mut shown = String::new();
+        let mut spans = Vec::new();
+        let mut from = 0;
+        for (at, number) in placeholders(&redacted) {
+            shown.push_str(redacted.get(from..at.start).unwrap_or_default());
+            let start = shown.len();
+            let given = redacted.get(at.clone()).unwrap_or_default();
+            shown.push_str(vault.secret(number).unwrap_or(given));
+            from = at.end;
+            spans.push((at, start..shown.len()));
+        }
+        shown.push_str(redacted.get(from..).unwrap_or_default());
+        let mut covering: Vec<(usize, &str)> = vault
+            .findable()
+            .filter(|(_, secret)| shown.contains(secret))
+            .collect();
+        covering.sort_by_key(|(_, secret)| Reverse(secret.len()));
+        let mut taken: Vec<(Range<usize>, usize)> = Vec::new();
+        for (number, secret) in covering {
+            for (at, _) in shown.match_indices(secret) {
+                let end = at + secret.len();
+                let holds = spans.iter().any(|(_, s)| at < s.end && s.start < end);
+                let within = spans.iter().any(|(_, s)| s.start <= at && end <= s.end);
+                let range = in_given(&spans, at, false)..in_given(&spans, end, true);
+                let free = taken
+                    .iter()
+                    .all(|(t, _)| range.end <= t.start || t.end <= range.start);
+                if holds && !within && free {
+                    taken.push((range, number));
+                }
+            }
+        }
+        drop(vault);
+        taken.sort_by_key(|(range, _)| range.start);
+        let mut out = String::with_capacity(redacted.len());
+        let mut from = 0;
+        for (range, number) in taken {
+            out.push_str(redacted.get(from..range.start).unwrap_or_default());
+            out.push_str(&placeholder(number));
+            from = range.end;
+        }
+        out.push_str(redacted.get(from..).unwrap_or_default());
+        Some(out).filter(|out| out.as_str() != input)
     }
 
     /// [`redacted`](Self::redacted), each string as `redact` gives it.
@@ -413,6 +456,23 @@ impl Secrets {
         out.push_str(text.get(from..).unwrap_or_default());
         Cow::Owned(out)
     }
+}
+
+/// Where `at`, an offset in the text [`Secrets::again`] matches in, is in
+/// the text it was given, `spans` being each placeholder's span in both: a
+/// placeholder's start, or its end when `end`, for an offset inside it.
+fn in_given(spans: &[(Range<usize>, Range<usize>)], at: usize, end: bool) -> usize {
+    let (mut given_at, mut shown_at) = (0, 0);
+    for (given, shown) in spans {
+        if at < shown.start || (end && at == shown.start) {
+            break;
+        }
+        if at < shown.end || (end && at == shown.end) {
+            return if end { given.end } else { given.start };
+        }
+        (given_at, shown_at) = (given.end, shown.end);
+    }
+    given_at + at.saturating_sub(shown_at)
 }
 
 /// How a pass redacts one string: its new text, `None` when unchanged.
@@ -1118,11 +1178,11 @@ fn redact_records(mut records: MessageMutator<EffectRecorded>, secrets: Res<Secr
     }
 }
 
-/// One record redacted as [`redact_records`] redacts each, each placeholder
-/// in it first holding its secret again ([`Secrets::again`]), so a secret
-/// learned after an earlier pass that holds one is replaced whole. A model
-/// request's text is redacted first, so the rest is redacted with what it
-/// teaches, and again last, with what the rest teaches.
+/// One record redacted as [`redact_records`] redacts each, a secret learned
+/// after an earlier pass that holds a placeholder's secret replaced whole
+/// ([`Secrets::again`]). A model request's text is redacted first, so the
+/// rest is redacted with what it teaches, and again last, with what the rest
+/// teaches.
 fn redact_record(record: &mut EffectRecord, secrets: &Secrets) {
     let again = |text: &str| secrets.again(text);
     let asked = match &mut record.kind {

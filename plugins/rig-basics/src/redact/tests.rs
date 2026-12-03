@@ -1352,7 +1352,8 @@ fn published(world: &mut World) -> Vec<String> {
 
 /// A secret learned after a record was published that holds one the record
 /// already hides, such as a longer password around a shorter one, is
-/// hidden whole by the late pass, as when that pass saw the record first.
+/// hidden whole by the late pass, as when that pass saw the record first,
+/// even once a model's name holds the shorter one.
 #[test]
 fn a_longer_secret_learned_after_publishing_is_hidden_whole() {
     let mut app = App::new();
@@ -1375,6 +1376,9 @@ fn a_longer_secret_learned_after_publishing_is_hidden_whole() {
         Outcome::from(printed).0,
     );
     EffectRecorded::publish(app.world_mut().into(), record);
+    let mut named = CompletionRequest::new("hello");
+    named.model = Some("model-innerValue".to_owned());
+    as_sent(&secrets, named);
     assert_eq!(
         secrets.text("DB_PASSWORD=outer-innerValue-tail"),
         "DB_PASSWORD=‹SECRET_2›"
@@ -1386,6 +1390,35 @@ fn a_longer_secret_learned_after_publishing_is_hidden_whole() {
         record.contains("‹SECRET_2›") && !record.contains("outer") && !record.contains("tail"),
         "{records:?}"
     );
+}
+
+/// A placeholder in a record stays as it is, as published and after the
+/// late pass, when its secret holds a shorter one: nothing of the secret
+/// around the shorter one goes out.
+#[test]
+fn a_placeholder_never_gives_out_its_secret() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let secrets = app.world().resource::<Secrets>().clone();
+    let taught = "PASSWORD=\"private prefix PASSWORD=hunter2hunter2 private suffix\"";
+    assert_eq!(secrets.text(taught), "PASSWORD=\"‹SECRET_1›\"");
+    let kind = EffectKind::ToolCall {
+        name: "shell".to_owned(),
+        args: json!({ "command": "env" }).to_string(),
+    };
+    let failed = Err(ErrorReport::new(ErrorKind::Timeout, "‹SECRET_1›"));
+    let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, failed);
+    EffectRecorded::publish(app.world_mut().into(), record);
+    let first = published(app.world_mut());
+    assert!(app.world_mut().run_system_once(redact_records).is_ok());
+    for records in [first, published(app.world_mut())] {
+        let record = records.first().map(String::as_str).unwrap_or_default();
+        assert!(
+            record.contains("\"‹SECRET_1›\"") && !record.contains("private"),
+            "{records:?}"
+        );
+    }
 }
 
 /// A record as first published hides a value its model request names as a
