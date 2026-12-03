@@ -62,11 +62,13 @@ impl fmt::Display for EffectId {
 ///
 /// `golden/tool:add#2` has owner `golden`, kind `tool`, label `add`,
 /// generation `2`; `host/note` has owner `host`, no kind, label `note`;
-/// `model:fast` has no owner, kind `model`, label `fast`. The owner is the
-/// text before the first `/`, the kind the text before the first `:` of
-/// what follows, the generation the canonical `u64` digits after the last
-/// `#`; a label holds anything else, including leading-zero or overflowing
-/// numeric suffixes.
+/// `model:fast` has no owner, kind `model`, label `fast`. Read in this
+/// order: the owner is the text before the first `/`; then the generation
+/// is the canonical `u64` digits after the last `#`; then the kind is the
+/// text before the first `:` of what remains. A `/` or `:` only splits when
+/// both sides are nonempty, so `tool:#1` has generation `1`, no kind and
+/// label `tool:`. A label holds anything else, including leading-zero or
+/// overflowing numeric suffixes.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HandlerKey(Arc<str>);

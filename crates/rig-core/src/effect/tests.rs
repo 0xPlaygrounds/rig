@@ -109,6 +109,12 @@ fn a_built_key_reports_the_parts_of_its_text_not_of_its_inputs() {
         ),
         (key.owner(), key.kind(), key.label(), key.generation())
     );
+    // A separator splits only between nonempty sides.
+    let edge = HandlerKey::from("tool:#1");
+    assert_eq!(
+        (edge.kind(), edge.label(), edge.generation()),
+        (None, "tool:", Some(1))
+    );
     // Empty parts around a separator are not parts.
     for raw in ["/x", "x/", ":x", "x:"] {
         let key = HandlerKey::from(raw);
