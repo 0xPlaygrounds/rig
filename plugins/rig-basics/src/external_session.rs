@@ -26,6 +26,7 @@
 //! ```
 
 use bevy_ecs::prelude::*;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// A link about this session, on an entity of its own: `label` is what is
@@ -92,7 +93,7 @@ impl PlanItem {
 pub struct SessionPlan(pub Vec<PlanItem>);
 
 /// How the main agent ended a run via an outcome tool.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeKind {
     /// The task is complete.
