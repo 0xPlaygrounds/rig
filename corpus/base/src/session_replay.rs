@@ -32,8 +32,8 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::{ModelSpec, SignIn, Transport};
 use rig_harness::rig_core::completion::{CompletionRequest, ModelRef, ProviderCapabilities};
 use rig_harness::rig_core::effect::{
-    self, EffectId, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor, HandlerKey,
-    family, model_key,
+    self, Dynamic, EffectId, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor,
+    HandlerKey, model_key,
 };
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::providers::registry::ConnectError;
@@ -588,7 +588,7 @@ struct FromRecord {
 }
 
 impl Serve for FromRecord {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     /// The live model's, so the call is recorded as sent to it.
     fn descriptor(&self) -> HandlerDescriptor {
@@ -988,7 +988,7 @@ struct Unreachable {
 }
 
 impl Serve for Unreachable {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         self.descriptor.clone()

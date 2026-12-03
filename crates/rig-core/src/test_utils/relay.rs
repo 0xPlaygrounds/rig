@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use crate::completion::{ModelRef, ProviderCapabilities};
-use crate::effect::{EffectFamily, EffectKind, FamilyDescriptor, HandlerDescriptor, family};
+use crate::completion::{CompletionRequest, ModelRef, ProviderCapabilities};
+use crate::effect::{EffectFamily, EffectKind, FamilyDescriptor, HandlerDescriptor};
 use crate::error::{ErrorKind, ErrorReport};
 use crate::serve::{Dispatch, Reply, Serve};
 
@@ -38,7 +38,7 @@ impl MockRelay {
 }
 
 impl Serve for MockRelay {
-    type Family = family::Completion;
+    type Family = CompletionRequest;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {

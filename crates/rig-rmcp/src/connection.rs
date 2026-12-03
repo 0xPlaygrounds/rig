@@ -31,7 +31,7 @@ use rmcp::service::{
 
 use rig_core::effect::{
     Answered, EffectFamily, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey,
-    RetrieveQuery, RetrievedDocuments, family,
+    RetrieveQuery, RetrievedDocuments,
 };
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::serve::{Dispatch, Reply, Serve};
@@ -262,7 +262,7 @@ fn resource_uri(contents: &ResourceContents) -> String {
 }
 
 impl Serve for McpResourceContext {
-    type Family = family::Retrieve;
+    type Family = RetrieveQuery;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {

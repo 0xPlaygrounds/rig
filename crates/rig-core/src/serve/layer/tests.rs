@@ -26,7 +26,7 @@ struct Echo {
 }
 
 impl Serve for Echo {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -55,7 +55,7 @@ impl Serve for Echo {
 struct Streamer;
 
 impl Serve for Streamer {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -438,7 +438,7 @@ async fn tool_argument_patches_keep_the_bound_target_and_reach_inner_policy() {
 struct Independent;
 
 impl Serve for Independent {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -543,7 +543,7 @@ async fn an_inner_denial_skips_its_own_after_and_reaches_the_outer_one() -> anyh
 struct Picky;
 
 impl Serve for Picky {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {

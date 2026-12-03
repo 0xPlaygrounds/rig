@@ -10,7 +10,7 @@ use rig_basics::subagents::SubagentsPlugin;
 use rig_basics::telemetry::effect_log::EffectLogPlugin;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::completion::{ModelRef, Usage};
-use rig_core::effect::{FamilyDescriptor, model_key};
+use rig_core::effect::{Dynamic, FamilyDescriptor, model_key};
 use rig_core::error::ErrorKind;
 use rig_core::message::{Origin as Made, Reasoning, ToolName};
 use rig_core::providers::registry::ConnectError;
@@ -120,7 +120,7 @@ struct ServerModel {
 }
 
 impl Serve for ServerModel {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {

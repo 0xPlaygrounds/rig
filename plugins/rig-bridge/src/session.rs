@@ -460,7 +460,7 @@ pub(crate) struct Model {
 }
 
 impl Serve for Model {
-    type Family = effect::family::Completion;
+    type Family = CompletionRequest;
 
     fn descriptor(&self) -> HandlerDescriptor {
         let label = format!("{}/{}", self.vendor, self.model);

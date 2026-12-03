@@ -5,7 +5,7 @@ use futures::executor::block_on;
 use super::*;
 use crate::{
     completion::{CompletionRequest, Message},
-    effect::{Disposition, FamilyDescriptor, family, tool_key},
+    effect::{Disposition, Dynamic, FamilyDescriptor, tool_key},
     operation::Finish,
     serve::{Dispatch, ErasedHandler, Reply, Serve, catch_panics},
     tool::ToolResult,
@@ -36,7 +36,7 @@ fn ids(records: &[EffectRecord]) -> Vec<u64> {
 struct Streamer;
 
 impl Serve for Streamer {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {

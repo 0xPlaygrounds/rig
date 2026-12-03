@@ -304,7 +304,7 @@ impl DynamicTool {
 }
 
 impl crate::serve::Serve for DynamicTool {
-    type Family = crate::effect::family::Tool;
+    type Family = crate::effect::ToolCallRequest;
 
     fn descriptor(&self) -> crate::effect::HandlerDescriptor {
         let ToolDefinition {

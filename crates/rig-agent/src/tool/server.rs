@@ -24,7 +24,7 @@ use rig_core::error::ProviderError;
 use rig_core::serve::adapters::RetrieveAdapter;
 use rig_core::{
     effect::Key,
-    effect::{Family, HandlerKey, family},
+    effect::{Family, HandlerKey, RetrieveQuery, ToolCallRequest},
     vector_store::{VectorStoreIndex, request::DynamicSearchFilter},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
@@ -62,7 +62,7 @@ struct ToolServerState {
 }
 
 impl ToolServerState {
-    fn generation_key(&mut self, name: &str) -> Key<family::Tool> {
+    fn generation_key(&mut self, name: &str) -> Key<ToolCallRequest> {
         let n = self.next_generation;
         self.next_generation += 1;
         Key::new_unchecked(HandlerKey::from(format!("{}/tool:{name}#{n}", self.owner)))
@@ -557,7 +557,7 @@ impl ToolServerHandle {
 pub(crate) fn retrieved_ids(
     outcome: rig_core::effect::Answered,
 ) -> Result<Vec<String>, rig_core::error::ErrorReport> {
-    match family::Retrieve::unwrap(outcome)? {
+    match RetrieveQuery::unwrap(outcome)? {
         rig_core::effect::RetrievedDocuments::Ids(ids) => {
             Ok(ids.into_iter().map(|(_, id)| id).collect())
         }

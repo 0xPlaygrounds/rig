@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
-use rig_core::effect::{EffectKind, HandlerDescriptor, family};
+use rig_core::effect::{Dynamic, EffectKind, HandlerDescriptor};
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Relayed};
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
@@ -76,7 +76,7 @@ struct StallsAfterText {
 }
 
 impl Serve for StallsAfterText {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         self.inner.descriptor()

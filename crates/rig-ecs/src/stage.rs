@@ -377,7 +377,7 @@ impl Outcome {
     pub fn tool_result(&self) -> ToolResult {
         self.0
             .clone()
-            .and_then(effect::family::Tool::unwrap)
+            .and_then(effect::ToolCallRequest::unwrap)
             .unwrap_or_else(|report| ToolResult::failed(report.into()))
     }
 

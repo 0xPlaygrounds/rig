@@ -5681,7 +5681,7 @@ async fn model_turn_stop_closes_its_completion_dispatch_once() -> anyhow::Result
 struct WrongOutcomeHandler;
 
 impl rig_core::serve::Serve for WrongOutcomeHandler {
-    type Family = rig_core::effect::family::Completion;
+    type Family = rig_core::completion::CompletionRequest;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {

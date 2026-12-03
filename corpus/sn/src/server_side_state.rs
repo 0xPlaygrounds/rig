@@ -23,7 +23,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::{CompletionRequest, CompletionResponse};
-use rig_harness::rig_core::effect::{Answered as Answer, EffectKind, HandlerDescriptor, family};
+use rig_harness::rig_core::effect::{Answered as Answer, Dynamic, EffectKind, HandlerDescriptor};
 use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::message::{Fingerprint, Message};
 use rig_harness::rig_core::providers::registry::ProviderId;
@@ -269,7 +269,7 @@ struct Chained {
 }
 
 impl Serve for Chained {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         let mut descriptor = self.inner.descriptor();

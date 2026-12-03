@@ -29,10 +29,10 @@ use crate::{
     effect::{
         Answered, EffectFamily, EffectId, EffectKind, EmbedInputs, EmbedModality, EmbedOutputs,
         FamilyDescriptor, HandlerDescriptor, HandlerKey, RetrieveQuery, RetrievedDocuments,
-        ToolEmbeddingDescriptor,
+        ToolCallRequest, ToolEmbeddingDescriptor,
     },
     error::{ErrorKind, ErrorReport},
-    operation::{Completion, Embedding, Rerank},
+    operation::{Completion, Embedding, Rerank, RerankRequest},
     providers::registry::ProviderId,
     tool::{Tool, ToolEmbedding, ToolExecutionError},
     vector_store::{VectorStoreError, VectorStoreIndex, request::DynamicSearchFilter},
@@ -41,7 +41,6 @@ use crate::{
 };
 
 use super::{Dispatch, Reply, Serve};
-use crate::effect::family;
 
 fn wrong_family(handler: EffectFamily, kind: &EffectKind) -> ErrorReport {
     ErrorReport::new(
@@ -134,7 +133,7 @@ impl Serving {
 /// Unary and streaming completions both route here; the descriptor carries
 /// the model's label and capability snapshot.
 impl Serve for ModelAdapter<Completion> {
-    type Family = family::Completion;
+    type Family = CompletionRequest;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -209,7 +208,7 @@ impl Serve for ModelAdapter<Completion> {
 
 /// A text embedding model embeds texts and refuses images.
 impl Serve for ModelAdapter<Embedding> {
-    type Family = family::Embed;
+    type Family = EmbedInputs;
 
     fn descriptor(&self) -> HandlerDescriptor {
         let capabilities = self.model.capabilities();
@@ -257,7 +256,7 @@ impl Serve for ModelAdapter<Embedding> {
 
 /// A reranking model orders documents for a query.
 impl Serve for ModelAdapter<Rerank> {
-    type Family = family::Rerank;
+    type Family = RerankRequest;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -516,7 +515,7 @@ impl<T> Serve for ToolAdapter<T>
 where
     T: Tool + 'static,
 {
-    type Family = family::Tool;
+    type Family = ToolCallRequest;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -614,7 +613,7 @@ where
     I: VectorStoreIndex<Filter = F> + 'static,
     F: DynamicSearchFilter + WasmCompatSend + WasmCompatSync + 'static,
 {
-    type Family = family::Retrieve;
+    type Family = RetrieveQuery;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {

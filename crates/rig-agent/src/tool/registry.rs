@@ -14,7 +14,8 @@ use rig_core::serve::{ErasedHandler, Serve};
 use rig_core::{
     completion::ToolDefinition,
     effect::{
-        EffectKind, Family, FamilyDescriptor, Key, ToolEmbeddingDescriptor, family, tool_key,
+        EffectKind, Family, FamilyDescriptor, Key, ToolCallRequest, ToolEmbeddingDescriptor,
+        tool_key,
     },
     embeddings::{embed::EmbedError, tool::ToolSchema},
     error::{ErrorKind, ErrorReport},
@@ -34,7 +35,7 @@ use super::catalog::ToolCatalog;
 pub struct RegisteredTool {
     definition: Arc<ToolDefinition>,
     embedding: Option<ToolEmbeddingDescriptor>,
-    key: Key<family::Tool>,
+    key: Key<ToolCallRequest>,
     handler: ErasedHandler,
     liveness: Option<LivenessFn>,
 }
@@ -154,7 +155,7 @@ impl RegisteredTool {
 
     /// Serve this registration under `key` instead of the default
     /// `tool:<name>` (a registry that pins generations does this).
-    pub fn with_key(mut self, key: Key<family::Tool>) -> Self {
+    pub fn with_key(mut self, key: Key<ToolCallRequest>) -> Self {
         self.key = key;
         self
     }
@@ -166,7 +167,7 @@ impl RegisteredTool {
 
     /// The key the handler is served under: a tool key, proven at
     /// construction (the descriptor was checked to be tool-family).
-    pub fn key(&self) -> &Key<family::Tool> {
+    pub fn key(&self) -> &Key<ToolCallRequest> {
         &self.key
     }
 
@@ -212,7 +213,7 @@ impl RegisteredTool {
         // that published nothing (or never ran) leaves an empty result map.
         context.accept_dispatch_result(published.take().unwrap_or_default());
         outcome
-            .and_then(family::Tool::unwrap)
+            .and_then(ToolCallRequest::unwrap)
             .unwrap_or_else(|report| ToolResult::failed(report.into()))
     }
 }

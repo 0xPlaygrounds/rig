@@ -15,7 +15,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    effect::{Answered, EffectId, EffectKind, HandlerDescriptor, family},
+    effect::{Answered, Dynamic, EffectId, EffectKind, HandlerDescriptor},
     error::{ErrorKind, ErrorReport},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
@@ -124,7 +124,7 @@ impl<I: Intercept> Layer<I> {
 }
 
 impl<I: Intercept> Serve for Layer<I> {
-    type Family = family::Dynamic;
+    type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         let mut descriptor = self.inner.descriptor();

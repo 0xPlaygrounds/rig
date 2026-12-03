@@ -612,7 +612,7 @@ async fn a_host_key_serving_a_tool_fails_the_run_before_any_call() {
 /// Binds a run-scoped view inside the hook body and dispatches through it
 /// (the `dynamic_context` shape): the view lives for the hook call only.
 struct AsksTheModel {
-    key: rig_core::effect::Key<rig_core::effect::family::Completion>,
+    key: rig_core::effect::Key<rig_core::completion::CompletionRequest>,
     seen: Arc<Mutex<Vec<String>>>,
 }
 
@@ -832,7 +832,7 @@ fn tagged_call(tool: &str, tag: &str) -> rig_core::message::AssistantContent {
 struct WholeReply(Vec<rig_core::message::AssistantContent>);
 
 impl rig_core::serve::Serve for WholeReply {
-    type Family = rig_core::effect::family::Completion;
+    type Family = rig_core::completion::CompletionRequest;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {

@@ -68,7 +68,7 @@ impl Tool for Echo {
 struct Silent;
 
 impl rig_core::serve::Serve for Silent {
-    type Family = family::Tool;
+    type Family = ToolCallRequest;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
@@ -98,7 +98,7 @@ impl rig_core::serve::Serve for Silent {
 struct Refusing;
 
 impl rig_core::serve::Serve for Refusing {
-    type Family = family::Tool;
+    type Family = ToolCallRequest;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {

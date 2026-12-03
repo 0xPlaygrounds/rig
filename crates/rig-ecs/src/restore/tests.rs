@@ -38,8 +38,9 @@ use crate::turn::{RetryVerdict, TurnCall};
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionResponse, FinishReason};
 
-use rig_core::effect::family::Dynamic;
-use rig_core::effect::{Decider, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
+use rig_core::effect::{
+    Decider, Dynamic, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey,
+};
 use rig_core::message::{
     AssistantContent, CallId, Origin, ToolCall, ToolFunction, ToolName, UserContent,
 };

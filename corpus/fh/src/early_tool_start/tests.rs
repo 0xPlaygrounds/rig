@@ -6,7 +6,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionRequest, ProviderCapabilities};
-use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, family, model_key};
+use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, model_key};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::{Message as ChatMessage, Origin as Made, ToolResultContent};
 use rig_core::operation::Finish;
@@ -63,7 +63,7 @@ struct Paced {
 }
 
 impl Serve for Paced {
-    type Family = family::Completion;
+    type Family = CompletionRequest;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {

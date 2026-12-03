@@ -42,9 +42,7 @@ use rig_harness::rig_core::catalog::{
     Catalog, ModelSpec, Pricing, Provide, ReasoningSupport, Transport,
 };
 use rig_harness::rig_core::completion::{CompletionRequest, Cost, ProviderCapabilities, Usage};
-use rig_harness::rig_core::effect::{
-    EffectKind, FamilyDescriptor, HandlerDescriptor, family, model_key,
-};
+use rig_harness::rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, model_key};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::message::{
     AssistantContent, Message as ChatMessage, Origin, ToolResultContent, UserContent,
@@ -347,7 +345,7 @@ enum Event {
 }
 
 impl Serve for ProgramHandler {
-    type Family = family::Completion;
+    type Family = CompletionRequest;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {

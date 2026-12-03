@@ -618,7 +618,7 @@ fn describe(key: &HandlerKey, kind: &EffectKind, log: &EffectLog) -> FamilyDescr
 
 impl Serve for EffectLogReplayer {
     /// A replayer answers whatever its log holds.
-    type Family = rig_core::effect::family::Dynamic;
+    type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         self.descriptor.clone()

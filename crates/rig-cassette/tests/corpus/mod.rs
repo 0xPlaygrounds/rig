@@ -43,7 +43,7 @@ use rig_agent::{
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder, EffectLogReplayer, RequestCheck};
 use rig_core::{
     completion::{CompletionRequest, Document},
-    effect::{EffectFamily, EffectRecord, HandlerKey, Key, family},
+    effect::{EffectFamily, EffectRecord, HandlerKey, Key, ToolCallRequest},
     error::{ErrorKind, ErrorReport},
     message::ToolChoice,
     message::{AssistantContent, Message},
@@ -645,7 +645,7 @@ struct LookupBeforeRun;
 impl AgentHook for LookupBeforeRun {
     async fn on_run_start(&self, ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
         let tool = ctx
-            .bind(&Key::<family::Tool>::new_unchecked(HandlerKey::from(
+            .bind(&Key::<ToolCallRequest>::new_unchecked(HandlerKey::from(
                 LOOKUP_KEY,
             )))
             .expect("the run's bus serves add");
@@ -867,11 +867,11 @@ impl rig_core::effect::CustomEffect for Note {
     type Answer = NoteAck;
 }
 
-pub fn note_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Note>> {
+pub fn note_key() -> rig_core::effect::Key<Note> {
     rig_core::effect::Key::new_unchecked(HandlerKey::from(NOTE_KEY))
 }
 
-pub fn embed_key() -> rig_core::effect::Key<rig_core::effect::family::Embed> {
+pub fn embed_key() -> rig_core::effect::Key<rig_core::effect::EmbedInputs> {
     rig_core::effect::Key::new_unchecked(HandlerKey::from(EMBED_KEY))
 }
 
@@ -1020,8 +1020,7 @@ impl rig_core::effect::CustomEffect for Unserializable {
 
 pub const UNSERIALIZABLE_KEY: &str = "host/unserializable";
 
-pub fn unserializable_key()
--> rig_core::effect::Key<rig_core::effect::family::Custom<Unserializable>> {
+pub fn unserializable_key() -> rig_core::effect::Key<Unserializable> {
     rig_core::effect::Key::new_unchecked(HandlerKey::from(UNSERIALIZABLE_KEY))
 }
 
@@ -1370,11 +1369,11 @@ impl rig_core::effect::CustomEffect for Hold {
     type Answer = NoteAck;
 }
 
-pub fn relay_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<RelayNote>> {
+pub fn relay_key() -> rig_core::effect::Key<RelayNote> {
     rig_core::effect::Key::new_unchecked(HandlerKey::from(RELAY_KEY))
 }
 
-pub fn never_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Hold>> {
+pub fn never_key() -> rig_core::effect::Key<Hold> {
     rig_core::effect::Key::new_unchecked(HandlerKey::from(NEVER_KEY))
 }
 
@@ -1481,7 +1480,7 @@ impl Lookup {
 }
 
 impl rig_core::serve::Serve for Lookup {
-    type Family = rig_core::effect::family::Tool;
+    type Family = rig_core::effect::ToolCallRequest;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
@@ -1539,7 +1538,7 @@ impl rig_core::serve::Serve for Lookup {
 pub struct Relay;
 
 impl rig_core::serve::Serve for Relay {
-    type Family = rig_core::effect::family::Custom<RelayNote>;
+    type Family = RelayNote;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
@@ -1589,7 +1588,7 @@ pub struct Never {
 }
 
 impl rig_core::serve::Serve for Never {
-    type Family = rig_core::effect::family::Custom<Hold>;
+    type Family = Hold;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
@@ -1844,7 +1843,7 @@ impl AgentHook for StopAfterTurnN {
 pub const RERANK_KEY: &str = "host/rerank";
 pub const RERANK_DOCUMENTS: [&str; 2] = ["the harbor label", "the orchard label"];
 
-pub fn rerank_key() -> rig_core::effect::Key<rig_core::effect::family::Rerank> {
+pub fn rerank_key() -> rig_core::effect::Key<rig_core::operation::RerankRequest> {
     rig_core::effect::Key::new_unchecked(HandlerKey::from(RERANK_KEY))
 }
 
@@ -2608,7 +2607,7 @@ pub async fn call_tools(
     tools: &[(String, ToolHandle)],
     concurrency: usize,
     hooks: &[Hook],
-    notes: Option<&rig_agent::handlers::Handle<rig_core::effect::family::Custom<Note>>>,
+    notes: Option<&rig_agent::handlers::Handle<Note>>,
 ) -> Result<Vec<ToolAnswer>, &'static str> {
     let dispatch = |call: PendingToolCall| async move {
         let call = match call {
@@ -2999,7 +2998,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
     let server = replay.tool_server_for(program);
     server.attach(&replay.handlers);
     // The context index, registered by the driver as the builder would.
-    let context: Option<rig_agent::handlers::Handle<rig_core::effect::family::Retrieve>> =
+    let context: Option<rig_agent::handlers::Handle<rig_core::effect::RetrieveQuery>> =
         program.dynamic_context.map(|_| {
             let key = replay.context_key();
             let replayer = replay

@@ -482,7 +482,7 @@ fn a_recorder_is_asked_to_keep_events_only_where_it_decides() {
 struct CheapKey(std::sync::atomic::AtomicUsize);
 
 impl Serve for CheapKey {
-    type Family = crate::effect::family::Dynamic;
+    type Family = crate::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -51,9 +51,8 @@ use futures::StreamExt;
 use rig_core::ProviderResponseError;
 use rig_core::catalog::{Catalog, ModelSpec, Transport};
 use rig_core::completion::{FinishReason, ToolAnnotations};
-use rig_core::effect::family::Dynamic;
 use rig_core::effect::{
-    Disposition, EffectId, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor,
+    Disposition, Dynamic, EffectId, EffectKind, EffectRecord, FamilyDescriptor, HandlerDescriptor,
     HandlerKey,
 };
 use rig_core::error::ErrorKind;

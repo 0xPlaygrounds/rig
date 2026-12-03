@@ -364,7 +364,7 @@ impl rig_agent::agent::AgentHook for LookupBeforeRun {
     ) -> rig_agent::agent::RunStartAction {
         let tool = ctx
             .bind(
-                &rig_core::effect::Key::<rig_core::effect::family::Tool>::new_unchecked(
+                &rig_core::effect::Key::<rig_core::effect::ToolCallRequest>::new_unchecked(
                     rig_core::effect::HandlerKey::from(LOOKUP_KEY),
                 ),
             )
@@ -893,7 +893,7 @@ impl rig_core::effect::CustomEffect for Note {
 pub struct NoteTaker;
 
 impl rig_core::serve::Serve for NoteTaker {
-    type Family = rig_core::effect::family::Custom<Note>;
+    type Family = Note;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
@@ -935,7 +935,7 @@ impl rig_core::serve::Serve for NoteTaker {
     }
 }
 
-fn note_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Note>> {
+fn note_key() -> rig_core::effect::Key<Note> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(NOTE_KEY))
 }
 
@@ -1062,7 +1062,7 @@ impl rig_agent::agent::AgentHook for EmbedPrompt {
         ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::RunStart<'_>,
     ) -> rig_agent::agent::RunStartAction {
-        let key: rig_core::effect::Key<rig_core::effect::family::Embed> =
+        let key: rig_core::effect::Key<rig_core::effect::EmbedInputs> =
             rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(EMBED_KEY));
         let host = ctx.bind(&key).expect("the host serves embeddings");
         let text = event.prompt.rag_text().expect("a text prompt");
@@ -1324,7 +1324,7 @@ impl rig_agent::agent::AgentHook for RerankDocs {
         ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::RunStart<'_>,
     ) -> rig_agent::agent::RunStartAction {
-        let key: rig_core::effect::Key<rig_core::effect::family::Rerank> =
+        let key: rig_core::effect::Key<rig_core::operation::RerankRequest> =
             rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(RERANK_KEY));
         let host = ctx.bind(&key).expect("the host serves reranking");
         let query = event.prompt.rag_text().expect("a text prompt");
@@ -1411,11 +1411,11 @@ impl rig_core::effect::CustomEffect for Hold {
     type Answer = NoteAck;
 }
 
-fn relay_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<RelayNote>> {
+fn relay_key() -> rig_core::effect::Key<RelayNote> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(RELAY_KEY))
 }
 
-fn never_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Hold>> {
+fn never_key() -> rig_core::effect::Key<Hold> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(NEVER_KEY))
 }
 
@@ -1533,7 +1533,7 @@ impl Lookup {
 }
 
 impl rig_core::serve::Serve for Lookup {
-    type Family = rig_core::effect::family::Tool;
+    type Family = rig_core::effect::ToolCallRequest;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
@@ -1589,7 +1589,7 @@ impl rig_core::serve::Serve for Lookup {
 pub struct Relay;
 
 impl rig_core::serve::Serve for Relay {
-    type Family = rig_core::effect::family::Custom<RelayNote>;
+    type Family = RelayNote;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
@@ -1641,7 +1641,7 @@ pub struct Never {
 }
 
 impl rig_core::serve::Serve for Never {
-    type Family = rig_core::effect::family::Custom<Hold>;
+    type Family = Hold;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
@@ -2064,7 +2064,7 @@ impl rig_core::effect::CustomEffect for Unserializable {
 /// Handler key used by the deliberately unserializable custom effect.
 pub const UNSERIALIZABLE_KEY: &str = "host/unserializable";
 
-fn unserializable_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Unserializable>> {
+fn unserializable_key() -> rig_core::effect::Key<Unserializable> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(UNSERIALIZABLE_KEY))
 }
 
@@ -2076,7 +2076,7 @@ pub struct NeverAsked {
 }
 
 impl rig_core::serve::Serve for NeverAsked {
-    type Family = rig_core::effect::family::Custom<Unserializable>;
+    type Family = Unserializable;
 
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {

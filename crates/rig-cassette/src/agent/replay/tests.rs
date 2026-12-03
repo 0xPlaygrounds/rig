@@ -91,7 +91,7 @@ async fn stored_float_calls_replay_with_their_native_items() {
 async fn kept_stream_replay_preserves_every_error_item_and_its_position() {
     struct Items(Vec<Result<Relayed, ErrorReport>>);
     impl Serve for Items {
-        type Family = rig_core::effect::family::Completion;
+        type Family = rig_core::completion::CompletionRequest;
         fn descriptor(&self) -> HandlerDescriptor {
             HandlerDescriptor {
                 key: "model".into(),
@@ -161,7 +161,7 @@ async fn kept_stream_replay_preserves_every_error_item_and_its_position() {
 async fn replayed_model_handle_retains_live_capabilities_and_model_identity() {
     struct Composing;
     impl Serve for Composing {
-        type Family = rig_core::effect::family::Completion;
+        type Family = rig_core::completion::CompletionRequest;
         fn descriptor(&self) -> HandlerDescriptor {
             HandlerDescriptor {
                 key: HandlerKey::from("model"),
@@ -226,7 +226,7 @@ async fn raw_tool_dispatch_records_and_replays_published_output() {
     }
     struct Publisher;
     impl Serve for Publisher {
-        type Family = rig_core::effect::family::Tool;
+        type Family = rig_core::effect::ToolCallRequest;
         fn descriptor(&self) -> HandlerDescriptor {
             HandlerDescriptor {
                 key: HandlerKey::from("tool:publish"),
@@ -324,7 +324,7 @@ impl Echo {
 }
 
 impl Serve for Echo {
-    type Family = rig_core::effect::family::Dynamic;
+    type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -362,7 +362,7 @@ struct Ordered {
 }
 
 impl Serve for Ordered {
-    type Family = rig_core::effect::family::Dynamic;
+    type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -421,7 +421,7 @@ impl Tool for Add {
 struct CutShort;
 
 impl Serve for CutShort {
-    type Family = rig_core::effect::family::Dynamic;
+    type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -449,7 +449,7 @@ impl Serve for CutShort {
 struct WrongFamilyAnswer;
 
 impl Serve for WrongFamilyAnswer {
-    type Family = rig_core::effect::family::Dynamic;
+    type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -849,7 +849,7 @@ async fn a_stream_recorded_verbatim_replays_its_own_events() {
 struct Held(FamilyDescriptor);
 
 impl Serve for Held {
-    type Family = rig_core::effect::family::Dynamic;
+    type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
@@ -1059,7 +1059,7 @@ async fn a_custom_effect_that_does_not_serialize_never_reaches_a_handler() {
     handlers.register("echo", echo).expect("a fresh key");
     let recorder = EffectLogRecorder::new();
     handlers.record_to(recorder.clone());
-    let key: rig_core::effect::Key<rig_core::effect::family::Custom<Unserializable>> =
+    let key: rig_core::effect::Key<Unserializable> =
         rig_core::effect::Key::new_unchecked(HandlerKey::from("echo"));
     let handle = handlers.bind(&key).expect("bound by family");
     let report = within(handle.dispatch(Unserializable))
@@ -1078,7 +1078,7 @@ async fn a_custom_effect_that_does_not_serialize_never_reaches_a_handler() {
 struct Nesting;
 
 impl Serve for Nesting {
-    type Family = rig_core::effect::family::Dynamic;
+    type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
