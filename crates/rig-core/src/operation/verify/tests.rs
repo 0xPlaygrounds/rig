@@ -65,7 +65,8 @@ async fn a_verification_reads_the_status_through_the_driver() {
 
     let body = r#"{"error":{"message":"bad key"}}"#;
     let http = SequencedHttpClient::new([
-        MockHttpResponse::success(""),
+        // A returned reply, not a transport error: an empty 204.
+        MockHttpResponse::ErrorResponse(StatusCode::NO_CONTENT, Default::default()),
         MockHttpResponse::success(r#"{"data":[]}"#),
         MockHttpResponse::ErrorResponse(StatusCode::UNAUTHORIZED, body.into()),
         MockHttpResponse::error(StatusCode::FORBIDDEN, body),
@@ -76,7 +77,7 @@ async fn a_verification_reads_the_status_through_the_driver() {
         http.clone(),
     );
 
-    model.verify().await.expect("an empty 2xx verifies");
+    model.verify().await.expect("an empty 204 verifies");
     model.verify().await.expect("a 2xx with a body verifies");
     for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
         let error = model.verify().await.expect_err("refused");
