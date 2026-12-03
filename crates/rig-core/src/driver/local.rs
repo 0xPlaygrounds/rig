@@ -117,15 +117,13 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
     fn decoder(
         &self,
     ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
-        Steps
+        self.clone()
     }
 }
 
-/// The decoder of a [`Local`] wire: every step is written as it is.
-#[derive(Debug, Default)]
-pub struct Steps;
-
-impl<Op: Operation<Emit = Free>> Decoder<Op, Step<Op>> for Steps {
+/// A [`Local`] wire decodes its own replies: every step is written as it
+/// is.
+impl<Op: Operation<Emit = Free>> Decoder<Op, Step<Op>> for Local<Op> {
     type Event = Step<Op>;
     type Document = crate::wire::document::Unreassembled;
 

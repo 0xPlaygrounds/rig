@@ -3,7 +3,7 @@ use crate::error::ProviderError;
 use crate::json_utils::Lenient;
 use crate::{
     model::{ModelInfo, ModelList, listing},
-    operation::{ModelListing, Verify, VerifyDecoder},
+    operation::{ModelListing, Verify},
     providers::internal::{wire::classify_marker_keyed_frame, with_query_pairs},
     wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire},
 };
@@ -189,6 +189,6 @@ impl Wire for VerifyKey {
         &self,
     ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
     {
-        VerifyDecoder
+        Verify
     }
 }

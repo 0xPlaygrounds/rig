@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use super::wire::AnthropicConfig;
 use crate::error::EncodeError;
 use crate::model::{ModelInfo, ModelList};
-pub use crate::operation::VerifyDecoder;
 use crate::operation::{ModelListing, Verify as VerifyOp};
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
@@ -119,7 +118,7 @@ impl From<ModelEntry> for ModelInfo {
 }
 
 /// The credential-check wire: `GET /v1/models`, status only, decoded by
-/// the shared [`VerifyDecoder`].
+/// the [`Verify`](VerifyOp) operation itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Verify {
     /// The provider this wire speaks to.
@@ -146,6 +145,6 @@ impl Wire for Verify {
         &self,
     ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
     {
-        VerifyDecoder
+        VerifyOp
     }
 }

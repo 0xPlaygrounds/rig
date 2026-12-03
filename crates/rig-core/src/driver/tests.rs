@@ -27,8 +27,8 @@ use crate::wire::{Body, Decoder, Descriptor, Encoded, Mode, Out, Wire, WireEvent
 pub(crate) async fn call<W, H>(
     wire: &W,
     http: &H,
-    request: crate::wire::Request<W>,
-) -> Result<crate::wire::Response<W>, ProviderError>
+    request: <W::Op as crate::wire::Operation>::Request,
+) -> Result<<W::Op as crate::wire::Operation>::Response, ProviderError>
 where
     W: Wire,
     H: Transport<W>,
@@ -40,7 +40,7 @@ where
 pub(crate) fn stream<W, H>(
     wire: &W,
     http: &H,
-    request: crate::wire::Request<W>,
+    request: <W::Op as crate::wire::Operation>::Request,
 ) -> Result<Streamed<W::Op>, ProviderError>
 where
     W: Wire,

@@ -804,7 +804,11 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// The request to send. Pure: it may read `self`, `request` and `mode`,
     /// and nothing else. A request that cannot be built is an
     /// [`EncodeError`], which always reports as a request failure.
-    fn encode(&self, request: Request<Self>, mode: Mode) -> Result<Self::Payload, EncodeError>;
+    fn encode(
+        &self,
+        request: <Self::Op as Operation>::Request,
+        mode: Mode,
+    ) -> Result<Self::Payload, EncodeError>;
 
     /// A fresh decoder for one reply. It owns what it needs, so the reply
     /// can outlive the wire.
@@ -842,10 +846,10 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
 /// frames end before the provider ended the reply.
 pub fn decode_reply<W: Wire>(
     wire: &W,
-    request: &Request<W>,
+    request: &<W::Op as Operation>::Request,
     mode: Mode,
     frames: impl IntoIterator<Item = W::Frame>,
-) -> Result<Response<W>, ProviderError> {
+) -> Result<<W::Op as Operation>::Response, ProviderError> {
     crate::driver::decode_reply(wire, request, mode, frames, serde_json::Value::Null)
 }
 
@@ -914,11 +918,6 @@ impl<Op: Operation<Emit = Free>, Event> Decoder<Op> for DocumentDecoder<Op, Even
         Ok(())
     }
 }
-
-/// A wire's request type.
-pub type Request<W> = <<W as Wire>::Op as Operation>::Request;
-/// A wire's response type.
-pub type Response<W> = <<W as Wire>::Op as Operation>::Response;
 
 #[cfg(test)]
 mod tests;

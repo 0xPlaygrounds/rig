@@ -1477,8 +1477,6 @@ impl Verify {
     }
 }
 
-pub use crate::operation::VerifyDecoder;
-
 impl Wire for Verify {
     type Op = VerifyOp;
     type Payload = crate::wire::Encoded;
@@ -1502,7 +1500,7 @@ impl Wire for Verify {
     fn decoder(
         &self,
     ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
-        VerifyDecoder
+        VerifyOp
     }
 }
 

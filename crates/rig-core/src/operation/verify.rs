@@ -1,11 +1,11 @@
 //! Status-based credential verification.
 //!
 //! ```
-//! use rig_core::operation::{Verify, VerifyDecoder};
+//! use rig_core::operation::Verify;
 //! use rig_core::wire::Decoder;
 //!
 //! fn decodes<D: Decoder<Verify>>(_: D) {}
-//! decodes(VerifyDecoder);
+//! decodes(Verify);
 //! ```
 
 use super::Whole;
@@ -14,7 +14,7 @@ use crate::error::ProviderError;
 use crate::wire::{Call, Decoder, Free, Operation, Out, Wire, WireEvent, WireFrame};
 
 /// Checks credentials using response status. HTTP 401/403 indicate invalid
-/// authentication; status-only decoders do not interpret the response body.
+/// authentication. It is its own decoder, which reads status alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verify;
 
@@ -33,10 +33,7 @@ impl Operation for Verify {
 
 /// Accepts any body, including an empty one, after driver status validation.
 /// Endpoints requiring body validation must use another decoder.
-#[derive(Debug, Default)]
-pub struct VerifyDecoder;
-
-impl Decoder<Verify> for VerifyDecoder {
+impl Decoder<Verify> for Verify {
     type Event = ();
     type Document = crate::wire::document::Unreassembled;
 

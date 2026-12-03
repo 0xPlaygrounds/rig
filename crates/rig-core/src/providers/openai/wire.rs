@@ -36,7 +36,7 @@ pub use modality::{
     AcceptedWidths, DimensionsField, EmbeddingQuirks, Embeddings, EmbeddingsDecoder, ImageBody,
     ImageDatum, Images, ImagesDecoder, ImagesEvent, ImagesReply, ModelEntry, ModelWidth, Models,
     ModelsDecoder, ModelsReply, Rerank, RerankQuirks, RerankReply, RerankResultEntry, RerankUsage,
-    Speech, SpeechBody, SpeechDecoder, TranscriptionBody, Transcriptions, Verify, VerifyDecoder,
+    Speech, SpeechBody, SpeechDecoder, TranscriptionBody, Transcriptions, Verify,
 };
 pub use route::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, OpenAiWire, Route};
 

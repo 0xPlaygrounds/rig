@@ -28,7 +28,7 @@ pub use modality::{
     AudioGeneration, Embedding, ImageEmbedding, ImageGeneration, Rerank, RerankRequest,
     Transcription,
 };
-pub use verify::{Verify, VerifyDecoder};
+pub use verify::Verify;
 
 /// The fold of an operation whose reply is one whole answer: it has no
 /// events, and the provider's end is the response. The stamp writes what

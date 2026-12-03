@@ -27,8 +27,7 @@ use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::document::Reassemble;
 use crate::wire::{
-    Call, Capabilities, Decoder, Descriptor, Mode, Operation, Out, Request, Response, Shared, Wire,
-    WireEvent,
+    Call, Capabilities, Decoder, Descriptor, Mode, Operation, Out, Shared, Wire, WireEvent,
 };
 
 mod dyn_model;
@@ -356,8 +355,10 @@ where
     /// [`CompletionRequest`](crate::completion::CompletionRequest).
     pub fn call(
         &self,
-        request: impl Into<Request<W>>,
-    ) -> impl Future<Output = Result<Response<W>, ProviderError>> + WasmCompatSend + 'static {
+        request: impl Into<<W::Op as Operation>::Request>,
+    ) -> impl Future<Output = Result<<W::Op as Operation>::Response, ProviderError>>
+    + WasmCompatSend
+    + 'static {
         self.finished(request.into(), http::Extensions::new())
     }
 
@@ -365,9 +366,11 @@ where
     /// caller's instrumented context.
     pub(crate) fn finished(
         &self,
-        request: Request<W>,
+        request: <W::Op as Operation>::Request,
         extensions: http::Extensions,
-    ) -> impl Future<Output = Result<Response<W>, ProviderError>> + WasmCompatSend + 'static {
+    ) -> impl Future<Output = Result<<W::Op as Operation>::Response, ProviderError>>
+    + WasmCompatSend
+    + 'static {
         let model = self.clone();
         async move {
             let (reading, shared, span, provider) = model.open(request, Mode::Unary, extensions)?;
@@ -381,7 +384,10 @@ where
     /// Open a streamed reply. Encoding errors return here; every later
     /// failure arrives in-band, as the stream's last item. Nothing is sent
     /// until the stream is first polled.
-    pub fn stream(&self, request: impl Into<Request<W>>) -> Result<Streamed<W::Op>, ProviderError> {
+    pub fn stream(
+        &self,
+        request: impl Into<<W::Op as Operation>::Request>,
+    ) -> Result<Streamed<W::Op>, ProviderError> {
         self.opened(request.into(), http::Extensions::new())
     }
 
@@ -389,7 +395,7 @@ where
     /// sends.
     pub(crate) fn opened(
         &self,
-        request: Request<W>,
+        request: <W::Op as Operation>::Request,
         extensions: http::Extensions,
     ) -> Result<Streamed<W::Op>, ProviderError> {
         let (reading, shared, span, provider) = self.open(request, Mode::Streaming, extensions)?;
@@ -400,8 +406,8 @@ where
     /// reply that failed, for an operation whose errors name their route.
     pub(crate) async fn call_routed(
         &self,
-        request: Request<W>,
-    ) -> Result<Response<W>, (ProviderError, String)> {
+        request: <W::Op as Operation>::Request,
+    ) -> Result<<W::Op as Operation>::Response, (ProviderError, String)> {
         let (reading, shared, span, provider) = self
             .open(request, Mode::Unary, http::Extensions::new())
             .map_err(|error| (error, String::new()))?;
@@ -410,7 +416,10 @@ where
 
     /// `request` prepared and encoded as [`Self::call`] would, with nothing
     /// sent.
-    pub(crate) fn dry_run(&self, request: Request<W>) -> Result<(), ProviderError> {
+    pub(crate) fn dry_run(
+        &self,
+        request: <W::Op as Operation>::Request,
+    ) -> Result<(), ProviderError> {
         let describe = Descriptor {
             prepared: Some(&self.prepared),
             ..self.wire.describe()
@@ -428,7 +437,7 @@ where
     #[allow(clippy::type_complexity)]
     fn open(
         &self,
-        request: Request<W>,
+        request: <W::Op as Operation>::Request,
         mode: Mode,
         extensions: http::Extensions,
     ) -> Result<
@@ -838,11 +847,11 @@ pub(crate) fn settle<Op: Operation>(
 /// reassembler's stands), for tests that state what the transport read.
 pub(crate) fn decode_reply<W: Wire>(
     wire: &W,
-    request: &Request<W>,
+    request: &<W::Op as Operation>::Request,
     mode: Mode,
     frames: impl IntoIterator<Item = W::Frame>,
     raw: serde_json::Value,
-) -> Result<Response<W>, ProviderError> {
+) -> Result<<W::Op as Operation>::Response, ProviderError> {
     let describe = wire.describe();
     let fold = <W::Op as Operation>::fold(request, &mut Call::new(&describe, mode));
     let mut shared = Shared::new(fold);
