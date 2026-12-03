@@ -21,7 +21,7 @@ struct Kept(Vec<EffectRecord>);
 
 fn keep(mut recorded: MessageReader<EffectRecorded>, mut kept: ResMut<Kept>) {
     kept.0
-        .extend(recorded.read().map(|EffectRecorded(record)| record.clone()));
+        .extend(recorded.read().map(EffectRecorded::record).cloned());
 }
 
 /// The arguments of the test's tools, which take none.

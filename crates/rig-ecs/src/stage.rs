@@ -596,15 +596,21 @@ pub fn despawn_open_children<M: Component>(
 /// A record holds what its effect really carried, such as tool output and
 /// the request as sent, after every editor added with
 /// [`AppSealExt::edit_records`] ran on it. A reader in any schedule, with no
-/// ordering, reads it sealed.
+/// ordering, reads it sealed: only [`EffectRecorded::publish`] makes one,
+/// and no reader can change it.
 #[derive(Message, Clone, Debug)]
-pub struct EffectRecorded(pub EffectRecord);
+pub struct EffectRecorded(EffectRecord);
 
 impl EffectRecorded {
     /// Writes `record`, such as one a remote worker holds, through the
     /// app's editors, as the kernel writes its own.
     pub fn publish(world: &mut World, record: EffectRecord) {
         publish(&mut world.into(), record);
+    }
+
+    /// The record, sealed.
+    pub fn record(&self) -> &EffectRecord {
+        &self.0
     }
 }
 

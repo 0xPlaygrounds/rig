@@ -127,7 +127,8 @@ fn rm_runs_as_trash_the_guard_judges_it_and_the_conversation_keeps_the_models_ca
         .resource::<Collected<EffectRecorded>>()
         .0
         .iter()
-        .filter_map(|EffectRecorded(record)| match &record.kind {
+        .map(EffectRecorded::record)
+        .filter_map(|record| match &record.kind {
             EffectKind::ToolCall { args, .. } => Some(args.as_str()),
             _ => None,
         })

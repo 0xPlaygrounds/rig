@@ -178,7 +178,7 @@ fn app() -> App {
             |mut records: MessageReader<EffectRecorded>,
              mut notices: MessageReader<Notice>,
              mut written: ResMut<Written>| {
-                let records = records.read().map(|recorded| recorded.0.clone());
+                let records = records.read().map(|recorded| recorded.record().clone());
                 written.records.extend(records);
                 let notices = notices.read().map(|notice| notice.text.clone());
                 written.notices.extend(notices);

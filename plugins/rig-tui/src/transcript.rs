@@ -470,7 +470,7 @@ pub(crate) fn note_effects(
     for PastEffects(settled) in past.read() {
         facts.take_past(Arc::clone(settled));
     }
-    for EffectRecorded(record) in recorded.read() {
+    for record in recorded.read().map(EffectRecorded::record) {
         facts.note(record);
     }
 }

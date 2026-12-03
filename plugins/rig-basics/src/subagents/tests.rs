@@ -776,15 +776,14 @@ fn a_plugin_shapes_a_tasks_subagent_through_the_stages_and_the_record_shows_it()
     let records = world.resource::<Messages<EffectRecorded>>();
     let spawn = records
         .iter_current_update_messages()
-        .find_map(
-            |EffectRecorded(record)| match (&record.kind, &record.outcome) {
-                (
-                    rig_core::effect::EffectKind::Custom { kind, payload },
-                    Ok(rig_core::effect::Answered::Custom { payload: answer }),
-                ) if &**kind == SUBAGENT => Some((payload.clone(), answer.clone(), record.parent)),
-                _ => None,
-            },
-        );
+        .map(EffectRecorded::record)
+        .find_map(|record| match (&record.kind, &record.outcome) {
+            (
+                rig_core::effect::EffectKind::Custom { kind, payload },
+                Ok(rig_core::effect::Answered::Custom { payload: answer }),
+            ) if &**kind == SUBAGENT => Some((payload.clone(), answer.clone(), record.parent)),
+            _ => None,
+        });
     let (request, answer, parent) = spawn.unwrap_or_default();
     assert_eq!(request.get("tools"), Some(&json!(["look"])));
     assert_eq!(

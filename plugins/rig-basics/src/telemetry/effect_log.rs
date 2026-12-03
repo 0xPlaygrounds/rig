@@ -178,7 +178,7 @@ fn write_effects(
     mut failed: Local<bool>,
     mut notices: MessageWriter<Notice>,
 ) {
-    let mut records: Vec<&EffectRecord> = recorded.read().map(|recorded| &recorded.0).collect();
+    let mut records: Vec<&EffectRecord> = recorded.read().map(EffectRecorded::record).collect();
     if records.is_empty() {
         return;
     }
