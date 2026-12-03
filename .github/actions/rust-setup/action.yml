@@ -58,6 +58,10 @@ runs:
         target: ${{ inputs.target }}
         cache: "false"
 
+    - name: Probe - dependencies at opt-level 1
+      shell: bash
+      run: printf '[profile.dev.package."*"]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+
     - name: Install nextest
       if: inputs.nextest == 'true'
       uses: taiki-e/install-action@v2
