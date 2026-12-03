@@ -157,22 +157,22 @@ fn map_wire_reaches_system_instructions_as_messages_on_the_responses_route_only(
     );
 }
 
-/// The document `frames` rebuild through `wire`'s decoder on `reassembler`.
+/// The document `frames` rebuild through `wire`'s decoder and its document.
 fn rebuilt<W: Wire<Frame = WireFrame>>(
     wire: &W,
-    reassembler: W::Reassembler,
     frames: &[serde_json::Value],
 ) -> serde_json::Value {
-    crate::wire::document::rebuild(
-        &wire.decoder(),
-        reassembler,
-        frames
-            .iter()
-            .map(|frame| WireFrame::Text(frame.to_string())),
-    )
+    let decoder = wire.decoder();
+    crate::wire::document::rebuild(&decoder, decoder.document(), texts(frames))
 }
 
-/// Each route rebuilds a streamed reply with its own wire's reassembler,
+fn texts(frames: &[serde_json::Value]) -> impl Iterator<Item = WireFrame> + '_ {
+    frames
+        .iter()
+        .map(|frame| WireFrame::Text(frame.to_string()))
+}
+
+/// Each route rebuilds a streamed reply with its own decoder's document,
 /// and a default one is the chat route's, as the default route is.
 #[test]
 fn each_route_rebuilds_its_own_document() {
@@ -191,16 +191,10 @@ fn each_route_rebuilds_its_own_document() {
     for (provider, frame) in [(chat(), &chunk), (responses(), &completed)] {
         let wire = OpenAiWire::new(provider, "model");
         let own = match &wire {
-            OpenAiWire::Chat(chat) => {
-                rebuilt(chat, chat.reassembler(), std::slice::from_ref(frame))
-            }
-            OpenAiWire::Responses(responses) => rebuilt(
-                responses,
-                responses.reassembler(),
-                std::slice::from_ref(frame),
-            ),
+            OpenAiWire::Chat(chat) => rebuilt(chat, std::slice::from_ref(frame)),
+            OpenAiWire::Responses(responses) => rebuilt(responses, std::slice::from_ref(frame)),
         };
-        let routed = rebuilt(&wire, wire.reassembler(), std::slice::from_ref(frame));
+        let routed = rebuilt(&wire, std::slice::from_ref(frame));
         assert!(!routed.is_null(), "{routed}");
         assert_eq!(routed, own);
     }
@@ -209,13 +203,14 @@ fn each_route_rebuilds_its_own_document() {
         OpenAiReassembler::Chat(_)
     ));
     let chat = chat().chat("model");
+    let decoder = OpenAiDecoder::Chat(ChatDecoder::new(chat.provider.dialect.quirks));
     assert_eq!(
-        rebuilt(
-            &OpenAiWire::Chat(chat.clone()),
+        crate::wire::document::rebuild(
+            &decoder,
             OpenAiReassembler::default(),
-            std::slice::from_ref(&chunk)
+            texts(std::slice::from_ref(&chunk))
         ),
-        rebuilt(&chat, <Chat as Wire>::Reassembler::default(), &[chunk]),
+        rebuilt(&chat, &[chunk]),
     );
 }
 

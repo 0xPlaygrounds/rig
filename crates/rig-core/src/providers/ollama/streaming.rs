@@ -96,6 +96,7 @@ fn partial_suffix(text: &str, tag: &str) -> usize {
 
 impl Decoder<Completion> for ChatDecoder {
     type Event = ChatRecord;
+    type Document = document::ChatResponse;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatRecord> {
         wire::classify_marker_keyed_frame(&frame.as_str(), RECORD_KEYS)

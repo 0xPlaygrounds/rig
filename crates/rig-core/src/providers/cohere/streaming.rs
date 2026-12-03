@@ -490,6 +490,7 @@ fn usage_of(usage: Option<&Value>) -> Result<Usage, ProviderError> {
 
 impl Decoder<Completion> for ChatDecoder {
     type Event = ChatEvent;
+    type Document = document::ChatResponse;
 
     /// A stream event by its `type`; a frame without one is the whole
     /// reply, recognized by its `message`.

@@ -197,8 +197,6 @@ impl Wire for OpenAiWire {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = OpenAiEvent;
-    type Reassembler = OpenAiReassembler;
 
     fn describe(&self) -> Descriptor<'_> {
         on_route!(self, wire => wire.describe())
@@ -210,19 +208,10 @@ impl Wire for OpenAiWire {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
         match self {
             Self::Chat(wire) => OpenAiDecoder::Chat(ChatDecoder::new(wire.provider.dialect.quirks)),
             Self::Responses(_) => OpenAiDecoder::Responses(ResponsesDecoder::new()),
-        }
-    }
-
-    fn reassembler(&self) -> Self::Reassembler {
-        match self {
-            Self::Chat(wire) => OpenAiReassembler::Chat(wire.reassembler()),
-            Self::Responses(wire) => OpenAiReassembler::Responses(wire.reassembler()),
         }
     }
 }
@@ -230,9 +219,9 @@ impl Wire for OpenAiWire {
 /// The chosen route's reassembler.
 pub enum OpenAiReassembler {
     /// The chat-completions reply document.
-    Chat(<Chat as Wire>::Reassembler),
+    Chat(super::chat::document::ChatCompletion),
     /// The Responses reply document.
-    Responses(<Responses as Wire>::Reassembler),
+    Responses(crate::providers::openai::responses_api::streaming::document::Response),
 }
 
 /// The chat route's, as [`OpenAiWire`]'s default route is.
@@ -277,6 +266,14 @@ pub enum OpenAiDecoder {
 
 impl Decoder<Completion> for OpenAiDecoder {
     type Event = OpenAiEvent;
+    type Document = OpenAiReassembler;
+
+    fn document(&self) -> OpenAiReassembler {
+        match self {
+            Self::Chat(_) => OpenAiReassembler::Chat(Default::default()),
+            Self::Responses(_) => OpenAiReassembler::Responses(Default::default()),
+        }
+    }
 
     fn classify(&self, frame: WireFrame) -> WireEvent<OpenAiEvent> {
         match self {

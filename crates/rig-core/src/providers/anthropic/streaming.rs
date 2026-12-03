@@ -655,6 +655,7 @@ impl MessagesDecoder {
 
 impl Decoder<Completion> for MessagesDecoder {
     type Event = MessagesEvent;
+    type Document = document::Message;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<MessagesEvent> {
         let data = frame.as_str();

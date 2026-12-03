@@ -119,8 +119,6 @@ impl Wire for Models {
     type Op = ModelListing;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = String;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -136,9 +134,8 @@ impl Wire for Models {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
         models_decoder()
     }
 }
@@ -175,8 +172,6 @@ impl Wire for VerifyKey {
     type Op = Verify;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = ();
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -192,9 +187,8 @@ impl Wire for VerifyKey {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
         VerifyDecoder
     }
 }

@@ -260,8 +260,6 @@ impl Wire for Images {
     type Op = ImageGeneration;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Value;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME).model(self.model.as_str())
@@ -279,10 +277,9 @@ impl Wire for Images {
     /// are response errors.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
-        DocumentDecoder::<Self::Op, Self::Event>::new(super::completion::classify_reply, |reply| {
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
+        DocumentDecoder::<Self::Op, Value>::new(super::completion::classify_reply, |reply| {
             image_of(&reply)
         })
     }

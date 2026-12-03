@@ -116,8 +116,6 @@ impl Wire for Responses {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = super::streaming::ResponsesEvent;
-    type Reassembler = super::streaming::document::Response;
 
     /// The xAI contract does not compose native structured output with tools.
     fn describe(&self) -> Descriptor<'_> {
@@ -179,9 +177,8 @@ impl Wire for Responses {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
         ResponsesDecoder::new()
     }
 }

@@ -150,8 +150,6 @@ impl crate::wire::Wire for Interactions {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = streaming::InteractionsEvent;
-    type Reassembler = streaming::document::Interaction;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -195,9 +193,8 @@ impl crate::wire::Wire for Interactions {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
         streaming::InteractionsDecoder::default()
     }
 }
@@ -344,8 +341,6 @@ impl crate::wire::Wire for InteractionResume {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = streaming::InteractionsEvent;
-    type Reassembler = streaming::document::Interaction;
 
     /// The interaction names its own model; this wire addresses no model id.
     /// The decoder reports the model the interaction names, which the turn's
@@ -422,9 +417,8 @@ impl crate::wire::Wire for InteractionResume {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
         streaming::InteractionsDecoder::resuming(self.interaction_id.as_str())
     }
 }

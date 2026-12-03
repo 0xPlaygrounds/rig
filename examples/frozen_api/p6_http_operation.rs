@@ -69,9 +69,7 @@ impl Wire for Jev {
     type Op = Evaluation;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = (EvalResponse, serde_json::Value);
     // One JSON document in, the reply's end out, the document kept as `raw`.
-    type Reassembler = rig::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("typesafeai")
@@ -92,9 +90,8 @@ impl Wire for Jev {
 
     fn decoder(
         &self,
-    ) -> impl rig::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + rig::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl rig::wire::Decoder<Self::Op, Self::Frame> + rig::wasm_compat::WasmCompatSend + 'static
+    {
         Json
     }
 }

@@ -79,13 +79,7 @@ fn events_after_each(model: &str, records: &[Value]) -> Vec<Vec<StreamEvent>> {
     let mut seen = Vec::new();
     let mut taken = Vec::new();
     for frame in frames(records) {
-        crate::driver::step(
-            &mut decoder,
-            None::<&mut crate::wire::document::Unreassembled>,
-            &mut shared,
-            frame,
-        )
-        .expect("the record decodes");
+        crate::driver::step(&mut decoder, None, &mut shared, frame).expect("the record decodes");
         while let Some(item) = shared.take() {
             if let Ok(Item::Event(event)) = item {
                 taken.push(event);

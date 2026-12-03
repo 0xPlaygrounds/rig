@@ -452,8 +452,6 @@ impl Wire for CachedContents {
     type Op = ContextCache;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = CachedContentReply;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -495,9 +493,7 @@ impl Wire for CachedContents {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
         CachedContentsDecoder
     }
 }
@@ -507,6 +503,7 @@ pub struct CachedContentsDecoder;
 
 impl Decoder<ContextCache> for CachedContentsDecoder {
     type Event = CachedContentReply;
+    type Document = crate::wire::document::Unreassembled;
 
     /// Classify a page, empty acknowledgement, or resource.
     /// Malformed bodies remain decoding failures.

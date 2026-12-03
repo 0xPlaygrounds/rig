@@ -555,6 +555,7 @@ fn call_fields(
 /// completion, so the decoder has nothing to add at the end of the reply.
 impl Decoder<Completion> for InteractionsDecoder {
     type Event = InteractionsEvent;
+    type Document = document::Interaction;
 
     /// Classify a frame by its `event_type` tag, or as a whole resource by
     /// its marker keys when it carries no tag. A tagged frame never passes

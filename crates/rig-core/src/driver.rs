@@ -501,7 +501,8 @@ fn read<W: Wire>(
             }
         };
         record_request_id(&span, request_id.as_deref());
-        let mut reassembler = document.is_none().then(|| wire.reassembler());
+        let mut decoder = wire.decoder();
+        let mut reassembler = document.is_none().then(|| decoder.document());
         {
             let mut state = lock(reply);
             state.request_id.clone_from(&request_id);
@@ -516,7 +517,6 @@ fn read<W: Wire>(
                 .with_response_headers(headers.clone()),
             Mode::Streaming => error,
         };
-        let mut decoder = wire.decoder();
         loop {
             let next = match idle_within(idle, last_frame, frames.next()).await {
                 Ok(next) => {
@@ -618,18 +618,17 @@ pub(crate) fn triage<E>(event: WireEvent<E>) -> Result<Item<E>, ProviderError> {
 }
 
 /// Classify one frame and decode it into `reply`, handing a known event to
-/// `reassembler` first. Whether the step ended the reply is the reply's own
-/// state ([`Shared::ended`]), read after an error is ruled out.
-pub(crate) fn step<Op, F, D, R>(
+/// the reply's document first. Whether the step ended the reply is the
+/// reply's own state ([`Shared::ended`]), read after an error is ruled out.
+pub(crate) fn step<Op, F, D>(
     decoder: &mut D,
-    reassembler: Option<&mut R>,
+    reassembler: Option<&mut D::Document>,
     reply: &mut Shared<Op>,
     frame: F,
 ) -> Result<(), ProviderError>
 where
     Op: Operation,
     D: Decoder<Op, F>,
-    R: Reassemble<D::Event>,
 {
     match triage(decoder.classify(frame))? {
         Item::Event(event) => {
@@ -662,16 +661,15 @@ where
 /// Feed frames already in hand through `reassembler` and `decoder` into
 /// `reply`, as [`read`] does: the reply ends at the provider's end, or the
 /// decoder decides at EOF, and what the reassembler rebuilt is recorded.
-pub(crate) fn feed<Op, F, D, R>(
+pub(crate) fn feed<Op, F, D>(
     decoder: &mut D,
-    mut reassembler: Option<R>,
+    mut reassembler: Option<D::Document>,
     reply: &mut Shared<Op>,
     frames: impl IntoIterator<Item = F>,
 ) -> Result<(), ProviderError>
 where
     Op: Operation,
     D: Decoder<Op, F>,
-    R: Reassemble<D::Event>,
 {
     let feed_frames = || {
         for frame in frames {
@@ -746,12 +744,9 @@ pub(crate) fn decode_reply<W: Wire>(
     let describe = wire.describe();
     let fold = <W::Op as Operation>::fold(request, &mut Call::new(&describe, mode));
     let mut shared = Shared::new(fold);
-    let fed = feed(
-        &mut wire.decoder(),
-        Some(wire.reassembler()),
-        &mut shared,
-        frames,
-    );
+    let mut decoder = wire.decoder();
+    let document = decoder.document();
+    let fed = feed(&mut decoder, Some(document), &mut shared, frames);
     let reply = crate::wire::Reply {
         provider: describe.name.to_owned(),
         raw,
@@ -775,12 +770,9 @@ where
 
     let provider = wire.describe().name.to_owned();
     let mut shared = Shared::new(crate::operation::ReplyFold::relayed(provider.clone()));
-    let fed = feed(
-        &mut wire.decoder(),
-        Some(wire.reassembler()),
-        &mut shared,
-        frames,
-    );
+    let mut decoder = wire.decoder();
+    let document = decoder.document();
+    let fed = feed(&mut decoder, Some(document), &mut shared, frames);
     let decoded = settle(
         shared,
         fed,
@@ -878,11 +870,7 @@ macro_rules! feed_frames {
             $provider,
             |reply| {
                 let mut decoder = $decoder;
-                reply.feed(
-                    &mut decoder,
-                    None::<$crate::wire::document::Unreassembled>,
-                    $frames,
-                )
+                reply.feed(&mut decoder, None, $frames)
             },
         )
     };
@@ -908,10 +896,10 @@ impl<Op: Operation> Shared<Op> {
     }
 
     /// Feed frames through `reassembler` and `decoder`, as the driver does.
-    pub(crate) fn feed<F, D: Decoder<Op, F>, R: Reassemble<D::Event>>(
+    pub(crate) fn feed<F, D: Decoder<Op, F>>(
         &mut self,
         decoder: &mut D,
-        reassembler: Option<R>,
+        reassembler: Option<D::Document>,
         frames: impl IntoIterator<Item = F>,
     ) -> Result<(), ProviderError> {
         feed(decoder, reassembler, self, frames)

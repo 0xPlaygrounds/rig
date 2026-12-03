@@ -266,10 +266,9 @@ fn websocket_frame_to_text_maps_control_frames() {
 /// terminal that states no output takes the items the turn finished.
 #[test]
 fn a_turn_records_the_response_its_events_rebuild() {
-    let wire = test_wire("wss://api.openai.com/v1");
     let mut reply = Shared::new(ReplyFold::relayed("openai"));
     let mut decoder = ResponsesDecoder::new();
-    let mut document = wire.reassembler();
+    let mut document = document::Response::default();
     let item = json!({
         "type": "message",
         "id": "msg_1",

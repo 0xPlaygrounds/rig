@@ -704,8 +704,6 @@ impl Wire for Messages {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = super::streaming::MessagesEvent;
-    type Reassembler = super::streaming::document::Message;
 
     /// Constrained output decoding does not suppress strict tool calls. A
     /// dialect that reads no output format leaves the output to the agent's
@@ -749,9 +747,8 @@ impl Wire for Messages {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
         MessagesDecoder::new(self.provider.dialect.quirks)
     }
 }

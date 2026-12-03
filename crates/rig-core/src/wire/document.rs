@@ -1,12 +1,12 @@
-//! The reply document a reply's events rebuild. Every [`Wire`](super::Wire)
-//! names one [`Reassemble`] type. The driver hands it each event its decoder
-//! classifies as known, of a reply whose transport reported no whole
-//! document, before the decoder decodes the event, and records what it
-//! finishes with as the reply's `raw`. A
-//! completion decoder cannot write `raw` itself, so a streamed reply's
-//! `raw` has one owner per wire. A wire names a reassembler only for an
-//! operation it [`Serves`], and [`Unreassembled`], which records nothing,
-//! serves no completion.
+//! The reply document a reply's events rebuild. Every
+//! [`Decoder`](super::Decoder) names one [`Reassemble`] type as its
+//! document. The driver hands it each event the decoder classifies as
+//! known, of a reply whose transport reported no whole document, before the
+//! decoder decodes the event, and records what it finishes with as the
+//! reply's `raw`. A completion decoder cannot write `raw` itself, so a
+//! streamed reply's `raw` has one owner per decoder. A decoder names a
+//! document only for an operation it [`Serves`], and [`Unreassembled`],
+//! which records nothing, serves no completion.
 //!
 //! ```
 //! use rig_core::wire::document::{Reassemble, Unreassembled};
@@ -64,7 +64,7 @@ pub(crate) fn slot<'a, T: Default>(
     slot
 }
 
-/// The reassembler of a wire whose decoders record `raw` themselves, which
+/// The document of a decoder that records `raw` itself, which
 /// only an operation with [`Free`] events can: it records
 /// nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -78,19 +78,43 @@ impl<Event> Reassemble<Event> for Unreassembled {
     }
 }
 
-/// The operations whose wires may name a reassembler: a wire's
-/// [`Reassembler`](super::Wire::Reassembler) must serve its operation.
+/// The operations a document serves: a decoder's
+/// [`Document`](super::Decoder::Document) must serve its operation.
 ///
 /// [`Unreassembled`] serves only an operation whose decoders record `raw`
-/// themselves ([`Free`] events), so a completion wire cannot name it and
-/// must name a reassembler that rebuilds its document:
+/// themselves ([`Free`] events), so a completion decoder cannot name it and
+/// must name a document that rebuilds the reply:
 ///
 /// ```compile_fail,E0271
 /// use rig_core::operation::Completion;
 /// use rig_core::wire::document::{Serves, Unreassembled};
 ///
-/// fn completion_reassembler<R: Serves<Completion>>() {}
-/// completion_reassembler::<Unreassembled>();
+/// fn completion_document<R: Serves<Completion>>() {}
+/// completion_document::<Unreassembled>();
+/// ```
+///
+/// The same holds where a completion decoder declares its document:
+///
+/// ```compile_fail,E0271
+/// use rig_core::error::ProviderError;
+/// use rig_core::operation::Completion;
+/// use rig_core::wire::document::Unreassembled;
+/// use rig_core::wire::{Decoder, Out, WireEvent, WireFrame};
+///
+/// struct Unrebuilt;
+///
+/// impl Decoder<Completion> for Unrebuilt {
+///     type Event = ();
+///     type Document = Unreassembled;
+///
+///     fn classify(&self, _frame: WireFrame) -> WireEvent<()> {
+///         WireEvent::Known(())
+///     }
+///
+///     fn decode<'id>(&mut self, _: (), _out: Out<'id, Completion>) -> Result<(), ProviderError> {
+///         Ok(())
+///     }
+/// }
 /// ```
 pub trait Serves<Op: Operation> {}
 

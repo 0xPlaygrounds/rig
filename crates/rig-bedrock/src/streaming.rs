@@ -451,6 +451,7 @@ fn usage(usage: &Value) -> Usage {
 
 impl rig_core::wire::Decoder<Completion, ConverseFrame> for StreamState {
     type Event = ConverseFrame;
+    type Document = crate::streaming::document::ConverseOutput;
 
     fn classify(&self, frame: ConverseFrame) -> WireEvent<Self::Event> {
         WireEvent::Known(frame)

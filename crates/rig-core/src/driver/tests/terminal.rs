@@ -194,6 +194,7 @@ struct MoreAtEofDecoder(EchoDecoder);
 
 impl Decoder<Completion> for MoreAtEofDecoder {
     type Event = Frame;
+    type Document = EchoDocument;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Frame> {
         self.0.classify(frame)
@@ -216,8 +217,6 @@ impl Wire for MoreAtEof {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = Frame;
-    type Reassembler = EchoDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         self.0.describe()
@@ -229,9 +228,7 @@ impl Wire for MoreAtEof {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
         MoreAtEofDecoder(EchoDecoder)
     }
 }

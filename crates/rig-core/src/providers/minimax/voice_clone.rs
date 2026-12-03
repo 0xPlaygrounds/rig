@@ -255,10 +255,8 @@ impl VoiceClones {
 
 impl Wire for VoiceClones {
     type Op = VoiceCloning;
-    type Event = Vec<u8>;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -307,9 +305,7 @@ impl Wire for VoiceClones {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
         VoiceClonesDecoder
     }
 }
@@ -319,6 +315,7 @@ pub struct VoiceClonesDecoder;
 
 impl Decoder<VoiceCloning> for VoiceClonesDecoder {
     type Event = Vec<u8>;
+    type Document = crate::wire::document::Unreassembled;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
         WireEvent::Known(frame.into_bytes())

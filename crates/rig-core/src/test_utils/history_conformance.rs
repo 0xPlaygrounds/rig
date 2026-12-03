@@ -10,7 +10,7 @@ use crate::completion::{CompletionRequest, CompletionResponse};
 use crate::operation::Completion;
 use crate::streaming::{Item, StreamEvent};
 use crate::wire::document::Reassemble;
-use crate::wire::{Call, Mode, Operation, Reply, Shared, Wire};
+use crate::wire::{Call, Decoder, Mode, Operation, Reply, Shared, Wire};
 
 /// What a reply cut off after `frames` leaves: the partial response a
 /// consumer reads, with no provider end unless the frames carried it.
@@ -35,7 +35,7 @@ pub fn cut<W: Wire<Op = Completion>>(
     let fold = Completion::fold(&request, &mut Call::new(&describe, mode));
     let mut shared = Shared::new(fold);
     let mut decoder = wire.decoder();
-    let mut reassembler = wire.reassembler();
+    let mut reassembler = decoder.document();
     let mut failure = None;
     for frame in frames {
         match crate::driver::step(&mut decoder, Some(&mut reassembler), &mut shared, frame) {

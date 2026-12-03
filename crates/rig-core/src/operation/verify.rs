@@ -38,6 +38,7 @@ pub struct VerifyDecoder;
 
 impl Decoder<Verify> for VerifyDecoder {
     type Event = ();
+    type Document = crate::wire::document::Unreassembled;
 
     fn classify(&self, _frame: WireFrame) -> WireEvent<Self::Event> {
         WireEvent::Known(())

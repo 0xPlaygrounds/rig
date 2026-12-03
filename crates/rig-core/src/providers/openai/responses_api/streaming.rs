@@ -951,6 +951,7 @@ fn output_index(frame: &Value) -> Result<Option<usize>, ProviderError> {
 
 impl Decoder<Completion> for ResponsesDecoder {
     type Event = ResponsesEvent;
+    type Document = document::Response;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ResponsesEvent> {
         classify_responses_payload(&frame.as_str())

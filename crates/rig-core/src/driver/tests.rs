@@ -150,6 +150,7 @@ struct EchoDecoder;
 
 impl Decoder<Completion> for EchoDecoder {
     type Event = Frame;
+    type Document = EchoDocument;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
         crate::providers::internal::wire::classify_tagged_frame(&frame.as_str(), "type", |kind| {
@@ -305,8 +306,6 @@ impl Wire for Echo {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = Frame;
-    type Reassembler = EchoDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("echo").model("echo-1").replay(self)
@@ -329,9 +328,7 @@ impl Wire for Echo {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
         EchoDecoder
     }
 }
@@ -893,8 +890,6 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
         type Op = Completion;
         type Payload = Encoded;
         type Frame = WireFrame;
-        type Event = Frame;
-        type Reassembler = EchoDocument;
         fn describe(&self) -> Descriptor<'_> {
             Descriptor::new("echo").replay(self)
         }
@@ -905,9 +900,8 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
         }
         fn decoder(
             &self,
-        ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-        + crate::wasm_compat::WasmCompatSend
-        + 'static {
+        ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+        {
             EchoDecoder
         }
     }

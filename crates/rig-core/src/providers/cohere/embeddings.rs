@@ -111,8 +111,6 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Result<EmbeddingResponse, String>;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -136,10 +134,9 @@ impl Wire for Embeddings {
     /// The vectors, or the error envelope Cohere can answer a **200** with.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
-        DocumentDecoder::<Self::Op, Self::Event>::new(
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
+        DocumentDecoder::<Self::Op, Result<EmbeddingResponse, String>>::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
             |reply| {
                 let reply = reply.map_err(ProviderError::from_provider_body)?;
@@ -168,8 +165,6 @@ impl Wire for ImageEmbeddings {
     type Op = ImageEmbedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Result<ImageEmbeddingResponse, String>;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -203,10 +198,9 @@ impl Wire for ImageEmbeddings {
     /// The vector, or the error envelope Cohere can answer a **200** with.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
-        DocumentDecoder::<Self::Op, Self::Event>::new(
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
+        DocumentDecoder::<Self::Op, Result<ImageEmbeddingResponse, String>>::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
             |reply| {
                 let reply = reply.map_err(ProviderError::from_provider_body)?;

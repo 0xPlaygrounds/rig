@@ -40,6 +40,7 @@ struct VendorDecoder;
 
 impl Decoder<Completion, Frame> for VendorDecoder {
     type Event = Frame;
+    type Document = VendorDocument;
 
     fn classify(&self, frame: Frame) -> WireEvent<Frame> {
         WireEvent::Known(frame)
@@ -198,8 +199,6 @@ impl Wire for Vendor {
     type Op = Completion;
     type Payload = CompletionRequest;
     type Frame = Frame;
-    type Event = Frame;
-    type Reassembler = VendorDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("vendor").replay(self)
@@ -215,9 +214,7 @@ impl Wire for Vendor {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + rig_core::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + rig_core::wasm_compat::WasmCompatSend + 'static {
         VendorDecoder
     }
 }

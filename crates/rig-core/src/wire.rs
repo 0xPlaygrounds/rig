@@ -248,7 +248,7 @@ pub struct Reply {
     /// The provider descriptor name, for the response's `provider` field.
     pub provider: String,
     /// The reply's provider document (a completion's `raw`): the whole body
-    /// when it is one JSON document, else what the wire's reassembler
+    /// when it is one JSON document, else what the decoder's document
     /// rebuilt or a free-event decoder recorded, else `Null`.
     pub raw: serde_json::Value,
     /// The provider's transport request id from the reply headers.
@@ -338,7 +338,7 @@ pub(crate) mod reply {
     }
 
     /// The reply from `provider` whose document is `raw`: a whole body, or
-    /// what the wire's reassembler rebuilt of a stream, or what the decoder
+    /// what the decoder's document rebuilt of a stream, or what the decoder
     /// of an operation with free events recorded.
     fn reply(provider: &str, raw: Option<serde_json::Value>, request_id: Option<String>) -> Reply {
         Reply {
@@ -610,8 +610,8 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
     /// is not one JSON document records it here.
     ///
     /// Only an operation whose decoders build their own events has this. A
-    /// completion's `raw` is what its wire's
-    /// [`Reassembler`](Wire::Reassembler) rebuilds, never what a decoder
+    /// completion's `raw` is what its decoder's
+    /// [`Document`](Decoder::Document) rebuilds, never what a decoder
     /// writes:
     ///
     /// ```compile_fail,E0599
@@ -673,12 +673,27 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
 /// ```
 /// use rig_core::error::ProviderError;
 /// use rig_core::operation::{Completion, Finish};
+/// use rig_core::wire::document::{Reassemble, Serves};
 /// use rig_core::wire::{Decoder, Out, WireEvent, WireFrame};
+///
+/// #[derive(Default)]
+/// struct Doc;
+///
+/// impl Serves<Completion> for Doc {}
+///
+/// impl Reassemble<()> for Doc {
+///     fn absorb(&mut self, _event: &()) {}
+///
+///     fn finish(self) -> serde_json::Value {
+///         serde_json::Value::Null
+///     }
+/// }
 ///
 /// struct Ends;
 ///
 /// impl Decoder<Completion> for Ends {
 ///     type Event = ();
+///     type Document = Doc;
 ///
 ///     fn classify(&self, _frame: WireFrame) -> WireEvent<()> {
 ///         WireEvent::Known(())
@@ -697,7 +712,21 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
 /// ```compile_fail
 /// use rig_core::error::ProviderError;
 /// use rig_core::operation::Completion;
+/// use rig_core::wire::document::{Reassemble, Serves};
 /// use rig_core::wire::{Decoder, Out, WireEvent, WireFrame};
+///
+/// #[derive(Default)]
+/// struct Doc;
+///
+/// impl Serves<Completion> for Doc {}
+///
+/// impl Reassemble<()> for Doc {
+///     fn absorb(&mut self, _event: &()) {}
+///
+///     fn finish(self) -> serde_json::Value {
+///         serde_json::Value::Null
+///     }
+/// }
 ///
 /// struct Stash<'a> {
 ///     held: Option<Out<'a, Completion>>,
@@ -705,6 +734,7 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
 ///
 /// impl<'a> Decoder<Completion> for Stash<'a> {
 ///     type Event = ();
+///     type Document = Doc;
 ///
 ///     fn classify(&self, _frame: WireFrame) -> WireEvent<()> {
 ///         WireEvent::Known(())
@@ -719,6 +749,20 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
 pub trait Decoder<Op: Operation, Frame = WireFrame> {
     /// The wire's typed event, produced by this decoder's classifier.
     type Event;
+    /// What rebuilds a reply's provider document from its events when the
+    /// transport reports no whole document, as for a stream. The driver
+    /// hands it every known event before the decoder decodes it, and
+    /// records what it finishes with as `raw`. A decoder whose operation's
+    /// decoders record `raw` themselves names [`document::Unreassembled`];
+    /// a completion decoder cannot, because it does not
+    /// [`Serve`](document::Serves) completions.
+    type Document: document::Reassemble<Self::Event> + document::Serves<Op>;
+
+    /// A fresh document for this decoder's reply. A decoder that picks its
+    /// API per reply builds the matching one.
+    fn document(&self) -> Self::Document {
+        Self::Document::default()
+    }
 
     /// Decode and classify one frame. A JSON wire MUST delegate to a
     /// classifier in [`crate::providers::internal::wire`], so the
@@ -753,16 +797,6 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     type Payload: WasmCompatSend + 'static;
     /// One unit of a reply, as the transport delivers it.
     type Frame: WasmCompatSend + 'static;
-    /// The decoder's classified event, which the reassembler reads too.
-    type Event: WasmCompatSend + 'static;
-    /// What rebuilds a reply's provider document from its events when the
-    /// transport reports no whole document, as for a stream. The driver
-    /// hands it every known event before the decoder decodes it, and
-    /// records what it finishes with as `raw`. A wire whose operation's
-    /// decoders record `raw` themselves names [`document::Unreassembled`];
-    /// a completion wire cannot, because it does not
-    /// [`Serve`](document::Serves) completions.
-    type Reassembler: document::Reassemble<Self::Event> + document::Serves<Self::Op>;
 
     /// What the wire says about itself.
     fn describe(&self) -> Descriptor<'_>;
@@ -774,23 +808,15 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
 
     /// A fresh decoder for one reply. It owns what it needs, so the reply
     /// can outlive the wire.
-    fn decoder(
-        &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event> + WasmCompatSend + 'static;
-
-    /// A fresh reassembler for one reply. A wire that picks its API per
-    /// reply builds the matching one.
-    fn reassembler(&self) -> Self::Reassembler {
-        Self::Reassembler::default()
-    }
+    fn decoder(&self) -> impl Decoder<Self::Op, Self::Frame> + WasmCompatSend + 'static;
 }
 
 /// One reply of `wire` to `request`, decoded from frames already in hand as
-/// a live call in `mode` would decode them: through the wire's decoder,
-/// reassembler and fold, with no transport. A reply that arrives some other
+/// a live call in `mode` would decode them: through the wire's decoder, its
+/// document and the fold, with no transport. A reply that arrives some other
 /// way, such as a batch result's body ([`WireFrame::Bytes`], unary) or a
-/// recorded stream, becomes an ordinary response. `raw` is what the wire's
-/// reassembler rebuilds from the frames, and the request is the one sent,
+/// recorded stream, becomes an ordinary response. `raw` is what the
+/// decoder's document rebuilds from the frames, and the request is the one sent,
 /// as [`Wire::encode`] took it.
 ///
 /// ```
@@ -834,6 +860,7 @@ where
     Op::End: serde::de::DeserializeOwned,
 {
     type Event = (Op::End, serde_json::Value);
+    type Document = document::Unreassembled;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
         let document = match serde_json::from_str::<serde_json::Value>(&frame.as_str()) {
@@ -874,8 +901,9 @@ impl<Op: Operation, Event> DocumentDecoder<Op, Event> {
     }
 }
 
-impl<Op: Operation, Event> Decoder<Op> for DocumentDecoder<Op, Event> {
+impl<Op: Operation<Emit = Free>, Event> Decoder<Op> for DocumentDecoder<Op, Event> {
     type Event = Event;
+    type Document = document::Unreassembled;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Event> {
         (self.classify)(&frame.as_str())

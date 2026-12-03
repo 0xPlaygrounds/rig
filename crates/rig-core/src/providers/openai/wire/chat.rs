@@ -746,8 +746,6 @@ impl Wire for Chat {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = ChatEvent;
-    type Reassembler = document::ChatCompletion;
 
     /// Format deferral permits tool composition; dialects without schema
     /// support require the agent's tool-mode enforcement instead.
@@ -832,9 +830,7 @@ impl Wire for Chat {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
         ChatDecoder::new(self.provider.dialect.quirks)
     }
 }
@@ -1811,6 +1807,7 @@ fn merge_details(block: &mut Map<String, Value>, key: &str, details: Vec<Value>)
 #[deny(clippy::wildcard_enum_match_arm)]
 impl Decoder<Completion> for ChatDecoder {
     type Event = ChatEvent;
+    type Document = document::ChatCompletion;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatEvent> {
         let data = frame.as_str();
@@ -1945,7 +1942,7 @@ impl ChatDecoder {
     }
 }
 
-mod document;
+pub(super) mod document;
 pub(crate) mod finish;
 pub(in crate::providers::openai) mod reported;
 

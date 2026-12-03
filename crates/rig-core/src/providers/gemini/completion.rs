@@ -165,8 +165,6 @@ impl Wire for GenerateContent {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = super::streaming::GenerateContentChunk;
-    type Reassembler = super::streaming::document::GenerateContentResponse;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -214,9 +212,8 @@ impl Wire for GenerateContent {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
         super::streaming::GenerateContentDecoder::default()
     }
 }

@@ -211,8 +211,6 @@ impl Wire for Converse {
     type Op = Completion;
     type Payload = ConverseRequest;
     type Frame = ConverseFrame;
-    type Event = ConverseFrame;
-    type Reassembler = crate::streaming::document::ConverseOutput;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -233,7 +231,7 @@ impl Wire for Converse {
 
     fn decoder(
         &self,
-    ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame>
     + rig_core::wasm_compat::WasmCompatSend
     + 'static {
         StreamState::default()

@@ -875,8 +875,14 @@ fn litellm_thinking_blocks_are_kept_and_go_back() {
     .collect();
     frames.push(chunk(json!({}), Some("tool_calls")));
     frames.push(WireFrame::Text("[DONE]".to_owned()));
-    let document =
-        crate::wire::document::rebuild(&wire.decoder(), wire.reassembler(), frames.clone());
+    let document = {
+        let decoder = wire.decoder();
+        crate::wire::document::rebuild(
+            &decoder,
+            crate::wire::Decoder::document(&decoder),
+            frames.clone(),
+        )
+    };
     assert_eq!(
         document.pointer("/choices/0/message/thinking_blocks"),
         Some(&blocks)

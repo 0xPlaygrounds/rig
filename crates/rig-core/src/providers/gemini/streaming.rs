@@ -78,6 +78,7 @@ pub struct GenerateContentDecoder {
 
 impl Decoder<Completion> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
+    type Document = document::GenerateContentResponse;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<GenerateContentChunk> {
         match wire::classify_marker_keyed_frame(&frame.as_str(), RECOGNIZABLE_CHUNK_KEYS) {
@@ -196,6 +197,7 @@ impl Decoder<Completion> for GenerateContentDecoder {
 /// an SDK's reply transcoded once, hands the decoder the chunk itself.
 impl Decoder<Completion, GenerateContentChunk> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
+    type Document = document::GenerateContentResponse;
 
     fn classify(&self, chunk: GenerateContentChunk) -> WireEvent<GenerateContentChunk> {
         WireEvent::Known(chunk)

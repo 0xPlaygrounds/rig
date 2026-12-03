@@ -103,8 +103,6 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
     type Op = Op;
     type Payload = Op::Request;
     type Frame = Step<Op>;
-    type Event = Step<Op>;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(&self.name)
@@ -118,9 +116,7 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static {
         Steps
     }
 }
@@ -131,6 +127,7 @@ pub struct Steps;
 
 impl<Op: Operation<Emit = Free>> Decoder<Op, Step<Op>> for Steps {
     type Event = Step<Op>;
+    type Document = crate::wire::document::Unreassembled;
 
     fn classify(&self, step: Step<Op>) -> WireEvent<Step<Op>> {
         WireEvent::Known(step)

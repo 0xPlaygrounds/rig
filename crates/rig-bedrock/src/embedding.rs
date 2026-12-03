@@ -93,8 +93,6 @@ impl Wire for Embeddings {
     type Op = rig_core::operation::Embedding;
     type Payload = EmbeddingBatch;
     type Frame = EmbeddingFrame;
-    type Event = EmbeddingFrame;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -125,9 +123,7 @@ impl Wire for Embeddings {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + rig_core::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + rig_core::wasm_compat::WasmCompatSend + 'static {
         EmbeddingsDecoder::default()
     }
 }
@@ -180,6 +176,7 @@ pub struct EmbeddingsDecoder {
 
 impl Decoder<rig_core::operation::Embedding, EmbeddingFrame> for EmbeddingsDecoder {
     type Event = EmbeddingFrame;
+    type Document = rig_core::wire::document::Unreassembled;
 
     fn classify(&self, frame: EmbeddingFrame) -> WireEvent<EmbeddingFrame> {
         WireEvent::Known(frame)

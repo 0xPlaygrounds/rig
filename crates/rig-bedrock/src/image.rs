@@ -60,8 +60,6 @@ impl Wire for Images {
     type Op = ImageGeneration;
     type Payload = InvokeModel;
     type Frame = Vec<u8>;
-    type Event = Vec<u8>;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME).model(self.model.as_str())
@@ -88,9 +86,7 @@ impl Wire for Images {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + rig_core::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + rig_core::wasm_compat::WasmCompatSend + 'static {
         ImagesDecoder
     }
 }
@@ -128,6 +124,7 @@ pub struct ImagesDecoder;
 
 impl Decoder<ImageGeneration, Vec<u8>> for ImagesDecoder {
     type Event = Vec<u8>;
+    type Document = rig_core::wire::document::Unreassembled;
 
     fn classify(&self, body: Vec<u8>) -> WireEvent<Vec<u8>> {
         WireEvent::Known(body)

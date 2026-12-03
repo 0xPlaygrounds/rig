@@ -159,8 +159,6 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = VoyageEmbeddingResponse;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -192,10 +190,9 @@ impl Wire for Embeddings {
     /// Decodes one `/embeddings` reply.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
-        DocumentDecoder::<Self::Op, Self::Event>::new(
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
+        DocumentDecoder::<Self::Op, VoyageEmbeddingResponse>::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["data"]),
             |reply| {
                 let usage = input_usage(reply.usage.total_tokens);
@@ -239,8 +236,6 @@ impl Wire for Rerank {
     type Op = RerankOp;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = Result<RerankApiResponse, String>;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -274,10 +269,9 @@ impl Wire for Rerank {
     /// The ordering, or the error envelope Voyage can answer a **200** with.
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
-        DocumentDecoder::<Self::Op, Self::Event>::new(
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
+        DocumentDecoder::<Self::Op, Result<RerankApiResponse, String>>::new(
             |body| {
                 crate::providers::internal::wire::classify_reply_or_message_envelope(body, "data")
             },

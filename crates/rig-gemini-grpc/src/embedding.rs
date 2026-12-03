@@ -52,8 +52,6 @@ impl Wire for Embeddings {
     type Op = Embedding;
     type Payload = Vec<(String, EmbedContentRequest)>;
     type Frame = (String, proto::EmbedContentResponse);
-    type Event = (String, proto::EmbedContentResponse);
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::completion::PROVIDER_NAME)
@@ -95,9 +93,7 @@ impl Wire for Embeddings {
 
     fn decoder(
         &self,
-    ) -> impl Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + rig_core::wasm_compat::WasmCompatSend
-    + 'static {
+    ) -> impl Decoder<Self::Op, Self::Frame> + rig_core::wasm_compat::WasmCompatSend + 'static {
         EmbeddingsDecoder::default()
     }
 }
@@ -136,6 +132,7 @@ pub struct EmbeddingsDecoder {
 
 impl Decoder<Embedding, (String, proto::EmbedContentResponse)> for EmbeddingsDecoder {
     type Event = (String, proto::EmbedContentResponse);
+    type Document = rig_core::wire::document::Unreassembled;
 
     fn classify(
         &self,

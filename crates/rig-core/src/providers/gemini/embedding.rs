@@ -68,8 +68,6 @@ impl Wire for Embeddings {
     type Op = crate::operation::Embedding;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = gemini_api_types::EmbeddingResponse;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -113,10 +111,9 @@ impl Wire for Embeddings {
 
     fn decoder(
         &self,
-    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
-    + crate::wasm_compat::WasmCompatSend
-    + 'static {
-        DocumentDecoder::<Self::Op, Self::Event>::new(
+    ) -> impl crate::wire::Decoder<Self::Op, Self::Frame> + crate::wasm_compat::WasmCompatSend + 'static
+    {
+        DocumentDecoder::<Self::Op, gemini_api_types::EmbeddingResponse>::new(
             |body| classify_marker_keyed_frame(body, &["embeddings"]),
             |reply| {
                 let vectors = reply

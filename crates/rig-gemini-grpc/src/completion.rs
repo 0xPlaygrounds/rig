@@ -25,7 +25,6 @@ use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::operation::Completion;
 use rig_core::providers::gemini::completion as rest;
-use rig_core::providers::gemini::streaming::document::GenerateContentResponse as Document;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
 use rig_core::telemetry::GenAiOperation;
 use rig_core::wire::{Descriptor, Mode, Wire};
@@ -67,8 +66,6 @@ impl Wire for GenerateContent {
     /// Each reply's REST chunk, transcoded once by the transport
     /// ([`rest_chunk`]) and read by the Gemini API's decoder.
     type Frame = GenerateContentChunk;
-    type Event = GenerateContentChunk;
-    type Reassembler = Document;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -95,7 +92,7 @@ impl Wire for GenerateContent {
 
     fn decoder(
         &self,
-    ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame>
     + rig_core::wasm_compat::WasmCompatSend
     + 'static {
         GenerateContentDecoder::default()

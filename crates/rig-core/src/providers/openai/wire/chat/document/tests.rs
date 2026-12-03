@@ -22,7 +22,10 @@ fn rebuilt(wire: &Chat, frames: &[Value]) -> Value {
             other => other.to_string(),
         })
     });
-    crate::wire::document::rebuild(&wire.decoder(), wire.reassembler(), frames)
+    {
+        let decoder = wire.decoder();
+        crate::wire::document::rebuild(&decoder, crate::wire::Decoder::document(&decoder), frames)
+    }
 }
 
 /// A chunk of reply `chatcmpl-1` whose one choice carries `delta`, with

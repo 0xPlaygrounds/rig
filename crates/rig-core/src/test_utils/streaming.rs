@@ -448,6 +448,7 @@ impl MockDecoder {
 
 impl Decoder<Completion, MockFrame> for MockDecoder {
     type Event = MockFrame;
+    type Document = MockDocument;
 
     fn classify(&self, frame: MockFrame) -> WireEvent<MockFrame> {
         WireEvent::Known(frame)

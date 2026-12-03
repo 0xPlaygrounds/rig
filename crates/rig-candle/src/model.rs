@@ -366,8 +366,6 @@ impl rig_core::wire::Wire for Generation {
     type Op = rig_core::operation::Completion;
     type Payload = CandleRequest;
     type Frame = CandleFrame;
-    type Event = CandleFrame;
-    type Reassembler = CandleDocument;
 
     fn describe(&self) -> rig_core::wire::Descriptor<'_> {
         rig_core::wire::Descriptor::new(crate::types::PROVIDER_NAME)
@@ -404,7 +402,7 @@ impl rig_core::wire::Wire for Generation {
 
     fn decoder(
         &self,
-    ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame, Event = Self::Event>
+    ) -> impl rig_core::wire::Decoder<Self::Op, Self::Frame>
     + rig_core::wasm_compat::WasmCompatSend
     + 'static {
         CandleAdapter
@@ -535,6 +533,7 @@ pub struct CandleAdapter;
 
 impl rig_core::wire::Decoder<Completion, CandleFrame> for CandleAdapter {
     type Event = CandleFrame;
+    type Document = CandleDocument;
 
     fn classify(&self, frame: CandleFrame) -> WireEvent<Self::Event> {
         WireEvent::Known(frame)

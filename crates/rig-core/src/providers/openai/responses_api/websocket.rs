@@ -556,7 +556,7 @@ impl ResponsesWebSocketSession {
         // The reply's state and its decoder live for this turn only.
         let mut reply = Shared::new(turn);
         let mut decoder = ResponsesDecoder::new();
-        let mut document = self.wire.reassembler();
+        let mut document = document::Response::default();
         loop {
             let (event, payload) = self.next_event_with_payload().await?;
             match event {
