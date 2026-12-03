@@ -76,16 +76,12 @@ mod tests;
 /// ```compile_fail
 /// use std::rc::Rc;
 /// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor, family}};
-///
 /// struct HoldsRcAcrossAwait;
 /// impl Serve for HoldsRcAcrossAwait {
 ///     type Family = family::Dynamic;
 ///     fn descriptor(&self) -> HandlerDescriptor { unimplemented!() }
-///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
-///         let local = Rc::new(0u8);
-///         std::future::ready(()).await;
-///         let _ = local;
-///         unimplemented!()
+///     async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
+///         let local = Rc::new(0u8); std::future::ready(()).await; drop(local); unimplemented!()
 ///     }
 /// }
 /// ```

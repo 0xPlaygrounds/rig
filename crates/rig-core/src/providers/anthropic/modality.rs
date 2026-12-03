@@ -87,10 +87,10 @@ impl Wire for Models {
                 let next = page
                     .last_id
                     .filter(|cursor| page.has_more && !cursor.is_empty());
-                Ok(ModelList::page(
-                    page.data.into_iter().map(ModelInfo::from).collect(),
+                Ok(ModelList {
+                    data: page.data.into_iter().map(ModelInfo::from).collect(),
                     next,
-                ))
+                })
             },
         )
     }

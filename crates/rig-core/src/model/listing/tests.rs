@@ -117,7 +117,10 @@ fn test_model_list_serde() {
     assert_eq!(deserialized.len(), 1);
     assert_eq!(deserialized.next, None);
 
-    let paged = ModelList::page(vec![ModelInfo::from_id("gpt-4")], Some("c2".into()));
+    let paged = ModelList {
+        data: vec![ModelInfo::from_id("gpt-4")],
+        next: Some("c2".into()),
+    };
     let paged_json = serde_json::to_string(&paged).unwrap();
     assert!(paged_json.contains(r#""next":"c2""#));
     let restored: ModelList = serde_json::from_str(&paged_json).unwrap();

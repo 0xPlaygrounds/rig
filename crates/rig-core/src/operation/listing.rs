@@ -4,7 +4,7 @@
 //! ```
 //! use rig_core::model::ModelList;
 //!
-//! let page = ModelList::page(Vec::new(), None);
+//! let page = ModelList { data: Vec::new(), next: None };
 //! assert!(page.next.is_none());
 //! ```
 

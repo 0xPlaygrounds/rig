@@ -105,11 +105,6 @@ impl ModelList {
         Self { data, next: None }
     }
 
-    /// Wraps one page of model entries with its optional continuation cursor.
-    pub fn page(data: Vec<ModelInfo>, next: Option<String>) -> Self {
-        Self { data, next }
-    }
-
     /// Returns whether the list has no entries.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()

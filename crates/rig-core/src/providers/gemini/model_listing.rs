@@ -59,12 +59,13 @@ fn parse_models_page(body: &[u8], path: &str) -> Result<ModelList, ProviderError
         })
         .collect::<Result<Vec<_>, _>>()?;
     // Sending an empty cursor would repeatedly fetch the same page.
-    Ok(ModelList::page(
-        models,
-        page.str("nextPageToken")
+    Ok(ModelList {
+        data: models,
+        next: page
+            .str("nextPageToken")
             .filter(|token| !token.is_empty())
             .map(str::to_owned),
-    ))
+    })
 }
 
 impl super::GeminiConfig {
