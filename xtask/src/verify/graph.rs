@@ -36,8 +36,8 @@ pub(super) struct Package {
     pub(super) dir: PathBuf,
     /// Whether it has a library target (doctests and docs need one).
     pub(super) lib: bool,
-    /// An `examples/*` package that declares no test: its test build runs
-    /// nothing, so only Clippy compiles it.
+    /// An `examples/*` package with no library that declares no test: its
+    /// test build runs nothing, so only Clippy compiles it.
     pub(super) untested_example: bool,
     /// Whether a bare `cargo` command in the root selects it.
     pub(super) default_member: bool,
@@ -169,16 +169,18 @@ impl Graph {
                         .any(|k| k.as_str().is_some_and(|k| kinds.contains(&k)))
                 })
             };
+            let lib = has_target(&["lib", "rlib", "proc-macro"]);
             let untested_example = dir
                 .parent()
                 .and_then(Path::file_name)
                 .is_some_and(|parent| parent == "examples")
+                && !lib
                 && !has_target(&["test"])
                 && !declares_tests(dir);
             packages.push(Package {
                 name,
                 dir: dir.clone(),
-                lib: has_target(&["lib", "rlib", "proc-macro"]),
+                lib,
                 untested_example,
                 default_member: metadata["workspace_default_members"]
                     .as_array()

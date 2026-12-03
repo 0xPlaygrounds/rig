@@ -254,9 +254,10 @@ fn full_covers_workspace_and_example_targets() {
     }
 }
 
-/// In full, every library's doctests run in exactly one `cargo test --doc`
-/// step: the stores' in the services job, rig-derive's with its other tests,
-/// the facade's in both, split by store feature.
+/// In full, `doctests` runs the test run's packages and features, and every
+/// library's doctests run in exactly one `cargo test --doc` step, each
+/// feature once: the stores' in the services job, rig-derive's with its other
+/// tests, the facade's in both, split by store feature.
 #[test]
 fn full_runs_every_library_doctest_once() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -269,18 +270,41 @@ fn full_runs_every_library_doctest_once() {
     let graph = graph::Graph::from_metadata(&serde_json::from_str(&metadata).unwrap()).unwrap();
     let all = checks::all();
     let resolved = resolve(root, &graph, &all, &plan::full(&all), |_| true).unwrap();
+    let flag = |id: &str, flag: &str| -> Vec<String> {
+        let check = resolved.iter().find(|c| c.id == id).unwrap();
+        let args = check.steps.iter().flat_map(|s| s.args.windows(2));
+        args.filter(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+            .collect()
+    };
+    for f in ["-p", "--features"] {
+        assert_eq!(flag("doctests", f), flag("tests", f), "{f}");
+    }
     let mut runs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut features = Vec::new();
     let steps = resolved
         .iter()
         .flat_map(|c| c.steps.iter().map(|s| (&c.id, s)));
     for (id, step) in steps.filter(|(_, s)| s.args.contains(&"--doc".into())) {
-        for w in step.args.windows(2).filter(|w| w[0] == "-p") {
-            runs.entry(w[1].as_str()).or_default().push(checks::job(id));
+        for w in step.args.windows(2) {
+            match w[0].as_str() {
+                "-p" => runs.entry(w[1].as_str()).or_default().push(checks::job(id)),
+                "--features" => features.push(w[1].clone()),
+                _ => {}
+            }
         }
     }
     let libs = graph.packages.iter().filter(|p| p.lib);
     for package in libs.filter(|p| p.name != "rig-service-tests") {
         let name = package.name.as_str();
+        let own = features
+            .iter()
+            .filter_map(|f| f.strip_prefix(&format!("{name}/")));
+        let mut own: Vec<&str> = own.collect();
+        own.sort_unstable();
+        let mut declared: Vec<&str> = package.feature_names().collect();
+        declared.sort_unstable();
+        assert_eq!(own, declared, "{name}");
         let jobs = runs.get(name).cloned().unwrap_or_default();
         let facade = usize::from(name == "rig");
         assert_eq!(jobs.len(), 1 + facade, "{name}: {jobs:?}");

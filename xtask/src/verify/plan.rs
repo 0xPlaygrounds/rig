@@ -346,7 +346,7 @@ pub(crate) fn scoped(
             .and_then(|p| graph.packages.get(p))
             .is_some_and(|p| p.lib)
     };
-    tests
+    let selected: BTreeMap<String, Features> = tests
         .iter()
         .filter_map(|(name, features)| {
             let keep = match id {
@@ -357,15 +357,11 @@ pub(crate) fn scoped(
                         || (name.as_str() == "rig-service-tests"
                             && *features != Features::Default(BTreeSet::new()))
                 }
-                "tests" => return main_run(graph, name, features).map(|f| (name.clone(), f)),
-                // The test run's graph, which the cache it saves covers. The
-                // stores' doctests run in `store-doctests`, rig-derive's in
-                // `derive`.
-                "doctests" => {
-                    let p = graph.index(name)?;
-                    let own = OWN_CHECK.contains(&name.as_str()) || STORES.contains(&name.as_str());
-                    return (lib(name) && !own)
-                        .then(|| (name.clone(), split_stores(graph, p, features).0));
+                // Doctests run over the test run's packages and features, so
+                // the cache it saves covers them. The stores' doctests run in
+                // `store-doctests`, rig-derive's in `derive`.
+                "tests" | "doctests" => {
+                    return main_run(graph, name, features).map(|f| (name.clone(), f));
                 }
                 // Beside the service suites, which compile the stores: their
                 // doctests, and the facade's under its store features.
@@ -382,7 +378,13 @@ pub(crate) fn scoped(
             };
             keep.then(|| (name.clone(), features.clone()))
         })
-        .collect()
+        .collect();
+    // `cargo test --doc` skips a package without a library, but fails when
+    // no selected package has one.
+    if id == "doctests" && !selected.keys().any(|name| lib(name)) {
+        return BTreeMap::new();
+    }
+    selected
 }
 
 /// How the main test run (`tests`) runs `name`, selected with `features`:

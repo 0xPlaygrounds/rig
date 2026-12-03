@@ -92,18 +92,20 @@ fn a_core_change_leaves_the_store_doctests_to_the_services_job() {
     let plan = planned(&["crates/rig-core/src/lib.rs"]);
     let graph = &checkout().0;
     let tests = packages(&plan, "tests");
-    for (name, features) in packages(&plan, "doctests") {
-        assert!(!STORES.contains(&name.as_str()), "{name}");
-        let compiled = graph.resolve(graph.index(name).unwrap(), features, true);
-        assert!(!compiled.keys().any(|&q| STORES.contains(&graph.name(q))));
-        assert_eq!(tests.get(name), Some(features), "{name}");
-    }
+    assert!(tests.contains_key("rig-core"));
+    assert_eq!(packages(&plan, "doctests"), tests);
     let stores = packages(&plan, "store-doctests");
-    assert!(stores.contains_key("rig-lancedb"), "{stores:?}");
-    let Some(Features::Default(facade)) = stores.get("rig") else {
-        panic!("{stores:?}");
+    let homes: BTreeSet<&str> = STORES.into_iter().chain(["rig"]).collect();
+    assert!(stores.keys().map(String::as_str).eq(homes));
+    // rig-core reaches every store, so each facade feature that brings one
+    // in is requested.
+    let rig = graph.index("rig").unwrap();
+    let store = |f: &&str| {
+        let compiled = graph.resolve(rig, &with(&[f]), true);
+        compiled.keys().any(|&q| STORES.contains(&graph.name(q)))
     };
-    assert!(facade.contains("lancedb") && !facade.contains("bedrock"));
+    let facade = graph.packages[rig].feature_names().filter(store);
+    assert_eq!(stores.get("rig"), Some(&with(&facade.collect::<Vec<_>>())));
 }
 
 #[test]
