@@ -4,10 +4,11 @@ use futures::{Stream, StreamExt};
 use rig::completion::CompletionRequest;
 use rig_core::http_client::{Request, Response, StatusCode};
 use rig_core::{
+    error::ErrorReport,
     http_client::{self, BoxedStream, HttpClientExt, LazyBody, MultipartForm, StreamingResponse},
     providers::{anthropic::wire::AnthropicConfig, openai::OpenAIConfig},
-    streaming::StreamEvents,
-    wasm_compat::WasmCompatSend,
+    streaming::Relayed,
+    wasm_compat::{WasmBoxedStream, WasmCompatSend},
 };
 use std::{
     pin::Pin,
@@ -92,7 +93,10 @@ fn body(path: &str) -> Bytes {
     let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
     Bytes::from(doc["then"]["body"].as_str().unwrap().to_owned())
 }
-async fn adapted<W, T>(model: rig::Model<W, T>, direct: bool) -> StreamEvents
+async fn adapted<W, T>(
+    model: rig::Model<W, T>,
+    direct: bool,
+) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>>
 where
     W: rig::wire::Wire<Op = rig::operation::Completion>,
     T: rig::driver::Transport<W>,
@@ -117,7 +121,11 @@ where
     }
 }
 
-async fn stream(provider: &str, http: Replay, direct: bool) -> StreamEvents {
+async fn stream(
+    provider: &str,
+    http: Replay,
+    direct: bool,
+) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
     match provider {
         "openai" => {
             adapted(

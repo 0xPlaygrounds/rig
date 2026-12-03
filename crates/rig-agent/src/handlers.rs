@@ -39,13 +39,13 @@ use rig_core::{
     },
     error::{ErrorKind, ErrorReport},
     serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Serve, catch_panics},
-    streaming::{CompletionStream, Relayed, StreamEvents},
+    streaming::{CompletionStream, Relayed},
     tool::{PublishedContext, ToolContext, ToolResult},
     vector_store::{
         VectorSearchIdResult, VectorSearchResult,
         request::{Filter, VectorSearchRequest},
     },
-    wasm_compat::WasmCompatSend,
+    wasm_compat::{WasmBoxedStream, WasmCompatSend},
 };
 
 /// A keyed table of effect handlers, dispatched inline. Clones share the
@@ -364,7 +364,11 @@ impl Handlers {
 
     /// Dispatch a streaming effect to the handler under `key`. A unary kind
     /// yields one request error without reaching a handler.
-    pub fn dispatch_stream(&self, key: &HandlerKey, kind: EffectKind) -> StreamEvents {
+    pub fn dispatch_stream(
+        &self,
+        key: &HandlerKey,
+        kind: EffectKind,
+    ) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
         self.serve_stream(self.mint_id(), key.clone(), kind, None)
     }
 
@@ -398,7 +402,7 @@ impl Handlers {
         key: HandlerKey,
         kind: EffectKind,
         handler: Option<ErasedHandler>,
-    ) -> StreamEvents {
+    ) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
         if !kind.streams() {
             let report = ErrorReport::new(
                 ErrorKind::Request,

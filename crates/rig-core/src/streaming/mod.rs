@@ -85,9 +85,6 @@ pub enum Relayed {
     Done(Arc<CompletionResponse>),
 }
 
-/// A completion stream as a handler relays it.
-pub type StreamEvents = WasmBoxedStream<'static, Result<Relayed, ErrorReport>>;
-
 /// One reply as it arrives: its events, and the fold that has seen each of
 /// them. It is what [`Model::stream`](crate::Model::stream) returns for
 /// every operation, and what a call finishes.
@@ -239,7 +236,10 @@ impl Streamed<Completion> {
     /// A stream relayed under `label`: its events, then the
     /// response the origin folded. A relay that ends without one was cut
     /// short.
-    pub fn relay(label: impl Into<String>, mut events: StreamEvents) -> Self {
+    pub fn relay(
+        label: impl Into<String>,
+        mut events: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
+    ) -> Self {
         let label = label.into();
         let shared = Arc::new(Mutex::new(Shared::new(ReplyFold::relayed(label.clone()))));
         let writer = Arc::clone(&shared);
@@ -287,7 +287,7 @@ impl Streamed<Completion> {
     /// provider reported before the end, then the response it folds into,
     /// or the error that ended it. A reply cut short closes the
     /// relay without a response, as its transport closed.
-    pub fn into_relay(mut self) -> StreamEvents {
+    pub fn into_relay(mut self) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
         let origin = lock(&self.shared).fold.origin().clone();
         Box::pin(async_stream::stream! {
             yield Ok(Relayed::Origin(origin));

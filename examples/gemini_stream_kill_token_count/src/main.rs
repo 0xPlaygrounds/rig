@@ -22,7 +22,8 @@ use rig::error::ProviderError;
 use rig::message::AssistantContent;
 use rig::providers::gemini::Gemini;
 use rig::providers::gemini::extension::GeminiOptions;
-use rig::streaming::{Item, Relayed, StreamEvent, StreamEvents};
+use rig::streaming::{Item, Relayed, StreamEvent};
+use rig::wasm_compat::WasmBoxedStream;
 
 const MODEL: &str = "gemini-2.5-flash";
 /// Inject the disruption once this many output chars have streamed, so there is
@@ -50,7 +51,7 @@ enum Disruption {
 /// disruption shape against a genuine Gemini stream's partial output.
 struct Disrupt {
     /// The live stream, until a manual kill drops it.
-    inner: Option<StreamEvents>,
+    inner: Option<WasmBoxedStream<'static, Result<Relayed, ErrorReport>>>,
     mode: Disruption,
     after_chars: usize,
     seen_chars: usize,
@@ -58,7 +59,11 @@ struct Disrupt {
 }
 
 impl Disrupt {
-    fn new(inner: StreamEvents, mode: Disruption, after_chars: usize) -> Self {
+    fn new(
+        inner: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
+        mode: Disruption,
+        after_chars: usize,
+    ) -> Self {
         // For `None`, make the trigger unreachable so it never fires.
         let after_chars = match mode {
             Disruption::None => usize::MAX,
