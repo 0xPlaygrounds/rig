@@ -32,9 +32,15 @@ runs:
     # reaches workspace crates only, since the manifest's
     # `[profile.dev.package."*"]` builds dependencies without debuginfo.
     # Incremental compilation buys nothing on a fresh runner.
+    # Dependencies build at CARGO_CI_DEPS_OPT_LEVEL, so tests run faster and
+    # a cold dependency build (lockfile or toolchain change) is slower. Cargo
+    # cannot read a `package."*"` override from the environment, so it is
+    # written to the user config, and the variable puts it in every
+    # rust-cache key, which hashes CARGO* variables but not that file.
     - name: Resolve toolchain and export shared cargo env
       shell: bash
       run: |
+        deps_opt_level=1
         channel=$(grep -E '^\s*channel\s*=' rust-toolchain.toml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
         if [ -z "$channel" ]; then
           echo "::error::could not read [toolchain] channel from rust-toolchain.toml"
@@ -45,7 +51,12 @@ runs:
           echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only"
           echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only"
           echo "CARGO_INCREMENTAL=0"
+          echo "CARGO_CI_DEPS_OPT_LEVEL=$deps_opt_level"
         } >> "$GITHUB_ENV"
+        cargo_home=${CARGO_HOME:-$HOME/.cargo}
+        mkdir -p "$cargo_home"
+        grep -qsF 'profile.dev.package."*"' "$cargo_home/config.toml" ||
+          printf '\n[profile.dev.package."*"]\nopt-level = %s\n' "$deps_opt_level" >> "$cargo_home/config.toml"
 
     # The channel is passed explicitly rather than discovered from the file
     # so CI installs only the components a job asks for, not the file's
