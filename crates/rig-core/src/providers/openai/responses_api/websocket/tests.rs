@@ -379,3 +379,83 @@ async fn the_handshake_session_id_is_the_cache_key() {
         Some("agent-1")
     );
 }
+
+/// A connection that accepts every write and never sends a frame.
+struct Idle;
+
+impl crate::ws_client::WebSocketConnection for Idle {
+    fn send(
+        &mut self,
+        _frame: Frame,
+    ) -> crate::wasm_compat::WasmBoxedFuture<'_, http_client::Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn recv(
+        &mut self,
+    ) -> crate::wasm_compat::WasmBoxedFuture<'_, http_client::Result<Option<Frame>>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn close(
+        &mut self,
+        _frame: Option<CloseFrame>,
+    ) -> crate::wasm_compat::WasmBoxedFuture<'_, http_client::Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// A backend that records the handshake timeout it was given and opens an
+/// [`Idle`] connection.
+#[derive(Clone, Default)]
+struct TimedBackend(std::sync::Arc<std::sync::Mutex<Vec<Option<Duration>>>>);
+
+impl WebSocketClientExt for TimedBackend {
+    async fn connect(
+        &self,
+        _request: http_client::Request<NoBody>,
+        options: ConnectOptions,
+    ) -> Result<BoxedWebSocketConnection, http_client::Error> {
+        self.0.lock().expect("not poisoned").push(options.timeout);
+        Ok(Box::new(Idle))
+    }
+}
+
+/// The builder hands the backend its connect timeout, 30 seconds unless
+/// set or disabled, and the session its event timeout, the driver's idle
+/// timeout unless set or disabled.
+#[tokio::test]
+async fn the_builder_hands_its_timeouts_to_the_backend_and_the_session() {
+    let backend = TimedBackend::default();
+    let builder = || ResponsesWebSocketSessionBuilder::new(test_wire("https://api.openai.com/v1"));
+    let builders = [
+        builder(),
+        builder()
+            .connect_timeout(Duration::from_secs(5))
+            .event_timeout(Duration::from_secs(7)),
+        builder().without_connect_timeout().without_event_timeout(),
+    ];
+    let mut events = Vec::new();
+    for builder in builders {
+        let mut session = builder.connect_with(&backend).await.expect("opens");
+        events.push(session.event_timeout);
+        session.close().await.expect("closes");
+    }
+    let connects = backend.0.lock().expect("not poisoned").clone();
+    assert_eq!(
+        connects,
+        [
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(5)),
+            None
+        ]
+    );
+    assert_eq!(
+        events,
+        [
+            Some(crate::driver::STREAM_IDLE_TIMEOUT),
+            Some(Duration::from_secs(7)),
+            None
+        ]
+    );
+}

@@ -18,7 +18,7 @@ use rig_core::completion::CompletionRequest;
 use rig_core::completion::{AssistantContent, FinishReason};
 use serde_json::json;
 use std::time::Duration;
-use websocket_script::{Script, session, session_with_timeout, test_client};
+use websocket_script::{Script, TestSession, session, session_with_timeout, test_client};
 
 /// The terminal body every turn ends on unless a test needs another shape.
 /// The provider's own terminal response object, read back off `raw`: the
@@ -647,4 +647,233 @@ async fn null_additional_params_still_chain_the_session() {
             "additional_params = {raw:?}; frame = {frame}"
         );
     }
+}
+
+/// The `n`th frame the session sent, which must be a `response.create`.
+fn create(script: &Script, n: usize) -> serde_json::Value {
+    let sent = script.sent();
+    let frame: serde_json::Value =
+        serde_json::from_str(sent.get(n).expect("the create was sent")).expect("json");
+    assert_eq!(
+        frame.get("type"),
+        Some(&json!("response.create")),
+        "{frame}"
+    );
+    frame
+}
+
+/// A warmup sends `generate: false`, reads its turn to the terminal
+/// response and returns that response's id, which the next turn continues.
+#[tokio::test]
+async fn warmup_returns_its_response_id_and_the_next_turn_continues_it() {
+    let script = Script::turns([
+        vec![
+            response_event(
+                "response.created",
+                response_with("resp_warm", "in_progress"),
+                1,
+            ),
+            response_event(
+                "response.completed",
+                response_with("resp_warm", "completed"),
+                2,
+            ),
+        ],
+        vec![response_event(
+            "response.completed",
+            response_with("resp_2", "completed"),
+            3,
+        )],
+    ]);
+    let client = test_client();
+    let mut session = session(&client, &script);
+
+    let warm = session
+        .warmup(CompletionRequest::new("warm"))
+        .await
+        .expect("the warmup completes");
+    assert_eq!(warm, "resp_warm");
+    assert_eq!(session.previous_response_id(), Some("resp_warm"));
+    let sent = script.sent();
+    let first: serde_json::Value = serde_json::from_str(&sent[0]).expect("json");
+    assert_eq!(first.get("generate"), Some(&json!(false)), "{first}");
+
+    let next = session
+        .completion(CompletionRequest::new("next"))
+        .await
+        .expect("the next turn completes");
+    assert_eq!(raw_response(next)["id"], "resp_2");
+    assert_eq!(
+        create(&script, 1).get("previous_response_id"),
+        Some(&json!("resp_warm"))
+    );
+    assert!(
+        !script.sent()[1].contains("\"generate\""),
+        "{}",
+        script.sent()[1]
+    );
+}
+
+/// A turn continues the last completed or incomplete response, unless its
+/// request names its own `previous_response_id`; after
+/// `clear_previous_response_id` it continues none.
+#[tokio::test]
+async fn the_next_turn_continues_the_chain_unless_named_or_cleared() {
+    let script = Script::turns([
+        vec![response_event(
+            "response.completed",
+            response_with("resp_1", "completed"),
+            1,
+        )],
+        vec![response_event(
+            "response.incomplete",
+            response_with("resp_2", "incomplete"),
+            2,
+        )],
+        vec![response_event(
+            "response.completed",
+            response_with("resp_3", "completed"),
+            3,
+        )],
+        vec![response_event(
+            "response.completed",
+            response_with("resp_4", "completed"),
+            4,
+        )],
+    ]);
+    let client = test_client();
+    let mut session = session(&client, &script);
+
+    session
+        .completion(CompletionRequest::new("first"))
+        .await
+        .expect("completes");
+    let mut named = CompletionRequest::new("second");
+    named.additional_params = Some(json!({"previous_response_id": "resp_other"}));
+    session.completion(named).await.expect("completes");
+    assert_eq!(
+        session.previous_response_id(),
+        Some("resp_2"),
+        "an incomplete turn chains"
+    );
+    session
+        .completion(CompletionRequest::new("third"))
+        .await
+        .expect("completes");
+    session.clear_previous_response_id();
+    session
+        .completion(CompletionRequest::new("fourth"))
+        .await
+        .expect("completes");
+
+    let creates: Vec<_> = (0..4).map(|n| create(&script, n)).collect();
+    let chain: Vec<_> = creates
+        .iter()
+        .map(|frame| frame.get("previous_response_id"))
+        .collect();
+    assert_eq!(
+        chain,
+        [
+            None,
+            Some(&json!("resp_other")),
+            Some(&json!("resp_2")),
+            None
+        ]
+    );
+}
+
+/// A turn dropped before the connection accepted its `response.create`
+/// leaves the session idle: nothing was sent, nothing is in flight, and the
+/// next turn runs.
+#[tokio::test]
+async fn a_turn_dropped_before_its_create_is_accepted_leaves_the_session_idle() {
+    let script = Script::turn([response_event(
+        "response.completed",
+        response_with("resp_1", "completed"),
+        1,
+    )])
+    .holding_sends(1);
+    let client = test_client();
+    let mut session = session(&client, &script);
+
+    {
+        let mut pending = Box::pin(session.completion(CompletionRequest::new("dropped")));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+    }
+    assert!(script.sent().is_empty());
+    let idle = session.next_event().await.expect_err("nothing in flight");
+    assert!(idle.to_string().contains("currently in flight"), "{idle}");
+
+    let response = session
+        .completion(CompletionRequest::new("next"))
+        .await
+        .expect("the next turn runs");
+    assert_eq!(raw_response(response)["id"], "resp_1");
+    assert_eq!(script.sent().len(), 1);
+}
+
+/// Baseline-only setup: the old API makes the caller pull the abandoned
+/// turn's terminal event itself. Replaced in PR3, where the session drains
+/// an abandoned turn through its terminal delimiter or invalidates the link,
+/// so the test drives the session and never the abandoned handle.
+async fn drain_abandoned_turn(session: &mut TestSession) {
+    session
+        .next_event()
+        .await
+        .expect("the abandoned turn's end");
+}
+
+/// A turn dropped after the connection accepted its `response.create` holds
+/// the session: no second create is sent before the dropped turn's terminal
+/// event, after which the session runs the next turn, continuing the
+/// dropped one.
+#[tokio::test]
+async fn a_turn_dropped_after_its_create_is_accepted_holds_the_session_until_its_end() {
+    let script = Script::turns([
+        vec![],
+        vec![response_event(
+            "response.completed",
+            response_with("resp_2", "completed"),
+            2,
+        )],
+    ])
+    .stalling();
+    let client = test_client();
+    let mut session = session(&client, &script);
+
+    {
+        let mut pending = Box::pin(session.completion(CompletionRequest::new("dropped")));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+    }
+    assert_eq!(script.sent().len(), 1, "the create was accepted");
+    // Whether the early turn fails or waits is not pinned; it sends nothing.
+    // Polled once and dropped, so a session that waits for the delimiter
+    // passes as well as one that refuses.
+    {
+        let mut early = Box::pin(session.send(CompletionRequest::new("early")));
+        let _ = futures::poll!(early.as_mut());
+    }
+    assert_eq!(
+        script.sent().len(),
+        1,
+        "no second create before the delimiter"
+    );
+
+    script.push(response_event(
+        "response.completed",
+        response_with("resp_1", "completed"),
+        1,
+    ));
+    drain_abandoned_turn(&mut session).await;
+
+    let response = session
+        .completion(CompletionRequest::new("second"))
+        .await
+        .expect("the next turn runs");
+    assert_eq!(raw_response(response)["id"], "resp_2");
+    assert_eq!(script.sent().len(), 2);
+    assert_eq!(
+        create(&script, 1).get("previous_response_id"),
+        Some(&json!("resp_1"))
+    );
 }

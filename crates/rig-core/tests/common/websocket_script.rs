@@ -60,6 +60,8 @@ struct ScriptState {
     drained: WhenDrained,
     /// The wait before each scripted frame, if any.
     paced: Option<Duration>,
+    /// How many of the next writes never complete and are never seen.
+    held: usize,
 }
 
 /// A scripted connection, cloneable so a test can inspect what the session
@@ -112,6 +114,23 @@ impl Script {
         self
     }
 
+    /// A script whose first `count` writes never complete: the peer never
+    /// accepts them, so they are not [`Self::sent`] and release no turn.
+    #[must_use]
+    pub fn holding_sends(self, count: usize) -> Self {
+        self.0.lock().expect("script lock").held = count;
+        self
+    }
+
+    /// Queue `payload` for the session to read next, outside any turn.
+    pub fn push(&self, payload: String) {
+        self.0
+            .lock()
+            .expect("script lock")
+            .inbound
+            .push_back(Frame::Text(payload));
+    }
+
     /// Every text payload the session has written, in order.
     pub fn sent(&self) -> Vec<String> {
         self.0.lock().expect("script lock").sent.clone()
@@ -133,6 +152,10 @@ struct ScriptedConnection(Script);
 impl WebSocketConnection for ScriptedConnection {
     fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, http_client::Result<()>> {
         let mut state = self.0.0.lock().expect("script lock");
+        if state.held > 0 {
+            state.held -= 1;
+            return Box::pin(std::future::pending());
+        }
         match frame {
             Frame::Text(text) => state.sent.push(text),
             other => panic!("the session only writes text frames, got {other:?}"),
