@@ -383,9 +383,13 @@ impl PreparedBody {
         (matches!(self.format, BodyFormat::Opaque)).then_some(&self.metadata)
     }
 
-    fn withhold(&mut self) {
-        self.format = BodyFormat::Opaque;
-        self.bytes = Bytes::new();
+    /// Make this body opaque, returning it as it was.
+    fn withhold(&mut self) -> Self {
+        Self {
+            bytes: std::mem::take(&mut self.bytes),
+            format: std::mem::replace(&mut self.format, BodyFormat::Opaque),
+            metadata: self.metadata.clone(),
+        }
     }
 
     pub(crate) fn is_binary(&self) -> bool {
@@ -765,20 +769,31 @@ impl Scrubber {
         for body in request_body.iter().chain(&response_body) {
             self.learn_body_parts(body);
         }
-        if (request_vetoed || response_vetoed)
-            && let Some(body) = &mut request_body
-        {
-            body.withhold();
-        }
+        let vetoed = request_body
+            .as_mut()
+            .filter(|_| request_vetoed || response_vetoed)
+            .map(PreparedBody::withhold);
         let mut prepared = PreparedExchange {
             request_body,
             response_body,
         };
-        self.finish_preparing(&mut prepared);
+        let propagated = self.finish_preparing(&mut prepared);
+        // A cassette numbers its placeholders across the session, counting
+        // secrets in the bodies it withholds.
+        if self.purpose == Purpose::Cassette {
+            for body in vetoed.into_iter().chain(propagated) {
+                self.scrub_prepared(body);
+            }
+        }
         prepared
     }
 
-    pub(crate) fn finish_preparing(&mut self, prepared: &mut PreparedExchange) {
+    /// Withhold bodies that cannot be read, and a response whose request is
+    /// withheld, returning that response as it was before.
+    pub(crate) fn finish_preparing(
+        &mut self,
+        prepared: &mut PreparedExchange,
+    ) -> Option<PreparedBody> {
         for body in prepared
             .request_body
             .iter_mut()
@@ -793,14 +808,12 @@ impl Scrubber {
                 .as_deref()
                 .map(|text| self.scrub_text(text));
         }
-        if prepared.request_withheld().is_some()
-            && let Some(body) = &mut prepared.response_body
-        {
-            body.withhold();
-            body.metadata.content_type = body.metadata.content_type.as_deref().map(|value| {
-                protocol_header("content-type", value).unwrap_or_else(|| REDACTED.to_owned())
-            });
-        }
+        prepared.request_withheld()?;
+        let body = prepared.response_body.as_mut()?;
+        body.metadata.content_type = body.metadata.content_type.as_deref().map(|value| {
+            protocol_header("content-type", value).unwrap_or_else(|| REDACTED.to_owned())
+        });
+        Some(body.withhold())
     }
 
     fn body_requires_withholding(&self, body: &PreparedBody) -> bool {

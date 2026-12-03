@@ -359,6 +359,25 @@ fn gemini_interactions_policy_requires_api_key_header() {
     assert!(required_headers_present(policy, &request.headers));
 }
 
+/// A direct recorder for `provider` at `origin`, with the directory holding its ledger.
+fn direct_recorder(provider: &str, origin: &str) -> (DirectRecorder, assert_fs::TempDir) {
+    let ledger_dir = assert_fs::TempDir::new().expect("ledger directory");
+    let recorder = DirectRecorder {
+        interactions: Arc::default(),
+        ledger: Arc::new(ledger::LedgerTarget {
+            path: ledger_dir.path().join("ledger.jsonl"),
+            provider: provider.to_owned(),
+            scenario: "direct".to_owned(),
+            origin: origin.to_owned(),
+        }),
+        refusals: Arc::default(),
+        scrubber: Arc::default(),
+        in_flight: Arc::default(),
+        started: Arc::default(),
+    };
+    (recorder, ledger_dir)
+}
+
 /// A streamed reply through a direct session's client is kept whole, so a
 /// streaming request recorded without the proxy replays.
 #[tokio::test]
@@ -366,21 +385,8 @@ async fn direct_recording_keeps_a_streamed_reply() {
     use futures::StreamExt;
     use rig_core::http_client::HttpClientExt;
 
-    let interactions = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let ledger_dir = assert_fs::TempDir::new().expect("ledger directory");
-    let recorder = DirectRecorder {
-        interactions: interactions.clone(),
-        ledger: Arc::new(ledger::LedgerTarget {
-            path: ledger_dir.path().join("ledger.jsonl"),
-            provider: "openai".to_owned(),
-            scenario: "streaming/direct".to_owned(),
-            origin: "https://api.example.com".to_owned(),
-        }),
-        refusals: Arc::default(),
-        scrubber: Arc::default(),
-        in_flight: Arc::default(),
-        started: Arc::default(),
-    };
+    let (recorder, _ledger) = direct_recorder("openai", "https://api.example.com");
+    let interactions = recorder.interactions.clone();
     let sse = "data: {\"text\":\"hi\"}\n\ndata: [DONE]\n\n";
     let provider = rig_core::test_utils::MockStreamingClient {
         sse_bytes: Bytes::from_static(sse.as_bytes()),
@@ -408,23 +414,49 @@ async fn direct_recording_keeps_a_streamed_reply() {
     assert_eq!(interaction.then.body.as_deref(), Some(sse));
 }
 
+/// A withheld exchange still numbers the session's placeholders, so a later
+/// token gets the same placeholder as when the first exchange was readable.
+#[test]
+fn withheld_exchange_keeps_placeholder_numbering() {
+    let (recorder, _ledger) = direct_recorder("openai", "https://api.example.com");
+    for (number, key, token) in [
+        (1, b"\xffkey".as_slice(), "first-token"),
+        (2, b"key", "second-token"),
+    ] {
+        let body = format!(r#"{{"access_token":"{token}"}}"#);
+        recorder.keep_exchange(
+            number,
+            DirectHttpRequest {
+                method: "POST",
+                uri: "https://api.example.com/oauth/token",
+                headers: [
+                    ("content-type", b"application/json".as_slice()),
+                    ("x-api-key", key),
+                ],
+                body: b"{}",
+            },
+            DirectHttpResponse {
+                status: 200,
+                headers: [("content-type", b"application/json".as_slice())],
+                body: body.as_bytes(),
+            },
+        );
+    }
+    let interactions = recorder.interactions.lock().unwrap();
+    let bodies: Vec<_> = interactions
+        .iter()
+        .map(|(_, interaction)| interaction.then.body.clone())
+        .collect();
+    assert_eq!(
+        bodies,
+        [None, Some(r#"{"access_token":"id_REDACTED_2"}"#.to_owned())]
+    );
+}
+
 #[tokio::test]
 async fn direct_recorder_omits_sigv4_headers() {
-    let interactions = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let ledger_dir = assert_fs::TempDir::new().expect("ledger directory");
-    let recorder = DirectRecorder {
-        interactions: interactions.clone(),
-        ledger: Arc::new(ledger::LedgerTarget {
-            path: ledger_dir.path().join("ledger.jsonl"),
-            provider: "bedrock".to_owned(),
-            scenario: "agent/completion_smoke".to_owned(),
-            origin: "https://bedrock-runtime.us-east-1.amazonaws.com".to_owned(),
-        }),
-        refusals: Arc::default(),
-        scrubber: Arc::default(),
-        in_flight: Arc::default(),
-        started: Arc::default(),
-    };
+    let (recorder, _ledger) =
+        direct_recorder("bedrock", "https://bedrock-runtime.us-east-1.amazonaws.com");
 
     recorder.record_http_interaction(
         DirectHttpRequest {
@@ -448,7 +480,8 @@ async fn direct_recorder_omits_sigv4_headers() {
         },
     );
 
-    let interactions: Vec<_> = interactions
+    let interactions: Vec<_> = recorder
+        .interactions
         .lock()
         .unwrap()
         .iter()
