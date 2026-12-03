@@ -70,6 +70,8 @@ pub(super) struct Offered {
     answers: AtomicU64,
     /// Wakes the app's loop when an answer comes.
     wake: Mutex<Option<Wake>>,
+    #[cfg(test)]
+    pub(super) deadline_secs: AtomicU64,
 }
 
 #[derive(Default)]
@@ -265,12 +267,15 @@ impl Offered {
         state.asked = Asking::Running(waiting);
         let (epoch, offered) = (state.epoch, Arc::clone(self));
         let (auth, http) = (auth.clone(), http.clone());
-        let policy = self.pace.retry;
+        let (policy, deadline) = (self.pace.retry, LIST_TIMEOUT);
+        #[cfg(test)]
+        let deadline = std::num::NonZeroU64::new(self.deadline_secs.load(Ordering::Acquire))
+            .map_or(deadline, |s| Duration::from_secs(s.get()));
         let pool = IoTaskPool::get_or_init(TaskPool::default);
         let asking = async move {
             let mut retried = 0;
             loop {
-                let asked = fetch(&auth, &http).await;
+                let asked = fetch(&auth, &http, deadline).await;
                 let verdict = match &asked {
                     Err(failure) if retries => policy.verdict(failure, retried, SystemTime::now()),
                     _ => Verdict::Final,
@@ -325,8 +330,8 @@ impl Offered {
 
 /// The account's models, asked once within the list's deadline, which also
 /// covers a refresh of the credential that waits for other rig processes.
-async fn fetch(auth: &Authenticator, http: &DynHttpClient) -> Asked {
-    let asked = timeout(LIST_TIMEOUT, async {
+async fn fetch(auth: &Authenticator, http: &DynHttpClient, deadline: Duration) -> Asked {
+    let asked = timeout(deadline, async {
         match auth.auth_context(http).await {
             Ok(context) => account_models(&context, http)
                 .await
@@ -336,7 +341,7 @@ async fn fetch(auth: &Authenticator, http: &DynHttpClient) -> Asked {
         }
     });
     asked.await.unwrap_or_else(|_| {
-        let why = format!("no answer in {} s", LIST_TIMEOUT.as_secs());
+        let why = format!("no answer in {} s", deadline.as_secs());
         Err(ErrorReport::new(ErrorKind::Timeout, why).with_retryable(true))
     })
 }

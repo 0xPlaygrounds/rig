@@ -785,25 +785,29 @@ fn a_credential_refresh_that_never_answers_ends_with_the_lists_deadline() {
     };
     let lists = [(200, SOL)];
     // Expired: asking first refreshes it, which the backend never answers.
-    let (app, _, _) = signed_in("login-stalled", (&backend, &lists), 0, |_| {});
+    let (app, _, _) = signed_in("login-stalled", (&backend, &lists), 0, |app| {
+        let offered = &app.world().resource::<super::Session>().offered;
+        assert_eq!(offered.deadline_secs.load(Ordering::Relaxed), 0);
+        offered.deadline_secs.store(1, Ordering::Release);
+    });
     let gate = gate_on_sol(&app, &backend);
     assert!(gate.is_some(), "the catalog lists GPT-6.1 Sol");
     let Some(gate) = gate else { return };
     let started = std::time::Instant::now();
     let refused = denied(&gate);
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     // A timeout, which may be retried and which signing in again would not
     // mend.
     let timed_out = refused.as_ref().is_some_and(|report| {
         report.kind == rig_core::error::ErrorKind::Timeout
             && report.retryable
-            && report.message.contains("no answer in 10 s")
+            && report.message.contains("no answer in 1 s")
             && !report.message.contains("sign in")
     });
     assert!(timed_out, "{refused:?}");
     let sol = status(app.world(), "gpt-6.1-sol");
     let said = matches!(&sol, Some(ModelStatus::Unavailable(why))
-        if why.contains("no answer in 10 s") && !why.contains("sign in"));
+        if why.contains("no answer in 1 s") && !why.contains("sign in"));
     assert!(said, "{sol:?}");
     assert_eq!(backend.listed.load(Ordering::SeqCst), 0);
 }

@@ -29,9 +29,9 @@ case "$task" in
   crash*) echo boom >&2; rm "$d/run/$$"; exit 3;;
   noisy*) for n in 1 2 3 4 5 6 7; do echo "line $n" >&2; done; rm "$d/run/$$"; exit 3;;
   slow*) sleep 30;;
-  meet4*) i=0; while [ "$(ls "$d/run" | wc -l)" -lt 4 ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
+  meet4*) i=0; while [ ! -e "$d/met4" ] && [ $i -lt 200 ]; do n=$(ls "$d/run" | wc -l); [ "$n" -ge 4 ] && touch "$d/met4" && break; sleep 0.05; i=$((i+1)); done
          ls "$d/run" | wc -l >> "$d/counts";;
-  wait*) i=0; while [ "$(ls "$d/run" | wc -l)" -lt 10 ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
+  wait*) i=0; while [ ! -e "$d/met10" ] && [ $i -lt 200 ]; do n=$(ls "$d/run" | wc -l); [ "$n" -ge 10 ] && touch "$d/met10" && break; sleep 0.05; i=$((i+1)); done
          ls "$d/run" | wc -l >> "$d/counts";;
   long*) printf '{"v":3,"type":"exit","code":0,"answer":"%s","usage_complete":true}\n' "$(head -c 200000 /dev/zero | tr '\0' 'y')"; rm "$d/run/$$"; exit 0;;
   old*) echo '{"v":2,"type":"exit","code":0,"answer":"old"}'; rm "$d/run/$$"; exit 0;;
