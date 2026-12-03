@@ -1,5 +1,5 @@
 use super::*;
-use crate::http_client::{self, HttpClientExt, MultipartForm};
+use crate::http_client::{self, HttpClientExt, MultipartForm, Result as HttpResult};
 use crate::test_utils::MockStreamingClient;
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use bytes::Bytes;
@@ -13,11 +13,8 @@ impl HttpClientExt for HeldOpenClient {
     fn send(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         let client = MockStreamingClient {
             sse_bytes: self.0.clone(),
@@ -28,11 +25,8 @@ impl HttpClientExt for HeldOpenClient {
     fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         let client = MockStreamingClient {
             sse_bytes: self.0.clone(),
@@ -43,9 +37,9 @@ impl HttpClientExt for HeldOpenClient {
     async fn send_streaming(
         &self,
         _req: Request<Bytes>,
-    ) -> http_client::Result<Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>> {
+    ) -> HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
         let stream = futures::stream::iter([Ok(self.0.clone())]).chain(futures::stream::pending());
-        let body: WasmBoxedStream<'static, http_client::Result<Bytes>> = Box::pin(stream);
+        let body: WasmBoxedStream<'static, HttpResult<Bytes>> = Box::pin(stream);
         Response::builder()
             .status(http::StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "text/event-stream")

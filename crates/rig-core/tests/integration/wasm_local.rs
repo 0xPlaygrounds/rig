@@ -1,12 +1,9 @@
 //! On browser wasm, `Serve`, `ErasedHandler::handle`, `Reply::Stream`, and
-//! `DynamicTool::new_with_context` accept `!Send`/`!Sync` state (such as `Rc`)
-//! held across awaits and stream polls. Compiles only on wasm32 (`cargo check
-//! --locked -p rig-core --target wasm32-unknown-unknown --test integration`).
+//! `DynamicTool::new_with_context` accept `!Send`/`!Sync` `Rc` state held
+//! across awaits and stream polls. Compiles only on wasm32.
 #![cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 
-use std::cell::Cell;
-use std::rc::Rc;
-use std::task::Poll;
+use std::{cell::Cell, rc::Rc, task::Poll};
 
 use futures::StreamExt;
 use rig_core::{
@@ -20,7 +17,6 @@ struct LocalStreamHandler(Rc<Cell<u32>>);
 
 impl Serve for LocalStreamHandler {
     type Family = family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("local"),
@@ -30,7 +26,6 @@ impl Serve for LocalStreamHandler {
             layers: Vec::new(),
         }
     }
-
     async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
         let count = Rc::clone(&self.0);
         std::future::ready(()).await;
@@ -54,15 +49,12 @@ pub async fn exercise_local_handler_stream_and_tool(
     name: ToolName,
 ) -> Result<u32, rig_core::error::ErrorReport> {
     let shared = Rc::new(Cell::new(0u32));
-    let handler = ErasedHandler::new(LocalStreamHandler(Rc::clone(&shared)));
-    let reply = handler
-        .handle(
-            EffectKind::Custom {
-                kind: std::sync::Arc::from("wasm"),
-                payload: serde_json::Value::Null,
-            },
-            Dispatch::new(EffectId::from_raw(1), true),
-        )
+    let kind = EffectKind::Custom {
+        kind: std::sync::Arc::from("wasm"),
+        payload: serde_json::Value::Null,
+    };
+    let reply = ErasedHandler::new(LocalStreamHandler(Rc::clone(&shared)))
+        .handle(kind, Dispatch::new(EffectId::from_raw(1), true))
         .await;
     let mut stream = reply.into_stream();
     let _ = futures::poll!(stream.next());
@@ -70,7 +62,7 @@ pub async fn exercise_local_handler_stream_and_tool(
     let captured = Rc::clone(&shared);
     let tool = DynamicTool::new_with_context(
         name,
-        "local wasm tool",
+        "local",
         serde_json::json!({}),
         move |ctx: &mut ToolContext, args| {
             let local = Rc::clone(&captured);
@@ -82,14 +74,12 @@ pub async fn exercise_local_handler_stream_and_tool(
             })
         },
     );
+    let call = EffectKind::ToolCall {
+        name: "local".into(),
+        args: "{}".into(),
+    };
     let _ = ErasedHandler::new(tool)
-        .handle(
-            EffectKind::ToolCall {
-                name: "local".to_owned(),
-                args: "{}".to_owned(),
-            },
-            Dispatch::new(EffectId::from_raw(2), false),
-        )
+        .handle(call, Dispatch::new(EffectId::from_raw(2), false))
         .await
         .into_outcome()
         .await?;

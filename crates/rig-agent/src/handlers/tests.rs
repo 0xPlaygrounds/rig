@@ -222,7 +222,9 @@ async fn dropping_a_streamed_model_dispatch_drops_source_and_records_cancellatio
     let records = RecordBuffer::new();
     handlers.record_to(records.clone());
 
-    let model: super::ModelHandle = handlers.handle(&HandlerKey::from("pending")).expect("handle");
+    let model: super::ModelHandle = handlers
+        .handle(&HandlerKey::from("pending"))
+        .expect("handle");
     let mut stream = model.stream(CompletionRequest::new("hi"));
     assert!(futures::poll!(stream.next()).is_pending());
     assert!(futures::poll!(stream.next()).is_pending());

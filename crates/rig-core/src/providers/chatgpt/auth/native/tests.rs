@@ -3,11 +3,13 @@ use super::{
     format_refresh_error, should_reauthenticate_after_refresh,
 };
 use crate::error::BoxError;
+use crate::http_client::{self, HttpClientExt, MultipartForm, Result as HttpResult};
 use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
 use crate::providers::chatgpt::auth::{AuthSource, Authenticator, STORE_KEY};
 use crate::test_utils::{MockHttpResponse, RecordingHttpClient, SequencedHttpClient};
-use crate::wasm_compat::WasmBoxedFuture;
-use http::StatusCode;
+use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
 use std::sync::Arc;
 
 #[test]
@@ -636,65 +638,38 @@ async fn a_zero_interval_is_clamped() -> anyhow::Result<()> {
 /// `HttpClientExt` contract does not forbid.
 struct OkWithStatus(StatusCode, &'static str);
 
-impl crate::http_client::HttpClientExt for OkWithStatus {
+impl HttpClientExt for OkWithStatus {
     fn send(
         &self,
-        _req: http::Request<bytes::Bytes>,
-    ) -> impl Future<
-        Output = crate::http_client::Result<
-            http::Response<
-                crate::wasm_compat::WasmBoxedFuture<
-                    'static,
-                    crate::http_client::Result<bytes::Bytes>,
-                >,
-            >,
-        >,
-    > + crate::wasm_compat::WasmCompatSend
+        _: Request<Bytes>,
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         let (status, body) = (self.0, self.1);
         async move {
-            let body: crate::wasm_compat::WasmBoxedFuture<
-                'static,
-                crate::http_client::Result<bytes::Bytes>,
-            > = Box::pin(async move { Ok(bytes::Bytes::from_static(body.as_bytes())) });
-            http::Response::builder()
+            let body = Box::pin(async move { Ok(Bytes::from_static(body.as_bytes())) }) as _;
+            Response::builder()
                 .status(status)
                 .body(body)
-                .map_err(crate::http_client::Error::Protocol)
+                .map_err(http_client::Error::Protocol)
         }
     }
 
     fn send_multipart(
         &self,
-        _req: http::Request<crate::http_client::MultipartForm>,
-    ) -> impl Future<
-        Output = crate::http_client::Result<
-            http::Response<
-                crate::wasm_compat::WasmBoxedFuture<
-                    'static,
-                    crate::http_client::Result<bytes::Bytes>,
-                >,
-            >,
-        >,
-    > + crate::wasm_compat::WasmCompatSend
+        _: Request<MultipartForm>,
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
-        std::future::ready(Err(crate::http_client::Error::StreamEnded))
+        std::future::ready(Err(http_client::Error::StreamEnded))
     }
 
     fn send_streaming(
         &self,
-        _req: http::Request<bytes::Bytes>,
-    ) -> impl Future<
-        Output = crate::http_client::Result<
-            http::Response<
-                crate::wasm_compat::WasmBoxedStream<
-                    'static,
-                    crate::http_client::Result<bytes::Bytes>,
-                >,
-            >,
-        >,
-    > + crate::wasm_compat::WasmCompatSend {
-        std::future::ready(Err(crate::http_client::Error::StreamEnded))
+        _: Request<Bytes>,
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
+        std::future::ready(Err(http_client::Error::StreamEnded))
     }
 }
 

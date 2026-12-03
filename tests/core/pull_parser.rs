@@ -5,7 +5,7 @@ use rig::completion::CompletionRequest;
 use rig_core::http_client::{Request, Response, StatusCode};
 use rig_core::{
     error::ErrorReport,
-    http_client::{self, HttpClientExt, MultipartForm},
+    http_client::{self, HttpClientExt, MultipartForm, Result as HttpResult},
     providers::{anthropic::wire::AnthropicConfig, openai::OpenAIConfig},
     streaming::Relayed,
     wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend},
@@ -48,11 +48,8 @@ impl HttpClientExt for Replay {
     fn send(
         &self,
         _: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         std::future::ready(Err(http_client::Error::non_success_with_details(
             StatusCode::NOT_IMPLEMENTED,
@@ -63,11 +60,8 @@ impl HttpClientExt for Replay {
     fn send_multipart(
         &self,
         _: Request<MultipartForm>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         std::future::ready(Err(http_client::Error::non_success_with_details(
             StatusCode::NOT_IMPLEMENTED,
@@ -78,12 +72,9 @@ impl HttpClientExt for Replay {
     fn send_streaming(
         &self,
         _: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend {
-        let body: WasmBoxedStream<'static, http_client::Result<Bytes>> = Box::pin(Chunks {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
+        let body: WasmBoxedStream<'static, HttpResult<Bytes>> = Box::pin(Chunks {
             replay: self.clone(),
             offset: 0,
             pending: false,

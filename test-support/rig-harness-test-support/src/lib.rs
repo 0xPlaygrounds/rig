@@ -16,7 +16,8 @@ use bevy_time::TimeUpdateStrategy;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::effect::EffectId;
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, Method, MultipartForm, Request, Response, Uri,
+    self, Bytes, DynHttpClient, HttpClientExt, Method, MultipartForm, Request, Response,
+    Result as HttpResult, Uri,
 };
 use rig_core::message::{Message as ChatMessage, ToolFunction, ToolName};
 use rig_core::operation::Completion;
@@ -214,7 +215,7 @@ pub struct Offline;
 impl Offline {
     /// The refusal of a request to `uri` with `method`. The query is left
     /// out, as some providers put the key there.
-    fn refuse<T>(method: &Method, uri: &Uri) -> http_client::Result<T> {
+    fn refuse<T>(method: &Method, uri: &Uri) -> HttpResult<T> {
         let host = uri.host().unwrap_or_default();
         let port = uri
             .port_u16()
@@ -230,11 +231,8 @@ impl HttpClientExt for Offline {
     fn send(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         std::future::ready(Self::refuse(req.method(), req.uri()))
     }
@@ -242,11 +240,8 @@ impl HttpClientExt for Offline {
     fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         std::future::ready(Self::refuse(req.method(), req.uri()))
     }
@@ -254,11 +249,8 @@ impl HttpClientExt for Offline {
     fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         std::future::ready(Self::refuse(req.method(), req.uri()))
     }
 }

@@ -8,7 +8,7 @@ use std::task::Poll;
 use futures::executor::block_on;
 
 use super::*;
-use crate::http_client::{self, MultipartForm, Request, Response};
+use crate::http_client::{self, MultipartForm, Request, Response, Result as HttpResult};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 
 #[derive(Clone)]
@@ -40,11 +40,8 @@ impl HttpClientExt for Scripted {
     fn send(
         &self,
         _: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         ready(Err(http_client::Error::StreamEnded))
     }
@@ -52,11 +49,8 @@ impl HttpClientExt for Scripted {
     fn send_multipart(
         &self,
         _: Request<MultipartForm>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         ready(Err(http_client::Error::StreamEnded))
     }
@@ -64,11 +58,8 @@ impl HttpClientExt for Scripted {
     fn send_streaming(
         &self,
         request: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         let mut chunks = self.chunks.clone().into_iter();
         let polls = self.polls.clone();
         let stall = self.stall;
@@ -83,7 +74,7 @@ impl HttpClientExt for Scripted {
                     "request recorder poisoned",
                 )));
             }
-            let body: WasmBoxedStream<'static, http_client::Result<Bytes>> =
+            let body: WasmBoxedStream<'static, HttpResult<Bytes>> =
                 Box::pin(futures::stream::poll_fn(move |_| {
                     polls.fetch_add(1, Ordering::SeqCst);
                     match chunks.next() {

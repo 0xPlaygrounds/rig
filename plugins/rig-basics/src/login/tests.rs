@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use rig_core::catalog::{Catalog, Connector, ModelStatus};
 use rig_core::http_client::{
     self, Bytes, DynHttpClient, HttpClientExt, MultipartForm, Request, Response,
+    Result as HttpResult,
 };
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use rig_ecs::prelude::*;
@@ -54,11 +55,8 @@ impl HttpClientExt for Backend {
     fn send(
         &self,
         _: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         // A credential refresh.
         let stalls = self.stalls;
@@ -73,11 +71,8 @@ impl HttpClientExt for Backend {
     fn send_multipart(
         &self,
         _: Request<MultipartForm>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         ready(Err(http_client::Error::StreamEnded))
     }
@@ -85,11 +80,8 @@ impl HttpClientExt for Backend {
     fn send_streaming(
         &self,
         request: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         let listing = request.uri().path().ends_with("/models");
         let (status, body) = match listing {
             true => {
@@ -117,7 +109,7 @@ impl HttpClientExt for Backend {
             sender
                 .try_send(Ok(Bytes::from_static(body.as_bytes())))
                 .ok();
-            let chunks: WasmBoxedStream<'static, http_client::Result<Bytes>> = Box::pin(chunks);
+            let chunks: WasmBoxedStream<'static, HttpResult<Bytes>> = Box::pin(chunks);
             Ok(Response::builder().status(status).body(chunks)?)
         }
     }

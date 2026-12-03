@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rig_core::http_client::{self, Bytes, HttpClientExt, MultipartForm, Request, Response};
+use rig_core::http_client::{
+    Bytes, HttpClientExt, MultipartForm, Request, Response, Result as HttpResult,
+};
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 
 use super::*;
@@ -38,11 +40,8 @@ impl HttpClientExt for PendingHttp {
     fn send(
         &self,
         _request: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         self.hang()
     }
@@ -50,11 +49,8 @@ impl HttpClientExt for PendingHttp {
     fn send_multipart(
         &self,
         _request: Request<MultipartForm>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         self.hang()
     }
@@ -62,11 +58,8 @@ impl HttpClientExt for PendingHttp {
     fn send_streaming(
         &self,
         _request: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         self.hang()
     }
 }

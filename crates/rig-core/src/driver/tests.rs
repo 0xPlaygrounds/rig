@@ -1177,50 +1177,38 @@ fn a_unary_embedding_records_its_model_and_usage_on_its_span() -> anyhow::Result
 #[test]
 fn a_modality_reply_normalizes_empty_model_and_id_before_recording_on_its_span()
 -> anyhow::Result<()> {
-    use tracing::subscriber::with_default;
-
     #[derive(Clone)]
     struct EmptyMeta;
-
     impl Transport<super::Local<crate::operation::Rerank>> for EmptyMeta {
         fn send(
             &self,
-            _request: crate::operation::RerankRequest,
-            _exchange: super::Exchange,
+            _: crate::operation::RerankRequest,
+            _: super::Exchange,
         ) -> super::Opening<super::Step<crate::operation::Rerank>> {
-            let mut response = crate::rerank::RerankResponse::new(Vec::new());
-            response.model = Some(String::new());
-            response.response_id = Some(String::new());
-            response.usage.input_tokens = Some(7);
+            let mut res = crate::rerank::RerankResponse::new(Vec::new());
+            (res.model, res.response_id, res.usage.input_tokens) =
+                (Some(String::new()), Some(String::new()), Some(7));
             super::Opening::ready(super::Opened::new(futures::stream::iter([Ok(
-                super::Step::End(response),
+                super::Step::End(res),
             )])))
         }
     }
 
     let capture = TraceCapture::default();
-    let model = Model::new(super::Local::<crate::operation::Rerank>::new("stub"), EmptyMeta);
-    let response = with_default(capture.subscriber(), || {
-        futures::executor::block_on(model.call(crate::operation::RerankRequest {
-            query: "q".to_owned(),
-            documents: Vec::new(),
-        }))
+    let model = Model::new(
+        super::Local::<crate::operation::Rerank>::new("stub"),
+        EmptyMeta,
+    );
+    let req = crate::operation::RerankRequest {
+        query: "q".into(),
+        documents: Vec::new(),
+    };
+    let response = tracing::subscriber::with_default(capture.subscriber(), || {
+        futures::executor::block_on(model.call(req))
     })?;
-    anyhow::ensure!(
-        capture.values_of("gen_ai.response.model").is_empty(),
-        "empty model must not be recorded on span: {:?}",
-        capture.values_of("gen_ai.response.model")
-    );
-    anyhow::ensure!(
-        capture.values_of("gen_ai.response.id").is_empty(),
-        "empty response id must not be recorded on span: {:?}",
-        capture.values_of("gen_ai.response.id")
-    );
-    anyhow::ensure!(
-        capture.values_of("gen_ai.usage.input_tokens") == [json!(7)],
-        "usage must still be recorded on span: {:?}",
-        capture.values_of("gen_ai.usage.input_tokens")
-    );
+    anyhow::ensure!(capture.values_of("gen_ai.response.model").is_empty());
+    anyhow::ensure!(capture.values_of("gen_ai.response.id").is_empty());
+    anyhow::ensure!(capture.values_of("gen_ai.usage.input_tokens") == [json!(7)]);
     anyhow::ensure!(response.model.is_none() && response.response_id.is_none());
     Ok(())
 }

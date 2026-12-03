@@ -15,7 +15,9 @@ use rig_core::completion::{
     ToolDefinition,
 };
 use rig_core::error::ProviderError;
-use rig_core::http_client::{self, Bytes, HttpClientExt, MultipartForm, Request, Response};
+use rig_core::http_client::{
+    self, Bytes, HttpClientExt, MultipartForm, Request, Response, Result as HttpResult,
+};
 use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Origin, StopReason};
 use rig_core::operation::Completion;
 use rig_core::providers::anthropic::AnthropicConfig;
@@ -66,11 +68,8 @@ impl HttpClientExt for Replay {
     fn send(
         &self,
         _req: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         std::future::ready(Err(refused()))
     }
@@ -78,11 +77,8 @@ impl HttpClientExt for Replay {
     fn send_multipart(
         &self,
         _req: Request<MultipartForm>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         std::future::ready(Err(refused()))
     }
@@ -90,11 +86,8 @@ impl HttpClientExt for Replay {
     fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         let body = req.into_body();
         if let Ok(mut sent) = self.sent.lock() {
             *sent = body;
@@ -102,8 +95,8 @@ impl HttpClientExt for Replay {
         let reply = self.reply.clone();
         async move {
             let reply = reply.ok_or_else(refused)?;
-            let chunks: Vec<http_client::Result<Bytes>> = reply.iter().cloned().map(Ok).collect();
-            let stream: WasmBoxedStream<'static, http_client::Result<Bytes>> =
+            let chunks: Vec<HttpResult<Bytes>> = reply.iter().cloned().map(Ok).collect();
+            let stream: WasmBoxedStream<'static, HttpResult<Bytes>> =
                 Box::pin(futures::stream::iter(chunks));
             Response::builder()
                 .status(http_client::StatusCode::OK)

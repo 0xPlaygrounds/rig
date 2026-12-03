@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use rig_core::catalog::Catalog;
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, MultipartForm, Request, Response, StatusCode,
+    self, Bytes, DynHttpClient, HttpClientExt, MultipartForm, Request, Response,
+    Result as HttpResult, StatusCode,
 };
 use rig_core::providers::registry::ConnectOptions;
 use rig_core::test_utils::MockCompletionModel;
@@ -52,11 +53,8 @@ impl HttpClientExt for Fake {
     fn send(
         &self,
         _: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         future::ready(Err(http_client::Error::permanent("not scripted")))
     }
@@ -64,11 +62,8 @@ impl HttpClientExt for Fake {
     fn send_multipart(
         &self,
         _: Request<MultipartForm>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedFuture<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         future::ready(Err(http_client::Error::permanent("not scripted")))
     }
@@ -76,11 +71,8 @@ impl HttpClientExt for Fake {
     fn send_streaming(
         &self,
         request: Request<Bytes>,
-    ) -> impl Future<
-        Output = http_client::Result<
-            Response<WasmBoxedStream<'static, http_client::Result<Bytes>>>,
-        >,
-    > + WasmCompatSend {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         let body = request.into_body();
         let script = {
             let mut api = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -95,7 +87,7 @@ impl HttpClientExt for Fake {
                 why,
             ))),
         });
-        let stream: WasmBoxedStream<'static, http_client::Result<Bytes>> =
+        let stream: WasmBoxedStream<'static, HttpResult<Bytes>> =
             Box::pin(futures::stream::iter(chunks));
         let response = Response::builder()
             .status(StatusCode::OK)

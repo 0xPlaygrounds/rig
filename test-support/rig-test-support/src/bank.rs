@@ -16,10 +16,13 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::Engine as _;
+use bytes::Bytes;
 use futures::StreamExt as _;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rig_agent::test_utils::MockHttpResponse;
-use rig_core::http_client::{DynHttpClient, HttpClientExt, MultipartForm, Request, Response};
+use rig_core::http_client::{
+    DynHttpClient, HttpClientExt, MultipartForm, Request, Response, Result as HttpResult,
+};
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend};
 use serde::Deserialize;
 
@@ -428,12 +431,9 @@ fn streamed(
 impl HttpClientExt for BankHttpClient {
     fn send(
         &self,
-        _req: Request<bytes::Bytes>,
-    ) -> impl Future<
-        Output = rig_core::http_client::Result<
-            Response<WasmBoxedFuture<'static, rig_core::http_client::Result<bytes::Bytes>>>,
-        >,
-    > + WasmCompatSend
+        _req: Request<Bytes>,
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         std::future::ready(unary(self.next()))
     }
@@ -441,23 +441,17 @@ impl HttpClientExt for BankHttpClient {
     fn send_multipart(
         &self,
         _req: Request<MultipartForm>,
-    ) -> impl Future<
-        Output = rig_core::http_client::Result<
-            Response<WasmBoxedFuture<'static, rig_core::http_client::Result<bytes::Bytes>>>,
-        >,
-    > + WasmCompatSend
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedFuture<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend
     + 'static {
         std::future::ready(unary(self.next()))
     }
 
     fn send_streaming(
         &self,
-        _req: Request<bytes::Bytes>,
-    ) -> impl Future<
-        Output = rig_core::http_client::Result<
-            Response<WasmBoxedStream<'static, rig_core::http_client::Result<bytes::Bytes>>>,
-        >,
-    > + WasmCompatSend {
+        _req: Request<Bytes>,
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         std::future::ready(streamed(self.next()))
     }
 }
