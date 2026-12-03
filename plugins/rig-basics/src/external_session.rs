@@ -128,12 +128,12 @@ pub struct ExternalSession {
     pub issue: Option<String>,
 }
 
-/// In `Last`, after [`RecordRedactSystems`](crate::redact::RecordRedactSystems):
+/// In `Last`, after [`StopTurnsOnExit`](rig_harness::rig_ecs::StopTurnsOnExit):
 /// the systems that flush final session updates, links and close requests to
 /// an external session on exit.
 ///
 /// An active external-session front (such as `rig-linear`) configures this set
-/// in `Last` after [`RecordRedactSystems`](crate::redact::RecordRedactSystems);
+/// in `Last` after [`StopTurnsOnExit`](rig_harness::rig_ecs::StopTurnsOnExit);
 /// when no front is active, the set stays empty and ordering
 /// `.before(SessionCloseSystems)` is a no-op. The order holds only for writers
 /// that name this set.

@@ -29,6 +29,7 @@ use crate::session_log::tests::{edit, push_message};
 use crate::session_log::{
     ConversationChanged, ReflectSaved, SessionLog, SessionLogPlugin, SessionRestored, SessionStore,
 };
+use crate::stage::AppSealExt;
 use crate::stage::{
     AgentPass, Decision, Effect, EffectRequest, ForAgent, HoldOf, Holds, Outcome, PrepareSystems,
     ReadyToSettle, ReadyToStart, Settled, Stage, Started, SupersededBy, Supersedes,
@@ -1083,20 +1084,22 @@ fn put_answer_with_key(
 struct Settling(Vec<String>);
 
 /// A stop puts an answer it commits for a call that never settled, a gate's
-/// decision or a result or error on the call, through the `ResultFilter`,
+/// decision or a result or error on the call, through the outcome seals,
 /// in the conversation and on the call as it settles.
 #[test]
-fn a_stop_puts_an_unsettled_answer_through_the_result_filter() {
+fn a_stop_seals_an_unsettled_answer() {
     for answered in ["decided", "result", "error"] {
         let (app, said, _) = restart_after_crash(|app| {
-            let filter = |answer: &Outcome| {
+            let seal = |answer: &Outcome| {
                 let text = answer.tool_result().output().render();
-                let text = text.replace("ghp_secret", "[hidden]");
+                let text = text
+                    .contains("ghp_secret")
+                    .then(|| text.replace("ghp_secret", "[hidden]"))?;
                 Some(Outcome::from(rig_core::tool::ToolResult::success(
                     text.into(),
                 )))
             };
-            app.insert_resource(crate::tools::ResultFilter(Arc::new(filter)))
+            app.seal_outcomes(seal)
                 .init_resource::<Settling>()
                 .add_observer(
                     |settled: On<Add<Settled>>,

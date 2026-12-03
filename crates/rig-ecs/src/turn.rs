@@ -70,11 +70,11 @@ use super::session_log::{ConversationChanged, SessionLog, save_conversation};
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
-    Admitted, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published, Settled,
-    Started, SupersededBy, Supersedes, Waiting, apply_decision, cancel, release,
+    Admitted, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published, Seals,
+    Settled, Started, SupersededBy, Supersedes, Waiting, apply_decision, cancel, release,
 };
 use super::tasks::{Running, Wake};
-use super::tools::{Footprint, InReply, ResultFilter, ToolDef, ToolRequest, offered};
+use super::tools::{Footprint, InReply, ToolDef, ToolRequest, offered};
 
 #[cfg(test)]
 mod tests;
@@ -670,7 +670,7 @@ pub(crate) struct Stopper<'w, 's> {
     commands: Commands<'w, 's>,
     notices: MessageWriter<'w, Notice>,
     exiting: Option<Res<'w, Exiting>>,
-    filter: Option<Res<'w, ResultFilter>>,
+    seals: Res<'w, Seals>,
 }
 
 impl Stopper<'_, '_> {
@@ -783,7 +783,7 @@ impl Stopper<'_, '_> {
             })
             .collect();
         let stopped = |call: &ReplyCallItem| Some(stopped_answer(&why, call));
-        if let Some(results) = reply_results(reply, stopped, self.filter.as_deref()) {
+        if let Some(results) = reply_results(reply, stopped, Some(&self.seals)) {
             commit_results(&mut conversation, results);
         }
         // The streamed calls are kept never run: an aborted reply owes no
@@ -846,16 +846,17 @@ impl Stopper<'_, '_> {
                 }
             }
             // An answer that came this pass, or one a reviewer changed in
-            // place, settles through the filter, as the conversation has it.
-            if let Some(filter) = world.get_resource::<ResultFilter>().cloned() {
-                for &call in &calls {
-                    let unsettled = world.get::<Settled>(call).is_none();
-                    let outcome = world.get_mut::<Outcome>(call).filter(|_| unsettled);
-                    if let Some(mut outcome) = outcome
-                        && let Some(filtered) = (filter.0)(&outcome)
-                    {
-                        *outcome = filtered;
-                    }
+            // place, settles sealed, as the conversation has it.
+            for &call in &calls {
+                let unsettled = world.get::<Settled>(call).is_none();
+                let sealed = world
+                    .get::<Outcome>(call)
+                    .filter(|_| unsettled)
+                    .zip(world.get_resource::<Seals>())
+                    .and_then(|(outcome, seals)| seals.outcome(outcome));
+                if let (Some(sealed), Some(mut outcome)) = (sealed, world.get_mut::<Outcome>(call))
+                {
+                    *outcome = sealed;
                 }
             }
             for call in calls {
@@ -937,13 +938,13 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
 /// The results of a reply's tool calls, in call order: each answered
 /// call's result, else what it says its result is if stopped
 /// ([`IfStopped`]), else what `missing` gives it, else nothing for it, a
-/// call that never settled through `filter`; with what each call published
+/// call that never settled sealed by `seals`; with what each call published
 /// ([`ReplyCallItem::facts`]).
 /// `None` when that leaves no result.
 fn reply_results(
     calls: Vec<ReplyCallItem>,
     missing: impl Fn(&ReplyCallItem) -> Option<ToolResult>,
-    filter: Option<&ResultFilter>,
+    seals: Option<&Seals>,
 ) -> Option<Entry> {
     let facts: ResultFacts = calls
         .iter()
@@ -966,9 +967,9 @@ fn reply_results(
                     stopped.or_else(|| missing(&call))?
                 }
             };
-            let filtered = filter
+            let filtered = seals
                 .filter(|_| !call.settled)
-                .and_then(|filter| (filter.0)(&Outcome::from(result.clone())));
+                .and_then(|seals| seals.outcome(&Outcome::from(result.clone())));
             let result = filtered.map_or(result, |outcome| outcome.tool_result());
             Some(call.request.call.answer(&result))
         })
@@ -1056,14 +1057,14 @@ fn log_answered_results(
     turns: Query<(&TurnOf, &Turn, &Calls)>,
     replies: Query<ReplyCall>,
     mut agents: Query<&mut Conversation>,
-    filter: Option<Res<ResultFilter>>,
+    seals: Res<Seals>,
 ) {
     for (&TurnOf(agent), state, calls) in &turns {
         let Some(reply) = state.reply else {
             continue;
         };
         let calls = reply_calls(reply, calls, &replies);
-        let results = reply_results(calls, |_| None, filter.as_deref());
+        let results = reply_results(calls, |_| None, Some(&seals));
         if let Ok(mut conversation) = agents.get_mut(agent)
             && let Some(results) = results
         {

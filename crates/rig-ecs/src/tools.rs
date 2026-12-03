@@ -142,16 +142,6 @@ pub struct ToolRequest {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InReply(CallRef);
 
-/// What the kernel passes a tool call's answer through when it commits it
-/// though the call never settled, as a stop or the exit does: an answer
-/// that came this pass, a gate's decision not yet applied, or what the call
-/// says it answers if stopped, in the conversation and on the call as it
-/// settles. A settled call's answer is its [`Outcome`], which plugins change
-/// in Review. `None` keeps the answer. One per app; a redaction plugin sets
-/// it.
-#[derive(Resource, Clone)]
-pub struct ResultFilter(pub Arc<dyn Fn(&Outcome) -> Option<Outcome> + Send + Sync>);
-
 impl InReply {
     pub(crate) fn new(at: CallRef) -> Self {
         Self(at)

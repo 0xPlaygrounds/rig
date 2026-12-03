@@ -28,14 +28,13 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::{
     Catalog, Compat, ModelFacts, ModelSpec, Provide, ReasoningSupport, Transport,
 };
-use rig_harness::rig_core::effect::{Answered as EffectOutcome, EffectKind};
+use rig_harness::rig_core::effect::{Answered as EffectOutcome, EffectKind, EffectRecord};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::message::{Fingerprint, Message as ChatMessage, Native};
 use rig_harness::rig_core::providers::anthropic::wire::{AnthropicConfig, compatible};
 use rig_harness::rig_core::providers::openai::wire::{Auth, Dialect, OpenAIConfig, Route};
 use rig_harness::rig_core::providers::registry::{ConnectError, ProviderConfig, ProviderId};
 use rig_harness::rig_core::serve::ErasedHandler;
-use rig_harness::rig_ecs::StopTurnsOnExit;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -76,7 +75,7 @@ impl Plugin for OpaqueReasoningPlugin {
                 ),
             )
             .add_observer(follow_successor::<WithoutBlobs>)
-            .add_systems(Last, hide_blobs.after(StopTurnsOnExit))
+            .edit_records(RecordPhase::Edit, |record, _| hide_blobs(record))
             .add_systems(Startup, report_problems);
     }
 
@@ -482,27 +481,25 @@ fn hide_in(content: &mut [AssistantContent]) {
 
 /// Puts the placeholder in place of every reasoning blob of the model
 /// calls' records before they are written to the log.
-fn hide_blobs(mut records: MessageMutator<EffectRecorded>) {
-    for EffectRecorded(record) in records.read() {
-        if let EffectKind::Completion { request, .. } = &mut record.kind {
-            for message in &mut std::sync::Arc::make_mut(request).chat_history {
-                if let ChatMessage::Assistant(turn) = std::sync::Arc::make_mut(message) {
-                    hide_in(&mut turn.content);
-                }
+fn hide_blobs(record: &mut EffectRecord) {
+    if let EffectKind::Completion { request, .. } = &mut record.kind {
+        for message in &mut std::sync::Arc::make_mut(request).chat_history {
+            if let ChatMessage::Assistant(turn) = std::sync::Arc::make_mut(message) {
+                hide_in(&mut turn.content);
             }
         }
-        if let Ok(EffectOutcome::Completion(response)) = &mut record.outcome {
-            let response = std::sync::Arc::make_mut(response);
-            let blobs: Vec<String> = response
-                .choice
-                .iter()
-                .filter_map(any_native)
-                .filter_map(Native::reasoning_blob)
-                .map(|blob| blob.value.to_owned())
-                .collect();
-            hide_in(&mut response.choice);
-            hide_in_document(&mut response.raw, &blobs);
-        }
+    }
+    if let Ok(EffectOutcome::Completion(response)) = &mut record.outcome {
+        let response = std::sync::Arc::make_mut(response);
+        let blobs: Vec<String> = response
+            .choice
+            .iter()
+            .filter_map(any_native)
+            .filter_map(Native::reasoning_blob)
+            .map(|blob| blob.value.to_owned())
+            .collect();
+        hide_in(&mut response.choice);
+        hide_in_document(&mut response.raw, &blobs);
     }
 }
 

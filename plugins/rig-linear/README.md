@@ -147,7 +147,7 @@ metadata and the outcome reported through `report_outcome`. Every
 `SessionLink` a plugin spawns becomes one of the session's external links,
 and so does the pull request a shell command with `gh pr create` printed
 (`https://github.com/<owner>/<repo>/pull/<n>`, as `Pull request #<n>`).
-`SessionCloseSystems` runs in `Last` after `RecordRedactSystems`, so links
+`SessionCloseSystems` runs in `Last` after `StopTurnsOnExit`, so links
 and plan updates written on `AppExit` `.before(SessionCloseSystems)` reach
 Linear before shutdown completes, even after a `stop`.
 

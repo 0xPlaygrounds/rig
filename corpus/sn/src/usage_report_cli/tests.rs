@@ -8,7 +8,6 @@ use rig_core::completion::{Cost, Usage};
 use rig_core::providers::registry::ProviderId;
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_harness::harness_protocol::{Invocation, SessionDir, SessionId};
-use rig_harness::rig_ecs::StopTurnsOnExit;
 use rig_harness_test_support::{
     Ended, app_in, first_agent, log_ended, run_until, scratch_home, scripted_models,
 };
@@ -16,18 +15,13 @@ use serde_json::{Value, json};
 
 use super::*;
 
-/// Moves every record's times by this many milliseconds before it is
-/// written: the kernel stamps effects with the wall clock, which a test
-/// cannot set, so this puts a session on the day the test says.
-#[derive(Resource)]
-struct Shift(i64);
-
-fn shift(shift: Res<Shift>, mut records: MessageMutator<EffectRecorded>) {
-    let moved = |ms: u64| u64::try_from(i64::try_from(ms).unwrap_or(0) + shift.0).unwrap_or(0);
-    for EffectRecorded(record) in records.read() {
-        record.started_ms = record.started_ms.map(moved);
-        record.finished_ms = record.finished_ms.map(moved);
-    }
+/// Moves `record`'s times by `by` milliseconds before it is written: the
+/// kernel stamps effects with the wall clock, which a test cannot set, so
+/// this puts a session on the day the test says.
+fn shift(record: &mut rig_core::effect::EffectRecord, by: i64) {
+    let moved = |ms: u64| u64::try_from(i64::try_from(ms).unwrap_or(0) + by).unwrap_or(0);
+    record.started_ms = record.started_ms.map(moved);
+    record.finished_ms = record.finished_ms.map(moved);
 }
 
 /// Usage of 1 000 tokens in (100 of them cached) and 200 out, with the
@@ -83,7 +77,6 @@ fn session(
     let now = chrono::Utc::now().timestamp_millis();
     let (mut app, wakes) = app_in(home, &id);
     app.insert_resource(scripted_models([model]))
-        .insert_resource(Shift(noon - now))
         .add_plugins((
             AgentPlugin,
             SessionLogPlugin,
@@ -91,7 +84,9 @@ fn session(
             SubagentsPlugin,
         ))
         .add_open_tool("noop", "Do nothing.", ToolOptions::default(), noop)
-        .add_systems(Last, shift.after(StopTurnsOnExit))
+        .edit_records(RecordPhase::Edit, move |record, _| {
+            shift(record, noon - now)
+        })
         .init_resource::<Ended>()
         .add_observer(log_ended);
     app.finish();

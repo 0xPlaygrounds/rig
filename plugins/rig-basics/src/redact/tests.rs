@@ -7,14 +7,13 @@ use rig_harness::rig_core::serde_json::json;
 use rig_harness::rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_harness::rig_core::tool::{FileChange, Lines, ToolOutput, ToolResultContext};
 use rig_harness::rig_ecs::spawn::spawn_root;
-use rig_harness::rig_ecs::tools::ResultFilter;
 use rig_harness_test_support::{
     Collected, Ended, MemoryStore, app_on, calls, collect, log_ended, reply, run_until,
     scripted_models,
 };
 
 use super::*;
-use crate::coding_tools::{AttachPlugin, EditTool, ShellTool};
+use crate::coding_tools::{AttachPlugin, EditTool, ReadTool, ShellTool};
 use crate::telemetry::effect_log::EffectLogPlugin;
 
 /// Pieces of the secrets [`a_session_with_the_plugin_holds_no_key`] puts
@@ -271,11 +270,9 @@ fn a_reply_streams_redacted_however_its_parts_interleave() {
 /// are not.
 #[test]
 fn whatever_comes_in_is_redacted_as_it_comes() {
-    let mut world = World::new();
-    world.insert_resource(Secrets::default());
-    world.add_observer(redact_outcome);
-    world.add_observer(redact_if_stopped);
-    world.add_observer(redact_facts);
+    let mut app = App::new();
+    app.add_plugins(RedactPlugin);
+    let world = app.world_mut();
     let key = "sk-proj-abcdefghijklmnop1234";
     let failed = Outcome(Err(ErrorReport::new(
         ErrorKind::Cancelled,
@@ -512,11 +509,11 @@ fn a_spilled_commands_output_holds_no_key() {
         assert!(spilled.contains("TOKEN="), "{spilled:.200}");
         assert_eq!(spilled.contains("ghp_"), !redacting, "{spilled:.200}");
         if redacting {
-            let filter = app.world().resource::<ResultFilter>();
             let printed = ToolResult::success(ToolOutput::text("GITHUB_TOKEN=abcdefgh12345678"));
-            let filtered = (filter.0)(&Outcome::from(printed));
-            let filtered = filtered.map(|answer| answer.tool_result().output().render());
-            assert!(filtered.is_some_and(|text| text.starts_with("GITHUB_TOKEN=‹SECRET_")));
+            let answer = app.world_mut().spawn(Outcome::from(printed)).id();
+            let sealed = app.world().get::<Outcome>(answer);
+            let sealed = sealed.map(|answer| answer.tool_result().output().render());
+            assert!(sealed.is_some_and(|text| text.starts_with("GITHUB_TOKEN=‹SECRET_")));
         }
     }
 }
@@ -1021,11 +1018,8 @@ fn a_result_keeps_an_images_data_whole() {
 /// made of it.
 #[test]
 fn a_record_keeps_its_request_as_sent() {
-    let mut world = World::new();
     let secrets = Secrets::default();
     let _ = secrets.text("A_TOKEN=old_text");
-    world.insert_resource(secrets);
-    world.init_resource::<Messages<EffectRecorded>>();
     // Recorded as given, as a request a gate refused before it was sent is.
     let request = CompletionRequest::new("hi")
         .preamble("my PASSWORD=hunter2hunter2")
@@ -1041,21 +1035,15 @@ fn a_record_keeps_its_request_as_sent() {
         args: json!({ "command": "echo old_text" }).to_string(),
     };
     let printed = Outcome::from(ToolResult::success(ToolOutput::text("old_text"))).0;
+    let mut records = Vec::new();
     for (id, kind, outcome) in [(1, asked, reply), (2, called, printed)] {
         let mut record = EffectRecord::new(EffectId::from_raw(id), "test".into(), kind, outcome);
         // What a reviewer made of the answer, such as a prefilled reply.
         let reviewed = json!({ "text": "ghp_abcdefghijklmnopqrstuvwxyz0123456789" });
         record.reviewed = Some(Ok(Answered::Custom { payload: reviewed }));
-        world.write_message(EffectRecorded(record));
+        seal_record(&mut record, &secrets);
+        records.push(record);
     }
-    assert!(world.run_system_once(redact_records).is_ok());
-    let records = world.run_system_once(|mut records: MessageReader<EffectRecorded>| {
-        records
-            .read()
-            .map(|EffectRecorded(record)| record.clone())
-            .collect::<Vec<_>>()
-    });
-    let records = records.unwrap_or_default();
     let logged = records.first().and_then(|record| match &record.kind {
         EffectKind::Completion { request, .. } => serde_json::to_value(&request.tools).ok(),
         _ => None,
@@ -1180,14 +1168,13 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
         .add_plugins(RedactPlugin)
         .add_systems(
             Last,
-            (|mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+            |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
                 for EffectRecorded(record) in records.read() {
                     if let Ok(text) = serde_json::to_string(record) {
                         seen.0.push(text);
                     }
                 }
-            })
-            .after(RecordRedactSystems),
+            },
         );
     app.finish();
     let kind = EffectKind::ToolCall {
@@ -1196,7 +1183,7 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
     };
     let outcome = Outcome::from(ToolResult::success(ToolOutput::text("ok"))).0;
     let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, outcome);
-    app.world_mut().write_message(EffectRecorded(record));
+    EffectRecorded::publish(app.world_mut(), record);
     app.update();
     let seen = app.world().resource::<Seen>().0.clone();
     assert_eq!(seen.len(), 1);
@@ -1205,4 +1192,103 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
         recorded.contains("‹SECRET_") && !recorded.contains("ghp_"),
         "{recorded}"
     );
+}
+
+/// What a read of a file holding a token left where plugins read it: the
+/// effect records a `PostUpdate` reader saw, and the tool outcomes that
+/// `Insert<Outcome>` observers saw, one added before the plugin and one
+/// after, and an `Add<Outcome>` observer saw. `test` names its directory.
+fn a_printed_token_as_plugins_read_it(test: &str) -> (Vec<String>, Vec<String>) {
+    #[derive(Resource, Default)]
+    struct Seen {
+        records: Vec<String>,
+        outcomes: Vec<String>,
+    }
+    fn note(entity: Entity, outcomes: Query<&Outcome>, mut seen: ResMut<Seen>) {
+        if let Ok(Outcome(Ok(Answered::ToolResult { result }))) = outcomes.get(entity) {
+            seen.outcomes.push(result.output().render());
+        }
+    }
+    fn watch(inserted: On<Insert<Outcome>>, outcomes: Query<&Outcome>, seen: ResMut<Seen>) {
+        note(inserted.entity, outcomes, seen);
+    }
+    fn added(inserted: On<Add<Outcome>>, outcomes: Query<&Outcome>, seen: ResMut<Seen>) {
+        note(inserted.entity, outcomes, seen);
+    }
+    let model = MockCompletionModel::from_stream_turns([
+        calls("r1", "read", json!({ "path": "token.txt" })),
+        reply("Done."),
+    ]);
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(scripted_models([("test/model", &model)]))
+        .init_resource::<Seen>()
+        .init_resource::<Ended>()
+        .add_observer(log_ended)
+        .add_observer(watch)
+        .add_plugins((AgentPlugin, ReadTool, RedactPlugin))
+        .add_observer(watch)
+        .add_observer(added)
+        .add_systems(
+            PostUpdate,
+            |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+                for EffectRecorded(record) in records.read() {
+                    seen.records
+                        .push(serde_json::to_string(record).unwrap_or_default());
+                }
+            },
+        );
+    app.finish();
+    app.update();
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.with_file_name(format!("redact-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok();
+    let token = "GITHUB_TOKEN=ghp_printedprintedprinted0000000000000\n";
+    std::fs::write(dir.join("token.txt"), token).ok();
+    let world = app.world_mut();
+    let agent = spawn_root(
+        world,
+        (ModelChoice("test/model".to_owned()), WorkDir(dir.clone())),
+    )
+    .id();
+    world.trigger(Deliver::new(agent, "Read token.txt.", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    app.update();
+    std::fs::remove_dir_all(&dir).ok();
+    let seen = app
+        .world_mut()
+        .remove_resource::<Seen>()
+        .unwrap_or_default();
+    (seen.records, seen.outcomes)
+}
+
+/// E5: a reader of the records in any schedule, such as rig-tui's
+/// `note_effects` in `PostUpdate`, reads them redacted.
+#[test]
+fn a_reader_of_records_in_post_update_sees_no_secret() {
+    let (records, _) = a_printed_token_as_plugins_read_it("records");
+    let read: Vec<&String> = records.iter().filter(|r| r.contains("GITHUB_TO")).collect();
+    assert!(!read.is_empty(), "{records:?}");
+    for record in read {
+        assert!(!record.contains("printedprinted"), "raw secret in {record}");
+    }
+}
+
+/// sb13: an observer of a tool's outcome, whichever side of the plugin it
+/// was added on, sees it redacted.
+#[test]
+fn an_outcome_observer_sees_no_secret() {
+    let (_, outcomes) = a_printed_token_as_plugins_read_it("outcomes");
+    let printed: Vec<&String> = outcomes
+        .iter()
+        .filter(|o| o.contains("GITHUB_TO"))
+        .collect();
+    assert_eq!(printed.len(), 3, "{outcomes:?}");
+    for outcome in printed {
+        assert!(
+            outcome.contains("‹SECRET_") && !outcome.contains("printedprinted"),
+            "raw secret in {outcome}; both seen: {outcomes:?}"
+        );
+    }
 }

@@ -4,11 +4,10 @@
 //! as it streams, each tool's output and answer, and each message. The
 //! model, the conversation, the logs, every front, subagents and a resumed
 //! session hold only placeholders. Without this plugin nothing is redacted.
-//! Each effect record is redacted whole before a plugin reads it after
-//! [`RecordRedactSystems`] or the effect log writes it, but for a model request,
-//! which is redacted in its own text: its system prompt, documents and user
-//! messages' text. Text a plugin saves itself, such as a command's
-//! argument, is saved as the plugin gives it.
+//! Each effect record is redacted whole before any plugin reads it, but for
+//! a model request, which is redacted in its own text: its system prompt,
+//! documents and user messages' text. Text a plugin saves itself, such as a
+//! command's argument, is saved as the plugin gives it.
 //!
 //! A tool call that names a placeholder runs with its secret: the secrets
 //! are kept in memory for the run, never saved or sent, and a call naming
@@ -30,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bevy_ecs::message::{MessageCursor, Messages};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::CompletionRequest;
-use rig_harness::rig_core::effect::{Answered, EffectId, EffectKind};
+use rig_harness::rig_core::effect::{Answered, EffectId, EffectKind, EffectRecord};
 use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::message;
 use rig_harness::rig_core::redact::{self, Streamed};
@@ -39,7 +38,6 @@ use rig_harness::rig_core::streaming::{Item, Relayed};
 use rig_harness::rig_core::tool::{ContextValue, FilesChanged, Hunk, HunkLine};
 use rig_harness::rig_ecs::StopTurnsOnExit;
 use rig_harness::rig_ecs::effects::Handler;
-use rig_harness::rig_ecs::tools::ResultFilter;
 use rig_harness::run::RunExitSystems;
 use rig_tools::LineFilter;
 use serde::Serialize;
@@ -80,16 +78,6 @@ pub struct RedactPlugin;
 /// place. A system that reads answers there to keep them goes after it.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RedactSystems;
-
-/// In `Last`, after [`StopTurnsOnExit`]: the system that redacts each
-/// [`EffectRecorded`] record. A plugin that reads the records in `Last`,
-/// to send or keep them, goes `.after(RecordRedactSystems)`; one in
-/// [`Persist`](rig_harness::rig_ecs::Persist) reads them redacted.
-///
-/// The order holds only for readers that name this set: nothing makes a
-/// reader of the records wait for it.
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RecordRedactSystems;
 
 /// The run's secrets, shared with the calls that stream and run off the
 /// main thread. Never saved.
@@ -133,21 +121,20 @@ struct Issued(usize);
 impl Plugin for RedactPlugin {
     fn build(&self, app: &mut App) {
         let secrets = Secrets::default();
-        let filter = secrets.clone();
+        let (outcomes, records) = (secrets.clone(), secrets.clone());
         app.insert_resource(secrets)
-            .insert_resource(ResultFilter(Arc::new(move |answer| {
-                redacted_answer(answer, &filter).map(Outcome)
-            })))
+            .seal_outcomes(move |answer| redacted_answer(answer, &outcomes).map(Outcome))
+            .edit_records(RecordPhase::Seal, move |record, _| {
+                seal_record(record, &records);
+            })
             .init_resource::<Issued>()
             .register_type::<Issued>()
-            .configure_sets(Last, RecordRedactSystems.after(StopTurnsOnExit))
             .configure_sets(
                 AgentPass,
                 RedactSystems
                     .in_set(Stage::Review)
                     .after(ReviewSystems::Act),
             )
-            .add_observer(redact_outcome)
             .add_observer(redact_if_stopped)
             .add_observer(redact_facts)
             .add_systems(Startup, (keep_count, tell_the_model))
@@ -183,13 +170,8 @@ impl Plugin for RedactPlugin {
                         .run_if(on_message::<AppExit>)
                         .before(RunExitSystems)
                         .before(StopTurnsOnExit),
-                    (
-                        redact_records.in_set(RecordRedactSystems),
-                        // Every number handed out, the exit's too, is saved.
-                        keep_count,
-                    )
-                        .chain()
-                        .after(StopTurnsOnExit),
+                    // Every number handed out, the exit's too, is saved.
+                    keep_count.after(StopTurnsOnExit),
                 ),
             );
         // In the key schedule too, so a prompt seeded from a conversation
@@ -529,20 +511,6 @@ fn redacted_answer(answer: &Outcome, secrets: &Secrets) -> Option<Result<Answere
     match &answer.0 {
         Ok(Answered::ToolResult { .. }) | Err(_) => secrets.redacted(&answer.0),
         Ok(_) => None,
-    }
-}
-
-/// An answer as it is inserted: a result, a stop's answer, one kept at
-/// exit, a model call's error.
-fn redact_outcome(
-    inserted: On<Insert<Outcome>>,
-    mut answers: Query<&mut Outcome>,
-    secrets: Res<Secrets>,
-) {
-    if let Ok(mut answer) = answers.get_mut(inserted.entity)
-        && let Some(redacted) = redacted_answer(&answer, &secrets)
-    {
-        answer.0 = redacted;
     }
 }
 
@@ -1065,26 +1033,22 @@ fn redact_line(line: &str, block: &mut Option<usize>, secrets: &Secrets) -> Stri
     format!("{before}{}\n", placeholder(vault.secrets.len()))
 }
 
-/// Every record reaches the plugins that read it after
-/// [`RecordRedactSystems`], and the effect log, redacted: the record whole,
-/// but for a model request, redacted in its own text ([`Secrets::request`])
-/// as [`AsSent`] sends it, which also covers one a gate refused before it
-/// was sent.
-fn redact_records(mut records: MessageMutator<EffectRecorded>, secrets: Res<Secrets>) {
-    for EffectRecorded(record) in records.read() {
-        let asked = match &mut record.kind {
-            EffectKind::Completion { request, .. } => Some(std::mem::replace(
-                request,
-                Arc::new(CompletionRequest::new("")),
-            )),
-            _ => None,
-        };
-        if let Some(redacted) = secrets.redacted(&*record) {
-            *record = redacted;
-        }
-        if let (EffectKind::Completion { request, .. }, Some(asked)) = (&mut record.kind, asked) {
-            *request = secrets.request(&asked).map_or(asked, Arc::new);
-        }
+/// `record` redacted whole as it is sealed, but for a model request,
+/// redacted in its own text ([`Secrets::request`]) as [`AsSent`] sends it,
+/// which also covers one a gate refused before it was sent.
+fn seal_record(record: &mut EffectRecord, secrets: &Secrets) {
+    let asked = match &mut record.kind {
+        EffectKind::Completion { request, .. } => Some(std::mem::replace(
+            request,
+            Arc::new(CompletionRequest::new("")),
+        )),
+        _ => None,
+    };
+    if let Some(redacted) = secrets.redacted(&*record) {
+        *record = redacted;
+    }
+    if let (EffectKind::Completion { request, .. }, Some(asked)) = (&mut record.kind, asked) {
+        *request = secrets.request(&asked).map_or(asked, Arc::new);
     }
 }
 
