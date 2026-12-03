@@ -7,7 +7,7 @@
 //! completion-call hooks, retrieval, and dynamic tool resolution run again. Turns
 //! with tool calls belong to tool-call hooks.
 //!
-//! Requires `OPENAI_API_KEY`. Run with `cargo run -p agent_with_retry_hook`.
+//! Requires `OPENAI_API_KEY`. Run with `cargo run -p agent --bin agent_with_retry_hook`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

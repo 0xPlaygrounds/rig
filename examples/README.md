@@ -6,6 +6,9 @@ Each example is its own package. Run most with:
 cargo run -p <example-name>
 ```
 
+Seven small agent demos are binaries of the `agent` package instead (marked
+"bin of `agent`" below): run them with `cargo run -p agent --bin <name>`.
+
 Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `COHERE_API_KEY`). See each example's source for specifics.
 
@@ -16,21 +19,21 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `agent_no_tokio` | Drives an agent on Bevy's task pool and polls its event feed from a synchronous loop, without a Tokio dependency in the example. |
 | `agent_orchestrator` | See source. |
 | `agent_parallelization` | See source. |
-| `agent_prompt_chaining` | Demonstrates prompt chaining with two agents in sequence. |
-| `agent_routing` | Demonstrates routing one prompt into different follow-up prompts. |
+| `agent_prompt_chaining` (bin of `agent`) | Demonstrates prompt chaining with two agents in sequence. |
+| `agent_routing` (bin of `agent`) | Demonstrates routing one prompt into different follow-up prompts. |
 | `agent_run_stepping` | Drives the agent loop by hand with the sans-IO [`AgentRun`] state machine. |
 | `agent_stream_chat` | Demonstrates a streamed run over prior conversation history (`prompt(..).history(..).stream()`). |
 | `agent_tool_call_streaming` | Streams tool-call arguments as they arrive on a raw completion stream and an agent run: each call's start names its tool, fragments render through `parse_partial_arguments`, a hook can stop mid-call, and a summary checks the joined fragments against each call's end. Takes a provider argument. |
 | `agent_with_agent_tool` | See source. |
 | `agent_with_approval_policy` | Demonstrates a non-interactive, policy-based HITL gate: an `AgentHook` auto-approves an allow-list, denies the rest (fail-closed), and applies an arg-based rule (mirrors `needs_approval`/`interrupt_on` predicates). |
-| `agent_with_context` | Demonstrates adding small context documents directly to an agent. |
+| `agent_with_context` (bin of `agent`) | Demonstrates adding small context documents directly to an agent. |
 | `agent_with_default_max_turns` | Demonstrates extending the default agent loop budget for tool-heavy prompts. |
 | `agent_with_durable_approval` | Demonstrates **durable** HITL: the hand-driven `AgentRun` is serialized while tool calls are pending and resumed from JSON (as another process would), so approval can happen out-of-process / later. |
 | `agent_with_echochambers` | See source. |
 | `agent_with_human_in_the_loop` | Demonstrates human-in-the-loop tool-call approval: an `AgentHook` pauses on each tool call so a human can approve/deny/edit/abort, mapped onto the dispatch-boundary `DispatchAction` (`Proceed`/`skip`/`rewrite_tool_args`/`stop`). |
-| `agent_with_loaders` | Demonstrates loading real example files into agent context. |
+| `agent_with_loaders` (bin of `agent`) | Demonstrates loading real example files into agent context. |
 | `agent_with_memory` | Demonstrates Rig-managed conversation memory with an in-memory backend; `-- --stream` streams each prompt. |
-| `agent_with_retry_hook` | Shows a response-retry hook with corrective feedback and a per-run retry limit, within the run's model-call budget. |
+| `agent_with_retry_hook` (bin of `agent`) | Shows a response-retry hook with corrective feedback and a per-run retry limit, within the run's model-call budget. |
 | `agent_with_tools_otel` | Agent multi-turn with tools, but with a tracing subscriber that sends all logs/traces to an OTel collector; `-- --stream` streams the answer. |
 | `agent_with_tools` | Demonstrates registering runtime-defined tools on an agent. |
 | `agent` | Demonstrates the smallest useful agent setup with OpenAI. |
@@ -43,7 +46,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `complex_agentic_loop_claude` | See source. |
 | `custom_vector_store` | Example: Implementing a custom vector store backend |
 | `debate` | See source. |
-| `enum_dispatch` | See source. |
+| `enum_dispatch` (bin of `agent`) | See source. |
 | `extractor` | Demonstrates typed extraction and extraction with usage metadata. |
 | `force_tool_first_turn` | Demonstrates a per-turn `RequestPatch` footgun and its fix: forcing `tool_choice = Required` on *every* turn loops until `max_turns`, so an `AgentHook` gates the patch on `ctx.turn() == 1` to force the tool only up front. |
 | `frozen_api` | Checks public API usage with eight Cargo examples. Run one with `cargo run -p frozen_api --example p5_local_operation`. |
@@ -66,7 +69,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `rag_dynamic_tools` | Retrieves the tools each prompt needs from a vector index, then answers a one-tool and a multi-turn prompt. |
 | `rag` | Answers from documents found by vector search; `-- ollama` uses a local Ollama server. |
 | `reasoning_loop` | See source. |
-| `request_hook` | Demonstrates observing prompt/response/tool lifecycle events by stacking two `AgentHook`s with `add_hook`. |
+| `request_hook` (bin of `agent`) | Demonstrates observing prompt/response/tool lifecycle events by stacking two `AgentHook`s with `add_hook`. |
 | `reqwest_middleware` | Demonstrates supplying a custom reqwest client with retry middleware. |
 | `retry_transient_failures` | Sends a prompt again after a rate limit or server error, waiting as long as the provider asked. A hook cannot: `ModelTurnAction::Retry` only re-asks after a successful call. `OPENAI_BASE_URL` points it at a local stub. |
 | `rmcp_example` | Connects agents to MCP servers: a local server's tools and resources, and with `--bin remote -- <url>` any hosted streamable HTTP server. |
