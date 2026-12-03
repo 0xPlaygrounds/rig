@@ -1,9 +1,10 @@
-//! When the reader starts its idle clock, builds its decoder and lets go of
-//! the decoder and the transport's frames, watched through a wire and
-//! transport that log what happens to them.
+//! When the reader starts its idle clock, clones the wire, builds its
+//! decoder and lets go of the decoder and the transport's frames, watched
+//! through a wire and transport that log what happens to them.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -33,12 +34,13 @@ impl Log {
         }
     }
 
-    /// The entries other than clones, a run of `Event`s as one.
+    /// The entries other than clones and encode counts, a run of `Event`s
+    /// as one.
     fn order(&self) -> Vec<String> {
         let mut order: Vec<String> = self
             .entries()
             .into_iter()
-            .filter(|entry| !entry.ends_with("Clone"))
+            .filter(|entry| !entry.ends_with("Clone") && !entry.starts_with("Encoded"))
             .collect();
         order.dedup();
         order
@@ -57,13 +59,17 @@ impl Log {
 }
 
 /// The fake wire, logging its clones and each decoder it builds with the
-/// request id recorded on the span it was built under by then. It takes
-/// `decoding` to build a decoder.
+/// request id recorded on the span it was built under by then and the
+/// encodes it counted. Its encode count is per-request state a clone
+/// snapshots; it takes `decoding` to build a decoder, and when it `refuses`,
+/// every encode fails.
 struct Watched {
     echo: Echo,
     log: Log,
     capture: TraceCapture,
+    encodes: Arc<AtomicUsize>,
     decoding: Duration,
+    refuses: bool,
 }
 
 impl Clone for Watched {
@@ -73,7 +79,9 @@ impl Clone for Watched {
             echo: self.echo.clone(),
             log: self.log.clone(),
             capture: self.capture.clone(),
+            encodes: Arc::new(AtomicUsize::new(self.encodes.load(Ordering::SeqCst))),
             decoding: self.decoding,
+            refuses: self.refuses,
         }
     }
 }
@@ -88,6 +96,10 @@ impl Wire for Watched {
     }
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
+        if self.refuses {
+            return Err(EncodeError::request("refused"));
+        }
+        self.encodes.fetch_add(1, Ordering::SeqCst);
         self.echo.encode(request, mode)
     }
 
@@ -102,6 +114,8 @@ impl Wire for Watched {
             .find(|span| Some(span.id) == current)
             .and_then(|span| span.text(crate::telemetry::PROVIDER_REQUEST_ID_FIELD));
         self.log.push(format!("Decoder {request_id:?}"));
+        self.log
+            .push(format!("Encoded {}", self.encodes.load(Ordering::SeqCst)));
         std::thread::sleep(self.decoding);
         WatchedDecoder(self.log.clone())
     }
@@ -230,7 +244,9 @@ fn watched(
         echo,
         log: log.clone(),
         capture: capture.clone(),
+        encodes: Arc::default(),
         decoding: Duration::ZERO,
+        refuses: false,
     };
     let transport = Logged {
         frames,
@@ -295,6 +311,31 @@ async fn building_the_decoder_counts_against_the_idle_timeout() {
         matches!(first, Some(Err(ProviderError::Stalled(after))) if after == idle),
         "a slow decoder spends the first frame's wait: {first:?} {log:?}"
     );
+}
+
+/// A stream clones its wire for the decoder only after the request encoded
+/// and was sent, so a clone sees what encoding the request changed, and a
+/// request that fails to encode clones nothing.
+#[tokio::test]
+async fn a_stream_clones_its_wire_after_encoding() {
+    let (model, log, _) = watched(Echo::streaming(), vec![Ok(MESSAGE)], true);
+    drain(model.stream(prompt()).expect("the stream opens"), &log).await;
+    assert!(
+        log.entries().contains(&"Encoded 1".to_owned()),
+        "the decoder sees the request's encode: {log:?}"
+    );
+
+    let (model, log, _) = watched(Echo::streaming(), vec![Ok(MESSAGE)], true);
+    let refused = Model::new(
+        Watched {
+            refuses: true,
+            ..model.wire.clone()
+        },
+        model.transport.clone(),
+    );
+    let clones = log.count("WireClone");
+    assert!(refused.stream(prompt()).is_err(), "the request is refused");
+    assert_eq!(log.count("WireClone"), clones, "{log:?}");
 }
 
 /// The wire's decoder is built once a reply opened and its request id is

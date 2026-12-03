@@ -388,9 +388,11 @@ where
         request: <W::Op as Operation>::Request,
         extensions: http::Extensions,
     ) -> Result<Streamed<W::Op>, ProviderError> {
-        let wire = self.wire.clone();
         let (reading, shared, provider) =
-            self.open(request, Mode::Streaming, extensions, move || wire.decoder())?;
+            self.open(request, Mode::Streaming, extensions, |wire| {
+                let wire = wire.clone();
+                move || wire.decoder()
+            })?;
         Ok(Streamed::new(reading, shared, provider))
     }
 
@@ -403,7 +405,7 @@ where
         extensions: http::Extensions,
     ) -> Result<<W::Op as Operation>::Response, (ProviderError, String)> {
         let (reading, shared, provider) = self
-            .open(request, Mode::Unary, extensions, || self.wire.decoder())
+            .open(request, Mode::Unary, extensions, |wire| || wire.decoder())
             .map_err(|error| (error, String::new()))?;
         shared.read_to_end(Some(reading), &provider).await
     }
@@ -427,26 +429,28 @@ where
     /// the encoded payload, and the transport's reply, in `mode`, as the
     /// reading that advances the reply, its state under the call's span,
     /// and the provider's name. A request the operation rejects fails here,
-    /// before it is encoded. `decoder` builds the wire's decoder once the
-    /// reply opened, so the reading lives as long as it does.
+    /// before it is encoded. Once the request is sent, `decoder` makes from
+    /// the wire what builds its decoder once the reply opened, so the
+    /// reading lives as long as that does.
     #[allow(clippy::type_complexity)]
-    fn open<M, D>(
-        &self,
+    fn open<'a, B, M, D>(
+        &'a self,
         request: <W::Op as Operation>::Request,
         mode: Mode,
         extensions: http::Extensions,
-        decoder: M,
+        decoder: B,
     ) -> Result<
         (
             impl FnMut(&mut Shared<W::Op>, &mut Context<'_>) -> Poll<Option<()>>
             + WasmCompatSend
-            + use<W, T, M, D>,
+            + use<W, T, B, M, D>,
             Shared<W::Op>,
             String,
         ),
         ProviderError,
     >
     where
+        B: FnOnce(&'a W) -> M,
         M: FnOnce() -> D + WasmCompatSend,
         D: Decoder<W::Op, W::Frame> + WasmCompatSend,
     {
@@ -461,6 +465,7 @@ where
         let span = call.span;
         let payload = self.wire.encode(request, mode)?;
         let opening = self.transport.send(payload, Exchange { mode, extensions });
+        let decoder = decoder(&self.wire);
         // Only a streamed reply sends as it goes, so only it can stall.
         let idle = match mode {
             Mode::Streaming => self.idle_timeout.filter(|idle| *idle <= LONGEST_TIMER),
