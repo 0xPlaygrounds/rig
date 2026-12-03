@@ -769,7 +769,10 @@ pub(crate) fn decode_reply<W: Wire>(
 pub(crate) fn relay_frames<W>(
     wire: &W,
     frames: impl IntoIterator<Item = W::Frame>,
-) -> crate::streaming::StreamEvents
+) -> crate::wasm_compat::WasmBoxedStream<
+    'static,
+    Result<crate::streaming::Relayed, crate::error::ErrorReport>,
+>
 where
     W: Wire<Op = crate::operation::Completion>,
 {

@@ -22,16 +22,13 @@ use crate::{
     completion::UnsupportedOption,
     effect::{Answered, EffectId, EffectKind, HandlerDescriptor, HandlerKey},
     error::{ErrorKind, ErrorReport},
-    streaming::{Relayed, StreamEvents},
+    streaming::Relayed,
     tool::Touches,
-    wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync},
+    wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync},
 };
 
 #[cfg(test)]
 mod tests;
-
-/// Boxed handler reply future, `Send` on native targets and locally polled on WASM.
-pub type HandlerFuture<'a> = WasmBoxedFuture<'a, Reply>;
 
 /// A registered effect handler returning an outcome or an owned stream.
 ///
@@ -112,7 +109,7 @@ pub trait Serve: WasmCompatSend + WasmCompatSync {
 /// Object-safe handler interface implemented for every [`Serve`].
 pub(crate) trait Handler: WasmCompatSend + WasmCompatSync {
     fn descriptor(&self) -> HandlerDescriptor;
-    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> HandlerFuture<'_>;
+    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply>;
     fn footprint(&self, kind: &EffectKind) -> Option<Touches>;
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption>;
 }
@@ -125,7 +122,7 @@ impl<T: Serve> Handler for T {
         Serve::descriptor(self)
     }
 
-    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> HandlerFuture<'_> {
+    fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
         let observer = dispatch.observer.clone();
         let folded = dispatch.folded.clone();
         let streaming = dispatch.is_stream();
@@ -295,7 +292,7 @@ impl ErasedHandler {
     }
 
     /// Serve one effect: the driver's call, straight to the boxed handler.
-    pub fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> HandlerFuture<'_> {
+    pub fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
         self.inner.handle(kind, dispatch)
     }
 
@@ -389,7 +386,7 @@ pub enum Reply {
     /// The completed unary answer or a setup error.
     Outcome(Result<Answered, ErrorReport>),
     /// Events, including any frames after the first terminal record.
-    Stream(StreamEvents),
+    Stream(WasmBoxedStream<'static, Result<Relayed, ErrorReport>>),
 }
 
 impl Reply {
@@ -421,7 +418,7 @@ impl Reply {
 
     /// Convert a completion into its events, then the response;
     /// incompatible outcomes become errors.
-    pub fn into_stream(self) -> StreamEvents {
+    pub fn into_stream(self) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
         match self {
             Self::Stream(stream) => stream,
             Self::Outcome(outcome) => Box::pin(futures::stream::iter(match outcome {
