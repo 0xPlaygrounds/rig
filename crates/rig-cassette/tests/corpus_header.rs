@@ -86,7 +86,7 @@ async fn the_agent_names_a_required_key_the_log_never_served() {
     assert_eq!(
         refusal,
         format!(
-            "replay refused: this agent needs `{ADD}` (tool_call), which the log never served: `{ADD}` (tool_call) is not served"
+            "replay refused: this agent needs a handler the log never served: `{ADD}` (tool_call) is missing"
         )
     );
 }
@@ -262,11 +262,8 @@ async fn a_host_checks_its_row_against_the_bus_it_built() {
     let gap = wider
         .is_subset_of(&served)
         .expect_err("a key the bus does not serve");
-    assert_eq!(gap.key.as_str(), GHOST);
-    assert_eq!(
-        gap.to_string(),
-        format!("`{GHOST}` (tool_call) is not served")
-    );
+    assert_eq!(gap.key().as_str(), GHOST);
+    assert_eq!(gap.to_string(), format!("`{GHOST}` (tool_call) is missing"));
     let mut wrong: EffectRow = replay.log.header.required.clone();
     wrong.insert(HandlerKey::from(MODEL), EffectFamily::Tool);
     let gap = wrong
@@ -274,7 +271,7 @@ async fn a_host_checks_its_row_against_the_bus_it_built() {
         .expect_err("a family the bus serves otherwise");
     assert_eq!(
         gap.to_string(),
-        format!("`{MODEL}` is needed as tool_call but served as completion")
+        format!("`{MODEL}` is tool_call here and completion there")
     );
     replay.close().await;
 }
