@@ -533,7 +533,7 @@ pub(crate) static UNVERIFIED: Policy =
 pub(crate) static COPILOT: Policy =
     OptionPolicy(|_, _, fields| refuse_all(fields, "unverified for copilot"));
 /// A gateway's: no option mapping is known, so every option set but
-/// `cache_key` is refused, and `cache_key` is left unsent.
+/// `cache_key` is refused, and `cache_key` is omitted from the request body.
 pub(crate) static GATEWAY: Policy = OptionPolicy(|_, _, fields| {
     refuse_all(
         fields,

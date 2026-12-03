@@ -493,8 +493,9 @@ the `x-opencode-session` header.
 `compatible(..)` dialect) gets the default gateway policy: every cell but
 `cache_key` unsupported, with the reason that no mapping is known for it, and
 `cache_key` omitted from the request body (a configured session header can
-still carry it). Such a dialect may install its own policy with
-`with_option_policy`; with the default, raw keys go through
+still carry it). Such a dialect can carry its own policy instead: a Chat
+dialect by setting `quirks.option_policy`, a Messages dialect with
+`with_option_policy`. With the default, raw keys go through
 `additional_params`.
 
 ### 2.3 OpenAI Responses and its dialects
