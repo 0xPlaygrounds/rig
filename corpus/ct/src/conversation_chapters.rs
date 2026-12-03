@@ -24,8 +24,7 @@ use rig_harness::rig_core::completion::{CompletionRequest, UnsupportedOption};
 use rig_harness::rig_core::conversation::{Aside, AsideId, Entry};
 use rig_harness::rig_core::message::{Message, UserContent};
 use rig_harness::rig_memory::{
-    HeuristicTokenCounter, fit_to_model, serialize_conversation, summarization_request,
-    summary_text,
+    fit_to_model, message_estimate, serialize_conversation, summarization_request, summary_text,
 };
 use serde::{Deserialize, Serialize};
 
@@ -280,11 +279,10 @@ pub fn outline(conversation: &Conversation) -> Vec<ChapterLine> {
             }));
         }
     }
-    let counter = HeuristicTokenCounter::default();
     let count = |messages: &[std::sync::Arc<Message>]| -> u64 {
         messages
             .iter()
-            .map(|message| counter.count(message))
+            .map(|message| message_estimate(message))
             .sum::<usize>() as u64
     };
     let mut lines = Vec::with_capacity(found.len());

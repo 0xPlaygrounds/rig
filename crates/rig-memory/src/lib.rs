@@ -90,5 +90,5 @@ pub use store::{
     AsyncStore, Files, LogWriteError, MAX_NEW_LOG_NAME, MemoryStore, PLUGINS, PluginFiles, Store,
     check_log_name, check_name, check_new_log_name, same_log_name,
 };
-pub use tokens::{ATTACHMENT_TOKENS, Anchor, HeuristicTokenCounter, request_estimate};
+pub use tokens::{ATTACHMENT_TOKENS, Anchor, message_estimate, request_estimate, tool_estimate};
 pub use writer::Writer;

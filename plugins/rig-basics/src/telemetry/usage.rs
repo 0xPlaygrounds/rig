@@ -35,7 +35,7 @@ use rig_core::error::ErrorKind;
 use rig_core::streaming::StreamEvent;
 use rig_ecs::session_log::Reset;
 use rig_harness::prelude::*;
-use rig_memory::{HeuristicTokenCounter, request_estimate};
+use rig_memory::{message_estimate, request_estimate};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_picker::{AgentColumn, ColumnOf};
@@ -334,7 +334,7 @@ fn estimate(request: &CompletionRequest, streamed: Option<&Streamed>) -> Usage {
     let output = streamed
         .filter(|Streamed(text)| !text.is_empty())
         .map_or(0, |Streamed(text)| {
-            let output = HeuristicTokenCounter::default().count(&Message::assistant(text.clone()));
+            let output = message_estimate(&Message::assistant(text.clone()));
             u64::try_from(output).unwrap_or(u64::MAX)
         });
     Usage::new()

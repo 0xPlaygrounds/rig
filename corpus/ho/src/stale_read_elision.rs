@@ -12,7 +12,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::tokens_label;
 use rig_harness::rig_core::message::{CallId, Message, ToolResult, ToolResultContent};
 use rig_harness::rig_core::tool::Tool;
-use rig_memory::HeuristicTokenCounter;
+use rig_memory::message_estimate;
 use rig_tools::workspace::{Local, Workspace};
 use rig_tools::{Edit, EditArgs, Read, ReadArgs, Write, WriteArgs};
 use serde_json::{Map, Value};
@@ -200,7 +200,7 @@ fn answered(messages: &[std::sync::Arc<Message>]) -> HashSet<CallId> {
 /// About how many tokens `result` takes.
 fn tokens(result: &ToolResult) -> usize {
     let content = vec![UserContent::ToolResult(result.clone())];
-    HeuristicTokenCounter::default().count(&Message::User { content })
+    message_estimate(&Message::User { content })
 }
 
 /// Stubs each turn request's superseded reads from before the turn began,

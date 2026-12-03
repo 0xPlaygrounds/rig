@@ -20,7 +20,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::{
     self, CompletionRequest, Section, ToolDefinition, tokens_label,
 };
-use rig_memory::{HeuristicTokenCounter, summary_author};
+use rig_memory::{message_estimate, summary_author};
 
 use message::Message;
 
@@ -363,7 +363,7 @@ fn short(name: &Name) -> String {
 
 /// The estimated tokens of a message.
 fn message_tokens(message: &Message) -> u64 {
-    HeuristicTokenCounter::default().count(message) as u64
+    message_estimate(message) as u64
 }
 
 /// The estimated tokens of a text.

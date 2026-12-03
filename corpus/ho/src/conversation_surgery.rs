@@ -16,7 +16,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::tokens_label;
 use rig_harness::rig_core::message::{CallId, Message, ToolResultContent};
 use rig_harness::rig_core::serde_json;
-use rig_memory::HeuristicTokenCounter;
+use rig_memory::message_estimate;
 
 /// Who the edits are recorded as made by.
 const PLUGIN: &str = "conversation-surgery";
@@ -172,11 +172,10 @@ fn history(
     let Ok(conversation) = agents.get(args.agent) else {
         return;
     };
-    let counter = HeuristicTokenCounter::default();
     let mut lines = vec![format!("{} messages:", conversation.messages().len())];
     for (at, message) in conversation.messages().iter().enumerate() {
         let (role, items) = describe(message);
-        let tokens = u64::try_from(counter.count(message)).unwrap_or(u64::MAX);
+        let tokens = u64::try_from(message_estimate(message)).unwrap_or(u64::MAX);
         lines.push(format!(
             "{:>4}  {role:<9}  ~{:<5} {}",
             at + 1,
