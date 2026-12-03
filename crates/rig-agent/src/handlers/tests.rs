@@ -190,3 +190,50 @@ async fn dropping_a_dispatch_cancels_it_and_records_the_cancellation() {
         [record] if record.outcome.as_ref().err().map(|report| report.kind) == Some(ErrorKind::Cancelled)
     ));
 }
+
+#[tokio::test]
+async fn dropping_a_streamed_model_dispatch_drops_source_and_records_cancellation() {
+    struct PendingStream(Arc<()>);
+    impl Serve for PendingStream {
+        type Family = rig_core::effect::family::Completion;
+        fn descriptor(&self) -> HandlerDescriptor {
+            descriptor(
+                "pending",
+                FamilyDescriptor::Completion {
+                    model: "pending".into(),
+                    capabilities: Default::default(),
+                },
+            )
+        }
+        async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
+            let probe = Arc::clone(&self.0);
+            Reply::Stream(Box::pin(futures::stream::poll_fn(move |_| {
+                let _keep = &probe;
+                std::task::Poll::Pending
+            })))
+        }
+    }
+
+    let probe = Arc::new(());
+    let handlers = Handlers::default();
+    handlers
+        .register("pending", PendingStream(Arc::clone(&probe)))
+        .expect("a fresh key");
+    let records = RecordBuffer::new();
+    handlers.record_to(records.clone());
+
+    let model: super::ModelHandle = handlers.handle(&HandlerKey::from("pending")).expect("handle");
+    let mut stream = model.stream(CompletionRequest::new("hi"));
+    assert!(futures::poll!(stream.next()).is_pending());
+    assert!(futures::poll!(stream.next()).is_pending());
+    assert_eq!(records.in_flight(), 1);
+    assert_eq!(Arc::strong_count(&probe), 3);
+
+    drop(stream);
+    assert_eq!(Arc::strong_count(&probe), 2);
+    let records = records.take_resolved();
+    assert!(matches!(
+        records.as_slice(),
+        [record] if record.outcome.as_ref().err().map(|report| report.kind) == Some(ErrorKind::Cancelled)
+    ));
+}

@@ -342,3 +342,58 @@ async fn the_reassembler_rebuilds_the_vendor_document_on_both_paths() {
         .expect("the stream folds");
     assert_eq!(streamed.raw, expected);
 }
+
+#[tokio::test]
+async fn streamed_completion_drives_to_final_response_and_drop_releases_source() {
+    use futures::StreamExt;
+    use rig_core::streaming::{Item, StreamEvent, Streamed};
+    use std::sync::Arc;
+    use std::task::Poll;
+
+    let mut stream: Streamed<Completion> = model()
+        .stream(CompletionRequest::new("add and multiply"))
+        .expect("the stream opens");
+    let mut text = String::new();
+    while let Some(item) = stream.next().await {
+        if let Item::Event(StreamEvent::Text { text: chunk, .. }) = item.expect("event") {
+            text.push_str(&chunk);
+        }
+    }
+    let response = stream.finish().await.expect("final response");
+    assert_eq!(text, "Adding and multiplying.");
+    assert_eq!(response.text(), "Adding and multiplying.");
+    assert_eq!(response.finish_reason(), Some(FinishReason::ToolCalls));
+    assert_eq!(calls(&response.choice).len(), 2);
+
+    #[derive(Clone)]
+    struct PendingSource(Arc<()>);
+    impl Transport<Vendor> for PendingSource {
+        fn send(&self, _: CompletionRequest, _: Exchange) -> Opening<Frame> {
+            let probe = Arc::clone(&self.0);
+            let mut sent_one = false;
+            Opening::ready(Opened::new(futures::stream::poll_fn(move |_| {
+                let _keep = &probe;
+                if std::mem::replace(&mut sent_one, true) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Some(Ok(Frame::Text("partial"))))
+                }
+            })))
+        }
+    }
+
+    let probe = Arc::new(());
+    let mut pending: Streamed<Completion> = Model::new(Vendor, PendingSource(Arc::clone(&probe)))
+        .stream(CompletionRequest::new("hold"))
+        .expect("pending stream opens");
+    let mut seen = String::new();
+    while let Poll::Ready(Some(item)) = futures::poll!(pending.next()) {
+        if let Item::Event(StreamEvent::Text { text, .. }) = item.expect("ok") {
+            seen.push_str(&text);
+        }
+    }
+    assert_eq!(seen, "partial");
+    assert_eq!(Arc::strong_count(&probe), 2);
+    drop(pending);
+    assert_eq!(Arc::strong_count(&probe), 1);
+}
