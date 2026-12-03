@@ -14,6 +14,8 @@
 # path cache: guards (shared with plan), test (shared with doctest),
 # services, test guards, compile guards, doc and clippy. On the full gate the
 # others measured under eight minutes cold, beside a test job of twenty or more.
+# Together their entries take about 8 GB, so a new generation pushes the
+# old one out by least-recently-accessed eviction.
 name: Lint & Test
 
 on:

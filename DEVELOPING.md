@@ -182,8 +182,10 @@ compiling anything; a missing tool is a failed run.
   these pushes save caches; PRs restore their base branch's entries.
   Jobs that cache run rust-cache at job level, so a failed or cancelled job
   saves nothing. Only the jobs on or near the slowest path cache, to stay
-  within the repository's 10 GB, and a job after the gate deletes the main
-  entries that gate no longer uses.
+  within the repository's 10 GB. A toolchain or manifest change saves a new
+  generation of entries beside the old one, and GitHub evicts the least
+  recently accessed entries, the old generation's, once the total passes
+  10 GB.
 
 Each package links its integration tests into one binary, `integration`, with
 one module per suite (see [tests/README.md](tests/README.md)). Every

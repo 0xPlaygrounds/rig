@@ -16,32 +16,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # No `secrets: inherit`: the gate is hermetic and uses no secrets.
+  # No `secrets: inherit`: the gate is hermetic and uses no secrets. This
+  # push is the only event that saves caches. A toolchain or manifest change
+  # saves a new generation of keys, about 8 GB, beside the old one; past the
+  # repository's 10 GB, GitHub evicts the least recently accessed entries,
+  # which are the old generation's.
   run-ci:
     uses: ./.github/workflows/ci.yaml
-
-  # A cache key ends in hashes of the toolchain and the manifests, so a change
-  # to either saves a new generation beside the old one; past the
-  # repository's 10 GB, GitHub evicts the least recently accessed entries,
-  # which can be current ones. Deletes the main entries this run's gate no
-  # longer uses. Only the upstream push to main saves caches, so only it prunes.
-  prune-caches:
-    name: Prune superseded caches
-    needs: run-ci
-    if: ${{ !cancelled() && github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          GATE_RESULT: ${{ needs.run-ci.result }}
-        run: bash .github/scripts/prune-caches.sh
 
   release-plz:
     name: Release-plz
