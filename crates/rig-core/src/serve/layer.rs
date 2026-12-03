@@ -100,14 +100,14 @@ pub trait Intercept: WasmCompatSend + WasmCompatSync + 'static {
 /// A handler wrapped in a policy: a [`Serve`] like any other, registered
 /// under the inner handler's descriptor (with the layer's name added,
 /// outermost first). Built with [`ErasedHandler::layered`].
-pub(crate) struct Layer<I: Intercept> {
+pub(super) struct Layer<I: Intercept> {
     inner: ErasedHandler,
     intercept: Arc<I>,
 }
 
 impl<I: Intercept> Layer<I> {
     /// `intercept` around `inner`.
-    pub(crate) fn new(inner: ErasedHandler, intercept: I) -> Self {
+    pub(super) fn new(inner: ErasedHandler, intercept: I) -> Self {
         Self {
             inner,
             intercept: Arc::new(intercept),

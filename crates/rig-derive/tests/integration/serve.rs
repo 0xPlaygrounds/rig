@@ -10,7 +10,7 @@ fn the_diagnostic_recommends_serve_and_nothing_private() {
         .expect("the case's expected output is checked in");
     assert!(stderr.contains("Serve"), "{stderr}");
     assert!(
-        !stderr.contains("`Handler`"),
-        "the diagnostic must not recommend a trait the author cannot implement:\n{stderr}"
+        !stderr.contains("`Handler`") && !stderr.contains("Layer<"),
+        "the diagnostic must not recommend a private trait or type:\n{stderr}"
     );
 }

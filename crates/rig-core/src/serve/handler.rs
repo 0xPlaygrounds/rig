@@ -367,37 +367,13 @@ impl Serve for ErasedHandler {
     }
 }
 
-/// What a unary consumer, the record, or a layer's verdict takes from a
-/// stream: its outcome, the response the stream ends with or the first
-/// error item. The origin folded the response; the tap only watches for it.
-#[derive(Default)]
-struct StreamTap {
-    /// The tap yielded its outcome.
-    finished: bool,
-}
-
-impl StreamTap {
-    /// A new stream tap.
-    fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns the stream's outcome once: the response it ends with, or the
-    /// first error item. Every later call returns `None`.
-    fn observe(
-        &mut self,
-        item: &Result<Relayed, ErrorReport>,
-    ) -> Option<Result<Answered, ErrorReport>> {
-        if self.finished {
-            return None;
-        }
-        let outcome = match item {
-            Ok(Relayed::Origin(_) | Relayed::Item(_) | Relayed::Usage(_)) => None,
-            Ok(Relayed::Done(response)) => Some(Ok(Answered::Completion(Arc::clone(response)))),
-            Err(report) => Some(Err(report.clone())),
-        };
-        self.finished = outcome.is_some();
-        outcome
+/// Returns the terminal outcome carried by `item`, if any: the response the
+/// stream ends with, or an error item.
+fn terminal_outcome(item: &Result<Relayed, ErrorReport>) -> Option<Result<Answered, ErrorReport>> {
+    match item {
+        Ok(Relayed::Origin(_) | Relayed::Item(_) | Relayed::Usage(_)) => None,
+        Ok(Relayed::Done(response)) => Some(Ok(Answered::Completion(Arc::clone(response)))),
+        Err(report) => Some(Err(report.clone())),
     }
 }
 
@@ -429,11 +405,10 @@ impl Reply {
         match self {
             Self::Outcome(outcome) => outcome,
             Self::Stream(mut stream) => {
-                let mut fold = StreamTap::new();
                 while let Some(item) = stream.next().await {
                     let outcome = match &folded {
                         Some(folded) => lock(folded).take(),
-                        None => fold.observe(&item),
+                        None => terminal_outcome(&item),
                     };
                     if let Some(outcome) = outcome {
                         return outcome;
@@ -484,7 +459,6 @@ impl Reply {
             _ => None,
         };
         let mut stream = self.into_stream();
-        let mut fold = StreamTap::new();
         let mut finished = false;
         Self::Stream(Box::pin(futures::stream::poll_fn(move |cx| {
             let item = match stream.as_mut().poll_next(cx) {
@@ -492,7 +466,11 @@ impl Reply {
                 Poll::Ready(item) => item,
             };
             if let Some(item) = &item {
-                let mut outcome = if finished { None } else { fold.observe(item) };
+                let mut outcome = if finished {
+                    None
+                } else {
+                    terminal_outcome(item)
+                };
                 finished |= outcome.is_some();
                 if let Some(seen) = &mut seen {
                     // A unary answer made a stream is recorded as answered;

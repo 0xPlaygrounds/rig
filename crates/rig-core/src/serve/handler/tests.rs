@@ -307,19 +307,17 @@ fn done(text: &str) -> Result<Relayed, ErrorReport> {
     ))))
 }
 
-/// A tap yields one outcome, the first: an error item is the outcome, and
-/// nothing observed after it yields another.
+/// A stream reply yields one outcome, the first: an error item is the
+/// outcome, and later items do not replace it.
 #[test]
-fn the_tap_yields_only_its_first_outcome() {
+fn a_stream_reply_yields_only_its_first_outcome() {
     let items: Vec<Result<Relayed, ErrorReport>> = vec![
         Err(ErrorReport::new(ErrorKind::Provider, "reset")),
         Ok(text_item("late")),
         done("late"),
     ];
-    let mut tap = StreamTap::new();
-    let outcomes: Vec<_> = items.iter().filter_map(|item| tap.observe(item)).collect();
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    assert!(matches!(outcomes.first(), Some(Err(report)) if report.message == "reset"));
+    let outcome = block_on(Reply::Stream(Box::pin(futures::stream::iter(items))).into_outcome());
+    assert!(matches!(outcome, Err(report) if report.message == "reset"));
 }
 
 /// An unavailable handler keeps the descriptor it was given and answers
