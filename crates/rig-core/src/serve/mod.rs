@@ -23,6 +23,7 @@ mod record_buffer;
 mod recorder;
 mod writer;
 
+pub(crate) use handler::BuiltInToken;
 pub use handler::{
     Dispatch, ErasedHandler, Reply, Serve, SinkClosed, cancelled, serve_inline, serve_inline_with,
     stream_truncated,

@@ -1339,7 +1339,13 @@ fn start(
                     handler: Some(handler),
                 }),
                 _,
-            ) => (handler.clone(), kind.clone()),
+            ) => {
+                if let Some(report) = other_custom_kind(handler, kind) {
+                    started.try_insert_if_new(Outcome(Err(report)));
+                    continue;
+                }
+                (handler.clone(), kind.clone())
+            }
             (_, Some(ToolRequest { call })) => match tools.start(call, item.handler, agent) {
                 ToolStart::Run(handler, kind) => (handler, kind),
                 ToolStart::Open(open, tool) => {
@@ -1410,6 +1416,26 @@ struct StartItem {
     footprint: Option<&'static Footprint>,
     agent: Option<&'static ForAgent>,
     of: Option<&'static CallOf>,
+}
+
+/// The refusal of a custom effect of a kind its handler is not
+/// [sent](rig_core::serve::ErasedHandler::serves_custom), before the
+/// handler runs. It reads what the handler advertised when it was erased,
+/// never its descriptor.
+fn other_custom_kind(handler: &Handler, kind: &EffectKind) -> Option<ErrorReport> {
+    let EffectKind::Custom { kind: wanted, .. } = kind else {
+        return None;
+    };
+    (!handler.0.serves_custom(wanted)).then(|| {
+        ErrorReport::new(
+            ErrorKind::HandlerUnavailable,
+            format!(
+                "handler `{}` does not serve the custom kind `{wanted}`",
+                handler.0.key()
+            ),
+        )
+        .with_retryable(false)
+    })
 }
 
 /// Plugin effects run on the async compute pool, as tool calls do.

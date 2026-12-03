@@ -40,7 +40,7 @@ use crate::{
     wire::Operation,
 };
 
-use super::{Dispatch, Reply, Serve};
+use super::{BuiltInToken, Dispatch, Reply, Serve};
 
 fn wrong_family(handler: EffectFamily, kind: &EffectKind) -> ErrorReport {
     ErrorReport::new(
@@ -144,6 +144,14 @@ impl Serve for ModelAdapter<Completion> {
         }
     }
 
+    fn key(&self) -> HandlerKey {
+        crate::effect::model_key(self.label.as_str())
+    }
+
+    fn is_built_in(&self, _: BuiltInToken) -> bool {
+        true
+    }
+
     /// What the model's wire or the model leaves out of a completion's
     /// request ([`DynModel::check`]); nothing for a request that cannot be
     /// built at all, which sending reports, or for another family. The
@@ -220,6 +228,14 @@ impl Serve for ModelAdapter<Embedding> {
         }
     }
 
+    fn key(&self) -> HandlerKey {
+        crate::effect::embed_key(self.label.as_str())
+    }
+
+    fn is_built_in(&self, _: BuiltInToken) -> bool {
+        true
+    }
+
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
         let model = &self.model;
         let sending = self.sending(crate::effect::embed_key(self.label.as_str()), &dispatch);
@@ -261,6 +277,14 @@ impl Serve for ModelAdapter<Rerank> {
             },
             layers: Vec::new(),
         }
+    }
+
+    fn key(&self) -> HandlerKey {
+        crate::effect::rerank_key(self.label.as_str())
+    }
+
+    fn is_built_in(&self, _: BuiltInToken) -> bool {
+        true
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
@@ -526,6 +550,10 @@ where
         crate::effect::tool_key(T::NAME)
     }
 
+    fn is_built_in(&self, _: BuiltInToken) -> bool {
+        true
+    }
+
     fn footprint(&self, kind: &EffectKind) -> Option<crate::tool::Touches> {
         match kind {
             EffectKind::ToolCall { name, args } if name == T::NAME => {
@@ -588,6 +616,16 @@ where
             family: FamilyDescriptor::Retrieve {},
             layers: Vec::new(),
         }
+    }
+
+    fn key(&self) -> HandlerKey {
+        self.label
+            .as_deref()
+            .map_or_else(|| HandlerKey::from("retrieve"), crate::effect::retrieve_key)
+    }
+
+    fn is_built_in(&self, _: BuiltInToken) -> bool {
+        true
     }
 
     async fn serve(&self, kind: EffectKind, _dispatch: Dispatch) -> Reply {
