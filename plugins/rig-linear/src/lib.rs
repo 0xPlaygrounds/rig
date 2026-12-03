@@ -691,7 +691,10 @@ fn start(
         let value = plan::external_json(&plan.0);
         linear.last_external_plan = Some(plan.0.clone());
         config.external_plan = true;
-        config.plan = (!plan.0.is_empty()).then_some(value);
+        config.plan = match &config.target {
+            Target::Session(_) => Some(value),
+            Target::Issue(_) | Target::Saved(_) => (!plan.0.is_empty()).then_some(value),
+        };
     }
     runtime.0.spawn(send::run(
         config,
@@ -724,6 +727,9 @@ fn sync_model(
     models: Query<(Option<&ModelLabel>, Option<&ModelChoice>)>,
     mut linear: ResMut<Linear>,
 ) {
+    if linear.reported {
+        return;
+    }
     let Some(model) = chosen_model(&agents, &models) else {
         return;
     };
