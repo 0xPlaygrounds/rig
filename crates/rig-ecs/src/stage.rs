@@ -39,11 +39,12 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bevy_app::prelude::*;
+use bevy_ecs::change_detection::Tick;
 use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
@@ -351,10 +352,10 @@ pub struct Started {
 /// reviewed one. Applied to a running effect, it cancels the handler. A
 /// tool call's answer is its result: `Outcome::from(ToolResult)`.
 ///
-/// Each one inserted is sealed ([`AppSealExt::seal_outcomes`]) before any
-/// observer of it runs.
+/// Each one inserted is sealed ([`AppSealExt::seal_outcomes`]) once, before
+/// any observer of it runs.
 #[derive(Component, Clone, Debug)]
-#[component(on_add = seal_outcome, on_insert = answered)]
+#[component(on_add = seal_outcome, on_insert = answered, on_discard = unseal_outcome)]
 pub struct Outcome(pub Result<effect::Answered, ErrorReport>);
 
 impl Outcome {
@@ -628,19 +629,33 @@ type RecordEditor = Arc<dyn Fn(&mut EffectRecord, &mut DeferredWorld) + Send + S
 type OutcomeSeal = Arc<dyn Fn(&Outcome) -> Option<Outcome> + Send + Sync>;
 
 /// The editors of records, in the order they run, and the seals of
-/// outcomes. Only added to, so no plugin removes another's.
+/// outcomes. The editors and seals are only added to, so no plugin removes
+/// another's.
 #[derive(Resource, Default)]
 pub(crate) struct Seals {
     records: Vec<(RecordPhase, RecordEditor)>,
     outcomes: Vec<OutcomeSeal>,
+    /// When each entity's [`Outcome`] was last sealed, so one the seals
+    /// passed is not sealed again until it changes.
+    sealed: HashMap<Entity, Tick>,
 }
 
 impl Seals {
     /// `outcome` after every seal; `None` when none changed it.
-    pub(crate) fn outcome(&self, outcome: &Outcome) -> Option<Outcome> {
+    fn outcome(&self, outcome: &Outcome) -> Option<Outcome> {
         self.outcomes.iter().fold(None, |sealed, seal| {
             seal(sealed.as_ref().unwrap_or(outcome)).or(sealed)
         })
+    }
+
+    /// `outcome` after every seal.
+    pub(crate) fn seal(&self, outcome: Outcome) -> Outcome {
+        self.outcome(&outcome).unwrap_or(outcome)
+    }
+
+    /// Whether `outcome`, `entity`'s, is as the seals last left it.
+    pub(crate) fn passed(&self, entity: Entity, outcome: &Ref<Outcome>) -> bool {
+        self.sealed.get(&entity) == Some(&outcome.last_changed())
     }
 }
 
@@ -658,6 +673,11 @@ pub trait AppSealExt {
     /// Passes each [`Outcome`] through `seal` as it is inserted, before any
     /// observer of it runs, and an unsettled call's answer when a stop or
     /// the exit commits it. `None` keeps the outcome.
+    ///
+    /// The seals run once on each answer: every observer, the record and
+    /// the conversation get the same sealed value, so a seal need not be
+    /// idempotent. They run again only on a new outcome or one changed in
+    /// place since, such as by an `Add` observer or a reviewer.
     fn seal_outcomes(
         &mut self,
         seal: impl Fn(&Outcome) -> Option<Outcome> + Send + Sync + 'static,
@@ -1197,20 +1217,88 @@ fn record_unsettled(mut world: DeferredWorld, context: HookContext) {
 
 /// Seals an outcome as it is inserted, before its observers run.
 fn seal_outcome(mut world: DeferredWorld, context: HookContext) {
-    let sealed = world
-        .get_resource::<Seals>()
-        .zip(world.get::<Outcome>(context.entity))
-        .and_then(|(seals, outcome)| seals.outcome(outcome));
-    if let (Some(sealed), Some(mut outcome)) = (sealed, world.get_mut::<Outcome>(context.entity)) {
+    seal_in_place(&mut world, context.entity);
+}
+
+/// Seals `entity`'s outcome unless it is as the seals last left it, and
+/// notes it sealed.
+pub(crate) fn seal_in_place(world: &mut DeferredWorld, entity: Entity) {
+    let Some(seals) = world.get_resource::<Seals>() else {
+        return;
+    };
+    let outcome = world
+        .get_entity(entity)
+        .ok()
+        .and_then(|entity| entity.get_ref::<Outcome>());
+    let Some(outcome) = outcome.filter(|outcome| !seals.passed(entity, outcome)) else {
+        return;
+    };
+    if let Some(sealed) = seals.outcome(&outcome)
+        && let Some(mut outcome) = world.get_mut::<Outcome>(entity)
+    {
         *outcome = sealed;
+    }
+    let changed = world
+        .get_entity(entity)
+        .ok()
+        .and_then(|entity| entity.get_change_ticks::<Outcome>());
+    if let (Some(ticks), Some(mut seals)) = (changed, world.get_resource_mut::<Seals>()) {
+        seals.sealed.insert(entity, ticks.changed);
     }
 }
 
-/// Seals an outcome again, as an `Add` observer or a replacement may have
-/// changed it, then notes how an effect's first answer came, and keeps it
-/// for the record.
+/// Forgets when an outcome replaced or removed was sealed.
+fn unseal_outcome(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut seals) = world.get_resource_mut::<Seals>() {
+        seals.sealed.remove(&context.entity);
+    }
+}
+
+/// Puts `sealed`, an answer the seals already passed, on `entity` unless it
+/// has an outcome, and the seals do not pass it again. `decided`, it is
+/// the effect's decision, as Start would apply it, and who decided is
+/// noted for the record.
+pub(crate) fn answer_sealed(world: &mut World, entity: Entity, sealed: Outcome, decided: bool) {
+    if !world
+        .get_entity(entity)
+        .is_ok_and(|effect| !effect.contains::<Outcome>())
+    {
+        return;
+    }
+    let by = world
+        .get::<Decision>(entity)
+        .and_then(Decision::by)
+        .filter(|_| decided)
+        .cloned();
+    if let (Some(by), Some(mut effect)) = (by, world.get_mut::<Effect>(entity)) {
+        effect.decided_by = Some(by);
+    }
+    let tick = world.change_tick();
+    if let Some(mut seals) = world.get_resource_mut::<Seals>() {
+        seals.sealed.insert(entity, tick);
+    }
+    if let Ok(mut effect) = world.get_entity_mut(entity) {
+        effect.insert(sealed);
+    }
+}
+
+/// Replaces `entity`'s outcome in place with `sealed`, an answer the seals
+/// already passed, and the seals do not pass it again.
+pub(crate) fn reseal_with(world: &mut World, entity: Entity, sealed: Outcome) {
+    let Some(mut outcome) = world.get_mut::<Outcome>(entity) else {
+        return;
+    };
+    *outcome = sealed;
+    let tick = outcome.last_changed();
+    if let Some(mut seals) = world.get_resource_mut::<Seals>() {
+        seals.sealed.insert(entity, tick);
+    }
+}
+
+/// Seals an outcome an `Add` observer changed or a replacement, then notes
+/// how an effect's first answer came, and keeps it for the record.
 fn answered(mut world: DeferredWorld, context: HookContext) {
-    seal_outcome(world.reborrow(), context);
+    seal_in_place(&mut world, context.entity);
     let entity = context.entity;
     let started = world.get::<Started>(entity).is_some();
     let running = world.get::<Running>(entity).is_some();
@@ -1249,24 +1337,6 @@ fn apply_decisions(
         effect.decided_by = Some(by.clone());
         commands.entity(entity).try_insert(outcome.clone());
     }
-}
-
-/// Applies `entity`'s decision as its [`Outcome`] at once, as Start
-/// would, unless it was answered or nobody decided it.
-pub(crate) fn apply_decision(world: &mut World, entity: Entity) {
-    let Ok(mut effect) = world.get_entity_mut(entity) else {
-        return;
-    };
-    let decided = effect
-        .get::<Decision>()
-        .and_then(|decision| decision.0.clone());
-    let Some((outcome, by)) = decided.filter(|_| !effect.contains::<Outcome>()) else {
-        return;
-    };
-    if let Some(mut record) = effect.get_mut::<Effect>() {
-        record.decided_by = Some(by);
-    }
-    effect.insert(outcome);
 }
 
 /// Admits every effect spawned since the last pass.

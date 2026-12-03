@@ -31,8 +31,8 @@ use crate::session_log::{
 };
 use crate::stage::AppSealExt;
 use crate::stage::{
-    AgentPass, Decision, Effect, EffectRequest, ForAgent, HoldOf, Holds, Outcome, PrepareSystems,
-    ReadyToSettle, ReadyToStart, Settled, Stage, Started, SupersededBy, Supersedes,
+    AgentPass, Decision, Effect, EffectRecorded, EffectRequest, ForAgent, HoldOf, Holds, Outcome,
+    PrepareSystems, ReadyToSettle, ReadyToStart, Settled, Stage, Started, SupersededBy, Supersedes,
 };
 use crate::tools::{AppToolsExt, Footprint, ToolRequest};
 use crate::turn::{RetryVerdict, TurnCall};
@@ -1122,6 +1122,93 @@ fn a_stop_seals_an_unsettled_answer() {
         let settled = &app.world().resource::<Settling>().0;
         let hidden = !settled.is_empty() && settled.iter().all(|text| !text.contains("ghp_secret"));
         assert!(hidden, "{answered}: {settled:?}");
+    }
+}
+
+/// Where each answer with a key was seen, and its text.
+#[derive(Resource, Default)]
+struct Seen(Vec<(&'static str, String)>);
+
+impl Seen {
+    fn note(&mut self, at: &'static str, outcome: &Outcome) {
+        let text = outcome.tool_result().output().render();
+        if text.contains("ghp_secret") {
+            self.0.push((at, text));
+        }
+    }
+}
+
+/// A seal that is not idempotent runs once on each answer: the observers
+/// of the outcome being added, inserted and settled, the record and the
+/// conversation all read one prefix, whether the answer was a gate's
+/// decision the stop applied or was put on the call.
+#[test]
+fn a_seal_runs_once_on_each_answer() {
+    for answered in ["decided", "result", "error"] {
+        let (app, said, _) = restart_after_crash(|app| {
+            let seal = |answer: &Outcome| {
+                let text = answer.tool_result().output().render();
+                let text = format!("sealed:{text}");
+                Some(Outcome::from(rig_core::tool::ToolResult::success(
+                    text.into(),
+                )))
+            };
+            app.seal_outcomes(seal)
+                .init_resource::<Seen>()
+                .add_observer(
+                    |added: On<Add<Outcome>>, calls: Query<&Outcome>, mut seen: ResMut<Seen>| {
+                        if let Ok(outcome) = calls.get(added.entity) {
+                            seen.note("add", outcome);
+                        }
+                    },
+                )
+                .add_observer(
+                    |inserted: On<Insert<Outcome>>,
+                     calls: Query<&Outcome>,
+                     mut seen: ResMut<Seen>| {
+                        if let Ok(outcome) = calls.get(inserted.entity) {
+                            seen.note("insert", outcome);
+                        }
+                    },
+                )
+                .add_observer(
+                    |settled: On<Add<Settled>>, calls: Query<&Outcome>, mut seen: ResMut<Seen>| {
+                        if let Ok(outcome) = calls.get(settled.entity) {
+                            seen.note("settled", outcome);
+                        }
+                    },
+                )
+                .add_systems(
+                    Last,
+                    |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+                        for record in records.read().map(EffectRecorded::record) {
+                            let answers = [Some(&record.outcome), record.reviewed.as_ref()];
+                            for answer in answers.into_iter().flatten() {
+                                seen.note("record", &Outcome(answer.clone()));
+                            }
+                        }
+                    },
+                );
+            let error = answered == "error";
+            match answered {
+                "decided" => app.add_systems(AgentPass, answer_with_key.in_set(Stage::Gate)),
+                _ => app.add_systems(AgentPass, put_answer_with_key(error).in_set(Stage::Gate)),
+            };
+        });
+        let once = said.contains("sealed:") && !said.contains("sealed:sealed:");
+        assert!(once && said.contains("ghp_secret"), "{answered}: {said}");
+        let seen = &app.world().resource::<Seen>().0;
+        for at in ["add", "insert", "settled", "record"] {
+            let texts: Vec<&String> = seen
+                .iter()
+                .filter(|(seen_at, _)| *seen_at == at)
+                .map(|(_, text)| text)
+                .collect();
+            let once = texts
+                .iter()
+                .all(|text| text.matches("sealed:").count() == 1);
+            assert!(!texts.is_empty() && once, "{answered}, {at}: {seen:?}");
+        }
     }
 }
 

@@ -71,7 +71,8 @@ use super::session_log::{ConversationChanged, SessionLog, save_conversation};
 use super::stage::Stage;
 use super::stage::{
     Admitted, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published, Seals,
-    Settled, Started, SupersededBy, Supersedes, Waiting, apply_decision, cancel, release,
+    Settled, Started, SupersededBy, Supersedes, Waiting, answer_sealed, cancel, release,
+    reseal_with, seal_in_place,
 };
 use super::tasks::{Running, Wake};
 use super::tools::{Footprint, InReply, ToolDef, ToolRequest, offered};
@@ -671,6 +672,7 @@ pub(crate) struct Stopper<'w, 's> {
     notices: MessageWriter<'w, Notice>,
     exiting: Option<Res<'w, Exiting>>,
     seals: Res<'w, Seals>,
+    outcomes: Query<'w, 's, Ref<'static, Outcome>>,
 }
 
 impl Stopper<'_, '_> {
@@ -704,7 +706,7 @@ impl Stopper<'_, '_> {
     /// and none of its tool calls runs, and the user's request is halted:
     /// [`Halt::Kept`] for a plugin's stop, else [`Halt::Stopped`], unless
     /// its call was superseded; every tool call of the last reply gets a
-    /// result ([`stopped_answer`]), and every call of the turn that has not
+    /// result ([`unsettled_answer`]), and every call of the turn that has not
     /// settled is answered so and settled, whatever held it gone. The turn
     /// ends [`TurnOutcome::Stopped`], in its record too, set before its
     /// calls settle, so a call's owner sees it stopped them; the record
@@ -759,31 +761,24 @@ impl Stopper<'_, '_> {
             .filter(|call| !matches!(call.interrupted, Some(Interrupted::Settled(_))))
             .filter_map(|call| call.in_reply.map(InReply::at))
             .collect();
-        // A decided call is answered with its decision, as Start would, a
-        // running one with what it says if stopped, and a restored one that
-        // settled with its result, so what observes it settle reads what
-        // the conversation keeps; any other is cancelled with the same text.
-        let answers: Vec<(Entity, Option<Outcome>)> = reply
+        // Each answer is sealed once and goes on its call as the
+        // conversation keeps it, so what observes the call settle reads
+        // the same: a decided call's decision, as Start would apply it, a
+        // running one's answer if stopped, a restored one's result, and an
+        // answer a reviewer changed in place. Any other call is cancelled
+        // with the same text.
+        let answers: Vec<(Entity, (Outcome, Put))> = reply
             .iter()
-            .filter(|call| call.outcome.is_none())
             .filter_map(|call| {
-                let answer = match (
-                    call.if_stopped,
-                    call.decision.is_decided(),
-                    call.interrupted,
-                ) {
-                    (Some(IfStopped(outcome)), ..) => Some(outcome.clone()),
-                    (None, true, _) => None,
-                    (None, false, Some(Interrupted::Settled(result))) => {
-                        Some(result.clone().into())
-                    }
-                    (None, false, _) => return None,
-                };
+                let answer = unsettled_answer(call, Some(&why), &self.seals, &self.outcomes)?;
                 Some((call.entity, answer))
             })
             .collect();
-        let stopped = |call: &ReplyCallItem| Some(stopped_answer(&why, call));
-        if let Some(results) = reply_results(reply, stopped, Some(&self.seals)) {
+        let answer = |call: &ReplyCallItem| {
+            let (_, (answer, _)) = answers.iter().find(|(entity, _)| *entity == call.entity)?;
+            Some(answer.tool_result())
+        };
+        if let Some(results) = reply_results(reply, answer) {
             commit_results(&mut conversation, results);
         }
         // The streamed calls are kept never run: an aborted reply owes no
@@ -835,28 +830,18 @@ impl Stopper<'_, '_> {
             if let Ok(mut turn) = world.get_entity_mut(turn) {
                 turn.insert(TurnOutcome::Stopped(Stop { cause, alone }));
             }
-            for (call, answer) in answers {
-                match answer {
-                    Some(answer) => {
-                        if let Ok(mut call) = world.get_entity_mut(call) {
-                            call.insert_if_new(answer);
-                        }
-                    }
-                    None => apply_decision(world, call),
+            for (call, (answer, put)) in answers {
+                match put {
+                    Put::Answer { decided } => answer_sealed(world, call, answer, decided),
+                    Put::InPlace => reseal_with(world, call, answer),
+                    Put::Kept | Put::Cancelled => {}
                 }
             }
-            // An answer that came this pass, or one a reviewer changed in
-            // place, settles sealed, as the conversation has it.
+            // Another call's answer a reviewer changed in place settles
+            // sealed too.
             for &call in &calls {
-                let unsettled = world.get::<Settled>(call).is_none();
-                let sealed = world
-                    .get::<Outcome>(call)
-                    .filter(|_| unsettled)
-                    .zip(world.get_resource::<Seals>())
-                    .and_then(|(outcome, seals)| seals.outcome(outcome));
-                if let (Some(sealed), Some(mut outcome)) = (sealed, world.get_mut::<Outcome>(call))
-                {
-                    *outcome = sealed;
+                if world.get::<Settled>(call).is_none() {
+                    seal_in_place(&mut world.into(), call);
                 }
             }
             for call in calls {
@@ -881,29 +866,6 @@ impl Stopper<'_, '_> {
             }
         });
         true
-    }
-}
-
-/// What a stop for `why` answers a call of the reply with that has no
-/// answer and no [`IfStopped`]: what a gate decided, else, for a call a
-/// restore carried over ([`Interrupted`]), the result it settled with
-/// before the session stopped, else what
-/// [`not_finished`](feedback::not_finished) says.
-fn stopped_answer(why: &str, call: &ReplyCallItem) -> ToolResult {
-    if let Some(decided) = call.decision.get() {
-        return decided.tool_result();
-    }
-    match call.interrupted {
-        Some(Interrupted::Settled(result)) => result.clone(),
-        interrupted => {
-            let ran = may_have_run(
-                call.started,
-                interrupted.is_some(),
-                call.restored,
-                call.footprint,
-            );
-            not_finished(why, ran, call.footprint)
-        }
     }
 }
 
@@ -935,16 +897,69 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
     ToolResult::failed(ToolExecutionError::new(ToolErrorKind::Cancelled, text))
 }
 
-/// The results of a reply's tool calls, in call order: each answered
-/// call's result, else what it says its result is if stopped
-/// ([`IfStopped`]), else what `missing` gives it, else nothing for it, a
-/// call that never settled sealed by `seals`; with what each call published
+/// How a stop puts the answer it commits for a call on the call.
+enum Put {
+    /// The call has it already.
+    Kept,
+    /// In place of an outcome changed since the seals passed it.
+    InPlace,
+    /// As its answer, unless it has one; `decided`, its decision.
+    Answer { decided: bool },
+    /// It is cancelled with the stop's text instead.
+    Cancelled,
+}
+
+/// The answer committed for `call`, a call of the reply that may not have
+/// settled, sealed once, and how it goes on the call. A settled call's
+/// outcome, or one as the seals left it, stands; one changed since is
+/// sealed again. A call with none gets what it says if stopped
+/// ([`IfStopped`]), and, stopped for `why`, else what a gate decided, else
+/// the result a call a restore carried over ([`Interrupted`]) settled with
+/// before the session stopped, else what
+/// [`not_finished`](feedback::not_finished) says. `None` when that leaves
+/// none.
+fn unsettled_answer(
+    call: &ReplyCallItem,
+    why: Option<&str>,
+    seals: &Seals,
+    outcomes: &Query<Ref<Outcome>>,
+) -> Option<(Outcome, Put)> {
+    let (answer, put) = match (call.outcome, call.if_stopped) {
+        (Some(outcome), _) => {
+            let passed = |seen: Ref<Outcome>| seals.passed(call.entity, &seen);
+            if call.settled || outcomes.get(call.entity).is_ok_and(passed) {
+                return Some((outcome.clone(), Put::Kept));
+            }
+            (outcome.clone(), Put::InPlace)
+        }
+        (None, Some(IfStopped(outcome))) => (outcome.clone(), Put::Answer { decided: false }),
+        (None, None) => match (why?, call.decision.get(), call.interrupted) {
+            (_, Some(decided), _) => (decided.clone(), Put::Answer { decided: true }),
+            (_, None, Some(Interrupted::Settled(result))) => {
+                (result.clone().into(), Put::Answer { decided: false })
+            }
+            (why, None, interrupted) => {
+                let ran = may_have_run(
+                    call.started,
+                    interrupted.is_some(),
+                    call.restored,
+                    call.footprint,
+                );
+                let result = not_finished(why, ran, call.footprint);
+                (result.into(), Put::Cancelled)
+            }
+        },
+    };
+    Some((seals.seal(answer), put))
+}
+
+/// The results of a reply's tool calls, in call order, each what `answer`
+/// gives it, or nothing for it; with what each call published
 /// ([`ReplyCallItem::facts`]).
 /// `None` when that leaves no result.
 fn reply_results(
     calls: Vec<ReplyCallItem>,
-    missing: impl Fn(&ReplyCallItem) -> Option<ToolResult>,
-    seals: Option<&Seals>,
+    answer: impl Fn(&ReplyCallItem) -> Option<ToolResult>,
 ) -> Option<Entry> {
     let facts: ResultFacts = calls
         .iter()
@@ -959,20 +974,7 @@ fn reply_results(
         .collect();
     let results: Vec<_> = calls
         .into_iter()
-        .filter_map(|call| {
-            let result = match call.outcome {
-                Some(outcome) => outcome.tool_result(),
-                None => {
-                    let stopped = call.if_stopped.map(|stopped| stopped.0.tool_result());
-                    stopped.or_else(|| missing(&call))?
-                }
-            };
-            let filtered = seals
-                .filter(|_| !call.settled)
-                .and_then(|seals| seals.outcome(&Outcome::from(result.clone())));
-            let result = filtered.map_or(result, |outcome| outcome.tool_result());
-            Some(call.request.call.answer(&result))
-        })
+        .filter_map(|call| Some(call.request.call.answer(&answer(&call)?)))
         .collect();
     (!results.is_empty()).then(|| Entry::new(Message::tool_results(results)).with_facts(facts))
 }
@@ -1058,13 +1060,18 @@ fn log_answered_results(
     replies: Query<ReplyCall>,
     mut agents: Query<&mut Conversation>,
     seals: Res<Seals>,
+    outcomes: Query<Ref<Outcome>>,
 ) {
     for (&TurnOf(agent), state, calls) in &turns {
         let Some(reply) = state.reply else {
             continue;
         };
         let calls = reply_calls(reply, calls, &replies);
-        let results = reply_results(calls, |_| None, Some(&seals));
+        let answer = |call: &ReplyCallItem| {
+            let (answer, _) = unsettled_answer(call, None, &seals, &outcomes)?;
+            Some(answer.tool_result())
+        };
+        let results = reply_results(calls, answer);
         if let Ok(mut conversation) = agents.get_mut(agent)
             && let Some(results) = results
         {
@@ -2163,7 +2170,11 @@ pub(crate) fn commit_replies(
         }
         state.reply = None;
         let unanswered = ToolResult::failed(ToolExecutionError::other("the call had no result"));
-        if let Some(results) = reply_results(calls, |_| Some(unanswered.clone()), None) {
+        let answer = |call: &ReplyCallItem| {
+            let outcome = call.outcome.or(call.if_stopped.map(|stopped| &stopped.0));
+            Some(outcome.map_or_else(|| unanswered.clone(), Outcome::tool_result))
+        };
+        if let Some(results) = reply_results(calls, answer) {
             commit_results(&mut conversation, results);
         }
         if !ending.is_some_and(TurnOutcome::is_stopping) {
