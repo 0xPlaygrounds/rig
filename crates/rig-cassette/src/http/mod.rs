@@ -873,10 +873,7 @@ impl ProviderCassette {
                 });
             }
             let interactions = load_replay_interactions(&cassette_path).await?;
-            let recorded: Vec<Value> = interactions
-                .iter()
-                .map(|interaction| recorded_body_view(&interaction.when))
-                .collect();
+            let recorded: Vec<Value> = interactions.iter().map(recorded_body_view).collect();
             let shapes = (policy.body_matching == BodyMatching::Shape).then(|| ReplayShapes {
                 keys: recorded.iter().map(shape::shape_key).collect(),
                 views: recorded.clone(),
@@ -1381,10 +1378,96 @@ struct NameValue {
     value: String,
 }
 
+/// A recorded interaction decoded for serving, so serving it cannot fail.
 struct ReplayInteraction {
     when: CassetteRequest,
-    then: CassetteResponse,
+    /// `when.body` decoded.
+    request_body: Option<Vec<u8>>,
+    reply: ReplayReply,
     consumed: bool,
+}
+
+/// A recorded response as valid HTTP.
+struct ReplayReply {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: ReplayBody,
+    /// A body recording withheld; replay refuses the exchange.
+    withheld: Option<crate::scrub::OpaqueBody>,
+}
+
+enum ReplayBody {
+    Whole(Bytes),
+    /// An SSE body, served in fragments.
+    Sse(Vec<Bytes>),
+}
+
+impl ReplayInteraction {
+    /// Decode `interaction`, or say why the replay server could not serve it:
+    /// a recorded body that does not decode, or a response that is not valid HTTP.
+    fn parse(interaction: CassetteInteraction) -> Result<Self, String> {
+        let CassetteInteraction { when, then } = interaction;
+        let request_body = when
+            .body
+            .as_deref()
+            .map(|body| decode_body(body, when.body_encoding))
+            .transpose()
+            .map_err(|error| format!("request body does not decode: {error}"))?;
+        let status = StatusCode::from_u16(then.status)
+            .map_err(|error| format!("response status {}: {error}", then.status))?;
+        let mut headers = axum::http::HeaderMap::new();
+        for header in &then.header {
+            if is_hop_by_hop_header(&header.name) {
+                continue;
+            }
+            let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|error| {
+                format!("invalid response header name {:?}: {error}", header.name)
+            })?;
+            let value = HeaderValue::from_str(&header.value).map_err(|error| {
+                format!(
+                    "invalid value for response header {:?}: {error}",
+                    header.name
+                )
+            })?;
+            headers.append(name, value);
+        }
+        let body = then.body.unwrap_or_default();
+        let body = if then.body_encoding == BodyEncoding::Base64 {
+            let bytes = decode_body(&body, BodyEncoding::Base64)
+                .map_err(|error| format!("response body does not decode: {error}"))?;
+            ReplayBody::Whole(bytes.into())
+        } else if is_sse_response(&then.header) {
+            ReplayBody::Sse(sse_body_chunks(&body))
+        } else {
+            ReplayBody::Whole(body.into())
+        };
+        Ok(Self {
+            when,
+            request_body,
+            reply: ReplayReply {
+                status,
+                headers,
+                body,
+                withheld: then.withheld,
+            },
+            consumed: false,
+        })
+    }
+}
+
+impl ReplayReply {
+    fn response(&self) -> Response {
+        let body = match &self.body {
+            ReplayBody::Whole(bytes) => Body::from(bytes.clone()),
+            ReplayBody::Sse(chunks) => Body::from_stream(stream::iter(
+                chunks.clone().into_iter().map(Ok::<Bytes, Infallible>),
+            )),
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = self.status;
+        *response.headers_mut() = self.headers.clone();
+        response
+    }
 }
 
 #[cfg(test)]
@@ -1450,57 +1533,16 @@ async fn load_replay_interactions(
     try_parse_cassette_interactions(cassette_path, &contents)?
         .into_iter()
         .enumerate()
-        .map(|(index, interaction)| match replay_problem(&interaction) {
-            Some(reason) => Err(CassetteError::InvalidInteraction {
-                path: cassette_path.to_path_buf(),
-                index,
-                reason,
-            }),
-            None => Ok(ReplayInteraction {
-                when: interaction.when,
-                then: interaction.then,
-                consumed: false,
-            }),
+        .map(|(index, interaction)| {
+            ReplayInteraction::parse(interaction).map_err(|reason| {
+                CassetteError::InvalidInteraction {
+                    path: cassette_path.to_path_buf(),
+                    index,
+                    reason,
+                }
+            })
         })
         .collect()
-}
-
-/// What would make the replay server fail on `interaction`: a recorded body
-/// that does not decode, or a response that is not valid HTTP.
-fn replay_problem(interaction: &CassetteInteraction) -> Option<String> {
-    let request = &interaction.when;
-    if let Some(body) = &request.body
-        && let Err(error) = decode_body(body, request.body_encoding)
-    {
-        return Some(format!("request body does not decode: {error}"));
-    }
-    let response = &interaction.then;
-    if let Err(error) = StatusCode::from_u16(response.status) {
-        return Some(format!("response status {}: {error}", response.status));
-    }
-    for header in &response.header {
-        if is_hop_by_hop_header(&header.name) {
-            continue;
-        }
-        if let Err(error) = HeaderName::from_bytes(header.name.as_bytes()) {
-            return Some(format!(
-                "invalid response header name {:?}: {error}",
-                header.name
-            ));
-        }
-        if let Err(error) = HeaderValue::from_str(&header.value) {
-            return Some(format!(
-                "invalid value for response header {:?}: {error}",
-                header.name
-            ));
-        }
-    }
-    if let Some(body) = &response.body
-        && let Err(error) = decode_body(body, response.body_encoding)
-    {
-        return Some(format!("response body does not decode: {error}"));
-    }
-    None
 }
 
 fn parse_cassette_interactions(cassette_path: &Path, contents: &str) -> Vec<CassetteInteraction> {
@@ -1544,7 +1586,7 @@ async fn replay_request(
         policy,
         &state.interactions,
         |_, interaction| {
-            (interaction.when.withheld.is_some() || interaction.then.withheld.is_some())
+            (interaction.when.withheld.is_some() || interaction.reply.withheld.is_some())
                 && request_line_matches(policy, &request, &interaction.when)
         },
         |_| 0,
@@ -1678,17 +1720,16 @@ async fn replay_request(
     if let (Some(snapshots), Some(sent)) = (state.snapshots.as_mut(), sent) {
         snapshots.observe(index, sent, normalize);
     }
-    let cassette_path = state.cassette_path.clone();
     let interaction = &mut state.interactions[index];
     interaction.consumed = true;
-    cassette_response(&interaction.then, &cassette_path)
+    interaction.reply.response()
 }
 
 fn refuse_withheld(state: &mut ReplayState, index: usize) -> Option<Response> {
     let interaction = state.interactions.get_mut(index)?;
     let (side, body) = [
         ("request", &interaction.when.withheld),
-        ("reply", &interaction.then.withheld),
+        ("reply", &interaction.reply.withheld),
     ]
     .into_iter()
     .find_map(|(side, body)| Some((side, body.as_ref()?)))?;
@@ -1736,19 +1777,17 @@ fn miss_candidate_index(
 }
 
 /// A recorded request's body as request snapshots compare it.
-fn recorded_body_view(request: &CassetteRequest) -> Value {
-    let content_type = request
+fn recorded_body_view(interaction: &ReplayInteraction) -> Value {
+    let content_type = interaction
+        .when
         .header
         .iter()
         .find(|header| header.name.eq_ignore_ascii_case("content-type"))
         .map(|header| header.value.as_str());
-    // `load_replay_interactions` refuses a body that does not decode.
-    let body = request
-        .body
-        .as_deref()
-        .and_then(|body| decode_body(body, request.body_encoding).ok())
-        .unwrap_or_default();
-    snapshot::body_view(content_type, &body)
+    snapshot::body_view(
+        content_type,
+        interaction.request_body.as_deref().unwrap_or_default(),
+    )
 }
 
 /// An incoming request's body as request snapshots compare it.
@@ -1799,12 +1838,12 @@ fn matching_interaction_index(
 ) -> Option<usize> {
     let matches = |index: usize, interaction: &ReplayInteraction| {
         interaction.when.withheld.is_none()
-            && interaction.then.withheld.is_none()
+            && interaction.reply.withheld.is_none()
             && match shapes {
                 Some(keys) => {
                     shape_request_matches(policy, request, &interaction.when, keys, index)
                 }
-                None => request_matches(policy, request, &interaction.when),
+                None => request_matches(policy, request, interaction),
             }
     };
     unplayed_matching_index(policy, interactions, matches, |index| {
@@ -1862,7 +1901,7 @@ fn replay_miss_message(
                 &request.headers,
                 &interaction.when.header,
                 &request.body,
-                interaction.when.body.as_deref(),
+                interaction.request_body.as_deref(),
                 interaction.when.body_encoding,
             );
             let shape_matches = shapes
@@ -1971,16 +2010,16 @@ fn body_shape_matches(
 fn request_matches(
     policy: CassettePolicy,
     request: &IncomingRequest,
-    expected: &CassetteRequest,
+    expected: &ReplayInteraction,
 ) -> bool {
-    request_line_matches(policy, request, expected)
+    request_line_matches(policy, request, &expected.when)
         && body_matches(
             request.context(),
             &request.headers,
-            &expected.header,
+            &expected.when.header,
             &request.body,
-            expected.body.as_deref(),
-            expected.body_encoding,
+            expected.request_body.as_deref(),
+            expected.when.body_encoding,
         )
 }
 
@@ -2177,7 +2216,7 @@ fn body_matches(
     actual_headers: &axum::http::HeaderMap,
     expected_headers: &[NameValue],
     actual: &[u8],
-    expected: Option<&str>,
+    expected: Option<&[u8]>,
     expected_encoding: BodyEncoding,
 ) -> bool {
     let Ok(actual) = context.clone().request_body(
@@ -2192,13 +2231,11 @@ fn body_matches(
         return false;
     };
     let actual = actual.as_ref();
-    let Some(expected) = expected else {
+    let Some(expected_bytes) = expected else {
         // Older fixtures may omit binary multipart bytes, so those bodies
         // cannot be compared; every other absent body must be empty.
         return actual.is_empty() || is_multipart_request(actual_headers, expected_headers);
     };
-    let expected_bytes = decode_body(expected, expected_encoding)
-        .unwrap_or_else(|error| panic!("cassette request body should decode: {error}"));
     let expected_header = |name: &str| {
         expected_headers
             .iter()
@@ -2208,7 +2245,7 @@ fn body_matches(
     let Ok(expected) = context.clone().request_body(
         expected_header("content-type"),
         expected_header("content-encoding"),
-        &expected_bytes,
+        expected_bytes,
     ) else {
         return false;
     };
@@ -2320,51 +2357,6 @@ fn scrub_name_values_for_diagnostics(
 ) -> Vec<NameValue> {
     scrub_query_params(scrubber, &mut values);
     values
-}
-
-fn cassette_response(response: &CassetteResponse, cassette_path: &Path) -> Response {
-    let mut builder = Response::builder().status(response.status);
-    for header in &response.header {
-        if is_hop_by_hop_header(&header.name) {
-            continue;
-        }
-        let name = HeaderName::from_bytes(header.name.as_bytes()).unwrap_or_else(|error| {
-            panic!(
-                "provider cassette {} contains invalid response header name {:?}: {error}",
-                cassette_path.display(),
-                header.name
-            )
-        });
-        let value = HeaderValue::from_str(&header.value).unwrap_or_else(|error| {
-            panic!(
-                "provider cassette {} contains invalid value for response header {:?}: {error}",
-                cassette_path.display(),
-                header.name
-            )
-        });
-        builder = builder.header(name, value);
-    }
-
-    let body = response_body(response);
-    builder.body(body).expect("cassette response should build")
-}
-
-fn response_body(response: &CassetteResponse) -> Body {
-    let body = response.body.clone().unwrap_or_default();
-    if response.body_encoding == BodyEncoding::Base64 {
-        let bytes = decode_body(&body, BodyEncoding::Base64)
-            .expect("base64 cassette response body should decode");
-        return Body::from(bytes);
-    }
-
-    if is_sse_response(&response.header) {
-        let chunks = sse_body_chunks(&body)
-            .into_iter()
-            .map(Ok::<Bytes, Infallible>);
-        Body::from_stream(stream::iter(chunks))
-    } else {
-        Body::from(body)
-    }
 }
 
 fn is_sse_response(headers: &[NameValue]) -> bool {
