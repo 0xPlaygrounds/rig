@@ -16,7 +16,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # No `secrets: inherit`: the gate is hermetic and uses no secrets.
+  # No `secrets: inherit`: the gate is hermetic and uses no secrets. This
+  # push is the only event that saves caches. A toolchain or manifest change
+  # saves a new generation of keys, about 8 GB, beside the old one; past the
+  # repository's 10 GB, GitHub evicts the least recently accessed entries,
+  # which are the old generation's.
   run-ci:
     uses: ./.github/workflows/ci.yaml
 
