@@ -112,7 +112,7 @@ fn noncanonical_numeric_generations_preserve_the_key() {
 }
 
 #[test]
-fn family_markers_name_their_family() {
+fn request_types_name_their_family() {
     assert_eq!(CompletionRequest::FAMILY, EffectFamily::Completion);
     assert_eq!(ToolCallRequest::FAMILY, EffectFamily::Tool);
     assert_eq!(EmbedInputs::FAMILY, EffectFamily::Embed);
