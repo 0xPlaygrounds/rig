@@ -51,7 +51,7 @@ mod tests;
 /// A handler holding an `Rc` or a `Cell`, or keeping an `Rc` across an
 /// await, is refused natively (wasm accepts local-only handlers and futures):
 ///
-/// ```compile_fail
+/// ```compile_fail,ignore-wasm32
 /// use std::rc::Rc;
 /// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor, family}};
 ///
@@ -63,7 +63,7 @@ mod tests;
 /// }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,ignore-wasm32
 /// use std::cell::Cell;
 /// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor, family}};
 ///
@@ -74,7 +74,7 @@ mod tests;
 ///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply { unimplemented!() }
 /// }
 /// ```
-/// ```compile_fail
+/// ```compile_fail,ignore-wasm32
 /// use std::rc::Rc;
 /// use rig_core::{serve::{Dispatch, Reply, Serve}, effect::{EffectKind, HandlerDescriptor, family}};
 /// struct HoldsRcAcrossAwait;
