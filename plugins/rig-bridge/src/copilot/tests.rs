@@ -2,8 +2,9 @@ use rig_harness::rig_core::catalog::ReasoningSupport;
 use rig_harness::rig_core::completion::Effort;
 use serde_json::json;
 
-use super::{Copilot, Listed, agent_definition, models_from_session};
+use super::{Copilot, agent_definition, models_from_session};
 use crate::acp::{Agent, Opening};
+use crate::harness::Listed;
 
 #[test]
 fn agent_definition_places_system_prompt_in_body() {
@@ -54,7 +55,8 @@ fn models_from_session_deduplicates_entries_and_parses_reasoning_options() {
         vec![
             Listed {
                 id: "auto".to_owned(),
-                name: "Auto".to_owned(),
+                name: Some("Auto".to_owned()),
+                context_window: None,
                 reasoning: ReasoningSupport::Listed {
                     levels: Vec::new(),
                     budget: None,
@@ -64,12 +66,14 @@ fn models_from_session_deduplicates_entries_and_parses_reasoning_options() {
             },
             Listed {
                 id: "gpt-6.1-terra".to_owned(),
-                name: "GPT-6.1 Terra".to_owned(),
+                name: Some("GPT-6.1 Terra".to_owned()),
+                context_window: None,
                 reasoning: expected_reasoning.clone(),
             },
             Listed {
                 id: "grok-4.7".to_owned(),
-                name: "grok-4.7".to_owned(),
+                name: Some("grok-4.7".to_owned()),
+                context_window: None,
                 reasoning: expected_reasoning,
             },
         ]

@@ -76,7 +76,7 @@ mod plugin {
     use crate::BridgePlugin;
     use crate::acp::Acp;
     use crate::commands::{BridgeHandle, BridgeSignal, HarnessEntry};
-    use crate::harness::{Harness, Vendor};
+    use crate::harness::{Harness, Listed, Vendor};
     use crate::session::{Bridge, Model, reap_stale_dirs};
 
     /// How long a program has to list its models as the agent starts.
@@ -232,27 +232,9 @@ mod plugin {
                                         spec
                                     })
                                     .collect(),
-                                Ids::Described(listed) => listed
+                                Ids::Listed(listed) => listed
                                     .into_iter()
-                                    .map(|item| {
-                                        let reasoning = enrich_reasoning(
-                                            vendor,
-                                            &item.id,
-                                            item.reasoning.unwrap_or(ReasoningSupport::Unknown {
-                                                default: None,
-                                            }),
-                                        );
-                                        let mut spec = ModelSpec::new(pid, item.id)
-                                            .with_tools(true)
-                                            .with_reasoning(reasoning);
-                                        if let Some(name) = item.name {
-                                            spec = spec.with_display_name(name);
-                                        }
-                                        if let Some(tokens) = item.context_window {
-                                            spec = spec.with_context_window(tokens);
-                                        }
-                                        enrich_limits(models.0.catalog(), vendor, spec)
-                                    })
+                                    .map(|item| spec(models.0.catalog(), vendor, pid, item))
                                     .collect(),
                             };
                             let count = specs.len();
@@ -280,20 +262,12 @@ mod plugin {
                     }
                 };
                 let listed =
-                    |ids: Vec<String>| Ids::Described(ids.into_iter().map(Described::id).collect());
+                    |ids: Vec<String>| Ids::Listed(ids.into_iter().map(Listed::id).collect());
                 let agy_models = crate::antigravity::models(&agy_out)
                     .into_iter()
-                    .map(|(id, name)| Described {
+                    .map(|(id, name)| Listed {
                         name: Some(name),
-                        ..Described::id(id)
-                    })
-                    .collect();
-                let copilot_list = copilot_models
-                    .into_iter()
-                    .map(|m| Described {
-                        name: Some(m.name),
-                        reasoning: Some(m.reasoning),
-                        ..Described::id(m.id)
+                        ..Listed::id(id)
                     })
                     .collect();
                 let entries = vec![
@@ -314,24 +288,14 @@ mod plugin {
                         Vendor::Antigravity,
                         &settings.antigravity,
                         Arc::new(Acp(Arc::new(crate::antigravity::Antigravity))),
-                        Ids::Described(agy_models),
+                        Ids::Listed(agy_models),
                     ),
                     if let Some((codex, models_list)) = crate::codex::Codex::new(&codex_out) {
                         file(
                             Vendor::Codex,
                             &settings.codex,
                             Arc::new(codex),
-                            Ids::Described(
-                                models_list
-                                    .into_iter()
-                                    .map(|m| Described {
-                                        name: Some(m.name),
-                                        context_window: m.context_window,
-                                        reasoning: Some(m.reasoning),
-                                        ..Described::id(m.id)
-                                    })
-                                    .collect(),
-                            ),
+                            Ids::Listed(models_list),
                         )
                     } else {
                         HarnessEntry {
@@ -350,7 +314,7 @@ mod plugin {
                         Vendor::Copilot,
                         &settings.copilot,
                         Arc::new(Acp(Arc::new(crate::copilot::Copilot))),
-                        Ids::Described(copilot_list),
+                        Ids::Listed(copilot_models),
                     ),
                 ];
                 (bridge, processes, entries, signal_tx, signal_rx)
@@ -366,23 +330,27 @@ mod plugin {
         }
     }
 
-    /// One model reported by a harness's listing command.
-    struct Described {
-        id: String,
-        name: Option<String>,
-        context_window: Option<u32>,
-        reasoning: Option<ReasoningSupport>,
-    }
-
-    impl Described {
-        fn id(id: String) -> Self {
-            Self {
-                id,
-                name: None,
-                context_window: None,
-                reasoning: None,
-            }
-        }
+    /// The spec of `item`, a model `vendor`'s program lists, filed under
+    /// `pid` with its reasoning and limits enriched.
+    pub(super) fn spec(
+        catalog: &Catalog,
+        vendor: Vendor,
+        pid: ProviderId,
+        item: Listed,
+    ) -> ModelSpec {
+        let Listed {
+            id,
+            name,
+            context_window,
+            reasoning,
+        } = item;
+        let reasoning = enrich_reasoning(vendor, &id, reasoning);
+        let mut spec = ModelSpec::new(pid, id)
+            .with_tools(true)
+            .with_reasoning(reasoning);
+        spec.display_name = name.unwrap_or(spec.display_name);
+        spec.context_window = context_window;
+        enrich_limits(catalog, vendor, spec)
     }
 
     /// Where a harness's model ids come from.
@@ -390,7 +358,7 @@ mod plugin {
         /// Another vendor's models in the catalog, under the same ids.
         Of(&'static str),
         /// Models reported by the program.
-        Described(Vec<Described>),
+        Listed(Vec<Listed>),
     }
 
     /// What `program` prints when run with `args`; nothing when it is not

@@ -16,8 +16,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Stderr,
-    Steer, effort_wire, env_path, link, note, parse_effort, spawn,
+    ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Part, Prompt, Running,
+    Stderr, Steer, effort_wire, env_path, link, note, parse_effort, spawn,
 };
 use crate::rpc::{Transport, method_not_found, positive_u32};
 
@@ -88,19 +88,6 @@ const SETTINGS: &[&str] = &[
     "thread_unload_delay_secs=0",
 ];
 
-/// A model the program lists.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Listed {
-    /// The model's id.
-    pub id: String,
-    /// The name it is shown under.
-    pub name: String,
-    /// Its context window, in tokens.
-    pub context_window: Option<u32>,
-    /// The reasoning effort levels the model advertises.
-    pub reasoning: ReasoningSupport,
-}
-
 /// Codex, with its model catalog rewritten so that no model brings tools.
 pub(crate) struct Codex {
     catalog: Arc<str>,
@@ -166,7 +153,7 @@ impl Codex {
                 };
                 listed.push(Listed {
                     id: id.to_owned(),
-                    name: text("display_name").unwrap_or(id).to_owned(),
+                    name: Some(text("display_name").unwrap_or(id).to_owned()),
                     context_window: window.and_then(|tokens| u32::try_from(tokens).ok()),
                     reasoning,
                 });

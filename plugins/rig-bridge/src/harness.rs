@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rig_harness::rig_core::catalog::ReasoningSupport;
 use rig_harness::rig_core::completion::{Effort, FinishReason, ToolDefinition, Usage};
 use rig_harness::rig_tools::process::Process;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -55,6 +56,32 @@ impl Vendor {
 impl fmt::Display for Vendor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// A model a harness's program lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Listed {
+    /// The model's id.
+    pub id: String,
+    /// The name it is shown under, if the program gives one.
+    pub name: Option<String>,
+    /// Its context window in tokens, if the program gives it.
+    pub context_window: Option<u32>,
+    /// The reasoning efforts the program reports for it.
+    pub reasoning: ReasoningSupport,
+}
+
+impl Listed {
+    /// A model the program gives only the id of: its reasoning is not
+    /// reported.
+    pub(crate) fn id(id: String) -> Self {
+        Self {
+            id,
+            name: None,
+            context_window: None,
+            reasoning: ReasoningSupport::Unknown { default: None },
+        }
     }
 }
 

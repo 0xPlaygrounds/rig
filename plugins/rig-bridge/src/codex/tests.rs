@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Codex, Listed, Opening, Wire, converse, image_extension, notify};
-use crate::harness::{ContextSnapshot, Event, Part, Prompt, Steer};
+use super::{Codex, Opening, Wire, converse, image_extension, notify};
+use crate::harness::{ContextSnapshot, Event, Listed, Part, Prompt, Steer};
 
 #[test]
 fn the_catalog_lists_the_shown_models_and_gives_none_of_them_tools() {
@@ -30,7 +30,7 @@ fn the_catalog_lists_the_shown_models_and_gives_none_of_them_tools() {
         listed,
         Some(vec![Listed {
             id: "gpt-a".to_owned(),
-            name: "GPT A".to_owned(),
+            name: Some("GPT A".to_owned()),
             context_window: Some(500_000),
             reasoning: ReasoningSupport::Listed {
                 levels: vec![Effort::Low, Effort::Medium, Effort::High, Effort::XHigh],
