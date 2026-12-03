@@ -327,7 +327,7 @@ impl SseFramer {
             let (piece, after) = rest.split_at(room.min(rest.len()));
             self.push_inner(piece, &mut SseMode::Live);
             rest = after;
-            if self.held() > self.limit {
+            if !self.refused && self.held() > self.limit {
                 self.refuse(self.held());
             }
         }
@@ -351,6 +351,9 @@ impl SseFramer {
         self.refused = true;
         self.buffer = Vec::new();
         self.data = String::new();
+        self.event_type = String::new();
+        self.last_event_id = String::new();
+        self.copied = 0;
         self.ready.push(Err(TooLarge {
             limit: self.limit,
             asked,

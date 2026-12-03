@@ -438,3 +438,24 @@ fn a_push_after_a_recording_keeps_the_limit() {
     finished.finish_recording();
     assert_eq!(yields(&mut finished), fresh);
 }
+
+/// A recording may leave an id or event type larger than the live limit; a
+/// later `push` still refuses once and yields nothing after.
+#[test]
+fn a_push_after_an_over_limit_recording_refuses_once() {
+    for field in ["id", "event"] {
+        let mut framer = SseFramer::with_limit(30);
+        let line = format!("{field}: {}\n", "x".repeat(40));
+        framer.push_recording(line.as_bytes());
+        let events: Vec<_> = framer.push(b"\n").collect();
+        assert_eq!(
+            events,
+            [Err(TooLarge {
+                limit: 30,
+                asked: 40,
+            })],
+            "field {field}"
+        );
+        assert_eq!(framer.push(b"data: after\n\n").count(), 0, "field {field}");
+    }
+}
