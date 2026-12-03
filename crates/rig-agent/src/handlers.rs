@@ -479,8 +479,7 @@ impl Handlers {
     }
 
     /// Bind a typed view to `key`, checking the handler's family against
-    /// `F` now rather than at first dispatch. For a
-    /// [`CustomEffect`](rig_core::effect::CustomEffect) the
+    /// `F` now rather than at first dispatch. For a [`CustomEffect`] the
     /// handler must also serve its kind label.
     pub fn handle<F: Family>(&self, key: &HandlerKey) -> Result<Handle<F>, ErrorReport> {
         let descriptor = self
