@@ -44,7 +44,7 @@ fn custom() -> FamilyDescriptor {
 struct Notes;
 
 impl Serve for Notes {
-    type Family = rig_core::effect::family::Dynamic;
+    type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         descriptor("notes", custom())
@@ -73,7 +73,7 @@ impl Serve for Notes {
 struct Cut;
 
 impl Serve for Cut {
-    type Family = rig_core::effect::family::Dynamic;
+    type Family = rig_core::effect::Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
         descriptor(
@@ -209,16 +209,16 @@ impl rig_core::effect::CustomEffect for Other {
 
 #[test]
 fn a_key_read_from_a_log_is_checked_for_its_family_and_kind_at_bind() {
-    use rig_core::effect::{Key, family};
+    use rig_core::effect::Key;
 
     let handlers = Handlers::default();
     handlers.register("notes", Notes).expect("a fresh key");
     let read = |json: &str| -> HandlerKey { serde_json::from_str(json).expect("a key") };
 
-    let note: Key<family::Custom<Note>> = Key::new_unchecked(read("\"notes\""));
+    let note: Key<Note> = Key::new_unchecked(read("\"notes\""));
     assert!(handlers.bind(&note).is_ok());
 
-    let other: Key<family::Custom<Other>> = Key::new_unchecked(read("\"notes\""));
+    let other: Key<Other> = Key::new_unchecked(read("\"notes\""));
     let report = handlers.bind(&other).expect_err("another custom kind");
     assert_eq!(report.kind, ErrorKind::HandlerUnavailable);
     assert!(
@@ -227,7 +227,7 @@ fn a_key_read_from_a_log_is_checked_for_its_family_and_kind_at_bind() {
         report.message
     );
 
-    let model: Key<family::Completion> = serde_json::from_str("\"notes\"").expect("a key");
+    let model: Key<CompletionRequest> = serde_json::from_str("\"notes\"").expect("a key");
     let report = handlers.bind(&model).expect_err("another family");
     assert_eq!(report.kind, ErrorKind::HandlerUnavailable);
     assert!(
