@@ -23,10 +23,11 @@
 //! - [`workspace`]: the disk and the commands the tools act on,
 //!   [`overlay`]: one that keeps the tools' writes from the disk, to
 //!   preview them, and [`remote`]: another machine reached through a
-//!   transport such as `ssh`, and paths written `HOST:PATH` that reach it;
+//!   transport such as `ssh`, and paths written `HOST:PATH` that reach it; a
+//!   capped read's [`Contents`](workspace::Contents) says if it was cut and gives its text;
 //! - [`attach`]: the files a message names as `@path`, read to go with it;
 //! - [`clipboard`]: the system clipboard's text and images;
-//! - [`fs`]: an atomic file write and capped text reads on this machine;
+//! - [`fs`]: an atomic file write and JSON files on this machine;
 //! - [`show_lines`]: some lines of a text, the way `read` shows a file, and
 //!   [`excerpt`]: a line the way the tools cut one;
 //! - [`Spill`]: where output a tool cut is kept whole, and [`OutputLimit`]: how

@@ -403,16 +403,18 @@ fn a_file_named_target_is_listed() {
 /// A read is cut when bytes were left unread; only a character it split is dropped.
 #[test]
 fn a_read_is_cut_when_bytes_were_left_unread() {
-    let cases: [(&[u8], u64, &str, bool); 5] = [
+    let cases: [(&[u8], u64, &str, bool); 7] = [
         (b"\xEF\xBB\xBFa", 4, "a", false),
         (b"\xFFabc", 5, "\u{FFFD}abc", true),
         (b"a\xE2\x82", 4, "a", true),
         (b"a\xFF", 3, "a\u{FFFD}", true),
         (b"a\xFF", 2, "a\u{FFFD}", false),
+        (b"a\xE2\x82", 3, "a\u{FFFD}", false),
+        (b"\xFFa\xE2\x82", 5, "\u{FFFD}a", true),
     ];
     for (bytes, size, text, cut) in cases {
         let bytes = bytes.to_vec();
         let read = Contents { bytes, size };
-        assert!(read.text() == text && read.cut() == cut, "{read:?}");
+        assert_eq!((read.text().as_str(), read.cut()), (text, cut), "{read:?}");
     }
 }

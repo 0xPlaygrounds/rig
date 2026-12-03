@@ -287,8 +287,8 @@ impl Contents {
     /// a character it split at the end is dropped.
     pub fn text(&self) -> String {
         let mut kept = self.bytes.as_slice();
-        if let Some(last) = kept.utf8_chunks().last().map(|chunk| chunk.invalid())
-            && self.cut()
+        if self.cut()
+            && let Some(last) = kept.utf8_chunks().last().map(|chunk| chunk.invalid())
             && std::str::from_utf8(last).is_err_and(|error| error.error_len().is_none())
         {
             kept = kept.strip_suffix(last).unwrap_or(kept);
