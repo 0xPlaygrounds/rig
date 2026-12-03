@@ -10,9 +10,14 @@
 use std::convert::Infallible;
 
 use super::Whole;
+use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::embeddings::Embedding as Vector;
 use crate::error::ProviderError;
+use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
+use crate::provider_response::reported;
+use crate::rerank::RerankResponse;
 use crate::telemetry::{GenAiOperation, SpanBuilder, SpanCombinator};
+use crate::transcription::{TranscriptionRequest, TranscriptionResponse};
 use crate::wire::{Call, Capabilities, Fold, Free, Operation, Reply};
 
 /// A reranking request: the query, the documents to order, and the batch
@@ -82,6 +87,12 @@ macro_rules! modality_operation {
             }
         }
     };
+    ($(#[$doc:meta])* $op:ident($request:ty => $response:ty, $telemetry:ident)) => {
+        modality_operation!($(#[$doc])* $op {
+            request: $request, response: $response, telemetry: $telemetry,
+            fold: Whole<Self>, seed: |_: &_, _: &Call<'_>| Whole::stamping(stamp_fn!($response)),
+        });
+    };
 }
 
 /// A fold whose response is recorded on the call's telemetry span.
@@ -107,35 +118,19 @@ where
     }
 }
 
-/// A modality response the driver writes its facts onto.
-pub(crate) trait Stamp {
-    /// Write the provider, the transport request id and the reply document,
-    /// and drop a model or id reported empty.
-    fn stamp(&mut self, reply: &Reply);
-}
-
-macro_rules! stamp {
-    ($($response:ty),*) => {$(
-        impl Stamp for $response {
-            fn stamp(&mut self, reply: &Reply) {
-                use crate::provider_response::reported;
-                self.provider.clone_from(&reply.provider);
-                self.provider_request_id = reported(reply.provider_request_id.clone());
-                self.raw.clone_from(&reply.raw);
-                self.model = reported(self.model.take());
-                self.response_id = reported(self.response_id.take());
-            }
+/// Build a stamping function that writes the provider, transport request id
+/// and reply document onto a modality response, dropping empty model or id.
+macro_rules! stamp_fn {
+    ($response:ty) => {
+        |response: &mut $response, reply: &Reply| {
+            response.provider.clone_from(&reply.provider);
+            response.provider_request_id = reported(reply.provider_request_id.clone());
+            response.raw.clone_from(&reply.raw);
+            response.model = reported(response.model.take());
+            response.response_id = reported(response.response_id.take());
         }
-    )*};
+    };
 }
-
-stamp!(
-    crate::embeddings::EmbeddingResponse,
-    crate::rerank::RerankResponse,
-    crate::transcription::TranscriptionResponse
-);
-stamp!(crate::image_generation::ImageGenerationResponse);
-stamp!(crate::audio_generation::AudioGenerationResponse);
 
 modality_operation!(
     /// Embedding a batch of texts.
@@ -164,46 +159,22 @@ modality_operation!(
 
 modality_operation!(
     /// Ordering documents by relevance to a query.
-    Rerank {
-        request: RerankRequest,
-        response: crate::rerank::RerankResponse,
-        telemetry: Rerank,
-        fold: Whole<Self>,
-        seed: |_: &_, _: &Call<'_>| Whole::stamping(<crate::rerank::RerankResponse as Stamp>::stamp),
-    }
+    Rerank(RerankRequest => RerankResponse, Rerank)
 );
 
 modality_operation!(
     /// Transcribes audio using provider-specific request encoding.
-    Transcription {
-        request: crate::transcription::TranscriptionRequest,
-        response: crate::transcription::TranscriptionResponse,
-        telemetry: Transcription,
-        fold: Whole<Self>,
-        seed: |_: &_, _: &Call<'_>| Whole::stamping(<crate::transcription::TranscriptionResponse as Stamp>::stamp),
-    }
+    Transcription(TranscriptionRequest => TranscriptionResponse, Transcription)
 );
 
 modality_operation!(
     /// Generating an image.
-    ImageGeneration {
-        request: crate::image_generation::ImageGenerationRequest,
-        response: crate::image_generation::ImageGenerationResponse,
-        telemetry: ImageGeneration,
-        fold: Whole<Self>,
-        seed: |_: &_, _: &Call<'_>| Whole::stamping(<crate::image_generation::ImageGenerationResponse as Stamp>::stamp),
-    }
+    ImageGeneration(ImageGenerationRequest => ImageGenerationResponse, ImageGeneration)
 );
 
 modality_operation!(
     /// Generating speech.
-    AudioGeneration {
-        request: crate::audio_generation::AudioGenerationRequest,
-        response: crate::audio_generation::AudioGenerationResponse,
-        telemetry: AudioGeneration,
-        fold: Whole<Self>,
-        seed: |_: &_, _: &Call<'_>| Whole::stamping(<crate::audio_generation::AudioGenerationResponse as Stamp>::stamp),
-    }
+    AudioGeneration(AudioGenerationRequest => AudioGenerationResponse, AudioGeneration)
 );
 
 /// Pairs a reply's vectors positionally with the request's documents.
@@ -270,7 +241,7 @@ where
         reply: Reply,
     ) -> Result<crate::embeddings::EmbeddingResponse, ProviderError> {
         response.embeddings = self.zipped(std::mem::take(&mut response.embeddings))?;
-        response.stamp(&reply);
+        stamp_fn!(crate::embeddings::EmbeddingResponse)(&mut response, &reply);
         Ok(response)
     }
 }
