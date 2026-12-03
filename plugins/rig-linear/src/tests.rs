@@ -1232,23 +1232,34 @@ fn report_outcome_and_started_session_populate_shared_resources() {
     let Some(main) = main_agent_of(&mut app) else {
         return;
     };
-    call_outcome(
-        &mut app,
-        main,
-        OutcomeArgs {
-            status: OutcomeStatus::NeedsInput,
-            summary: " Choose backend. ".to_owned(),
-            options: vec!["sqlite".to_owned(), "postgres".to_owned()],
-        },
-    );
-    assert_eq!(
-        app.world().get_resource::<ReportedOutcome>(),
-        Some(&ReportedOutcome {
-            status: OutcomeKind::NeedsInput,
-            summary: "Choose backend.".to_owned(),
-            options: vec!["sqlite".to_owned(), "postgres".to_owned()],
-        })
-    );
+    for kind in [
+        OutcomeKind::Done,
+        OutcomeKind::GaveUp,
+        OutcomeKind::NeedsInput,
+    ] {
+        let (wire, options) = match kind {
+            OutcomeKind::Done => (r#""done""#, vec![]),
+            OutcomeKind::GaveUp => (r#""gave_up""#, vec![]),
+            OutcomeKind::NeedsInput => {
+                (r#""needs_input""#, vec!["sqlite".into(), "postgres".into()])
+            }
+        };
+        let raw =
+            format!(r#"{{"status":{wire},"summary":" Pick. ","options":["sqlite","postgres"]}}"#);
+        if let Ok(args) = serde_json::from_str::<OutcomeArgs>(&raw) {
+            call_outcome(&mut app, main, args);
+        }
+        let expected = ReportedOutcome {
+            status: kind,
+            summary: "Pick.".into(),
+            options,
+        };
+        assert_eq!(
+            app.world().get_resource::<ReportedOutcome>(),
+            Some(&expected)
+        );
+        assert_eq!(serde_json::to_string(&kind).ok().as_deref(), Some(wire));
+    }
     app.world_mut().write_message(AppExit::Success);
     app.update();
 }

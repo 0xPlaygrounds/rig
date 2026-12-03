@@ -466,7 +466,13 @@ fn token_is_redacted_from_both_plan_and_activities() {
         Target::Issue("ENG-1".to_owned()),
     );
     config.plan = Some(json!([{ "content": "use lin_api_key_of_the_test", "status": "pending" }]));
-    run_with(config, vec![note("the key is lin_api_key_of_the_test")]);
+    run_with(
+        config,
+        vec![
+            note("the key is lin_api_key_of_the_test"),
+            link("lin_api_key_of_the_test"),
+        ],
+    );
     let bodies = linear.bodies();
     assert_eq!(
         bodies
@@ -478,6 +484,14 @@ fn token_is_redacted_from_both_plan_and_activities() {
         bodies.get(4),
         Some(&activity(
             json!({ "type": "thought", "body": "the key is [REDACTED]" })
+        ))
+    );
+    assert_eq!(
+        bodies.get(5).and_then(|body| body.get("query")),
+        Some(&json!(
+            "mutation UpdateSession($id: String!) { agentSessionUpdate(id: $id, input: { \
+             addedExternalUrls: [{ url: \"https://example.com/[REDACTED]\", label: \
+             \"[REDACTED]\" }] }) { success } }"
         ))
     );
 }
