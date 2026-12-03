@@ -28,8 +28,7 @@ fn a_request_built_to_send_counts_its_tools_and_messages() {
     let offered = request_estimate(&request);
     request.tools.clear();
     assert!(request_estimate(&request) < offered, "the tools count");
-    let counter = HeuristicTokenCounter::default();
-    let each: usize = messages.iter().map(|message| counter.count(message)).sum();
+    let each: usize = messages.iter().map(message_estimate).sum();
     assert_eq!(request_estimate(&request), each as u64);
 }
 
@@ -40,6 +39,5 @@ fn an_image_costs_about_twelve_hundred_tokens() {
         Some(rig_core::message::ImageMediaType::PNG),
         None,
     );
-    let counter = HeuristicTokenCounter::default();
-    assert_eq!(counter.count_user(&image), ATTACHMENT_TOKENS);
+    assert_eq!(user_tokens(&image), ATTACHMENT_TOKENS);
 }

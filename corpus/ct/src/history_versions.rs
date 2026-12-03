@@ -17,7 +17,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::conversation::Conversation as Chat;
 use rig_harness::rig_ecs::Persist;
-use rig_harness::rig_memory::{HeuristicTokenCounter, summary_in};
+use rig_harness::rig_memory::{message_estimate, summary_in};
 use rig_harness::rig_tools::shorten;
 use serde::{Deserialize, Serialize};
 
@@ -251,11 +251,7 @@ fn highest(conversation: &Chat) -> Option<MessageId> {
 
 /// The estimated tokens of `messages`.
 fn tokens<'m>(messages: impl IntoIterator<Item = &'m Message>) -> usize {
-    let counter = HeuristicTokenCounter::default();
-    messages
-        .into_iter()
-        .map(|message| counter.count(message))
-        .sum()
+    messages.into_iter().map(message_estimate).sum()
 }
 
 /// One line on what `change` did to `before`.
