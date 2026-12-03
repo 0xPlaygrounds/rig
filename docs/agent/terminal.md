@@ -126,7 +126,7 @@ drawn.
 
 | Plugin | What it does |
 | --- | --- |
-| Key hints, `rig_tui::hints::KeyHintsPlugin` | Lists the keys in the top row. Disabled, that row is empty, but a question's keys and a panel's "Esc gives them back" still show. |
+| Key hints, `rig_tui::hints::KeyHintsPlugin` | Lists the default keys in the top row. Disabled, only plugin-added hints, a question's keys, and a panel's "Esc gives them back" still show. |
 | Sticky prompt, `rig_tui::sticky::StickyPromptPlugin`, on by default | Pins your most recent message over the top row of the transcript whenever it has scrolled off screen, and hides it again once that message is visible. |
 | Working animation, `rig_basics::activity::animation::WorkingAnimationPlugin` | While the agent works, a small wave of six bars moves before what it is doing, and rig's mark in the welcome at the top of the transcript pulses with it. |
 

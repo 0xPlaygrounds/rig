@@ -8,7 +8,9 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bevy_ecs::change_detection::Tick;
+use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
+use bevy_ecs::query::Allow;
 use bevy_ecs::schedule::ScheduleLabel;
 use bevy_ecs::system::{SystemChangeTick, SystemParam};
 use crossterm::cursor::MoveTo;
@@ -23,6 +25,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::complete::Completion;
 use super::editor::{Caret, Editor};
+use super::hints::KeyHint;
 use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::pane::{PaneState, TranscriptPane};
@@ -93,6 +96,7 @@ pub(crate) fn needs_redraw(
             Changed<Calls>,
             Changed<StatusItems>,
             Changed<TuiPanel>,
+            Changed<KeyHint>,
         )>,
     >,
     widgets: Query<
@@ -170,11 +174,34 @@ pub(crate) fn redraw_on_remove(
             TranscriptPane,
             Editor,
             PickerInput,
+            KeyHint,
         )>,
     >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     redraw.write(RequestRedraw);
+}
+
+/// Redraws when a [`KeyHint`] is disabled at runtime.
+pub(crate) fn redraw_on_hint_disabled(
+    event: On<Add<Disabled>>,
+    hints: Query<(), (With<KeyHint>, Allow<Disabled>)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if hints.contains(event.entity) {
+        redraw.write(RequestRedraw);
+    }
+}
+
+/// Redraws when a [`KeyHint`] is re-enabled at runtime.
+pub(crate) fn redraw_on_hint_enabled(
+    event: On<Remove<Disabled>>,
+    hints: Query<(), (With<KeyHint>, Allow<Disabled>)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if hints.contains(event.entity) {
+        redraw.write(RequestRedraw);
+    }
 }
 
 /// Whether [`layout`] laid out a frame that [`render`] did not draw yet.
