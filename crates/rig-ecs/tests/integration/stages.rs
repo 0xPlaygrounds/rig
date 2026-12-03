@@ -5,7 +5,8 @@
 //! unordered deciders of one kind, holds add up, every Prepare and Gate
 //! system sees a late spawn before it starts, reviewers edit an outcome in
 //! place in their order and the record keeps the raw one, a failing stage system
-//! closes its stage, and every way an effect ends is recorded. A reply's
+//! closes its stage, every way an effect ends is recorded, and an effect of
+//! another custom kind than its handler serves is refused unrun. A reply's
 //! calls start, and their results go back, in the frames they arrive; a
 //! gate sees each call when it is about to run; a held call holds back
 //! only the later calls that touch what it writes, as Prepare left them; a
@@ -1173,6 +1174,63 @@ fn every_way_an_effect_ends_is_recorded() {
         disposition("dropped").map(|(how, _)| how),
         Some(Disposition::Cancelled)
     );
+}
+
+/// Advertises the custom kind `test:note`, answers any effect, and counts
+/// its calls.
+struct Notes(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Serve for Notes {
+    type Family = Dynamic;
+
+    fn descriptor(&self) -> HandlerDescriptor {
+        HandlerDescriptor {
+            key: HandlerKey::from("notes"),
+            family: FamilyDescriptor::Custom {
+                kind: "test:note".into(),
+            },
+            layers: Vec::new(),
+        }
+    }
+
+    async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Reply::Outcome(Ok(rig_core::effect::Answered::Custom {
+            payload: serde_json::Value::Null,
+        }))
+    }
+}
+
+#[test]
+fn an_effect_of_another_custom_kind_than_its_handler_is_refused_and_recorded() {
+    let mut app = app();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let request = EffectRequest {
+        kind: EffectKind::Custom {
+            kind: Arc::from("test:other"),
+            payload: serde_json::Value::Null,
+        },
+        handler: Some(Handler(ErasedHandler::new(Notes(calls.clone())))),
+    };
+    let effect = app.world_mut().spawn(request).id();
+    assert!(run_until(&mut app, |world| world
+        .get::<Settled>(effect)
+        .is_some()));
+    let outcome = app.world().get::<Outcome>(effect).map(|outcome| &outcome.0);
+    assert!(
+        matches!(outcome, Some(Err(report)) if report.kind == ErrorKind::HandlerUnavailable),
+        "{outcome:?}"
+    );
+    let records = records(&app);
+    assert!(
+        matches!(
+            records.as_slice(),
+            [record] if record.outcome.as_ref().err().map(|report| report.kind)
+                == Some(ErrorKind::HandlerUnavailable)
+        ),
+        "{records:?}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 /// Answers at once; changes nothing, so its calls run side by side.

@@ -57,7 +57,8 @@ use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
 use bevy_time::{Real, Time, Virtual};
 use rig_core::completion::CompletionResponse;
 use rig_core::effect::{
-    self, Decider, Disposition, EffectId, EffectKind, EffectRecord, Family, HandlerKey, tool_key,
+    self, Decider, Disposition, EffectId, EffectKind, EffectRecord, Family, FamilyDescriptor,
+    HandlerKey, tool_key,
 };
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::serve::{DispatchContext, Recorder, Reply, cancelled};
@@ -1409,7 +1410,13 @@ fn start(
                     handler: Some(handler),
                 }),
                 _,
-            ) => (handler.clone(), kind.clone()),
+            ) => {
+                if let Some(report) = other_custom_kind(handler, kind) {
+                    started.try_insert_if_new(Outcome(Err(report)));
+                    continue;
+                }
+                (handler.clone(), kind.clone())
+            }
             (_, Some(ToolRequest { call })) => match tools.start(call, item.handler, agent) {
                 ToolStart::Run(handler, kind) => (handler, kind),
                 ToolStart::Open(open, tool) => {
@@ -1442,6 +1449,28 @@ fn start(
         let running = Running::finishing(effect_pool(), &wake, work.instrument(span), answer);
         started.try_insert((Started { at }, running));
     }
+}
+
+/// The refusal of a custom effect whose kind differs from the one its
+/// handler advertises, before the handler runs.
+fn other_custom_kind(handler: &Handler, kind: &EffectKind) -> Option<ErrorReport> {
+    let EffectKind::Custom { kind: wanted, .. } = kind else {
+        return None;
+    };
+    let descriptor = handler.0.descriptor();
+    let FamilyDescriptor::Custom { kind: served } = &descriptor.family else {
+        return None;
+    };
+    (**wanted != **served).then(|| {
+        ErrorReport::new(
+            ErrorKind::HandlerUnavailable,
+            format!(
+                "handler `{}` serves the custom kind `{served}`, not `{wanted}`",
+                descriptor.key
+            ),
+        )
+        .with_retryable(false)
+    })
 }
 
 /// Whether an effect may change something outside the session, as its
