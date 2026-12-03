@@ -801,6 +801,7 @@ impl ResponsesToolDefinition {
     /// returned unchanged because strict mode only applies to function tools.
     pub fn with_strict(mut self) -> Self {
         if self.kind == "function" {
+            crate::vector_store::omit_filter_for_strict_tool(&self.name, &mut self.parameters);
             super::sanitize_schema(&mut self.parameters);
             self.strict = true;
         }

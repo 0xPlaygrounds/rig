@@ -188,6 +188,51 @@ pub struct VectorSearchIdResult {
     pub id: String,
 }
 
+const SEARCH_TOOL_NAME: &str = "search_vector_store";
+
+fn search_tool_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "The query string to search for relevant documents in the vector store."
+            },
+            "samples": {
+                "type": "integer",
+                "description": "The maximum number of samples / documents to retrieve.",
+                "default": 5,
+                "minimum": 1
+            },
+            "threshold": {
+                "type": "number",
+                "description": "Similarity search threshold. If present, any result with a distance less than this may be omitted from the final result."
+            },
+            // Untyped so object-, string-, and arbitrary-JSON backend filters
+            // all pass local schema validation before `F`'s deserializer runs.
+            "filter": {
+                "description": "Optional filter expression to narrow results by metadata."
+            }
+        },
+        "required": ["query", "samples"]
+    })
+}
+
+/// Drops the untyped `filter` property when `name` and `schema` match the
+/// built-in `search_vector_store` tool schema.
+///
+/// Strict tool encoders call this before closing objects and rewriting
+/// `required`, so `search_vector_store` keeps `strict: true` while every other
+/// tool and every structured-output schema stays untouched.
+pub(crate) fn omit_filter_for_strict_tool(name: &str, schema: &mut Value) {
+    if name != SEARCH_TOOL_NAME || *schema != search_tool_parameters() {
+        return;
+    }
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        crate::json_utils::remove_preserving_order(properties, "filter");
+    }
+}
+
 impl<T, F> Tool for T
 where
     F: SearchFilter<Value = serde_json::Value>
@@ -196,7 +241,7 @@ where
         + serde::de::DeserializeOwned,
     T: VectorStoreIndex<Filter = F>,
 {
-    const NAME: &'static str = "search_vector_store";
+    const NAME: &'static str = SEARCH_TOOL_NAME;
     type Error = VectorStoreError;
     type Args = VectorSearchRequest<F>;
     type Output = Vec<VectorSearchResult<Value>>;
@@ -206,29 +251,7 @@ where
     }
 
     fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "The query string to search for relevant documents in the vector store."
-                },
-                "samples": {
-                    "type": "integer",
-                    "description": "The maximum number of samples / documents to retrieve.",
-                    "default": 5,
-                    "minimum": 1
-                },
-                "threshold": {
-                    "type": "number",
-                    "description": "Similarity search threshold. If present, any result with a distance less than this may be omitted from the final result."
-                },
-                "filter": {
-                    "description": "Optional filter expression to narrow results by metadata."
-                }
-            },
-            "required": ["query", "samples"]
-        })
+        search_tool_parameters()
     }
 
     async fn call(

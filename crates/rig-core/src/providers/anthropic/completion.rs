@@ -611,6 +611,7 @@ fn tools(
     let rig = tools.iter().map(|tool| {
         let mut schema = tool.parameters.clone();
         if strict {
+            crate::vector_store::omit_filter_for_strict_tool(tool.name.as_str(), &mut schema);
             sanitize_strict_tool_schema(&mut schema);
         } else {
             nest_root_combinators(&mut schema);
@@ -1399,7 +1400,6 @@ fn strict_schema(schema: Value) -> Value {
         strict.insert("type".into(), json!("object"));
     }
     if is("object") || has_properties {
-        crate::providers::internal::schema::drop_optional_opaque_properties(&mut source);
         let properties = match remove_preserving_order(&mut source, "properties") {
             Some(Value::Object(properties)) => each(properties),
             _ => json!({}),

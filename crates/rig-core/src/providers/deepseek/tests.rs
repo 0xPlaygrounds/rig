@@ -564,52 +564,77 @@ fn image_parts_reach_only_the_models_the_catalog_says_read_them() {
     }
 }
 
-/// An optional opaque property beside typed properties is dropped in strict
-/// mode so the tool keeps `strict: true`, while a required opaque property
-/// still sends the tool as written without strict mode.
+/// A strict request carrying both `search_vector_store` and a custom tool with
+/// an optional untyped property keeps `strict: true` on `search_vector_store`
+/// (omitting `filter`) while the custom tool falls back per tool to its
+/// original schema with `context` intact.
 #[test]
-fn an_optional_opaque_property_is_dropped_while_a_required_one_goes_without_strict() {
-    let optional = json!({
+fn search_vector_store_keeps_strict_while_custom_untyped_tool_falls_back() {
+    use crate::tool::Tool;
+    use crate::vector_store::{
+        VectorSearchIdResult, VectorSearchRequest, VectorSearchResult, VectorStoreError,
+        VectorStoreIndex, request::Filter,
+    };
+
+    struct DummyIndex;
+
+    impl VectorStoreIndex for DummyIndex {
+        type Filter = Filter<Value>;
+
+        async fn top_n<T: serde::de::DeserializeOwned + crate::wasm_compat::WasmCompatSend>(
+            &self,
+            _req: VectorSearchRequest<Self::Filter>,
+        ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn top_n_ids(
+            &self,
+            _req: VectorSearchRequest<Self::Filter>,
+        ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let vector_tool = tool(<DummyIndex as Tool>::NAME, DummyIndex.parameters());
+    let custom_schema = json!({
         "type": "object",
         "properties": {
             "query": {"type": "string"},
-            "filter": {"description": "any filter"}
+            "context": {}
         },
         "required": ["query"]
-    });
-    let required = json!({
-        "type": "object",
-        "properties": {
-            "query": {"type": "string"},
-            "filter": {"description": "any filter"}
-        },
-        "required": ["query", "filter"]
     });
     let (_, functions) = sent(
         None,
         true,
-        vec![
-            tool("optional", optional),
-            tool("required", required.clone()),
-        ],
+        vec![vector_tool, tool("custom_search", custom_schema.clone())],
     );
     assert_eq!(
-        functions.first(),
-        Some(&json!({
-            "name": "optional",
-            "description": "d",
-            "strict": true,
-            "parameters": {
-                "type": "object",
-                "properties": {"query": {"type": "string"}},
-                "required": ["query"],
-                "additionalProperties": false
-            }
-        }))
+        functions.first().and_then(|f| f.get("strict")),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        functions
+            .first()
+            .and_then(|f| f.pointer("/parameters/properties/filter")),
+        None
+    );
+    assert_eq!(
+        functions
+            .first()
+            .and_then(|f| f.pointer("/parameters/required")),
+        Some(&json!(["query", "samples", "threshold"]))
+    );
+    assert_eq!(
+        functions
+            .first()
+            .and_then(|f| f.pointer("/parameters/additionalProperties")),
+        Some(&json!(false))
     );
     assert_eq!(functions.get(1).and_then(|f| f.get("strict")), None);
     assert_eq!(
         functions.get(1).and_then(|f| f.get("parameters")),
-        Some(&required)
+        Some(&custom_schema)
     );
 }

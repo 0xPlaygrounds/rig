@@ -5661,7 +5661,7 @@ fn a_vector_store_tool_accepts_a_filter_in_rig_ecs() {
     let call = ToolCall::from_wire(
         "search-1",
         ToolFunction::new(
-            name,
+            name.clone(),
             serde_json::json!({
                 "query": "answer",
                 "samples": 1,
@@ -5685,5 +5685,35 @@ fn a_vector_store_tool_accepts_a_filter_in_rig_ecs() {
                     }]))
         ),
         "expected filtered search_vector_store call to succeed, got {outcome:?}"
+    );
+
+    let miss = ToolCall::from_wire(
+        "search-2",
+        ToolFunction::new(
+            name,
+            serde_json::json!({
+                "query": "answer",
+                "samples": 1,
+                "filter": { "eq": ["tag", "other"] }
+            }),
+        ),
+    );
+    let miss_entity = app
+        .world_mut()
+        .spawn((ToolRequest { call: miss }, ForAgent(agent)))
+        .id();
+    let miss_done = |world: &mut World| world.get::<Settled>(miss_entity).is_some();
+    assert!(run_until(&mut app, miss_done), "{:?}", notices(&app));
+    let miss_outcome = app
+        .world()
+        .get::<Outcome>(miss_entity)
+        .map(|outcome| &outcome.0);
+    assert!(
+        matches!(
+            miss_outcome,
+            Some(Ok(rig_core::effect::Answered::ToolResult { result }))
+                if result.output().as_json() == Some(&serde_json::json!([]))
+        ),
+        "expected non-matching filter to forward and return empty results, got {miss_outcome:?}"
     );
 }

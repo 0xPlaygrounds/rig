@@ -260,6 +260,10 @@ impl Chat {
                 let mut strict = self.strict_tools;
                 if strict {
                     let mut sanitized = parameters.clone();
+                    crate::vector_store::omit_filter_for_strict_tool(
+                        tool.name.as_str(),
+                        &mut sanitized,
+                    );
                     match crate::providers::openai::sanitize_tool_schema(&mut sanitized, quirks) {
                         Ok(()) => parameters = sanitized,
                         Err(reason) => {

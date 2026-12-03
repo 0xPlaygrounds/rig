@@ -108,41 +108,103 @@ fn test_sanitize_recurses_into_nested_objects() {
 }
 
 #[test]
-fn test_sanitize_drops_optional_opaque_properties_before_required() {
-    let mut optional = json!({
-        "type": "object",
-        "properties": {
-            "query": { "type": "string" },
-            "filter": { "description": "optional filter" }
-        },
-        "required": ["query"]
-    });
-    sanitize_schema(&mut optional);
-    assert_eq!(optional.pointer("/properties/filter"), None);
-    assert_eq!(optional.get("required"), Some(&json!(["query"])));
-    assert_eq!(optional.get("additionalProperties"), Some(&json!(false)));
+fn structured_output_keeps_optional_untyped_field() {
+    use crate::completion::CompletionRequest;
+    use crate::providers::anthropic::{CLAUDE_SONNET_4_6, wire::AnthropicConfig};
+    use crate::providers::openai::OpenAIConfig;
+    use crate::wire::{Mode, Wire};
 
-    let mut required = json!({
+    let raw = json!({
+        "title": "AnswerWithMetadata",
         "type": "object",
         "properties": {
-            "query": { "type": "string" },
-            "value": {}
+            "answer": { "type": "string" },
+            "metadata": {}
         },
-        "required": ["query", "value"]
+        "required": ["answer"]
     });
-    sanitize_schema(&mut required);
-    assert_eq!(required.pointer("/properties/value"), Some(&json!({})));
-    assert_eq!(required.get("required"), Some(&json!(["query", "value"])));
-
-    let mut only_opaque = json!({
+    let schema = schemars::Schema::try_from(raw);
+    assert!(schema.is_ok(), "schema parses");
+    let Ok(schema) = schema else {
+        return;
+    };
+    let expected = json!({
+        "title": "AnswerWithMetadata",
         "type": "object",
         "properties": {
-            "value": { "description": "anything" }
-        }
+            "answer": { "type": "string" },
+            "metadata": {}
+        },
+        "required": ["answer", "metadata"],
+        "additionalProperties": false
     });
-    sanitize_schema(&mut only_opaque);
+    let request = || CompletionRequest::new("hi").output_schema(schema.clone());
+
+    let chat = OpenAIConfig::new("sk-test")
+        .chat("gpt-4o-mini")
+        .encode(request(), Mode::Unary);
+    assert!(chat.is_ok(), "OpenAI Chat structured output encodes");
+    if let Ok(encoded) = chat {
+        let body = crate::test_utils::json_body(&encoded.request);
+        assert_eq!(
+            body.pointer("/response_format/json_schema/schema"),
+            Some(&expected)
+        );
+    }
+
+    let responses = OpenAIConfig::new("sk-test")
+        .responses("gpt-4o-mini")
+        .encode(request(), Mode::Unary);
+    assert!(
+        responses.is_ok(),
+        "OpenAI Responses structured output encodes"
+    );
+    if let Ok(encoded) = responses {
+        let body = crate::test_utils::json_body(&encoded.request);
+        assert_eq!(body.pointer("/text/format/schema"), Some(&expected));
+    }
+
+    let anthropic = AnthropicConfig::new("sk-test")
+        .completion(CLAUDE_SONNET_4_6)
+        .encode(request(), Mode::Unary);
+    assert!(anthropic.is_ok(), "Anthropic structured output encodes");
+    if let Ok(encoded) = anthropic {
+        let body = crate::test_utils::json_body(&encoded.request);
+        assert_eq!(
+            body.pointer("/output_config/format/schema"),
+            Some(&expected)
+        );
+    }
+
+    // Explicit `additionalProperties: true` with an optional untyped field
+    // also keeps that field and marks it required, matching `main`.
+    let open = json!({
+        "title": "OpenPayload",
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "payload": {}
+        },
+        "required": ["id"],
+        "additionalProperties": true
+    });
+    let open_schema = schemars::Schema::try_from(open);
+    assert!(open_schema.is_ok(), "open schema parses");
+    let Ok(open_schema) = open_schema else {
+        return;
+    };
+    let (_, sanitized_open) = super::structured_output_schema(open_schema);
     assert_eq!(
-        only_opaque.pointer("/properties/value"),
-        Some(&json!({ "description": "anything" }))
+        sanitized_open,
+        json!({
+            "title": "OpenPayload",
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "payload": {}
+            },
+            "required": ["id", "payload"],
+            "additionalProperties": true
+        })
     );
 }
