@@ -130,13 +130,17 @@ impl Options {
 
 pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
     let opts = Options::parse(args)?;
-    let metadata: Value = serde_json::from_str(&output(
+    let all = checks::all();
+    let metadata = output(
         root,
         "cargo",
         &["metadata", "--locked", "--no-deps", "--format-version", "1"],
-    )?)?;
+    );
+    if let Some(plan) = metadata_fallback(root, &opts, &all, &metadata)? {
+        return print_plan(&plan, opts.full);
+    }
+    let metadata: Value = serde_json::from_str(&metadata?)?;
     let graph = graph::Graph::from_metadata(&metadata)?;
-    let all = checks::all();
     let (selected, keep_going) = match &opts.mode {
         Mode::Plan => {
             let (plan, why) = if opts.full {
@@ -147,21 +151,13 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
             for line in why {
                 eprintln!("{line}");
             }
-            let mut jobs: Vec<&str> = plan.keys().map(|id| checks::job(id)).collect();
-            if !opts.full {
-                jobs.push("release-docs");
-            }
-            jobs.sort_unstable();
-            jobs.dedup();
-            println!("plan={}", plan::encode(&plan));
-            println!("jobs={}", serde_json::to_string(&jobs)?);
-            return Ok(());
+            return print_plan(&plan, opts.full);
         }
         Mode::Job(job) => {
             let text = std::env::var("RIG_CI_PLAN")
                 .map_err(|_| invalid("--job reads the plan from RIG_CI_PLAN, which is unset"))?;
             let plan = plan::decode(&text)?;
-            let checks = resolve(&graph, &all, &plan, |id| checks::job(id) == job)?;
+            let checks = resolve(root, &graph, &all, &plan, |id| checks::job(id) == job)?;
             if checks.is_empty() {
                 return Err(invalid(format!("the plan selects no check of job {job}")));
             }
@@ -172,18 +168,21 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
             for line in why {
                 println!("{line}");
             }
-            let checks = resolve(&graph, &all, &plan, |id| {
+            let checks = resolve(root, &graph, &all, &plan, |id| {
                 !CI_ONLY.contains(&checks::job(id))
             })?;
             (checks, false)
         }
-        Mode::Full => (resolve(&graph, &all, &plan::full(&all), |_| true)?, false),
+        Mode::Full => (
+            resolve(root, &graph, &all, &plan::full(&all), |_| true)?,
+            false,
+        ),
         Mode::Check(id) => {
             if !all.iter().any(|c| c.id == *id) {
                 return Err(invalid(format!("missing required check {id}")));
             }
             let plan = plan::Plan::from([(id.clone(), plan::Scope::Full)]);
-            (resolve(&graph, &all, &plan, |c| c == id)?, false)
+            (resolve(root, &graph, &all, &plan, |c| c == id)?, false)
         }
     };
     for check in &selected {
@@ -199,6 +198,37 @@ pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<()> {
     execute::run(root, &metadata, &selected, keep_going)
 }
 
+/// The full plan when planning a diff that changed the root `Cargo.toml` and
+/// `cargo metadata` failed: Cargo can reject an edited manifest before the
+/// planner can compare it.
+fn metadata_fallback(
+    root: &Path,
+    opts: &Options,
+    all: &[Check],
+    metadata: &std::result::Result<String, String>,
+) -> Result<Option<plan::Plan>> {
+    let Err(error) = metadata else {
+        return Ok(None);
+    };
+    if opts.mode != Mode::Plan || !selection::changes(root, opts)?.1.contains("Cargo.toml") {
+        return Ok(None);
+    }
+    eprintln!("Cargo.toml: cargo metadata failed: {error}; every check in full");
+    Ok(Some(plan::full(all)))
+}
+
+fn print_plan(plan: &plan::Plan, full: bool) -> Result<()> {
+    let mut jobs: Vec<&str> = plan.keys().map(|id| checks::job(id)).collect();
+    if !full {
+        jobs.push("release-docs");
+    }
+    jobs.sort_unstable();
+    jobs.dedup();
+    println!("plan={}", plan::encode(plan));
+    println!("jobs={}", serde_json::to_string(&jobs)?);
+    Ok(())
+}
+
 /// The plan for the diff against `--base`.
 fn diff_plan(
     root: &Path,
@@ -208,11 +238,11 @@ fn diff_plan(
 ) -> Result<(plan::Plan, Vec<String>)> {
     let (revision, paths) = selection::changes(root, opts)?;
     let files: Vec<String> = execute::tracked_inputs(root)?;
-    plan::plan(root, graph, all, &files, &paths, || {
-        let base = output(root, "git", &["show", &format!("{revision}:Cargo.lock")])
-            .map_err(|_| invalid("cannot read base lockfile"))?;
-        let current = std::fs::read_to_string(root.join("Cargo.lock"))
-            .map_err(|error| invalid(format!("cannot read working tree lockfile: {error}")))?;
+    plan::plan(root, graph, all, &files, &paths, |path| {
+        let base = output(root, "git", &["show", &format!("{revision}:{path}")])
+            .map_err(|_| invalid(format!("cannot read base {path}")))?;
+        let current = std::fs::read_to_string(root.join(path))
+            .map_err(|error| invalid(format!("cannot read working tree {path}: {error}")))?;
         Ok((base, current))
     })
 }
@@ -233,23 +263,42 @@ fn full_scope(graph: &graph::Graph, id: &str) -> Option<plan::Scope> {
 /// The checks of `plan` that `keep` admits, in definition order, with the
 /// package-scoped ones' steps narrowed to their scope.
 fn resolve(
+    root: &Path,
     graph: &graph::Graph,
     all: &[Check],
     plan: &plan::Plan,
     keep: impl Fn(&str) -> bool,
 ) -> Result<Vec<Check>> {
+    let plugins = root.join("plugins");
+    let harness_packages: Vec<_> = checks::HARNESS_PACKAGES
+        .iter()
+        .copied()
+        .chain(
+            graph
+                .packages
+                .iter()
+                .filter(|p| p.dir.starts_with(&plugins))
+                .map(|p| p.name.as_str()),
+        )
+        .collect();
     let mut out = Vec::new();
     for check in all.iter().filter(|c| keep(&c.id)) {
         let Some(scope) = plan.get(&check.id) else {
             println!("SKIP {}: not selected by the plan", check.id);
             continue;
         };
+        if check.id == "clippy" && harness_packages.len() == checks::HARNESS_PACKAGES.len() {
+            return Err(invalid("no workspace packages found under plugins/"));
+        }
         let mut check = check.clone();
         let scope = match scope {
             plan::Scope::Full => full_scope(graph, &check.id).unwrap_or(plan::Scope::Full),
             scoped => scoped.clone(),
         };
         if check.id == "clippy" && scope == plan::Scope::Full {
+            check
+                .steps
+                .extend(checks::harness_clippy(&harness_packages));
             // The examples with no tests, which the test run leaves out, and
             // which are not default members, compile and lint here.
             let mut args = vec!["clippy", "--locked", "--all-features", "--all-targets"];
@@ -263,7 +312,7 @@ fn resolve(
         if let plan::Scope::Packages(packages) = &scope {
             let args = plan::package_args(graph, packages)?;
             let names: Vec<&str> = packages.keys().map(String::as_str).collect();
-            check.steps = checks::scoped(&check.id, &args, &names);
+            check.steps = checks::scoped(&check.id, &args, &names, &harness_packages);
             check.reason = format!("{} packages", packages.len());
         }
         out.push(check);
