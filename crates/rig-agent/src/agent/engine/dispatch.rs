@@ -236,7 +236,7 @@ impl CompletionScope<UnaryTurnSource> {
             .config
             .handlers
             .serve(id, model.key().clone(), kind, Beside::default());
-        let answer = served.await.and_then(family::Completion::unwrap);
+        let answer = served.await.and_then(CompletionRequest::unwrap);
         let answer = self.answer.insert(answer).as_ref();
         answer.map_err(|report| PromptError::Report(report.clone()))
     }

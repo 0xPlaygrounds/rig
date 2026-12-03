@@ -1341,7 +1341,7 @@ pub async fn call_tools(
     tools: &[(String, ToolHandle)],
     concurrency: usize,
     hooks: &[Hook],
-    notes: Option<&rig_agent::handlers::Handle<rig_core::effect::family::Custom<Note>>>,
+    notes: Option<&rig_agent::handlers::Handle<Note>>,
 ) -> Result<Vec<ToolAnswer>, &'static str> {
     let dispatch = |call: PendingToolCall| async move {
         let call = match call {
@@ -1732,7 +1732,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
     let server = replay.tool_server_for(program);
     server.attach(&replay.handlers);
     // The context index, registered by the driver as the builder would.
-    let context: Option<rig_agent::handlers::Handle<rig_core::effect::family::Retrieve>> =
+    let context: Option<rig_agent::handlers::Handle<rig_core::effect::RetrieveQuery>> =
         program.dynamic_context.map(|_| {
             let key = replay.context_key();
             let replayer = replay

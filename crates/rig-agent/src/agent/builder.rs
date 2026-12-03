@@ -17,7 +17,7 @@ use rig_core::serve::adapters::{ModelAdapter, RetrieveAdapter};
 use rig_core::serve::{ErasedHandler, Recorder};
 use rig_core::{
     completion::{Document, ModelRef, ProviderToolDefinition},
-    effect::{HandlerKey, Key, family},
+    effect::{HandlerKey, Key, RetrieveQuery},
     vector_store::{VectorSearchRequest, VectorStoreIndex, request::DynamicSearchFilter},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
@@ -43,7 +43,7 @@ use super::{
 struct DynamicContext {
     samples: usize,
     /// The index's key, minted at build once the agent's owner is known.
-    key: Arc<OnceLock<Key<family::Retrieve>>>,
+    key: Arc<OnceLock<Key<RetrieveQuery>>>,
 }
 
 impl AgentHook for DynamicContext {
@@ -116,7 +116,7 @@ pub struct AgentBuilder {
     /// Handlers to register at build, by key suffix.
     pending: Vec<(String, ErasedHandler)>,
     /// The dynamic-context hooks' key slots, by key suffix.
-    dynamic_contexts: Vec<(String, Arc<OnceLock<Key<family::Retrieve>>>)>,
+    dynamic_contexts: Vec<(String, Arc<OnceLock<Key<RetrieveQuery>>>)>,
     recorder: Option<Arc<dyn Recorder + Send + Sync>>,
     /// The labels `model_route` registered, in order.
     routes: Vec<String>,

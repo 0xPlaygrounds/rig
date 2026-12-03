@@ -20,7 +20,7 @@ use crate::{
     tool::{ToolCatalog, server::ToolServerHandle},
 };
 use rig_core::completion::ModelRef;
-use rig_core::effect::{HandlerDescriptor, HandlerKey, Key, family};
+use rig_core::effect::{HandlerDescriptor, HandlerKey, Key, RetrieveQuery};
 use rig_core::error::ProviderError;
 
 use rig_core::{message::ToolChoice, wasm_compat::WasmCompatSend};
@@ -200,7 +200,7 @@ pub(crate) struct AgentConfig {
     /// How many anonymous models this agent's values registered.
     pub(crate) anonymous_models: Arc<AtomicUsize>,
     /// The key of the default model in the table.
-    pub(crate) model_key: Key<family::Completion>,
+    pub(crate) model_key: Key<CompletionRequest>,
     /// The request settings and run policy: the agent's
     /// ([`Agent::run_spec`]), and a runner's overrides on a copy of it.
     pub(crate) spec: Arc<RunSpec>,
@@ -216,11 +216,11 @@ pub(crate) struct AgentConfig {
     pub(crate) hooks: HookStack,
     /// The models registered as routes at build (`model_route`), part of
     /// the required row: a program that can select them needs them served.
-    pub(crate) route_keys: Vec<Key<family::Completion>>,
+    pub(crate) route_keys: Vec<Key<CompletionRequest>>,
     /// The dynamic-context indexes registered at build
     /// (`dynamic_context`), part of the required row: every model call
     /// queries them.
-    pub(crate) context_keys: Vec<Key<family::Retrieve>>,
+    pub(crate) context_keys: Vec<Key<RetrieveQuery>>,
     /// The anonymous model this value selected ([`Agent::set_model`],
     /// [`AgentRunner::using_model_value`]); its registration lives as long
     /// as the values sharing it.
@@ -244,7 +244,7 @@ pub(crate) fn default_owner() -> String {
 /// The registration of a model under a generated label, scoped to the
 /// values that selected it: the last clone dropping deregisters the key.
 pub(crate) struct AnonymousModel {
-    key: Key<family::Completion>,
+    key: Key<CompletionRequest>,
     handlers: Handlers,
 }
 
@@ -266,7 +266,7 @@ pub(crate) fn register_generated(registered: Result<(), rig_core::error::ErrorRe
 
 impl AgentConfig {
     /// The unconfigured starting point for a builder over `model`.
-    pub(crate) fn new(handlers: Handlers, model_key: Key<family::Completion>) -> Self {
+    pub(crate) fn new(handlers: Handlers, model_key: Key<CompletionRequest>) -> Self {
         Self {
             name: None,
             description: None,
@@ -341,7 +341,7 @@ impl AgentConfig {
     }
 
     /// The key this agent mints for the model labelled `label`.
-    pub(crate) fn model_key_for(&self, label: &str) -> Key<family::Completion> {
+    pub(crate) fn model_key_for(&self, label: &str) -> Key<CompletionRequest> {
         self.key(rig_core::effect::model_key(label).as_str())
     }
 
@@ -351,7 +351,7 @@ impl AgentConfig {
         &self,
         label: &ModelRef,
         model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
-    ) -> Key<family::Completion> {
+    ) -> Key<CompletionRequest> {
         let key = self.model_key_for(label.as_str());
         let adapter = rig_core::serve::adapters::ModelAdapter::new(label.clone(), model.into());
         register_generated(self.handlers.register(key.raw().clone(), adapter));
@@ -413,7 +413,7 @@ impl Agent {
 
     /// The key of this agent's default model in its table (a completion
     /// key; `.raw()` for the wire string).
-    pub fn model_key(&self) -> &Key<family::Completion> {
+    pub fn model_key(&self) -> &Key<CompletionRequest> {
         &self.config.model_key
     }
 

@@ -1,7 +1,7 @@
 //! Matrix I: a host's own families over the host's bus.
 //!
 //! An agent over a host's bus (`over_bus`; Matrix C's ownership cells) shares the bus with the
-//! host's own handlers, and a hook can dispatch to them: a `Custom<E>` effect the host defined,
+//! host's own handlers, and a hook can dispatch to them: a `CustomEffect` the host defined,
 //! or the host's embedding model. Those dispatches are the run's, because the recorder taps the
 //! host's bus, but they are not the agent's row: the required row is what the agent's builder
 //! needs, the signature is what the trace touched. The replay registers the host's handlers

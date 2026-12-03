@@ -18,8 +18,8 @@ use tracing::{Instrument, span::Id};
 
 use rig_core::error::ProviderError;
 use rig_core::{
-    completion::ModelRef,
-    effect::{Answered, EffectKind, Family, family},
+    completion::{CompletionRequest, ModelRef},
+    effect::{Answered, EffectKind, Family, ToolCallRequest},
     error::{ErrorKind, ErrorReport},
     message::{
         self, AssistantContent, Message, ToolCall, ToolFunction, ToolName, ToolResultContent,
@@ -1241,7 +1241,7 @@ pub(crate) async fn settle_model_turn<M>(
             replaced = Some(replacement.choice);
         }
         OutcomeAction::Replace(Ok(other)) => {
-            return Err(PromptError::Report(family::Completion::mismatch(&other)));
+            return Err(PromptError::Report(CompletionRequest::mismatch(&other)));
         }
         OutcomeAction::Replace(Err(report)) => {
             if report.kind == ErrorKind::Cancelled {
@@ -1551,7 +1551,7 @@ pub(crate) async fn run_single_tool(
         OutcomeAction::Proceed => outcome,
         OutcomeAction::Replace(replaced) => replaced,
     };
-    let result = match outcome.and_then(family::Tool::unwrap) {
+    let result = match outcome.and_then(ToolCallRequest::unwrap) {
         Ok(result) => result,
         // A hook that observed the result stopped the run, no handler could
         // serve the call, or a replayer refused it as a divergence: the run ends

@@ -1061,7 +1061,7 @@ async fn a_custom_effect_that_does_not_serialize_never_reaches_a_handler() {
     handlers.register("echo", echo).expect("a fresh key");
     let recorder = EffectLogRecorder::new();
     handlers.record_to(recorder.clone());
-    let key: rig_core::effect::Key<rig_core::effect::family::Custom<Unserializable>> =
+    let key: rig_core::effect::Key<Unserializable> =
         rig_core::effect::Key::new_unchecked(HandlerKey::from("echo"));
     let handle = handlers.bind(&key).expect("bound by family");
     let report = within(handle.dispatch(Unserializable))

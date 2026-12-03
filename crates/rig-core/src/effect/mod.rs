@@ -200,18 +200,24 @@ impl fmt::Display for EffectFamily {
     }
 }
 
-/// Sealed mapping between typed requests and answers and the wire's
-/// [`EffectKind`] and [`Answered`]. Hosts extend the protocol through
-/// [`CustomEffect`] and [`family::Custom`], not new family implementations.
-pub trait Family: sealed::Sealed + Clone + Copy + Send + Sync + 'static {
-    /// The family this marker names.
+/// Sealed mapping between a typed request and its answer and the wire's
+/// [`EffectKind`] and [`Answered`]. The request type is the family: the
+/// built-in ones are [`CompletionRequest`], [`ToolCallRequest`],
+/// [`EmbedInputs`], [`RerankRequest`], and [`RetrieveQuery`], and every
+/// [`CustomEffect`] is its own. Hosts extend the protocol through
+/// [`CustomEffect`], not new family implementations.
+///
+/// ```
+/// use rig_core::{completion::CompletionRequest, effect::{EffectFamily, Family}};
+/// assert_eq!(CompletionRequest::FAMILY, EffectFamily::Completion);
+/// ```
+pub trait Family: sealed::Sealed + WasmCompatSend + 'static {
+    /// The family this request belongs to.
     const FAMILY: EffectFamily;
     /// The custom kind label for a [`CustomEffect`], or `None` for the
     /// built-in families.
     const CUSTOM_KIND: Option<&'static str> = None;
-    /// What a typed dispatch of this family takes.
-    type Request: WasmCompatSend + 'static;
-    /// What it resolves to.
+    /// What a typed dispatch of this request resolves to.
     type Answer: WasmCompatSend + 'static;
     /// Whether a handler advertising `descriptor` serves this family (and,
     /// for a [`CustomEffect`], its kind label).
@@ -227,7 +233,7 @@ pub trait Family: sealed::Sealed + Clone + Copy + Send + Sync + 'static {
     /// none (a [`CustomEffect`] whose `Serialize` fails). The in-tree
     /// families always have one; a typed dispatch of a request without one
     /// is pre-failed and never reaches a handler or a log.
-    fn wrap(request: Self::Request) -> Result<EffectKind, ErrorReport>;
+    fn wrap(request: Self) -> Result<EffectKind, ErrorReport>;
     /// The typed answer, or the report for an outcome of another family.
     fn unwrap(outcome: Answered) -> Result<Self::Answer, ErrorReport>;
     /// The report [`Family::unwrap`] gives for an outcome of another family.
@@ -302,143 +308,86 @@ pub fn retrieve_key(label: &str) -> HandlerKey {
     HandlerKey::from(format!("retrieve:{label}"))
 }
 
-/// Type-level markers for built-in and host-defined effect families.
-///
-/// ```
-/// use rig_core::effect::{family, Family, EffectFamily};
-/// assert_eq!(family::Completion::FAMILY, EffectFamily::Completion);
-/// ```
-pub mod family {
-    use std::marker::PhantomData;
+macro_rules! built_in_family {
+    ($($request:ty => $family:ident, $answer:ty, $wrap:expr, $pat:pat => $ok:expr;)+) => {$(
+        impl sealed::Sealed for $request {}
 
-    use super::{
-        Answered, CustomEffect, EffectFamily, EffectKind, EmbedInputs, EmbedOutputs, Family,
-        RetrieveQuery, RetrievedDocuments, ToolCallRequest, sealed::Sealed,
-    };
-    use crate::{
-        completion::{CompletionRequest, CompletionResponse},
-        error::{ErrorKind, ErrorReport},
-        operation::RerankRequest,
-        rerank::RerankResponse,
-        tool::ToolResult,
-    };
+        impl Family for $request {
+            const FAMILY: EffectFamily = EffectFamily::$family;
+            type Answer = $answer;
 
-    macro_rules! marker {
-        ($($(#[$doc:meta])* $name:ident => $family:ident, $request:ty, $answer:ty, $wrap:expr, $unwrap:expr;)+) => {$(
-            $(#[$doc])*
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-            pub struct $name;
+            fn wrap(request: Self) -> Result<EffectKind, ErrorReport> {
+                let wrap: fn(Self) -> EffectKind = $wrap;
+                Ok(wrap(request))
+            }
 
-            impl Sealed for $name {}
-
-            impl Family for $name {
-                const FAMILY: EffectFamily = EffectFamily::$family;
-                type Request = $request;
-                type Answer = $answer;
-
-                fn wrap(request: Self::Request) -> Result<EffectKind, ErrorReport> {
-                    let wrap: fn(Self::Request) -> EffectKind = $wrap;
-                    Ok(wrap(request))
-                }
-
-                fn unwrap(outcome: Answered) -> Result<Self::Answer, ErrorReport> {
-                    let unwrap: fn(Answered) -> Result<Self::Answer, ErrorReport> = $unwrap;
-                    unwrap(outcome)
+            fn unwrap(outcome: Answered) -> Result<Self::Answer, ErrorReport> {
+                match outcome {
+                    $pat => Ok($ok),
+                    other => Err(Self::mismatch(&other)),
                 }
             }
-        )+};
-    }
-
-    marker! {
-        /// The completion family: a unary completion (a streaming dispatch is
-        /// `ModelHandle::stream`, not a typed request).
-        Completion => Completion, CompletionRequest, CompletionResponse,
-            |request| EffectKind::Completion { request: std::sync::Arc::new(request), stream: false },
-            |outcome| match outcome {
-                Answered::Completion(response) => Ok(std::sync::Arc::unwrap_or_clone(response)),
-                other => Err(Completion::mismatch(&other)),
-            };
-        /// The tool family.
-        Tool => Tool, ToolCallRequest, ToolResult,
-            |request| EffectKind::ToolCall { name: request.name, args: request.args },
-            |outcome| match outcome {
-                Answered::ToolResult { result } => Ok(result),
-                other => Err(Tool::mismatch(&other)),
-            };
-        /// The embedding family.
-        Embed => Embed, EmbedInputs, EmbedOutputs,
-            |inputs| EffectKind::Embed { inputs },
-            |outcome| match outcome {
-                Answered::Embeddings(outputs) => Ok(outputs),
-                other => Err(Embed::mismatch(&other)),
-            };
-        /// The reranking family.
-        Rerank => Rerank, RerankRequest, RerankResponse,
-            |request| EffectKind::Rerank { request },
-            |outcome| match outcome {
-                Answered::Reranked(response) => Ok(response),
-                other => Err(Rerank::mismatch(&other)),
-            };
-        /// The retrieval family.
-        Retrieve => Retrieve, RetrieveQuery, RetrievedDocuments,
-            |query| EffectKind::Retrieve { query },
-            |outcome| match outcome {
-                Answered::Documents(documents) => Ok(documents),
-                other => Err(Retrieve::mismatch(&other)),
-            };
-    }
-
-    /// The family of one host-defined effect `E`: dispatches
-    /// [`EffectKind::Custom`] under `E::KIND` and answers `E::Answer`.
-    pub struct Custom<E: CustomEffect>(PhantomData<fn() -> E>);
-
-    // Written by hand: a derive would demand `E: Clone`, and the marker
-    // must be `Copy` for every `E`.
-    impl<E: CustomEffect> Clone for Custom<E> {
-        fn clone(&self) -> Self {
-            *self
         }
+    )+};
+}
+
+built_in_family! {
+    CompletionRequest => Completion, CompletionResponse,
+        |request| EffectKind::Completion { request: Arc::new(request), stream: false },
+        Answered::Completion(response) => Arc::unwrap_or_clone(response);
+    ToolCallRequest => Tool, ToolResult,
+        |request| EffectKind::ToolCall { name: request.name, args: request.args },
+        Answered::ToolResult { result } => result;
+    EmbedInputs => Embed, EmbedOutputs,
+        |inputs| EffectKind::Embed { inputs },
+        Answered::Embeddings(outputs) => outputs;
+    RerankRequest => Rerank, RerankResponse,
+        |request| EffectKind::Rerank { request },
+        Answered::Reranked(response) => response;
+    RetrieveQuery => Retrieve, RetrievedDocuments,
+        |query| EffectKind::Retrieve { query },
+        Answered::Documents(documents) => documents;
+}
+
+// Every host-defined effect is its own family: dispatched as
+// `EffectKind::Custom` under `E::KIND`, answered with `E::Answer`.
+impl<E: CustomEffect> sealed::Sealed for E {}
+
+impl<E: CustomEffect> Family for E {
+    const FAMILY: EffectFamily = EffectFamily::Custom;
+    const CUSTOM_KIND: Option<&'static str> = Some(<E as CustomEffect>::KIND);
+    type Answer = <E as CustomEffect>::Answer;
+
+    fn wrap(request: E) -> Result<EffectKind, ErrorReport> {
+        // Reject unencodable requests before dispatch so no handler or log
+        // receives an effect without a wire representation.
+        serde_json::to_value(&request)
+            .map(|payload| EffectKind::Custom {
+                kind: Arc::from(E::KIND),
+                payload,
+            })
+            .map_err(|error| {
+                ErrorReport::new(
+                    crate::error::ErrorKind::Request,
+                    format!("the `{}` effect did not serialize: {error}", E::KIND),
+                )
+            })
     }
-    impl<E: CustomEffect> Copy for Custom<E> {}
 
-    impl<E: CustomEffect> Sealed for Custom<E> {}
-
-    impl<E: CustomEffect> Family for Custom<E> {
-        const FAMILY: EffectFamily = EffectFamily::Custom;
-        const CUSTOM_KIND: Option<&'static str> = Some(E::KIND);
-        type Request = E;
-        type Answer = E::Answer;
-
-        fn wrap(request: E) -> Result<EffectKind, ErrorReport> {
-            // Reject unencodable requests before dispatch so no handler or log
-            // receives an effect without a wire representation.
-            serde_json::to_value(&request)
-                .map(|payload| EffectKind::Custom {
-                    kind: std::sync::Arc::from(E::KIND),
-                    payload,
-                })
-                .map_err(|error| {
+    fn unwrap(outcome: Answered) -> Result<Self::Answer, ErrorReport> {
+        match outcome {
+            Answered::Custom { payload: value } => {
+                crate::json_utils::from_value(&value).map_err(|error| {
                     ErrorReport::new(
-                        ErrorKind::Request,
-                        format!("the `{}` effect did not serialize: {error}", E::KIND),
+                        crate::error::ErrorKind::Internal,
+                        format!(
+                            "the answer to the `{}` effect did not deserialize: {error}",
+                            E::KIND
+                        ),
                     )
                 })
-        }
-
-        fn unwrap(outcome: Answered) -> Result<E::Answer, ErrorReport> {
-            match outcome {
-                Answered::Custom { payload: value } => crate::json_utils::from_value(&value)
-                    .map_err(|error| {
-                        ErrorReport::new(
-                            ErrorKind::Internal,
-                            format!(
-                                "the answer to the `{}` effect did not deserialize: {error}",
-                                E::KIND
-                            ),
-                        )
-                    }),
-                other => Err(Self::mismatch(&other)),
             }
+            other => Err(Self::mismatch(&other)),
         }
     }
 }
