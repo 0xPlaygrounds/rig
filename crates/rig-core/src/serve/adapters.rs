@@ -36,7 +36,7 @@ use crate::{
     providers::registry::ProviderId,
     tool::{Tool, ToolEmbedding, ToolExecutionError},
     vector_store::{VectorStoreError, VectorStoreIndex, request::DynamicSearchFilter},
-    wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync},
+    wasm_compat::{WasmCompatSend, WasmCompatSync},
     wire::Operation,
 };
 
@@ -542,32 +542,6 @@ where
         })
         .await
     }
-}
-
-/// Contextual tool callback accepting JSON arguments and returning canonical
-/// output or a tool execution error.
-pub trait ToolCallback:
-    for<'a> Fn(
-        &'a mut crate::tool::ToolContext,
-        serde_json::Value,
-    ) -> WasmBoxedFuture<
-        'a,
-        Result<crate::tool::ToolOutput, crate::tool::ToolExecutionError>,
-    > + WasmCompatSend
-    + WasmCompatSync
-{
-}
-
-impl<F> ToolCallback for F where
-    F: for<'a> Fn(
-            &'a mut crate::tool::ToolContext,
-            serde_json::Value,
-        ) -> WasmBoxedFuture<
-            'a,
-            Result<crate::tool::ToolOutput, crate::tool::ToolExecutionError>,
-        > + WasmCompatSend
-        + WasmCompatSync
-{
 }
 
 /// A [`VectorStoreIndex`] as a handler. The index's filter type is rebuilt

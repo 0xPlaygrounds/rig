@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     completion::{ToolAnnotations, ToolDefinition, message::ToolName},
-    serve::{ErasedHandler, adapters::ToolCallback},
+    serve::ErasedHandler,
     wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync},
 };
 
@@ -147,7 +147,22 @@ pub type LivenessFn = Arc<dyn Fn() -> bool>;
 #[derive(Clone)]
 pub struct DynamicTool {
     definition: ToolDefinition,
-    callback: Arc<dyn ToolCallback>,
+    #[cfg(not(target_family = "wasm"))]
+    callback: Arc<
+        dyn for<'a> Fn(
+                &'a mut ToolContext,
+                serde_json::Value,
+            ) -> WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>
+            + Send
+            + Sync,
+    >,
+    #[cfg(target_family = "wasm")]
+    callback: Arc<
+        dyn for<'a> Fn(
+            &'a mut ToolContext,
+            serde_json::Value,
+        ) -> WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>,
+    >,
     liveness: Option<LivenessFn>,
 }
 
@@ -183,7 +198,13 @@ impl DynamicTool {
         callback: F,
     ) -> Self
     where
-        F: ToolCallback + 'static,
+        F: for<'a> Fn(
+                &'a mut ToolContext,
+                serde_json::Value,
+            ) -> WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>
+            + WasmCompatSend
+            + WasmCompatSync
+            + 'static,
     {
         Self {
             definition: ToolDefinition::new(name, description, parameters),
