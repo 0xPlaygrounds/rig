@@ -140,8 +140,6 @@ async fn a_missing_key_answers_handler_unavailable_and_records_nothing() {
 fn a_typed_handle_takes_its_family_from_the_handlers_descriptor() {
     use rig_core::effect::family;
 
-    // A handler declares its family once, in its descriptor; a typed handle
-    // of any other family is refused at bind time.
     let handlers = Handlers::default();
     handlers.register("notes", Notes).expect("a fresh key");
     handlers.register("cut", Cut).expect("a fresh key");
