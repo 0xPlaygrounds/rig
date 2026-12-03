@@ -21,35 +21,27 @@ jobs:
     uses: ./.github/workflows/ci.yaml
 
   # A cache key ends in hashes of the toolchain and the manifests, so a change
-  # to either saves a new generation beside the old one and pushes the
-  # repository past its 10 GB, where eviction drops entries at random. Keeps
-  # the newest entry of each key prefix on main and deletes the rest.
+  # to either saves a new generation beside the old one; past the
+  # repository's 10 GB, GitHub evicts the least recently accessed entries,
+  # which can be current ones. Deletes the main entries this run's gate no
+  # longer uses. Only the upstream push to main saves caches, so only it prunes.
   prune-caches:
     name: Prune superseded caches
     needs: run-ci
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      contents: read
     steps:
+      - uses: actions/checkout@v5
       - env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-        run: |
-          entries=$(gh api --paginate \
-            "repos/$REPO/actions/caches?ref=refs/heads/main&sort=created_at&direction=desc&per_page=100" \
-            --jq '.actions_caches[] | "\(.id) \(.key)"')
-          declare -A newest
-          while read -r id key; do
-            [ -n "$id" ] || continue
-            prefix=${key%-*-*}
-            if [ -n "${newest[$prefix]:-}" ]; then
-              echo "deleting $key (superseded by ${newest[$prefix]})"
-              gh api -X DELETE "repos/$REPO/actions/caches/$id"
-            else
-              newest[$prefix]=$key
-            fi
-          done <<< "$entries"
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GATE_RESULT: ${{ needs.run-ci.result }}
+        run: bash .github/scripts/prune-caches.sh
 
   release-plz:
     name: Release-plz
