@@ -2182,7 +2182,7 @@ impl Replay {
             .handlers
             .iter()
             .map(|handler| &handler.key)
-            .filter(|key| key.parts().owner.as_deref() == Some("host"))
+            .filter(|key| key.owner() == Some("host"))
             .filter(|key| {
                 program.nesting.is_none()
                     || (key.as_str() != RELAY_KEY && key.as_str() != NEVER_KEY)
@@ -2234,9 +2234,8 @@ impl Replay {
 
     pub fn log_owner(&self) -> String {
         self.model_key
-            .parts()
-            .owner
-            .map(|owner| owner.to_string())
+            .owner()
+            .map(str::to_owned)
             .expect("the model key names its owner")
     }
 
@@ -2261,13 +2260,8 @@ impl Replay {
         let mut server = ToolServer::new().owner(self.log_owner());
         let mut retrievable = rig_agent::tool::ToolSet::default();
         for key in self.tool_keys() {
-            let parts = key.parts();
-            assert_eq!(
-                parts.kind.as_deref(),
-                Some("tool"),
-                "a tool key names its tool"
-            );
-            let name = parts.label.as_ref();
+            assert_eq!(key.kind(), Some("tool"), "a tool key names its tool");
+            let name = key.label();
             let tool = match program.nesting {
                 Some(nesting) if key.as_str() == NESTING_TOOL_KEY => {
                     RegisteredTool::from_handler(Lookup {
@@ -3083,13 +3077,12 @@ async fn hand_drive(program: &Program, resume: Resume) {
     // The default model's label, as the engine names it to the selection
     // hook: the key's label.
     let default_label = {
-        let parts = replay.model_key.parts();
         assert_eq!(
-            parts.kind.as_deref(),
+            replay.model_key.kind(),
             Some("model"),
             "the model key names its label"
         );
-        parts.label.to_string()
+        replay.model_key.label().to_owned()
     };
     let prompt = program.prompt;
     let history = program.history.map(|history| history());

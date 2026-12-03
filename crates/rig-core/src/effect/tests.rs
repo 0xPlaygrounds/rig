@@ -44,8 +44,7 @@ fn handler_key_is_a_transparent_string() {
 
 #[test]
 fn a_key_is_read_by_its_grammar_and_written_back() {
-    use super::KeyParts;
-    for (key, owner, kind, label, generation) in [
+    for (raw, owner, kind, label, generation) in [
         (
             "golden/tool:add#2",
             Some("golden"),
@@ -73,23 +72,54 @@ fn a_key_is_read_by_its_grammar_and_written_back() {
         ("retrieve", None, None, "retrieve", None),
         ("not-a-model", None, None, "not-a-model", None),
     ] {
-        let parts = HandlerKey::from(key).parts();
-        assert_eq!(parts.owner.as_deref(), owner, "{key}: owner");
-        assert_eq!(parts.kind.as_deref(), kind, "{key}: kind");
-        assert_eq!(parts.label.as_ref(), label, "{key}: label");
-        assert_eq!(parts.generation, generation, "{key}: generation");
-        assert_eq!(
-            HandlerKey::from(parts.to_string()),
-            HandlerKey::from(key),
-            "{key}: round trip"
-        );
-        assert_eq!(parts.to_string(), key);
-        assert_eq!(KeyParts::parse(key), parts);
+        let key = HandlerKey::from(raw);
+        assert_eq!(key.owner(), owner, "{raw}: owner");
+        assert_eq!(key.kind(), kind, "{raw}: kind");
+        assert_eq!(key.label(), label, "{raw}: label");
+        assert_eq!(key.generation(), generation, "{raw}: generation");
+        assert_eq!(key.as_str(), raw, "{raw}: the key is its text");
     }
     // A generation is digits after the last `#`; anything else is label.
-    let odd = HandlerKey::from("host/tool:a#b").parts();
-    assert_eq!(odd.label.as_ref(), "a#b");
-    assert_eq!(odd.generation, None);
+    let odd = HandlerKey::from("host/tool:a#b");
+    assert_eq!(odd.label(), "a#b");
+    assert_eq!(odd.generation(), None);
+}
+
+#[test]
+fn a_key_reads_its_parts_from_its_text() {
+    // A key with separators inside what an author meant as one part reads
+    // by the grammar: the accessors answer for the text, the only form a
+    // key has once built, serialized or logged.
+    let key = HandlerKey::from("a/b/c:d:e#1");
+    assert_eq!(key.owner(), Some("a"));
+    assert_eq!(key.kind(), Some("b/c"));
+    assert_eq!(key.label(), "d:e");
+    assert_eq!(key.generation(), Some(1));
+    let reread: HandlerKey = serde_json::from_value(serde_json::to_value(&key).unwrap()).unwrap();
+    assert_eq!(
+        (
+            reread.owner(),
+            reread.kind(),
+            reread.label(),
+            reread.generation()
+        ),
+        (key.owner(), key.kind(), key.label(), key.generation())
+    );
+    // A separator splits only between nonempty sides.
+    let edge = HandlerKey::from("tool:#1");
+    assert_eq!(
+        (edge.kind(), edge.label(), edge.generation()),
+        (None, "tool:", Some(1))
+    );
+    // Empty parts around a separator are not parts.
+    for raw in ["/x", "x/", ":x", "x:"] {
+        let key = HandlerKey::from(raw);
+        assert_eq!(
+            (key.owner(), key.kind(), key.label()),
+            (None, None, raw),
+            "{raw}"
+        );
+    }
 }
 
 #[test]
@@ -97,18 +127,12 @@ fn noncanonical_numeric_generations_preserve_the_key() {
     for suffix in ["00", "01", "0009", "18446744073709551616", "+1", "-1"] {
         let raw = format!("host/tool:a#{suffix}");
         let key = HandlerKey::from(raw.as_str());
-        let parts = key.parts();
-        assert_eq!(
-            parts.to_string(),
-            raw,
-            "a literal suffix must survive parsing"
-        );
-        assert_eq!(parts.generation, None);
-        assert_eq!(parts.label.as_ref(), format!("a#{suffix}"));
+        assert_eq!(key.as_str(), raw, "a literal suffix must survive parsing");
+        assert_eq!(key.generation(), None);
+        assert_eq!(key.label(), format!("a#{suffix}"));
     }
     let maximum = HandlerKey::from("tool:a#18446744073709551615");
-    assert_eq!(maximum.parts().generation, Some(u64::MAX));
-    assert_eq!(maximum.parts().to_string(), maximum.as_str());
+    assert_eq!(maximum.generation(), Some(u64::MAX));
 }
 
 #[test]

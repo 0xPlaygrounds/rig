@@ -536,9 +536,8 @@ fn describe_required(
     };
     match family {
         EffectFamily::Tool => {
-            let parts = key.parts();
-            let name = match parts.kind.as_deref() {
-                Some("tool") => parts.label.as_ref(),
+            let name = match key.kind() {
+                Some("tool") => key.label(),
                 _ => return Err(gap("the key does not name a tool")),
             };
             let advertised = advertised_tool(name, log)
