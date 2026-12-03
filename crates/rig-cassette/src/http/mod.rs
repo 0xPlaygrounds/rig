@@ -1429,7 +1429,9 @@ impl ReplayInteraction {
                     header.name
                 )
             })?;
-            headers.append(name, value);
+            headers
+                .try_append(name, value)
+                .map_err(|error| format!("too many response headers: {error}"))?;
         }
         let body = then.body.unwrap_or_default();
         let body = if then.body_encoding == BodyEncoding::Base64 {
