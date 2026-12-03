@@ -443,16 +443,20 @@ impl HttpClientExt for Tee {
         self.inner.send_multipart(req)
     }
 
-    async fn send_streaming(
+    fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         let tap = Tap::begin(&self.recorded, &req);
-        let sent = self.inner.send_streaming(req).await;
-        tap.sent(&sent);
-        sent.map(|response| {
-            response.map(|body| Box::pin(body.inspect(move |chunk| tap.chunk(chunk))) as _)
-        })
+        let sent = self.inner.send_streaming(req);
+        async move {
+            let sent = sent.await;
+            tap.sent(&sent);
+            sent.map(|response| {
+                response.map(|body| Box::pin(body.inspect(move |chunk| tap.chunk(chunk))) as _)
+            })
+        }
     }
 }
 

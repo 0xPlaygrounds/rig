@@ -294,3 +294,21 @@ fn a_middleware_error_keeps_the_class_of_what_it_passed_on() {
         assert!(error.to_string().contains("refreshing the key"), "{error}");
     }
 }
+
+/// `send_streaming` prepares the reqwest request synchronously on call,
+/// releasing unused `http::request::Parts` extensions before the future is polled.
+#[test]
+fn streaming_releases_request_extensions_at_construction() {
+    let marker = Arc::new(());
+    let mut req = Request::builder()
+        .uri("https://example.test/")
+        .body(Bytes::new())
+        .expect("a valid GET request");
+    req.extensions_mut().insert(Arc::clone(&marker));
+    assert_eq!(Arc::strong_count(&marker), 2);
+
+    let client = ReqwestClient::default();
+    let fut = client.send_streaming(req);
+    assert_eq!(Arc::strong_count(&marker), 1);
+    drop(fut);
+}

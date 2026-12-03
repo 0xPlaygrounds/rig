@@ -278,15 +278,14 @@ impl HttpClientExt for Observing {
         self.inner.send_multipart(request)
     }
 
-    async fn send_streaming(
+    fn send_streaming(
         &self,
         request: Request<Bytes>,
-    ) -> HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
-        self.clone()
-            .observe(request, |inner, request| async move {
-                inner.send_streaming(request).await
-            })
-            .await
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
+        self.clone().observe(request, |inner, request| async move {
+            inner.send_streaming(request).await
+        })
     }
 }
 

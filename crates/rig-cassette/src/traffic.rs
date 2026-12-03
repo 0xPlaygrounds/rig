@@ -534,21 +534,25 @@ impl HttpClientExt for Recorded {
         unary(opening, self.inner.send_multipart(req))
     }
 
-    async fn send_streaming(
+    fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         let req = uncompressed(req);
         let opening = Opening::of(&self.sink, &req, RequestBody::Bytes(req.body().clone()));
-        let mut recording = opening.begin();
-        match self.inner.send_streaming(req).await {
-            Ok(response) => {
-                recording.response(&response, true);
-                Ok(response.map(|body| Box::pin(Tapped { body, recording }) as _))
-            }
-            Err(error) => {
-                recording.failed(&error);
-                Err(error)
+        let sent = self.inner.send_streaming(req);
+        async move {
+            let mut recording = opening.begin();
+            match sent.await {
+                Ok(response) => {
+                    recording.response(&response, true);
+                    Ok(response.map(|body| Box::pin(Tapped { body, recording }) as _))
+                }
+                Err(error) => {
+                    recording.failed(&error);
+                    Err(error)
+                }
             }
         }
     }

@@ -534,15 +534,15 @@ impl HttpClientExt for Rotating {
         self.inner.send_multipart(request)
     }
 
-    async fn send_streaming(
+    fn send_streaming(
         &self,
         request: Request<Bytes>,
-    ) -> HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
+    ) -> impl Future<Output = HttpResult<Response<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         self.clone()
             .send_keyed(request, |inner, request| async move {
                 inner.send_streaming(request).await
             })
-            .await
     }
 }
 

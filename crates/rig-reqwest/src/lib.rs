@@ -598,18 +598,13 @@ macro_rules! http_client_ext {
                 send_with(self, parts, payload, into_response)
             }
 
-            async fn send_streaming(
+            fn send_streaming(
                 &self,
                 req: Request<Bytes>,
-            ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes>>>> {
+            ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes>>>>>
+            + WasmCompatSend {
                 let (parts, body) = req.into_parts();
-                send_with(
-                    self,
-                    parts,
-                    Ok(Payload::Bytes(body)),
-                    into_streaming_response,
-                )
-                .await
+                send_with(self, parts, Ok(Payload::Bytes(body)), into_streaming_response)
             }
         }
     };

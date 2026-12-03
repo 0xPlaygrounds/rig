@@ -246,16 +246,19 @@ impl HttpClientExt for DynHttpClient {
         }
     }
 
-    async fn send_streaming(
+    fn send_streaming(
         &self,
         req: Request<Bytes>,
-    ) -> Result<Response<WasmBoxedStream<'static, Result<Bytes>>>> {
+    ) -> impl Future<Output = Result<Response<WasmBoxedStream<'static, Result<Bytes>>>>> + WasmCompatSend
+    {
         let (mut parts, body) = req.into_parts();
-        let body = self.apply_request_middleware(&mut parts, body).await?;
-        self.observe(parts, body, |request| {
-            self.inner.send_streaming_boxed(request)
-        })
-        .await
+        async move {
+            let body = self.apply_request_middleware(&mut parts, body).await?;
+            self.observe(parts, body, |request| {
+                self.inner.send_streaming_boxed(request)
+            })
+            .await
+        }
     }
 }
 

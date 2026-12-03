@@ -349,23 +349,22 @@ impl HttpClientExt for Raw {
         unary(rig_reqwest::multipart_form(form).map(|form| request.multipart(form)))
     }
 
-    async fn send_streaming(
+    fn send_streaming(
         &self,
         req: http_client::Request<Bytes>,
-    ) -> HttpResult<HttpResponse<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
+    ) -> impl Future<Output = HttpResult<HttpResponse<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
         let (parts, body) = req.into_parts();
-        let mut response = self
-            .request(parts)
-            .body(body)
-            .send()
-            .await
-            .map_err(rig_reqwest::from_reqwest)?;
-        let head = head(&mut response);
-        let stream = response
-            .bytes_stream()
-            .map(|chunk| chunk.map_err(rig_reqwest::from_reqwest));
-        head.body(Box::pin(stream) as _)
-            .map_err(http_client::Error::Protocol)
+        let request = self.request(parts).body(body);
+        async move {
+            let mut response = request.send().await.map_err(rig_reqwest::from_reqwest)?;
+            let head = head(&mut response);
+            let stream = response
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(rig_reqwest::from_reqwest));
+            head.body(Box::pin(stream) as _)
+                .map_err(http_client::Error::Protocol)
+        }
     }
 }
 
@@ -429,20 +428,24 @@ impl HttpClientExt for ProviderErrors {
         checked(self.0.send_multipart(req))
     }
 
-    async fn send_streaming(
+    fn send_streaming(
         &self,
         req: http_client::Request<Bytes>,
-    ) -> HttpResult<HttpResponse<WasmBoxedStream<'static, HttpResult<Bytes>>>> {
-        let response = self.0.send_streaming(req).await?;
-        if response.status().is_success() {
-            return Ok(response);
+    ) -> impl Future<Output = HttpResult<HttpResponse<WasmBoxedStream<'static, HttpResult<Bytes>>>>>
+    + WasmCompatSend {
+        let sent = self.0.send_streaming(req);
+        async move {
+            let response = sent.await?;
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            let (parts, mut body) = response.into_parts();
+            let error =
+                rig_reqwest::non_success_body_error(parts.status, parts.headers, &mut body).await;
+            // The recorder keeps a reply only when it was read to its end.
+            while let Some(Ok(_)) = body.next().await {}
+            Err(error)
         }
-        let (parts, mut body) = response.into_parts();
-        let error =
-            rig_reqwest::non_success_body_error(parts.status, parts.headers, &mut body).await;
-        // The recorder keeps a reply only when it was read to its end.
-        while let Some(Ok(_)) = body.next().await {}
-        Err(error)
     }
 }
 
