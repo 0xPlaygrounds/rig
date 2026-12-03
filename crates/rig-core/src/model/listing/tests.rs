@@ -110,10 +110,10 @@ fn test_model_serde() {
 fn test_model_list_serde() {
     let list = ModelList::new(vec![ModelInfo::from_id("gpt-4")]);
 
-    let json = serde_json::to_string(&list).unwrap();
-    assert_eq!(json, r#"{"data":[{"id":"gpt-4"}]}"#);
+    let value = serde_json::to_value(&list).expect("serialize cursor-free list");
+    assert_eq!(value, serde_json::json!({"data": [{"id": "gpt-4"}]}));
 
-    let deserialized: ModelList = serde_json::from_str(&json).unwrap();
+    let deserialized: ModelList = serde_json::from_value(value).expect("deserialize");
     assert_eq!(deserialized.len(), 1);
     assert_eq!(deserialized.next, None);
 
@@ -121,9 +121,12 @@ fn test_model_list_serde() {
         data: vec![ModelInfo::from_id("gpt-4")],
         next: Some("c2".into()),
     };
-    let paged_json = serde_json::to_string(&paged).unwrap();
-    assert!(paged_json.contains(r#""next":"c2""#));
-    let restored: ModelList = serde_json::from_str(&paged_json).unwrap();
+    let paged_value = serde_json::to_value(&paged).expect("serialize paged list");
+    assert_eq!(
+        paged_value,
+        serde_json::json!({"data": [{"id": "gpt-4"}], "next": "c2"})
+    );
+    let restored: ModelList = serde_json::from_value(paged_value).expect("deserialize");
     assert_eq!(restored.next.as_deref(), Some("c2"));
     assert_eq!(restored.len(), 1);
 }
