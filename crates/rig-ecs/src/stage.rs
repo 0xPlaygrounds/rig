@@ -57,8 +57,7 @@ use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
 use bevy_time::{Real, Time, Virtual};
 use rig_core::completion::CompletionResponse;
 use rig_core::effect::{
-    self, Decider, Disposition, EffectId, EffectKind, EffectRecord, Family, FamilyDescriptor,
-    HandlerKey, tool_key,
+    self, Decider, Disposition, EffectId, EffectKind, EffectRecord, Family, HandlerKey, tool_key,
 };
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::serve::{DispatchContext, Recorder, Reply, cancelled};
@@ -1451,22 +1450,20 @@ fn start(
     }
 }
 
-/// The refusal of a custom effect whose kind differs from the one its
-/// handler advertises, before the handler runs.
+/// The refusal of a custom effect of a kind its handler is not
+/// [sent](rig_core::serve::ErasedHandler::serves_custom), before the
+/// handler runs. It reads what the handler advertised when it was erased,
+/// never its descriptor.
 fn other_custom_kind(handler: &Handler, kind: &EffectKind) -> Option<ErrorReport> {
     let EffectKind::Custom { kind: wanted, .. } = kind else {
         return None;
     };
-    let descriptor = handler.0.descriptor();
-    let FamilyDescriptor::Custom { kind: served } = &descriptor.family else {
-        return None;
-    };
-    (**wanted != **served).then(|| {
+    (!handler.0.serves_custom(wanted)).then(|| {
         ErrorReport::new(
             ErrorKind::HandlerUnavailable,
             format!(
-                "handler `{}` serves the custom kind `{served}`, not `{wanted}`",
-                descriptor.key
+                "handler `{}` does not serve the custom kind `{wanted}`",
+                handler.0.key()
             ),
         )
         .with_retryable(false)

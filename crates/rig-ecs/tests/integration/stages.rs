@@ -1176,61 +1176,104 @@ fn every_way_an_effect_ends_is_recorded() {
     );
 }
 
-/// Advertises the custom kind `test:note`, answers any effect, and counts
-/// its calls.
-struct Notes(Arc<std::sync::atomic::AtomicUsize>);
+/// Advertises its family, answers any effect, and counts its calls. Its
+/// descriptor panics on a second read.
+struct Notes {
+    family: FamilyDescriptor,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Notes {
+    fn advertising(family: FamilyDescriptor, calls: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            family,
+            calls: calls.clone(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
 
 impl Serve for Notes {
     type Family = Dynamic;
 
     fn descriptor(&self) -> HandlerDescriptor {
+        let reads = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reads, 0, "the descriptor is read once");
         HandlerDescriptor {
             key: HandlerKey::from("notes"),
-            family: FamilyDescriptor::Custom {
-                kind: "test:note".into(),
-            },
+            family: self.family.clone(),
             layers: Vec::new(),
         }
     }
 
     async fn serve(&self, _: EffectKind, _: Dispatch) -> Reply {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Reply::Outcome(Ok(rig_core::effect::Answered::Custom {
             payload: serde_json::Value::Null,
         }))
     }
 }
 
-#[test]
-fn an_effect_of_another_custom_kind_than_its_handler_is_refused_and_recorded() {
+/// Settles a custom effect of `kind` sent to `handler`: the error kind of
+/// its outcome and of each record, `None` for an answer.
+fn settle_custom(
+    kind: &str,
+    handler: Notes,
+) -> (Option<Option<ErrorKind>>, Vec<Option<ErrorKind>>) {
     let mut app = app();
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let request = EffectRequest {
         kind: EffectKind::Custom {
-            kind: Arc::from("test:other"),
+            kind: Arc::from(kind),
             payload: serde_json::Value::Null,
         },
-        handler: Some(Handler(ErasedHandler::new(Notes(calls.clone())))),
+        handler: Some(Handler(ErasedHandler::new(handler))),
     };
     let effect = app.world_mut().spawn(request).id();
     assert!(run_until(&mut app, |world| world
         .get::<Settled>(effect)
         .is_some()));
-    let outcome = app.world().get::<Outcome>(effect).map(|outcome| &outcome.0);
-    assert!(
-        matches!(outcome, Some(Err(report)) if report.kind == ErrorKind::HandlerUnavailable),
-        "{outcome:?}"
+    let error = app
+        .world()
+        .get::<Outcome>(effect)
+        .map(|outcome| outcome.0.as_ref().err().map(|report| report.kind));
+    let records = records(&app)
+        .iter()
+        .map(|record| record.outcome.as_ref().err().map(|report| report.kind))
+        .collect();
+    (error, records)
+}
+
+#[test]
+fn an_effect_of_another_custom_kind_than_its_handler_is_refused_and_recorded() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let note = || FamilyDescriptor::Custom {
+        kind: "test:note".into(),
+    };
+    let refused = (
+        Some(Some(ErrorKind::HandlerUnavailable)),
+        vec![Some(ErrorKind::HandlerUnavailable)],
     );
-    let records = records(&app);
-    assert!(
-        matches!(
-            records.as_slice(),
-            [record] if record.outcome.as_ref().err().map(|report| report.kind)
-                == Some(ErrorKind::HandlerUnavailable)
+    assert_eq!(
+        settle_custom("test:other", Notes::advertising(note(), &calls)),
+        refused,
+        "another custom kind"
+    );
+    assert_eq!(
+        settle_custom(
+            "test:note",
+            Notes::advertising(FamilyDescriptor::Retrieve {}, &calls)
         ),
-        "{records:?}"
+        refused,
+        "no custom kind"
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        settle_custom("test:note", Notes::advertising(note(), &calls)),
+        (Some(None), vec![None]),
+        "its own kind, its descriptor read once"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// Answers at once; changes nothing, so its calls run side by side.
