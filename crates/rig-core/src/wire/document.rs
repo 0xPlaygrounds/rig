@@ -64,9 +64,8 @@ pub(crate) fn slot<'a, T: Default>(
     slot
 }
 
-/// The document of a decoder that records `raw` itself, which
-/// only an operation with [`Free`] events can: it records
-/// nothing.
+/// The document of a decoder of an operation with [`Free`] events: it
+/// rebuilds nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Unreassembled;
 
@@ -81,9 +80,9 @@ impl<Event> Reassemble<Event> for Unreassembled {
 /// The operations a document serves: a decoder's
 /// [`Document`](super::Decoder::Document) must serve its operation.
 ///
-/// [`Unreassembled`] serves only an operation whose decoders record `raw`
-/// themselves ([`Free`] events), so a completion decoder cannot name it and
-/// must name a document that rebuilds the reply:
+/// [`Unreassembled`] serves only an operation with [`Free`] events, so a
+/// completion decoder cannot name it and must name a document that rebuilds
+/// the reply:
 ///
 /// ```compile_fail,E0271
 /// use rig_core::operation::Completion;

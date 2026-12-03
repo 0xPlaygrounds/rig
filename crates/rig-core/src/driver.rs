@@ -793,7 +793,7 @@ where
 }
 
 /// Feed frames already in hand through `reassembler` and `decoder` into
-/// `reply`, as [`read`] does: the reply ends at the provider's end, or the
+/// `reply`, as [`Reading::poll`] does: the reply ends at the provider's end, or the
 /// decoder decides at EOF, and what the reassembler rebuilt is recorded.
 pub(crate) fn feed<Op, F, D>(
     decoder: &mut D,

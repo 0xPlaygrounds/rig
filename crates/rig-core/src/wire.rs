@@ -764,9 +764,9 @@ pub trait Decoder<Op: Operation, Frame = WireFrame> {
     /// What rebuilds a reply's provider document from its events when the
     /// transport reports no whole document, as for a stream. The driver
     /// hands it every known event before the decoder decodes it, and
-    /// records what it finishes with as `raw`. A decoder whose operation's
-    /// decoders record `raw` themselves names [`document::Unreassembled`];
-    /// a completion decoder cannot, because it does not
+    /// records what it finishes with as `raw`. A decoder of an operation
+    /// with [`Free`] events may name [`document::Unreassembled`], which
+    /// rebuilds nothing; a completion decoder cannot, because it does not
     /// [`Serve`](document::Serves) completions.
     type Document: document::Reassemble<Self::Event> + document::Serves<Op>;
 
