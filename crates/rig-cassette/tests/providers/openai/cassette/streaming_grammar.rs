@@ -1,6 +1,6 @@
 //! Canonical streaming-grammar coverage for the OpenAI Responses API,
 //! asserted through the *normalized* path: the aggregated
-//! `choice` from `CompletionStream::finish`, the terminal `CompletionResponse`
+//! `choice` from `Streamed::finish`, the terminal `CompletionResponse`
 //! record, usage, IDs, and finish reason — real recorded wire traffic, not
 //! synthetic chunks.
 //!
@@ -63,7 +63,9 @@ impl StreamRun {
     }
 }
 
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> StreamRun {
+async fn drain_stream(
+    mut stream: rig::streaming::Streamed<rig::operation::Completion>,
+) -> StreamRun {
     let mut run = StreamRun {
         text: String::new(),
         reasoning_blocks: Vec::new(),

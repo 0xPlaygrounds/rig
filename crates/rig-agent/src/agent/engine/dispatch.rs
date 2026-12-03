@@ -8,7 +8,7 @@ use super::*;
 use crate::handlers::Beside;
 use crate::run::response::CompletionCall;
 use crate::tool::ToolContext;
-use rig_core::{completion::CompletionRequest, streaming::CompletionStream};
+use rig_core::{completion::CompletionRequest, operation::Completion, streaming::Streamed};
 use rig_core::{completion::CompletionResponse, effect::EffectId, message::CallId};
 use std::marker::PhantomData;
 
@@ -249,13 +249,13 @@ impl CompletionScope<StreamingTurnSource> {
         &mut self,
         runner: &AgentRunner,
         model: &ModelHandle,
-    ) -> Result<CompletionStream, PromptError> {
+    ) -> Result<Streamed<Completion>, PromptError> {
         let (kind, id) = self.send()?;
         let events = runner
             .config
             .handlers
             .serve_stream(id, model.key().clone(), kind, None);
-        Ok(CompletionStream::relay(model.label().to_string(), events))
+        Ok(Streamed::relay(model.label().to_string(), events))
     }
 
     /// End `stream` and record its response or error here and, with the
@@ -263,7 +263,7 @@ impl CompletionScope<StreamingTurnSource> {
     /// can amend the choice the hooks see.
     pub(crate) async fn finish_stream(
         &mut self,
-        stream: CompletionStream,
+        stream: Streamed<Completion>,
         run: &mut AgentRun,
         span: &tracing::Span,
     ) -> Result<(&mut CompletionResponse, CompletionCall), PromptError> {

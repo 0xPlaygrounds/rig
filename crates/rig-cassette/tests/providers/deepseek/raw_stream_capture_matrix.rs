@@ -57,7 +57,7 @@ struct ReasoningStreamObservation {
 /// the terminal record, and cell 3 is about a third thing the stream carried
 /// — the reasoning deltas, and the completed block that supersedes them.
 async fn collect_reasoning_text_and_terminal(
-    mut stream: rig::streaming::CompletionStream,
+    mut stream: rig::streaming::Streamed<rig::operation::Completion>,
 ) -> ReasoningStreamObservation {
     let mut observation = ReasoningStreamObservation {
         reasoning: String::new(),

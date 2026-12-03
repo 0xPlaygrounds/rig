@@ -108,9 +108,6 @@ enum Taken<E> {
     Usage(crate::completion::Usage),
 }
 
-/// A streamed completion.
-pub type CompletionStream = Streamed<Completion>;
-
 impl<Op: Operation> Streamed<Op> {
     /// The reply `reading` writes into `shared`, under `span`.
     pub(crate) fn new(

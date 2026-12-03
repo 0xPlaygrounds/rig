@@ -121,7 +121,7 @@ impl RawStreamOutcome {
 }
 
 pub(super) async fn collect_raw_stream_outcome(
-    mut stream: rig::streaming::CompletionStream,
+    mut stream: rig::streaming::Streamed<rig::operation::Completion>,
 ) -> RawStreamOutcome {
     use futures::StreamExt as _;
     use rig::streaming::StreamEvent;

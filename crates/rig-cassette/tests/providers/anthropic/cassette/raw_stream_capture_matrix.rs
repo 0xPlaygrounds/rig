@@ -100,7 +100,9 @@ struct Streamed {
     terminal: CompletionResponse,
 }
 
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> Streamed {
+async fn drain_stream(
+    mut stream: rig::streaming::Streamed<rig::operation::Completion>,
+) -> Streamed {
     let mut items = Vec::new();
     while let Some(item) = stream.next().await {
         items.push(item.expect("stream item should succeed"));

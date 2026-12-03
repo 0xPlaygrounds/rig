@@ -71,7 +71,7 @@ async fn streaming_with_two_candidates_answers_from_the_first() -> Result<()> {
         "capability_edges/streaming_with_two_candidates_answers_from_the_first",
         |client| async move {
             let model = client.completion(mistral::MISTRAL_SMALL);
-            let mut stream: rig::streaming::CompletionStream = model.stream(
+            let mut stream: rig::streaming::Streamed<rig::operation::Completion> = model.stream(
                 CompletionRequest::new("Say one random word.")
                     .temperature(1.0)
                     .max_tokens(8)

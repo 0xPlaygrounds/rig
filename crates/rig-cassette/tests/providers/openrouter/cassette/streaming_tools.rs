@@ -33,7 +33,7 @@ struct EncryptedReasoningObservation {
 }
 
 async fn observe_stream(
-    stream: &mut rig::streaming::CompletionStream,
+    stream: &mut rig::streaming::Streamed<rig::operation::Completion>,
 ) -> EncryptedReasoningObservation {
     use futures::StreamExt;
     use rig::streaming::StreamEvent;

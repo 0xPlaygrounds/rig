@@ -588,7 +588,7 @@ mod terminal_emission {
     }
 
     async fn drain(
-        mut stream: crate::streaming::CompletionStream,
+        mut stream: crate::streaming::Streamed<crate::operation::Completion>,
     ) -> (
         Vec<String>,
         bool,

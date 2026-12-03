@@ -3,14 +3,16 @@ use crate::test_utils::{MockCompletionModel, MockStreamEvent};
 use futures::StreamExt;
 
 /// The stream a scripted reply opens.
-fn stream_of(events: Vec<MockStreamEvent>) -> CompletionStream {
+fn stream_of(events: Vec<MockStreamEvent>) -> Streamed<Completion> {
     MockCompletionModel::from_stream_turns([events])
         .stream("hi")
         .expect("the stream opens")
 }
 
 /// Every item of `stream`, read to its end.
-async fn items_of(stream: &mut CompletionStream) -> Vec<Result<Item<StreamEvent>, ProviderError>> {
+async fn items_of(
+    stream: &mut Streamed<Completion>,
+) -> Vec<Result<Item<StreamEvent>, ProviderError>> {
     let mut items = Vec::new();
     while let Some(item) = stream.next().await {
         items.push(item);
@@ -85,7 +87,7 @@ async fn anthropic_partial_usage_reaches_the_relay_before_content() {
         }
         futures::future::pending::<()>().await;
     };
-    let stream = CompletionStream::new(
+    let stream = Streamed::<Completion>::new(
         Box::pin(reading),
         shared,
         tracing::Span::none(),
@@ -111,7 +113,7 @@ async fn partial_usage_survives_a_relay_round_trip() {
         .output_tokens(2);
     let events =
         futures::stream::iter([Ok(Relayed::Usage(usage))]).chain(futures::stream::pending());
-    let mut relay = CompletionStream::relay("test", Box::pin(events)).into_relay();
+    let mut relay = Streamed::relay("test", Box::pin(events)).into_relay();
     assert!(matches!(relay.next().await, Some(Ok(Relayed::Origin(_)))));
     assert_eq!(relay.next().await, Some(Ok(Relayed::Usage(usage))));
 }

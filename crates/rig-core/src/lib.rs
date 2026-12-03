@@ -137,5 +137,5 @@ const _: fn() = || {
     assert_send_sync_static::<http_client::DynHttpClient>();
     // A live stream is owned by one poller: `Send` so it can move to a worker,
     // not `Sync`.
-    assert_send_static::<streaming::CompletionStream>();
+    assert_send_static::<streaming::Streamed<operation::Completion>>();
 };

@@ -59,7 +59,7 @@ impl Transport<Generation> for Scripted {
 /// The stream the generation wire yields for scripted `events`.
 fn stream_from_events(
     events: Vec<GenerationEvent>,
-) -> Result<rig_core::streaming::CompletionStream, ProviderError> {
+) -> Result<rig_core::streaming::Streamed<rig_core::operation::Completion>, ProviderError> {
     rig_core::Model::new(
         scripted(),
         Scripted(Arc::new(std::sync::Mutex::new(events))),

@@ -38,8 +38,9 @@ use rig_core::{
         HandlerDescriptor, HandlerKey, Key, RetrieveQuery, RetrievedDocuments, family,
     },
     error::{ErrorKind, ErrorReport},
+    operation::Completion,
     serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Serve, catch_panics},
-    streaming::{CompletionStream, Relayed},
+    streaming::{Relayed, Streamed},
     tool::{PublishedContext, ToolContext, ToolResult},
     vector_store::{
         VectorSearchIdResult, VectorSearchResult,
@@ -678,7 +679,7 @@ impl ModelHandle {
     }
 
     /// A streamed completion, folded by the returned stream.
-    pub fn stream(&self, request: CompletionRequest) -> CompletionStream {
+    pub fn stream(&self, request: CompletionRequest) -> Streamed<Completion> {
         let kind = EffectKind::Completion {
             request: request.into(),
             stream: true,
@@ -689,7 +690,7 @@ impl ModelHandle {
             kind,
             None,
         );
-        CompletionStream::relay(self.label().to_string(), events)
+        Streamed::relay(self.label().to_string(), events)
     }
 }
 

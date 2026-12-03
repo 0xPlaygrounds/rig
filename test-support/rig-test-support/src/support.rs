@@ -16,9 +16,9 @@ use rig_core::embeddings::Embedding;
 
 use rig_core::completion::CompletionResponse;
 
-use rig_core::streaming::{Item, StreamEvent};
+use rig_core::operation::Completion;
 
-use rig_core::streaming::CompletionStream;
+use rig_core::streaming::{Item, StreamEvent, Streamed};
 
 use rig_core::tool::Tool;
 
@@ -686,7 +686,7 @@ pub async fn collect_stream_final_response_and_provider_final(
 
 /// Assert a successful raw stream contains the named empty-argument call and, optionally, a final event.
 pub async fn assert_stream_contains_zero_arg_tool_call_named(
-    mut stream: CompletionStream,
+    mut stream: Streamed<Completion>,
     expected_name: &str,
     expect_final_response: bool,
 ) {
@@ -858,7 +858,7 @@ pub async fn collect_stream_observation(stream: &mut StreamingResult) -> StreamO
 /// Drive a raw provider stream to exhaustion, keeping both the visible text
 /// and the response it finished with (`None` when it did not finish).
 pub async fn collect_text_and_terminal(
-    mut stream: CompletionStream,
+    mut stream: Streamed<Completion>,
 ) -> (String, Option<CompletionResponse>) {
     let mut text = String::new();
     while let Some(item) = stream.next().await {
@@ -873,7 +873,7 @@ pub async fn collect_text_and_terminal(
 
 /// Drive a raw provider stream to exhaustion and return the response it
 /// must have finished with, discarding the visible text.
-pub async fn collect_required_terminal(stream: CompletionStream) -> CompletionResponse {
+pub async fn collect_required_terminal(stream: Streamed<Completion>) -> CompletionResponse {
     let (_, terminal) = collect_text_and_terminal(stream).await;
     terminal.expect("stream should finish with a response")
 }
@@ -1151,7 +1151,9 @@ pub fn assert_matches_recorded_token(actual: Option<&str>, recorded: Option<&str
 }
 
 /// Drain a raw provider stream into text, tool, error, and final-event observations.
-pub async fn collect_raw_stream_observation(mut stream: CompletionStream) -> RawStreamObservation
+pub async fn collect_raw_stream_observation(
+    mut stream: Streamed<Completion>,
+) -> RawStreamObservation
 where
 {
     let mut observation = RawStreamObservation::new();

@@ -40,7 +40,9 @@ struct StreamRun {
     response: Option<CompletionResponse>,
 }
 
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> StreamRun {
+async fn drain_stream(
+    mut stream: rig::streaming::Streamed<rig::operation::Completion>,
+) -> StreamRun {
     let mut run = StreamRun {
         text: String::new(),
         reasoning_blocks: Vec::new(),

@@ -95,7 +95,7 @@ pub(super) fn states(text: &str, value: &str) -> bool {
 
 /// Drain a normalized stream into its text and terminal record.
 async fn drain(
-    mut stream: rig::streaming::CompletionStream,
+    mut stream: rig::streaming::Streamed<rig::operation::Completion>,
 ) -> (String, Vec<AssistantContent>, bool) {
     let mut text = String::new();
     while let Some(item) = stream.next().await {

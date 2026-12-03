@@ -2,7 +2,7 @@
 //!
 //! Each scenario drives raw wire bytes (SSE or NDJSON) through a provider's
 //! complete streaming path, from decode through the writer's parts and
-//! [`CompletionStream`](crate::streaming::CompletionStream) to its response,
+//! [`Streamed<Completion>`](crate::streaming::Streamed) to its response,
 //! and asserts the streaming contract: an error is the stream's last item, a
 //! reply the provider did not end has no response, and every part the stream
 //! emits reaches the response exactly once. A per-provider
@@ -1392,7 +1392,9 @@ pub mod fixtures {
     /// Drain a full normalized stream into everything the consumer observed.
     /// Public so provider-crate conformance suites (the typed-event wires)
     /// can reuse it in their drivers.
-    pub async fn drain(mut stream: crate::streaming::CompletionStream) -> DrainedStream {
+    pub async fn drain(
+        mut stream: crate::streaming::Streamed<crate::operation::Completion>,
+    ) -> DrainedStream {
         let mut items = Vec::new();
         while let Some(item) = stream.next().await {
             items.push(item.map_err(|error| ErrorReport::from(&error)));
