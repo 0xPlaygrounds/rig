@@ -587,11 +587,11 @@ impl<'id, Op: Operation> Out<'id, Op> {
     ///
     /// ```compile_fail,E0382
     /// use rig_core::operation::{Completion, Finish};
-    /// use rig_core::wire::{Flow, Out};
+    /// use rig_core::wire::Out;
     ///
-    /// fn end_twice(out: Out<'_, Completion>) -> Flow {
+    /// fn end_twice(out: Out<'_, Completion>) {
     ///     let _ = out.end(Finish::default());
-    ///     out.end(Finish::default())
+    ///     let _ = out.end(Finish::default());
     /// }
     /// ```
     pub fn end(self, end: Op::End) -> Flow {
