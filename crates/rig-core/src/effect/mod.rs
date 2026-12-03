@@ -79,32 +79,6 @@ impl HandlerKey {
         Self(key.into())
     }
 
-    /// Build a key from its grammar parts:
-    /// `[<owner>/][<kind>:]<label>[#<generation>]`.
-    pub fn from_parts(
-        owner: Option<&str>,
-        kind: Option<&str>,
-        label: &str,
-        generation: Option<u64>,
-    ) -> Self {
-        use std::fmt::Write as _;
-
-        let mut out = String::new();
-        if let Some(owner) = owner {
-            out.push_str(owner);
-            out.push('/');
-        }
-        if let Some(kind) = kind {
-            out.push_str(kind);
-            out.push(':');
-        }
-        out.push_str(label);
-        if let Some(generation) = generation {
-            let _ = write!(out, "#{generation}");
-        }
-        Self::from(out)
-    }
-
     /// The key as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0

@@ -77,10 +77,7 @@ fn a_key_is_read_by_its_grammar_and_written_back() {
         assert_eq!(key.kind(), kind, "{raw}: kind");
         assert_eq!(key.label(), label, "{raw}: label");
         assert_eq!(key.generation(), generation, "{raw}: generation");
-        let rebuilt =
-            HandlerKey::from_parts(key.owner(), key.kind(), key.label(), key.generation());
-        assert_eq!(rebuilt, key, "{raw}: round trip");
-        assert_eq!(rebuilt.as_str(), raw);
+        assert_eq!(key.as_str(), raw, "{raw}: the key is its text");
     }
     // A generation is digits after the last `#`; anything else is label.
     let odd = HandlerKey::from("host/tool:a#b");
@@ -89,12 +86,11 @@ fn a_key_is_read_by_its_grammar_and_written_back() {
 }
 
 #[test]
-fn a_built_key_reports_the_parts_of_its_text_not_of_its_inputs() {
-    // Parts holding the grammar's own separators build a key whose text
-    // reads differently: the accessors answer for the text, the only form a
+fn a_key_reads_its_parts_from_its_text() {
+    // A key with separators inside what an author meant as one part reads
+    // by the grammar: the accessors answer for the text, the only form a
     // key has once built, serialized or logged.
-    let key = HandlerKey::from_parts(Some("a/b"), Some("c:d"), "e#1", None);
-    assert_eq!(key.as_str(), "a/b/c:d:e#1");
+    let key = HandlerKey::from("a/b/c:d:e#1");
     assert_eq!(key.owner(), Some("a"));
     assert_eq!(key.kind(), Some("b/c"));
     assert_eq!(key.label(), "d:e");
@@ -131,27 +127,12 @@ fn noncanonical_numeric_generations_preserve_the_key() {
     for suffix in ["00", "01", "0009", "18446744073709551616", "+1", "-1"] {
         let raw = format!("host/tool:a#{suffix}");
         let key = HandlerKey::from(raw.as_str());
-        let rebuilt =
-            HandlerKey::from_parts(key.owner(), key.kind(), key.label(), key.generation());
-        assert_eq!(
-            rebuilt.as_str(),
-            raw,
-            "a literal suffix must survive parsing"
-        );
+        assert_eq!(key.as_str(), raw, "a literal suffix must survive parsing");
         assert_eq!(key.generation(), None);
         assert_eq!(key.label(), format!("a#{suffix}"));
     }
     let maximum = HandlerKey::from("tool:a#18446744073709551615");
     assert_eq!(maximum.generation(), Some(u64::MAX));
-    assert_eq!(
-        HandlerKey::from_parts(
-            maximum.owner(),
-            maximum.kind(),
-            maximum.label(),
-            maximum.generation()
-        ),
-        maximum
-    );
 }
 
 #[test]
