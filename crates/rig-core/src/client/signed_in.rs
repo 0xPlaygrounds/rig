@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::catalog::{Catalog, ModelFacts, ModelSpec};
 use crate::completion::UnsupportedOption;
-use crate::effect::{EffectKind, HandlerDescriptor, HandlerKey};
+use crate::effect::{EffectKind, HandlerDescriptor};
 use crate::error::{ErrorKind, ErrorReport, ProviderError};
 use crate::http_client::DynHttpClient;
 use crate::operation::Completion;
@@ -15,7 +15,7 @@ use crate::providers::auth::{AuthContext, AuthError};
 use crate::providers::registry::{ConnectError, ConnectOptions, ProviderConfig};
 use crate::providers::{chatgpt, copilot};
 use crate::serve::adapters::ModelAdapter;
-use crate::serve::{BuiltInToken, Dispatch, Reply, Serve};
+use crate::serve::{Dispatch, Reply, Serve};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
 /// Where a [`SignedInModel`] reads its credential on every request.
@@ -165,14 +165,6 @@ pub fn failed_sign_in(error: AuthError) -> ErrorReport {
 impl<A: CredentialSource> Serve for SignedInModel<A> {
     fn descriptor(&self) -> HandlerDescriptor {
         self.unsigned.descriptor()
-    }
-
-    fn key(&self) -> HandlerKey {
-        self.unsigned.key()
-    }
-
-    fn is_built_in(&self, _: BuiltInToken) -> bool {
-        true
     }
 
     /// What the model leaves out, from the unsigned model: a check is a

@@ -339,10 +339,6 @@ impl crate::serve::Serve for DynamicTool {
         crate::effect::tool_key(&self.definition.name)
     }
 
-    fn is_built_in(&self, _: crate::serve::BuiltInToken) -> bool {
-        true
-    }
-
     async fn serve(
         &self,
         kind: crate::effect::EffectKind,

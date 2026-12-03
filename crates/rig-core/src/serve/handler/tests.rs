@@ -502,8 +502,9 @@ impl Serve for CheapKey {
     }
 }
 
-/// Sharing and erasing a handler, again and again, reads its descriptor at
-/// most once (to learn its key and custom kind), never again on re-erasure.
+/// Sharing and erasing a handler, again and again, keeps its cheap key:
+/// no descriptor is built to learn it. Checking a custom kind reads the
+/// descriptor lazily, at most once.
 #[test]
 fn sharing_and_erasing_keep_a_cheap_key() {
     let handler = Arc::new(CheapKey::default());
@@ -511,52 +512,10 @@ fn sharing_and_erasing_keep_a_cheap_key() {
     let again = ErasedHandler::new(Arc::new(erased.clone()));
     assert_eq!(Serve::key(&erased), HandlerKey::from("cheap"));
     assert_eq!(again.key(), &HandlerKey::from("cheap"));
+    assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(again.serves_custom("test"));
     assert!(!again.serves_custom("other"));
     assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 1);
-}
-
-/// A built-in adapter, even shared through `Arc`, is erased without building
-/// its descriptor, and serves no custom kind.
-#[test]
-fn a_built_in_handler_is_erased_without_reading_its_descriptor() {
-    struct CountingTool(Arc<AtomicUsize>);
-
-    impl crate::tool::Tool for CountingTool {
-        const NAME: &'static str = "counting";
-        type Error = std::convert::Infallible;
-        type Args = serde_json::Value;
-        type Output = String;
-
-        fn description(&self) -> String {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            String::new()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            serde_json::json!({})
-        }
-
-        async fn call(
-            &self,
-            _context: &mut crate::tool::ToolContext,
-            _args: Self::Args,
-        ) -> Result<Self::Output, Self::Error> {
-            Ok(String::new())
-        }
-    }
-
-    let reads = Arc::new(AtomicUsize::default());
-    let adapter = Arc::new(crate::serve::adapters::ToolAdapter::new(CountingTool(
-        Arc::clone(&reads),
-    )));
-    let erased = ErasedHandler::new(Arc::clone(&adapter));
-    assert_eq!(erased.key(), &crate::effect::tool_key("counting"));
-    assert!(!erased.serves_custom("test"));
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
-    let _ = erased.descriptor();
-    assert!(reads.load(Ordering::SeqCst) > 0);
 }
 
 /// An embedding model of unknown width is described without one, not as

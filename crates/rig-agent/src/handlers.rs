@@ -303,9 +303,10 @@ impl Handlers {
     }
 
     /// The handler under `key` and the recorder, read under one lock. A
-    /// custom `kind` the handler is not [sent](ErasedHandler::serves_custom)
-    /// is refused here, so a handle bound before a replacement cannot reach
-    /// a handler of another kind.
+    /// custom `kind` that differs from the registered descriptor (unless the
+    /// handler [checks requests](Serve::checks_requests) itself) is refused
+    /// here, so a handle bound before a replacement cannot reach a handler of
+    /// another kind.
     fn lookup(
         &self,
         key: &HandlerKey,
@@ -317,7 +318,8 @@ impl Handlers {
             .get(key)
             .ok_or_else(|| handler_unavailable(key))?;
         if let EffectKind::Custom { kind: wanted, .. } = kind
-            && !handler.serves_custom(wanted)
+            && !handler.checks_requests()
+            && !matches!(&descriptor.family, FamilyDescriptor::Custom { kind } if **kind == **wanted)
         {
             let served = match &descriptor.family {
                 FamilyDescriptor::Custom { kind } => format!("the custom kind `{kind}`"),

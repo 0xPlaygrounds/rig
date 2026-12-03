@@ -361,7 +361,7 @@ impl Serve for Ordered {
         HandlerDescriptor {
             key: HandlerKey::from("ordered"),
             family: FamilyDescriptor::Custom {
-                kind: "test:ordered".into(),
+                kind: "test:echo".into(),
             },
             layers: Vec::new(),
         }
@@ -1084,7 +1084,7 @@ impl Serve for Nesting {
         HandlerDescriptor {
             key: HandlerKey::from("nesting"),
             family: FamilyDescriptor::Custom {
-                kind: "test:nesting".into(),
+                kind: "test:echo".into(),
             },
             layers: Vec::new(),
         }

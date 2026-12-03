@@ -1163,6 +1163,10 @@ impl Serve for CustomCheckHandler {
         }
     }
 
+    fn key(&self) -> HandlerKey {
+        HandlerKey::from("notes")
+    }
+
     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Reply::Outcome(Ok(rig_core::effect::Answered::Custom {
