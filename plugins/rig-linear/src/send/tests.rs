@@ -21,12 +21,23 @@ fn note(text: &str) -> Job {
     Job::Activity(Activity::Note(text.to_owned()))
 }
 
+fn heartbeat(text: &str) -> Job {
+    Job::Activity(Activity::Passing(text.to_owned()))
+}
+
 fn action(parameter: &str) -> Job {
     Job::Activity(Activity::Action {
         action: "Ran".to_owned(),
         parameter: parameter.to_owned(),
         result: None,
     })
+}
+
+fn plan_job(plan: Value) -> Job {
+    Job::Plan {
+        plan,
+        external: false,
+    }
 }
 
 fn link(label: &str) -> Job {
@@ -43,10 +54,11 @@ fn kinds(queue: &VecDeque<Job>) -> Vec<String> {
         .map(|job| match job {
             Job::Activity(activity) => match activity {
                 Activity::Action { parameter, .. } => format!("action {parameter}"),
-                Activity::Note(body) | Activity::Passing(body) => format!("note {body}"),
+                Activity::Passing(body) => format!("passing {body}"),
+                Activity::Note(body) => format!("note {body}"),
                 activity => format!("{activity:?}"),
             },
-            Job::Plan(plan) => format!("plan {plan}"),
+            Job::Plan { plan, .. } => format!("plan {plan}"),
             Job::Links(links) => {
                 let labels: Vec<&str> = links.iter().map(|link| link.label.as_str()).collect();
                 format!("links {}", labels.join(","))
@@ -57,34 +69,38 @@ fn kinds(queue: &VecDeque<Job>) -> Vec<String> {
 }
 
 #[test]
-fn coalesce_collapses_passing_runs_keeps_last_plan_merges_links_and_respects_close() {
+fn coalesce_collapses_passing_runs_keeps_actions_keeps_last_plan_merges_links_and_respects_close() {
     let mut queue = VecDeque::from([
+        heartbeat("h1"),
+        heartbeat("h2"),
         action("a"),
         action("b"),
-        Job::Plan(json!([1])),
+        plan_job(json!([1])),
         link("one"),
         note("n"),
-        action("c"),
-        Job::Plan(json!([2])),
+        heartbeat("h3"),
+        plan_job(json!([2])),
         link("two"),
-        action("d"),
+        heartbeat("h4"),
     ]);
     coalesce(&mut queue);
     assert_eq!(
         kinds(&queue),
         [
+            "passing h2",
+            "action a",
             "action b",
             "links one,two",
             "note n",
             "plan [2]",
-            "action d"
+            "passing h4"
         ]
     );
 
     let (done, _) = std::sync::mpsc::channel();
-    let mut closed = VecDeque::from([action("a"), Job::Close(done), action("b")]);
+    let mut closed = VecDeque::from([heartbeat("h1"), Job::Close(done), heartbeat("h2")]);
     coalesce(&mut closed);
-    assert_eq!(kinds(&closed), ["action a", "close", "action b"]);
+    assert_eq!(kinds(&closed), ["passing h1", "close", "passing h2"]);
 }
 
 /// A config for the stand-in at `url`, sending as soon as it may.
@@ -94,6 +110,9 @@ fn config(url: &str, credentials: Credentials, target: Target) -> Config {
         credentials,
         target,
         plan: None,
+        external_plan: false,
+        skip_creation_prompt: false,
+        model: None,
         heartbeat: Duration::from_secs(3600),
         spacing: Duration::from_millis(5),
         listen: None,
@@ -215,6 +234,7 @@ fn an_issue_gets_a_session_then_the_plan_then_the_coalesced_activities() {
             id: SESSION_ID.to_owned(),
             url: Some(SESSION_URL.to_owned()),
             issue: Some("ENG-1".to_owned()),
+            has_plan: false,
         })
     );
     let expected = vec![
@@ -239,7 +259,8 @@ fn an_issue_gets_a_session_then_the_plan_then_the_coalesced_activities() {
             },
         }),
         activity(json!({ "type": "thought", "body": "Looking." })),
-        passing(json!({ "type": "action", "action": "Ran", "parameter": "make" })),
+        activity(json!({ "type": "action", "action": "Ran", "parameter": "ls" })),
+        activity(json!({ "type": "action", "action": "Ran", "parameter": "make" })),
     ];
     assert_eq!(linear.bodies(), expected);
     let requests = linear.requests();
@@ -271,6 +292,7 @@ fn client_credentials_are_exchanged_once_for_a_bearer_token() {
             id: SESSION_ID.to_owned(),
             url: Some(SESSION_URL.to_owned()),
             issue: Some("ENG-1".to_owned()),
+            has_plan: false,
         })
     );
     let requests = linear.requests();
@@ -298,13 +320,12 @@ fn client_credentials_are_exchanged_once_for_a_bearer_token() {
     assert_eq!(
         bodies.get(1),
         Some(&json!({
-            "query": "query Session($id: String!) { agentSession(id: $id) { id url issue { id \
-                      identifier } activities(first: 50, filter: { type: { eq: \"prompt\" } }) \
-                      { nodes { id createdAt signal user { name app } content { __typename ... on \
-                      AgentActivityPromptContent { body } } } } answers: activities(first: 1, filter: \
-                      { type: { \
-                      in: [\"response\", \"error\", \"elicitation\"] } }) { nodes { createdAt } \
-                      } } }",
+            "query": "query Session($id: String!) { agentSession(id: $id) { id createdAt url plan \
+                      issue { id identifier } activities(first: 50, filter: { type: { eq: \
+                      \"prompt\" } }) { nodes { id createdAt signal user { name app } content { \
+                      __typename ... on AgentActivityPromptContent { body } } } } answers: \
+                      activities(first: 1, filter: { type: { in: [\"response\", \"error\", \
+                      \"elicitation\"] } }) { nodes { createdAt } } } }",
             "variables": { "id": SESSION_ID },
         }))
     );
@@ -495,22 +516,68 @@ fn token_is_redacted_from_both_plan_and_activities() {
 }
 
 #[test]
-fn attaching_to_an_existing_session_does_not_overwrite_its_plan() {
-    let linear = StandIn::start();
-    let mut config = config(
-        &linear.url,
+fn attaching_initializes_plan_only_when_remote_session_has_none() {
+    let with_plan = StandIn::scripted(|request, _| {
+        request.query().starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "url": SESSION_URL,
+                    "plan": { "entries": [{ "content": "Existing", "status": "inProgress" }] },
+                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
+                    "activities": { "nodes": [] },
+                    "answers": { "nodes": [] },
+                }
+            }))
+        })
+    });
+    let mut keep_cfg = config(
+        &with_plan.url,
         Credentials::Token("lin_api_key".to_owned()),
         Target::Session(SESSION_ID.to_owned()),
     );
-    config.plan = Some(json!([{ "content": "Reset step", "status": "pending" }]));
-    run_with(config, vec![note("Resuming.")]);
+    keep_cfg.plan = Some(json!([{ "content": "Reset step", "status": "pending" }]));
+    let started = run_with(
+        keep_cfg,
+        vec![
+            plan_job(json!([{ "content": "Moved", "status": "inProgress" }])),
+            note("Resuming."),
+        ],
+    );
+    assert_eq!(started.map(|s| s.has_plan), Some(true));
     assert!(
-        !linear
+        !with_plan
             .requests()
             .iter()
             .any(|request| request.query().contains("agentSessionUpdate")),
         "{:#?}",
-        linear.bodies()
+        with_plan.bodies()
+    );
+
+    let without_plan = StandIn::start();
+    let mut init_cfg = config(
+        &without_plan.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    init_cfg.plan = Some(json!([{ "content": "Initial step", "status": "pending" }]));
+    init_cfg.model = Some("gcp.gemini/gemini-4-neon".to_owned());
+    let started = run_with(init_cfg, vec![note("Diagnosing.")]);
+    assert_eq!(started.map(|s| s.has_plan), Some(false));
+    let bodies = without_plan.bodies();
+    assert_eq!(
+        bodies.get(1),
+        Some(&activity(json!({
+            "type": "thought",
+            "body": "Working on it (gcp.gemini/gemini-4-neon).",
+        })))
+    );
+    assert_eq!(
+        bodies
+            .get(2)
+            .and_then(|body| body.pointer("/variables/plan").cloned()),
+        Some(json!([{ "content": "Initial step", "status": "pending" }]))
     );
 }
 
@@ -858,5 +925,71 @@ fn startup_requests_retry_after_429() {
             .requests()
             .iter()
             .any(|request| adds(request, "After retry."))
+    );
+}
+
+#[test]
+fn skip_creation_prompt_omits_delegation_prompt_at_creation_but_keeps_follow_ups_and_resumes() {
+    let created_session = StandIn::scripted(|request, _| {
+        request.query().starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "url": SESSION_URL,
+                    "plan": Value::Null,
+                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
+                    "activities": { "nodes": [
+                        prompt("p1", "2026-01-01T00:00:05.000Z", Some("Ana"), "Check staging too.", false),
+                        prompt("p0", "2026-01-01T00:00:00.000Z", Some("Ana"), "Work on ENG-1", false),
+                    ] },
+                    "answers": { "nodes": [] },
+                }
+            }))
+        })
+    });
+    let mut cfg = config(
+        &created_session.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    cfg.skip_creation_prompt = true;
+    assert_eq!(
+        run_while(cfg, || ()).0,
+        [Told::Prompt {
+            body: "Check staging too.".to_owned(),
+            by: Some("Ana".to_owned()),
+        }]
+    );
+
+    let resumed_session = existing_session(
+        &[
+            (
+                "p0",
+                "2026-01-01T00:00:00.000Z",
+                Some("Ana"),
+                "Work on ENG-1",
+            ),
+            (
+                "p1",
+                "2026-01-01T00:02:00.000Z",
+                Some("Ana"),
+                "Proceed with option A.",
+            ),
+        ],
+        Some("2026-01-01T00:01:00.000Z"),
+    );
+    let mut resume_cfg = config(
+        &resumed_session.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    resume_cfg.skip_creation_prompt = true;
+    assert_eq!(
+        run_while(resume_cfg, || ()).0,
+        [Told::Prompt {
+            body: "Proceed with option A.".to_owned(),
+            by: Some("Ana".to_owned()),
+        }]
     );
 }

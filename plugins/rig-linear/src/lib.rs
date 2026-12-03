@@ -22,12 +22,14 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use bevy_log::warn;
+use rig_basics::models::ModelLabel;
 use rig_basics::redact::{RecordRedactSystems, RedactPlugin};
 use rig_core::effect::{Answered, EffectKind, EffectRecord};
 use rig_core::tool::{ToolExecutionError, ToolOutput};
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::StopTurnsOnExit;
 use rig_harness::rig_ecs::agent::ToolAccess;
+use rig_harness::rig_ecs::model::ModelChoice;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -122,7 +124,7 @@ const ACK_MOST: usize = 100;
 const OPTIONS_MOST: (usize, usize) = (100, 255);
 
 /// The longest the app waits on exit for what is queued to be sent.
-const FLUSH_WAIT: Duration = Duration::from_secs(10);
+const FLUSH_WAIT: Duration = Duration::from_secs(30);
 
 /// The least time between two requests.
 const SPACING: Duration = Duration::from_secs(1);
@@ -249,6 +251,8 @@ struct Linear {
     /// Whether a person stopped the run, so nothing more is sent but the
     /// close.
     halted: bool,
+    /// The main agent's model last shown on Linear, to avoid duplicates.
+    announced_model: Option<String>,
 }
 
 impl Linear {
@@ -257,7 +261,8 @@ impl Linear {
         let (tell, told) = async_channel::unbounded();
         let (issue, static_plan) = match &setup.config.target {
             Target::Issue(issue) => (Some(issue.clone()), setup.plan),
-            Target::Session(_) | Target::Saved(_) => (None, Vec::new()),
+            Target::Session(_) => (None, setup.plan),
+            Target::Saved(_) => (None, Vec::new()),
         };
         let redactor = setup.redactor.clone();
         Self {
@@ -278,6 +283,7 @@ impl Linear {
             working: false,
             closed: false,
             halted: false,
+            announced_model: None,
         }
     }
 
@@ -285,7 +291,7 @@ impl Linear {
     /// `job` is not a link, plan or close update.
     fn queue(&self, job: Job) {
         if !self.closed
-            && (!self.halted || matches!(job, Job::Links(_) | Job::Plan(_) | Job::Close(_)))
+            && (!self.halted || matches!(job, Job::Links(_) | Job::Plan { .. } | Job::Close(_)))
         {
             self.jobs.try_send(job).ok();
         }
@@ -319,7 +325,10 @@ impl Linear {
     /// Queues the plan whole.
     fn send_plan(&self) {
         if !self.external_plan && !self.plan.is_empty() {
-            self.queue(Job::Plan(self.plan.json()));
+            self.queue(Job::Plan {
+                plan: self.plan.json(),
+                external: false,
+            });
         }
     }
 
@@ -459,7 +468,10 @@ impl Plugin for LinearPlugin {
             .add_observer(turn_started)
             .configure_sets(Last, SessionCloseSystems.after(RecordRedactSystems))
             .add_systems(Startup, start)
-            .add_systems(Update, (take_told, sync_section, sync_plan).chain())
+            .add_systems(
+                Update,
+                (take_told, sync_section, sync_plan, sync_model).chain(),
+            )
             .add_systems(AgentPass, sync_section.in_set(PrepareSystems::Input))
             .add_systems(
                 Last,
@@ -566,6 +578,9 @@ fn configure(
             credentials,
             target,
             plan: plan_json,
+            external_plan: false,
+            skip_creation_prompt: false,
+            model: None,
             heartbeat: Duration::from_secs(settings.heartbeat_minutes.max(1) * 60),
             spacing: SPACING,
             listen,
@@ -619,10 +634,29 @@ struct LinearSection;
 
 /// Starts the task on rig's tokio runtime, reusing a Linear session saved
 /// with this rig session across reloads when targeting the same issue.
+/// The main agent's model name, when one is chosen or labeled.
+fn chosen_model(
+    agents: &MainAgentQuery,
+    models: &Query<(Option<&ModelLabel>, Option<&ModelChoice>)>,
+) -> Option<String> {
+    main_agent(agents)
+        .and_then(|agent| models.get(agent).ok())
+        .and_then(|(label, choice)| {
+            label
+                .map(|label| label.0.as_str())
+                .or_else(|| choice.map(|choice| choice.0.as_str()))
+                .map(str::to_owned)
+        })
+        .and_then(|model| given(Some(model)))
+}
+
 fn start(
     mut linear: ResMut<Linear>,
     saved: Res<SavedLinearSession>,
     plan: Option<Res<SessionPlan>>,
+    invoked: Option<Res<Invoked>>,
+    agents: MainAgentQuery,
+    models: Query<(Option<&ModelLabel>, Option<&ModelChoice>)>,
     runtime: Option<Res<TokioRuntime>>,
 ) {
     let Some((mut config, jobs, told, redactor)) = linear.pending.take() else {
@@ -633,6 +667,14 @@ fn start(
         linear.closed = true;
         return;
     };
+    config.skip_creation_prompt = invoked
+        .as_deref()
+        .and_then(|invoked| invoked.args.print.as_deref())
+        .is_some_and(|prompt| !prompt.trim().is_empty());
+    let model = chosen_model(&agents, &models)
+        .or_else(|| invoked.and_then(|invoked| given(invoked.args.model.clone())));
+    config.model = model.clone();
+    linear.announced_model = model;
     if let Target::Issue(issue) = &config.target
         && let Some(session_id) = saved.session_id.as_ref().filter(|id| !id.trim().is_empty())
         && saved
@@ -642,13 +684,14 @@ fn start(
     {
         config.target = Target::Saved(session_id.clone());
     }
-    if !matches!(config.target, Target::Issue(_)) {
+    if matches!(config.target, Target::Saved(_)) {
         linear.plan = Plan::new(Vec::new());
         config.plan = None;
     } else if let Some(plan) = plan {
         let value = plan::external_json(&plan.0);
         linear.external_plan = true;
         linear.last_external_plan = Some(plan.0.clone());
+        config.external_plan = true;
         config.plan = (!plan.0.is_empty()).then_some(value);
     }
     runtime.0.spawn(send::run(
@@ -670,7 +713,27 @@ fn sync_plan(plan: Option<Res<SessionPlan>>, mut linear: ResMut<Linear>) {
     }
     linear.external_plan = true;
     linear.last_external_plan = Some(plan.0.clone());
-    linear.queue(Job::Plan(plan::external_json(&plan.0)));
+    linear.queue(Job::Plan {
+        plan: plan::external_json(&plan.0),
+        external: true,
+    });
+}
+
+/// Posts a note when the main agent's model is chosen after startup or
+/// changes mid-run.
+fn sync_model(
+    agents: MainAgentQuery,
+    models: Query<(Option<&ModelLabel>, Option<&ModelChoice>)>,
+    mut linear: ResMut<Linear>,
+) {
+    let Some(model) = chosen_model(&agents, &models) else {
+        return;
+    };
+    if linear.announced_model.as_deref() == Some(model.as_str()) {
+        return;
+    }
+    linear.announced_model = Some(model.clone());
+    linear.note(Activity::Note(format!("Using model {model}.")));
 }
 
 /// Keeps the plugin's prompt section scoped to the main agent and aligned
@@ -797,6 +860,9 @@ impl Linear {
         commands: &mut Commands,
     ) {
         self.save_started(&started, saved, external);
+        if started.has_plan && !self.external_plan {
+            self.plan = Plan::new(Vec::new());
+        }
         if let Some(url) = started.url {
             self.session_url = Some(url.clone());
             commands.spawn(SessionLink::new(SESSION_LINK_LABEL, url));
