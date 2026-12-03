@@ -94,7 +94,6 @@ pub struct Streamed<Op: Operation> {
     /// What advances the reply into `shared`; `None` once it ended.
     reading: Option<Reading<Op>>,
     shared: Shared<Op>,
-    span: tracing::Span,
     provider: String,
     /// The error the stream yielded, which ends it.
     failed: Option<ProviderError>,
@@ -116,19 +115,17 @@ enum Taken<E> {
 }
 
 impl<Op: Operation> Streamed<Op> {
-    /// The reply `reading` advances into `shared`, under `span`.
+    /// The reply `reading` advances into `shared`.
     pub(crate) fn new(
         reading: impl FnMut(&mut Shared<Op>, &mut Context<'_>) -> Poll<Option<()>>
         + WasmCompatSend
         + 'static,
         shared: Shared<Op>,
-        span: tracing::Span,
         provider: impl Into<String>,
     ) -> Self {
         Self {
             reading: Some(Box::new(reading)),
             shared,
-            span,
             provider: provider.into(),
             failed: None,
         }
@@ -159,7 +156,7 @@ impl<Op: Operation> Streamed<Op> {
             }
             if let Some(item) = self.shared.take().map(Taken::Item) {
                 if let Taken::Item(Err(error)) = &item {
-                    record_request_id(&self.span, error.provider_request_id());
+                    record_request_id(&self.shared.span, error.provider_request_id());
                     self.shared.items.clear();
                     self.failed = Some(error.clone());
                     self.reading = None;
@@ -192,9 +189,7 @@ impl<Op: Operation> Streamed<Op> {
         if let Some(error) = self.failed.take() {
             return Err((error, std::mem::take(&mut self.shared.route)));
         }
-        self.shared
-            .read_to_end(self.reading, &self.span, &self.provider)
-            .await
+        self.shared.read_to_end(self.reading, &self.provider).await
     }
 }
 
@@ -252,7 +247,7 @@ impl Streamed<Completion> {
             }
             Poll::Ready(Some(()))
         };
-        Self::new(reading, shared, tracing::Span::none(), label)
+        Self::new(reading, shared, label)
     }
 
     /// This stream as a handler relays it: its items and the usage its

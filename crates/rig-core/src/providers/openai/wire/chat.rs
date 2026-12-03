@@ -28,6 +28,7 @@ use crate::providers::internal::wire::classify_chat_completions_frame;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::wire::{
     Capabilities, Decoder, Descriptor, Encoded, Framing, Mode, Out, Wire, WireEvent, WireFrame,
+    WireSpan,
 };
 use finish::{finish_reason, native_finish_reason, provider_error_envelope};
 
@@ -1216,7 +1217,7 @@ pub struct ChatDecoder {
     last_text: Option<usize>,
     /// Citations of the turn's first text block held until it opens:
     /// message annotations, and references that came before any text.
-    turn_citations: Vec<crate::wire::WireCitation>,
+    turn_citations: Vec<(Option<WireSpan>, Vec<crate::message::Source>)>,
     finish: Option<FinishReason>,
     response_id: Option<String>,
     response_model: Option<String>,

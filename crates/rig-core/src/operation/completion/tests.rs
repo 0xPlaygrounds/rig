@@ -8,7 +8,7 @@ use crate::message::{
     AssistantContent, CallId, Reasoning, Source, SourceLocation, ToolCall, ToolName,
 };
 use crate::streaming::{Item, StreamEvent, StreamRecord};
-use crate::wire::{Out, SpanUnit, WireCitation, WireSpan};
+use crate::wire::{Out, SpanUnit, WireSpan};
 
 /// A decoded reply: its items, the last the error that ended it, if one
 /// did; then its response, or that error.
@@ -1101,15 +1101,12 @@ fn a_citation_resolves_when_its_text_closes() {
         out.push(0, "Le quai ")?;
         out.cite(
             0,
-            WireCitation::new(
+            (
                 Some(WireSpan::new(8, 19, SpanUnit::Chars).quoted("numéro sept")),
                 vec![url_source("https://a.example")],
             ),
         );
-        out.cite(
-            0,
-            WireCitation::new(None, vec![url_source("https://b.example")]),
-        );
+        out.cite(0, (None, vec![url_source("https://b.example")]));
         out.push(0, "numéro sept est ouvert.")?;
         out.finish(0)
     });
@@ -1142,21 +1139,12 @@ fn a_citation_that_does_not_resolve_never_fails_the_reply() {
             WireSpan::new(0, 99, SpanUnit::Bytes),
             WireSpan::new(0, 4, SpanUnit::Bytes).quoted("Pier"),
         ] {
-            out.cite(
-                0,
-                WireCitation::new(Some(span), vec![url_source("https://a.example")]),
-            );
+            out.cite(0, (Some(span), vec![url_source("https://a.example")]));
         }
         out.open(1, Block::Reasoning { redacted: false }, Value::Null)?;
         out.push(1, "think")?;
-        out.cite(
-            1,
-            WireCitation::new(None, vec![url_source("https://b.example")]),
-        );
-        out.cite(
-            7,
-            WireCitation::new(None, vec![url_source("https://c.example")]),
-        );
+        out.cite(1, (None, vec![url_source("https://b.example")]));
+        out.cite(7, (None, vec![url_source("https://c.example")]));
         out.finish(1)?;
         out.finish(0)
     });
@@ -1176,7 +1164,7 @@ fn late_citations_land_on_the_closed_text() {
         out.finish(0)?;
         out.cite(
             0,
-            WireCitation::new(
+            (
                 Some(WireSpan::new(5, 10, SpanUnit::Utf16).quoted("Seven")),
                 vec![url_source("https://a.example")],
             ),
@@ -1204,7 +1192,7 @@ fn late_citations_land_on_the_closed_text() {
             crate::wire::Fold::<Completion>::absorb(&mut turn, &event).expect("absorbs");
         }
     }
-    let whole = |url: &str| WireCitation::new(None, vec![url_source(url)]);
+    let whole = |url: &str| (None, vec![url_source(url)]);
     turn.cite_item(&mut items, 0, vec![whole("https://a.example")], false);
     turn.cite_item(&mut items, 0, vec![whole("https://b.example")], false);
     let response = turn.partial(Some(&Finish::default()), &reply(), None);

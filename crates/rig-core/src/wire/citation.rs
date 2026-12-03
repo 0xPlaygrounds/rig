@@ -1,26 +1,7 @@
-//! Citations as a provider states them, before the completion fold resolves
-//! their spans. A decoder hands each one to
-//! [`Out::cite`](crate::wire::Out::cite) with the unit its provider counts
+//! Citation spans as a provider states them, before the completion fold
+//! resolves them. A decoder hands each citation's span, with its sources,
+//! to [`Out::cite`](crate::wire::Out::cite) in the unit its provider counts
 //! offsets in, so no decoder converts a unit or builds a byte span itself.
-
-use crate::message::Source;
-
-/// A citation as the provider stated it.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq)]
-pub struct WireCitation {
-    /// The part of the text it covers; `None` for the whole block.
-    pub span: Option<WireSpan>,
-    /// What supports the claim.
-    pub sources: Vec<Source>,
-}
-
-impl WireCitation {
-    /// A citation of `span` (or, with `None`, the whole block) by `sources`.
-    pub fn new(span: Option<WireSpan>, sources: Vec<Source>) -> Self {
-        Self { span, sources }
-    }
-}
 
 /// Offsets into a text block as the provider counts them.
 #[non_exhaustive]

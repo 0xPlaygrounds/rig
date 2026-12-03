@@ -4,9 +4,9 @@
 //! it was resolved against: once the text is edited, [`Text::citations`]
 //! reads empty.
 //!
-//! Decoders never build a span: they hand the fold a
-//! [`WireCitation`] whose span names its unit, and
-//! the fold resolves it to bytes when the text block closes.
+//! Decoders never build a span: they hand the fold a [`WireSpan`] that
+//! names its unit, with the citation's sources, and the fold resolves it to
+//! bytes when the text block closes.
 //!
 //! ```
 //! use rig_core::message::{Citation, Source, SourceLocation, Text};
@@ -27,7 +27,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use super::{Fingerprint, Text};
-use crate::wire::{SpanUnit, WireCitation, WireSpan};
+use crate::wire::{SpanUnit, WireSpan};
 
 /// A claim in a text and the sources that support it.
 #[non_exhaustive]
@@ -286,13 +286,13 @@ impl Text {
 pub(crate) fn attach(
     text: &mut Text,
     kept: Vec<Citation>,
-    wire: Vec<WireCitation>,
+    wire: Vec<(Option<WireSpan>, Vec<Source>)>,
     provider: &str,
     index: usize,
 ) {
     let mut list = kept;
     for citation in wire {
-        let WireCitation { span, sources } = citation;
+        let (span, sources) = citation;
         let span = match span.map(|span| resolve(&text.text, &span)).transpose() {
             Ok(span) => span,
             Err(reason) => {

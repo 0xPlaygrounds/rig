@@ -25,7 +25,7 @@ use crate::message::{Source, SourceLocation};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
 use crate::providers::openai::wire::chat::reported;
-use crate::wire::{Decoder, Out, WireCitation, WireEvent, WireFrame};
+use crate::wire::{Decoder, Out, WireEvent, WireFrame, WireSpan};
 
 /// Whether `kind` is a Responses event type this decoder reads. A frame of
 /// any other type passes through as unknown. `keepalive` is ChatGPT's idle
@@ -329,12 +329,12 @@ pub(crate) fn usage_of(usage: &Value) -> Usage {
 /// The API does not document the unit of `start_index` and `end_index` and
 /// quotes no text, so each cites the whole block and its offsets stay in the
 /// item.
-fn citations_of(item: &Value) -> Vec<WireCitation> {
+fn citations_of(item: &Value) -> Vec<(Option<WireSpan>, Vec<Source>)> {
     item.arr("content")
         .iter()
         .flat_map(|part| part.arr("annotations"))
         .filter_map(source_of)
-        .map(|source| WireCitation::new(None, vec![source]))
+        .map(|source| (None, vec![source]))
         .collect()
 }
 

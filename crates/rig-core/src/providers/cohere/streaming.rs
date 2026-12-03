@@ -22,7 +22,7 @@ use crate::json_utils::Lenient;
 use crate::message::{CallId, Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
-use crate::wire::{Decoder, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
+use crate::wire::{Decoder, Out, SpanUnit, WireEvent, WireFrame, WireSpan};
 
 /// The stream's event tags; any other tag classifies as unknown.
 const KNOWN_EVENT_TYPES: &[&str] = &[
@@ -417,11 +417,11 @@ fn finish_of(reason: &str) -> FinishReason {
     }
 }
 
-/// One native citation as a [`WireCitation`]: a span of its content part
+/// One native citation: a span of its content part
 /// in characters, checked against the `text` Cohere quotes, cited by each
 /// document or tool output it names. A citation without both offsets is
 /// `None` and stays only in the item.
-fn citation_of(citation: &Value) -> Option<WireCitation> {
+fn citation_of(citation: &Value) -> Option<(Option<WireSpan>, Vec<Source>)> {
     let mut span = WireSpan::new(
         citation.u64("start")?,
         citation.u64("end")?,
@@ -452,7 +452,7 @@ fn citation_of(citation: &Value) -> Option<WireCitation> {
             }
         })
         .collect();
-    Some(WireCitation::new(Some(span), sources))
+    Some((Some(span), sources))
 }
 
 /// The `billed_units` Cohere charges for, as usage to price: input and

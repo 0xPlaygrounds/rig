@@ -7,12 +7,12 @@
 //! in a documented unit with the cited text beside them. A cost is read in
 //! USD from wherever the dialect reports it.
 
+use crate::wire::WireSpan;
 use serde_json::{Map, Value};
 
 use crate::completion::Cost;
 use crate::json_utils::Lenient;
 use crate::message::{Source, SourceLocation};
-use crate::wire::WireCitation;
 
 /// Top-level reply fields read at the end of a reply, each as last stated:
 /// a stream may restate them on every chunk.
@@ -46,19 +46,19 @@ fn url_source(url: &str, title: Option<&str>, quoted: Option<&str>) -> Source {
 /// `url_citation` (OpenAI, OpenRouter's web plugin, MiMo). Its
 /// `start_index` and `end_index` stay in the reply, since their unit is
 /// undocumented and no cited text checks them.
-pub(super) fn annotation(annotation: &Value) -> Option<WireCitation> {
+pub(super) fn annotation(annotation: &Value) -> Option<(Option<WireSpan>, Vec<Source>)> {
     if annotation.str("type") != Some("url_citation") {
         return None;
     }
     let cited = annotation.get("url_citation").unwrap_or(annotation);
     let url = cited.str("url").filter(|url| !url.is_empty())?;
     let source = url_source(url, cited.str("title"), cited.str("content"));
-    Some(WireCitation::new(None, vec![source]))
+    Some((None, vec![source]))
 }
 
 /// A Mistral `reference` chunk as a citation of the text before it: each
 /// of its `reference_ids` names a reference a tool result supplied.
-pub(super) fn reference(part: &Value) -> Option<WireCitation> {
+pub(super) fn reference(part: &Value) -> Option<(Option<WireSpan>, Vec<Source>)> {
     if part.str("type") != Some("reference") {
         return None;
     }
@@ -77,14 +77,14 @@ pub(super) fn reference(part: &Value) -> Option<WireCitation> {
             })
         })
         .collect();
-    (!sources.is_empty()).then(|| WireCitation::new(None, sources))
+    (!sources.is_empty()).then_some((None, sources))
 }
 
 /// The URL lists a reply states beside its message, one citation of the
 /// whole block per URL: Perplexity's and xAI live search's `citations`
 /// (titled from Perplexity's `search_results`), Venice's
 /// `venice_parameters.web_search_citations` and Z.AI's `web_search`.
-pub(super) fn listed(fields: &Map<String, Value>) -> Vec<WireCitation> {
+pub(super) fn listed(fields: &Map<String, Value>) -> Vec<(Option<WireSpan>, Vec<Source>)> {
     let field = |key: &str| fields.get(key).and_then(Value::as_array);
     let results = field("search_results").map_or(&[][..], Vec::as_slice);
     let title = |url: &str| {
@@ -116,7 +116,7 @@ pub(super) fn listed(fields: &Map<String, Value>) -> Vec<WireCitation> {
     urls.chain(venice)
         .chain(zai)
         .filter(|source| !matches!(&source.location, SourceLocation::Url { url } if url.is_empty()))
-        .map(|source| WireCitation::new(None, vec![source]))
+        .map(|source| (None, vec![source]))
         .collect()
 }
 

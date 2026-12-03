@@ -2,7 +2,7 @@ use serde_json::json;
 
 use super::{Citation, Source, SourceLocation, Span, attach, resolve};
 use crate::message::{AssistantContent, Text};
-use crate::wire::{SpanUnit, WireCitation, WireSpan};
+use crate::wire::{SpanUnit, WireSpan};
 
 fn url(url: &str) -> Source {
     Source::new(SourceLocation::Url {
@@ -66,12 +66,12 @@ fn attach_keeps_whole_block_citations_and_drops_unresolved_ones() {
         &mut text,
         Vec::new(),
         vec![
-            WireCitation::new(None, vec![url("https://a.example")]),
-            WireCitation::new(
+            (None, vec![url("https://a.example")]),
+            (
                 Some(span(4, 14, SpanUnit::Chars).quoted("Dock Seven")),
                 vec![url("https://b.example")],
             ),
-            WireCitation::new(
+            (
                 Some(span(4, 14, SpanUnit::Chars).quoted("Dock Eight")),
                 vec![url("https://c.example")],
             ),

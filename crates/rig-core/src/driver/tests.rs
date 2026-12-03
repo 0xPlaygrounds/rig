@@ -1180,7 +1180,7 @@ fn a_unary_embedding_records_its_model_and_usage_on_its_span() -> anyhow::Result
 }
 
 /// Stamping normalizes empty reported model and response id to `None` before
-/// `Traced::finish` records them on the telemetry span, while keeping usage.
+/// the operation traces them on the telemetry span, while keeping usage.
 #[test]
 fn a_modality_reply_normalizes_empty_model_and_id_before_recording_on_its_span()
 -> anyhow::Result<()> {

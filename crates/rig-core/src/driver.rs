@@ -373,9 +373,9 @@ where
     + 'static {
         let model = self.clone();
         async move {
-            let (reading, shared, span, provider) = model.open(request, Mode::Unary, extensions)?;
+            let (reading, shared, provider) = model.open(request, Mode::Unary, extensions)?;
             shared
-                .read_to_end(Some(reading), &span, &provider)
+                .read_to_end(Some(reading), &provider)
                 .await
                 .map_err(|(error, _)| error)
         }
@@ -398,8 +398,8 @@ where
         request: <W::Op as Operation>::Request,
         extensions: http::Extensions,
     ) -> Result<Streamed<W::Op>, ProviderError> {
-        let (reading, shared, span, provider) = self.open(request, Mode::Streaming, extensions)?;
-        Ok(Streamed::new(reading, shared, span, provider))
+        let (reading, shared, provider) = self.open(request, Mode::Streaming, extensions)?;
+        Ok(Streamed::new(reading, shared, provider))
     }
 
     /// [`Self::call`], with a failure paired with the request path of the
@@ -408,10 +408,10 @@ where
         &self,
         request: <W::Op as Operation>::Request,
     ) -> Result<<W::Op as Operation>::Response, (ProviderError, String)> {
-        let (reading, shared, span, provider) = self
+        let (reading, shared, provider) = self
             .open(request, Mode::Unary, http::Extensions::new())
             .map_err(|error| (error, String::new()))?;
-        shared.read_to_end(Some(reading), &span, &provider).await
+        shared.read_to_end(Some(reading), &provider).await
     }
 
     /// `request` prepared and encoded as [`Self::call`] would, with nothing
@@ -431,9 +431,9 @@ where
 
     /// The one entry to the driver: the operation's fold for the reply,
     /// the encoded payload, and the transport's reply, in `mode`, as the
-    /// reading that advances the reply, its state, the call's span and the
-    /// provider's name. A request the operation rejects fails here, before
-    /// it is encoded.
+    /// reading that advances the reply, its state under the call's span,
+    /// and the provider's name. A request the operation rejects fails here,
+    /// before it is encoded.
     #[allow(clippy::type_complexity)]
     fn open(
         &self,
@@ -446,7 +446,6 @@ where
             + WasmCompatSend
             + 'static,
             Shared<W::Op>,
-            tracing::Span,
             String,
         ),
         ProviderError,
@@ -485,7 +484,14 @@ where
             let _decoding = decoding.as_ref().map(tracing::Span::enter);
             reading.poll(shared, cx)
         };
-        Ok((reading, Shared::new(fold), span, provider))
+        Ok((
+            reading,
+            Shared {
+                span,
+                ..Shared::new(fold)
+            },
+            provider,
+        ))
     }
 }
 
@@ -685,18 +691,17 @@ pub(crate) async fn idle_within<F: Future>(
 impl<Op: Operation> Shared<Op> {
     /// Read the rest of the reply through `reading`, absorbing each event,
     /// then fold it with the provider's end: what a unary call and
-    /// [`Streamed::finish`] return. The first error, recorded on `span`, is
+    /// [`Streamed::finish`] return. The first error, recorded on the span, is
     /// the result, paired with the reply's request path.
     pub(crate) async fn read_to_end(
         mut self,
         mut reading: Option<impl FnMut(&mut Self, &mut Context<'_>) -> Poll<Option<()>>>,
-        span: &tracing::Span,
         provider: &str,
     ) -> Result<Op::Response, (ProviderError, String)> {
         loop {
             while let Some(item) = self.take() {
                 if let Err(error) = item {
-                    record_request_id(span, error.provider_request_id());
+                    record_request_id(&self.span, error.provider_request_id());
                     return Err((error, std::mem::take(&mut self.route)));
                 }
             }
@@ -853,8 +858,12 @@ pub(crate) fn decode_reply<W: Wire>(
     raw: serde_json::Value,
 ) -> Result<<W::Op as Operation>::Response, ProviderError> {
     let describe = wire.describe();
-    let fold = <W::Op as Operation>::fold(request, &mut Call::new(&describe, mode));
-    let mut shared = Shared::new(fold);
+    let mut call = Call::new(&describe, mode);
+    let fold = <W::Op as Operation>::fold(request, &mut call);
+    let mut shared = Shared {
+        span: call.span,
+        ..Shared::new(fold)
+    };
     let mut decoder = wire.decoder();
     let document = decoder.document();
     let fed = feed(&mut decoder, Some(document), &mut shared, frames);

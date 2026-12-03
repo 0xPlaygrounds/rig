@@ -220,7 +220,9 @@ impl<'ast> Visit<'ast> for Guard<'_> {
             {
                 self.report(
                     expr.span(),
-                    &format!("builds a {name} past the fold; hand a WireCitation to Out::cite"),
+                    &format!(
+                        "builds a {name} past the fold; hand a WireSpan and sources to Out::cite"
+                    ),
                 );
             }
         }

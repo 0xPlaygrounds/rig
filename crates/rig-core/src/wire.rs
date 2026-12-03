@@ -25,7 +25,7 @@ mod citation;
 pub mod document;
 pub(crate) mod secret;
 
-pub use citation::{SpanUnit, WireCitation, WireSpan};
+pub use citation::{SpanUnit, WireSpan};
 pub use secret::Secret;
 
 /// The request a wire sends, and how its reply is framed.
@@ -167,6 +167,13 @@ pub trait Operation: Sized + 'static {
         let _ = wire;
         Ok(request)
     }
+
+    /// Record `response` on the call's telemetry `span`, the one
+    /// [`Call::instrument`] ran it under, once the reply folded into it and
+    /// was stamped. Records nothing by default.
+    fn trace(span: &tracing::Span, response: &Self::Response) {
+        let _ = (span, response);
+    }
 }
 
 /// What a model keeps from preparing one request for the next
@@ -280,6 +287,8 @@ pub(crate) mod reply {
         pub(crate) request_id: Option<String>,
         pub(crate) document: Option<serde_json::Value>,
         pub(crate) route: String,
+        /// The call's telemetry span, which the response is traced on.
+        pub(crate) span: tracing::Span,
     }
 
     impl<Op: Operation> Shared<Op> {
@@ -294,6 +303,7 @@ pub(crate) mod reply {
                 request_id: None,
                 document: None,
                 route: String::new(),
+                span: tracing::Span::none(),
             }
         }
 
@@ -333,7 +343,9 @@ pub(crate) mod reply {
             }
             let reply = reply(provider, self.document.or(self.raw), self.request_id);
             let end = self.end.ok_or(ProviderError::Truncated)?;
-            self.fold.finish(end, reply)
+            let response = self.fold.finish(end, reply)?;
+            Op::trace(&self.span, &response);
+            Ok(response)
         }
     }
 

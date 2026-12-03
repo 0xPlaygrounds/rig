@@ -22,7 +22,7 @@ use rig_core::message::{
     DocumentRange, DocumentSourceKind, Image, ImageMediaType, Source, SourceLocation,
 };
 use rig_core::operation::{Block, CallFragment, Completion, Finish, merge};
-use rig_core::wire::{Out, WireCitation, WireEvent};
+use rig_core::wire::{Out, WireEvent, WireSpan};
 use serde_json::{Map, Value, json};
 
 use crate::completion::ConverseFrame;
@@ -355,12 +355,12 @@ impl StreamState {
     }
 }
 
-/// One Converse citation as a whole-block [`WireCitation`]: Converse cites
+/// One Converse citation as a whole-block citation: Converse cites
 /// each `citationsContent` block as a whole. A location kind this crate does
 /// not know, or a search result without its `source`, is `None` and stays
 /// only in the block's item. Ranges are as Anthropic's, which Converse
 /// relays: end exclusive, pages from 1, characters and chunks from 0.
-fn citation_of(citation: &Value) -> Option<WireCitation> {
+fn citation_of(citation: &Value) -> Option<(Option<WireSpan>, Vec<Source>)> {
     let (kind, at) = member(citation.get("location")?)?;
     let number = |key: &str| at.u64(key).and_then(|n| u32::try_from(n).ok());
     let range = || Some(number("start")?..number("end")?);
@@ -399,7 +399,7 @@ fn citation_of(citation: &Value) -> Option<WireCitation> {
     if !quoted.is_empty() {
         source = source.cited_text(quoted.concat());
     }
-    Some(WireCitation::new(None, vec![source]))
+    Some((None, vec![source]))
 }
 
 /// The image type a Converse image `format` names.

@@ -55,7 +55,7 @@ macro_rules! modality_operation {
             type Event = Infallible;
             type End = $response;
             type Response = $response;
-            type Fold = Traced<Self, $fold>;
+            type Fold = $fold;
             type Emit = Free;
 
             fn fold(request: &Self::Request, call: &mut Call<'_>) -> Self::Fold {
@@ -70,20 +70,17 @@ macro_rules! modality_operation {
                     telemetry,
                 )
                 .build();
-                call.instrument(span.clone());
+                call.instrument(span);
                 #[allow(clippy::redundant_closure_call)]
-                let inner = ($seed)(request, &*call);
-                Traced {
-                    inner,
-                    span,
-                    record: |span, response| {
-                        span.record_response(
-                            response.response_id.as_deref(),
-                            response.model.as_deref(),
-                            &response.usage,
-                        )
-                    },
-                }
+                ($seed)(request, &*call)
+            }
+
+            fn trace(span: &tracing::Span, response: &Self::Response) {
+                span.record_response(
+                    response.response_id.as_deref(),
+                    response.model.as_deref(),
+                    &response.usage,
+                );
             }
         }
     };
@@ -93,29 +90,6 @@ macro_rules! modality_operation {
             fold: Whole<Self>, seed: |_: &_, _: &Call<'_>| Whole::stamping(stamp_fn!($response)),
         });
     };
-}
-
-/// A fold whose response is recorded on the call's telemetry span.
-pub struct Traced<Op: Operation, F> {
-    inner: F,
-    span: tracing::Span,
-    record: fn(&tracing::Span, &Op::Response),
-}
-
-impl<Op, F> Fold<Op> for Traced<Op, F>
-where
-    Op: Operation,
-    F: Fold<Op>,
-{
-    fn absorb(&mut self, event: &Op::Event) -> Result<(), ProviderError> {
-        self.inner.absorb(event)
-    }
-
-    fn finish(self, end: Op::End, reply: Reply) -> Result<Op::Response, ProviderError> {
-        let response = self.inner.finish(end, reply)?;
-        (self.record)(&self.span, &response);
-        Ok(response)
-    }
 }
 
 /// Build a stamping function that writes the provider, transport request id

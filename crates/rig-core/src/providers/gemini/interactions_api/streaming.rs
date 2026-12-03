@@ -23,7 +23,7 @@ use crate::message::{
 use crate::operation::completion::merge;
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
-use crate::wire::{Decoder, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
+use crate::wire::{Decoder, Out, SpanUnit, WireEvent, WireFrame, WireSpan};
 
 /// Recognized Interactions SSE tags; unlisted tags classify as unknown.
 const KNOWN_EVENT_TYPES: &[&str] = &[
@@ -461,7 +461,7 @@ fn ending(status: Option<&str>, errors: &[Value]) -> (Option<FinishReason>, Opti
 /// web page, a `file_citation` a document and its page, a `place_citation`
 /// a place by its URL or id. Offsets count bytes of the item's text.
 /// Other annotations cite nothing.
-fn annotation_citation(annotation: &Value) -> Option<WireCitation> {
+fn annotation_citation(annotation: &Value) -> Option<(Option<WireSpan>, Vec<Source>)> {
     let field = |key: &str| annotation.str(key).map(str::to_owned);
     let (location, title) = match annotation.str("type")? {
         "url_citation" => (SourceLocation::Url { url: field("url")? }, field("title")),
@@ -506,7 +506,7 @@ fn annotation_citation(annotation: &Value) -> Option<WireCitation> {
             SpanUnit::Bytes,
         )
     });
-    Some(WireCitation::new(span, vec![source]))
+    Some((span, vec![source]))
 }
 
 /// The kind of step a `delta` type belongs to, for a step no `step.start`

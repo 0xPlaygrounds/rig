@@ -16,10 +16,12 @@ use super::completion::blocked_prompt_error;
 use super::completion::{map_google_finish_reason, usage_of};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{CallId, DocumentSourceKind, Image, ImageMediaType, MimeType, ToolName};
+use crate::message::{
+    CallId, DocumentSourceKind, Image, ImageMediaType, MimeType, Source, ToolName,
+};
 use crate::operation::{Block, Completion, Finish};
 use crate::providers::internal::wire;
-use crate::wire::{Decoder, Out, WireCitation, WireEvent, WireFrame};
+use crate::wire::{Decoder, Out, WireEvent, WireFrame, WireSpan};
 
 /// The recognizability markers of a `streamGenerateContent` chunk: every
 /// genuine frame carries `candidates`, `usageMetadata` and/or
@@ -68,12 +70,12 @@ pub struct GenerateContentDecoder {
     /// Where the part being written put its text.
     placement: Option<(usize, usize)>,
     /// The latest `groundingMetadata`'s citations, by block.
-    grounding: Vec<(usize, WireCitation)>,
+    grounding: Vec<(usize, (Option<WireSpan>, Vec<Source>))>,
     /// How many chunks carried parts: a reply over more than one counts a
     /// grounding segment's bytes in the whole answer, not in a part.
     chunks: usize,
     /// The `citationMetadata` sources of every chunk, by block.
-    recitations: Vec<(usize, WireCitation)>,
+    recitations: Vec<(usize, (Option<WireSpan>, Vec<Source>))>,
 }
 
 impl Decoder<Completion> for GenerateContentDecoder {

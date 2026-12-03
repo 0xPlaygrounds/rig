@@ -23,13 +23,13 @@ use crate::completion::{CompletionRequest, CompletionResponse, FinishReason, Usa
 use crate::error::ProviderError;
 use crate::message::citation;
 use crate::message::{
-    Api, AssistantContent, CallId, Image, LocalCallId, Opaque, Origin, Reasoning, Text, ToolCall,
-    ToolFunction, ToolName,
+    Api, AssistantContent, CallId, Image, LocalCallId, Opaque, Origin, Reasoning, Source, Text,
+    ToolCall, ToolFunction, ToolName,
 };
 use crate::streaming::{Item, Part, PartKind, StreamEvent};
 use crate::telemetry::{GenAiOperation, SpanBuilder, SpanCombinator};
 use crate::wire::{
-    Assembled, Call, Descriptor, Emit, Fold, Mode, Operation, Out, Reply, Shared, WireCitation,
+    Assembled, Call, Descriptor, Emit, Fold, Mode, Operation, Out, Reply, Shared, WireSpan,
 };
 
 /// Generating an assistant turn, unary or streamed.
@@ -324,7 +324,7 @@ struct Draft {
     item: serde_json::Value,
     body: Body,
     /// The citations of a text item, resolved when it closes.
-    citations: Vec<WireCitation>,
+    citations: Vec<(Option<WireSpan>, Vec<Source>)>,
 }
 
 /// Whether a closing item keeps its provider item as the block's native.
@@ -886,7 +886,7 @@ impl ReplyFold {
         &mut self,
         items: &mut VecDeque<Result<Item<StreamEvent>, ProviderError>>,
         index: usize,
-        citations: Vec<WireCitation>,
+        citations: Vec<(Option<WireSpan>, Vec<Source>)>,
         replace: bool,
     ) {
         let provider = self.origin.provider.as_str();
@@ -1621,13 +1621,14 @@ impl<'id> Out<'id, Completion> {
         fold.end_run(items)
     }
 
-    /// Add `citation` to the text item at wire `index`, open or ended. Its
-    /// span is resolved to bytes of the text when the item closes, or at
-    /// once for an item already closed. A span that does not resolve, or
-    /// covers other text than its `quoted`, drops the citation with a
-    /// warning, as do citations of an item that is not text: a citation
-    /// never fails a reply.
-    pub fn cite(&mut self, index: usize, citation: WireCitation) {
+    /// Add a citation to the text item at wire `index`, open or ended: the
+    /// span it covers as the provider counts it (`None` for the whole
+    /// block) and the sources behind it. The span is resolved to bytes of
+    /// the text when the item closes, or at once for an item already
+    /// closed. A span that does not resolve, or covers other text than its
+    /// `quoted`, drops the citation with a warning, as do citations of an
+    /// item that is not text: a citation never fails a reply.
+    pub fn cite(&mut self, index: usize, citation: (Option<WireSpan>, Vec<Source>)) {
         let shared = &mut *self.shared;
         let Shared { fold, items, .. } = shared;
         fold.cite_item(items, index, vec![citation], false);
@@ -1635,7 +1636,7 @@ impl<'id> Out<'id, Completion> {
 
     /// Put `citations` in place of the text item's own, for a provider that
     /// restates them; [`Self::cite`] otherwise.
-    pub fn set_citations(&mut self, index: usize, citations: Vec<WireCitation>) {
+    pub fn set_citations(&mut self, index: usize, citations: Vec<(Option<WireSpan>, Vec<Source>)>) {
         let shared = &mut *self.shared;
         let Shared { fold, items, .. } = shared;
         fold.cite_item(items, index, citations, true);

@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::json_utils::Lenient;
 use crate::message::{Source, SourceLocation};
-use crate::wire::{SpanUnit, WireCitation, WireSpan};
+use crate::wire::{SpanUnit, WireSpan};
 
 /// The answer text a reply wrote so far: each text block with its text, in
 /// order. Thought text is not answer text.
@@ -94,7 +94,7 @@ pub(super) fn grounding(
     placed: &[Option<(usize, usize)>],
     answer: &AnswerText,
     streamed: bool,
-) -> Vec<(usize, WireCitation)> {
+) -> Vec<(usize, (Option<WireSpan>, Vec<Source>))> {
     let chunks = metadata.arr("groundingChunks");
     metadata
         .arr("groundingSupports")
@@ -118,7 +118,7 @@ pub(super) fn grounding(
                 return None;
             }
             let (index, span) = segment(support.get("segment")?, placed, answer, streamed)?;
-            Some((index, WireCitation::new(Some(span), sources)))
+            Some((index, (Some(span), sources)))
         })
         .collect()
 }
@@ -204,7 +204,10 @@ fn chunk_source(chunk: &Value) -> Option<Source> {
 /// Gemini API's `citationSources` count bytes of the answer text. Vertex
 /// AI's `citations` do not state their unit, so each cites the first text
 /// block whole.
-pub(super) fn recitations(metadata: &Value, answer: &AnswerText) -> Vec<(usize, WireCitation)> {
+pub(super) fn recitations(
+    metadata: &Value,
+    answer: &AnswerText,
+) -> Vec<(usize, (Option<WireSpan>, Vec<Source>))> {
     let source = |citation: &Value| {
         let mut source = Source::new(SourceLocation::Url {
             url: citation.str("uri")?.to_owned(),
@@ -223,16 +226,13 @@ pub(super) fn recitations(metadata: &Value, answer: &AnswerText) -> Vec<(usize, 
             let len = end.checked_sub(start)?;
             let (index, at) = answer.locate(start)?;
             let span = WireSpan::new(at as u64, at.checked_add(len)? as u64, SpanUnit::Bytes);
-            Some((
-                index,
-                WireCitation::new(Some(span), vec![source(citation)?]),
-            ))
+            Some((index, (Some(span), vec![source(citation)?])))
         });
     let first = answer.blocks.first().map(|(index, _)| *index);
     let vertex = metadata
         .arr("citations")
         .iter()
-        .filter_map(|citation| Some((first?, WireCitation::new(None, vec![source(citation)?]))));
+        .filter_map(|citation| Some((first?, (None, vec![source(citation)?]))));
     gemini.chain(vertex).collect()
 }
 

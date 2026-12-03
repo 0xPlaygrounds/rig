@@ -743,9 +743,9 @@ fn a_decoder_writes_no_citation_past_the_fold() {
     }
     // Handing a citation to the fold, or a tracing span, passes.
     for source in [
-        "use crate::wire::{SpanUnit, WireCitation, WireSpan};
+        "use crate::wire::{SpanUnit, WireSpan};
          fn cite(out: &mut Out<'_, Completion>) {
-             out.cite(0, WireCitation::new(Some(WireSpan::new(0, 4, SpanUnit::Chars)), Vec::new()));
+             out.cite(0, (Some(WireSpan::new(0, 4, SpanUnit::Chars)), Vec::new()));
          }",
         "fn trace() { let span = tracing::Span::current(); let _ = span.id(); }",
     ] {

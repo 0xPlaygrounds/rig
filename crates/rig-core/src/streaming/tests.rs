@@ -91,7 +91,6 @@ async fn anthropic_partial_usage_reaches_the_relay_before_content() {
     let stream = Streamed::<Completion>::new(
         reading,
         Shared::new(ReplyFold::relayed("anthropic")),
-        tracing::Span::none(),
         "anthropic",
     );
     let mut relay = stream.into_relay();

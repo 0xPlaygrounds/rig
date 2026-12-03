@@ -23,7 +23,7 @@ use crate::message::{CallId, DocumentRange, Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire;
-use crate::wire::{Decoder, Out, WireCitation, WireEvent, WireFrame};
+use crate::wire::{Decoder, Out, WireEvent, WireFrame, WireSpan};
 
 /// Recognized Messages event tags; any other tag classifies as unknown.
 /// `message` is the whole message a unary reply is.
@@ -187,12 +187,12 @@ fn finish_of(reason: &str, details: Option<&Value>) -> (Option<FinishReason>, Op
     (Some(reason), None)
 }
 
-/// One Messages citation as a whole-block [`WireCitation`]: Anthropic
+/// One Messages citation as a whole-block citation: Anthropic
 /// cites each text block as a whole. A location kind rig does not know, or
 /// one without the field that names its source, is `None` and stays only in
 /// the block's native item, as does `encrypted_index`. Document ranges end
 /// exclusive, pages count from 1, characters and blocks from 0.
-fn citation_of(citation: &Value) -> Option<WireCitation> {
+fn citation_of(citation: &Value) -> Option<(Option<WireSpan>, Vec<Source>)> {
     let number = |key: &str| citation.u64(key).and_then(|n| u32::try_from(n).ok());
     let range = |start: &str, end: &str| Some(number(start)?..number(end)?);
     let location = match citation.str("type")? {
@@ -234,7 +234,7 @@ fn citation_of(citation: &Value) -> Option<WireCitation> {
     if let Some(cited) = citation.str("cited_text") {
         source = source.cited_text(cited);
     }
-    Some(WireCitation::new(None, vec![source]))
+    Some((None, vec![source]))
 }
 
 /// What an open content block is, for the checks its end makes.
@@ -373,7 +373,7 @@ impl MessagesDecoder {
             _ => (Block::Opaque { replay: true }, Kind::Opaque, None),
         };
         let text = text.unwrap_or_default().to_owned();
-        let citations: Vec<WireCitation> = match kind {
+        let citations: Vec<(Option<WireSpan>, Vec<Source>)> = match kind {
             Kind::Text => block
                 .arr("citations")
                 .iter()
