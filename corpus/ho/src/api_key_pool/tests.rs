@@ -195,7 +195,7 @@ fn a_rate_limited_and_a_refused_key_fail_over_to_the_spare() {
     let records = &app.world().resource::<Collected<EffectRecorded>>().0;
     let records: Vec<String> = records
         .iter()
-        .map(|record| format!("{:?}", record.0))
+        .map(|record| format!("{:?}", record.record()))
         .collect();
     let mut saved = String::new();
     for entry in walk(home.session(&id).path()) {

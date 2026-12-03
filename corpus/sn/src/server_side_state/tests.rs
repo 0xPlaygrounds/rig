@@ -329,7 +329,8 @@ fn sends_only_the_new_part_while_the_server_holds_the_rest() {
     let logged = records
         .iter()
         .rev()
-        .find_map(|EffectRecorded(record)| match &record.kind {
+        .map(EffectRecorded::record)
+        .find_map(|record| match &record.kind {
             EffectKind::Completion { request, .. } => Some(body(request).len()),
             _ => None,
         });

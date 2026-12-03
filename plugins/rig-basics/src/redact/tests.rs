@@ -1169,7 +1169,7 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
         .add_systems(
             Last,
             |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
-                for EffectRecorded(record) in records.read() {
+                for record in records.read().map(EffectRecorded::record) {
                     if let Ok(text) = serde_json::to_string(record) {
                         seen.0.push(text);
                     }
@@ -1231,7 +1231,7 @@ fn a_printed_token_as_plugins_read_it(test: &str) -> (Vec<String>, Vec<String>) 
         .add_systems(
             PostUpdate,
             |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
-                for EffectRecorded(record) in records.read() {
+                for record in records.read().map(EffectRecorded::record) {
                     seen.records
                         .push(serde_json::to_string(record).unwrap_or_default());
                 }

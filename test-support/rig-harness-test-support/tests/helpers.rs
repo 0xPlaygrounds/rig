@@ -60,7 +60,7 @@ fn a_scripted_catalog_model_answers_in_a_session_directory_and_its_work_is_colle
         .resource::<Collected<EffectRecorded>>()
         .0
         .iter()
-        .map(|EffectRecorded(record)| record.kind.name().to_owned())
+        .map(|recorded| recorded.record().kind.name().to_owned())
         .collect();
     assert!(kinds.iter().any(|kind| kind == "tool_call"), "{kinds:?}");
     assert!(home.session(&id).path().is_dir());

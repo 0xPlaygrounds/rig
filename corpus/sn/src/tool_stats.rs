@@ -265,7 +265,7 @@ fn count(
     worker: Option<Res<Worker>>,
 ) {
     let mut project = Vec::new();
-    for EffectRecorded(record) in recorded.read() {
+    for record in recorded.read().map(EffectRecorded::record) {
         let Some((tool, totals)) = Totals::of(record) else {
             continue;
         };
