@@ -1633,3 +1633,8 @@ fn a_models_dev_refresh_follows_the_api_a_model_moves_to() {
         (Some(Format::Anthropic), false)
     );
 }
+
+#[test]
+fn probe_this_test_fails_on_purpose() {
+    assert_eq!(std::env::var("RIG_PROBE_NEVER_SET").ok(), Some("set".to_owned()));
+}
