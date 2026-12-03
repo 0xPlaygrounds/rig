@@ -459,3 +459,20 @@ fn a_push_after_an_over_limit_recording_refuses_once() {
         assert_eq!(framer.push(b"data: after\n\n").count(), 0, "field {field}");
     }
 }
+
+/// A refused framer stays refused for recording methods too: neither
+/// `push_recording` nor `finish_recording` yields events or lines afterward.
+#[test]
+fn a_refused_sse_framer_records_nothing_more() {
+    let mut framer = SseFramer::with_limit(1);
+    let events: Vec<_> = framer.push(b"xx").collect();
+    assert_eq!(events, [Err(TooLarge { limit: 1, asked: 2 })]);
+
+    let recorded = framer.push_recording(b"data: x\n\ndata: tail");
+    assert!(recorded.events.is_empty());
+    assert!(recorded.lines.is_empty());
+
+    let finished = framer.finish_recording();
+    assert!(finished.events.is_empty());
+    assert!(finished.lines.is_empty());
+}

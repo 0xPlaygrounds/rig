@@ -362,6 +362,9 @@ impl SseFramer {
 
     /// Feed a chunk and retain parsed events with source ranges for recording.
     pub fn push_recording(&mut self, chunk: &[u8]) -> SseBatch {
+        if self.refused {
+            return SseBatch::default();
+        }
         let mut batch = SseBatch::default();
         self.push_inner(chunk, &mut SseMode::Recording(&mut batch));
         batch
@@ -370,6 +373,9 @@ impl SseFramer {
     /// Retain an incomplete final event for a recording, without changing
     /// the normal SSE rule that EOF does not dispatch it.
     pub fn finish_recording(&mut self) -> SseBatch {
+        if self.refused {
+            return SseBatch::default();
+        }
         let mut batch = SseBatch::default();
         if self.bom_prefix > 0 {
             self.buffer
