@@ -12,6 +12,14 @@
 //! with a [`ScriptError`]. [`Fake::settled`] tells a test when the fake has taken in
 //! what the client sent and is waiting, so it knows what a clock move releases.
 //!
+//! The shapes come from public documentation where it exists: RFC 6455 and RFC 9112
+//! for the handshake and HTTP framing, the WHATWG HTML standard for server-sent
+//! events, the OpenAI API reference for Realtime and Responses events, Google's Live
+//! API reference for Gemini Live, and Twilio's Media Streams reference for the phone
+//! stream. The GPT Live shapes (the `/v1/live/sessions` endpoints, the session create
+//! body and the `session.*` events) have no public reference; they follow observed
+//! sessions and may lag the service.
+//!
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! use rig_live_fakes::{Audio, Clock, Fake, Protocol, Script};
@@ -108,14 +116,16 @@ impl Fake {
     }
 
     /// Waits until the script has played every step, then returns the frames recorded
-    /// so far. The fake keeps serving and recording afterwards; a frame after the last
-    /// step fails nothing, so a script that must see the client finish expects its
-    /// close.
+    /// so far. The fake keeps serving and recording afterwards. A frame queued when
+    /// the last step ends must have been matched; one that arrives later fails
+    /// nothing. So a client must not answer the last step, or the script expects that
+    /// answer, its close included.
     ///
     /// # Errors
-    /// The first step that failed, [`ScriptError::Unmatched`] when a client frame taken
-    /// in was left unmatched, [`ScriptError::Overflow`] when frames were lost, or
-    /// [`ScriptError::Stopped`] when the engine died.
+    /// The first step that failed, [`ScriptError::Invalid`] when a client broke the
+    /// protocol, [`ScriptError::Unmatched`] when a client frame was left unmatched,
+    /// [`ScriptError::Overflow`] when frames were lost, or [`ScriptError::Stopped`]
+    /// when the engine died.
     pub async fn finish(&self) -> Result<Vec<Frame>, ScriptError> {
         let mut done = self.done.clone();
         let outcome = match done.wait_for(Option::is_some).await {

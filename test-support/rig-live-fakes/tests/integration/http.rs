@@ -1,10 +1,13 @@
-//! Plain HTTP: a server-sent event stream paced by the clock, then an error response.
+//! Plain HTTP: a server-sent event stream paced by the clock, then an error response,
+//! and responses without a body.
 
 use rig_live_fakes::{Clock, Fake, Protocol, Script};
 use serde_json::{Value, json};
 use std::time::Duration;
 
 use crate::{Result, ensure, kinds, within};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 #[tokio::test]
 async fn an_event_stream_is_paced_by_the_clock_and_ends_at_the_next_request() -> Result {
@@ -72,4 +75,31 @@ async fn an_event_stream_is_paced_by_the_clock_and_ends_at_the_next_request() ->
         kinds(&frames) == ["POST", "POST"],
         format!("{:?}", kinds(&frames)),
     )
+}
+
+#[tokio::test]
+async fn head_204_and_304_responses_carry_no_body() -> Result {
+    let body = json!({"a": 1});
+    let script = Script::new()
+        .expect(json!({"method": "HEAD"}))
+        .respond(200, body.clone())
+        .expect(json!({"method": "DELETE"}))
+        .respond(204, body.clone())
+        .expect(json!({"method": "GET"}))
+        .respond(304, body);
+    let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
+    for method in ["HEAD", "DELETE", "GET"] {
+        let mut tcp = TcpStream::connect(fake.http_url().trim_start_matches("http://")).await?;
+        let request = format!("{method} /a HTTP/1.1\r\nHost: a\r\n\r\n");
+        tcp.write_all(request.as_bytes()).await?;
+        let mut answer = String::new();
+        within(tcp.read_to_string(&mut answer)).await??;
+        let length = answer.to_ascii_lowercase().contains("content-length");
+        ensure(
+            answer.ends_with("\r\n\r\n") && length == (method == "HEAD"),
+            format!("{method}: {answer:?}"),
+        )?;
+    }
+    within(fake.finish()).await??;
+    Ok(())
 }

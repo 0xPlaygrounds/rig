@@ -1,4 +1,5 @@
-//! The engine: an unexpected or leftover frame fails the script, and time is virtual.
+//! The engine: an unexpected, leftover or invalid frame or an overflow fails the script,
+//! and time is virtual.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -9,28 +10,113 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::{Result, at, connect, ensure, next, send, within};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 #[tokio::test]
-async fn a_frame_with_the_wrong_opcode_fails_the_script_with_both_frames() -> Result {
+async fn a_frame_with_the_wrong_opcode_fails_the_script_before_any_match() -> Result {
     let script = Script::new()
         .expect(json!({"upgrade": "websocket"}))
-        .expect(json!({"type": "response.cancel"}))
+        .expect(json!({}))
         .send([json!({"type": "never.sent"})]);
     let fake = Fake::start(Protocol::OpenAiRealtime, script, &Clock::new()).await?;
     let mut ws = connect(&fake.ws_url()).await?;
-    // The right JSON in a binary frame, which Realtime does not use.
+    // JSON in a binary frame, which Realtime does not use.
     let cancel = json!({"type": "response.cancel"}).to_string();
     ws.send(Message::binary(cancel.clone().into_bytes()))
         .await?;
 
     let failed = within(fake.finish()).await?;
-    let expected = ScriptError::Unexpected {
+    let expected = ScriptError::Invalid {
         step: 1,
-        expected: json!({"type": "response.cancel"}),
+        conn: 0,
+        reason: "a binary frame on a text protocol".into(),
         actual: json!({"binary": STANDARD.encode(cancel)}),
     };
     ensure(failed == Err(expected), format!("{failed:?}"))?;
     ensure(fake.frames().len() == 2, "the failing frame is recorded")
+}
+
+#[tokio::test]
+async fn an_invalid_handshake_or_body_fails_even_a_match_all_script() -> Result {
+    const KEY: &str =
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    const UPGRADE: &str = "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
+    let invalid = [
+        format!("{UPGRADE}{KEY}\r\n"),
+        format!("{UPGRADE}Host: a\r\n{KEY}Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n"),
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_owned(),
+    ];
+    for request in invalid {
+        let script = Script::new().ignore(json!({})).expect(json!({}));
+        let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
+        let answer = exchange(&fake, &request, true).await?;
+        ensure(
+            answer.starts_with("HTTP/1.1 400"),
+            format!("answer {answer}"),
+        )?;
+        let failed = within(fake.finish()).await?;
+        ensure(
+            matches!(failed, Err(ScriptError::Invalid { step: 0, .. })),
+            format!("{request:?}: {failed:?}"),
+        )?;
+    }
+
+    // `Connection` is a list that may span header lines.
+    let split = format!(
+        "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\n{KEY}\r\n"
+    );
+    let script = Script::new().expect(json!({"upgrade": "websocket"}));
+    let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
+    let answer = exchange(&fake, &split, false).await?;
+    ensure(
+        answer.starts_with("HTTP/1.1 101"),
+        format!("answer {answer}"),
+    )?;
+    within(fake.finish()).await??;
+    Ok(())
+}
+
+/// Writes `request` on a raw connection and reads the answer's head, or the whole
+/// answer when `to_end`, after closing the writing side.
+async fn exchange(fake: &Fake, request: &str, to_end: bool) -> Result<String> {
+    let mut tcp = TcpStream::connect(fake.http_url().trim_start_matches("http://")).await?;
+    tcp.write_all(request.as_bytes()).await?;
+    let mut answer = Vec::new();
+    if to_end {
+        tcp.shutdown().await?;
+        within(tcp.read_to_end(&mut answer)).await??;
+    } else {
+        while !answer.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            within(tcp.read_exact(&mut byte)).await??;
+            answer.extend(byte);
+        }
+    }
+    Ok(String::from_utf8(answer)?)
+}
+
+#[tokio::test]
+async fn a_recording_overflow_ends_a_script_waiting_at_expect() -> Result {
+    // The recording holds 65,536 frames; the opening is one of them.
+    const FRAMES: usize = 1 << 16;
+    let script = Script::new()
+        .ignore(json!({"type": "input_audio_buffer.append"}))
+        .expect(json!({"upgrade": "websocket"}))
+        .expect(json!({"type": "never.sent"}));
+    let fake = Fake::start(Protocol::OpenAiRealtime, script, &Clock::new()).await?;
+    let mut ws = connect(&fake.ws_url()).await?;
+    let append = json!({"type": "input_audio_buffer.append"}).to_string();
+    for _ in 0..FRAMES {
+        ws.feed(Message::text(append.clone())).await?;
+    }
+    ws.flush().await?;
+
+    let failed = within(fake.finish()).await?;
+    ensure(
+        failed == Err(ScriptError::Overflow(FRAMES)),
+        format!("{failed:?}"),
+    )
 }
 
 #[tokio::test]
@@ -90,8 +176,8 @@ async fn a_wait_holds_until_the_clock_reaches_its_end() -> Result {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn paced_audio_follows_the_clock_while_clients_keep_sending_ignored_frames() -> Result {
-    // Each noise socket sends this many frames; all of them stay under the recording cap.
-    const NOISE: usize = 7_500;
+    const SOCKETS: usize = 4;
+    const NOISE: usize = 2_000;
     let script = Script::new()
         .ignore(json!({"type": "input_audio_buffer.append"}))
         .ignore(json!({"path": "/noise"}))
@@ -101,11 +187,12 @@ async fn paced_audio_follows_the_clock_while_clients_keep_sending_ignored_frames
     let clock = Clock::new();
     let fake = Fake::start(Protocol::OpenAiRealtime, script, &clock).await?;
     let mut ws = connect(&fake.ws_url()).await?;
+    let (first, _) = next(&mut ws).await?;
 
     // Microphone audio the script ignores, from several sockets without pause, so
-    // client frames are waiting whenever a paced frame falls due.
+    // client frames are queued while the clock makes the next frame due.
     let mut senders = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..SOCKETS {
         let mut noise = connect(&format!("{}/noise", fake.ws_url())).await?;
         senders.push(tokio::spawn(async move {
             let append = json!({"type": "input_audio_buffer.append", "audio": "AAAA"}).to_string();
@@ -115,31 +202,34 @@ async fn paced_audio_follows_the_clock_while_clients_keep_sending_ignored_frames
             Ok::<_, tokio_tungstenite::tungstenite::Error>(noise)
         }));
     }
-    for frame in 0..3 {
-        if frame > 0 {
-            clock.advance(Duration::from_millis(20));
-        }
-        let (delta, _) = next(&mut ws).await?;
-        ensure(
-            at(&delta, "/type") == "response.output_audio.delta",
-            format!("{delta}"),
-        )?;
-    }
-    // A fake that drained the queue before each due frame would have taken nearly all
-    // the noise in by now; one that keeps to the clock has taken a small part.
-    let taken = fake.frames().len();
-    ensure(
-        taken < 4 * NOISE,
-        "the stream waited for the client to stop sending",
-    )?;
+    clock.advance(Duration::from_millis(20));
+    let (second, _) = next(&mut ws).await?;
 
     // Kept open until the script ends, so their endings are not client frames.
     let mut noise = Vec::new();
     for sender in senders {
         noise.push(within(sender).await???);
     }
+    // All the noise is in and the last frame is not yet due, so none is on its way.
+    within(fake.settled(1 + SOCKETS * (1 + NOISE))).await?;
+    ensure(
+        ws.next().now_or_never().is_none(),
+        "a frame before its time",
+    )?;
+    clock.advance(Duration::from_millis(20));
+    let (third, _) = next(&mut ws).await?;
+    for delta in [&first, &second, &third] {
+        ensure(
+            at(delta, "/type") == "response.output_audio.delta",
+            format!("{delta}"),
+        )?;
+    }
     send(&mut ws, json!({"type": "done"})).await?;
-    within(fake.finish()).await??;
+    let frames = within(fake.finish()).await??;
     drop(noise);
-    Ok(())
+    let times: Vec<Duration> = frames.iter().map(|frame| frame.at).collect();
+    ensure(
+        frames.len() == 2 + SOCKETS * (1 + NOISE) && times.is_sorted(),
+        "every frame is recorded, in the order of the clock",
+    )
 }

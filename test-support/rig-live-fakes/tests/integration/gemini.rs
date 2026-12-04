@@ -24,7 +24,8 @@ async fn calls_are_answered_by_id_then_audio_bursts_and_a_stale_resume_is_refuse
         .send([json!({"serverContent": {"turnComplete": true}})])
         .expect(json!({"close": {"code": 1000}}))
         .expect(json!({"upgrade": "websocket"}))
-        .expect(json!({"setup": {"sessionResumption": {"handle": "stale"}}}))
+        .expect(json!({"setup": {"model": "models/gemini-live",
+            "sessionResumption": {"handle": "stale"}}}))
         .close(1007, "invalid resumption handle");
     let clock = Clock::new();
     let fake = Fake::start(Protocol::GeminiLive, script, &clock).await?;
@@ -63,7 +64,7 @@ async fn calls_are_answered_by_id_then_audio_bursts_and_a_stale_resume_is_refuse
     let mut again = connect(&url).await?;
     send(
         &mut again,
-        json!({"setup": {"sessionResumption": {"handle": "stale"}}}),
+        json!({"setup": {"model": "models/gemini-live", "sessionResumption": {"handle": "stale"}}}),
     )
     .await?;
     let refused = next(&mut again).await;

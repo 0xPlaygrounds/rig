@@ -12,8 +12,11 @@ const MAX_AUDIO_FRAME: u64 = 1 << 20;
 /// Every client frame is recorded. A frame that matches an [`ignore`](Script::ignore)
 /// pattern is never offered to an [`expect`](Script::expect) or an [`Audio::until`]
 /// pattern; every other frame must match the next `expect` step, or the script fails.
-/// A frame taken in while the script waits or streams and still unmatched when the
-/// script ends fails it too. Patterns match as a subset: every key of a pattern object
+/// A frame that reached the fake before the script ended and is still unmatched then
+/// fails it too, a client's close included; only a socket's answer to a
+/// [`close`](Script::close) step needs no match. A frame that breaks the protocol (an
+/// invalid handshake or request, or a wrong opcode) fails the script before any pattern
+/// sees it. Patterns match as a subset: every key of a pattern object
 /// must be present and match recursively, arrays match element by element at equal
 /// length, and anything else must be equal.
 #[derive(Clone, Debug, Default)]
@@ -37,9 +40,10 @@ pub(crate) enum Step {
 /// An [`audio`](Script::audio) step: `frames` frames of the protocol's frame length.
 ///
 /// A connection's audio is one stream: its frames are numbered and timestamped from
-/// the connection's opening, and a step continues where the previous one ended. A
-/// paced step sends each frame once the clock reaches the frame's start; a burst sends
-/// them all at once, as a model that generates faster than real time does.
+/// the connection's opening (a phone stream's from its `start` event), and a step
+/// continues where the previous one ended. A paced step sends each frame once the
+/// clock reaches the frame's start; a burst sends them all at once, as a model that
+/// generates faster than real time does.
 #[derive(Clone, Debug)]
 pub struct Audio {
     pub(crate) frames: u32,

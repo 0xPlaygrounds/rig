@@ -16,13 +16,13 @@ async fn the_gateway_streams_mulaw_and_records_the_application_replies() -> Resu
     let start = json!({"accountSid": "AC1", "streamSid": "MZ1", "callSid": "CA1",
         "tracks": ["inbound"], "customParameters": {},
         "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}});
+    // The stream starts 500 ms after `connected`, and its timestamps count from there.
     // Two audio steps make one stream: chunks and timestamps run on across them.
     let script = Script::new()
         .dial(&url)
-        .send([
-            json!({"event": "connected", "protocol": "Call", "version": "1.0.0"}),
-            json!({"event": "start", "streamSid": "MZ1", "start": start}),
-        ])
+        .send([json!({"event": "connected", "protocol": "Call", "version": "1.0.0"})])
+        .wait(Duration::from_millis(500))
+        .send([json!({"event": "start", "streamSid": "MZ1", "start": start})])
         .audio(Audio::speech(2))
         .audio(Audio::silence(1))
         .expect(json!({"event": "media", "streamSid": "MZ1"}))
@@ -38,9 +38,14 @@ async fn the_gateway_streams_mulaw_and_records_the_application_replies() -> Resu
     let mut ws = tokio_tungstenite::accept_async(tcp).await?;
     let mut received = Vec::new();
     while received.len() < 5 {
-        if received.len() == 3 || received.len() == 4 {
+        let wait = match received.len() {
+            1 => 500,
+            3 | 4 => 20,
+            _ => 0,
+        };
+        if wait > 0 {
             within(fake.settled(0)).await?;
-            clock.advance(Duration::from_millis(20));
+            clock.advance(Duration::from_millis(wait));
         }
         if let Message::Text(text) = within(ws.next()).await?.ok_or("ended")?? {
             received.push(serde_json::from_str::<Value>(text.as_str())?);

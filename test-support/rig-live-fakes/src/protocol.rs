@@ -28,8 +28,8 @@ pub enum Protocol {
     GeminiLive,
     /// A Twilio media stream: JSON text frames; server events after `connected` get a
     /// string `sequenceNumber` from 1; audio is `media` events with the `streamSid` of
-    /// the last `start` sent and a per-stream `chunk` and `timestamp`, 8 kHz mu-law,
-    /// 20 ms frames.
+    /// the last `start` sent and a `chunk` from 1 and a `timestamp` from 0 counted from
+    /// that `start`, 8 kHz mu-law, 20 ms frames.
     PhoneMedia,
     /// Plain HTTP and server-sent events. Its sockets carry JSON text frames, and its
     /// audio is a synthetic `{"delta": base64}` event that models no provider, 24 kHz
@@ -81,6 +81,11 @@ impl Protocol {
         fields.entry(key).or_insert(Value::String(value));
     }
 
+    /// Whether a sent server event starts a new audio stream on its connection.
+    pub(crate) fn starts_stream(self, event: &Value) -> bool {
+        self == Self::PhoneMedia && event.get("event").and_then(Value::as_str) == Some("start")
+    }
+
     /// Notes the ids a sent server event gives the audio events that follow it.
     pub(crate) fn observe(self, event: &Value, context: &mut Map<String, Value>) {
         let at = |pointer: &str| event.pointer(pointer).filter(|v| !v.is_null()).cloned();
@@ -116,18 +121,17 @@ impl Protocol {
         }
     }
 
-    /// The JSON of a client frame. Text that is not JSON is a string. Binary is
-    /// `{"binary": base64}` unless the protocol carries JSON in binary frames and it
-    /// parses, so a client that frames JSON wrongly fails its `expect`.
-    pub(crate) fn decode(self, message: &Message) -> Value {
+    /// The JSON of a client frame. Text that is not JSON is a string. A binary frame
+    /// is an error with its value `{"binary": base64}` and the reason, unless the
+    /// protocol carries JSON in binary frames and it parses.
+    pub(crate) fn decode(self, message: &Message) -> Result<Value, (Value, &'static str)> {
         match message {
-            Message::Text(text) => serde_json::from_str(text.as_str())
-                .unwrap_or_else(|_| Value::String(text.as_str().to_owned())),
-            Message::Binary(bytes) => (self == Self::GeminiLive)
-                .then(|| serde_json::from_slice(bytes).ok())
-                .flatten()
-                .unwrap_or_else(|| binary(bytes)),
-            _ => Value::Null,
+            Message::Text(text) => Ok(serde_json::from_str(text.as_str())
+                .unwrap_or_else(|_| Value::String(text.as_str().to_owned()))),
+            Message::Binary(bytes) if self == Self::GeminiLive => serde_json::from_slice(bytes)
+                .map_err(|_| (binary(bytes), "a binary frame that is not JSON")),
+            Message::Binary(bytes) => Err((binary(bytes), "a binary frame on a text protocol")),
+            _ => Ok(Value::Null),
         }
     }
 

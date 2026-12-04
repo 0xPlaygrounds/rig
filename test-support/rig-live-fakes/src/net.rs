@@ -51,15 +51,22 @@ pub(crate) async fn accept(listener: TcpListener, shared: Arc<Shared>) {
 
 async fn connection(tcp: TcpStream, shared: Arc<Shared>) {
     let mut stream = BufReader::new(tcp);
-    let Ok(head) = read_head(&mut stream).await else {
-        return;
+    let head = match read_head(&mut stream).await {
+        Ok(Some(head)) => head,
+        // The client closed without sending a byte.
+        Ok(None) => return,
+        Err(error) => {
+            let reason = format!("invalid request head: {error}");
+            shared
+                .reject(shared.conn(), json!({ "request": null }), 0, reason)
+                .await;
+            let _ = write_unary(stream.get_mut(), "", 400, &json!("invalid request")).await;
+            return;
+        }
     };
     let conn = shared.conn();
-    let upgrade = head
-        .header("upgrade")
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
     // A failed write only means the client went away.
-    let _ = if upgrade {
+    let _ = if head.has_token("upgrade", "websocket") {
         upgrade_socket(stream, head, conn, shared).await
     } else {
         http(stream, head, conn, shared).await
@@ -74,11 +81,34 @@ struct Head {
 }
 
 impl Head {
-    fn header(&self, name: &str) -> Option<&str> {
+    /// Every value of the header `name`, in order.
+    fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
         self.headers
             .iter()
-            .find(|(key, _)| key == name)
+            .filter(move |(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    /// The value of a header that may appear at most once: `Ok(None)` when it is
+    /// absent, `Err` when it is repeated.
+    fn single<'a>(&'a self, name: &'a str) -> Result<Option<&'a str>, ()> {
+        let mut values = self.values(name);
+        match (values.next(), values.next()) {
+            (value, None) => Ok(value),
+            _ => Err(()),
+        }
+    }
+
+    /// The comma-separated items of every value of a list-valued header.
+    fn items<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.values(name)
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+    }
+
+    fn has_token(&self, name: &str, token: &str) -> bool {
+        self.items(name)
+            .any(|item| item.eq_ignore_ascii_case(token))
     }
 
     fn frame(&self, last: (&str, Value)) -> Value {
@@ -107,25 +137,24 @@ impl Head {
 
     /// The `Sec-WebSocket-Key` of a valid RFC 6455 opening handshake.
     fn websocket_key(&self) -> Result<&str, &'static str> {
-        let has_token = |name: &str, token: &str| {
-            self.header(name).is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|item| item.trim().eq_ignore_ascii_case(token))
-            })
-        };
         if self.method != "GET" || self.version != "HTTP/1.1" {
             return Err("a WebSocket opening must be an HTTP/1.1 GET");
         }
-        if !has_token("connection", "upgrade") {
+        if !matches!(self.single("host"), Ok(Some(_))) {
+            return Err("Host must appear once");
+        }
+        if !self.has_token("upgrade", "websocket") {
+            return Err("Upgrade must include websocket");
+        }
+        if !self.has_token("connection", "upgrade") {
             return Err("Connection must include Upgrade");
         }
-        if self.header("sec-websocket-version") != Some("13") {
-            return Err("Sec-WebSocket-Version must be 13");
+        if self.single("sec-websocket-version") != Ok(Some("13")) {
+            return Err("Sec-WebSocket-Version must be 13, once");
         }
-        let key = self
-            .header("sec-websocket-key")
-            .ok_or("Sec-WebSocket-Key is missing")?;
+        let Ok(Some(key)) = self.single("sec-websocket-key") else {
+            return Err("Sec-WebSocket-Key must appear once");
+        };
         match STANDARD.decode(key) {
             Ok(nonce) if nonce.len() == 16 => Ok(key),
             _ => Err("Sec-WebSocket-Key must be 16 bytes in base64"),
@@ -150,10 +179,13 @@ fn multimap(pairs: impl Iterator<Item = (String, String)>) -> Map<String, Value>
     map
 }
 
-async fn read_head<R: AsyncBufRead + Unpin>(stream: &mut R) -> io::Result<Head> {
+/// The request head, or `None` when the stream ends before its first byte.
+async fn read_head<R: AsyncBufRead + Unpin>(stream: &mut R) -> io::Result<Option<Head>> {
     let mut limited = stream.take(MAX_HEAD);
     let mut line = String::new();
-    limited.read_line(&mut line).await?;
+    if limited.read_line(&mut line).await? == 0 {
+        return Ok(None);
+    }
     let mut request = line.split_whitespace();
     let (Some(method), Some(target), Some(version)) =
         (request.next(), request.next(), request.next())
@@ -169,16 +201,15 @@ async fn read_head<R: AsyncBufRead + Unpin>(stream: &mut R) -> io::Result<Head> 
         }
         let line = line.trim_end();
         if line.is_empty() {
-            return Ok(Head {
+            return Ok(Some(Head {
                 method,
                 target,
                 version,
                 headers,
-            });
+            }));
         }
-        if let Some((key, value)) = line.split_once(':') {
-            headers.push((key.trim().to_ascii_lowercase(), value.trim().to_owned()));
-        }
+        let (key, value) = line.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
+        headers.push((key.trim().to_ascii_lowercase(), value.trim().to_owned()));
     }
 }
 
@@ -191,9 +222,9 @@ async fn upgrade_socket(
     let key = match head.websocket_key() {
         Ok(key) => key,
         Err(reason) => {
-            let frame = head.frame(("upgrade", json!({ "rejected": reason })));
-            shared.push(conn, frame, 0, false).await;
-            return write_unary(stream.get_mut(), 400, &json!(reason)).await;
+            let frame = head.frame(("upgrade", json!("rejected")));
+            shared.reject(conn, frame, 0, reason.to_owned()).await;
+            return write_unary(stream.get_mut(), &head.method, 400, &json!(reason)).await;
         }
     };
     let mut answer = format!(
@@ -201,12 +232,10 @@ async fn upgrade_socket(
         derive_accept_key(key.as_bytes())
     );
     let supported = shared.protocol.subprotocols();
-    if let Some(chosen) = head.header("sec-websocket-protocol").and_then(|offered| {
-        offered
-            .split(',')
-            .map(str::trim)
-            .find(|offer| supported.contains(offer))
-    }) {
+    if let Some(chosen) = head
+        .items("sec-websocket-protocol")
+        .find(|offer| supported.contains(offer))
+    {
         answer.push_str(&format!("Sec-WebSocket-Protocol: {chosen}\r\n"));
     }
     answer.push_str("\r\n");
@@ -252,8 +281,12 @@ pub(crate) async fn run_socket<S>(
                     }
                     Ok(message @ (Message::Text(_) | Message::Binary(_))) => {
                         let size = message.len();
-                        let value = shared.protocol.decode(&message);
-                        shared.push(conn, value, size, false).await;
+                        match shared.protocol.decode(&message) {
+                            Ok(value) => shared.push(conn, value, size, false).await,
+                            Err((value, reason)) => {
+                                shared.reject(conn, value, size, reason.to_owned()).await;
+                            }
+                        }
                     }
                     Ok(_) => {}
                     Err(_) => break,
@@ -288,7 +321,15 @@ async fn http(
     conn: usize,
     shared: Arc<Shared>,
 ) -> io::Result<()> {
-    let body = read_body(&mut stream, &head).await?;
+    let body = match read_body(&mut stream, &head).await {
+        Ok(body) => body,
+        Err(error) => {
+            let frame = head.frame(("body", Value::Null));
+            let reason = format!("invalid request body: {error}");
+            shared.reject(conn, frame, 0, reason).await;
+            return write_unary(stream.get_mut(), &head.method, 400, &json!("invalid body")).await;
+        }
+    };
     let size = body.len();
     let body = if body.is_empty() {
         Value::Null
@@ -303,17 +344,26 @@ async fn http(
         .push(conn, head.frame(("body", body)), size, false)
         .await;
     let stream = stream.get_mut();
+    let method = head.method.as_str();
     let mut part = match rx.recv().await {
-        None => return write_unary(stream, 501, &json!("the script sent no response")).await,
-        Some(HttpPart::Respond(status, body)) => return write_unary(stream, status, &body).await,
+        None => {
+            let body = json!("the script sent no response");
+            return write_unary(stream, method, 501, &body).await;
+        }
+        Some(HttpPart::Respond(status, body)) => {
+            return write_unary(stream, method, status, &body).await;
+        }
         Some(HttpPart::Abort) => return Ok(()),
         Some(event) => Some(event),
     };
     stream
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
         .await?;
+    // A HEAD response is its head alone.
+    let bodyless = method == "HEAD";
     loop {
         match part {
+            Some(HttpPart::Event(_)) if bodyless => {}
             Some(HttpPart::Event(event)) => {
                 let chunk = sse(&event);
                 stream
@@ -324,7 +374,9 @@ async fn http(
             Some(HttpPart::Respond(..)) => {}
             Some(HttpPart::Abort) => return Ok(()),
             None => {
-                stream.write_all(b"0\r\n\r\n").await?;
+                if !bodyless {
+                    stream.write_all(b"0\r\n\r\n").await?;
+                }
                 return stream.flush().await;
             }
         }
@@ -352,10 +404,7 @@ fn sse(event: &Value) -> String {
 
 async fn read_body<R: AsyncBufRead + Unpin>(stream: &mut R, head: &Head) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-    if head
-        .header("transfer-encoding")
-        .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
-    {
+    if head.has_token("transfer-encoding", "chunked") {
         let mut body = Vec::new();
         let mut line = String::new();
         loop {
@@ -396,7 +445,8 @@ async fn read_body<R: AsyncBufRead + Unpin>(stream: &mut R, head: &Head) -> io::
         }
     }
     let length = head
-        .header("content-length")
+        .single("content-length")
+        .map_err(|()| invalid())?
         .map_or(Ok(0), str::parse::<usize>)
         .map_err(|_| invalid())?;
     if length > MAX_BODY {
@@ -407,16 +457,30 @@ async fn read_body<R: AsyncBufRead + Unpin>(stream: &mut R, head: &Head) -> io::
     Ok(body)
 }
 
-async fn write_unary(stream: &mut TcpStream, status: u16, body: &Value) -> io::Result<()> {
+/// Writes a whole response to a `method` request. A 1xx, 204 or 304 response has
+/// no body and no content headers; a HEAD response has the headers without the body.
+async fn write_unary(
+    stream: &mut TcpStream,
+    method: &str,
+    status: u16,
+    body: &Value,
+) -> io::Result<()> {
     let (kind, body) = match body {
         Value::String(text) => ("text/plain; charset=utf-8", text.clone()),
         other => ("application/json", other.to_string()),
     };
-    let head = format!(
-        "HTTP/1.1 {status} \r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    let content = !matches!(status, 100..=199 | 204 | 304);
+    let mut head = format!("HTTP/1.1 {status} \r\nConnection: close\r\n");
+    if content {
+        let length = body.len();
+        head.push_str(&format!(
+            "Content-Type: {kind}\r\nContent-Length: {length}\r\n"
+        ));
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
+    if content && method != "HEAD" {
+        stream.write_all(body.as_bytes()).await?;
+    }
     stream.flush().await
 }

@@ -1,7 +1,7 @@
 //! The one engine every protocol runs a script on. It is the only consumer of client
 //! frames: it records each one as it takes it in, so the log is in match order.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,9 +27,11 @@ const MAX_PENDING: usize = 4096;
 /// One thing a client did, as JSON, with the connection and the virtual time.
 ///
 /// A WebSocket opening is `{"method", "path", "query", "headers", "upgrade":
-/// "websocket"}`, or `"upgrade": {"rejected": reason}` when the handshake is invalid.
-/// An HTTP request is the same with `"body"` instead of `"upgrade"`: its JSON when it
-/// parses, else its text, else `{"binary": base64}`. A message is its JSON, and a
+/// "websocket"}`, or `"upgrade": "rejected"` when the handshake is invalid. An HTTP
+/// request is the same with `"body"` instead of `"upgrade"`: its JSON when it parses,
+/// else its text, else `{"binary": base64}`, or null when it could not be read. A
+/// request head that could not be read is `{"request": null}`. A message is its JSON
+/// (`{"binary": base64}` for a binary frame that does not carry JSON), and a
 /// socket ending is `{"close": {"code", "reason"}}`, or `{"close": null}` when it ended
 /// without a close frame. Header names are lowercase; query values are not
 /// percent-decoded; a repeated header or query key has an array of its values.
@@ -49,6 +51,13 @@ pub enum ScriptError {
     Unexpected {
         step: usize,
         expected: Value,
+        actual: Value,
+    },
+    #[error("step {step}: connection {conn} sent an invalid frame ({reason}): {actual}")]
+    Invalid {
+        step: usize,
+        conn: usize,
+        reason: String,
         actual: Value,
     },
     #[error("step {step}: the script ended with the client frame {actual} unmatched")]
@@ -79,12 +88,14 @@ pub(crate) type Outcome = Option<Result<(), ScriptError>>;
 pub(crate) enum Inbound {
     /// A connection the engine can send on, always before that connection's frames.
     Open(usize, Tx),
-    /// A client frame of `size` payload bytes; `end` marks a socket's last one.
+    /// A client frame of `size` payload bytes; `end` marks a socket's last one, and
+    /// `invalid` why the client broke the protocol sending it.
     Frame {
         conn: usize,
         value: Value,
         size: usize,
         end: bool,
+        invalid: Option<String>,
     },
 }
 
@@ -104,7 +115,7 @@ pub(crate) enum HttpPart {
 /// A connection the engine sends on, with its stream state.
 struct Out {
     tx: Tx,
-    /// The virtual time it opened, where its audio stream starts.
+    /// Where its audio stream starts: its opening, or a phone stream's `start`.
     origin: Duration,
     /// Stamped server events sent.
     events: u64,
@@ -186,6 +197,20 @@ impl Shared {
             value,
             size,
             end,
+            invalid: None,
+        })
+        .await;
+    }
+
+    /// Hands the engine a frame that breaks the protocol, which fails the script
+    /// before any pattern sees it.
+    pub(crate) async fn reject(&self, conn: usize, value: Value, size: usize, reason: String) {
+        self.hand(Inbound::Frame {
+            conn,
+            value,
+            size,
+            end: false,
+            invalid: Some(reason),
         })
         .await;
     }
@@ -225,6 +250,14 @@ impl Shared {
         self.overflowed.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn recorded(&self) -> usize {
+        self.recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames
+            .len()
+    }
+
     /// Resolves once the engine has taken in `frames` client frames, has nothing
     /// handed to it left, and waits for a client frame or a time the clock has not
     /// reached.
@@ -252,6 +285,8 @@ pub(crate) struct Engine {
     conns: HashMap<usize, Out>,
     pending: VecDeque<Frame>,
     current: Option<usize>,
+    /// Sockets a `close` step closed, whose endings answer that close.
+    closed: HashSet<usize>,
     /// Dialed sockets, aborted with the engine.
     sockets: JoinSet<()>,
 }
@@ -269,6 +304,7 @@ impl Engine {
             conns: HashMap::new(),
             pending: VecDeque::new(),
             current: None,
+            closed: HashSet::new(),
             sockets: JoinSet::new(),
         }
     }
@@ -299,33 +335,34 @@ impl Engine {
             }
             while self.sockets.try_join_next().is_some() {}
             if let Some(inbound) = self.take(None).await {
-                self.intake(inbound);
+                let _ = self.intake(steps.len(), inbound);
             }
         }
     }
 
-    /// Fails on a client frame the script took in but never matched, or one already
-    /// handed over when the script ended. A socket's ending handed over then is the
-    /// client's answer to the last steps, not a frame the script missed.
+    /// Fails on the first client frame the script took in but never matched, else on
+    /// the first one already queued when the script ended. Only what is queued then
+    /// is checked, so clients that keep sending cannot hold the outcome back.
     fn leftover(&mut self, step: usize) -> Result<(), ScriptError> {
-        while let Ok(inbound) = self.inbound.try_recv() {
+        let unmatched = |frame: Frame| ScriptError::Unmatched {
+            step,
+            actual: frame.value,
+        };
+        if let Some(frame) = self.pending.pop_front() {
+            return Err(unmatched(frame));
+        }
+        for _ in 0..self.inbound.len() {
+            let Ok(inbound) = self.inbound.try_recv() else {
+                break;
+            };
             self.shared
                 .status
                 .send_modify(|status| status.queued = status.queued.saturating_sub(1));
-            let end = matches!(inbound, Inbound::Frame { end: true, .. });
-            if let Some(frame) = self.intake(inbound)
-                && !end
-            {
-                self.pending.push_back(frame);
+            if let Some(frame) = self.intake(step, inbound)? {
+                return Err(unmatched(frame));
             }
         }
-        match self.pending.pop_front() {
-            Some(frame) => Err(ScriptError::Unmatched {
-                step,
-                actual: frame.value,
-            }),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     async fn step(&mut self, step: usize, action: &Step) -> Result<(), ScriptError> {
@@ -340,7 +377,7 @@ impl Engine {
                 {
                     self.conns.remove(&conn);
                 }
-                let frame = self.next().await;
+                let frame = self.next(step).await?;
                 if !matches(pattern, &frame.value) {
                     return Err(ScriptError::Unexpected {
                         step,
@@ -361,7 +398,7 @@ impl Engine {
             Step::Audio(audio) => self.audio(step, audio).await,
             Step::Wait(duration) => {
                 let at = self.shared.clock.now().saturating_add(*duration);
-                self.wait_until(at, None).await.map(|_| ())
+                self.wait_until(step, at, None).await.map(|_| ())
             }
             Step::Close { code, reason } => self.close(step, *code, reason).await,
             Step::Dial(url) => {
@@ -419,45 +456,59 @@ impl Engine {
     }
 
     /// The next client frame that no ignore pattern matches.
-    async fn next(&mut self) -> Frame {
+    async fn next(&mut self, step: usize) -> Result<Frame, ScriptError> {
         if let Some(frame) = self.pending.pop_front() {
-            return frame;
+            return Ok(frame);
         }
         loop {
             if let Some(inbound) = self.take(None).await
-                && let Some(frame) = self.intake(inbound)
+                && let Some(frame) = self.intake(step, inbound)?
             {
-                return frame;
+                return Ok(frame);
             }
         }
     }
 
-    /// Takes an inbound item in: records a frame and returns it unless it is ignored.
-    fn intake(&mut self, inbound: Inbound) -> Option<Frame> {
+    /// Takes an inbound item in: records a frame and returns it unless it is ignored or
+    /// answers a `close` step. Fails when the recording overflows or the frame broke
+    /// the protocol, before any pattern sees it.
+    fn intake(&mut self, step: usize, inbound: Inbound) -> Result<Option<Frame>, ScriptError> {
         let now = self.shared.clock.now();
-        match inbound {
+        let (conn, value, size, end, invalid) = match inbound {
             Inbound::Open(conn, tx) => {
                 self.conns.insert(conn, Out::new(tx, now));
-                None
+                return Ok(None);
             }
             Inbound::Frame {
                 conn,
                 value,
                 size,
                 end,
-            } => {
-                if end {
-                    self.conns.remove(&conn);
-                }
-                let frame = Frame {
-                    conn,
-                    at: now,
-                    value,
-                };
-                self.shared.record(frame.clone(), size);
-                (!self.script.ignores(&frame.value)).then_some(frame)
-            }
+                invalid,
+            } => (conn, value, size, end, invalid),
+        };
+        if end {
+            self.conns.remove(&conn);
         }
+        let frame = Frame {
+            conn,
+            at: now,
+            value,
+        };
+        self.shared.record(frame.clone(), size);
+        if self.shared.overflowed() {
+            return Err(ScriptError::Overflow(self.shared.recorded()));
+        }
+        if let Some(reason) = invalid {
+            return Err(ScriptError::Invalid {
+                step,
+                conn,
+                reason,
+                actual: frame.value,
+            });
+        }
+        let answer = end && self.closed.contains(&conn);
+        Ok((!answer && !self.script.ignores(&frame.value)).then_some(frame))
     }
 
     /// Queues client frames until the clock reaches `at`. Returns true early once a
@@ -465,6 +516,7 @@ impl Engine {
     /// client that never stops sending cannot hold a due step back.
     async fn wait_until(
         &mut self,
+        step: usize,
         at: Duration,
         until: Option<&Value>,
     ) -> Result<bool, ScriptError> {
@@ -481,7 +533,7 @@ impl Engine {
             let Some(inbound) = self.take(Some(at)).await else {
                 return Ok(false);
             };
-            if let Some(frame) = self.intake(inbound) {
+            if let Some(frame) = self.intake(step, inbound)? {
                 if self.pending.len() >= MAX_PENDING {
                     return Err(ScriptError::Overflow(MAX_PENDING));
                 }
@@ -516,7 +568,7 @@ impl Engine {
             } else {
                 self.shared.clock.now()
             };
-            if self.wait_until(at, audio.until.as_ref()).await? {
+            if self.wait_until(step, at, audio.until.as_ref()).await? {
                 break;
             }
             let event = {
@@ -538,11 +590,17 @@ impl Engine {
     async fn send(&mut self, step: usize, mut event: Value) -> Result<(), ScriptError> {
         let conn = self.current.ok_or(ScriptError::NoConnection { step })?;
         let protocol = self.shared.protocol;
+        let now = self.shared.clock.now();
         let Some(out) = self.conns.get_mut(&conn) else {
             return Err(ScriptError::Closed { step, conn });
         };
         let sent = match &out.tx {
             Tx::Ws(tx) => {
+                if protocol.starts_stream(&event) {
+                    out.origin = now;
+                    out.chunks = 0;
+                    out.audio_end = Duration::ZERO;
+                }
                 protocol.stamp(&mut event, &mut out.events);
                 protocol.observe(&event, &mut out.context);
                 tx.send(protocol.encode(&event)).await.is_ok()
@@ -566,6 +624,7 @@ impl Engine {
             .ok_or(ScriptError::Closed { step, conn })?;
         match out.tx {
             Tx::Ws(tx) => {
+                self.closed.insert(conn);
                 let frame = CloseFrame {
                     code: code.into(),
                     reason: reason.into(),
