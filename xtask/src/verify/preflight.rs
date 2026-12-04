@@ -31,6 +31,7 @@ pub(super) fn run(root: &Path, plan: &[Check]) -> Result<()> {
         if [
             "clippy",
             "doctests",
+            "store-doctests",
             "docs",
             "tests",
             "service-tests",
