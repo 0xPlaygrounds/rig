@@ -140,6 +140,8 @@ struct Out {
     audio_end: Duration,
     /// Ids that sent events give later audio events.
     context: Map<String, Value>,
+    /// The path of its WebSocket opening, empty before one or on a dialled socket.
+    path: String,
 }
 
 impl Out {
@@ -151,6 +153,7 @@ impl Out {
             chunks: 0,
             audio_end: Duration::ZERO,
             context: Map::new(),
+            path: String::new(),
         }
     }
 }
@@ -513,6 +516,11 @@ impl Engine {
         };
         if end {
             self.conns.remove(&conn);
+        } else if value.get("upgrade").and_then(Value::as_str) == Some("websocket")
+            && let Some(out) = self.conns.get_mut(&conn)
+            && let Some(path) = value.get("path").and_then(Value::as_str)
+        {
+            path.clone_into(&mut out.path);
         }
         let kind = if end {
             FrameKind::Close
@@ -610,8 +618,9 @@ impl Engine {
                 out.chunks = out.chunks.saturating_add(1);
                 out.audio_end = start.saturating_add(length);
                 let start_ms = u64::try_from(start.as_millis()).unwrap_or(u64::MAX);
-                let mut event =
-                    protocol.audio_event(encoding, out.chunks, start_ms, frame_ms, &samples);
+                let mut event = protocol.audio_event(
+                    encoding, &out.path, out.chunks, start_ms, frame_ms, &samples,
+                );
                 merge(&mut event, &Value::Object(out.context.clone()));
                 merge(&mut event, &audio.fields);
                 event

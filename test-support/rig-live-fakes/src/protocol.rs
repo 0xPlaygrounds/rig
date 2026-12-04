@@ -18,10 +18,13 @@ pub enum Protocol {
     /// `response.output_item.added` sent and the latter's `output_index` (`resp_0`,
     /// `item_0` and 0 before any), 24 kHz PCM16, 100 ms frames.
     OpenAiRealtime,
-    /// OpenAI GPT Live (`/v1/live/sessions`): JSON text frames; audio is
-    /// `session.output_audio.delta` with `start_ms` and `end_ms` from the socket's
-    /// opening, 24 kHz PCM16, 100 ms frames. GPT Live has no public specification:
-    /// these are shapes observed in sessions, and they may lag the service.
+    /// OpenAI GPT Live (`/v1/live/sessions`, and the sideband
+    /// `/v1/live/sessions/{id}/attach`): JSON text frames; server events get an
+    /// `event_id`, except audio; audio is `session.output_audio.delta`, 24 kHz PCM16,
+    /// 100 ms frames. On a sideband it is reflected audio with `start_ms` and `end_ms`
+    /// from the socket's opening; on the primary socket it has no timing fields. The
+    /// shapes follow OpenAI's GPT Live WebSocket, SIP and server-controls guides and
+    /// the `openai.types.live` event types of the openai-python SDK.
     GptLive,
     /// Gemini Live (`BidiGenerateContent`): client frames are UTF-8 JSON in text or
     /// binary frames, server frames are binary; audio is `serverContent.modelTurn`
@@ -66,6 +69,15 @@ impl Protocol {
     pub(crate) fn stamp(self, event: &mut Value, count: &mut u64) {
         let key = match self {
             Self::OpenAiRealtime => "event_id",
+            // Reflected and output audio carry no `event_id`.
+            Self::GptLive
+                if !matches!(
+                    event.get("type").and_then(Value::as_str),
+                    Some("session.output_audio.delta" | "session.input_audio.append")
+                ) =>
+            {
+                "event_id"
+            }
             Self::PhoneMedia if event.get("event").and_then(Value::as_str) != Some("connected") => {
                 "sequenceNumber"
             }
@@ -76,7 +88,7 @@ impl Protocol {
         };
         *count = count.saturating_add(1);
         let value = match self {
-            Self::OpenAiRealtime => format!("event_{count}"),
+            Self::OpenAiRealtime | Self::GptLive => format!("event_{count}"),
             _ => count.to_string(),
         };
         fields.entry(key).or_insert(Value::String(value));
@@ -143,10 +155,12 @@ impl Protocol {
     }
 
     /// The event of the audio frame numbered `chunk` from 1 on its stream, which
-    /// starts `start_ms` after the stream's opening and lasts `frame_ms`.
+    /// starts `start_ms` after the stream's opening and lasts `frame_ms`, on a socket
+    /// opened at `path`.
     pub(crate) fn audio_event(
         self,
         encoding: Encoding,
+        path: &str,
         chunk: u64,
         start_ms: u64,
         frame_ms: u32,
@@ -162,12 +176,13 @@ impl Protocol {
                 "content_index": 0,
                 "delta": data,
             }),
-            Self::GptLive => json!({
+            Self::GptLive if path.ends_with("/attach") => json!({
                 "type": "session.output_audio.delta",
                 "delta": data,
                 "start_ms": start_ms,
                 "end_ms": start_ms.saturating_add(u64::from(frame_ms)),
             }),
+            Self::GptLive => json!({"type": "session.output_audio.delta", "delta": data}),
             Self::GeminiLive => {
                 let mime = match encoding {
                     Encoding::Pcm16 { rate } => format!("audio/pcm;rate={rate}"),

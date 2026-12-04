@@ -1,9 +1,8 @@
 //! Scripted fake live-voice servers for offline tests. A [`Fake`] listens on a local
 //! port and speaks a live-voice wire ([`Protocol`]): OpenAI Realtime, Gemini Live, a
-//! Twilio-style phone media stream or plain HTTP with server-sent events, as their
-//! public documentation describes them, or OpenAI GPT Live, as observed in sessions
-//! since it has no public specification. It is a socket-level peer and knows no rig
-//! types.
+//! Twilio-style phone media stream, OpenAI GPT Live or plain HTTP with server-sent
+//! events, as their public documentation describes them. It is a socket-level peer
+//! and knows no rig types.
 //!
 //! A [`Script`] is data: expect a client frame, send server events, respond to an HTTP
 //! request, stream audio, wait, close, or dial out. One engine plays every script; a
@@ -17,11 +16,10 @@
 //!
 //! The documented shapes follow RFC 6455 and RFC 9112 for the handshake and HTTP
 //! framing, the WHATWG HTML standard for server-sent events, the OpenAI API reference
-//! for Realtime and Responses events, Google's Live API reference for Gemini Live, and
-//! Twilio's Media Streams reference for the phone stream. The GPT Live shapes (the
-//! `/v1/live/sessions` endpoints, the session create body and the `session.*` events)
-//! have no public reference: they are shapes observed in sessions, unverified against
-//! a specification, and may lag the service.
+//! for Realtime and Responses events, OpenAI's GPT Live guides (WebSockets, SIP and
+//! server-side controls) and the `openai.types.live` event types of the openai-python
+//! SDK for GPT Live, Google's Live API reference for Gemini Live, and Twilio's Media
+//! Streams reference for the phone stream.
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
