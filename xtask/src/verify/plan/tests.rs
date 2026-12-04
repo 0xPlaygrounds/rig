@@ -85,27 +85,17 @@ fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
     assert_eq!(plan.get("guard-facade-features"), Some(&Scope::Full));
 }
 
-/// A core change's doctests build what the test run builds, so its cache
-/// covers them; the store-gated doctests run in the services job.
+/// A core change's doctests build what the test run builds, and its store
+/// doctests what the service suites build, so each reuses that build.
 #[test]
 fn a_core_change_leaves_the_store_doctests_to_the_services_job() {
     let plan = planned(&["crates/rig-core/src/lib.rs"]);
-    let graph = &checkout().0;
     let tests = packages(&plan, "tests");
     assert!(tests.contains_key("rig-core"));
     assert_eq!(packages(&plan, "doctests"), tests);
-    let stores = packages(&plan, "store-doctests");
-    let homes: BTreeSet<&str> = STORES.into_iter().chain(["rig"]).collect();
-    assert!(stores.keys().map(String::as_str).eq(homes));
-    // rig-core reaches every store, so each facade feature that brings one
-    // in is requested.
-    let rig = graph.index("rig").unwrap();
-    let store = |f: &&str| {
-        let compiled = graph.resolve(rig, &with(&[f]), true);
-        compiled.keys().any(|&q| STORES.contains(&graph.name(q)))
-    };
-    let facade = graph.packages[rig].feature_names().filter(store);
-    assert_eq!(stores.get("rig"), Some(&with(&facade.collect::<Vec<_>>())));
+    let services = packages(&plan, "service-tests");
+    assert!(services.contains_key("rig-lancedb"));
+    assert_eq!(packages(&plan, "store-doctests"), services);
 }
 
 #[test]

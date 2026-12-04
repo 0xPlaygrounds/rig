@@ -351,8 +351,9 @@ pub(crate) fn scoped(
         .filter_map(|(name, features)| {
             let keep = match id {
                 // Every service suite sits behind a store feature: with none
-                // the suite would run zero tests.
-                "service-tests" => {
+                // the suite would run zero tests. `store-doctests` selects the
+                // same, so its build reuses the suites'.
+                "service-tests" | "store-doctests" => {
                     STORES.contains(&name.as_str())
                         || (name.as_str() == "rig-service-tests"
                             && *features != Features::Default(BTreeSet::new()))
@@ -363,16 +364,6 @@ pub(crate) fn scoped(
                 "tests" | "doctests" => {
                     return main_run(graph, name, features).map(|f| (name.clone(), f));
                 }
-                // Beside the service suites, which compile the stores: their
-                // doctests, and the facade's under its store features.
-                "store-doctests" => {
-                    if STORES.contains(&name.as_str()) {
-                        return lib(name).then(|| (name.clone(), features.clone()));
-                    }
-                    let p = graph.index(name).filter(|_| name.as_str() == "rig")?;
-                    let stores = split_stores(graph, p, features).1;
-                    return (!stores.is_empty()).then(|| (name.clone(), Features::Default(stores)));
-                }
                 "docs" => lib(name) && name.as_str() != "rig-service-tests",
                 _ => true,
             };
@@ -381,7 +372,7 @@ pub(crate) fn scoped(
         .collect();
     // `cargo test --doc` skips a package without a library, but fails when
     // no selected package has one.
-    if id == "doctests" && !selected.keys().any(|name| lib(name)) {
+    if id.ends_with("doctests") && !selected.keys().any(|name| lib(name)) {
         return BTreeMap::new();
     }
     selected
@@ -397,12 +388,11 @@ fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> 
     if OWN_CHECK.contains(&name) || STORES.contains(&name) || package.untested_example {
         return None;
     }
-    Some(split_stores(graph, p, features).0)
+    Some(without_stores(graph, p, features))
 }
 
-/// Package `p`'s `features`, without the features that bring in a store,
-/// and those store features.
-fn split_stores(graph: &Graph, p: usize, features: &Features) -> (Features, BTreeSet<String>) {
+/// Package `p`'s `features`, without the features that bring in a store.
+fn without_stores(graph: &Graph, p: usize, features: &Features) -> Features {
     let store = |f: &str| {
         graph
             .resolve(p, &Features::Default(BTreeSet::from([f.to_owned()])), true)
@@ -418,15 +408,15 @@ fn split_stores(graph: &Graph, p: usize, features: &Features) -> (Features, BTre
             .collect(),
         Features::Default(extra) => extra.iter().map(String::as_str).collect(),
     };
-    let (stores, kept): (BTreeSet<String>, BTreeSet<String>) = requested
+    let kept: BTreeSet<String> = requested
         .iter()
+        .filter(|f| !store(f))
         .map(|f| (*f).to_owned())
-        .partition(|f| store(f));
-    let kept = match features {
-        Features::All if stores.is_empty() => Features::All,
+        .collect();
+    match features {
+        Features::All if kept.len() == requested.len() => Features::All,
         _ => Features::Default(kept),
-    };
-    (kept, stores)
+    }
 }
 
 /// `--features` arguments selecting `features` of each package.

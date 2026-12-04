@@ -507,8 +507,8 @@ pub(super) fn all() -> Vec<Check> {
             ],
         ),
         // In full the planner runs both over `plan::scoped`'s packages:
-        // `doctests` in the test run's graph, `store-doctests` the stores'
-        // and the facade's under its store features, in the services job.
+        // `doctests` in the test run's graph, `store-doctests` in the
+        // service suites' graph, in the services job.
         check(
             "doctests",
             vec![cargo(&[

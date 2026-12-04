@@ -254,10 +254,11 @@ fn full_covers_workspace_and_example_targets() {
     }
 }
 
-/// In full, `doctests` runs the test run's packages and features, and every
-/// library's doctests run in exactly one `cargo test --doc` step, each
-/// feature once: the stores' in the services job, rig-derive's with its other
-/// tests, the facade's in both, split by store feature.
+/// In full, `doctests` runs the test run's packages and features,
+/// `store-doctests` the service suites', and every library's doctests run in
+/// exactly one `cargo test --doc` step, each feature once: the stores' in the
+/// services job, rig-derive's with its other tests. The facade's store
+/// features run in none.
 #[test]
 fn full_runs_every_library_doctest_once() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -279,6 +280,7 @@ fn full_runs_every_library_doctest_once() {
     };
     for f in ["-p", "--features"] {
         assert_eq!(flag("doctests", f), flag("tests", f), "{f}");
+        assert_eq!(flag("store-doctests", f), flag("service-tests", f), "{f}");
     }
     let mut runs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut features = Vec::new();
@@ -304,16 +306,13 @@ fn full_runs_every_library_doctest_once() {
         own.sort_unstable();
         let mut declared: Vec<&str> = package.feature_names().collect();
         declared.sort_unstable();
-        assert_eq!(own, declared, "{name}");
+        if name != "rig" {
+            assert_eq!(own, declared, "{name}");
+        }
         let jobs = runs.get(name).cloned().unwrap_or_default();
-        let facade = usize::from(name == "rig");
-        assert_eq!(jobs.len(), 1 + facade, "{name}: {jobs:?}");
-        let services = plan::STORES.contains(&name) || facade == 1;
-        assert_eq!(
-            jobs.last() == Some(&"services"),
-            services,
-            "{name}: {jobs:?}"
-        );
+        assert_eq!(jobs.len(), 1, "{name}: {jobs:?}");
+        let services = plan::STORES.contains(&name);
+        assert_eq!(jobs[0] == "services", services, "{name}: {jobs:?}");
     }
 }
 

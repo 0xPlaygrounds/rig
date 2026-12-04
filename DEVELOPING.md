@@ -120,8 +120,10 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   `stable / test` saves covers it: no store, no store feature, nor
   rig-derive, whose doctests run in `derive`. `cargo test --doc` skips the
   packages with no library, and an example with a library counts as tested.
-  The stores' doctests, and the facade's under its store features, run in
-  `store-doctests` in the `stable / services` job.
+  The stores' doctests run in `store-doctests` in the `stable / services`
+  job, over exactly the packages and features `service-tests` builds, so
+  they reuse its build. A facade doctest gated on a store feature runs
+  nowhere.
 - A package whose sources name a path outside it (`"../rig-cassette/fixtures"`
   from its manifest directory, or an `include_str!`) reads it: a change there
   runs that package's own tests with all features.
