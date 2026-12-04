@@ -30,13 +30,14 @@ const MAX_PENDING: usize = 4096;
 /// "websocket"}`, or `"upgrade": "rejected"` when the handshake is invalid. An HTTP
 /// request is the same with `"body"` instead of `"upgrade"`: its JSON when it parses,
 /// else its text, else `{"binary": base64}`, or null when it could not be read. A
-/// request head that could not be read is `{"request": null}`. A message is its JSON
-/// (the text for a text frame that is not JSON, `{"binary": base64}` for a binary
-/// frame that does not carry JSON, null for a frame that breaks RFC 6455), and a
-/// socket ending is a [`FrameKind::Close`] frame `{"close": {"code", "reason"}}`, or
-/// `{"close": null}` when it ended without a close frame. Header names are lowercase;
-/// query values are not percent-decoded; a repeated header or query key has an array
-/// of its values.
+/// request head that could not be read is `{"request": null}`. These are
+/// [`FrameKind::Open`] frames. A message is its JSON (the text for a text frame that
+/// is not JSON, `{"binary": base64}` for a binary frame that does not carry JSON, null
+/// for a frame that breaks RFC 6455). A socket ending is a [`FrameKind::Close`] frame:
+/// `{"close": {"code", "reason"}}` for a Close frame with a status, `{"close": {}}`
+/// for an empty Close frame, or `{"close": null}` when the socket ended without a
+/// Close frame. Header names are lowercase; query values are not percent-decoded; a
+/// repeated header or query key has an array of its values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     pub kind: FrameKind,
@@ -47,11 +48,14 @@ pub struct Frame {
     pub value: Value,
 }
 
-/// Whether a [`Frame`] is something the client sent or a socket's ending. A client
-/// cannot send a `Close` frame: only the fake makes one, when the socket ends.
+/// Whether a [`Frame`] opens a connection, is a message on a socket or is a socket's
+/// ending. Only the fake's sockets make `Open` and `Close` frames, from a handshake
+/// or request and from the socket's end, so no message can pass for either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameKind {
-    /// A socket opening, an HTTP request or a message.
+    /// A WebSocket opening or an HTTP request, valid or not.
+    Open,
+    /// A message on a socket.
     Sent,
     /// A socket's ending.
     Close,
@@ -101,15 +105,16 @@ pub(crate) type Outcome = Option<Result<(), ScriptError>>;
 
 /// What connections hand the engine.
 pub(crate) enum Inbound {
-    /// A connection the engine can send on, always before that connection's frames.
-    Open(usize, Tx),
-    /// A client frame of `size` payload bytes; `end` marks a socket's last one, and
-    /// `invalid` why the client broke the protocol sending it.
+    /// A connection the engine can send on, always before that connection's frames,
+    /// with the path of its WebSocket opening, empty for an HTTP request.
+    Open { conn: usize, tx: Tx, path: String },
+    /// A client frame of `size` payload bytes; a `Close` one is a socket's last, and
+    /// `invalid` says why the client broke the protocol sending it.
     Frame {
         conn: usize,
+        kind: FrameKind,
         value: Value,
         size: usize,
-        end: bool,
         invalid: Option<String>,
     },
 }
@@ -140,12 +145,12 @@ struct Out {
     audio_end: Duration,
     /// Ids that sent events give later audio events.
     context: Map<String, Value>,
-    /// The path of its WebSocket opening, empty before one or on a dialled socket.
+    /// The path of its WebSocket opening, empty on an HTTP request or a dialled socket.
     path: String,
 }
 
 impl Out {
-    fn new(tx: Tx, origin: Duration) -> Self {
+    fn new(tx: Tx, origin: Duration, path: String) -> Self {
         Self {
             tx,
             origin,
@@ -153,7 +158,7 @@ impl Out {
             chunks: 0,
             audio_end: Duration::ZERO,
             context: Map::new(),
-            path: String::new(),
+            path,
         }
     }
 }
@@ -204,17 +209,17 @@ impl Shared {
         self.conns.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(crate) async fn open(&self, conn: usize, tx: Tx) {
-        self.hand(Inbound::Open(conn, tx)).await;
+    pub(crate) async fn open(&self, conn: usize, tx: Tx, path: String) {
+        self.hand(Inbound::Open { conn, tx, path }).await;
     }
 
     /// Hands a client frame to the engine, which records it.
-    pub(crate) async fn push(&self, conn: usize, value: Value, size: usize, end: bool) {
+    pub(crate) async fn push(&self, conn: usize, kind: FrameKind, value: Value, size: usize) {
         self.hand(Inbound::Frame {
             conn,
+            kind,
             value,
             size,
-            end,
             invalid: None,
         })
         .await;
@@ -222,12 +227,19 @@ impl Shared {
 
     /// Hands the engine a frame that breaks the protocol, which fails the script
     /// before any pattern sees it.
-    pub(crate) async fn reject(&self, conn: usize, value: Value, size: usize, reason: String) {
+    pub(crate) async fn reject(
+        &self,
+        conn: usize,
+        kind: FrameKind,
+        value: Value,
+        size: usize,
+        reason: String,
+    ) {
         self.hand(Inbound::Frame {
             conn,
+            kind,
             value,
             size,
-            end: false,
             invalid: Some(reason),
         })
         .await;
@@ -353,12 +365,14 @@ impl Engine {
             }
             while self.sockets.try_join_next().is_some() {}
             match self.take(None).await {
-                Some(Inbound::Open(conn, tx)) => {
-                    let out = Out::new(tx, self.shared.clock.now());
+                Some(Inbound::Open { conn, tx, path }) => {
+                    let out = Out::new(tx, self.shared.clock.now(), path);
                     self.conns.insert(conn, out);
                 }
                 Some(Inbound::Frame {
-                    conn, end: true, ..
+                    conn,
+                    kind: FrameKind::Close,
+                    ..
                 }) => {
                     self.conns.remove(&conn);
                 }
@@ -443,7 +457,8 @@ impl Engine {
                 let conn = self.shared.conn();
                 let (tx, rx) = mpsc::channel(256);
                 let origin = self.shared.clock.now();
-                self.conns.insert(conn, Out::new(Tx::Ws(tx), origin));
+                self.conns
+                    .insert(conn, Out::new(Tx::Ws(tx), origin, String::new()));
                 while self.sockets.try_join_next().is_some() {}
                 self.sockets
                     .spawn(net::run_socket(ws, conn, self.shared.clone(), rx));
@@ -501,32 +516,23 @@ impl Engine {
     /// the protocol, before any pattern sees it.
     fn intake(&mut self, step: usize, inbound: Inbound) -> Result<Option<Frame>, ScriptError> {
         let now = self.shared.clock.now();
-        let (conn, value, size, end, invalid) = match inbound {
-            Inbound::Open(conn, tx) => {
-                self.conns.insert(conn, Out::new(tx, now));
+        let (conn, kind, value, size, invalid) = match inbound {
+            Inbound::Open { conn, tx, path } => {
+                self.conns.insert(conn, Out::new(tx, now, path));
                 return Ok(None);
             }
             Inbound::Frame {
                 conn,
+                kind,
                 value,
                 size,
-                end,
                 invalid,
-            } => (conn, value, size, end, invalid),
+            } => (conn, kind, value, size, invalid),
         };
+        let end = kind == FrameKind::Close;
         if end {
             self.conns.remove(&conn);
-        } else if value.get("upgrade").and_then(Value::as_str) == Some("websocket")
-            && let Some(out) = self.conns.get_mut(&conn)
-            && let Some(path) = value.get("path").and_then(Value::as_str)
-        {
-            path.clone_into(&mut out.path);
         }
-        let kind = if end {
-            FrameKind::Close
-        } else {
-            FrameKind::Sent
-        };
         let frame = Frame {
             kind,
             conn,
@@ -551,7 +557,7 @@ impl Engine {
     }
 
     /// Queues client frames until the clock reaches `at`. Returns true early once a
-    /// queued frame the client sent matches `until`. The clock is checked after each frame, so a
+    /// queued frame other than an ending matches `until`. The clock is checked after each frame, so a
     /// client that never stops sending cannot hold a due step back.
     async fn wait_until(
         &mut self,
@@ -565,7 +571,7 @@ impl Engine {
                 && self
                     .pending
                     .iter()
-                    .any(|f| f.kind == FrameKind::Sent && matches(pattern, &f.value))
+                    .any(|f| f.kind != FrameKind::Close && matches(pattern, &f.value))
             {
                 return Ok(true);
             }

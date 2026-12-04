@@ -16,7 +16,9 @@ pub enum Protocol {
     /// subprotocol; server events get an `event_id`; audio is
     /// `response.output_audio.delta` with the ids of the last `response.created` and
     /// `response.output_item.added` sent and the latter's `output_index` (`resp_0`,
-    /// `item_0` and 0 before any), 24 kHz PCM16, 100 ms frames.
+    /// `item_0` and 0 before any), and the `content_index` of the last
+    /// `response.content_part.added` sent for that item (0 before any), 24 kHz PCM16,
+    /// 100 ms frames.
     OpenAiRealtime,
     /// OpenAI GPT Live (`/v1/live/sessions`, and the sideband
     /// `/v1/live/sessions/{id}/attach`): JSON text frames; server events get an
@@ -107,10 +109,18 @@ impl Protocol {
             (Self::OpenAiRealtime, Some("response.created"), _) => {
                 vec![("response_id", at("/response/id"))]
             }
+            // A new item's audio is in its first part until another is announced.
             (Self::OpenAiRealtime, Some("response.output_item.added"), _) => vec![
                 ("response_id", at("/response_id")),
                 ("item_id", at("/item/id")),
                 ("output_index", at("/output_index")),
+                ("content_index", Some(json!(0))),
+            ],
+            (Self::OpenAiRealtime, Some("response.content_part.added"), _) => vec![
+                ("response_id", at("/response_id")),
+                ("item_id", at("/item_id")),
+                ("output_index", at("/output_index")),
+                ("content_index", at("/content_index")),
             ],
             (Self::PhoneMedia, _, Some("start")) => {
                 vec![(

@@ -28,7 +28,7 @@
 //!
 //! let script = Script::new()
 //!     .ignore(json!({"type": "input_audio_buffer.append"}))
-//!     .expect(json!({"path": "/v1/realtime", "query": {"model": "gpt-realtime-2"}}))
+//!     .expect_open(json!({"path": "/v1/realtime", "query": {"model": "gpt-realtime-2"}}))
 //!     .send([json!({"type": "session.created", "session": {}})])
 //!     .expect(json!({"type": "response.create"}))
 //!     .audio(Audio::speech(20).until(json!({"type": "conversation.item.truncate"})))

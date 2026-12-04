@@ -24,7 +24,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::engine::{HttpPart, Shared, Tx};
+use crate::engine::{FrameKind, HttpPart, Shared, Tx};
 use crate::protocol::binary;
 
 const MAX_HEAD: u64 = 16 * 1024;
@@ -58,8 +58,9 @@ async fn connection(tcp: TcpStream, shared: Arc<Shared>) {
         Ok(None) => return,
         Err(error) => {
             let reason = format!("invalid request head: {error}");
+            let frame = json!({ "request": null });
             shared
-                .reject(shared.conn(), json!({ "request": null }), 0, reason)
+                .reject(shared.conn(), FrameKind::Open, frame, 0, reason)
                 .await;
             let _ = write_unary(stream.get_mut(), "", 400, &json!("invalid request")).await;
             return;
@@ -112,8 +113,13 @@ impl Head {
             .any(|item| item.eq_ignore_ascii_case(token))
     }
 
+    /// The target's path and query.
+    fn path_query(&self) -> (&str, &str) {
+        self.target.split_once('?').unwrap_or((&self.target, ""))
+    }
+
     fn frame(&self, last: (&str, Value)) -> Value {
-        let (path, query) = self.target.split_once('?').unwrap_or((&self.target, ""));
+        let (path, query) = self.path_query();
         let query = multimap(
             query
                 .split('&')
@@ -224,7 +230,8 @@ async fn upgrade_socket(
         Ok(key) => key,
         Err(reason) => {
             let frame = head.frame(("upgrade", json!("rejected")));
-            shared.reject(conn, frame, 0, reason.to_owned()).await;
+            let owned = reason.to_owned();
+            shared.reject(conn, FrameKind::Open, frame, 0, owned).await;
             return write_unary(stream.get_mut(), &head.method, 400, &json!(reason)).await;
         }
     };
@@ -242,17 +249,18 @@ async fn upgrade_socket(
     answer.push_str("\r\n");
     // The opening is taken in before the client can see the answer and send.
     let (tx, rx) = mpsc::channel(256);
-    shared.open(conn, Tx::Ws(tx)).await;
-    shared
-        .push(conn, head.frame(("upgrade", json!("websocket"))), 0, false)
-        .await;
+    let path = head.path_query().0.to_owned();
+    shared.open(conn, Tx::Ws(tx), path).await;
+    let opening = head.frame(("upgrade", json!("websocket")));
+    shared.push(conn, FrameKind::Open, opening, 0).await;
     let answered = async {
         stream.write_all(answer.as_bytes()).await?;
         stream.flush().await
     }
     .await;
     if let Err(error) = answered {
-        shared.push(conn, json!({ "close": null }), 0, true).await;
+        let ending = json!({ "close": null });
+        shared.push(conn, FrameKind::Close, ending, 0).await;
         return Err(error);
     }
     let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config())).await;
@@ -275,17 +283,21 @@ pub(crate) async fn run_socket<S>(
         let read = async {
             while let Some(message) = stream.next().await {
                 match message {
+                    // An empty Close frame has no status, unlike an ending without one.
                     Ok(Message::Close(frame)) => {
-                        return frame.map_or(Value::Null, |frame| {
+                        return frame.map_or(json!({}), |frame| {
                             json!({"code": u16::from(frame.code), "reason": frame.reason.as_str()})
                         });
                     }
                     Ok(message @ (Message::Text(_) | Message::Binary(_))) => {
                         let size = message.len();
                         match shared.protocol.decode(&message) {
-                            Ok(value) => shared.push(conn, value, size, false).await,
+                            Ok(value) => shared.push(conn, FrameKind::Sent, value, size).await,
                             Err((value, reason)) => {
-                                shared.reject(conn, value, size, reason.to_owned()).await;
+                                let reason = reason.to_owned();
+                                shared
+                                    .reject(conn, FrameKind::Sent, value, size, reason)
+                                    .await;
                             }
                         }
                     }
@@ -298,7 +310,9 @@ pub(crate) async fn run_socket<S>(
                     ) => break,
                     Err(error) => {
                         let reason = format!("invalid WebSocket frame: {error}");
-                        shared.reject(conn, Value::Null, 0, reason).await;
+                        shared
+                            .reject(conn, FrameKind::Sent, Value::Null, 0, reason)
+                            .await;
                         break;
                     }
                 }
@@ -321,7 +335,9 @@ pub(crate) async fn run_socket<S>(
             () = &mut write => read.await,
         }
     };
-    shared.push(conn, json!({ "close": close }), 0, true).await;
+    shared
+        .push(conn, FrameKind::Close, json!({ "close": close }), 0)
+        .await;
     // Sends the reply to the peer's close.
     let _ = sink.close().await;
 }
@@ -337,7 +353,7 @@ async fn http(
         Err(error) => {
             let frame = head.frame(("body", Value::Null));
             let reason = format!("invalid request body: {error}");
-            shared.reject(conn, frame, 0, reason).await;
+            shared.reject(conn, FrameKind::Open, frame, 0, reason).await;
             return write_unary(stream.get_mut(), &head.method, 400, &json!("invalid body")).await;
         }
     };
@@ -350,10 +366,9 @@ async fn http(
         String::from_utf8(body).map_or_else(|e| binary(e.as_bytes()), Value::String)
     };
     let (tx, mut rx) = mpsc::channel(256);
-    shared.open(conn, Tx::Http(tx)).await;
-    shared
-        .push(conn, head.frame(("body", body)), size, false)
-        .await;
+    shared.open(conn, Tx::Http(tx), String::new()).await;
+    let request = head.frame(("body", body));
+    shared.push(conn, FrameKind::Open, request, size).await;
     let stream = stream.get_mut();
     let method = head.method.as_str();
     let mut part = match rx.recv().await {

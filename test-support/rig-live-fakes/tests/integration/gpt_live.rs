@@ -10,7 +10,7 @@ use crate::{Result, at, connect, ensure, kinds, next, send, within};
 #[tokio::test]
 async fn a_primary_socket_stamps_events_but_not_audio_until_closed() -> Result {
     let script = Script::new()
-        .expect(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
+        .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
         .expect(json!({"type": "session.start", "session": {"model": "model_a"}}))
         .send([json!({"type": "session.started", "session": {"id": "live_1"}})])
         .audio(Audio::silence(1))
@@ -20,9 +20,11 @@ async fn a_primary_socket_stamps_events_but_not_audio_until_closed() -> Result {
     let fake = Fake::start(Protocol::GptLive, script, &Clock::new()).await?;
 
     let mut ws = connect(&format!("{}/v1/live/sessions", fake.ws_url())).await?;
+    // A message shaped like a sideband opening leaves the socket primary.
     send(
         &mut ws,
-        json!({"type": "session.start", "session": {"model": "model_a"}}),
+        json!({"type": "session.start", "session": {"model": "model_a"},
+            "upgrade": "websocket", "path": "/v1/live/sessions/live_1/attach"}),
     )
     .await?;
     let (started, _) = next(&mut ws).await?;
@@ -53,9 +55,9 @@ async fn a_primary_socket_stamps_events_but_not_audio_until_closed() -> Result {
 #[tokio::test]
 async fn a_sip_session_reflects_clock_stamped_audio_on_its_sideband() -> Result {
     let script = Script::new()
-        .expect(json!({"method": "POST", "path": "/v1/live/sessions", "body": {"transport": {"type": "sip"}}}))
+        .expect_open(json!({"method": "POST", "path": "/v1/live/sessions", "body": {"transport": {"type": "sip"}}}))
         .respond(200, json!({"session": {"id": "live_1"}, "transport": {"type": "sip"}}))
-        .expect(json!({"upgrade": "websocket", "path": "/v1/live/sessions/live_1/attach"}))
+        .expect_open(json!({"upgrade": "websocket", "path": "/v1/live/sessions/live_1/attach"}))
         .audio(Audio::silence(2));
     let clock = Clock::new();
     let fake = Fake::start(Protocol::GptLive, script, &clock).await?;

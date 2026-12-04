@@ -12,12 +12,13 @@ const MAX_AUDIO_FRAME: u64 = 1 << 20;
 /// What a fake does, in order, and which client frames it lets pass unmatched.
 ///
 /// Every client frame is recorded. A frame that matches an [`ignore`](Script::ignore)
-/// pattern is never offered to an [`expect`](Script::expect) or an [`Audio::until`]
-/// pattern; every other frame must match the next `expect` step, or the script fails.
-/// These patterns only see what a client sent: a socket's ending is never ignored and
-/// matches only an [`expect_close`](Script::expect_close) step. A frame that reached
-/// the fake before the script ended and is still unmatched then fails it too, a
-/// client's close included; only a socket's answer to a [`close`](Script::close) step
+/// pattern is never offered to an `expect` step or an [`Audio::until`] pattern; every
+/// other frame must match the next `expect` step, or the script fails. An opening or
+/// HTTP request matches only an [`expect_open`](Script::expect_open) step and a
+/// message only an [`expect`](Script::expect) step. A socket's ending is never
+/// ignored and matches only an [`expect_close`](Script::expect_close) step. A frame
+/// that reached the fake before the script ended and is still unmatched then fails it
+/// too, a client's close included; only a socket's answer to a [`close`](Script::close) step
 /// needs no match. A frame that breaks the protocol (an invalid handshake or request,
 /// or a wrong opcode) fails the script before any pattern sees it. Patterns match as a
 /// subset: every key of a pattern object must be present and match recursively,
@@ -86,8 +87,18 @@ impl Script {
         self
     }
 
-    /// Takes the next client frame and fails the script unless `pattern` matches it.
-    /// The frame's connection becomes the one later steps send on.
+    /// Takes the next client frame and fails the script unless it is a WebSocket
+    /// opening or an HTTP request that `pattern` matches. Its connection becomes the
+    /// one later steps send on. A message that looks like an opening does not match.
+    pub fn expect_open(self, pattern: Value) -> Self {
+        self.step(Step::Expect {
+            kind: FrameKind::Open,
+            pattern,
+        })
+    }
+
+    /// Takes the next client frame and fails the script unless it is a message on a
+    /// socket that `pattern` matches. Its connection becomes the one later steps send on.
     pub fn expect(self, pattern: Value) -> Self {
         self.step(Step::Expect {
             kind: FrameKind::Sent,
@@ -96,8 +107,10 @@ impl Script {
     }
 
     /// Takes the next client frame and fails the script unless it is a socket's ending
-    /// that `pattern` matches: its close frame's `{"code", "reason"}`, or null when it
-    /// ended without one. A client message that looks like an ending does not match.
+    /// that `pattern` matches: its Close frame's `{"code", "reason"}`, `{}` for an
+    /// empty Close frame, or null when the socket ended without a Close frame. So null
+    /// matches only an ending without a Close frame, and `{}` any Close frame. A
+    /// client message that looks like an ending does not match.
     pub fn expect_close(self, pattern: Value) -> Self {
         self.step(Step::Expect {
             kind: FrameKind::Close,

@@ -13,14 +13,14 @@ use tokio::net::TcpStream;
 async fn an_event_stream_is_paced_by_the_clock_and_ends_at_the_next_request() -> Result {
     let completed = json!({"type": "response.completed", "response": {"id": "resp_1"}});
     let script = Script::new()
-        .expect(json!({"method": "POST", "path": "/v1/responses", "body": {"stream": true}}))
+        .expect_open(json!({"method": "POST", "path": "/v1/responses", "body": {"stream": true}}))
         .send([
             json!({"type": "response.created", "response": {"id": "resp_1"}}),
             json!({"type": "response.output_text.delta", "delta": "text_a"}),
         ])
         .wait(Duration::from_secs(1))
         .send([completed.clone()])
-        .expect(json!({"method": "POST", "path": "/v1/responses"}))
+        .expect_open(json!({"method": "POST", "path": "/v1/responses"}))
         .respond(429, json!({"error": {"code": "rate_limit_exceeded"}}));
     let clock = Clock::new();
     let fake = Fake::start(Protocol::Http, script, &clock).await?;
@@ -80,7 +80,7 @@ async fn an_event_stream_is_paced_by_the_clock_and_ends_at_the_next_request() ->
 #[tokio::test]
 async fn line_breaks_in_an_event_stay_in_its_data_and_never_start_a_field() -> Result {
     let script = Script::new()
-        .expect(json!({"method": "POST"}))
+        .expect_open(json!({"method": "POST"}))
         .send([json!("a\rb\r\nc"), json!({"type": "x\nid: 1"})]);
     let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
     let response = within(reqwest::Client::new().post(fake.http_url()).send()).await??;
@@ -104,11 +104,11 @@ async fn line_breaks_in_an_event_stay_in_its_data_and_never_start_a_field() -> R
 async fn head_204_and_304_responses_carry_no_body() -> Result {
     let body = json!({"a": 1});
     let script = Script::new()
-        .expect(json!({"method": "HEAD"}))
+        .expect_open(json!({"method": "HEAD"}))
         .respond(200, body.clone())
-        .expect(json!({"method": "DELETE"}))
+        .expect_open(json!({"method": "DELETE"}))
         .respond(204, body.clone())
-        .expect(json!({"method": "GET"}))
+        .expect_open(json!({"method": "GET"}))
         .respond(304, body);
     let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
     for method in ["HEAD", "DELETE", "GET"] {

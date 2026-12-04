@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 #[tokio::test]
 async fn a_frame_with_the_wrong_opcode_fails_the_script_before_any_match() -> Result {
     let script = Script::new()
-        .expect(json!({"upgrade": "websocket"}))
+        .expect_open(json!({"upgrade": "websocket"}))
         .expect(json!({}))
         .send([json!({"type": "never.sent"})]);
     let fake = Fake::start(Protocol::OpenAiRealtime, script, &Clock::new()).await?;
@@ -42,7 +42,7 @@ async fn a_broken_frame_fails_a_script_that_would_match_it() -> Result {
     const OPENING: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
     // An unmasked client frame breaks RFC 6455; bare `hello` in a masked text frame
     // is not JSON.
-    let opened = Script::new().expect(json!({"upgrade": "websocket"}));
+    let opened = Script::new().expect_open(json!({"upgrade": "websocket"}));
     let cases: [(&[u8], _, _); 2] = [
         (
             b"\x81\x02hi",
@@ -99,7 +99,7 @@ async fn an_invalid_handshake_or_body_fails_even_a_match_all_script() -> Result 
     let split = format!(
         "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\n{KEY}\r\n"
     );
-    let script = Script::new().expect(json!({"upgrade": "websocket"}));
+    let script = Script::new().expect_open(json!({"upgrade": "websocket"}));
     let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
     let (answer, tcp) = exchange(&fake, &split, false).await?;
     ensure(
@@ -134,7 +134,7 @@ async fn exchange(fake: &Fake, request: &str, to_end: bool) -> Result<(String, T
 #[tokio::test]
 async fn a_message_shaped_like_a_close_does_not_match_a_close() -> Result {
     let script = Script::new()
-        .expect(json!({"upgrade": "websocket"}))
+        .expect_open(json!({"upgrade": "websocket"}))
         .expect_close(json!(null));
     let fake = Fake::start(Protocol::GptLive, script, &Clock::new()).await?;
     let mut ws = connect(&fake.ws_url()).await?;
@@ -147,8 +147,48 @@ async fn a_message_shaped_like_a_close_does_not_match_a_close() -> Result {
     )?;
     let kinds: Vec<FrameKind> = fake.frames().iter().map(|frame| frame.kind).collect();
     ensure(
-        kinds == [FrameKind::Sent, FrameKind::Sent],
+        kinds == [FrameKind::Open, FrameKind::Sent],
         format!("{kinds:?}"),
+    )
+}
+
+#[tokio::test]
+async fn an_empty_close_frame_and_an_ending_without_one_differ() -> Result {
+    let script = Script::new()
+        .expect_open(json!({"upgrade": "websocket"}))
+        .expect_close(json!(null));
+    let fake = Fake::start(Protocol::GptLive, script.clone(), &Clock::new()).await?;
+    let mut ws = connect(&fake.ws_url()).await?;
+    within(ws.close(None)).await??;
+    let failed = within(fake.finish()).await?;
+    ensure(
+        matches!(&failed, Err(ScriptError::Unexpected { step: 1, actual, .. }) if *actual == json!({"close": {}})),
+        format!("an empty Close frame: {failed:?}"),
+    )?;
+
+    let fake = Fake::start(Protocol::GptLive, script, &Clock::new()).await?;
+    drop(connect(&fake.ws_url()).await?);
+    let frames = within(fake.finish()).await??;
+    ensure(
+        frames.last().map(|frame| &frame.value) == Some(&json!({"close": null})),
+        "an ending without a Close frame",
+    )
+}
+
+#[tokio::test]
+async fn a_message_shaped_like_an_opening_does_not_match_an_opening() -> Result {
+    let attach = json!({"upgrade": "websocket", "path": "/v1/live/sessions/live_1/attach"});
+    let script = Script::new()
+        .expect_open(json!({"upgrade": "websocket"}))
+        .expect_open(attach.clone());
+    let fake = Fake::start(Protocol::GptLive, script, &Clock::new()).await?;
+    let mut ws = connect(&fake.ws_url()).await?;
+    send(&mut ws, attach.clone()).await?;
+
+    let failed = within(fake.finish()).await?;
+    ensure(
+        matches!(&failed, Err(ScriptError::Unexpected { step: 1, actual, .. }) if *actual == attach),
+        format!("{failed:?}"),
     )
 }
 
@@ -157,7 +197,7 @@ async fn finish_is_fixed_when_the_script_ends() -> Result {
     // More than the 256 frames the engine's intake holds, so some are taken in
     // before the fake answers the close.
     const LATE: usize = 300;
-    let script = Script::new().expect(json!({"upgrade": "websocket"}));
+    let script = Script::new().expect_open(json!({"upgrade": "websocket"}));
     let fake = Fake::start(Protocol::GptLive, script, &Clock::new()).await?;
     let mut ws = connect(&fake.ws_url()).await?;
     let first = within(fake.finish()).await??;
@@ -199,7 +239,7 @@ async fn a_recording_overflow_ends_a_script_waiting_at_expect() -> Result {
     const FRAMES: usize = 1 << 16;
     let script = Script::new()
         .ignore(json!({"type": "input_audio_buffer.append"}))
-        .expect(json!({"upgrade": "websocket"}))
+        .expect_open(json!({"upgrade": "websocket"}))
         .expect(json!({"type": "never.sent"}));
     let fake = Fake::start(Protocol::OpenAiRealtime, script, &Clock::new()).await?;
     let mut ws = connect(&fake.ws_url()).await?;
@@ -219,7 +259,7 @@ async fn a_recording_overflow_ends_a_script_waiting_at_expect() -> Result {
 #[tokio::test]
 async fn a_frame_left_unmatched_when_the_script_ends_fails_it() -> Result {
     let script = Script::new()
-        .expect(json!({"upgrade": "websocket"}))
+        .expect_open(json!({"upgrade": "websocket"}))
         .wait(Duration::from_millis(100));
     let clock = Clock::new();
     let fake = Fake::start(Protocol::Http, script, &clock).await?;
@@ -239,7 +279,7 @@ async fn a_frame_left_unmatched_when_the_script_ends_fails_it() -> Result {
 #[tokio::test]
 async fn a_wait_holds_until_the_clock_reaches_its_end() -> Result {
     let script = Script::new()
-        .expect(json!({"upgrade": "websocket"}))
+        .expect_open(json!({"upgrade": "websocket"}))
         .wait(Duration::from_millis(500))
         .send([json!({"type": "late"})])
         .expect(json!({"type": "early"}))
@@ -278,7 +318,7 @@ async fn paced_audio_follows_the_clock_while_clients_keep_sending_ignored_frames
     let script = Script::new()
         .ignore(json!({"type": "input_audio_buffer.append"}))
         .ignore(json!({"path": "/noise"}))
-        .expect(json!({"upgrade": "websocket"}))
+        .expect_open(json!({"upgrade": "websocket"}))
         .audio(Audio::speech(3).frame_ms(20))
         .expect(json!({"type": "done"}));
     let clock = Clock::new();

@@ -13,7 +13,7 @@ const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.Bi
 #[tokio::test]
 async fn calls_are_answered_by_id_then_audio_bursts_and_a_stale_resume_is_refused() -> Result {
     let script = Script::new()
-        .expect(json!({"path": PATH, "query": {"key": "test-key"}}))
+        .expect_open(json!({"path": PATH, "query": {"key": "test-key"}}))
         .expect(json!({"setup": {"model": "models/gemini-live"}}))
         .send([
             json!({"setupComplete": {}}),
@@ -23,7 +23,7 @@ async fn calls_are_answered_by_id_then_audio_bursts_and_a_stale_resume_is_refuse
         .audio(Audio::speech(3).burst())
         .send([json!({"serverContent": {"turnComplete": true}})])
         .expect_close(json!({"code": 1000}))
-        .expect(json!({"upgrade": "websocket"}))
+        .expect_open(json!({"upgrade": "websocket"}))
         .expect(json!({"setup": {"model": "models/gemini-live",
             "sessionResumption": {"handle": "stale"}}}))
         .close(1007, "invalid resumption handle");
