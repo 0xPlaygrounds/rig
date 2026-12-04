@@ -48,7 +48,7 @@ async fn an_event_stream_is_paced_by_the_clock_and_ends_at_the_next_request() ->
         !events.contains("completed"),
         "the last event waits for the clock",
     )?;
-    within(fake.settled(1)).await?;
+    within(fake.settled(1)).await??;
     clock.advance(Duration::from_secs(1));
     while let Some(chunk) = within(futures::StreamExt::next(&mut body)).await? {
         events.push_str(std::str::from_utf8(&chunk?)?);

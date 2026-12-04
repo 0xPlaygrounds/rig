@@ -81,7 +81,7 @@ async fn a_truncate_stops_the_audio_and_every_client_event_is_recorded_in_order(
         at(&first, "/delta").as_str().map(str::len) == Some(6400),
         "frame size",
     )?;
-    within(fake.settled(4)).await?;
+    within(fake.settled(4)).await??;
     clock.advance(Duration::from_millis(100));
     next(&mut ws).await?;
     send(&mut ws, json!({"type": "conversation.item.truncate", "item_id": "item_a", "content_index": 0, "audio_end_ms": 150})).await?;

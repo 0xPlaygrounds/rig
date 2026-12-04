@@ -50,7 +50,7 @@ async fn an_invalid_handshake_or_body_fails_even_a_match_all_script() -> Result 
     for request in invalid {
         let script = Script::new().ignore(json!({})).expect(json!({}));
         let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
-        let answer = exchange(&fake, &request, true).await?;
+        let (answer, _) = exchange(&fake, &request, true).await?;
         ensure(
             answer.starts_with("HTTP/1.1 400"),
             format!("answer {answer}"),
@@ -68,18 +68,20 @@ async fn an_invalid_handshake_or_body_fails_even_a_match_all_script() -> Result 
     );
     let script = Script::new().expect(json!({"upgrade": "websocket"}));
     let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
-    let answer = exchange(&fake, &split, false).await?;
+    let (answer, tcp) = exchange(&fake, &split, false).await?;
     ensure(
         answer.starts_with("HTTP/1.1 101"),
         format!("answer {answer}"),
     )?;
+    // Kept open until the script ends, so its ending is not a client frame.
     within(fake.finish()).await??;
+    drop(tcp);
     Ok(())
 }
 
 /// Writes `request` on a raw connection and reads the answer's head, or the whole
-/// answer when `to_end`, after closing the writing side.
-async fn exchange(fake: &Fake, request: &str, to_end: bool) -> Result<String> {
+/// answer when `to_end`, after closing the writing side. Returns the connection too.
+async fn exchange(fake: &Fake, request: &str, to_end: bool) -> Result<(String, TcpStream)> {
     let mut tcp = TcpStream::connect(fake.http_url().trim_start_matches("http://")).await?;
     tcp.write_all(request.as_bytes()).await?;
     let mut answer = Vec::new();
@@ -93,7 +95,24 @@ async fn exchange(fake: &Fake, request: &str, to_end: bool) -> Result<String> {
             answer.extend(byte);
         }
     }
-    Ok(String::from_utf8(answer)?)
+    Ok((String::from_utf8(answer)?, tcp))
+}
+
+#[tokio::test]
+async fn settled_returns_the_failure_of_a_script_that_ended_early() -> Result {
+    let script = Script::new()
+        .expect(json!({"type": "first"}))
+        .expect(json!({"type": "second"}));
+    let fake = Fake::start(Protocol::OpenAiRealtime, script, &Clock::new()).await?;
+    // The opening fails the script, which then closes the socket, so no second
+    // frame ever comes.
+    let _ws = connect(&fake.ws_url()).await?;
+
+    let failed = within(fake.settled(2)).await?;
+    ensure(
+        matches!(failed, Err(ScriptError::Unexpected { step: 0, .. })),
+        format!("{failed:?}"),
+    )
 }
 
 #[tokio::test]
@@ -128,7 +147,7 @@ async fn a_frame_left_unmatched_when_the_script_ends_fails_it() -> Result {
     let fake = Fake::start(Protocol::Http, script, &clock).await?;
     let mut ws = connect(&fake.ws_url()).await?;
     send(&mut ws, json!({"type": "stray"})).await?;
-    within(fake.settled(2)).await?;
+    within(fake.settled(2)).await??;
     clock.advance(Duration::from_millis(100));
 
     let failed = within(fake.finish()).await?;
@@ -153,10 +172,10 @@ async fn a_wait_holds_until_the_clock_reaches_its_end() -> Result {
 
     // A frame sent during the wait queues for the next `expect`.
     send(&mut ws, json!({"type": "early"})).await?;
-    within(fake.settled(2)).await?;
+    within(fake.settled(2)).await??;
     clock.advance(Duration::from_millis(499));
     // Settled at 499 ms means the wait is still armed, so nothing is on its way.
-    within(fake.settled(2)).await?;
+    within(fake.settled(2)).await??;
     ensure(
         ws.next().now_or_never().is_none(),
         "499 ms released the wait",
@@ -211,7 +230,7 @@ async fn paced_audio_follows_the_clock_while_clients_keep_sending_ignored_frames
         noise.push(within(sender).await???);
     }
     // All the noise is in and the last frame is not yet due, so none is on its way.
-    within(fake.settled(1 + SOCKETS * (1 + NOISE))).await?;
+    within(fake.settled(1 + SOCKETS * (1 + NOISE))).await??;
     ensure(
         ws.next().now_or_never().is_none(),
         "a frame before its time",

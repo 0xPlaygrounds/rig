@@ -47,7 +47,7 @@ async fn a_created_session_streams_clock_stamped_frames_until_closed() -> Result
         "GPT Live events are not stamped",
     )?;
     let (first, _) = next(&mut ws).await?;
-    within(fake.settled(3)).await?;
+    within(fake.settled(3)).await??;
     clock.advance(Duration::from_millis(100));
     let (second, _) = next(&mut ws).await?;
     for (frame, start) in [(&first, 0), (&second, 100)] {

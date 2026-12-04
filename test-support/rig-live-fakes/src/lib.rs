@@ -36,7 +36,7 @@
 //! let fake = Fake::start(Protocol::OpenAiRealtime, script, &clock).await?;
 //! // Point the client at `fake.ws_url()`. Once the fake has taken in the opening and
 //! // `response.create`, the first audio frame is out and the next waits for the clock:
-//! fake.settled(2).await;
+//! fake.settled(2).await?;
 //! clock.advance(std::time::Duration::from_millis(100));
 //! let frames = fake.finish().await?;
 //! # Ok(()) }
@@ -111,8 +111,25 @@ impl Fake {
     /// openings, requests, messages and endings, ignored or not), nothing a connection
     /// handed it is left, and the script waits for a client frame or for a virtual time
     /// the clock has not reached. A [`Clock::advance`] after it acts on a known step.
-    pub async fn settled(&self, frames: usize) {
-        self.shared.settled(frames).await;
+    /// It also resolves once the script has ended, since no frame it waits for may
+    /// come then.
+    ///
+    /// # Errors
+    /// What [`Fake::finish`] returns for a script that has failed, without waiting
+    /// for the frames.
+    pub async fn settled(&self, frames: usize) -> Result<(), ScriptError> {
+        let mut done = self.done.clone();
+        tokio::select! {
+            () = self.shared.settled(frames) => {}
+            // The engine only drops the sender when it panics.
+            ended = done.wait_for(Option::is_some) => if ended.is_err() {
+                return Err(ScriptError::Stopped);
+            },
+        }
+        match self.done.borrow().clone() {
+            Some(Err(error)) => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Waits until the script has played every step, then returns the frames recorded

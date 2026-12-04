@@ -44,7 +44,7 @@ async fn the_gateway_streams_mulaw_and_records_the_application_replies() -> Resu
             _ => 0,
         };
         if wait > 0 {
-            within(fake.settled(0)).await?;
+            within(fake.settled(0)).await??;
             clock.advance(Duration::from_millis(wait));
         }
         if let Message::Text(text) = within(ws.next()).await?.ok_or("ended")?? {
