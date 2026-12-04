@@ -121,6 +121,7 @@ members = [
     "test-support/rig-history-conformance",
     "test-support/rig-harness-test-support",
     "test-support/rig-defaults-test-support",
+    "test-support/rig-live-fakes",
 ]
 # The root manifest is itself the `rig` facade package, so without an
 # explicit `default-members` a bare `cargo nextest run` resolved to the
@@ -155,6 +156,7 @@ default-members = [
     "test-support/service-tests",
     "test-support/rig-test-support",
     "test-support/rig-history-conformance",
+    "test-support/rig-live-fakes",
     # The design record's Frozen API programs: clippy compiles them.
     "examples/frozen_api",
 ]
