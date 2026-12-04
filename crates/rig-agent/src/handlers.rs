@@ -32,10 +32,10 @@ use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
 use rig_core::{
-    completion::{CompletionRequest, ModelRef, ProviderCapabilities},
+    completion::{CompletionRequest, CompletionResponse, ModelRef, ProviderCapabilities},
     effect::{
-        Answered, CustomEffect, EffectId, EffectKind, Family, FamilyDescriptor, HandlerDescriptor,
-        HandlerKey, Key, RetrieveQuery, RetrievedDocuments, family,
+        Answered, EffectId, EffectKind, Family, FamilyDescriptor, HandlerDescriptor, HandlerKey,
+        Key, RetrieveQuery, RetrievedDocuments, ToolCallRequest,
     },
     error::{ErrorKind, ErrorReport},
     serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Serve, catch_panics},
@@ -479,8 +479,9 @@ impl Handlers {
     }
 
     /// Bind a typed view to `key`, checking the handler's family against
-    /// `F` now rather than at first dispatch. For a [`CustomEffect`] the
-    /// handler must also serve its kind label.
+    /// `F` now rather than at first dispatch. For a
+    /// [`CustomEffect`](rig_core::effect::CustomEffect) the handler must also
+    /// serve its kind label.
     pub fn handle<F: Family>(&self, key: &HandlerKey) -> Result<Handle<F>, ErrorReport> {
         let descriptor = self
             .descriptor(key)
@@ -502,9 +503,9 @@ impl Handlers {
     ///
     /// ```compile_fail,E0308
     /// use rig_agent::handlers::{Handlers, ModelHandle};
-    /// use rig_core::effect::{Key, family};
+    /// use rig_core::effect::{Key, ToolCallRequest};
     ///
-    /// let key = Key::<family::Tool>::new_unchecked("tool:add".into());
+    /// let key = Key::<ToolCallRequest>::new_unchecked("tool:add".into());
     /// let model: ModelHandle = Handlers::default().bind(&key)?;
     /// # Ok::<(), rig_core::error::ErrorReport>(())
     /// ```
@@ -518,15 +519,6 @@ impl Handlers {
     /// ```
     pub fn bind<F: Family>(&self, key: &Key<F>) -> Result<Handle<F>, ErrorReport> {
         self.handle(key.raw())
-    }
-
-    /// Bind a typed view to a host's custom effect: the handler under `key`
-    /// must describe itself as [`FamilyDescriptor::Custom`] with `E::KIND`.
-    pub fn custom<E: CustomEffect>(
-        &self,
-        key: &HandlerKey,
-    ) -> Result<Handle<family::Custom<E>>, ErrorReport> {
-        self.handle(key)
     }
 }
 
@@ -614,19 +606,43 @@ fn family_mismatch<F: Family>(key: &HandlerKey, found: &FamilyDescriptor) -> Err
 }
 
 /// A typed view over a [`Handlers`] key for the family `F`.
-#[derive(Clone)]
 pub struct Handle<F: Family> {
     handlers: Handlers,
     descriptor: HandlerDescriptor,
     _family: PhantomData<fn() -> F>,
 }
 
+// Written by hand: a derive would demand `F: Clone`.
+impl<F: Family> Clone for Handle<F> {
+    fn clone(&self) -> Self {
+        Self {
+            handlers: self.handlers.clone(),
+            descriptor: self.descriptor.clone(),
+            _family: PhantomData,
+        }
+    }
+}
+
+// `Handle<F>` is `Clone` (and `Send + Sync` on native) for every `F: Family`,
+// even when `F` is neither `Clone` nor `Sync`.
+const _: () = {
+    const fn assert_clone<T: Clone + 'static>() {}
+    #[cfg(not(target_family = "wasm"))]
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    #[expect(dead_code)]
+    const fn check<F: Family>() {
+        assert_clone::<Handle<F>>();
+        #[cfg(not(target_family = "wasm"))]
+        assert_send_sync::<Handle<F>>();
+    }
+};
+
 /// A completion model: `call`, `stream`, `capabilities`, `label`.
-pub type ModelHandle = Handle<family::Completion>;
+pub type ModelHandle = Handle<CompletionRequest>;
 /// A tool: `call`.
-pub type ToolHandle = Handle<family::Tool>;
+pub type ToolHandle = Handle<ToolCallRequest>;
 /// A vector-store index: `top_n`, `top_n_ids`.
-pub type IndexHandle = Handle<family::Retrieve>;
+pub type IndexHandle = Handle<RetrieveQuery>;
 
 impl<F: Family> std::fmt::Debug for Handle<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -656,14 +672,14 @@ impl<F: Family> Handle<F> {
     /// fails without reaching a handler or the recorder.
     pub fn dispatch(
         &self,
-        request: F::Request,
+        request: F,
     ) -> impl Future<Output = Result<F::Answer, ErrorReport>> + WasmCompatSend + 'static {
         self.dispatch_mapped(request, Ok)
     }
 
     fn dispatch_mapped<T: 'static>(
         &self,
-        request: F::Request,
+        request: F,
         map: fn(F::Answer) -> Result<T, ErrorReport>,
     ) -> impl Future<Output = Result<T, ErrorReport>> + WasmCompatSend + 'static {
         let id = self.handlers.mint_id();
@@ -704,9 +720,8 @@ impl ModelHandle {
     pub fn call(
         &self,
         request: CompletionRequest,
-    ) -> impl Future<Output = Result<<family::Completion as Family>::Answer, ErrorReport>>
-    + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<CompletionResponse, ErrorReport>> + WasmCompatSend + 'static
+    {
         self.dispatch(request)
     }
 
@@ -766,7 +781,7 @@ impl ToolHandle {
             beside,
         );
         async move {
-            let result = family::Tool::unwrap(served.await?)?;
+            let result = ToolCallRequest::unwrap(served.await?)?;
             let context = published.take().unwrap_or_else(|| {
                 inbound.clear_scope();
                 inbound

@@ -1824,7 +1824,7 @@ pub(crate) fn commit_turn_calls(
                 continue;
             }
             _ if failed.is_some() => continue,
-            Ok(other) => effect::family::Completion::mismatch(other),
+            Ok(other) => CompletionRequest::mismatch(other),
             Err(report) => report.clone(),
         };
         // The verdict says what failed; a call refused before it was sent

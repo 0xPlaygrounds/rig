@@ -372,7 +372,7 @@ impl rig_agent::agent::AgentHook for LookupBeforeRun {
     ) -> rig_agent::agent::RunStartAction {
         let tool = ctx
             .bind(
-                &rig_core::effect::Key::<rig_core::effect::family::Tool>::new_unchecked(
+                &rig_core::effect::Key::<rig_core::effect::ToolCallRequest>::new_unchecked(
                     rig_core::effect::HandlerKey::from(LOOKUP_KEY),
                 ),
             )
@@ -942,12 +942,12 @@ impl rig_core::serve::Serve for NoteTaker {
 }
 
 /// Typed handler key for the host's [`Note`] service.
-pub fn note_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Note>> {
+pub fn note_key() -> rig_core::effect::Key<Note> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(NOTE_KEY))
 }
 
 /// Typed handler key for the host's embedding model.
-pub fn embed_key() -> rig_core::effect::Key<rig_core::effect::family::Embed> {
+pub fn embed_key() -> rig_core::effect::Key<rig_core::effect::EmbedInputs> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(EMBED_KEY))
 }
 
@@ -1359,7 +1359,7 @@ impl rig_core::driver::Transport<rig_core::driver::Local<rig_core::operation::Re
 }
 
 /// Typed handler key for the host's reranker.
-pub fn rerank_key() -> rig_core::effect::Key<rig_core::effect::family::Rerank> {
+pub fn rerank_key() -> rig_core::effect::Key<rig_core::operation::RerankRequest> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(RERANK_KEY))
 }
 
@@ -1464,12 +1464,12 @@ impl rig_core::effect::CustomEffect for Hold {
 }
 
 /// Typed handler key for the host's [`RelayNote`] service.
-pub fn relay_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<RelayNote>> {
+pub fn relay_key() -> rig_core::effect::Key<RelayNote> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(RELAY_KEY))
 }
 
 /// Typed handler key for the host's never-answering [`Hold`] service.
-pub fn never_key() -> rig_core::effect::Key<rig_core::effect::family::Custom<Hold>> {
+pub fn never_key() -> rig_core::effect::Key<Hold> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(NEVER_KEY))
 }
 
@@ -2113,8 +2113,7 @@ impl rig_core::effect::CustomEffect for Unserializable {
 pub const UNSERIALIZABLE_KEY: &str = "host/unserializable";
 
 /// Typed handler key for the deliberately unserializable custom effect.
-pub fn unserializable_key()
--> rig_core::effect::Key<rig_core::effect::family::Custom<Unserializable>> {
+pub fn unserializable_key() -> rig_core::effect::Key<Unserializable> {
     rig_core::effect::Key::new_unchecked(rig_core::effect::HandlerKey::from(UNSERIALIZABLE_KEY))
 }
 

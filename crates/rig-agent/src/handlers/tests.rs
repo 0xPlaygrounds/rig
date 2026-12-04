@@ -138,21 +138,19 @@ async fn a_missing_key_answers_handler_unavailable_and_records_nothing() {
 
 #[test]
 fn a_typed_handle_takes_its_family_from_the_handlers_descriptor() {
-    use rig_core::effect::family;
-
     let handlers = Handlers::default();
     handlers.register("notes", Notes).expect("a fresh key");
     handlers.register("cut", Cut).expect("a fresh key");
     let notes = HandlerKey::from("notes");
     let cut = HandlerKey::from("cut");
 
-    assert!(handlers.handle::<family::Completion>(&cut).is_ok());
+    assert!(handlers.handle::<CompletionRequest>(&cut).is_ok());
     let refused = handlers
-        .handle::<family::Completion>(&notes)
+        .handle::<CompletionRequest>(&notes)
         .expect_err("a custom handler is no completion handler");
     assert_eq!(refused.kind, ErrorKind::HandlerUnavailable);
     let refused = handlers
-        .handle::<family::Tool>(&cut)
+        .handle::<rig_core::effect::ToolCallRequest>(&cut)
         .expect_err("a completion handler is no tool handler");
     assert_eq!(refused.kind, ErrorKind::HandlerUnavailable);
 }
@@ -226,16 +224,16 @@ impl rig_core::effect::CustomEffect for Other {
 
 #[test]
 fn a_key_read_from_a_log_is_checked_for_its_family_and_kind_at_bind() {
-    use rig_core::effect::{Key, family};
+    use rig_core::effect::Key;
 
     let handlers = Handlers::default();
     handlers.register("notes", Notes).expect("a fresh key");
     let read = |json: &str| -> HandlerKey { serde_json::from_str(json).expect("a key") };
 
-    let note: Key<family::Custom<Note>> = Key::new_unchecked(read("\"notes\""));
+    let note: Key<Note> = Key::new_unchecked(read("\"notes\""));
     assert!(handlers.bind(&note).is_ok());
 
-    let other: Key<family::Custom<Other>> = serde_json::from_str("\"notes\"").expect("a key");
+    let other: Key<Other> = serde_json::from_str("\"notes\"").expect("a key");
     let report = handlers.bind(&other).expect_err("another custom kind");
     assert_eq!(report.kind, ErrorKind::HandlerUnavailable);
     assert!(
@@ -244,7 +242,7 @@ fn a_key_read_from_a_log_is_checked_for_its_family_and_kind_at_bind() {
         report.message
     );
 
-    let model: Key<family::Completion> = serde_json::from_str("\"notes\"").expect("a key");
+    let model: Key<CompletionRequest> = serde_json::from_str("\"notes\"").expect("a key");
     let report = handlers.bind(&model).expect_err("another family");
     assert_eq!(report.kind, ErrorKind::HandlerUnavailable);
     assert!(
@@ -273,7 +271,6 @@ impl Serve for Others {
 
 #[tokio::test]
 async fn custom_kind_is_checked_at_dispatch_lookup() {
-    use rig_core::effect::family;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let unavailable = |result: Result<serde_json::Value, rig_core::error::ErrorReport>| matches!(result, Err(report) if report.kind == ErrorKind::HandlerUnavailable);
@@ -284,9 +281,8 @@ async fn custom_kind_is_checked_at_dispatch_lookup() {
         kind: "test:other".into(),
     };
     handlers.register("notes", Notes).expect("a fresh key");
-    let bound = handlers
-        .handle::<family::Custom<Note>>(&key)
-        .expect("serves test:note");
+    let bound = handlers.handle::<Note>(&key).expect("serves test:note");
+    let bound = bound.clone();
     let early = bound.dispatch(Note);
 
     handlers

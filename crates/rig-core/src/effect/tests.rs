@@ -136,11 +136,12 @@ fn noncanonical_numeric_generations_preserve_the_key() {
 }
 
 #[test]
-fn family_markers_name_their_family() {
-    assert_eq!(family::Completion::FAMILY, EffectFamily::Completion);
-    assert_eq!(family::Tool::FAMILY, EffectFamily::Tool);
-    assert_eq!(family::Embed::FAMILY, EffectFamily::Embed);
-    assert_eq!(family::Retrieve::FAMILY, EffectFamily::Retrieve);
+fn request_types_name_their_family() {
+    assert_eq!(CompletionRequest::FAMILY, EffectFamily::Completion);
+    assert_eq!(ToolCallRequest::FAMILY, EffectFamily::Tool);
+    assert_eq!(EmbedInputs::FAMILY, EffectFamily::Embed);
+    assert_eq!(RerankRequest::FAMILY, EffectFamily::Rerank);
+    assert_eq!(RetrieveQuery::FAMILY, EffectFamily::Retrieve);
 }
 
 #[test]
@@ -339,7 +340,7 @@ fn tool_output_rejects_an_empty_wire_list() {
 #[test]
 fn a_family_reports_another_familys_outcome_as_a_mismatch() {
     let report =
-        family::Completion::unwrap(Answered::Documents(RetrievedDocuments::Ids(Vec::new())))
+        CompletionRequest::unwrap(Answered::Documents(RetrievedDocuments::Ids(Vec::new())))
             .expect_err("not a completion");
     assert_eq!(report.kind, ErrorKind::Internal);
     assert!(
@@ -367,7 +368,7 @@ impl CustomEffect for AskUser {
 
 #[test]
 fn a_custom_effect_travels_as_its_declared_kind_and_answer() {
-    let kind = family::Custom::<AskUser>::wrap(AskUser {
+    let kind = AskUser::wrap(AskUser {
         prompt: "name?".into(),
     })
     .expect("a request has a wire form");
@@ -378,31 +379,30 @@ fn a_custom_effect_travels_as_its_declared_kind_and_answer() {
         }
         other => panic!("expected a custom kind, got {other:?}"),
     }
-    let answer = family::Custom::<AskUser>::unwrap(Answered::Custom {
+    let answer = AskUser::unwrap(Answered::Custom {
         payload: json!({"text": "Ada"}),
     })
     .expect("the declared answer");
     assert_eq!(answer, Reply { text: "Ada".into() });
 
-    let report = family::Custom::<AskUser>::unwrap(Answered::Custom {
+    let report = AskUser::unwrap(Answered::Custom {
         payload: json!({"nope": 1}),
     })
     .expect_err("not a Reply");
     assert_eq!(report.kind, ErrorKind::Internal);
     assert!(report.message.contains(AskUser::KIND), "{}", report.message);
 
-    let report =
-        family::Custom::<AskUser>::unwrap(Answered::Documents(RetrievedDocuments::Ids(Vec::new())))
-            .expect_err("another family");
+    let report = AskUser::unwrap(Answered::Documents(RetrievedDocuments::Ids(Vec::new())))
+        .expect_err("another family");
     assert!(
         report.message.contains("expected a custom outcome"),
         "{}",
         report.message
     );
 
-    // The marker is `Copy` for any `E`.
-    fn copy<T: Copy>() {}
-    copy::<family::Custom<AskUser>>();
+    // `Key<F>` is `Clone` even when `F` is not.
+    fn cloneable<T: Clone>() {}
+    cloneable::<Key<Unserializable>>();
 }
 
 /// A custom effect whose `Serialize` fails.
@@ -425,7 +425,7 @@ impl CustomEffect for Unserializable {
 /// dispatch carrying the error as its payload.
 #[test]
 fn a_custom_effect_that_does_not_serialize_is_refused_at_wrap() {
-    let report = family::Custom::<Unserializable>::wrap(Unserializable).expect_err("no wire form");
+    let report = Unserializable::wrap(Unserializable).expect_err("no wire form");
     assert_eq!(report.kind, ErrorKind::Request);
     assert!(
         report.message.contains("test:unserializable") && report.message.contains("no wire form"),
