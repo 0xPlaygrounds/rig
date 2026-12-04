@@ -24,7 +24,7 @@ const MAX_BYTES: usize = 256 << 20;
 /// Client frames that may wait for an `expect` step while the script sends or waits.
 const MAX_PENDING: usize = 4096;
 
-/// One thing a client did, as JSON, with the connection and the virtual time.
+/// One thing a client did, as JSON, with its kind, the connection and the virtual time.
 ///
 /// A WebSocket opening is `{"method", "path", "query", "headers", "upgrade":
 /// "websocket"}`, or `"upgrade": "rejected"` when the handshake is invalid. An HTTP
@@ -33,16 +33,28 @@ const MAX_PENDING: usize = 4096;
 /// request head that could not be read is `{"request": null}`. A message is its JSON
 /// (the text for a text frame that is not JSON, `{"binary": base64}` for a binary
 /// frame that does not carry JSON, null for a frame that breaks RFC 6455), and a
-/// socket ending is `{"close": {"code", "reason"}}`, or `{"close": null}` when it ended
-/// without a close frame. Header names are lowercase; query values are not
-/// percent-decoded; a repeated header or query key has an array of its values.
+/// socket ending is a [`FrameKind::Close`] frame `{"close": {"code", "reason"}}`, or
+/// `{"close": null}` when it ended without a close frame. Header names are lowercase;
+/// query values are not percent-decoded; a repeated header or query key has an array
+/// of its values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
+    pub kind: FrameKind,
     /// The connection, numbered from 0 in the order the fake saw them.
     pub conn: usize,
     /// The virtual time the engine took the frame in.
     pub at: Duration,
     pub value: Value,
+}
+
+/// Whether a [`Frame`] is something the client sent or a socket's ending. A client
+/// cannot send a `Close` frame: only the fake makes one, when the socket ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    /// A socket opening, an HTTP request or a message.
+    Sent,
+    /// A socket's ending.
+    Close,
 }
 
 /// Why a script failed. `step` is the index of the failing step.
@@ -69,6 +81,8 @@ pub enum ScriptError {
     Closed { step: usize, conn: usize },
     #[error("step {step}: connection {conn} is not an HTTP request")]
     NotHttp { step: usize, conn: usize },
+    #[error("step {step}: the event type {kind:?} has a line break, so it is no SSE event name")]
+    EventName { step: usize, kind: String },
     #[error("step {step}: an audio frame is larger than 1 MiB")]
     Audio { step: usize },
     #[error("step {step}: dialing {url} failed: {reason}")]
@@ -310,8 +324,8 @@ impl Engine {
         }
     }
 
-    /// Plays the script, publishes the outcome, then keeps taking frames in so clients
-    /// are never blocked and sockets opened later stay open.
+    /// Plays the script, publishes the outcome, then keeps taking frames in without
+    /// recording them, so clients are never blocked and sockets opened later stay open.
     pub(crate) async fn run(mut self, done: watch::Sender<Outcome>) {
         let steps = std::mem::take(&mut self.script.steps);
         let mut outcome = Ok(());
@@ -335,8 +349,17 @@ impl Engine {
                 self.conns.retain(|_, out| matches!(out.tx, Tx::Ws(_)));
             }
             while self.sockets.try_join_next().is_some() {}
-            if let Some(inbound) = self.take(None).await {
-                let _ = self.intake(steps.len(), inbound);
+            match self.take(None).await {
+                Some(Inbound::Open(conn, tx)) => {
+                    let out = Out::new(tx, self.shared.clock.now());
+                    self.conns.insert(conn, out);
+                }
+                Some(Inbound::Frame {
+                    conn, end: true, ..
+                }) => {
+                    self.conns.remove(&conn);
+                }
+                _ => {}
             }
         }
     }
@@ -368,7 +391,7 @@ impl Engine {
 
     async fn step(&mut self, step: usize, action: &Step) -> Result<(), ScriptError> {
         match action {
-            Step::Expect(pattern) => {
+            Step::Expect { kind, pattern } => {
                 // The client reads an HTTP body to its end before it sends again.
                 if let Some(conn) = self.current
                     && self
@@ -379,7 +402,7 @@ impl Engine {
                     self.conns.remove(&conn);
                 }
                 let frame = self.next(step).await?;
-                if !matches(pattern, &frame.value) {
+                if frame.kind != *kind || !matches(pattern, &frame.value) {
                     return Err(ScriptError::Unexpected {
                         step,
                         expected: pattern.clone(),
@@ -470,8 +493,8 @@ impl Engine {
         }
     }
 
-    /// Takes an inbound item in: records a frame and returns it unless it is ignored or
-    /// answers a `close` step. Fails when the recording overflows or the frame broke
+    /// Takes an inbound item in: records a frame and returns it unless it is ignored (a
+    /// socket's ending never is) or answers a `close` step. Fails when the recording overflows or the frame broke
     /// the protocol, before any pattern sees it.
     fn intake(&mut self, step: usize, inbound: Inbound) -> Result<Option<Frame>, ScriptError> {
         let now = self.shared.clock.now();
@@ -491,7 +514,13 @@ impl Engine {
         if end {
             self.conns.remove(&conn);
         }
+        let kind = if end {
+            FrameKind::Close
+        } else {
+            FrameKind::Sent
+        };
         let frame = Frame {
+            kind,
             conn,
             at: now,
             value,
@@ -509,11 +538,12 @@ impl Engine {
             });
         }
         let answer = end && self.closed.contains(&conn);
-        Ok((!answer && !self.script.ignores(&frame.value)).then_some(frame))
+        let ignored = !end && self.script.ignores(&frame.value);
+        Ok((!answer && !ignored).then_some(frame))
     }
 
     /// Queues client frames until the clock reaches `at`. Returns true early once a
-    /// queued frame matches `until`. The clock is checked after each frame, so a
+    /// queued frame the client sent matches `until`. The clock is checked after each frame, so a
     /// client that never stops sending cannot hold a due step back.
     async fn wait_until(
         &mut self,
@@ -524,7 +554,10 @@ impl Engine {
         let mut due = false;
         loop {
             if let Some(pattern) = until
-                && self.pending.iter().any(|f| matches(pattern, &f.value))
+                && self
+                    .pending
+                    .iter()
+                    .any(|f| f.kind == FrameKind::Sent && matches(pattern, &f.value))
             {
                 return Ok(true);
             }
@@ -606,7 +639,18 @@ impl Engine {
                 protocol.observe(&event, &mut out.context);
                 tx.send(protocol.encode(&event)).await.is_ok()
             }
-            Tx::Http(tx) => tx.send(HttpPart::Event(event)).await.is_ok(),
+            Tx::Http(tx) => {
+                // A line break in the `event:` line would start another SSE field.
+                if let Some(kind) = event.get("type").and_then(Value::as_str)
+                    && kind.contains(['\r', '\n'])
+                {
+                    return Err(ScriptError::EventName {
+                        step,
+                        kind: kind.to_owned(),
+                    });
+                }
+                tx.send(HttpPart::Event(event)).await.is_ok()
+            }
         };
         if sent {
             Ok(())

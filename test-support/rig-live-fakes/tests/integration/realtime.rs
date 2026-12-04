@@ -37,7 +37,7 @@ async fn a_truncate_stops_the_audio_and_every_client_event_is_recorded_in_order(
         .send([
             json!({"type": "response.created", "response": {"id": "resp_a",
                 "object": "realtime.response", "status": "in_progress", "output": []}}),
-            json!({"type": "response.output_item.added", "response_id": "resp_a", "output_index": 0,
+            json!({"type": "response.output_item.added", "response_id": "resp_a", "output_index": 1,
                 "item": {"id": "item_a", "object": "realtime.item", "type": "message",
                     "role": "assistant", "content": []}}),
         ])
@@ -73,7 +73,8 @@ async fn a_truncate_stops_the_audio_and_every_client_event_is_recorded_in_order(
     ensure(
         at(&first, "/type") == "response.output_audio.delta"
             && at(&first, "/response_id") == "resp_a"
-            && at(&first, "/item_id") == "item_a",
+            && at(&first, "/item_id") == "item_a"
+            && at(&first, "/output_index") == 1,
         format!("the delta carries the ids sent before it: {first}"),
     )?;
     // 100 ms of 24 kHz PCM16 is 4,800 bytes, 6,400 base64 characters.

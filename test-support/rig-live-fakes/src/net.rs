@@ -396,14 +396,15 @@ async fn http(
 }
 
 /// One server-sent event: an `event:` line for objects with a string `type`, and the
-/// JSON (or a string as is) on `data:` lines.
+/// JSON (or a string as is) on `data:` lines, split at CRLF, CR or LF as a reader
+/// splits them. The engine refuses a `type` with a line break.
 fn sse(event: &Value) -> String {
     let mut out = String::new();
     if let Some(kind) = event.get("type").and_then(Value::as_str) {
         out.push_str(&format!("event: {kind}\n"));
     }
     let data = match event {
-        Value::String(text) => text.clone(),
+        Value::String(text) => text.replace("\r\n", "\n").replace('\r', "\n"),
         other => other.to_string(),
     };
     for line in data.split('\n') {

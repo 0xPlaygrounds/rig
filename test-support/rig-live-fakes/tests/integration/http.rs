@@ -1,7 +1,7 @@
 //! Plain HTTP: a server-sent event stream paced by the clock, then an error response,
 //! and responses without a body.
 
-use rig_live_fakes::{Clock, Fake, Protocol, Script};
+use rig_live_fakes::{Clock, Fake, Protocol, Script, ScriptError};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -74,6 +74,29 @@ async fn an_event_stream_is_paced_by_the_clock_and_ends_at_the_next_request() ->
     ensure(
         kinds(&frames) == ["POST", "POST"],
         format!("{:?}", kinds(&frames)),
+    )
+}
+
+#[tokio::test]
+async fn line_breaks_in_an_event_stay_in_its_data_and_never_start_a_field() -> Result {
+    let script = Script::new()
+        .expect(json!({"method": "POST"}))
+        .send([json!("a\rb\r\nc"), json!({"type": "x\nid: 1"})]);
+    let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
+    let response = within(reqwest::Client::new().post(fake.http_url()).send()).await??;
+    let body = within(response.text()).await??;
+
+    // An SSE reader splits lines at CRLF, CR or LF and joins `data` with LF.
+    let lines = body.replace("\r\n", "\n").replace('\r', "\n");
+    let data: Vec<&str> = lines
+        .split('\n')
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    ensure(data.join("\n") == "a\nb\nc", format!("body {body:?}"))?;
+    let failed = within(fake.finish()).await?;
+    ensure(
+        matches!(failed, Err(ScriptError::EventName { step: 2, .. })),
+        format!("{failed:?}"),
     )
 }
 

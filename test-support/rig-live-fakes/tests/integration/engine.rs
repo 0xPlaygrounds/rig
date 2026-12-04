@@ -4,7 +4,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::{FutureExt, SinkExt, StreamExt};
-use rig_live_fakes::{Audio, Clock, Fake, Protocol, Script, ScriptError};
+use rig_live_fakes::{Audio, Clock, Fake, FrameKind, Protocol, Script, ScriptError};
 use serde_json::json;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -42,14 +42,20 @@ async fn a_broken_frame_fails_a_script_that_would_match_it() -> Result {
     const OPENING: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
     // An unmasked client frame breaks RFC 6455; bare `hello` in a masked text frame
     // is not JSON.
+    let opened = Script::new().expect(json!({"upgrade": "websocket"}));
     let cases: [(&[u8], _, _); 2] = [
-        (b"\x81\x02hi", json!({"close": null}), json!(null)),
-        (b"\x81\x85\0\0\0\0hello", json!("hello"), json!("hello")),
+        (
+            b"\x81\x02hi",
+            opened.clone().expect_close(json!(null)),
+            json!(null),
+        ),
+        (
+            b"\x81\x85\0\0\0\0hello",
+            opened.expect(json!("hello")),
+            json!("hello"),
+        ),
     ];
-    for (frame, pattern, actual) in cases {
-        let script = Script::new()
-            .expect(json!({"upgrade": "websocket"}))
-            .expect(pattern);
+    for (frame, script, actual) in cases {
         let fake = Fake::start(Protocol::GptLive, script, &Clock::new()).await?;
         let (answer, mut tcp) = exchange(&fake, OPENING, false).await?;
         ensure(answer.starts_with("HTTP/1.1 101"), &answer)?;
@@ -123,6 +129,51 @@ async fn exchange(fake: &Fake, request: &str, to_end: bool) -> Result<(String, T
         }
     }
     Ok((String::from_utf8(answer)?, tcp))
+}
+
+#[tokio::test]
+async fn a_message_shaped_like_a_close_does_not_match_a_close() -> Result {
+    let script = Script::new()
+        .expect(json!({"upgrade": "websocket"}))
+        .expect_close(json!(null));
+    let fake = Fake::start(Protocol::GptLive, script, &Clock::new()).await?;
+    let mut ws = connect(&fake.ws_url()).await?;
+    send(&mut ws, json!({"close": null})).await?;
+
+    let failed = within(fake.finish()).await?;
+    ensure(
+        matches!(&failed, Err(ScriptError::Unexpected { step: 1, actual, .. }) if *actual == json!({"close": null})),
+        format!("{failed:?}"),
+    )?;
+    let kinds: Vec<FrameKind> = fake.frames().iter().map(|frame| frame.kind).collect();
+    ensure(
+        kinds == [FrameKind::Sent, FrameKind::Sent],
+        format!("{kinds:?}"),
+    )
+}
+
+#[tokio::test]
+async fn finish_is_fixed_when_the_script_ends() -> Result {
+    // More than the 256 frames the engine's intake holds, so some are taken in
+    // before the fake answers the close.
+    const LATE: usize = 300;
+    let script = Script::new().expect(json!({"upgrade": "websocket"}));
+    let fake = Fake::start(Protocol::GptLive, script, &Clock::new()).await?;
+    let mut ws = connect(&fake.ws_url()).await?;
+    let first = within(fake.finish()).await??;
+
+    for _ in 0..LATE {
+        ws.feed(Message::text(json!({"type": "late"}).to_string()))
+            .await?;
+    }
+    ws.close(None).await?;
+    while within(ws.next()).await?.is_some() {}
+
+    let second = within(fake.finish()).await??;
+    ensure(
+        first.len() == 1 && second == first && fake.frames() == first,
+        format!("{} then {} frames", first.len(), second.len()),
+    )
 }
 
 #[tokio::test]

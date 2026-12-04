@@ -72,10 +72,7 @@ async fn a_created_session_streams_clock_stamped_frames_until_closed() -> Result
 
     let frames = fake.finish().await?;
     ensure(
-        kinds(&frames)
-            .iter()
-            .take(4)
-            .eq(["POST", "GET", "session.start", "session.close"]),
+        kinds(&frames) == ["POST", "GET", "session.start", "session.close"],
         format!("{:?}", kinds(&frames)),
     )?;
     ensure(

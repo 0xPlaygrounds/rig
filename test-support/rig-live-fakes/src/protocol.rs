@@ -15,12 +15,13 @@ pub enum Protocol {
     /// OpenAI Realtime (`/v1/realtime`): JSON text frames and the `realtime`
     /// subprotocol; server events get an `event_id`; audio is
     /// `response.output_audio.delta` with the ids of the last `response.created` and
-    /// `response.output_item.added` sent (`resp_0` and `item_0` before any), 24 kHz
-    /// PCM16, 100 ms frames.
+    /// `response.output_item.added` sent and the latter's `output_index` (`resp_0`,
+    /// `item_0` and 0 before any), 24 kHz PCM16, 100 ms frames.
     OpenAiRealtime,
     /// OpenAI GPT Live (`/v1/live/sessions`): JSON text frames; audio is
     /// `session.output_audio.delta` with `start_ms` and `end_ms` from the socket's
-    /// opening, 24 kHz PCM16, 100 ms frames.
+    /// opening, 24 kHz PCM16, 100 ms frames. GPT Live has no public specification:
+    /// these are shapes observed in sessions, and they may lag the service.
     GptLive,
     /// Gemini Live (`BidiGenerateContent`): client frames are UTF-8 JSON in text or
     /// binary frames, server frames are binary; audio is `serverContent.modelTurn`
@@ -97,6 +98,7 @@ impl Protocol {
             (Self::OpenAiRealtime, Some("response.output_item.added"), _) => vec![
                 ("response_id", at("/response_id")),
                 ("item_id", at("/item/id")),
+                ("output_index", at("/output_index")),
             ],
             (Self::PhoneMedia, _, Some("start")) => {
                 vec![(

@@ -1,24 +1,27 @@
 //! Scripted fake live-voice servers for offline tests. A [`Fake`] listens on a local
-//! port and speaks a provider's real wire ([`Protocol`]): OpenAI Realtime, OpenAI GPT
-//! Live, Gemini Live, a Twilio-style phone media stream, or plain HTTP with
-//! server-sent events. It is a socket-level peer and knows no rig types.
+//! port and speaks a live-voice wire ([`Protocol`]): OpenAI Realtime, Gemini Live, a
+//! Twilio-style phone media stream or plain HTTP with server-sent events, as their
+//! public documentation describes them, or OpenAI GPT Live, as observed in sessions
+//! since it has no public specification. It is a socket-level peer and knows no rig
+//! types.
 //!
 //! A [`Script`] is data: expect a client frame, send server events, respond to an HTTP
 //! request, stream audio, wait, close, or dial out. One engine plays every script; a
 //! protocol only frames, stamps and shapes the events. Time is a [`Clock`] the test
 //! moves, so audio is paced and timestamped without wall-clock sleeps. Every client
-//! frame (socket openings, HTTP requests, messages and closes) is recorded as a
-//! [`Frame`], and a frame that does not match the next expected one fails the script
-//! with a [`ScriptError`]. [`Fake::settled`] tells a test when the fake has taken in
-//! what the client sent and is waiting, so it knows what a clock move releases.
+//! frame (socket openings, HTTP requests, messages and closes) the script takes in is
+//! recorded as a [`Frame`], and a frame that does not match the next expected one
+//! fails the script with a [`ScriptError`]. [`Fake::settled`] tells a test when the
+//! fake has taken in what the client sent and is waiting, so it knows what a clock
+//! move releases.
 //!
-//! The shapes come from public documentation where it exists: RFC 6455 and RFC 9112
-//! for the handshake and HTTP framing, the WHATWG HTML standard for server-sent
-//! events, the OpenAI API reference for Realtime and Responses events, Google's Live
-//! API reference for Gemini Live, and Twilio's Media Streams reference for the phone
-//! stream. The GPT Live shapes (the `/v1/live/sessions` endpoints, the session create
-//! body and the `session.*` events) have no public reference; they follow observed
-//! sessions and may lag the service.
+//! The documented shapes follow RFC 6455 and RFC 9112 for the handshake and HTTP
+//! framing, the WHATWG HTML standard for server-sent events, the OpenAI API reference
+//! for Realtime and Responses events, Google's Live API reference for Gemini Live, and
+//! Twilio's Media Streams reference for the phone stream. The GPT Live shapes (the
+//! `/v1/live/sessions` endpoints, the session create body and the `session.*` events)
+//! have no public reference: they are shapes observed in sessions, unverified against
+//! a specification, and may lag the service.
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -57,7 +60,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 pub use clock::Clock;
-pub use engine::{Frame, ScriptError};
+pub use engine::{Frame, FrameKind, ScriptError};
 pub use protocol::Protocol;
 pub use script::{Audio, Encoding, Script};
 
@@ -103,6 +106,7 @@ impl Fake {
     }
 
     /// Every client frame recorded so far, in the order the script took them in.
+    /// Recording stops when the script ends.
     pub fn frames(&self) -> Vec<Frame> {
         self.shared.frames()
     }
@@ -132,11 +136,12 @@ impl Fake {
         }
     }
 
-    /// Waits until the script has played every step, then returns the frames recorded
-    /// so far. The fake keeps serving and recording afterwards. A frame queued when
-    /// the last step ends must have been matched; one that arrives later fails
-    /// nothing. So a client must not answer the last step, or the script expects that
-    /// answer, its close included.
+    /// Waits until the script has played every step, then returns the frames it
+    /// recorded. The outcome and the frames are fixed when the script ends, so every
+    /// call returns the same. The fake keeps serving afterwards but records nothing. A
+    /// frame queued when the last step ends must have been matched; one that arrives
+    /// later fails nothing. So a client must not answer the last step, or the script
+    /// expects that answer, its close included.
     ///
     /// # Errors
     /// The first step that failed, [`ScriptError::Invalid`] when a client broke the
@@ -151,9 +156,6 @@ impl Fake {
             Err(_) => None,
         };
         outcome.unwrap_or(Err(ScriptError::Stopped))?;
-        if self.shared.overflowed() {
-            return Err(ScriptError::Overflow(self.frames().len()));
-        }
         Ok(self.frames())
     }
 }

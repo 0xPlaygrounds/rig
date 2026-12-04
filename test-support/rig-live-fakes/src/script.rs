@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::engine::FrameKind;
 
 /// The largest audio frame a step may stream, in bytes.
 const MAX_AUDIO_FRAME: u64 = 1 << 20;
@@ -12,13 +14,14 @@ const MAX_AUDIO_FRAME: u64 = 1 << 20;
 /// Every client frame is recorded. A frame that matches an [`ignore`](Script::ignore)
 /// pattern is never offered to an [`expect`](Script::expect) or an [`Audio::until`]
 /// pattern; every other frame must match the next `expect` step, or the script fails.
-/// A frame that reached the fake before the script ended and is still unmatched then
-/// fails it too, a client's close included; only a socket's answer to a
-/// [`close`](Script::close) step needs no match. A frame that breaks the protocol (an
-/// invalid handshake or request, or a wrong opcode) fails the script before any pattern
-/// sees it. Patterns match as a subset: every key of a pattern object
-/// must be present and match recursively, arrays match element by element at equal
-/// length, and anything else must be equal.
+/// These patterns only see what a client sent: a socket's ending is never ignored and
+/// matches only an [`expect_close`](Script::expect_close) step. A frame that reached
+/// the fake before the script ended and is still unmatched then fails it too, a
+/// client's close included; only a socket's answer to a [`close`](Script::close) step
+/// needs no match. A frame that breaks the protocol (an invalid handshake or request,
+/// or a wrong opcode) fails the script before any pattern sees it. Patterns match as a
+/// subset: every key of a pattern object must be present and match recursively,
+/// arrays match element by element at equal length, and anything else must be equal.
 #[derive(Clone, Debug, Default)]
 pub struct Script {
     pub(crate) steps: Vec<Step>,
@@ -28,7 +31,7 @@ pub struct Script {
 /// One step of a [`Script`].
 #[derive(Clone, Debug)]
 pub(crate) enum Step {
-    Expect(Value),
+    Expect { kind: FrameKind, pattern: Value },
     Send(Value),
     Respond { status: u16, body: Value },
     Audio(Audio),
@@ -86,7 +89,20 @@ impl Script {
     /// Takes the next client frame and fails the script unless `pattern` matches it.
     /// The frame's connection becomes the one later steps send on.
     pub fn expect(self, pattern: Value) -> Self {
-        self.step(Step::Expect(pattern))
+        self.step(Step::Expect {
+            kind: FrameKind::Sent,
+            pattern,
+        })
+    }
+
+    /// Takes the next client frame and fails the script unless it is a socket's ending
+    /// that `pattern` matches: its close frame's `{"code", "reason"}`, or null when it
+    /// ended without one. A client message that looks like an ending does not match.
+    pub fn expect_close(self, pattern: Value) -> Self {
+        self.step(Step::Expect {
+            kind: FrameKind::Close,
+            pattern: json!({ "close": pattern }),
+        })
     }
 
     /// Sends each event on the current connection. On a WebSocket the protocol stamps

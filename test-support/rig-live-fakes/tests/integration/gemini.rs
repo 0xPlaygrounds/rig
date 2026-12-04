@@ -22,7 +22,7 @@ async fn calls_are_answered_by_id_then_audio_bursts_and_a_stale_resume_is_refuse
         .expect(json!({"toolResponse": {"functionResponses": [{"id": "call_1", "name": "tool_a", "response": {"result_a": 1}}]}}))
         .audio(Audio::speech(3).burst())
         .send([json!({"serverContent": {"turnComplete": true}})])
-        .expect(json!({"close": {"code": 1000}}))
+        .expect_close(json!({"code": 1000}))
         .expect(json!({"upgrade": "websocket"}))
         .expect(json!({"setup": {"model": "models/gemini-live",
             "sessionResumption": {"handle": "stale"}}}))
