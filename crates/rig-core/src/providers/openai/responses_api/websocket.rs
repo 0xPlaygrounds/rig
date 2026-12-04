@@ -743,18 +743,8 @@ fn fold_reply(
     ended: bool,
     provider: &str,
 ) -> Result<completion::CompletionResponse, ProviderError> {
-    let fed = if ended {
-        Ok(())
-    } else {
-        Err(ProviderError::Truncated)
-    };
-    let reply_of = crate::wire::Reply {
-        provider: provider.to_owned(),
-        raw: Value::Null,
-        // The websocket carries no reply headers past the handshake.
-        provider_request_id: None,
-    };
-    crate::driver::settle(reply.state, out.events, fed, reply_of).outcome
+    let fed = ended.then_some(()).ok_or(ProviderError::Truncated);
+    crate::driver::settle(reply.state, out.events, fed, provider, Value::Null).outcome
 }
 
 fn terminal_response_result(response: Value) -> Result<Value, ProviderError> {

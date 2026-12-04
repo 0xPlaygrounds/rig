@@ -129,9 +129,9 @@ pub struct Session<M: Machine> {
     pub(crate) machine: M,
     link: Link<M::Down>,
     pub(crate) tx: Tx<M::Up, M::Event>,
-    /// Armed when the link is pending under a deadline, and kept until it
-    /// fires: a deadline that moved on costs no new timer.
-    timer: Option<WasmBoxedFuture<'static, ()>>,
+    /// Armed when the link is pending under a deadline, with the deadline
+    /// it was armed for: one that moved later costs no new timer.
+    timer: Option<(Duration, WasmBoxedFuture<'static, ()>)>,
 }
 
 enum Link<D> {
@@ -155,8 +155,8 @@ impl<M: Machine<Up = Infallible>> Session<M> {
     /// Run one turn: step the machine with the link's next input, or with
     /// [`Input::Tick`] when the link is pending and the timer `clock` set
     /// for the machine's deadline fired. An input in hand comes before a
-    /// tick that is due. `Break` or the step's error ends the session: its
-    /// link is dropped and every later turn is `Break`.
+    /// tick that is due. `Break`, the step's error and the link's end or
+    /// failure each drop the link for good: every later turn is `Break`.
     pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Turn> {
         let polled = match &mut self.link {
             Link::Closed => return Poll::Ready(Ok(ControlFlow::Break(()))),
@@ -176,26 +176,32 @@ impl<M: Machine<Up = Infallible>> Session<M> {
         };
         let input = match polled {
             Poll::Ready(input) => input,
-            Poll::Pending => {
+            Poll::Pending => loop {
                 let Some(at) = self.machine.deadline() else {
+                    self.timer = None;
                     return Poll::Pending;
                 };
-                let timer = self
+                // An earlier deadline replaces the timer. A later one waits
+                // the timer out and arms the next, with no tick between.
+                self.timer.take_if(|(armed, _)| *armed > at);
+                let (_, timer) = self
                     .timer
-                    .get_or_insert_with(|| Box::pin(clock.wait_until(at)));
+                    .get_or_insert_with(|| (at, Box::pin(clock.wait_until(at))));
                 ready!(timer.as_mut().poll(cx));
-                self.timer = None;
-                Input::Tick
-            }
+                if self.timer.take().is_some_and(|(armed, _)| armed == at) {
+                    break Input::Tick;
+                }
+            },
         };
+        let last = matches!(input, Input::Eof | Input::Failed(_));
         let flow = self.machine.step(clock.now(), input, &mut self.tx);
-        if !matches!(flow, Ok(ControlFlow::Continue(()))) {
+        if last || !matches!(flow, Ok(ControlFlow::Continue(()))) {
             self.abort();
         }
         Poll::Ready(flow)
     }
 
-    /// Drop the link and the timer: nothing more is read.
+    /// Abort the link and drop the timer: nothing more is read.
     pub fn abort(&mut self) {
         self.link = Link::Closed;
         self.timer = None;
@@ -206,8 +212,8 @@ impl<M: Machine<Up = Infallible>> Session<M> {
         self.tx.take()
     }
 
-    /// End the session, dropping its link, and give the machine back.
-    pub fn close(self) -> M {
+    /// Abort the session, as dropping it does, and give the machine back.
+    pub fn into_machine(self) -> M {
         self.machine
     }
 }

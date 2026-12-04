@@ -28,6 +28,7 @@ use crate::driver::{Opened, Opening, Reply, record_request_id};
 use crate::error::{ErrorReport, ProviderError};
 pub use crate::json_utils::parse_partial_arguments;
 use crate::operation::{Completion, ReplyFold};
+use crate::providers::internal::{LogTarget, trace_json};
 use crate::session::{Session, Turn};
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use crate::wire::document::{Reassemble, Unreassembled};
@@ -121,12 +122,13 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
     fn into_state(self: Box<Self>) -> State<Op>;
 }
 
-impl<Op, F, D, R> Reading<Op> for Session<Reply<Op, F, D, R>>
+impl<Op, F, D, R, M> Reading<Op> for Session<Reply<Op, F, D, R, M>>
 where
     Op: Operation,
     F: WasmCompatSend,
     D: Decoder<Op, F> + WasmCompatSend,
     R: Reassemble<D::Event>,
+    M: FnOnce(bool) -> (Option<R>, Option<D>) + WasmCompatSend,
 {
     fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Turn> {
         Session::poll_turn(self, cx, clock)
@@ -145,7 +147,7 @@ where
     }
 
     fn into_state(self: Box<Self>) -> State<Op> {
-        self.close().state
+        self.into_machine().state
     }
 }
 
@@ -197,6 +199,8 @@ impl<Op: Operation> Streamed<Op> {
             if self.failed.is_some() {
                 return Poll::Ready(None);
             }
+            // The call's span covers the send, every step and what each logs.
+            let _entered = self.span.enter();
             let (state, items) = self.reading.reply();
             if usage && let Some(reported) = state.usage.take() {
                 return Poll::Ready(Some(Taken::Usage(reported)));
@@ -212,11 +216,8 @@ impl<Op: Operation> Streamed<Op> {
             if self.ended {
                 return Poll::Ready(None);
             }
-            // The call's span covers the send and every decode step.
-            let entered = self.span.enter();
             let clock = self.clock.get_or_insert_with(Instant::now);
             let turn = ready!(self.reading.poll_turn(cx, clock));
-            drop(entered);
             let (state, items) = self.reading.reply();
             if !std::mem::replace(&mut self.opened, true) {
                 record_request_id(&self.span, state.request_id.as_deref());
@@ -226,11 +227,7 @@ impl<Op: Operation> Streamed<Op> {
                 Ok(ControlFlow::Continue(())) => {}
                 Ok(ControlFlow::Break(())) => {
                     if let Some(document) = state.raw.as_ref().or(state.document.as_ref()) {
-                        crate::providers::internal::trace_json(
-                            crate::providers::internal::LogTarget::Completions,
-                            "reply",
-                            document,
-                        );
+                        trace_json(LogTarget::Completions, "reply", document);
                     }
                 }
                 // The error is the reply's last item.
@@ -292,13 +289,8 @@ impl Streamed<Completion> {
         events: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
     ) -> Self {
         let label = label.into();
-        let reply = Reply::new(
-            ReplyFold::relayed(label.clone()),
-            Relay,
-            None::<Unreassembled>,
-        );
-        let events =
-            events.map(|event| event.map_err(|report| ProviderError::Relayed(Box::new(report))));
+        let reply = Reply::new(ReplyFold::relayed(&*label), Relay, None::<Unreassembled>);
+        let events = events.map(|event| event.map_err(|why| ProviderError::Relayed(Box::new(why))));
         let reading = Session::new(reply, Opening::ready(Opened::new(events)));
         Self::new(Box::new(reading), tracing::Span::none(), label)
     }

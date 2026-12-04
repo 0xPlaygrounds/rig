@@ -38,13 +38,10 @@ pub fn cut<W: Wire<Op = Completion>>(
     let mut emitted = Emitted::<Completion>::default();
     let mut failure = None;
     for frame in frames {
-        match reply.step(std::time::Duration::ZERO, Input::Frame(frame), &mut emitted) {
-            Ok(std::ops::ControlFlow::Continue(())) => {}
-            Ok(std::ops::ControlFlow::Break(())) => break,
-            Err(error) => {
-                failure = Some(error);
-                break;
-            }
+        let turn = reply.step(std::time::Duration::ZERO, Input::Frame(frame), &mut emitted);
+        if !matches!(turn, Ok(std::ops::ControlFlow::Continue(()))) {
+            failure = turn.err();
+            break;
         }
     }
     let mut shared = reply.state;

@@ -297,6 +297,8 @@ pub(crate) mod reply {
         pub(crate) request_id: Option<String>,
         pub(crate) document: Option<serde_json::Value>,
         pub(crate) route: String,
+        /// The kind and size of each unmodeled frame, until one is taken.
+        pub(crate) unmodeled: Vec<(String, usize)>,
     }
 
     impl<Op: Operation> State<Op> {
@@ -310,6 +312,7 @@ pub(crate) mod reply {
                 request_id: None,
                 document: None,
                 route: String::new(),
+                unmodeled: Vec::new(),
             }
         }
 
@@ -319,6 +322,9 @@ pub(crate) mod reply {
             &mut self,
             items: &mut Items<Op>,
         ) -> Option<Result<Item<Op::Event>, ProviderError>> {
+            for (kind, payload_bytes) in self.unmodeled.drain(..) {
+                tracing::warn!(kind, payload_bytes, "skipping unmodeled wire payload");
+            }
             Some(match items.pop_front()? {
                 Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
                 Ok(unknown) => Ok(unknown),

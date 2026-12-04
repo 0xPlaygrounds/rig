@@ -4,8 +4,9 @@ use super::*;
 
 const LIMIT: Duration = Duration::from_secs(5);
 type Out = Tx<Infallible, u8>;
+type Manual = Arc<AtomicU64>;
 
-struct Idle;
+struct Idle(Duration);
 
 impl Machine for Idle {
     type Command = Infallible;
@@ -16,24 +17,20 @@ impl Machine for Idle {
     fn step(&mut self, now: Duration, input: Input<Infallible, u8>, out: &mut Out) -> Turn {
         match input {
             Input::Frame(frame) => out.emit(frame),
-            Input::Tick if now >= LIMIT => return Err(ProviderError::Stalled(LIMIT)),
-            Input::Eof => return Ok(ControlFlow::Break(())),
+            Input::Tick if now >= self.0 => return Err(ProviderError::Stalled(self.0)),
             _ => {}
         }
         Ok(ControlFlow::Continue(()))
     }
 
     fn deadline(&self) -> Option<Duration> {
-        Some(LIMIT)
+        Some(self.0)
     }
 }
 
-#[derive(Clone, Default)]
-struct Manual(Arc<AtomicU64>);
-
 impl Clock for Manual {
     fn now(&self) -> Duration {
-        Duration::from_secs(self.0.load(Ordering::Relaxed))
+        Duration::from_secs(self.load(Ordering::Relaxed))
     }
 
     fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
@@ -48,25 +45,36 @@ type Flow = Poll<Option<ControlFlow<()>>>;
 const MORE: Flow = Poll::Ready(Some(ControlFlow::Continue(())));
 const DONE: Flow = Poll::Ready(Some(ControlFlow::Break(())));
 
-fn turn(session: &mut Session<Idle>, clock: &Manual) -> Flow {
+fn turns<const N: usize>(session: &mut Session<Idle>, clock: &Manual) -> [Flow; N] {
     let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-    session.poll_turn(cx, clock).map(Result::ok)
+    [(); N].map(|()| session.poll_turn(cx, clock).map(Result::ok))
 }
 
 #[test]
-fn a_tick_comes_when_the_injected_clock_is_due_and_after_an_input_in_hand() {
+fn a_tick_comes_when_the_injected_clock_reaches_the_deadline_wherever_it_moved() {
     let now = Manual::default();
-    let mut idle = Session::new(Idle, Opening::new(futures::future::pending()));
-    assert_eq!([(); 2].map(|()| turn(&mut idle, &now)), [Poll::Pending; 2]);
+    let mut idle = Session::new(Idle(LIMIT), Opening::new(futures::future::pending()));
+    assert_eq!(turns(&mut idle, &now), [Poll::Pending; 2]);
     // One timer, however often the pending link is polled: each holds a clone.
-    assert_eq!(Arc::strong_count(&now.0), 2);
-    now.0.store(LIMIT.as_secs(), Ordering::Relaxed);
-    let stall = Poll::Ready(None);
-    assert_eq!([(); 2].map(|()| turn(&mut idle, &now)), [stall, DONE]);
+    assert_eq!(Arc::strong_count(&now), 2);
+    // Moved later: the timer armed for the old deadline gives no tick at it.
+    idle.machine.0 = 2 * LIMIT;
+    now.store(LIMIT.as_secs(), Ordering::Relaxed);
+    assert_eq!(turns(&mut idle, &now), [Poll::Pending]);
+    // Moved earlier than the timer now armed: the tick comes at once.
+    idle.machine.0 = LIMIT;
+    assert_eq!(turns(&mut idle, &now), [Poll::Ready(None), DONE]);
+}
 
-    // An input in hand comes before the tick that is due, and arms no timer.
-    let mut fed = Session::new(Idle, Opening::ready(Opened::once(Ok(7))));
-    assert_eq!([(); 3].map(|()| turn(&mut fed, &now)), [MORE, MORE, DONE]);
+#[test]
+fn an_input_in_hand_comes_before_a_due_tick_and_a_link_that_ended_is_not_polled_again() {
+    let now = Arc::new(AtomicU64::new(LIMIT.as_secs()));
+    // `Idle` goes on after the link's end; the tick that is due never comes.
+    let mut fed = Session::new(Idle(LIMIT), Opening::ready(Opened::once(Ok(7))));
+    assert_eq!(turns(&mut fed, &now), [MORE, MORE, MORE, DONE]);
     assert_eq!((fed.event(), fed.event()), (Some(7), None));
-    assert_eq!(Arc::strong_count(&now.0), 1);
+    assert_eq!(Arc::strong_count(&now), 1);
+    // It goes on after a failure too, and a completed opening panics if polled.
+    let mut failed = Session::new(Idle(LIMIT), Opening::failed(ProviderError::Truncated));
+    assert_eq!(turns(&mut failed, &now), [MORE, DONE]);
 }
