@@ -315,18 +315,14 @@ impl<F: WasmCompatSend + 'static> Opened<F> {
     pub fn new(
         frames: impl futures::Stream<Item = Result<F, ProviderError>> + WasmCompatSend + 'static,
     ) -> Self {
-        Self {
-            frames: Frames::Stream(Box::pin(frames)),
-            meta: LinkMeta::default(),
-        }
+        let (frames, meta) = (Frames::Stream(Box::pin(frames)), LinkMeta::default());
+        Self { frames, meta }
     }
 
     /// A reply that is one `frame`, or the failure that came instead.
     pub fn once(frame: Result<F, ProviderError>) -> Self {
-        Self {
-            frames: Frames::Once(Some(frame)),
-            meta: LinkMeta::default(),
-        }
+        let (frames, meta) = (Frames::Once(Some(frame)), LinkMeta::default());
+        Self { frames, meta }
     }
 
     /// A reply that failed with `error` before any frame.
@@ -504,8 +500,7 @@ pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Opti
     make: Option<M>,
     pub(crate) decoder: Option<D>,
     pub(crate) reassembler: Option<R>,
-    /// What the transport reported, which a unary reply's decoding failure
-    /// carries: `None` for a stream.
+    /// What the transport reported, for a unary reply's failure: `None` for a stream.
     http: Option<(Option<http::StatusCode>, Option<http::HeaderMap>)>,
     /// How long the reply may send no frame, and when the last one came.
     idle: Option<Duration>,
@@ -514,8 +509,7 @@ pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Opti
 }
 
 impl<Op: Operation, F, D, R, M> Reply<Op, F, D, R, M> {
-    /// The machine of a streamed reply that is never timed, folding into
-    /// `fold`.
+    /// The machine of a streamed reply that is never timed, folding into `fold`.
     fn with(fold: Op::Fold, make: Option<M>, decoder: Option<D>, reassembler: Option<R>) -> Self {
         Self {
             state: State::new(fold),
@@ -583,8 +577,7 @@ where
                 return Ok(ControlFlow::Continue(()));
             }
             Input::Frame(frame) => {
-                // Only a frame restarts the wait, so opening the reply and
-                // its first frame share one.
+                // Only a frame restarts the wait: opening the reply and its first frame share one.
                 self.last_frame = now;
                 let decoder = decoder?;
                 match decoder.classify(frame) {
@@ -621,19 +614,16 @@ where
         if matches!(flow, Ok(Flow::More)) {
             return Ok(ControlFlow::Continue(()));
         }
-        // The reply ended: only its state is kept, with what the reassembler rebuilt as `raw`.
-        (self.make, self.decoder) = (None, None);
+        // The reassembler's document is the reply's `raw`. Only a failure drops the decoder here.
         let rebuilt = self.reassembler.take().map(|document| document.finish());
         if let Some(document) = rebuilt.filter(|document| !document.is_null()) {
             state.raw = Some(document);
         }
+        (self.make, self.decoder) = (None, self.decoder.take().filter(|_| flow.is_ok()));
         // A unary reply's failure carries what the transport reported.
-        let (status, headers) = self.http.take().unwrap_or_default();
-        flow.map(|_| ControlFlow::Break(())).map_err(|error| {
-            error
-                .with_provider_status(status)
-                .with_response_headers(headers)
-        })
+        let (code, head) = self.http.take().unwrap_or_default();
+        let ended = flow.map(|_| ControlFlow::Break(()));
+        ended.map_err(|error| error.with_provider_status(code).with_response_headers(head))
     }
 
     fn deadline(&self) -> Option<Duration> {

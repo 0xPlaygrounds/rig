@@ -7,7 +7,6 @@
 use serde_json::Value;
 
 use crate::completion::{CompletionRequest, CompletionResponse};
-use crate::driver::Emitted;
 use crate::operation::Completion;
 use crate::session::{Input, Machine};
 use crate::streaming::{Item, StreamEvent};
@@ -35,7 +34,7 @@ pub fn cut<W: Wire<Op = Completion>>(
     let request = CompletionRequest::new("restate");
     let fold = Completion::fold(&request, &mut Call::new(&describe, mode));
     let mut reply = crate::driver::Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
-    let mut emitted = Emitted::<Completion>::default();
+    let mut emitted = crate::driver::Emitted::<Completion>::default();
     let mut failure = None;
     for frame in frames {
         let turn = reply.step(std::time::Duration::ZERO, Input::Frame(frame), &mut emitted);

@@ -34,6 +34,12 @@ async fn an_error_is_the_last_item_and_finish_returns_it() {
     assert_eq!(partial.text(), "kept", "the text taken so far stays");
     let finished = stream.finish().await.expect_err("the error stands");
     assert_eq!(finished.to_string(), yielded.to_string());
+    // Items behind an error are dropped with it, as when a fold rejects the first of a frame's.
+    let mut stream = stream_of(vec![]);
+    let items = stream.reading.reply().1;
+    items.extend((0..2).map(|_| Err(ProviderError::Truncated)));
+    assert!(stream.next().await.is_some_and(|item| item.is_err()));
+    assert!(stream.reading.reply().1.is_empty());
 }
 
 /// A reply the provider did not end is a failed turn by construction: its

@@ -117,7 +117,7 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
     /// The reply's state and the items not taken yet.
     fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>);
     fn state(&self) -> &State<Op>;
-    /// Drop the link and the decoder, keeping the state.
+    /// Drop the link, the decoder and the items not taken, keeping the state.
     fn abort(&mut self);
     fn into_state(self: Box<Self>) -> State<Op>;
 }
@@ -144,6 +144,7 @@ where
 
     fn abort(&mut self) {
         Session::abort(self);
+        self.tx.events.clear();
         (self.machine.decoder, self.machine.reassembler) = (None, None);
     }
 
@@ -215,6 +216,8 @@ impl<Op: Operation> Streamed<Op> {
                 return Poll::Ready(Some(Taken::Item(item)));
             }
             if self.ended {
+                // The last items left with the link and the decoder alive.
+                self.reading.abort();
                 return Poll::Ready(None);
             }
             let clock = self.clock.get_or_insert_with(Instant::now);

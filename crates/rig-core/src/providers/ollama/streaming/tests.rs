@@ -80,10 +80,8 @@ fn events_after_each(model: &str, records: &[Value]) -> Vec<Vec<StreamEvent>> {
     let mut seen = Vec::new();
     let mut taken = Vec::new();
     for frame in frames(records) {
-        reply
-            .step(std::time::Duration::ZERO, Input::Frame(frame), &mut out)
-            .map(drop)
-            .expect("the record decodes");
+        let turn = reply.step(std::time::Duration::ZERO, Input::Frame(frame), &mut out);
+        assert!(turn.is_ok(), "the record decodes: {turn:?}");
         while let Some(item) = reply.state.take(&mut out.events) {
             if let Ok(Item::Event(event)) = item {
                 taken.push(event);

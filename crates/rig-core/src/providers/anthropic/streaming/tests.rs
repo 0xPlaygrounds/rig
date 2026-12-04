@@ -1425,9 +1425,7 @@ fn cost_of(quirks: Quirks, requested: &str, frames: &[Value]) -> Option<crate::c
     );
     let fold = crate::operation::ReplyFold::new(origin);
     let reassembler = Some(document::Message::default());
-    let frames = frames
-        .iter()
-        .map(|frame| WireFrame::Text(frame.to_string()));
+    let frames = frames.iter().map(|json| WireFrame::Text(json.to_string()));
     let decoded = crate::driver::Reply::new(fold, MessagesDecoder::new(quirks), reassembler)
         .decode(frames, "anthropic", Value::Null);
     let response = match decoded.outcome {
@@ -1457,16 +1455,11 @@ fn the_default_decoder_prices_each_cache_lifetime() {
         "anthropic",
         CLAUDE_OPUS_5_5,
     );
-    let decoded = crate::driver::Reply::new(
-        crate::operation::ReplyFold::new(origin),
-        MessagesDecoder::new(Quirks::anthropic()),
-        Some(document::Message::default()),
-    )
-    .decode(
-        [WireFrame::Text(message.to_string())],
-        "anthropic",
-        Value::Null,
-    );
+    let fold = crate::operation::ReplyFold::new(origin);
+    let decoder = MessagesDecoder::new(Quirks::anthropic());
+    let frame = WireFrame::Text(message.to_string());
+    let decoded = crate::driver::Reply::new(fold, decoder, Some(document::Message::default()))
+        .decode([frame], "anthropic", Value::Null);
     let cost = match decoded.outcome {
         Ok(response) => response.usage.cost,
         Err(error) => panic!("the reply ends: {error}"),

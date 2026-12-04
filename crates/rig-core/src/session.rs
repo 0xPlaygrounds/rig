@@ -2,16 +2,15 @@
 //! state of a session: stepped with one [`Input`] and the time, it writes
 //! its events into a [`Tx`], and does no I/O, reads no clock and takes no
 //! lock. A [`Session`] is the only I/O: it polls the link a transport opens
-//! and a [`Clock`]'s timer, and steps the machine with what came.
-//!
-//! A plain HTTP call is the session whose request went with the dial, so
-//! its machine takes no command and sends no frame.
+//! and a [`Clock`]'s timer, and steps the machine with what came. A plain
+//! HTTP call is the session whose request went with the dial, so its
+//! machine takes no command and sends no frame.
 //!
 //! ```
 //! use rig_core::session::Tx;
 //!
 //! let mut out = Tx::<std::convert::Infallible, &str>::default();
-//! out.emit("first");
+//! assert!(out.emit("first").is_ok());
 //! assert_eq!(out.take(), Some("first"));
 //! ```
 
@@ -63,9 +62,10 @@ impl<U, E> Default for Tx<U, E> {
 }
 
 impl<U, E> Tx<U, E> {
-    /// Deliver `event` to the owner, after those already emitted.
-    pub fn emit(&mut self, event: E) {
+    /// Deliver `event` to the owner, after those already emitted, or refuse it.
+    pub fn emit(&mut self, event: E) -> Result<(), ProviderError> {
         self.events.push_back(event);
+        Ok(())
     }
 
     /// The oldest event not taken yet.
@@ -98,7 +98,7 @@ pub trait Machine {
     ) -> Turn;
 
     /// When the machine wants an [`Input::Tick`] if no other input comes
-    /// first, as time since the session began.
+    /// first, as time since the session began. It gets one tick until it moves.
     fn deadline(&self) -> Option<Duration> {
         None
     }
@@ -134,8 +134,11 @@ pub struct Session<M: Machine> {
     /// Armed when the link is pending under a deadline, with the deadline
     /// it was armed for: one that moved later costs no new timer.
     timer: Option<(Duration, WasmBoxedFuture<'static, ()>)>,
-    /// The deadline that was due when the last turn stepped a frame.
+    /// The deadline already past when the last turn stepped a frame, and the last one ticked.
     late: Option<Duration>,
+    ticked: Option<Duration>,
+    /// Whether a turn ended the session. Its link is kept until aborted.
+    over: bool,
 }
 
 enum Link<D> {
@@ -145,8 +148,7 @@ enum Link<D> {
 }
 
 impl<M: Machine<Up = Infallible>> Session<M> {
-    /// The session of `machine` over the link `opening` opens. Nothing is
-    /// sent until its first turn.
+    /// The session of `machine` over the link `opening` opens. Nothing is sent until its first turn.
     pub fn new(machine: M, opening: Opening<M::Down>) -> Self {
         Self {
             machine,
@@ -154,20 +156,25 @@ impl<M: Machine<Up = Infallible>> Session<M> {
             tx: Tx::default(),
             timer: None,
             late: None,
+            ticked: None,
+            over: false,
         }
     }
 
     /// Run one turn: step the machine with the link's next input, or with
     /// [`Input::Tick`] when the link is pending and the timer `clock` set
-    /// for the machine's deadline fired. An input in hand comes before a
-    /// tick that is due, but a frame that leaves a due deadline where it was
-    /// is followed by the tick. `Break`, the step's error and the link's end
-    /// or failure each drop the link for good: every later turn is `Break`.
+    /// for the machine's deadline fired. An input in hand comes before a due
+    /// tick, but the tick follows a frame that leaves a deadline already past
+    /// where it was. `Break`, the step's error and the link's end or failure
+    /// each end the session: every later turn is `Break`. An error drops the
+    /// link at once; otherwise [`Self::abort`] does, after the last events.
     pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Turn> {
-        let due = self.machine.deadline().filter(|at| *at <= clock.now());
+        let due = self.machine.deadline().filter(|t| self.ticked != Some(*t));
+        let past = due.filter(|at| *at < clock.now());
         let polled = match &mut self.link {
             Link::Closed => return Poll::Ready(Ok(ControlFlow::Break(()))),
-            _ if due.is_some() && due == self.late => Poll::Ready(Input::Tick),
+            _ if self.over => return Poll::Ready(Ok(ControlFlow::Break(()))),
+            _ if past.is_some() && past == self.late => Poll::Ready(Input::Tick),
             Link::Opening(opening) => Pin::new(opening).poll(cx).map(|opened| match opened {
                 Ok(Opened { frames, meta }) => {
                     self.link = Link::Open(frames);
@@ -184,7 +191,7 @@ impl<M: Machine<Up = Infallible>> Session<M> {
         let input = match polled {
             Poll::Ready(input) => input,
             Poll::Pending => loop {
-                let Some(at) = self.machine.deadline() else {
+                let Some(at) = due else {
                     self.timer = None;
                     return Poll::Pending;
                 };
@@ -194,18 +201,18 @@ impl<M: Machine<Up = Infallible>> Session<M> {
                     .timer
                     .get_or_insert_with(|| (at, Box::pin(clock.wait_until(at))));
                 ready!(timer.as_mut().poll(cx));
-                if self.timer.take().is_some_and(|(armed, _)| armed == at) {
+                // A timer that fired before the clock read its deadline is armed again.
+                if self.timer.take().is_some_and(|(armed, _)| armed == at) && clock.now() >= at {
                     break Input::Tick;
                 }
             },
         };
-        self.late = due.filter(|_| matches!(input, Input::Frame(_)));
+        self.late = past.filter(|_| matches!(input, Input::Frame(_)));
+        self.ticked = due.filter(|_| matches!(input, Input::Tick)).or(self.ticked);
         let last = matches!(input, Input::Eof | Input::Failed(_));
         let flow = self.machine.step(clock.now(), input, &mut self.tx);
-        if last || !matches!(flow, Ok(ControlFlow::Continue(()))) {
-            self.abort();
-        }
-        Poll::Ready(flow)
+        self.over = last || !matches!(flow, Ok(ControlFlow::Continue(())));
+        Poll::Ready(flow.inspect_err(|_| self.abort()))
     }
 
     /// Abort the link and drop the timer: nothing more is read.
