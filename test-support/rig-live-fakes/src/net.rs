@@ -17,7 +17,8 @@ use tokio::task::JoinSet;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
-        Message,
+        Error, Message,
+        error::ProtocolError,
         handshake::derive_accept_key,
         protocol::{Role, WebSocketConfig},
     },
@@ -289,7 +290,17 @@ pub(crate) async fn run_socket<S>(
                         }
                     }
                     Ok(_) => {}
-                    Err(_) => break,
+                    Err(
+                        Error::ConnectionClosed
+                        | Error::AlreadyClosed
+                        | Error::Io(_)
+                        | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                    ) => break,
+                    Err(error) => {
+                        let reason = format!("invalid WebSocket frame: {error}");
+                        shared.reject(conn, Value::Null, 0, reason).await;
+                        break;
+                    }
                 }
             }
             Value::Null

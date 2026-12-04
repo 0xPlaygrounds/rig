@@ -31,7 +31,8 @@ const MAX_PENDING: usize = 4096;
 /// request is the same with `"body"` instead of `"upgrade"`: its JSON when it parses,
 /// else its text, else `{"binary": base64}`, or null when it could not be read. A
 /// request head that could not be read is `{"request": null}`. A message is its JSON
-/// (`{"binary": base64}` for a binary frame that does not carry JSON), and a
+/// (the text for a text frame that is not JSON, `{"binary": base64}` for a binary
+/// frame that does not carry JSON, null for a frame that breaks RFC 6455), and a
 /// socket ending is `{"close": {"code", "reason"}}`, or `{"close": null}` when it ended
 /// without a close frame. Header names are lowercase; query values are not
 /// percent-decoded; a repeated header or query key has an array of its values.

@@ -38,6 +38,33 @@ async fn a_frame_with_the_wrong_opcode_fails_the_script_before_any_match() -> Re
 }
 
 #[tokio::test]
+async fn a_broken_frame_fails_a_script_that_would_match_it() -> Result {
+    const OPENING: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    // An unmasked client frame breaks RFC 6455; bare `hello` in a masked text frame
+    // is not JSON.
+    let cases: [(&[u8], _, _); 2] = [
+        (b"\x81\x02hi", json!({"close": null}), json!(null)),
+        (b"\x81\x85\0\0\0\0hello", json!("hello"), json!("hello")),
+    ];
+    for (frame, pattern, actual) in cases {
+        let script = Script::new()
+            .expect(json!({"upgrade": "websocket"}))
+            .expect(pattern);
+        let fake = Fake::start(Protocol::GptLive, script, &Clock::new()).await?;
+        let (answer, mut tcp) = exchange(&fake, OPENING, false).await?;
+        ensure(answer.starts_with("HTTP/1.1 101"), &answer)?;
+        tcp.write_all(frame).await?;
+        let failed = within(fake.finish()).await?;
+        ensure(
+            matches!(&failed, Err(ScriptError::Invalid { step: 1, conn: 0, actual: a, .. }) if *a == actual),
+            format!("{failed:?}"),
+        )?;
+        drop(tcp);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_invalid_handshake_or_body_fails_even_a_match_all_script() -> Result {
     const KEY: &str =
         "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";

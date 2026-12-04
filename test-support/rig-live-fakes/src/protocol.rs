@@ -121,13 +121,18 @@ impl Protocol {
         }
     }
 
-    /// The JSON of a client frame. Text that is not JSON is a string. A binary frame
-    /// is an error with its value `{"binary": base64}` and the reason, unless the
-    /// protocol carries JSON in binary frames and it parses.
+    /// The JSON of a client frame. Text that is not JSON is an error with its value
+    /// the text as a string and the reason. A binary frame is an error with its value
+    /// `{"binary": base64}` and the reason, unless the protocol carries JSON in binary
+    /// frames and it parses.
     pub(crate) fn decode(self, message: &Message) -> Result<Value, (Value, &'static str)> {
         match message {
-            Message::Text(text) => Ok(serde_json::from_str(text.as_str())
-                .unwrap_or_else(|_| Value::String(text.as_str().to_owned()))),
+            Message::Text(text) => serde_json::from_str(text.as_str()).map_err(|_| {
+                (
+                    Value::String(text.as_str().to_owned()),
+                    "a text frame that is not JSON",
+                )
+            }),
             Message::Binary(bytes) if self == Self::GeminiLive => serde_json::from_slice(bytes)
                 .map_err(|_| (binary(bytes), "a binary frame that is not JSON")),
             Message::Binary(bytes) => Err((binary(bytes), "a binary frame on a text protocol")),
