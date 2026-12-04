@@ -461,17 +461,22 @@ impl Engine {
     }
 
     /// Queues client frames until the clock reaches `at`. Returns true early once a
-    /// queued frame matches `until`.
+    /// queued frame matches `until`. The clock is checked after each frame, so a
+    /// client that never stops sending cannot hold a due step back.
     async fn wait_until(
         &mut self,
         at: Duration,
         until: Option<&Value>,
     ) -> Result<bool, ScriptError> {
+        let mut due = false;
         loop {
             if let Some(pattern) = until
                 && self.pending.iter().any(|f| matches(pattern, &f.value))
             {
                 return Ok(true);
+            }
+            if due {
+                return Ok(false);
             }
             let Some(inbound) = self.take(Some(at)).await else {
                 return Ok(false);
@@ -482,6 +487,7 @@ impl Engine {
                 }
                 self.pending.push_back(frame);
             }
+            due = self.shared.clock.now() >= at;
         }
     }
 

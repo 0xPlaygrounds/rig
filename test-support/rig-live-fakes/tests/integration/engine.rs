@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::{FutureExt, SinkExt, StreamExt};
-use rig_live_fakes::{Clock, Fake, Protocol, Script, ScriptError};
+use rig_live_fakes::{Audio, Clock, Fake, Protocol, Script, ScriptError};
 use serde_json::json;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -86,4 +86,60 @@ async fn a_wait_holds_until_the_clock_reaches_its_end() -> Result {
         at == [Duration::ZERO, Duration::ZERO, Duration::from_millis(500)],
         format!("arrival times {at:?}"),
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paced_audio_follows_the_clock_while_clients_keep_sending_ignored_frames() -> Result {
+    // Each noise socket sends this many frames; all of them stay under the recording cap.
+    const NOISE: usize = 7_500;
+    let script = Script::new()
+        .ignore(json!({"type": "input_audio_buffer.append"}))
+        .ignore(json!({"path": "/noise"}))
+        .expect(json!({"upgrade": "websocket"}))
+        .audio(Audio::speech(3).frame_ms(20))
+        .expect(json!({"type": "done"}));
+    let clock = Clock::new();
+    let fake = Fake::start(Protocol::OpenAiRealtime, script, &clock).await?;
+    let mut ws = connect(&fake.ws_url()).await?;
+
+    // Microphone audio the script ignores, from several sockets without pause, so
+    // client frames are waiting whenever a paced frame falls due.
+    let mut senders = Vec::new();
+    for _ in 0..8 {
+        let mut noise = connect(&format!("{}/noise", fake.ws_url())).await?;
+        senders.push(tokio::spawn(async move {
+            let append = json!({"type": "input_audio_buffer.append", "audio": "AAAA"}).to_string();
+            for _ in 0..NOISE {
+                noise.send(Message::text(append.clone())).await?;
+            }
+            Ok::<_, tokio_tungstenite::tungstenite::Error>(noise)
+        }));
+    }
+    for frame in 0..3 {
+        if frame > 0 {
+            clock.advance(Duration::from_millis(20));
+        }
+        let (delta, _) = next(&mut ws).await?;
+        ensure(
+            at(&delta, "/type") == "response.output_audio.delta",
+            format!("{delta}"),
+        )?;
+    }
+    // A fake that drained the queue before each due frame would have taken nearly all
+    // the noise in by now; one that keeps to the clock has taken a small part.
+    let taken = fake.frames().len();
+    ensure(
+        taken < 4 * NOISE,
+        "the stream waited for the client to stop sending",
+    )?;
+
+    // Kept open until the script ends, so their endings are not client frames.
+    let mut noise = Vec::new();
+    for sender in senders {
+        noise.push(within(sender).await???);
+    }
+    send(&mut ws, json!({"type": "done"})).await?;
+    within(fake.finish()).await??;
+    drop(noise);
+    Ok(())
 }
