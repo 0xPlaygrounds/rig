@@ -200,6 +200,17 @@ impl Pricing {
         self
     }
 
+    /// These prices with each rate `rates` lists in place of the base one: a tier's prices. A rate
+    /// the tier does not list stays the base one.
+    pub fn at(&self, rates: &super::Rates) -> Self {
+        Self {
+            input: rates.input.unwrap_or(self.input),
+            output: rates.output.unwrap_or(self.output),
+            cache_read: rates.cache_read.or(self.cache_read),
+            cache_write: rates.cache_write.or(self.cache_write),
+        }
+    }
+
     /// What `usage` costs at these prices, or `None` unless it reports both
     /// its input and output tokens. Uncached input is the input tokens less
     /// those read from and written to the cache. A cache part with tokens
@@ -209,7 +220,8 @@ impl Pricing {
     /// splits writes by lifetime prices them itself.
     /// These are standard-tier API list-price estimates, not subscription
     /// charges or verified invoices, including for custom endpoints. Service
-    /// tiers, long-context tiers and hosted-tool fees are not included.
+    /// tiers and hosted-tool fees are not included. Long-context tiers are: the caller
+    /// prices at the tier the request is in ([`Pricing::at`], `CostDetails::tier_for`).
     pub fn cost(&self, usage: &Usage) -> Option<Cost> {
         let written = usage.cache_creation_input_tokens.unwrap_or(0);
         let write_cost = match written {

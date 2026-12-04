@@ -580,7 +580,7 @@ impl MessagesDecoder {
         let mut counted = usage.usage()?;
         if self.cache_ttl_pricing {
             counted.cost = out
-                .catalog_pricing(self.response_model.as_deref())
+                .catalog_pricing(self.response_model.as_deref(), counted.input_tokens)
                 .and_then(|pricing| {
                     let write = usage.write_cost(&pricing);
                     pricing.cost_with_cache_write(&counted, write)

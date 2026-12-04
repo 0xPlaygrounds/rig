@@ -1633,3 +1633,41 @@ fn a_models_dev_refresh_follows_the_api_a_model_moves_to() {
         (Some(Format::Anthropic), false)
     );
 }
+
+/// A request past a context tier's size is priced at that tier's rates, one at or below it at the
+/// base rates, and a tier that does not list a rate leaves the base one.
+#[test]
+fn a_request_past_a_context_tier_is_priced_at_its_rates() {
+    use super::{CostDetails, CostTier, Rates, Tier};
+    use crate::completion::Usage;
+    let tier = |size: u64, input: f64| CostTier {
+        rates: Rates {
+            input: Some(input),
+            output: Some(input * 5.0),
+            ..Rates::default()
+        },
+        tier: Tier {
+            kind: "context".to_string(),
+            size,
+        },
+    };
+    let details = CostDetails {
+        tiers: vec![tier(100_000, 2.0), tier(200_000, 4.0)],
+        ..CostDetails::default()
+    };
+    let base = Pricing::new(1.0, 5.0).with_cache_read(0.1);
+    let price = |input: u64| {
+        let pricing = details.tier_for(input).map_or(base, |t| base.at(&t.rates));
+        pricing
+            .cost(&Usage::new().input_tokens(input).output_tokens(0))
+            .expect("priced")
+            .total
+    };
+    // At the size, still base: a request is in a tier once it is past it.
+    assert_eq!(details.tier_for(100_000), None);
+    assert_eq!(price(100_000), 0.1);
+    assert_eq!(price(100_001), 100_001.0 * 2.0 / 1_000_000.0);
+    assert_eq!(price(250_000), 250_000.0 * 4.0 / 1_000_000.0);
+    // A tier that lists no cache rate leaves the base one.
+    assert_eq!(base.at(&tier(1, 9.0).rates).cache_read, Some(0.1));
+}
