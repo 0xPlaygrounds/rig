@@ -4,7 +4,7 @@
 //! use rig_core::operation::{Verify, VerifyDecoder};
 //! use rig_core::wire::Decoder;
 //!
-//! fn decodes<'id, D: Decoder<'id, Verify>>(_: D) {}
+//! fn decodes<D: Decoder<Verify>>(_: D) {}
 //! decodes(VerifyDecoder);
 //! ```
 
@@ -36,20 +36,20 @@ impl Operation for Verify {
 #[derive(Debug, Default)]
 pub struct VerifyDecoder;
 
-impl<'id> Decoder<'id, Verify> for VerifyDecoder {
+impl Decoder<Verify> for VerifyDecoder {
     type Event = ();
 
     fn classify(&self, _frame: WireFrame) -> WireEvent<Self::Event> {
         WireEvent::Known(())
     }
 
-    fn decode(&mut self, _event: (), out: Out<'id, Verify>) -> Result<Flow, ProviderError> {
+    fn decode(&mut self, _event: (), out: Out<'_, Verify>) -> Result<Flow, ProviderError> {
         Ok(out.end(()))
     }
 
     /// A 2xx with an empty body still verifies: the driver only reaches EOF
     /// when nothing framed, and the status already said yes.
-    fn eof(&mut self, out: Out<'id, Verify>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, Verify>) -> Result<Flow, ProviderError> {
         Ok(out.end(()))
     }
 }

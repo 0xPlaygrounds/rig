@@ -652,7 +652,7 @@ impl MessagesDecoder {
     }
 }
 
-impl<'id> Decoder<'id, Completion> for MessagesDecoder {
+impl Decoder<Completion> for MessagesDecoder {
     type Event = MessagesEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<MessagesEvent> {
@@ -670,7 +670,7 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
     fn decode(
         &mut self,
         event: MessagesEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event.kind() {
             "message" => return self.whole(event.fields, out),

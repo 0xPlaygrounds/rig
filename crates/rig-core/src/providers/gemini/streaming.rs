@@ -76,7 +76,7 @@ pub struct GenerateContentDecoder {
     recitations: Vec<(usize, WireCitation)>,
 }
 
-impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
+impl Decoder<Completion> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<GenerateContentChunk> {
@@ -93,7 +93,7 @@ impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
     fn decode(
         &mut self,
         GenerateContentChunk(data): GenerateContentChunk,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let mut data = Value::Object(data);
         // The parts move into their blocks; the rest of the chunk is read
@@ -187,14 +187,14 @@ impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
 
     /// Gemini ends a reply at EOF, not at its first finish reason: a
     /// hosted-tool round can report one before more content arrives.
-    fn eof(&mut self, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
         self.end(out)
     }
 }
 
 /// A transport that delivers each reply message as its REST chunk, such as
 /// an SDK's reply transcoded once, hands the decoder the chunk itself.
-impl<'id> Decoder<'id, Completion, GenerateContentChunk> for GenerateContentDecoder {
+impl Decoder<Completion, GenerateContentChunk> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
 
     fn classify(&self, chunk: GenerateContentChunk) -> WireEvent<GenerateContentChunk> {
@@ -204,12 +204,12 @@ impl<'id> Decoder<'id, Completion, GenerateContentChunk> for GenerateContentDeco
     fn decode(
         &mut self,
         chunk: GenerateContentChunk,
-        out: Out<'id, Completion>,
+        out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        Decoder::<'id, Completion>::decode(self, chunk, out)
+        Decoder::<Completion>::decode(self, chunk, out)
     }
 
-    fn eof(&mut self, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
         self.end(out)
     }
 }

@@ -35,12 +35,9 @@ enum Frame {
 #[derive(Debug, Clone, PartialEq)]
 struct Vendor;
 
-#[derive(Default)]
-struct VendorDecoder<'id> {
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
-}
+struct VendorDecoder;
 
-impl<'id> Decoder<'id, Completion, Frame> for VendorDecoder<'id> {
+impl Decoder<Completion, Frame> for VendorDecoder {
     type Event = Frame;
 
     fn classify(&self, frame: Frame) -> WireEvent<Frame> {
@@ -50,7 +47,7 @@ impl<'id> Decoder<'id, Completion, Frame> for VendorDecoder<'id> {
     fn decode(
         &mut self,
         frame: Frame,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match frame {
             Frame::Text(text) => {
@@ -200,7 +197,7 @@ impl Wire for Vendor {
     type Payload = CompletionRequest;
     type Frame = Frame;
     type Event = Frame;
-    type Decoder<'id> = VendorDecoder<'id>;
+    type Decoder = VendorDecoder;
     type Reassembler = VendorDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -215,8 +212,8 @@ impl Wire for Vendor {
         Ok(request)
     }
 
-    fn decoder<'id>(&self) -> VendorDecoder<'id> {
-        VendorDecoder::default()
+    fn decoder(&self) -> VendorDecoder {
+        VendorDecoder
     }
 }
 

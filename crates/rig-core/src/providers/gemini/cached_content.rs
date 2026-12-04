@@ -453,7 +453,7 @@ impl Wire for CachedContents {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = CachedContentReply;
-    type Decoder<'id> = CachedContentsDecoder;
+    type Decoder = CachedContentsDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -494,7 +494,7 @@ impl Wire for CachedContents {
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         CachedContentsDecoder
     }
 }
@@ -502,7 +502,7 @@ impl Wire for CachedContents {
 /// Decodes one `cachedContents` reply.
 pub struct CachedContentsDecoder;
 
-impl<'id> Decoder<'id, ContextCache> for CachedContentsDecoder {
+impl Decoder<ContextCache> for CachedContentsDecoder {
     type Event = CachedContentReply;
 
     /// Classify a page, empty acknowledgement, or resource.
@@ -517,14 +517,14 @@ impl<'id> Decoder<'id, ContextCache> for CachedContentsDecoder {
     fn decode(
         &mut self,
         reply: Self::Event,
-        out: Out<'id, ContextCache>,
+        out: Out<'_, ContextCache>,
     ) -> Result<Flow, ProviderError> {
         Ok(out.end(reply))
     }
 
     /// A reply with no body at all is an acknowledgement: the status
     /// already answered.
-    fn eof(&mut self, out: Out<'id, ContextCache>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, ContextCache>) -> Result<Flow, ProviderError> {
         Ok(out.end(CachedContentReply::Acknowledged))
     }
 }

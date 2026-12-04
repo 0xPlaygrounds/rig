@@ -491,7 +491,7 @@ fn usage_of(usage: Option<&Value>) -> Result<Usage, ProviderError> {
     })
 }
 
-impl<'id> Decoder<'id, Completion> for ChatDecoder {
+impl Decoder<Completion> for ChatDecoder {
     type Event = ChatEvent;
 
     /// A stream event by its `type`; a frame without one is the whole
@@ -521,7 +521,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
     fn decode(
         &mut self,
         event: ChatEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event.kind() {
             "" => return self.whole(&event.fields, out),

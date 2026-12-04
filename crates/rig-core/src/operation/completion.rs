@@ -29,7 +29,7 @@ use crate::message::{
 use crate::streaming::{Item, Part, PartKind, StreamEvent};
 use crate::telemetry::{GenAiOperation, SpanBuilder, SpanCombinator};
 use crate::wire::{
-    Assembled, Call, Descriptor, Emit, Fold, Mode, Operation, Out, Reply, Shared, WireCitation,
+    Assembled, Call, Descriptor, Emit, Fold, Mode, Operation, Out, Reply, State, WireCitation,
 };
 
 /// Generating an assistant turn, unary or streamed.
@@ -181,10 +181,8 @@ impl Operation for Completion {
 }
 
 impl crate::wire::reply::Closing<Completion> for Assembled {
-    fn close(shared: &mut Shared<Completion>) {
-        let Shared {
-            fold, items, end, ..
-        } = shared;
+    fn close(state: &mut State<Completion>, items: &mut Items) {
+        let State { fold, end, .. } = state;
         let cut = end
             .as_ref()
             .and_then(|end| end.reason.as_ref())
@@ -1329,7 +1327,7 @@ impl<'id> Out<'id, Completion> {
         &self,
         reported: Option<&str>,
     ) -> Option<crate::catalog::Pricing> {
-        let shared = self.lock();
+        let shared = &*self.state;
         let mut origin = shared.fold.origin.clone();
         named_by_reply(&mut origin, reported);
         shared.fold.pricing(&origin)
@@ -1345,16 +1343,14 @@ impl<'id> Out<'id, Completion> {
         block: Block,
         item: serde_json::Value,
     ) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         fold.open_item(items, index, block, item)
     }
 
     /// Append a fragment to the open item at `index`: text, reasoning, or a
     /// call's argument JSON, by the item's block.
     pub fn push(&mut self, index: usize, fragment: &str) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         fold.push_item(items, index, fragment)
     }
 
@@ -1368,8 +1364,7 @@ impl<'id> Out<'id, Completion> {
         index: usize,
         edit: impl FnOnce(&mut serde_json::Value),
     ) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         // A call held at a reused index is the latest closed there.
         let held = fold.held.iter_mut().rev().find(|(at, _)| *at == index);
         match fold.open.get_mut(&index).or(held.map(|(_, draft)| draft)) {
@@ -1389,24 +1384,21 @@ impl<'id> Out<'id, Completion> {
     /// call that never got an id, or reuses one an earlier call took, gets
     /// one rig issues.
     pub fn close(&mut self, index: usize) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         fold.close_item(items, index, Closing::Incomplete)
     }
 
     /// Close the item at `index` the provider stated complete: [`Self::close`],
     /// with the item as assembled becoming the block's native.
     pub fn finish(&mut self, index: usize) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         fold.close_item(items, index, Closing::Complete)
     }
 
     /// End every item still open as stated complete, for a wire whose end
     /// of reply is the provider's statement that its items are done.
     pub fn finish_open(&mut self) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         let mut open: Vec<(Part, usize)> = fold
             .open
             .iter()
@@ -1439,7 +1431,7 @@ impl<'id> Out<'id, Completion> {
     /// whose end may state items it never streamed. Call it before the
     /// first item opens; blocks with no wire index go last.
     pub fn order_by_index(&mut self) {
-        let mut shared = self.lock();
+        let shared = &mut *self.state;
         if shared.fold.by_index.is_none() {
             shared.fold.by_index = Some(BTreeMap::new());
         }
@@ -1450,7 +1442,7 @@ impl<'id> Out<'id, Completion> {
     /// order. Its events keep their arrival order. A turn leads with the
     /// first item named.
     pub fn lead(&mut self, index: usize) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
+        let shared = &mut *self.state;
         let position = shared.fold.draft(index)?.part.index();
         shared.fold.lead.get_or_insert(position);
         Ok(())
@@ -1461,7 +1453,7 @@ impl<'id> Out<'id, Completion> {
     /// its end. The fragments already streamed stand and nothing more
     /// streams for them; the block ends holding `text`.
     pub fn restate(&mut self, index: usize, text: &str) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
+        let shared = &mut *self.state;
         let draft = shared.fold.draft(index)?;
         match &mut draft.body {
             Body::Text(body) | Body::Reasoning { text: body, .. } => text.clone_into(body),
@@ -1492,10 +1484,7 @@ impl<'id> Out<'id, Completion> {
         index: Option<usize>,
         fragment: CallFragment<'_>,
     ) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
-        let Shared {
-            fold: turn, items, ..
-        } = &mut *shared;
+        let (State { fold: turn, .. }, items) = (&mut *self.state, &mut *self.items);
         let new_id = fragment.id.filter(|id| stated(id));
         let index = match index {
             Some(index) => {
@@ -1587,7 +1576,7 @@ impl<'id> Out<'id, Completion> {
         index: usize,
         announced: serde_json::Value,
     ) -> Result<(), ProviderError> {
-        if let Body::Call { arguments, .. } = &mut self.lock().fold.draft(index)?.body {
+        if let Body::Call { arguments, .. } = &mut self.state.fold.draft(index)?.body {
             arguments.announced = Some(announced);
         }
         Ok(())
@@ -1595,7 +1584,7 @@ impl<'id> Out<'id, Completion> {
 
     /// An index no provider item uses, for a wire that indexes nothing.
     pub fn fresh_index(&mut self) -> usize {
-        self.lock().fold.fresh_index()
+        self.state.fold.fresh_index()
     }
 
     /// A fragment on a wire that marks no item boundaries: it continues the
@@ -1603,16 +1592,14 @@ impl<'id> Out<'id, Completion> {
     /// otherwise closes that block and opens a new one. Returns the block's
     /// index, for merging its provider item.
     pub fn run(&mut self, block: Block, fragment: &str) -> Result<usize, ProviderError> {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         fold.run_item(items, block, fragment)
     }
 
     /// Close the block [`Self::run`] is extending, if any: output of
     /// another kind interleaved it.
     pub fn end_run(&mut self) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         fold.end_run(items)
     }
 
@@ -1623,16 +1610,14 @@ impl<'id> Out<'id, Completion> {
     /// warning, as do citations of an item that is not text: a citation
     /// never fails a reply.
     pub fn cite(&mut self, index: usize, citation: WireCitation) {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         fold.cite_item(items, index, vec![citation], false);
     }
 
     /// Put `citations` in place of the text item's own, for a provider that
     /// restates them; [`Self::cite`] otherwise.
     pub fn set_citations(&mut self, index: usize, citations: Vec<WireCitation>) {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         fold.cite_item(items, index, citations, true);
     }
 
@@ -1640,8 +1625,7 @@ impl<'id> Out<'id, Completion> {
     /// position, its native kept as given.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn content(&mut self, content: AssistantContent) -> Result<(), ProviderError> {
-        let mut shared = self.lock();
-        let Shared { fold, items, .. } = &mut *shared;
+        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
         fold.write_content(items, content)
     }
 }

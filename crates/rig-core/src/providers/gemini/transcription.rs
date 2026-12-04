@@ -100,7 +100,7 @@ impl Wire for Transcriptions {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = Value;
-    type Decoder<'id> = DocumentDecoder<Transcription, Value>;
+    type Decoder = DocumentDecoder<Transcription, Value>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -121,7 +121,7 @@ impl Wire for Transcriptions {
 
     /// The first candidate's visible text; missing candidates or text are
     /// response errors.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(super::completion::classify_reply, |reply| {
             transcript_of(&reply)
         })

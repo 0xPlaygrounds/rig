@@ -106,7 +106,7 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
     type Payload = Op::Request;
     type Frame = Step<Op>;
     type Event = Step<Op>;
-    type Decoder<'id> = Steps;
+    type Decoder = Steps;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -119,7 +119,7 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
         Ok(request)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         Steps
     }
 }
@@ -128,14 +128,14 @@ impl<Op: Operation<Emit = Free>> Wire for Local<Op> {
 #[derive(Debug, Default)]
 pub struct Steps;
 
-impl<'id, Op: Operation<Emit = Free>> Decoder<'id, Op, Step<Op>> for Steps {
+impl<Op: Operation<Emit = Free>> Decoder<Op, Step<Op>> for Steps {
     type Event = Step<Op>;
 
     fn classify(&self, step: Step<Op>) -> WireEvent<Step<Op>> {
         WireEvent::Known(step)
     }
 
-    fn decode(&mut self, step: Step<Op>, mut out: Out<'id, Op>) -> Result<Flow, ProviderError> {
+    fn decode(&mut self, step: Step<Op>, mut out: Out<'_, Op>) -> Result<Flow, ProviderError> {
         Ok(match step {
             Step::Event(event) => {
                 out.event(event);

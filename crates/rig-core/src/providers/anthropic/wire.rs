@@ -724,7 +724,7 @@ impl Wire for Messages {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = super::streaming::MessagesEvent;
-    type Decoder<'id> = MessagesDecoder;
+    type Decoder = MessagesDecoder;
     type Reassembler = super::streaming::document::Message;
 
     /// Constrained output decoding does not suppress strict tool calls. A
@@ -767,7 +767,7 @@ impl Wire for Messages {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         MessagesDecoder::new(self.provider.dialect.quirks)
     }
 }

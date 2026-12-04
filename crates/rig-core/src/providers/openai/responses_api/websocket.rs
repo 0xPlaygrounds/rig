@@ -9,7 +9,7 @@
 
 use crate::completion;
 use crate::completion::options::FinalBody;
-use crate::driver::Model;
+use crate::driver::{Emitted, Model};
 use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{self, NoBody};
 use crate::json_utils::remove_preserving_order;
@@ -18,8 +18,9 @@ use crate::providers::openai::responses_api::streaming::{
     ResponsesDecoder, ResponsesEvent, classify_responses_payload, document, is_lifecycle_event,
 };
 use crate::providers::openai::responses_api::wire::Responses;
+use crate::session::{Input, Machine};
 use crate::streaming::Item;
-use crate::wire::{Call, Flow, Mode, Operation, Reply, Shared, Wire, WireFrame};
+use crate::wire::{Call, Mode, Operation, Wire, WireFrame};
 use crate::ws_client::{
     BoxedWebSocketConnection, ConnectOptions, Frame, WebSocketClientExt, WebSocketConnection,
 };
@@ -554,23 +555,22 @@ impl ResponsesWebSocketSession {
             ));
         };
         // The reply's state and its decoder live for this turn only.
-        let reply = std::sync::Mutex::new(Shared::new(turn));
-        let mut decoder = self.wire.decoder();
-        let mut document = self.wire.reassembler();
+        let (decoder, document) = (self.wire.decoder(), self.wire.reassembler());
+        let mut reply = (Turn::new(turn, decoder, Some(document)), Default::default());
         loop {
             let (event, payload) = self.next_event_with_payload().await?;
             match event {
                 ResponsesWebSocketEvent::Response { kind, response } => {
                     if !is_terminal_kind(&kind) {
-                        feed(&mut decoder, &mut document, &reply, payload)?;
+                        feed(&mut reply, payload)?;
                         continue;
                     }
                     // A failed turn is reported from its own envelope; only a
                     // completed or incomplete one reaches the decoder, whose
                     // end closes the turn.
                     let response = terminal_response_result(response)?;
-                    let ended = feed(&mut decoder, &mut document, &reply, payload)?;
-                    let folded = fold_reply(reply, ended, &provider, document)?;
+                    let ended = feed(&mut reply, payload)?;
+                    let folded = fold_reply(reply, ended, &provider)?;
                     return Ok((response, folded));
                 }
                 ResponsesWebSocketEvent::Done(done) => {
@@ -582,8 +582,8 @@ impl ResponsesWebSocketSession {
                         // which is the decoder's whole-body shape: hand it
                         // over as the frame it is.
                         let body = serde_json::to_string(&response)?;
-                        let ended = feed(&mut decoder, &mut document, &reply, body)?;
-                        let folded = fold_reply(reply, ended, &provider, document)?;
+                        let ended = feed(&mut reply, body)?;
+                        let folded = fold_reply(reply, ended, &provider)?;
                         return Ok((response, folded));
                     }
 
@@ -607,7 +607,7 @@ impl ResponsesWebSocketSession {
                 }
                 // Unknown frames keep their raw payload.
                 ResponsesWebSocketEvent::Item(_) | ResponsesWebSocketEvent::Unknown(_) => {
-                    feed(&mut decoder, &mut document, &reply, payload)?;
+                    feed(&mut reply, payload)?;
                 }
             }
         }
@@ -722,38 +722,39 @@ impl Drop for ResponsesWebSocketSession {
     }
 }
 
-/// Feed one message to the turn's reassembler and decoder. Returns whether
-/// it ended the turn.
+/// One turn's reply machine, with what it emitted.
+type Turn = crate::driver::Reply<Completion, WireFrame, ResponsesDecoder, document::Response>;
+
+/// Step the turn's machine with one message. Returns whether it ended the
+/// turn.
 fn feed(
-    decoder: &mut ResponsesDecoder,
-    document: &mut document::Response,
-    reply: &std::sync::Mutex<Shared<Completion>>,
+    (reply, out): &mut (Turn, Emitted<Completion>),
     payload: String,
 ) -> Result<bool, ProviderError> {
-    crate::driver::step(decoder, Some(document), reply, WireFrame::Text(payload))
-        .map(|step| matches!(step, Flow::Ended(_)))
+    reply
+        .step(Duration::ZERO, Input::Frame(WireFrame::Text(payload)), out)
+        .map(|turn| turn.is_break())
 }
 
 /// Fold the turn's events and end into the normalized response, whose raw
 /// is the `Response` the turn's events rebuild, as a stream's is.
 fn fold_reply(
-    reply: std::sync::Mutex<Shared<Completion>>,
+    (reply, out): (Turn, Emitted<Completion>),
     ended: bool,
     provider: &str,
-    document: document::Response,
 ) -> Result<completion::CompletionResponse, ProviderError> {
     let fed = if ended {
         Ok(())
     } else {
         Err(ProviderError::Truncated)
     };
-    let reply_of = Reply {
+    let reply_of = crate::wire::Reply {
         provider: provider.to_owned(),
-        raw: crate::wire::document::Reassemble::finish(document),
+        raw: Value::Null,
         // The websocket carries no reply headers past the handshake.
         provider_request_id: None,
     };
-    crate::driver::settle(reply, fed, reply_of).outcome
+    crate::driver::settle(reply.state, out.events, fed, reply_of).outcome
 }
 
 fn terminal_response_result(response: Value) -> Result<Value, ProviderError> {

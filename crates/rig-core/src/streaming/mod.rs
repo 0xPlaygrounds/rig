@@ -15,22 +15,26 @@
 
 mod event;
 
+use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::completion::CompletionResponse;
-use crate::driver::record_request_id;
+use crate::driver::{Opened, Opening, Reply, record_request_id};
 use crate::error::{ErrorReport, ProviderError};
 pub use crate::json_utils::parse_partial_arguments;
-use crate::lock;
 use crate::operation::{Completion, ReplyFold};
-use crate::wasm_compat::WasmBoxedStream;
-use crate::wire::{Operation, Shared};
+use crate::session::{Session, Turn};
+use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
+use crate::wire::document::{Reassemble, Unreassembled};
+use crate::wire::reply::Items;
+use crate::wire::{Decoder, Flow, Operation, Out, State, WireEvent};
 pub use event::{Item, Part, PartKind, SequenceError, StreamEvent, StreamRecord};
+use web_time::Instant;
 
 /// Unmodeled JSON payload with content-redacted `Debug` output.
 /// Serialization preserves the payload; [`Self::value`] explicitly exposes it.
@@ -92,13 +96,57 @@ pub enum Relayed {
 /// An error is the last item: the stream ends after it. Stop polling to
 /// pause; drop the stream to cancel.
 pub struct Streamed<Op: Operation> {
-    /// The reading of the reply; `None` once it ended.
-    reading: Option<WasmBoxedStream<'static, ()>>,
-    shared: Arc<Mutex<Shared<Op>>>,
+    reading: Box<dyn Reading<Op>>,
+    /// Started at the first poll, when the request is sent; `None` before.
+    clock: Option<Instant>,
+    /// Whether the link's first turn ran, and whether its last did.
+    opened: bool,
+    ended: bool,
     span: tracing::Span,
     provider: String,
     /// The error the stream yielded, which ends it.
     failed: Option<ProviderError>,
+}
+
+/// The session of one reply's machine, whatever its wire: what a
+/// [`Streamed`] drives and reads.
+pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
+    /// [`Session::poll_turn`] on the wall clock.
+    fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Turn>;
+    /// The reply's state and the items not taken yet.
+    fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>);
+    fn state(&self) -> &State<Op>;
+    /// Drop the link, keeping the state.
+    fn abort(&mut self);
+    fn into_state(self: Box<Self>) -> State<Op>;
+}
+
+impl<Op, F, D, R> Reading<Op> for Session<Reply<Op, F, D, R>>
+where
+    Op: Operation,
+    F: WasmCompatSend,
+    D: Decoder<Op, F> + WasmCompatSend,
+    R: Reassemble<D::Event>,
+{
+    fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Turn> {
+        Session::poll_turn(self, cx, clock)
+    }
+
+    fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>) {
+        (&mut self.machine.state, &mut self.tx.events)
+    }
+
+    fn state(&self) -> &State<Op> {
+        &self.machine.state
+    }
+
+    fn abort(&mut self) {
+        Session::abort(self);
+    }
+
+    fn into_state(self: Box<Self>) -> State<Op> {
+        self.close().state
+    }
 }
 
 /// What [`Streamed`] takes next: an item, or the usage the provider
@@ -112,16 +160,17 @@ enum Taken<E> {
 pub type CompletionStream = Streamed<Completion>;
 
 impl<Op: Operation> Streamed<Op> {
-    /// The reply `reading` writes into `shared`, under `span`.
+    /// The reply `reading` reads, under `span`.
     pub(crate) fn new(
-        reading: WasmBoxedStream<'static, ()>,
-        shared: Arc<Mutex<Shared<Op>>>,
+        reading: Box<dyn Reading<Op>>,
         span: tracing::Span,
         provider: impl Into<String>,
     ) -> Self {
         Self {
-            reading: Some(reading),
-            shared,
+            reading,
+            clock: None,
+            opened: false,
+            ended: false,
             span,
             provider: provider.into(),
             failed: None,
@@ -148,28 +197,44 @@ impl<Op: Operation> Streamed<Op> {
             if self.failed.is_some() {
                 return Poll::Ready(None);
             }
-            {
-                let mut shared = lock(&self.shared);
-                if usage && let Some(reported) = shared.usage.take() {
-                    return Poll::Ready(Some(Taken::Usage(reported)));
-                }
-                if let Some(item) = shared.take().map(Taken::Item) {
-                    if let Taken::Item(Err(error)) = &item {
-                        record_request_id(&self.span, error.provider_request_id());
-                        shared.items.clear();
-                        self.failed = Some(error.clone());
-                        self.reading = None;
-                    }
-                    return Poll::Ready(Some(item));
-                }
+            let (state, items) = self.reading.reply();
+            if usage && let Some(reported) = state.usage.take() {
+                return Poll::Ready(Some(Taken::Usage(reported)));
             }
-            let Some(reading) = &mut self.reading else {
+            if let Some(item) = state.take(items) {
+                if let Err(error) = &item {
+                    record_request_id(&self.span, error.provider_request_id());
+                    self.failed = Some(error.clone());
+                    self.reading.abort();
+                }
+                return Poll::Ready(Some(Taken::Item(item)));
+            }
+            if self.ended {
                 return Poll::Ready(None);
-            };
-            match reading.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(())) => {}
-                Poll::Ready(None) => self.reading = None,
+            }
+            // The call's span covers the send and every decode step.
+            let entered = self.span.enter();
+            let clock = self.clock.get_or_insert_with(Instant::now);
+            let turn = ready!(self.reading.poll_turn(cx, clock));
+            drop(entered);
+            let (state, items) = self.reading.reply();
+            if !std::mem::replace(&mut self.opened, true) {
+                record_request_id(&self.span, state.request_id.as_deref());
+            }
+            self.ended = !matches!(turn, Ok(ControlFlow::Continue(())));
+            match turn {
+                Ok(ControlFlow::Continue(())) => {}
+                Ok(ControlFlow::Break(())) => {
+                    if let Some(document) = state.raw.as_ref().or(state.document.as_ref()) {
+                        crate::providers::internal::trace_json(
+                            crate::providers::internal::LogTarget::Completions,
+                            "reply",
+                            document,
+                        );
+                    }
+                }
+                // The error is the reply's last item.
+                Err(error) => items.push_back(Err(error)),
             }
         }
     }
@@ -186,27 +251,13 @@ impl<Op: Operation> Streamed<Op> {
     /// [`Self::finish`], with a failure paired with the request path of the
     /// reply that failed.
     pub(crate) async fn finish_routed(mut self) -> Result<Op::Response, (ProviderError, String)> {
-        let route = |stream: &Self| lock(&stream.shared).route.clone();
-        while let Some(item) = futures::future::poll_fn(|cx| self.poll_item(cx)).await {
-            if let Err(error) = item {
-                return Err((error, route(&self)));
-            }
-        }
-        if let Some(error) = self.failed.take() {
-            return Err((error, route(&self)));
-        }
-        let path = route(&self);
-        let Ok(shared) = Arc::try_unwrap(self.shared) else {
-            return Err((
-                ProviderError::Response("the reply is still being read".to_owned()),
-                path,
-            ));
-        };
-        shared
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .conclude(&self.provider)
-            .map_err(|error| (error, path))
+        while self.next().await.is_some() {}
+        let mut state = self.reading.into_state();
+        let path = std::mem::take(&mut state.route);
+        let ended = self
+            .failed
+            .map_or_else(|| state.conclude(&self.provider), Err);
+        ended.map_err(|error| (error, path))
     }
 }
 
@@ -238,49 +289,18 @@ impl Streamed<Completion> {
     /// short.
     pub fn relay(
         label: impl Into<String>,
-        mut events: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
+        events: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
     ) -> Self {
         let label = label.into();
-        let shared = Arc::new(Mutex::new(Shared::new(ReplyFold::relayed(label.clone()))));
-        let writer = Arc::clone(&shared);
-        let reading = async_stream::stream! {
-            while let Some(item) = events.next().await {
-                // The lock is released before the stream yields.
-                let ended = {
-                    let mut shared = lock(&writer);
-                    match item {
-                        Ok(Relayed::Origin(origin)) => {
-                            ReplyFold::set_origin(&mut shared.fold, origin);
-                            false
-                        }
-                        Ok(Relayed::Item(item)) => {
-                            shared.items.push_back(Ok(item));
-                            false
-                        }
-                        Ok(Relayed::Usage(usage)) => {
-                            shared.usage = Some(usage);
-                            false
-                        }
-                        Ok(Relayed::Done(response)) => {
-                            shared.response = Some(Arc::unwrap_or_clone(response));
-                            true
-                        }
-                        Err(report) => {
-                            shared
-                                .items
-                                .push_back(Err(ProviderError::Relayed(Box::new(report))));
-                            true
-                        }
-                    }
-                };
-                if ended {
-                    return;
-                }
-                yield ();
-            }
-            lock(&writer).items.push_back(Err(ProviderError::Truncated));
-        };
-        Self::new(Box::pin(reading), shared, tracing::Span::none(), label)
+        let reply = Reply::new(
+            ReplyFold::relayed(label.clone()),
+            Relay,
+            None::<Unreassembled>,
+        );
+        let events =
+            events.map(|event| event.map_err(|report| ProviderError::Relayed(Box::new(report))));
+        let reading = Session::new(reply, Opening::ready(Opened::new(events)));
+        Self::new(Box::new(reading), tracing::Span::none(), label)
     }
 
     /// This stream as a handler relays it: its items and the usage its
@@ -288,7 +308,7 @@ impl Streamed<Completion> {
     /// or the error that ended it. A reply cut short closes the
     /// relay without a response, as its transport closed.
     pub fn into_relay(mut self) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
-        let origin = lock(&self.shared).fold.origin().clone();
+        let origin = self.reading.state().fold.origin().clone();
         Box::pin(async_stream::stream! {
             yield Ok(Relayed::Origin(origin));
             while let Some(taken) = futures::future::poll_fn(|cx| self.poll_taken(cx, true)).await {
@@ -320,7 +340,7 @@ impl Streamed<Completion> {
     /// once it arrived. Valid after an error, and after the caller stopped
     /// polling.
     pub fn partial(&self) -> CompletionResponse {
-        let shared = lock(&self.shared);
+        let shared = self.reading.state();
         if let Some(response) = &shared.response {
             return response.clone();
         }
@@ -329,6 +349,32 @@ impl Streamed<Completion> {
             &shared.reply(&self.provider),
             self.failed.as_ref(),
         )
+    }
+}
+
+/// The decoder of a relayed reply: its items pass through, and the response
+/// its origin folded ends it. A relay that ends without one was cut short.
+struct Relay;
+
+impl Decoder<Completion, Relayed> for Relay {
+    type Event = Relayed;
+
+    fn classify(&self, relayed: Relayed) -> WireEvent<Relayed> {
+        WireEvent::Known(relayed)
+    }
+
+    fn decode(
+        &mut self,
+        relayed: Relayed,
+        mut out: Out<'_, Completion>,
+    ) -> Result<Flow, ProviderError> {
+        match relayed {
+            Relayed::Origin(origin) => ReplyFold::set_origin(&mut out.state.fold, origin),
+            Relayed::Item(item) => out.items.push_back(Ok(item)),
+            Relayed::Usage(usage) => out.usage(usage),
+            Relayed::Done(response) => return Ok(out.respond(Arc::unwrap_or_clone(response))),
+        }
+        Ok(Flow::More)
     }
 }
 
