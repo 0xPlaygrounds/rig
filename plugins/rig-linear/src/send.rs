@@ -65,8 +65,17 @@ impl Pacer {
     }
 }
 
-/// The thought that goes as soon as the session is there.
+/// The thought that goes as soon as the session is there when no model is
+/// named yet.
 pub(crate) const WORKING: &str = "Working on it.";
+
+/// The opening thought once the session is there, naming `model` when known.
+pub(crate) fn working_note(model: Option<&str>) -> String {
+    match model.map(str::trim).filter(|model| !model.is_empty()) {
+        Some(model) => format!("Working on it ({model})."),
+        None => WORKING.to_owned(),
+    }
+}
 
 /// One piece of work for the task, in the order queued.
 #[derive(Debug)]
@@ -74,7 +83,12 @@ pub(crate) enum Job {
     /// Add an activity.
     Activity(Activity),
     /// Replace the plan.
-    Plan(Value),
+    Plan {
+        /// The serialized plan entries.
+        plan: Value,
+        /// Whether an external [`crate::SessionPlan`] owns this update.
+        external: bool,
+    },
     /// Add external links.
     Links(Vec<SessionLink>),
     /// Send what came before, then end, telling `done`.
@@ -92,6 +106,13 @@ pub(crate) struct Config {
     pub(crate) target: Target,
     /// The plan as it starts, if there is one.
     pub(crate) plan: Option<Value>,
+    /// Whether `plan` comes from [`crate::SessionPlan`].
+    pub(crate) external_plan: bool,
+    /// Whether the caller passed the initial prompt via `-p`, so a
+    /// never-answered session's creation prompt is not told again.
+    pub(crate) skip_creation_prompt: bool,
+    /// The main agent's model at startup, when known.
+    pub(crate) model: Option<String>,
     /// The quiet after which a heartbeat goes.
     pub(crate) heartbeat: Duration,
     /// The least time between two requests.
@@ -152,11 +173,18 @@ pub(crate) struct Started {
     pub(crate) url: Option<String>,
     /// The issue's identifier, when known.
     pub(crate) issue: Option<String>,
+    /// Whether the session already had a non-empty plan on Linear.
+    pub(crate) has_plan: bool,
 }
 
+/// The most non-ending activities kept ahead of [`Job::Close`], so the
+/// closing outcome, plan and links always flush within `FLUSH_WAIT`.
+const MAX_CLOSING_NOTES: usize = 20;
+
 /// Drops from `queue` each passing activity a later passing activity
-/// replaces before any lasting activity or the close comes, keeps only the
-/// last plan, and merges every queued link into the first links job.
+/// replaces before any lasting activity or the close comes, caps non-ending
+/// activities ahead of [`Job::Close`] to [`MAX_CLOSING_NOTES`], keeps only
+/// the last plan, and merges every queued link into the first links job.
 pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
     let mut replaced = false;
     let mut later_plan = false;
@@ -170,7 +198,7 @@ pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
                 replaced = true;
             }
             Job::Activity(_) | Job::Close(_) => replaced = false,
-            Job::Plan(_) => {
+            Job::Plan { .. } => {
                 if later_plan && let Some(keep) = keep.get_mut(at) {
                     *keep = false;
                 }
@@ -197,6 +225,30 @@ pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
         Job::Links(_) => false,
         _ => true,
     });
+    if let Some(close_at) = queue.iter().position(|job| matches!(job, Job::Close(_))) {
+        let non_ending = queue
+            .iter()
+            .take(close_at)
+            .filter(|job| matches!(job, Job::Activity(act) if act.outcome().is_none()))
+            .count();
+        let mut drop_budget = non_ending.saturating_sub(MAX_CLOSING_NOTES);
+        if drop_budget > 0 {
+            let mut idx = 0usize;
+            queue.retain(|job| {
+                let before_close = idx < close_at;
+                idx += 1;
+                if before_close
+                    && drop_budget > 0
+                    && matches!(job, Job::Activity(act) if act.outcome().is_none())
+                {
+                    drop_budget -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
 }
 
 /// The task: opens the webhook port when asked, starts the session, tells
@@ -256,6 +308,7 @@ pub(crate) async fn run(
         id: sender.session.id.clone(),
         url: link,
         issue: sender.session.issue.clone(),
+        has_plan: sender.session.has_plan,
     }))
     .await
     .ok();
@@ -264,16 +317,37 @@ pub(crate) async fn run(
     }
     sender.pacer.pace().await;
     sender
-        .send(Job::Activity(Activity::Note(WORKING.to_owned())))
+        .send(Job::Activity(Activity::Note(working_note(
+            config.model.as_deref(),
+        ))))
         .await;
     if let Some(listener) = listener {
         sender.prompts = Some((listener, prompts));
     }
+    let empty_plan = config
+        .plan
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let send_initial_plan = match &config.target {
+        Target::Issue(_) => !empty_plan,
+        Target::Session(_) => match (config.external_plan, empty_plan) {
+            (true, true) => sender.session.has_plan,
+            (true, false) => true,
+            (false, _) => !sender.session.has_plan && !empty_plan,
+        },
+        Target::Saved(_) => false,
+    };
     if let Some(plan) = config.plan.clone()
-        && matches!(config.target, Target::Issue(_))
+        && send_initial_plan
     {
         sender.pacer.pace().await;
-        sender.send(Job::Plan(plan)).await;
+        sender
+            .send(Job::Plan {
+                plan,
+                external: config.external_plan,
+            })
+            .await;
     }
     if config.claim {
         sender.claim().await;
@@ -349,10 +423,12 @@ async fn start(
     let mut redactor = redactor.clone();
     redactor.add(token);
     let catch_up = matches!(config.target, Target::Session(_));
-    let (inbox, unanswered) = Inbox::attach(&session, catch_up);
+    let keep_existing_plan = matches!(config.target, Target::Session(_)) && session.has_plan;
+    let (inbox, unanswered) = Inbox::attach(&session, catch_up, config.skip_creation_prompt);
     let connected = Connected {
         api,
         session,
+        keep_existing_plan,
         redactor,
         pacer,
         last_write: None,
@@ -383,16 +459,18 @@ struct Inbox {
 impl Inbox {
     /// The inbox of `session`, which knows the prompts on it at attach
     /// time, and what those no run answered yet tell when `catch_up`.
-    fn attach(session: &Session, catch_up: bool) -> (Self, Vec<Told>) {
+    fn attach(session: &Session, catch_up: bool, skip_creation_prompt: bool) -> (Self, Vec<Told>) {
         let mut inbox = Self {
             session: session.id.clone(),
             seen: HashSet::new(),
             open: true,
             strayed: false,
         };
-        let told = (session.unanswered(catch_up).into_iter())
-            .filter_map(|seen| inbox.take(seen))
-            .collect();
+        let told = (session
+            .unanswered(catch_up, skip_creation_prompt)
+            .into_iter())
+        .filter_map(|seen| inbox.take(seen))
+        .collect();
         (inbox.seen).extend(session.initial_prompts.iter().map(|seen| seen.id.clone()));
         (inbox, told)
     }
@@ -442,6 +520,9 @@ async fn next(prompts: Option<&Receiver<Prompted>>) -> Option<Prompted> {
 struct Connected {
     api: Api,
     session: Session,
+    /// Whether static `[linear] plan` updates must not overwrite an
+    /// existing remote plan on the attached session.
+    keep_existing_plan: bool,
     redactor: Redactor,
     pacer: Pacer,
     /// When the last request that adds to the session went, for the
@@ -570,9 +651,12 @@ impl Connected {
                 }
                 Job::Links(links)
             }
-            Job::Plan(mut plan) => {
+            Job::Plan { mut plan, external } => {
+                if self.keep_existing_plan && !external {
+                    return;
+                }
                 self.redactor.json(&mut plan);
-                Job::Plan(plan)
+                Job::Plan { plan, external }
             }
             job => job,
         };
@@ -582,7 +666,7 @@ impl Connected {
                 Job::Activity(activity) => {
                     self.api.create_activity(&self.session.id, activity).await
                 }
-                Job::Plan(plan) => {
+                Job::Plan { plan, .. } => {
                     self.api
                         .update_session(&self.session.id, Some(plan), &[])
                         .await

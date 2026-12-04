@@ -496,7 +496,7 @@ fn a_run_shows_its_plan_notes_calls_links_and_last_reply() {
     assert_eq!(names, [OUTCOME_TOOL]);
     // The exit's plan would replace the one still queued.
     for _ in 0..1000 {
-        if linear.requests().len() >= 10 {
+        if linear.requests().len() >= 12 {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -509,9 +509,25 @@ fn a_run_shows_its_plan_notes_calls_links_and_last_reply() {
     let expected = vec![
         thought(crate::send::WORKING),
         json!({ "id": "session-1", "plan": plan(&[("Triage", "pending"), ("Ship", "pending")]) }),
-        json!({ "id": "session-1", "content": { "type": "thought", "body": "Hmm." }, "ephemeral": true }),
+        thought("Hmm."),
         thought("Looking."),
+        json!({
+            "id": "session-1",
+            "content": {
+                "type": "action",
+                "action": "Read",
+                "parameter": "/repo/skills/triage/SKILL.md",
+            },
+        }),
         json!({ "id": "session-1", "plan": plan(&[("Triage", "completed"), ("Ship", "inProgress")]) }),
+        json!({
+            "id": "session-1",
+            "content": {
+                "type": "action",
+                "action": "Ran",
+                "parameter": "gh pr create --fill",
+            },
+        }),
         json!({
             "id": "session-1",
             "content": {
@@ -520,7 +536,6 @@ fn a_run_shows_its_plan_notes_calls_links_and_last_reply() {
                 "parameter": "cargo test",
                 "result": "exit code 101\n1 failed: ‹SECRET_1›\n[exit code 101]",
             },
-            "ephemeral": true,
         }),
         thought("Opened the pull request."),
         json!({ "id": "session-1" }),
@@ -530,7 +545,7 @@ fn a_run_shows_its_plan_notes_calls_links_and_last_reply() {
     assert_eq!(sent, expected, "{:#?}", linear.bodies());
     let link_query = linear
         .bodies()
-        .get(9)
+        .get(11)
         .map(|body| body.get("query").cloned().unwrap_or_default());
     assert_eq!(
         link_query,
@@ -1094,8 +1109,22 @@ fn attaching_or_reloading_with_static_plan_keeps_remote_plan_unless_session_plan
         return;
     };
 
-    // Attaching with `--linear-session` ignores `[linear] plan` across tool calls and exit.
-    let attached_server = StandIn::start();
+    // Attaching with `--linear-session` to a session that already has a plan leaves it intact.
+    let attached_server = StandIn::scripted(|request, _| {
+        request.query().starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "url": SESSION_URL,
+                    "plan": { "entries": [{ "content": "Existing", "status": "inProgress" }] },
+                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
+                    "activities": { "nodes": [] },
+                    "answers": { "nodes": [] },
+                }
+            }))
+        })
+    });
     let mut attached = App::new();
     attached
         .insert_resource(Settings::from_toml(&format!(
@@ -1265,4 +1294,168 @@ fn report_outcome_and_started_session_populate_shared_resources() {
     }
     app.world_mut().write_message(AppExit::Success);
     app.update();
+}
+
+#[test]
+fn webhook_session_with_print_initializes_empty_plan_skips_creation_prompt_and_shows_model() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::scripted(|request, _| {
+        request.query().starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "url": SESSION_URL,
+                    "plan": Value::Null,
+                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
+                    "activities": { "nodes": [
+                        stand_in::prompt(
+                            "p0",
+                            "2026-01-01T00:00:00.000Z",
+                            Some("Mathieu"),
+                            "Work on ENG-1",
+                            false,
+                        ),
+                    ] },
+                    "answers": { "nodes": [] },
+                }
+            }))
+        })
+    });
+    let mut cli = invoked(&[(SESSION_FLAG, SESSION_ID)]);
+    cli.args.print = Some("Diagnose the Linear issue ENG-1".to_owned());
+    cli.args.model = Some("gcp.gemini/gemini-4-neon".to_owned());
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(&format!(
+        "[linear]\napi_url = \"{}\"\n{PLAN}",
+        linear.url
+    )))
+    .insert_resource(Secrets::from_iter([(TOKEN_SECRET, "lin_api_key")]))
+    .insert_resource(cli)
+    .insert_resource(TokioRuntime(runtime.handle().clone()))
+    .init_resource::<Delivered>()
+    .add_message::<EffectRecorded>()
+    .add_plugins(LinearPlugin)
+    .add_observer(|deliver: On<Deliver>, mut delivered: ResMut<Delivered>| {
+        delivered.0.push((deliver.entity, deliver.message.clone()));
+    });
+    if let Some(mut linear_res) = app.world_mut().get_resource_mut::<Linear>()
+        && let Some((config, ..)) = &mut linear_res.pending
+    {
+        config.spacing = Duration::from_millis(5);
+    }
+    app.finish();
+    let main = spawn_root(
+        app.world_mut(),
+        (
+            AgentId("main".to_owned()),
+            ModelChoice("gcp.gemini/gemini-4-neon".to_owned()),
+        ),
+    )
+    .id();
+    wait_until_started(&mut app);
+
+    // Wait for initial thought + pending plan before recording tool call & model switch.
+    for _ in 0..1000 {
+        if linear.requests().len() >= 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    recorded(
+        &mut app,
+        vec![call(
+            1,
+            "main",
+            "read",
+            json!({ "path": "/repo/skills/triage/SKILL.md" }),
+            "# Triage",
+            None,
+        )],
+    );
+    for _ in 0..1000 {
+        if linear.requests().len() >= 5 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.world_mut()
+        .entity_mut(main)
+        .insert(ModelChoice("anthropic/claude-opus-5-5".to_owned()));
+    app.update();
+    call_outcome(
+        &mut app,
+        main,
+        OutcomeArgs {
+            status: OutcomeKind::Done,
+            summary: "Diagnosed.".to_owned(),
+            options: Vec::new(),
+        },
+    );
+    // Changing the model while `reported` is true waits for the next turn before announcing.
+    app.world_mut()
+        .entity_mut(main)
+        .insert(ModelChoice("openai/gpt-5.4".to_owned()));
+    app.update();
+    assert_eq!(
+        app.world()
+            .get_resource::<Linear>()
+            .and_then(|l| l.announced_model.as_deref()),
+        Some("anthropic/claude-opus-5-5")
+    );
+    let turn = app.world_mut().spawn(TurnOf(main)).id();
+    app.update();
+    assert_eq!(
+        app.world()
+            .get_resource::<Linear>()
+            .and_then(|l| l.announced_model.as_deref()),
+        Some("openai/gpt-5.4")
+    );
+    app.world_mut().entity_mut(turn).despawn();
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+
+    assert!(
+        app.world()
+            .get_resource::<Delivered>()
+            .is_some_and(|delivered| delivered.0.is_empty())
+    );
+    let sent = variables(&linear, 1);
+    assert!(
+        !sent.iter().any(|item| {
+            item.pointer("/content/body")
+                .and_then(Value::as_str)
+                .is_some_and(|body| body.starts_with("Got your message:"))
+        }),
+        "{sent:#?}"
+    );
+    assert!(
+        sent.contains(&json!({
+            "id": SESSION_ID,
+            "content": { "type": "thought", "body": "Working on it (gcp.gemini/gemini-4-neon)." },
+        })),
+        "{sent:#?}"
+    );
+    assert!(
+        sent.contains(&json!({
+            "id": SESSION_ID,
+            "content": { "type": "thought", "body": "Using model anthropic/claude-opus-5-5." },
+        })),
+        "{sent:#?}"
+    );
+    let plans: Vec<Value> = sent
+        .into_iter()
+        .filter_map(|item| item.get("plan").cloned())
+        .collect();
+    assert_eq!(
+        plans,
+        vec![
+            plan(&[("Triage", "pending"), ("Ship", "pending")]),
+            plan(&[("Triage", "inProgress"), ("Ship", "pending")]),
+            plan(&[("Triage", "completed"), ("Ship", "completed")]),
+        ],
+        "{plans:#?}"
+    );
 }
