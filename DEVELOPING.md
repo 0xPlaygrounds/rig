@@ -186,9 +186,6 @@ compiling anything; a missing tool is a failed run.
   generation of entries beside the old one, and GitHub evicts the least
   recently accessed entries, the old generation's, once the total passes
   10 GB.
-- CI builds dependencies at opt-level 1 (`CARGO_CI_DEPS_OPT_LEVEL` in
-  `rust-setup`, which also puts it in every rust-cache key): tests run faster,
-  and a cold dependency build after a lockfile or toolchain change is slower.
 
 Each package links its integration tests into one binary, `integration`, with
 one module per suite (see [tests/README.md](tests/README.md)). Every
