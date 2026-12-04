@@ -12,7 +12,7 @@ async fn a_created_session_streams_clock_stamped_frames_until_closed() -> Result
         .expect(json!({"method": "POST", "path": "/v1/live/sessions", "body": {"transport": {"type": "sip"}}}))
         .respond(200, json!({"session": {"id": "sess_1"}, "transport": {"type": "sip"}}))
         .expect(json!({"upgrade": "websocket", "path": "/v1/live/sessions"}))
-        .expect(json!({"type": "session.start", "session": {"model": "gpt-live-1"}}))
+        .expect(json!({"type": "session.start", "session": {"model": "model_a"}}))
         .send([json!({"type": "session.started", "session": {"id": "sess_1"}})])
         .audio(Audio::silence(2))
         .expect(json!({"type": "session.close"}))
@@ -24,7 +24,7 @@ async fn a_created_session_streams_clock_stamped_frames_until_closed() -> Result
     let created: serde_json::Value = within(
         reqwest::Client::new()
             .post(format!("{}/v1/live/sessions", fake.http_url()))
-            .json(&json!({"transport": {"type": "sip", "destination": "sip:pizza@example.com"}}))
+            .json(&json!({"transport": {"type": "sip", "destination": "sip:a@example.invalid"}}))
             .send(),
     )
     .await??
@@ -38,7 +38,7 @@ async fn a_created_session_streams_clock_stamped_frames_until_closed() -> Result
     let mut ws = connect(&format!("{}/v1/live/sessions", fake.ws_url())).await?;
     send(
         &mut ws,
-        json!({"type": "session.start", "session": {"model": "gpt-live-1"}}),
+        json!({"type": "session.start", "session": {"model": "model_a"}}),
     )
     .await?;
     let (started, _) = next(&mut ws).await?;
@@ -47,6 +47,7 @@ async fn a_created_session_streams_clock_stamped_frames_until_closed() -> Result
         "GPT Live events are not stamped",
     )?;
     let (first, _) = next(&mut ws).await?;
+    within(fake.settled(3)).await?;
     clock.advance(Duration::from_millis(100));
     let (second, _) = next(&mut ws).await?;
     for (frame, start) in [(&first, 0), (&second, 100)] {
@@ -81,7 +82,7 @@ async fn a_created_session_streams_clock_stamped_frames_until_closed() -> Result
         frames
             .first()
             .map(|f| at(&f.value, "/body/transport/destination"))
-            == Some(json!("sip:pizza@example.com")),
+            == Some(json!("sip:a@example.invalid")),
         "the request body is recorded",
     )
 }

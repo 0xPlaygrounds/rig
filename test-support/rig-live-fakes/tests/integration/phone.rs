@@ -13,20 +13,24 @@ use tokio_tungstenite::tungstenite::Message;
 async fn the_gateway_streams_mulaw_and_records_the_application_replies() -> Result {
     let app = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("ws://{}/media", app.local_addr()?);
-    let start = json!({"streamSid": "MZ1", "callSid": "CA1", "tracks": ["inbound"],
+    let start = json!({"accountSid": "AC1", "streamSid": "MZ1", "callSid": "CA1",
+        "tracks": ["inbound"], "customParameters": {},
         "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}});
+    // Two audio steps make one stream: chunks and timestamps run on across them.
     let script = Script::new()
         .dial(&url)
         .send([
             json!({"event": "connected", "protocol": "Call", "version": "1.0.0"}),
             json!({"event": "start", "streamSid": "MZ1", "start": start}),
         ])
-        .audio(Audio::speech(3).fields(json!({"streamSid": "MZ1"})))
+        .audio(Audio::speech(2))
+        .audio(Audio::silence(1))
         .expect(json!({"event": "media", "streamSid": "MZ1"}))
         .expect(json!({"event": "mark", "mark": {"name": "reply-1"}}))
         .send([json!({"event": "mark", "streamSid": "MZ1", "mark": {"name": "reply-1"}})])
         .expect(json!({"event": "clear"}))
-        .send([json!({"event": "stop", "streamSid": "MZ1", "stop": {"callSid": "CA1"}})]);
+        .send([json!({"event": "stop", "streamSid": "MZ1",
+            "stop": {"accountSid": "AC1", "callSid": "CA1"}})]);
     let clock = Clock::new();
     let fake = Fake::start(Protocol::PhoneMedia, script, &clock).await?;
 
@@ -35,6 +39,7 @@ async fn the_gateway_streams_mulaw_and_records_the_application_replies() -> Resu
     let mut received = Vec::new();
     while received.len() < 5 {
         if received.len() == 3 || received.len() == 4 {
+            within(fake.settled(0)).await?;
             clock.advance(Duration::from_millis(20));
         }
         if let Message::Text(text) = within(ws.next()).await?.ok_or("ended")?? {
@@ -43,17 +48,18 @@ async fn the_gateway_streams_mulaw_and_records_the_application_replies() -> Resu
     }
     let numbers: Vec<Value> = received.iter().map(|m| at(m, "/sequenceNumber")).collect();
     ensure(
-        numbers == ["1", "2", "3", "4", "5"],
+        numbers == [Value::Null, json!("1"), json!("2"), json!("3"), json!("4")],
         format!("sequence numbers {numbers:?}"),
     )?;
     for (index, media) in received.iter().skip(2).enumerate() {
-        let stamp = (index * 20).to_string();
+        let (chunk, stamp) = ((index + 1).to_string(), (index * 20).to_string());
         ensure(
-            at(media, "/media/timestamp") == stamp.as_str()
+            at(media, "/media/chunk") == chunk.as_str()
+                && at(media, "/media/timestamp") == stamp.as_str()
                 && at(media, "/streamSid") == "MZ1"
                 // 20 ms of 8 kHz mu-law is 160 bytes, 216 base64 characters.
                 && at(media, "/media/payload").as_str().map(str::len) == Some(216),
-            format!("media at {stamp} ms: {media}"),
+            format!("media {chunk} at {stamp} ms: {media}"),
         )?;
     }
 

@@ -4,11 +4,18 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+/// The largest audio frame a step may stream, in bytes.
+const MAX_AUDIO_FRAME: u64 = 1 << 20;
+
 /// What a fake does, in order, and which client frames it lets pass unmatched.
 ///
 /// Every client frame is recorded. A frame that matches an [`ignore`](Script::ignore)
-/// pattern is never offered to an [`Step::Expect`] or an [`Audio::until`] pattern;
-/// every other frame must match the next `Expect` step or the script fails.
+/// pattern is never offered to an [`expect`](Script::expect) or an [`Audio::until`]
+/// pattern; every other frame must match the next `expect` step, or the script fails.
+/// A frame taken in while the script waits or streams and still unmatched when the
+/// script ends fails it too. Patterns match as a subset: every key of a pattern object
+/// must be present and match recursively, arrays match element by element at equal
+/// length, and anything else must be equal.
 #[derive(Clone, Debug, Default)]
 pub struct Script {
     pub(crate) steps: Vec<Step>,
@@ -17,49 +24,31 @@ pub struct Script {
 
 /// One step of a [`Script`].
 #[derive(Clone, Debug)]
-pub enum Step {
-    /// Takes the next client frame and fails the script unless the pattern [`matches()`] it.
-    /// The frame's connection becomes the one later steps send on.
+pub(crate) enum Step {
     Expect(Value),
-    /// Sends one server event on the current connection. On a WebSocket the protocol
-    /// stamps and frames it; on an HTTP request it is one server-sent event.
     Send(Value),
-    /// Answers the current HTTP request with a status and a body: a JSON string is
-    /// sent as `text/plain`, anything else as `application/json`.
     Respond { status: u16, body: Value },
-    /// Streams audio frames on the current connection, timed by the virtual clock.
     Audio(Audio),
-    /// Waits until the virtual clock has moved on by the duration.
     Wait(Duration),
-    /// Closes the current connection. On a WebSocket it sends a close frame with the
-    /// code and reason. On an HTTP response code 1000 ends the body cleanly and any
-    /// other code drops the connection mid-body.
     Close { code: u16, reason: String },
-    /// Opens a WebSocket to the URL as the client side, the way a phone gateway dials
-    /// an application's media endpoint, and makes it the current connection.
     Dial(String),
 }
 
-/// An [`Step::Audio`] step: `frames` frames of `frame_ms` each.
+/// An [`audio`](Script::audio) step: `frames` frames of the protocol's frame length.
 ///
-/// Frame `k` carries the virtual time `start + k * frame_ms`, where `start` is the
-/// clock when the step began. A paced step sends frame `k` once the clock reaches that
-/// time; a burst sends them all at once, as a model that generates faster than real
-/// time does. `fields` is merged into every frame's event (ids a client correlates on).
+/// A connection's audio is one stream: its frames are numbered and timestamped from
+/// the connection's opening, and a step continues where the previous one ended. A
+/// paced step sends each frame once the clock reaches the frame's start; a burst sends
+/// them all at once, as a model that generates faster than real time does.
 #[derive(Clone, Debug)]
 pub struct Audio {
-    pub frames: u32,
-    /// The protocol's default when `None`.
-    pub frame_ms: Option<u32>,
-    /// The protocol's default when `None`.
-    pub encoding: Option<Encoding>,
-    /// Non-silent samples when true, the encoding's digital silence when false.
-    pub speech: bool,
-    pub paced: bool,
-    pub fields: Value,
-    /// Stops before the next frame once a client frame matching this pattern has
-    /// arrived. The frame stays queued for the next `Expect`.
-    pub until: Option<Value>,
+    pub(crate) frames: u32,
+    pub(crate) frame_ms: Option<u32>,
+    pub(crate) encoding: Option<Encoding>,
+    pub(crate) speech: bool,
+    pub(crate) paced: bool,
+    pub(crate) fields: Value,
+    pub(crate) until: Option<Value>,
 }
 
 /// The sample encoding of streamed audio.
@@ -85,40 +74,44 @@ impl Script {
         self
     }
 
-    /// Appends a step.
-    pub fn step(mut self, step: Step) -> Self {
+    fn step(mut self, step: Step) -> Self {
         self.steps.push(step);
         self
     }
 
-    /// Appends [`Step::Expect`].
+    /// Takes the next client frame and fails the script unless `pattern` matches it.
+    /// The frame's connection becomes the one later steps send on.
     pub fn expect(self, pattern: Value) -> Self {
         self.step(Step::Expect(pattern))
     }
 
-    /// Appends one [`Step::Send`] per event.
+    /// Sends each event on the current connection. On a WebSocket the protocol stamps
+    /// and frames it; on an HTTP request it is one server-sent event.
     pub fn send(self, events: impl IntoIterator<Item = Value>) -> Self {
         events
             .into_iter()
             .fold(self, |script, event| script.step(Step::Send(event)))
     }
 
-    /// Appends [`Step::Respond`].
+    /// Answers the current HTTP request with a status and a body: a JSON string is
+    /// sent as `text/plain`, anything else as `application/json`.
     pub fn respond(self, status: u16, body: Value) -> Self {
         self.step(Step::Respond { status, body })
     }
 
-    /// Appends [`Step::Audio`].
+    /// Streams audio frames on the current connection, timed by the virtual clock.
     pub fn audio(self, audio: Audio) -> Self {
         self.step(Step::Audio(audio))
     }
 
-    /// Appends [`Step::Wait`].
+    /// Waits until the virtual clock has moved on by `duration` from when the step began.
     pub fn wait(self, duration: Duration) -> Self {
         self.step(Step::Wait(duration))
     }
 
-    /// Appends [`Step::Close`].
+    /// Closes the current connection. On a WebSocket it sends a close frame with the
+    /// code and reason. On an HTTP response code 1000 ends the body cleanly and any
+    /// other code drops the connection mid-body.
     pub fn close(self, code: u16, reason: &str) -> Self {
         self.step(Step::Close {
             code,
@@ -126,7 +119,8 @@ impl Script {
         })
     }
 
-    /// Appends [`Step::Dial`].
+    /// Opens a WebSocket to `url` as the client side, the way a phone gateway dials an
+    /// application's media endpoint, and makes it the current connection.
     pub fn dial(self, url: &str) -> Self {
         self.step(Step::Dial(url.to_owned()))
     }
@@ -158,13 +152,14 @@ impl Audio {
         }
     }
 
-    /// Merges `fields` into every frame's event.
+    /// Merges `fields` into every frame's event, over the protocol's defaults.
     pub fn fields(mut self, fields: Value) -> Self {
         self.fields = fields;
         self
     }
 
-    /// Stops early once a client frame matches `pattern`.
+    /// Stops before the next frame once a client frame matches `pattern`. The frame
+    /// stays queued for the next `expect`.
     pub fn until(mut self, pattern: Value) -> Self {
         self.until = Some(pattern);
         self
@@ -176,13 +171,13 @@ impl Audio {
         self
     }
 
-    /// Sets the frame length.
+    /// Sets the frame length instead of the protocol's.
     pub fn frame_ms(mut self, frame_ms: u32) -> Self {
         self.frame_ms = Some(frame_ms);
         self
     }
 
-    /// Sets the sample encoding.
+    /// Sets the sample encoding instead of the protocol's.
     pub fn encoding(mut self, encoding: Encoding) -> Self {
         self.encoding = Some(encoding);
         self
@@ -190,31 +185,40 @@ impl Audio {
 }
 
 impl Encoding {
-    /// Bytes of `ms` milliseconds of audio.
-    pub(crate) fn bytes(self, ms: u32) -> usize {
-        let per_second = match self {
-            Self::Pcm16 { rate } => u64::from(rate) * 2,
-            Self::Mulaw | Self::Alaw => 8_000,
+    /// Bytes of `ms` milliseconds of audio in whole samples, or `None` above the
+    /// per-frame limit.
+    pub(crate) fn bytes(self, ms: u32) -> Option<usize> {
+        let (rate, width) = match self {
+            Self::Pcm16 { rate } => (u64::from(rate), 2),
+            Self::Mulaw | Self::Alaw => (8_000, 1),
         };
-        usize::try_from(per_second * u64::from(ms) / 1000).unwrap_or(0)
+        let bytes = rate.checked_mul(u64::from(ms))? / 1000 * width;
+        (bytes <= MAX_AUDIO_FRAME)
+            .then(|| usize::try_from(bytes).ok())
+            .flatten()
     }
 
-    /// `len` bytes of silence or of a constant non-silent signal.
+    /// `len` bytes of silence, or of a square wave around zero.
     pub(crate) fn fill(self, len: usize, speech: bool) -> Vec<u8> {
-        match (self, speech) {
-            (Self::Pcm16 { .. }, false) => vec![0; len],
-            (Self::Pcm16 { .. }, true) => [0x00, 0x10].repeat(len / 2),
-            (Self::Mulaw, false) => vec![0xFF; len],
-            (Self::Alaw, false) => vec![0xD5; len],
-            (Self::Mulaw | Self::Alaw, true) => vec![0x20; len],
-        }
+        let (silence, high, low): (&[u8], &[u8], &[u8]) = match self {
+            Self::Pcm16 { .. } => (&[0, 0], &[0x00, 0x10], &[0x00, 0xF0]),
+            Self::Mulaw => (&[0xFF], &[0x20], &[0xA0]),
+            Self::Alaw => (&[0xD5], &[0x20], &[0xA0]),
+        };
+        let samples = len / silence.len();
+        (0..samples)
+            .flat_map(|index| match (speech, index % 2) {
+                (false, _) => silence,
+                (true, 0) => high,
+                (true, _) => low,
+            })
+            .copied()
+            .collect()
     }
 }
 
-/// Whether `value` contains `pattern`: every key of a pattern object is present in the
-/// value and matches recursively, arrays match element by element at equal length, and
-/// anything else must be equal.
-pub fn matches(pattern: &Value, value: &Value) -> bool {
+/// Whether `value` contains `pattern`, as [`Script`] describes.
+pub(crate) fn matches(pattern: &Value, value: &Value) -> bool {
     match (pattern, value) {
         (Value::Object(want), Value::Object(have)) => want
             .iter()

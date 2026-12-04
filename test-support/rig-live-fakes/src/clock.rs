@@ -23,8 +23,9 @@ impl Clock {
     }
 
     /// Moves the clock on and wakes every step waiting for a time it has now reached.
+    /// Call [`Fake::settled`](crate::Fake::settled) first to know which step that is.
     pub fn advance(&self, by: Duration) {
-        self.0.send_modify(|now| *now += by);
+        self.0.send_modify(|now| *now = now.saturating_add(by));
     }
 
     /// Resolves once the clock reaches `at`.

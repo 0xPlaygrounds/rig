@@ -1,12 +1,14 @@
-//! The one engine every protocol runs a script on.
+//! The one engine every protocol runs a script on. It is the only consumer of client
+//! frames: it records each one as it takes it in, so the log is in match order.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
@@ -17,21 +19,25 @@ use crate::script::{Audio, Script, Step, matches, merge};
 
 /// Client frames a fake records before it stops recording and fails the script.
 const MAX_FRAMES: usize = 1 << 16;
-/// Client frames that may wait for an `Expect` step while the script sends or waits.
+/// Client payload bytes a fake records before it stops recording and fails the script.
+const MAX_BYTES: usize = 256 << 20;
+/// Client frames that may wait for an `expect` step while the script sends or waits.
 const MAX_PENDING: usize = 4096;
 
 /// One thing a client did, as JSON, with the connection and the virtual time.
 ///
-/// A WebSocket opening is `{"method", "path", "query", "headers", "upgrade": "websocket"}`,
-/// an HTTP request is the same with `"body"` (JSON when it parses, else a string) instead
-/// of `"upgrade"`, a message is its JSON, and a socket ending is `{"close": {"code",
-/// "reason"}}`, or `{"close": null}` when it ended without a close frame. Header names
-/// are lowercase; query values are not percent-decoded.
+/// A WebSocket opening is `{"method", "path", "query", "headers", "upgrade":
+/// "websocket"}`, or `"upgrade": {"rejected": reason}` when the handshake is invalid.
+/// An HTTP request is the same with `"body"` instead of `"upgrade"`: its JSON when it
+/// parses, else its text, else `{"binary": base64}`. A message is its JSON, and a
+/// socket ending is `{"close": {"code", "reason"}}`, or `{"close": null}` when it ended
+/// without a close frame. Header names are lowercase; query values are not
+/// percent-decoded; a repeated header or query key has an array of its values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     /// The connection, numbered from 0 in the order the fake saw them.
     pub conn: usize,
-    /// The virtual time the frame arrived.
+    /// The virtual time the engine took the frame in.
     pub at: Duration,
     pub value: Value,
 }
@@ -45,20 +51,26 @@ pub enum ScriptError {
         expected: Value,
         actual: Value,
     },
+    #[error("step {step}: the script ended with the client frame {actual} unmatched")]
+    Unmatched { step: usize, actual: Value },
     #[error("step {step}: no client frame has been matched yet, so there is no connection")]
     NoConnection { step: usize },
     #[error("step {step}: connection {conn} is closed")]
     Closed { step: usize, conn: usize },
     #[error("step {step}: connection {conn} is not an HTTP request")]
     NotHttp { step: usize, conn: usize },
+    #[error("step {step}: an audio frame is larger than 1 MiB")]
+    Audio { step: usize },
     #[error("step {step}: dialing {url} failed: {reason}")]
     Dial {
         step: usize,
         url: String,
         reason: String,
     },
-    #[error("more than {0} client frames are recorded or waiting")]
+    #[error("more than {0} client frames or bytes are recorded or waiting")]
     Overflow(usize),
+    #[error("the engine stopped before the script ended")]
+    Stopped,
 }
 
 pub(crate) type Outcome = Option<Result<(), ScriptError>>;
@@ -66,13 +78,19 @@ pub(crate) type Outcome = Option<Result<(), ScriptError>>;
 /// What connections hand the engine.
 pub(crate) enum Inbound {
     /// A connection the engine can send on, always before that connection's frames.
-    Open(usize, Out),
-    Frame(Frame),
+    Open(usize, Tx),
+    /// A client frame of `size` payload bytes; `end` marks a socket's last one.
+    Frame {
+        conn: usize,
+        value: Value,
+        size: usize,
+        end: bool,
+    },
 }
 
 /// The sending half of a connection.
-pub(crate) enum Out {
-    Ws(mpsc::Sender<Message>, u64),
+pub(crate) enum Tx {
+    Ws(mpsc::Sender<Message>),
     Http(mpsc::Sender<HttpPart>),
 }
 
@@ -83,14 +101,61 @@ pub(crate) enum HttpPart {
     Abort,
 }
 
+/// A connection the engine sends on, with its stream state.
+struct Out {
+    tx: Tx,
+    /// The virtual time it opened, where its audio stream starts.
+    origin: Duration,
+    /// Stamped server events sent.
+    events: u64,
+    /// Audio frames sent.
+    chunks: u64,
+    /// Where its audio stream has got to, from `origin`.
+    audio_end: Duration,
+    /// Ids that sent events give later audio events.
+    context: Map<String, Value>,
+}
+
+impl Out {
+    fn new(tx: Tx, origin: Duration) -> Self {
+        Self {
+            tx,
+            origin,
+            events: 0,
+            chunks: 0,
+            audio_end: Duration::ZERO,
+            context: Map::new(),
+        }
+    }
+}
+
+/// What a test can wait on: whether the engine is idle until a client frame or the
+/// clock moves it on.
+#[derive(Default)]
+struct Status {
+    /// Inbound items handed over and not yet taken in.
+    queued: usize,
+    /// Client frames taken in.
+    taken: usize,
+    /// While the engine waits: the virtual time it waits for, if any.
+    waiting: Option<Option<Duration>>,
+}
+
+#[derive(Default)]
+struct Recording {
+    frames: Vec<Frame>,
+    bytes: usize,
+}
+
 /// What the engine and the connections share.
 pub(crate) struct Shared {
     pub(crate) clock: Clock,
     pub(crate) protocol: Protocol,
-    frames: Mutex<Vec<Frame>>,
+    recording: Mutex<Recording>,
     overflowed: AtomicBool,
     inbound: mpsc::Sender<Inbound>,
     conns: AtomicUsize,
+    status: watch::Sender<Status>,
 }
 
 impl Shared {
@@ -98,10 +163,11 @@ impl Shared {
         Self {
             clock,
             protocol,
-            frames: Mutex::default(),
+            recording: Mutex::default(),
             overflowed: AtomicBool::new(false),
             inbound,
             conns: AtomicUsize::new(0),
+            status: watch::Sender::new(Status::default()),
         }
     }
 
@@ -109,38 +175,73 @@ impl Shared {
         self.conns.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(crate) async fn open(&self, conn: usize, out: Out) {
-        // The engine outlives every connection, so a failed send only happens on drop.
-        let _ = self.inbound.send(Inbound::Open(conn, out)).await;
+    pub(crate) async fn open(&self, conn: usize, tx: Tx) {
+        self.hand(Inbound::Open(conn, tx)).await;
     }
 
-    /// Records a client frame and hands it to the engine.
-    pub(crate) async fn push(&self, conn: usize, value: Value) {
-        let frame = Frame {
+    /// Hands a client frame to the engine, which records it.
+    pub(crate) async fn push(&self, conn: usize, value: Value, size: usize, end: bool) {
+        self.hand(Inbound::Frame {
             conn,
-            at: self.clock.now(),
             value,
-        };
-        {
-            let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
-            if frames.len() < MAX_FRAMES {
-                frames.push(frame.clone());
-            } else {
-                self.overflowed.store(true, Ordering::Relaxed);
-            }
+            size,
+            end,
+        })
+        .await;
+    }
+
+    async fn hand(&self, inbound: Inbound) {
+        self.status.send_modify(|status| status.queued += 1);
+        // The engine outlives every connection, so a failed send only happens on drop.
+        if self.inbound.send(inbound).await.is_err() {
+            self.status
+                .send_modify(|status| status.queued = status.queued.saturating_sub(1));
         }
-        let _ = self.inbound.send(Inbound::Frame(frame)).await;
+    }
+
+    fn record(&self, frame: Frame, size: usize) {
+        let mut recording = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = recording.bytes.saturating_add(size);
+        if recording.frames.len() < MAX_FRAMES && bytes <= MAX_BYTES {
+            recording.frames.push(frame);
+            recording.bytes = bytes;
+        } else {
+            self.overflowed.store(true, Ordering::Relaxed);
+        }
+        drop(recording);
+        self.status
+            .send_modify(|status| status.taken = status.taken.saturating_add(1));
     }
 
     pub(crate) fn frames(&self) -> Vec<Frame> {
-        self.frames
+        self.recording
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .frames
             .clone()
     }
 
     pub(crate) fn overflowed(&self) -> bool {
         self.overflowed.load(Ordering::Relaxed)
+    }
+
+    /// Resolves once the engine has taken in `frames` client frames, has nothing
+    /// handed to it left, and waits for a client frame or a time the clock has not
+    /// reached.
+    pub(crate) async fn settled(&self, frames: usize) {
+        let mut status = self.status.subscribe();
+        // `self` holds the sender, so the wait cannot fail.
+        let _ = status
+            .wait_for(|status| {
+                status.queued == 0
+                    && status.taken >= frames
+                    && match status.waiting {
+                        Some(None) => true,
+                        Some(Some(at)) => self.clock.now() < at,
+                        None => false,
+                    }
+            })
+            .await;
     }
 }
 
@@ -151,6 +252,8 @@ pub(crate) struct Engine {
     conns: HashMap<usize, Out>,
     pending: VecDeque<Frame>,
     current: Option<usize>,
+    /// Dialed sockets, aborted with the engine.
+    sockets: JoinSet<()>,
 }
 
 impl Engine {
@@ -166,10 +269,11 @@ impl Engine {
             conns: HashMap::new(),
             pending: VecDeque::new(),
             current: None,
+            sockets: JoinSet::new(),
         }
     }
 
-    /// Plays the script, publishes the outcome, then keeps taking frames so clients
+    /// Plays the script, publishes the outcome, then keeps taking frames in so clients
     /// are never blocked and sockets opened later stay open.
     pub(crate) async fn run(mut self, done: watch::Sender<Outcome>) {
         let steps = std::mem::take(&mut self.script.steps);
@@ -180,13 +284,47 @@ impl Engine {
                 break;
             }
         }
+        if outcome.is_ok() {
+            outcome = self.leftover(steps.len());
+        }
+        let failed = outcome.is_err();
         done.send_replace(Some(outcome));
-        // HTTP bodies end with the script; sockets stay open until the fake drops.
-        self.conns.retain(|_, out| matches!(out, Out::Ws(..)));
-        while let Some(inbound) = self.inbound.recv().await {
-            if let Inbound::Open(conn, out @ Out::Ws(..)) = inbound {
-                self.conns.insert(conn, out);
+        loop {
+            // HTTP bodies end with the script; sockets stay open until the fake drops,
+            // unless the script failed.
+            if failed {
+                self.conns.clear();
+            } else {
+                self.conns.retain(|_, out| matches!(out.tx, Tx::Ws(_)));
             }
+            while self.sockets.try_join_next().is_some() {}
+            if let Some(inbound) = self.take(None).await {
+                self.intake(inbound);
+            }
+        }
+    }
+
+    /// Fails on a client frame the script took in but never matched, or one already
+    /// handed over when the script ended. A socket's ending handed over then is the
+    /// client's answer to the last steps, not a frame the script missed.
+    fn leftover(&mut self, step: usize) -> Result<(), ScriptError> {
+        while let Ok(inbound) = self.inbound.try_recv() {
+            self.shared
+                .status
+                .send_modify(|status| status.queued = status.queued.saturating_sub(1));
+            let end = matches!(inbound, Inbound::Frame { end: true, .. });
+            if let Some(frame) = self.intake(inbound)
+                && !end
+            {
+                self.pending.push_back(frame);
+            }
+        }
+        match self.pending.pop_front() {
+            Some(frame) => Err(ScriptError::Unmatched {
+                step,
+                actual: frame.value,
+            }),
+            None => Ok(()),
         }
     }
 
@@ -195,7 +333,10 @@ impl Engine {
             Step::Expect(pattern) => {
                 // The client reads an HTTP body to its end before it sends again.
                 if let Some(conn) = self.current
-                    && matches!(self.conns.get(&conn), Some(Out::Http(_)))
+                    && self
+                        .conns
+                        .get(&conn)
+                        .is_some_and(|out| matches!(out.tx, Tx::Http(_)))
                 {
                     self.conns.remove(&conn);
                 }
@@ -219,26 +360,62 @@ impl Engine {
             }
             Step::Audio(audio) => self.audio(step, audio).await,
             Step::Wait(duration) => {
-                let at = self.shared.clock.now() + *duration;
+                let at = self.shared.clock.now().saturating_add(*duration);
                 self.wait_until(at, None).await.map(|_| ())
             }
             Step::Close { code, reason } => self.close(step, *code, reason).await,
             Step::Dial(url) => {
-                let (ws, _) = tokio_tungstenite::connect_async(url.as_str())
-                    .await
-                    .map_err(|e| ScriptError::Dial {
-                        step,
-                        url: url.clone(),
-                        reason: e.to_string(),
-                    })?;
+                let (ws, _) = tokio_tungstenite::connect_async_with_config(
+                    url.as_str(),
+                    Some(net::config()),
+                    false,
+                )
+                .await
+                .map_err(|e| ScriptError::Dial {
+                    step,
+                    url: url.clone(),
+                    reason: e.to_string(),
+                })?;
                 let conn = self.shared.conn();
                 let (tx, rx) = mpsc::channel(256);
-                self.conns.insert(conn, Out::Ws(tx, 0));
-                tokio::spawn(net::run_socket(ws, conn, self.shared.clone(), rx));
+                let origin = self.shared.clock.now();
+                self.conns.insert(conn, Out::new(Tx::Ws(tx), origin));
+                while self.sockets.try_join_next().is_some() {}
+                self.sockets
+                    .spawn(net::run_socket(ws, conn, self.shared.clone(), rx));
                 self.current = Some(conn);
                 Ok(())
             }
         }
+    }
+
+    /// Waits for the next inbound item, or `None` once the clock reaches `deadline`.
+    async fn take(&mut self, deadline: Option<Duration>) -> Option<Inbound> {
+        let clock = self.shared.clock.clone();
+        self.shared
+            .status
+            .send_modify(|status| status.waiting = Some(deadline));
+        let inbound = tokio::select! {
+            biased;
+            inbound = self.inbound.recv() => match inbound {
+                Some(inbound) => Some(inbound),
+                // `Shared` keeps a sender alive as long as the engine runs.
+                None => std::future::pending().await,
+            },
+            () = async {
+                match deadline {
+                    Some(at) => clock.reach(at).await,
+                    None => std::future::pending().await,
+                }
+            } => None,
+        };
+        self.shared.status.send_modify(|status| {
+            status.waiting = None;
+            if inbound.is_some() {
+                status.queued = status.queued.saturating_sub(1);
+            }
+        });
+        inbound
     }
 
     /// The next client frame that no ignore pattern matches.
@@ -247,23 +424,39 @@ impl Engine {
             return frame;
         }
         loop {
-            // `Shared` keeps a sender alive as long as the engine runs.
-            let Some(inbound) = self.inbound.recv().await else {
-                return std::future::pending().await;
-            };
-            if let Some(frame) = self.intake(inbound) {
+            if let Some(inbound) = self.take(None).await
+                && let Some(frame) = self.intake(inbound)
+            {
                 return frame;
             }
         }
     }
 
+    /// Takes an inbound item in: records a frame and returns it unless it is ignored.
     fn intake(&mut self, inbound: Inbound) -> Option<Frame> {
+        let now = self.shared.clock.now();
         match inbound {
-            Inbound::Open(conn, out) => {
-                self.conns.insert(conn, out);
+            Inbound::Open(conn, tx) => {
+                self.conns.insert(conn, Out::new(tx, now));
                 None
             }
-            Inbound::Frame(frame) => (!self.script.ignores(&frame.value)).then_some(frame),
+            Inbound::Frame {
+                conn,
+                value,
+                size,
+                end,
+            } => {
+                if end {
+                    self.conns.remove(&conn);
+                }
+                let frame = Frame {
+                    conn,
+                    at: now,
+                    value,
+                };
+                self.shared.record(frame.clone(), size);
+                (!self.script.ignores(&frame.value)).then_some(frame)
+            }
         }
     }
 
@@ -274,46 +467,63 @@ impl Engine {
         at: Duration,
         until: Option<&Value>,
     ) -> Result<bool, ScriptError> {
-        let clock = self.shared.clock.clone();
         loop {
             if let Some(pattern) = until
                 && self.pending.iter().any(|f| matches(pattern, &f.value))
             {
                 return Ok(true);
             }
-            tokio::select! {
-                biased;
-                inbound = self.inbound.recv() => {
-                    let Some(inbound) = inbound else {
-                        return std::future::pending().await;
-                    };
-                    if let Some(frame) = self.intake(inbound) {
-                        if self.pending.len() >= MAX_PENDING {
-                            return Err(ScriptError::Overflow(MAX_PENDING));
-                        }
-                        self.pending.push_back(frame);
-                    }
+            let Some(inbound) = self.take(Some(at)).await else {
+                return Ok(false);
+            };
+            if let Some(frame) = self.intake(inbound) {
+                if self.pending.len() >= MAX_PENDING {
+                    return Err(ScriptError::Overflow(MAX_PENDING));
                 }
-                () = clock.reach(at) => return Ok(false),
+                self.pending.push_back(frame);
             }
         }
     }
 
+    /// Streams frames that continue the connection's audio stream where it ended, or
+    /// from now when the clock has passed that.
     async fn audio(&mut self, step: usize, audio: &Audio) -> Result<(), ScriptError> {
+        let conn = self.current.ok_or(ScriptError::NoConnection { step })?;
         let protocol = self.shared.protocol;
         let encoding = audio.encoding.unwrap_or(protocol.encoding());
         let frame_ms = audio.frame_ms.unwrap_or(protocol.frame_ms());
-        let samples = encoding.fill(encoding.bytes(frame_ms), audio.speech);
-        let start = self.shared.clock.now();
+        let bytes = encoding
+            .bytes(frame_ms)
+            .ok_or(ScriptError::Audio { step })?;
+        let samples = encoding.fill(bytes, audio.speech);
+        let length = Duration::from_millis(u64::from(frame_ms));
+        let closed = ScriptError::Closed { step, conn };
+        let (origin, first) = {
+            let out = self.conns.get(&conn).ok_or(closed.clone())?;
+            let now = self.shared.clock.now().saturating_sub(out.origin);
+            (out.origin, out.audio_end.max(now))
+        };
         for index in 0..audio.frames {
-            let offset = Duration::from_millis(u64::from(index) * u64::from(frame_ms));
-            let at = if audio.paced { start + offset } else { start };
+            let start = first.saturating_add(length.saturating_mul(index));
+            let at = if audio.paced {
+                origin.saturating_add(start)
+            } else {
+                self.shared.clock.now()
+            };
             if self.wait_until(at, audio.until.as_ref()).await? {
                 break;
             }
-            let start_ms = u64::try_from((start + offset).as_millis()).unwrap_or(u64::MAX);
-            let mut event = protocol.audio_event(encoding, index, start_ms, frame_ms, &samples);
-            merge(&mut event, &audio.fields);
+            let event = {
+                let out = self.conns.get_mut(&conn).ok_or(closed.clone())?;
+                out.chunks = out.chunks.saturating_add(1);
+                out.audio_end = start.saturating_add(length);
+                let start_ms = u64::try_from(start.as_millis()).unwrap_or(u64::MAX);
+                let mut event =
+                    protocol.audio_event(encoding, out.chunks, start_ms, frame_ms, &samples);
+                merge(&mut event, &Value::Object(out.context.clone()));
+                merge(&mut event, &audio.fields);
+                event
+            };
             self.send(step, event).await?;
         }
         Ok(())
@@ -322,44 +532,54 @@ impl Engine {
     async fn send(&mut self, step: usize, mut event: Value) -> Result<(), ScriptError> {
         let conn = self.current.ok_or(ScriptError::NoConnection { step })?;
         let protocol = self.shared.protocol;
-        let sent = match self.conns.get_mut(&conn) {
-            Some(Out::Ws(tx, count)) => {
-                *count += 1;
-                protocol.stamp(&mut event, *count);
+        let Some(out) = self.conns.get_mut(&conn) else {
+            return Err(ScriptError::Closed { step, conn });
+        };
+        let sent = match &out.tx {
+            Tx::Ws(tx) => {
+                protocol.stamp(&mut event, &mut out.events);
+                protocol.observe(&event, &mut out.context);
                 tx.send(protocol.encode(&event)).await.is_ok()
             }
-            Some(Out::Http(tx)) => tx.send(HttpPart::Event(event)).await.is_ok(),
-            None => false,
+            Tx::Http(tx) => tx.send(HttpPart::Event(event)).await.is_ok(),
         };
-        sent.then_some(()).ok_or(ScriptError::Closed { step, conn })
+        if sent {
+            Ok(())
+        } else {
+            self.conns.remove(&conn);
+            Err(ScriptError::Closed { step, conn })
+        }
     }
 
+    /// Closes the current connection and forgets it, so later steps on it fail.
     async fn close(&mut self, step: usize, code: u16, reason: &str) -> Result<(), ScriptError> {
         let conn = self.current.ok_or(ScriptError::NoConnection { step })?;
-        match self.conns.get(&conn) {
-            Some(Out::Ws(tx, _)) => {
+        let out = self
+            .conns
+            .remove(&conn)
+            .ok_or(ScriptError::Closed { step, conn })?;
+        match out.tx {
+            Tx::Ws(tx) => {
                 let frame = CloseFrame {
                     code: code.into(),
                     reason: reason.into(),
                 };
                 let _ = tx.send(Message::Close(Some(frame))).await;
             }
-            Some(Out::Http(tx)) => {
+            Tx::Http(tx) => {
                 if code != 1000 {
                     let _ = tx.send(HttpPart::Abort).await;
                 }
-                self.conns.remove(&conn);
             }
-            None => return Err(ScriptError::Closed { step, conn }),
         }
         Ok(())
     }
 
     fn http(&self, step: usize) -> Result<(usize, mpsc::Sender<HttpPart>), ScriptError> {
         let conn = self.current.ok_or(ScriptError::NoConnection { step })?;
-        match self.conns.get(&conn) {
-            Some(Out::Http(tx)) => Ok((conn, tx.clone())),
-            Some(Out::Ws(..)) => Err(ScriptError::NotHttp { step, conn }),
+        match self.conns.get(&conn).map(|out| &out.tx) {
+            Some(Tx::Http(tx)) => Ok((conn, tx.clone())),
+            Some(Tx::Ws(_)) => Err(ScriptError::NotHttp { step, conn }),
             None => Err(ScriptError::Closed { step, conn }),
         }
     }

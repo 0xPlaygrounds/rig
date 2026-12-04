@@ -9,7 +9,8 @@
 //! moves, so audio is paced and timestamped without wall-clock sleeps. Every client
 //! frame (socket openings, HTTP requests, messages and closes) is recorded as a
 //! [`Frame`], and a frame that does not match the next expected one fails the script
-//! with a [`ScriptError`].
+//! with a [`ScriptError`]. [`Fake::settled`] tells a test when the fake has taken in
+//! what the client sent and is waiting, so it knows what a clock move releases.
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -21,12 +22,14 @@
 //!     .expect(json!({"path": "/v1/realtime", "query": {"model": "gpt-realtime-2"}}))
 //!     .send([json!({"type": "session.created", "session": {}})])
 //!     .expect(json!({"type": "response.create"}))
-//!     .audio(Audio::speech(20).fields(json!({"item_id": "item_a"}))
-//!         .until(json!({"type": "conversation.item.truncate"})))
-//!     .expect(json!({"type": "conversation.item.truncate", "item_id": "item_a"}));
+//!     .audio(Audio::speech(20).until(json!({"type": "conversation.item.truncate"})))
+//!     .expect(json!({"type": "conversation.item.truncate", "item_id": "item_0"}));
 //! let clock = Clock::new();
 //! let fake = Fake::start(Protocol::OpenAiRealtime, script, &clock).await?;
-//! // Point the client at `fake.ws_url()`, then move `clock` on as the test goes.
+//! // Point the client at `fake.ws_url()`. Once the fake has taken in the opening and
+//! // `response.create`, the first audio frame is out and the next waits for the clock:
+//! fake.settled(2).await;
+//! clock.advance(std::time::Duration::from_millis(100));
 //! let frames = fake.finish().await?;
 //! # Ok(()) }
 //! ```
@@ -48,11 +51,11 @@ use tokio::task::AbortHandle;
 pub use clock::Clock;
 pub use engine::{Frame, ScriptError};
 pub use protocol::Protocol;
-pub use script::{Audio, Encoding, Script, Step, matches};
+pub use script::{Audio, Encoding, Script};
 
 use engine::{Engine, Outcome, Shared};
 
-/// A running fake on `127.0.0.1`. Dropping it stops the script and closes its sockets.
+/// A running fake on `127.0.0.1`. Dropping it stops the script and its connections.
 pub struct Fake {
     addr: SocketAddr,
     shared: Arc<Shared>,
@@ -81,11 +84,6 @@ impl Fake {
         })
     }
 
-    /// The bound address.
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
     /// `http://127.0.0.1:<port>`, a base URL for HTTP clients.
     pub fn http_url(&self) -> String {
         format!("http://{}", self.addr)
@@ -96,24 +94,36 @@ impl Fake {
         format!("ws://{}", self.addr)
     }
 
-    /// Every client frame recorded so far, in arrival order.
+    /// Every client frame recorded so far, in the order the script took them in.
     pub fn frames(&self) -> Vec<Frame> {
         self.shared.frames()
     }
 
+    /// Resolves once the fake has taken in at least `frames` client frames (counting
+    /// openings, requests, messages and endings, ignored or not), nothing a connection
+    /// handed it is left, and the script waits for a client frame or for a virtual time
+    /// the clock has not reached. A [`Clock::advance`] after it acts on a known step.
+    pub async fn settled(&self, frames: usize) {
+        self.shared.settled(frames).await;
+    }
+
     /// Waits until the script has played every step, then returns the frames recorded
-    /// so far. The fake keeps serving and recording afterwards.
+    /// so far. The fake keeps serving and recording afterwards; a frame after the last
+    /// step fails nothing, so a script that must see the client finish expects its
+    /// close.
     ///
     /// # Errors
-    /// The first step that failed, or [`ScriptError::Overflow`] when frames were lost.
+    /// The first step that failed, [`ScriptError::Unmatched`] when a client frame taken
+    /// in was left unmatched, [`ScriptError::Overflow`] when frames were lost, or
+    /// [`ScriptError::Stopped`] when the engine died.
     pub async fn finish(&self) -> Result<Vec<Frame>, ScriptError> {
         let mut done = self.done.clone();
         let outcome = match done.wait_for(Option::is_some).await {
             Ok(outcome) => outcome.clone(),
-            // The engine owns the sender and runs until the fake drops.
+            // The engine only drops the sender when it panics.
             Err(_) => None,
         };
-        outcome.unwrap_or(Ok(()))?;
+        outcome.unwrap_or(Err(ScriptError::Stopped))?;
         if self.shared.overflowed() {
             return Err(ScriptError::Overflow(self.frames().len()));
         }

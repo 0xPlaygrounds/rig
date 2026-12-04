@@ -2,7 +2,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::script::Encoding;
@@ -12,22 +12,28 @@ use crate::script::Encoding;
 /// socket together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
-    /// OpenAI Realtime (`/v1/realtime`): JSON text frames; server events get an
-    /// `event_id`; audio is `response.output_audio.delta`, 24 kHz PCM16, 100 ms frames.
+    /// OpenAI Realtime (`/v1/realtime`): JSON text frames and the `realtime`
+    /// subprotocol; server events get an `event_id`; audio is
+    /// `response.output_audio.delta` with the ids of the last `response.created` and
+    /// `response.output_item.added` sent (`resp_0` and `item_0` before any), 24 kHz
+    /// PCM16, 100 ms frames.
     OpenAiRealtime,
     /// OpenAI GPT Live (`/v1/live/sessions`): JSON text frames; audio is
-    /// `session.output_audio.delta` with `start_ms` and `end_ms`, 24 kHz PCM16, 100 ms
-    /// frames.
+    /// `session.output_audio.delta` with `start_ms` and `end_ms` from the socket's
+    /// opening, 24 kHz PCM16, 100 ms frames.
     GptLive,
-    /// Gemini Live (`BidiGenerateContent`): server frames are binary WebSocket frames
-    /// of UTF-8 JSON; audio is `serverContent.modelTurn` inline data, 24 kHz PCM16,
-    /// 100 ms frames.
+    /// Gemini Live (`BidiGenerateContent`): client frames are UTF-8 JSON in text or
+    /// binary frames, server frames are binary; audio is `serverContent.modelTurn`
+    /// inline data, 24 kHz PCM16, 100 ms frames.
     GeminiLive,
-    /// A Twilio-style phone media stream: JSON text frames; server events get a
-    /// string `sequenceNumber`; audio is `media` events, 8 kHz mu-law, 20 ms frames.
+    /// A Twilio media stream: JSON text frames; server events after `connected` get a
+    /// string `sequenceNumber` from 1; audio is `media` events with the `streamSid` of
+    /// the last `start` sent and a per-stream `chunk` and `timestamp`, 8 kHz mu-law,
+    /// 20 ms frames.
     PhoneMedia,
-    /// Plain HTTP and server-sent events; sockets carry JSON text frames and audio is
-    /// a bare `{"delta": base64}` event, 24 kHz PCM16, 100 ms frames.
+    /// Plain HTTP and server-sent events. Its sockets carry JSON text frames, and its
+    /// audio is a synthetic `{"delta": base64}` event that models no provider, 24 kHz
+    /// PCM16, 100 ms frames.
     Http,
 }
 
@@ -46,20 +52,59 @@ impl Protocol {
         }
     }
 
+    /// The WebSocket subprotocols the provider answers with.
+    pub(crate) fn subprotocols(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAiRealtime => &["realtime"],
+            _ => &[],
+        }
+    }
+
     /// Adds the per-event counter the protocol's server events carry, unless the
-    /// script set it. `n` counts the server events sent on the connection from 1.
-    pub(crate) fn stamp(self, event: &mut Value, n: u64) {
+    /// script set it. `count` is the connection's counter, bumped for each stamped event.
+    pub(crate) fn stamp(self, event: &mut Value, count: &mut u64) {
         let key = match self {
             Self::OpenAiRealtime => "event_id",
-            Self::PhoneMedia => "sequenceNumber",
+            Self::PhoneMedia if event.get("event").and_then(Value::as_str) != Some("connected") => {
+                "sequenceNumber"
+            }
             _ => return,
         };
-        if let Value::Object(fields) = event {
-            let value = match self {
-                Self::OpenAiRealtime => format!("event_{n}"),
-                _ => n.to_string(),
-            };
-            fields.entry(key).or_insert(Value::String(value));
+        let Value::Object(fields) = event else {
+            return;
+        };
+        *count = count.saturating_add(1);
+        let value = match self {
+            Self::OpenAiRealtime => format!("event_{count}"),
+            _ => count.to_string(),
+        };
+        fields.entry(key).or_insert(Value::String(value));
+    }
+
+    /// Notes the ids a sent server event gives the audio events that follow it.
+    pub(crate) fn observe(self, event: &Value, context: &mut Map<String, Value>) {
+        let at = |pointer: &str| event.pointer(pointer).filter(|v| !v.is_null()).cloned();
+        let kind = |key: &str| event.get(key).and_then(Value::as_str);
+        let found = match (self, kind("type"), kind("event")) {
+            (Self::OpenAiRealtime, Some("response.created"), _) => {
+                vec![("response_id", at("/response/id"))]
+            }
+            (Self::OpenAiRealtime, Some("response.output_item.added"), _) => vec![
+                ("response_id", at("/response_id")),
+                ("item_id", at("/item/id")),
+            ],
+            (Self::PhoneMedia, _, Some("start")) => {
+                vec![(
+                    "streamSid",
+                    at("/streamSid").or_else(|| at("/start/streamSid")),
+                )]
+            }
+            _ => Vec::new(),
+        };
+        for (key, value) in found {
+            if let Some(value) = value {
+                context.insert(key.to_owned(), value);
+            }
         }
     }
 
@@ -71,23 +116,27 @@ impl Protocol {
         }
     }
 
-    /// The JSON of a client frame; text that is not JSON is a string, and binary that
-    /// is not UTF-8 JSON is a base64 string.
-    pub(crate) fn decode(message: &Message) -> Value {
+    /// The JSON of a client frame. Text that is not JSON is a string. Binary is
+    /// `{"binary": base64}` unless the protocol carries JSON in binary frames and it
+    /// parses, so a client that frames JSON wrongly fails its `expect`.
+    pub(crate) fn decode(self, message: &Message) -> Value {
         match message {
             Message::Text(text) => serde_json::from_str(text.as_str())
                 .unwrap_or_else(|_| Value::String(text.as_str().to_owned())),
-            Message::Binary(bytes) => serde_json::from_slice(bytes)
-                .unwrap_or_else(|_| Value::String(STANDARD.encode(bytes))),
+            Message::Binary(bytes) => (self == Self::GeminiLive)
+                .then(|| serde_json::from_slice(bytes).ok())
+                .flatten()
+                .unwrap_or_else(|| binary(bytes)),
             _ => Value::Null,
         }
     }
 
-    /// The event of audio frame `index` that starts at `start_ms` and lasts `frame_ms`.
+    /// The event of the audio frame numbered `chunk` from 1 on its stream, which
+    /// starts `start_ms` after the stream's opening and lasts `frame_ms`.
     pub(crate) fn audio_event(
         self,
         encoding: Encoding,
-        index: u32,
+        chunk: u64,
         start_ms: u64,
         frame_ms: u32,
         samples: &[u8],
@@ -96,6 +145,8 @@ impl Protocol {
         match self {
             Self::OpenAiRealtime => json!({
                 "type": "response.output_audio.delta",
+                "response_id": "resp_0",
+                "item_id": "item_0",
                 "output_index": 0,
                 "content_index": 0,
                 "delta": data,
@@ -104,7 +155,7 @@ impl Protocol {
                 "type": "session.output_audio.delta",
                 "delta": data,
                 "start_ms": start_ms,
-                "end_ms": start_ms + u64::from(frame_ms),
+                "end_ms": start_ms.saturating_add(u64::from(frame_ms)),
             }),
             Self::GeminiLive => {
                 let mime = match encoding {
@@ -120,7 +171,7 @@ impl Protocol {
                 "event": "media",
                 "media": {
                     "track": "inbound",
-                    "chunk": (index + 1).to_string(),
+                    "chunk": chunk.to_string(),
                     "timestamp": start_ms.to_string(),
                     "payload": data,
                 },
@@ -128,4 +179,9 @@ impl Protocol {
             Self::Http => json!({"delta": data}),
         }
     }
+}
+
+/// Bytes that are not JSON, as a recorded value.
+pub(crate) fn binary(bytes: &[u8]) -> Value {
+    json!({"binary": STANDARD.encode(bytes)})
 }

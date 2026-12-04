@@ -17,9 +17,9 @@ async fn calls_are_answered_by_id_then_audio_bursts_and_a_stale_resume_is_refuse
         .expect(json!({"setup": {"model": "models/gemini-live"}}))
         .send([
             json!({"setupComplete": {}}),
-            json!({"toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"city": "Oslo"}}]}}),
+            json!({"toolCall": {"functionCalls": [{"id": "call_1", "name": "tool_a", "args": {"arg_a": 1}}]}}),
         ])
-        .expect(json!({"toolResponse": {"functionResponses": [{"id": "call_1", "name": "get_weather", "response": {"sky": "clear"}}]}}))
+        .expect(json!({"toolResponse": {"functionResponses": [{"id": "call_1", "name": "tool_a", "response": {"result_a": 1}}]}}))
         .audio(Audio::speech(3).burst())
         .send([json!({"serverContent": {"turnComplete": true}})])
         .expect(json!({"close": {"code": 1000}}))
@@ -39,7 +39,7 @@ async fn calls_are_answered_by_id_then_audio_bursts_and_a_stale_resume_is_refuse
     )?;
     let (call, _) = next(&mut ws).await?;
     let id = at(&call, "/toolCall/functionCalls/0/id");
-    send(&mut ws, json!({"toolResponse": {"functionResponses": [{"id": id, "name": "get_weather", "response": {"sky": "clear"}}]}})).await?;
+    send(&mut ws, json!({"toolResponse": {"functionResponses": [{"id": id, "name": "tool_a", "response": {"result_a": 1}}]}})).await?;
     // A burst needs no clock movement.
     for _ in 0..3 {
         let (audio, _) = next(&mut ws).await?;
