@@ -49,6 +49,9 @@ impl Request {
 /// A status, extra headers and a body.
 pub(crate) type Reply = (u16, Vec<(&'static str, String)>, String);
 
+/// Tracked `(state_id, state_name, state_type)` for unscripted stand-in queries.
+type TrackedIssueState = Arc<Mutex<(String, String, String)>>;
+
 /// What answers each request: the request and how many came before it.
 type Answer = dyn Fn(&Request, usize) -> Option<Reply> + Send + Sync;
 
@@ -71,6 +74,11 @@ impl StandIn {
         script: impl Fn(&Request, usize) -> Option<Reply> + Send + Sync + 'static,
     ) -> Self {
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let issue_state: TrackedIssueState = Arc::new(Mutex::new((
+            "state-todo".to_owned(),
+            "Todo".to_owned(),
+            "unstarted".to_owned(),
+        )));
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
             return Self {
                 url: "http://127.0.0.1:9/graphql".to_owned(),
@@ -82,8 +90,12 @@ impl StandIn {
         let kept = Arc::clone(&seen);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (answer, kept) = (Arc::clone(&answer), Arc::clone(&kept));
-                std::thread::spawn(move || serve(stream, &*answer, &kept));
+                let (answer, kept, issue_state) = (
+                    Arc::clone(&answer),
+                    Arc::clone(&kept),
+                    Arc::clone(&issue_state),
+                );
+                std::thread::spawn(move || serve(stream, &*answer, &kept, &issue_state));
             }
         });
         Self {
@@ -106,8 +118,61 @@ impl StandIn {
     }
 }
 
+/// Keeps `issue_state` synchronized with scripted startup snapshots and successful `issueUpdate`s.
+fn sync_tracked_state(request: &Request, status: u16, body: &str, issue_state: &TrackedIssueState) {
+    if status != 200 {
+        return;
+    }
+    let query = request.query();
+    if query.contains("issueUpdate")
+        && let Some(target_id) = request
+            .json()
+            .pointer("/variables/input/stateId")
+            .and_then(Value::as_str)
+        && let Some(matched) = team_states().as_array().and_then(|states| {
+            states
+                .iter()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(target_id))
+                .cloned()
+        })
+        && let (Some(name), Some(kind)) = (
+            matched.get("name").and_then(Value::as_str),
+            matched.get("type").and_then(Value::as_str),
+        )
+    {
+        let mut guard = issue_state.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = (target_id.to_owned(), name.to_owned(), kind.to_owned());
+        return;
+    }
+    if !query.contains("IssueCurrentState")
+        && let Ok(parsed) = serde_json::from_str::<Value>(body)
+    {
+        let state_node = parsed
+            .pointer("/data/agentSession/issue/state")
+            .or_else(|| parsed.pointer("/data/issue/state"));
+        if let Some(node) = state_node
+            && let (Some(id), Some(name)) = (
+                node.get("id").and_then(Value::as_str),
+                node.get("name").and_then(Value::as_str),
+            )
+        {
+            let kind = node
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("started");
+            let mut guard = issue_state.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = (id.to_owned(), name.to_owned(), kind.to_owned());
+        }
+    }
+}
+
 /// Answers the requests of one connection until it closes.
-fn serve(stream: TcpStream, answer: &Answer, seen: &Mutex<Vec<Request>>) {
+fn serve(
+    stream: TcpStream,
+    answer: &Answer,
+    seen: &Mutex<Vec<Request>>,
+    issue_state: &TrackedIssueState,
+) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -118,7 +183,14 @@ fn serve(stream: TcpStream, answer: &Answer, seen: &Mutex<Vec<Request>>) {
             seen.push(request.clone());
             seen.len() - 1
         };
-        let (status, headers, body) = answer(&request, index).unwrap_or_else(|| linear(&request));
+        let (status, headers, body) = answer(&request, index).unwrap_or_else(|| {
+            let state = issue_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            linear_with_state(&request, &state)
+        });
+        sync_tracked_state(&request, status, &body, issue_state);
         let mut head = format!(
             "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n",
             if status == 200 { "OK" } else { "Error" },
@@ -188,15 +260,23 @@ pub(crate) fn team_states() -> Value {
     ])
 }
 
-/// What Linear answers `request`.
-pub(crate) fn linear(request: &Request) -> Reply {
+/// What Linear answers `request` with the given tracked `(id, name, type)` workflow state.
+pub(crate) fn linear_with_state(request: &Request, state: &(String, String, String)) -> Reply {
     if request.path == "/oauth/token" {
         let token = json!({ "access_token": "app-token", "token_type": "Bearer" });
         return (200, Vec::new(), token.to_string());
     }
+    let (state_id, state_name, state_type) = state;
     let query = request.query();
     let data = if query.contains("issueUpdate") {
         json!({ "issueUpdate": { "success": true } })
+    } else if query.contains("IssueCurrentState") {
+        json!({
+            "issue": {
+                "id": "issue-uuid",
+                "state": { "id": state_id, "name": state_name, "type": state_type },
+            }
+        })
     } else if query.contains("query Claim") {
         json!({
             "viewer": { "id": APP_USER },
@@ -222,7 +302,7 @@ pub(crate) fn linear(request: &Request) -> Reply {
                 "branchName": null,
                 "priorityLabel": null,
                 "delegate": null,
-                "state": { "id": "state-todo", "name": "Todo", "type": "unstarted" },
+                "state": { "id": state_id, "name": state_name, "type": state_type },
                 "assignee": null,
                 "parent": null,
                 "project": null,
@@ -254,7 +334,7 @@ pub(crate) fn linear(request: &Request) -> Reply {
                     "branchName": null,
                     "priorityLabel": null,
                     "delegate": null,
-                    "state": { "id": "state-todo", "name": "Todo", "type": "unstarted" },
+                    "state": { "id": state_id, "name": state_name, "type": state_type },
                     "assignee": null,
                     "parent": null,
                     "project": null,

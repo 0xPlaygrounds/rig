@@ -29,6 +29,10 @@ const RETRIES: usize = 3;
 /// The wait after a 429 that names none.
 const RETRY_WAIT: Duration = Duration::from_secs(5);
 
+/// Maximum total time Linear startup (token exchange, issue/session lookup)
+/// may hold [`crate::LinearStarting`] before releasing `RunStart`.
+pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long a rate-limited request waits before trying again: honors the
 /// server's `Retry-After` in full and never goes below `spacing`.
 pub(crate) fn retry_delay(wait: Option<Duration>, spacing: Duration) -> Duration {
@@ -119,6 +123,8 @@ pub(crate) struct Config {
     pub(crate) heartbeat: Duration,
     /// The least time between two requests.
     pub(crate) spacing: Duration,
+    /// Overall budget for [`start`] before failing startup.
+    pub(crate) startup_timeout: Duration,
     /// The port that hears of the session's new prompts; `None` for none.
     pub(crate) listen: Option<Listen>,
     /// Whether the issue is delegated to the app and moved to started.
@@ -190,6 +196,8 @@ pub(crate) struct Started {
     pub(crate) source_comment: Option<crate::api::SourceComment>,
     /// Frozen prior elicitation body when attaching to a waiting session.
     pub(crate) last_elicitation: Option<String>,
+    /// Exchanged client-credentials access token to add to `Linear.redactor`.
+    pub(crate) exchanged_token: Option<String>,
 }
 
 /// The most non-ending activities kept ahead of [`Job::Close`], so the
@@ -327,7 +335,7 @@ pub(crate) async fn run_with_wake(
         }
         None => None,
     };
-    let (mut sender, unanswered) = match start(&config, &http, &redactor).await {
+    let (mut sender, unanswered, exchanged_token) = match start(&config, &http, &redactor).await {
         Ok(started) => started,
         Err(why) => {
             warn!("{}", redactor.text(&refused(&why)));
@@ -358,6 +366,7 @@ pub(crate) async fn run_with_wake(
             issue_details: sender.session.issue_details.clone(),
             source_comment: sender.session.source_comment.clone(),
             last_elicitation: sender.session.last_elicitation.clone(),
+            exchanged_token,
         }),
     )
     .await;
@@ -404,7 +413,7 @@ pub(crate) async fn run_with_wake(
     if config.claim {
         sender.claim().await;
     } else if has_unanswered_prompt {
-        sender.resume_from_waiting().await;
+        sender.resume_from_waiting(false).await;
     }
     sender
         .serve(jobs, config.heartbeat, &told, wake.as_ref())
@@ -444,31 +453,75 @@ where
     }
 }
 
+/// Runs `call`, pacing and retrying on 429 only while remaining within
+/// `deadline`: if the requested wait would exceed `deadline`, returns the error
+/// at once so Linear startup does not stall `Starting` indefinitely.
+async fn paced_retry_until<T, F, Fut>(
+    pacer: &mut Pacer,
+    deadline: Instant,
+    mut call: F,
+) -> Result<T, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ApiError>>,
+{
+    let mut tries = 0;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ApiError::Timeout);
+        }
+        let result = tokio::time::timeout_at(deadline, async {
+            pacer.pace().await;
+            call().await
+        })
+        .await;
+        pacer.mark();
+        let result = match result {
+            Ok(inner) => inner,
+            Err(_) => return Err(ApiError::Timeout),
+        };
+        match result {
+            Err(ApiError::RateLimited(wait)) if tries < RETRIES => {
+                let delay = retry_delay(wait, pacer.spacing);
+                if Instant::now() + delay >= deadline {
+                    return Err(ApiError::RateLimited(wait));
+                }
+                tries += 1;
+                tokio::time::sleep(delay).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Signs in and creates or attaches to the session, pacing every request
-/// and honoring 429 `Retry-After` up to [`RETRIES`] times: the task, and
-/// what the session's prompts no run answered yet tell.
+/// and honoring 429 `Retry-After` up to `config.startup_timeout`: the task,
+/// what the session's prompts no run answered yet tell, and any exchanged
+/// client-credentials access token.
 async fn start(
     config: &Config,
     http: &DynHttpClient,
     redactor: &Redactor,
-) -> Result<(Connected, Vec<Told>), ApiError> {
+) -> Result<(Connected, Vec<Told>, Option<String>), ApiError> {
     let mut pacer = Pacer::new(config.spacing);
-    let token = match &config.credentials {
-        Credentials::Token(token) => token.clone(),
+    let deadline = Instant::now() + config.startup_timeout;
+    let (token, exchanged_token) = match &config.credentials {
+        Credentials::Token(token) => (token.clone(), None),
         Credentials::Client { id, secret, scope } => {
             let token_url = crate::api::token_url(&config.api_url);
-            paced_retry(&mut pacer, || {
+            let token = paced_retry_until(&mut pacer, deadline, || {
                 Api::exchange(http, &token_url, id, secret, scope)
             })
-            .await?
+            .await?;
+            (token.clone(), Some(token))
         }
     };
     let api = Api::new(http.clone(), config.api_url.clone(), authorization(&token));
     let session = match &config.target {
         Target::Issue(issue) => {
-            let details = paced_retry(&mut pacer, || api.issue(issue)).await?;
+            let details = paced_retry_until(&mut pacer, deadline, || api.issue(issue)).await?;
             let identifier = (!details.identifier.is_empty()).then(|| details.identifier.clone());
-            let mut created = paced_retry(&mut pacer, || {
+            let mut created = paced_retry_until(&mut pacer, deadline, || {
                 api.create_session_on_issue(&details.id, identifier.clone())
             })
             .await?;
@@ -476,7 +529,7 @@ async fn start(
             created
         }
         Target::Session(id) | Target::Saved(id) => {
-            paced_retry(&mut pacer, || api.session(id)).await?
+            paced_retry_until(&mut pacer, deadline, || api.session(id)).await?
         }
     };
     let mut redactor = redactor.clone();
@@ -490,6 +543,7 @@ async fn start(
         keep_existing_plan,
         redactor,
         pacer,
+        claim: config.claim,
         started_state: config.started_state.clone(),
         needs_input_state: config.needs_input_state.clone(),
         last_write: None,
@@ -498,7 +552,7 @@ async fn start(
         inbox,
         prompts: None,
     };
-    Ok((connected, unanswered))
+    Ok((connected, unanswered, exchanged_token))
 }
 
 /// What the task knows of the session's prompts, to tell each new one
@@ -577,6 +631,12 @@ async fn next(prompts: Option<&Receiver<Prompted>>) -> Option<Prompted> {
     }
 }
 
+/// Which workflow status a state transition targets.
+enum StateTarget<'a> {
+    Named(&'a str),
+    Started(Option<&'a str>),
+}
+
 /// The task once the session is there.
 struct Connected {
     api: Api,
@@ -586,6 +646,7 @@ struct Connected {
     keep_existing_plan: bool,
     redactor: Redactor,
     pacer: Pacer,
+    claim: bool,
     started_state: Option<String>,
     needs_input_state: Option<String>,
     /// When the last request that adds to the session went, for the
@@ -641,7 +702,7 @@ impl Connected {
                             let is_prompt = matches!(news, Told::Prompt { .. });
                             tell_app(told, wake, news).await;
                             if is_prompt {
-                                self.resume_from_waiting().await;
+                                self.resume_from_waiting(true).await;
                             }
                         }
                     }
@@ -678,7 +739,7 @@ impl Connected {
                 let is_prompt = matches!(news, Told::Prompt { .. });
                 tell_app(told, wake, news).await;
                 if is_prompt {
-                    self.resume_from_waiting().await;
+                    self.resume_from_waiting(true).await;
                 }
             }
         }
@@ -701,9 +762,7 @@ impl Connected {
                 details.claim_input(self.started_state.as_deref(), self.session.human_creator)
             })
         } else {
-            self.pacer.pace().await;
-            let state = self.api.issue_state(&issue).await;
-            self.pacer.mark();
+            let state = paced_retry(&mut self.pacer, || self.api.issue_state(&issue)).await;
             match state {
                 Ok(state) => state.claim(),
                 Err(why) => {
@@ -716,9 +775,10 @@ impl Connected {
             }
         };
         if let Some(input) = input {
-            self.pacer.pace().await;
-            let updated = self.api.update_issue(&issue, input.clone()).await;
-            self.pacer.mark();
+            let updated = paced_retry(&mut self.pacer, || {
+                self.api.update_issue(&issue, input.clone())
+            })
+            .await;
             match updated {
                 Ok(()) => {
                     if let Some(details) = &mut self.session.issue_details {
@@ -748,12 +808,64 @@ impl Connected {
         }
     }
 
+    /// Loads missing issue/team metadata or refreshes only the issue's current
+    /// mutable workflow state from Linear before evaluating a state change.
+    async fn ensure_issue_state(&mut self, issue_id: &str, refresh: bool) -> bool {
+        if self
+            .session
+            .issue_details
+            .as_ref()
+            .is_none_or(|d| d.team_states.is_empty())
+        {
+            match paced_retry(&mut self.pacer, || self.api.issue(issue_id)).await {
+                Ok(details) => {
+                    self.session.issue_details = Some(details);
+                    return true;
+                }
+                Err(why) => {
+                    warn!(
+                        "Linear: could not fetch team states for state transition: {}",
+                        self.redactor.text(&why.to_string())
+                    );
+                    return false;
+                }
+            }
+        }
+        if !refresh {
+            return true;
+        }
+        match paced_retry(&mut self.pacer, || self.api.issue_current_state(issue_id)).await {
+            Ok(current) => {
+                if let Some(details) = &mut self.session.issue_details {
+                    details.state_id = current.id;
+                    details.state_name = current.name;
+                    details.state_type = current.state_type;
+                }
+                true
+            }
+            Err(why) => {
+                warn!(
+                    "Linear: could not refresh issue state before transition: {}",
+                    self.redactor.text(&why.to_string())
+                );
+                false
+            }
+        }
+    }
+
     /// Moves the issue out of `"Waiting for Input"` (or configured
-    /// `needs_input_state`) back to `started_state` when a human replies.
-    async fn resume_from_waiting(&mut self) {
-        let Some(started) = self.started_state.clone() else {
+    /// `needs_input_state`) back to `started_state` (or the team's first
+    /// started state) when a human replies.
+    async fn resume_from_waiting(&mut self, refresh: bool) {
+        if !self.claim && self.started_state.is_none() && self.needs_input_state.is_none() {
+            return;
+        }
+        let Some(issue_id) = self.session.issue_id.clone() else {
             return;
         };
+        if !self.ensure_issue_state(&issue_id, refresh).await {
+            return;
+        }
         let waiting = self
             .needs_input_state
             .as_deref()
@@ -765,35 +877,21 @@ impl Connected {
                 .is_some_and(|name| name.trim().eq_ignore_ascii_case(waiting.trim()))
         });
         if is_waiting {
-            self.transition_state(&started).await;
+            let started = self.started_state.clone();
+            self.transition_issue_state(StateTarget::Started(started.as_deref()), false)
+                .await;
         }
     }
 
-    /// Transitions the issue to `target_name` unless it is already there or
-    /// in a review/terminal workflow status.
-    async fn transition_state(&mut self, target_name: &str) {
+    /// Transitions the issue to `target` unless it is already there or in a
+    /// review/terminal workflow status. Refreshes current mutable issue state
+    /// when `refresh` is set so concurrent moves to `In Review`/`Done` win.
+    async fn transition_issue_state(&mut self, target: StateTarget<'_>, refresh: bool) {
         let Some(issue_id) = self.session.issue_id.clone() else {
             return;
         };
-        if self
-            .session
-            .issue_details
-            .as_ref()
-            .is_none_or(|d| d.team_states.is_empty())
-        {
-            self.pacer.pace().await;
-            let fetched = self.api.issue(&issue_id).await;
-            self.pacer.mark();
-            match fetched {
-                Ok(details) => self.session.issue_details = Some(details),
-                Err(why) => {
-                    warn!(
-                        "Linear: could not fetch team states for transition to {target_name:?}: {}",
-                        self.redactor.text(&why.to_string())
-                    );
-                    return;
-                }
-            }
+        if !self.ensure_issue_state(&issue_id, refresh).await {
+            return;
         }
         let Some(details) = &self.session.issue_details else {
             return;
@@ -804,29 +902,44 @@ impl Connected {
         ) {
             return;
         }
-        let Some(matched) = details
-            .team_states
-            .iter()
-            .find(|s| s.name.trim().eq_ignore_ascii_case(target_name.trim()))
-            .cloned()
-        else {
-            warn!("Linear: workflow state {target_name:?} not found on team");
+        let matched = match target {
+            StateTarget::Named(target_name) => {
+                let matched = details
+                    .team_states
+                    .iter()
+                    .find(|s| s.name.trim().eq_ignore_ascii_case(target_name.trim()))
+                    .cloned();
+                if matched.is_none() {
+                    warn!("Linear: workflow state {target_name:?} not found on team");
+                }
+                matched
+            }
+            StateTarget::Started(wanted) => {
+                crate::api::resolve_started_state_id(&details.team_states, wanted).and_then(|id| {
+                    details
+                        .team_states
+                        .iter()
+                        .find(|state| state.id == id)
+                        .cloned()
+                })
+            }
+        };
+        let Some(matched) = matched else {
             return;
         };
         let already = details.state_id.as_deref() == Some(matched.id.as_str())
             || details
                 .state_name
                 .as_deref()
-                .is_some_and(|n| n.trim().eq_ignore_ascii_case(target_name.trim()));
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(matched.name.trim()));
         if already {
             return;
         }
-        self.pacer.pace().await;
-        let updated = self
-            .api
-            .update_issue(&issue_id, serde_json::json!({ "stateId": matched.id }))
-            .await;
-        self.pacer.mark();
+        let updated = paced_retry(&mut self.pacer, || {
+            self.api
+                .update_issue(&issue_id, serde_json::json!({ "stateId": matched.id }))
+        })
+        .await;
         match updated {
             Ok(()) => {
                 if let Some(details) = &mut self.session.issue_details {
@@ -837,7 +950,8 @@ impl Connected {
                 }
             }
             Err(why) => warn!(
-                "Linear: workflow state transition to {target_name:?} failed: {}",
+                "Linear: workflow state transition to {:?} failed: {}",
+                matched.name,
                 self.redactor.text(&why.to_string())
             ),
         }
@@ -855,7 +969,8 @@ impl Connected {
     /// when it fails.
     async fn send(&mut self, job: Job) {
         if let Job::TransitionState(target_name) = job {
-            self.transition_state(&target_name).await;
+            self.transition_issue_state(StateTarget::Named(&target_name), true)
+                .await;
             return;
         }
         let job = match job {

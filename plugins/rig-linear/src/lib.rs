@@ -679,6 +679,7 @@ fn configure(
             model: None,
             heartbeat: Duration::from_secs(settings.heartbeat_minutes.max(1) * 60),
             spacing: SPACING,
+            startup_timeout: send::STARTUP_TIMEOUT,
             listen,
             claim,
             started_state,
@@ -1151,6 +1152,9 @@ impl Linear {
         external: Option<&mut ExternalSession>,
         commands: &mut Commands,
     ) {
+        if let Some(token) = started.exchanged_token.as_deref() {
+            self.redactor.add(token.to_owned());
+        }
         self.save_started(&started, saved, external);
         if started.has_plan && !self.external_plan {
             self.plan = Plan::new(Vec::new());
@@ -1256,19 +1260,19 @@ fn report_outcome(
             summary: linear.redactor.text(summary),
             options,
         });
+        // Transition to Waiting for Input before posting the elicitation so a
+        // fast human reply between the two writes still sees Waiting and
+        // resumes to In Progress cleanly.
+        if matches!(called.args.status, OutcomeKind::NeedsInput)
+            && let Some(state) = linear.needs_input_state.clone()
+        {
+            linear.queue(Job::TransitionState(state));
+        }
         linear.end(activity);
-        match called.args.status {
-            OutcomeKind::NeedsInput => {
-                if let Some(state) = linear.needs_input_state.clone() {
-                    linear.queue(Job::TransitionState(state));
-                }
-            }
-            OutcomeKind::Done => {
-                if let Some(state) = linear.done_state.clone() {
-                    linear.queue(Job::TransitionState(state));
-                }
-            }
-            OutcomeKind::GaveUp => {}
+        if matches!(called.args.status, OutcomeKind::Done)
+            && let Some(state) = linear.done_state.clone()
+        {
+            linear.queue(Job::TransitionState(state));
         }
         ToolResult::success(ToolOutput::text(
             "Posted to the Linear issue. End the run now, without a comment of your own.",

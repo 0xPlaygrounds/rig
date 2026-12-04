@@ -1800,3 +1800,163 @@ fn session_link_redacts_secrets_and_generic_tokens_before_sending() {
         "{requests:#?}"
     );
 }
+
+#[test]
+fn client_credentials_exchanged_token_is_redacted_from_issue_and_elicitation() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::scripted(|request, _| {
+        if request.path == "/oauth/token" {
+            let token = json!({
+                "access_token": "bare_oauth_secret_value_99",
+                "token_type": "Bearer"
+            });
+            return Some((200, Vec::new(), token.to_string()));
+        }
+        request.query().starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "viewer": { "id": stand_in::APP_USER },
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "url": SESSION_URL,
+                    "issue": {
+                        "id": "issue-uuid",
+                        "identifier": "ENG-7",
+                        "url": "https://linear.example/acme/issue/ENG-7",
+                        "title": "Token test",
+                        "description": "Leaked bare_oauth_secret_value_99 in description",
+                        "team": { "states": { "nodes": stand_in::team_states() } },
+                    },
+                    "activities": { "nodes": [] },
+                    "answers": { "nodes": [{
+                        "createdAt": "2026-01-01T00:01:00.000Z",
+                        "content": {
+                            "__typename": "AgentActivityElicitationContent",
+                            "body": "Confirm token bare_oauth_secret_value_99"
+                        }
+                    }] },
+                }
+            }))
+        })
+    });
+
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(&format!(
+        "[linear]\napi_url = \"{}\"\n",
+        linear.url
+    )))
+    .insert_resource(Secrets::from_iter([
+        (CLIENT_ID_SECRET, "client-1"),
+        (CLIENT_SECRET_SECRET, "client-sec"),
+    ]))
+    .insert_resource(invoked(&[(SESSION_FLAG, SESSION_ID)]))
+    .insert_resource(TokioRuntime(runtime.handle().clone()))
+    .init_resource::<Delivered>()
+    .add_message::<EffectRecorded>()
+    .add_plugins(LinearPlugin);
+    if let Some(mut linear_res) = app.world_mut().get_resource_mut::<Linear>()
+        && let Some((config, ..)) = &mut linear_res.pending
+    {
+        config.spacing = Duration::from_millis(5);
+    }
+    app.finish();
+    let main = spawn_root(app.world_mut(), AgentId("main".to_owned())).id();
+    for _ in 0..200 {
+        app.update();
+        if app
+            .world()
+            .resource::<rig_harness::run::RunStart>()
+            .is_over()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut q = app.world_mut().query::<(&SectionOf, &PromptSection)>();
+    let sections: Vec<(String, String)> = q
+        .iter(app.world())
+        .filter(|(owner, _)| owner.0 == main)
+        .map(|(_, s)| (s.tag.clone(), s.text.clone()))
+        .collect();
+    let issue_text = sections
+        .iter()
+        .find(|(tag, _)| tag == "issue")
+        .map(|(_, text)| text.as_str())
+        .unwrap_or_default();
+    let linear_text = sections
+        .iter()
+        .find(|(tag, _)| tag == "linear")
+        .map(|(_, text)| text.as_str())
+        .unwrap_or_default();
+    assert!(!issue_text.contains("bare_oauth_secret_value_99"));
+    assert!(issue_text.contains("[REDACTED]"));
+    assert!(!linear_text.contains("bare_oauth_secret_value_99"));
+    assert!(linear_text.contains("[REDACTED]"));
+
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+}
+
+#[test]
+fn report_outcome_needs_input_queues_waiting_transition_before_elicitation() {
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let linear = StandIn::scripted(|request, _| {
+        request.query().starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "viewer": { "id": stand_in::APP_USER },
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "url": SESSION_URL,
+                    "issue": {
+                        "id": "issue-uuid",
+                        "identifier": "ENG-8",
+                        "url": "https://linear.example/acme/issue/ENG-8",
+                        "title": "Ordering test",
+                        "state": { "id": "state-progress", "name": "In Progress", "type": "started" },
+                        "team": { "states": { "nodes": stand_in::team_states() } },
+                    },
+                    "activities": { "nodes": [] },
+                    "answers": { "nodes": [] },
+                }
+            }))
+        })
+    });
+    let mut app = active_app(
+        &linear.url,
+        "started_state = \"In Progress\"\nneeds_input_state = \"Waiting for Input\"\n",
+        &runtime,
+    );
+    wait_until_started(&mut app);
+    let Some(main) = main_agent_of(&mut app) else {
+        return;
+    };
+    call_outcome(
+        &mut app,
+        main,
+        OutcomeArgs {
+            status: OutcomeKind::NeedsInput,
+            summary: "Pick A or B.".to_owned(),
+            options: vec!["A".to_owned(), "B".to_owned()],
+        },
+    );
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+
+    let reqs = linear.requests();
+    let waiting_idx = reqs.iter().position(|r| {
+        r.query().contains("issueUpdate")
+            && r.json().pointer("/variables/input/stateId") == Some(&json!("state-waiting"))
+    });
+    let elicitation_idx = reqs.iter().position(|r| {
+        r.query().contains("agentActivityCreate")
+            && r.json().pointer("/variables/content/type") == Some(&json!("elicitation"))
+    });
+    assert!(
+        matches!((waiting_idx, elicitation_idx), (Some(w), Some(e)) if w < e),
+        "Waiting for Input issueUpdate must precede elicitation activity: waiting={waiting_idx:?}, elicitation={elicitation_idx:?}"
+    );
+}

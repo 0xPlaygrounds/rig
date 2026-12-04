@@ -76,6 +76,14 @@ pub(crate) fn token_url(api_url: &str) -> String {
     format!("{origin}/oauth/token")
 }
 
+/// Current workflow status snapshot for an issue.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CurrentIssueState {
+    pub(crate) id: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) state_type: Option<String>,
+}
+
 /// One workflow state of the issue's team.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TeamState {
@@ -388,6 +396,34 @@ impl Api {
         let viewer_id = data.pointer("/viewer/id").and_then(Value::as_str);
         let found = data.get("issue").unwrap_or(&Value::Null);
         parse_issue(found, viewer_id).ok_or_else(|| ApiError::Reply(format!("no issue {issue}")))
+    }
+
+    /// Refreshes only the issue's current workflow state (`id`, `name`, `type`).
+    pub(crate) async fn issue_current_state(
+        &self,
+        issue: &str,
+    ) -> Result<CurrentIssueState, ApiError> {
+        let data = self
+            .graphql(
+                "query IssueCurrentState($id: String!) { issue(id: $id) { id state { id name type } } }",
+                json!({ "id": issue }),
+            )
+            .await?;
+        let Some(found) = data.get("issue").filter(|value| value.is_object()) else {
+            return Err(ApiError::Reply(format!("no issue {issue}")));
+        };
+        let text = |at: &str| {
+            found
+                .pointer(at)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Ok(CurrentIssueState {
+            id: text("/state/id"),
+            name: text("/state/name"),
+            state_type: text("/state/type"),
+        })
     }
 
     /// Creates an agent session on the issue with id `issue_id`, reading any

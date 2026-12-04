@@ -132,6 +132,7 @@ fn config(url: &str, credentials: Credentials, target: Target) -> Config {
         model: None,
         heartbeat: Duration::from_secs(3600),
         spacing: Duration::from_millis(5),
+        startup_timeout: STARTUP_TIMEOUT,
         listen: None,
         claim: false,
         started_state: Some("In Progress".to_owned()),
@@ -1300,4 +1301,222 @@ fn waiting_for_input_moves_back_to_in_progress_on_resume_and_live_reply() {
             json!({ "stateId": "state-progress" }),
         ]
     );
+}
+
+#[test]
+fn transition_refreshes_issue_state_so_external_review_or_done_wins() {
+    let refreshes = std::sync::atomic::AtomicUsize::new(0);
+    let linear = StandIn::scripted(move |request, _| {
+        let query = request.query();
+        if query.starts_with("query Session") {
+            return Some(stand_in::reply(json!({
+                "viewer": { "id": APP_USER },
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "url": SESSION_URL,
+                    "creator": { "id": "user-1", "name": "Alice", "app": false },
+                    "issue": {
+                        "id": "issue-uuid",
+                        "identifier": "ENG-1",
+                        "url": "https://linear.example/acme/issue/ENG-1",
+                        "title": "Sample",
+                        "delegate": { "id": APP_USER },
+                        "state": { "id": "state-progress", "name": "In Progress", "type": "started" },
+                        "team": { "states": { "nodes": stand_in::team_states() } },
+                    },
+                    "activities": { "nodes": [] },
+                    "answers": { "nodes": [] },
+                }
+            })));
+        }
+        if query.contains("IssueCurrentState") {
+            let n = refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let state = if n == 0 {
+                json!({ "id": "state-review", "name": "In Review", "type": "started" })
+            } else {
+                json!({ "id": "state-done", "name": "Done", "type": "completed" })
+            };
+            return Some(stand_in::reply(json!({
+                "issue": { "id": "issue-uuid", "state": state }
+            })));
+        }
+        None
+    });
+    let mut cfg = config(
+        &linear.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    cfg.started_state = Some("In Progress".to_owned());
+    cfg.needs_input_state = Some("Waiting for Input".to_owned());
+    run_with(
+        cfg,
+        vec![
+            Job::TransitionState("Waiting for Input".to_owned()),
+            Job::TransitionState("Waiting for Input".to_owned()),
+        ],
+    );
+    assert!(
+        updates(&linear).is_empty(),
+        "mid-run external move to In Review or Done must not be overwritten: {:?}",
+        updates(&linear)
+    );
+}
+
+#[test]
+fn resume_from_waiting_falls_back_to_team_started_state_and_stays_noop_without_workflow_config() {
+    let waiting_session = || {
+        StandIn::scripted(|request, _| {
+            request.query().starts_with("query Session").then(|| {
+                stand_in::reply(json!({
+                    "viewer": { "id": APP_USER },
+                    "agentSession": {
+                        "id": SESSION_ID,
+                        "url": SESSION_URL,
+                        "creator": { "id": "user-1", "name": "Alice", "app": false },
+                        "issue": {
+                            "id": "issue-uuid",
+                            "identifier": "ENG-1",
+                            "url": "https://linear.example/acme/issue/ENG-1",
+                            "title": "Sample",
+                            "delegate": { "id": APP_USER },
+                            "state": { "id": "state-waiting", "name": "Waiting for Input", "type": "started" },
+                            "team": { "states": { "nodes": stand_in::team_states() } },
+                        },
+                        "activities": { "nodes": [
+                            stand_in::prompt("p1", "2026-01-01T00:05:00.000Z", Some("Alice"), "Proceed", false)
+                        ] },
+                        "answers": { "nodes": [{
+                            "createdAt": "2026-01-01T00:01:00.000Z",
+                            "content": { "__typename": "AgentActivityElicitationContent", "body": "Ready?" }
+                        }] },
+                    }
+                }))
+            })
+        })
+    };
+
+    // With needs_input_state set and started_state = None, resume resolves "state-progress" from team metadata.
+    let fallback_server = waiting_session();
+    let mut fallback_cfg = config(
+        &fallback_server.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    fallback_cfg.started_state = None;
+    fallback_cfg.needs_input_state = Some("Waiting for Input".to_owned());
+    let _ = run_while(fallback_cfg, || ());
+    assert_eq!(
+        updates(&fallback_server)
+            .into_iter()
+            .filter_map(|v| v.get("input").cloned())
+            .collect::<Vec<_>>(),
+        vec![json!({ "stateId": "state-progress" })]
+    );
+
+    // Without claim or workflow state settings, resume_from_waiting leaves issue state untouched.
+    let noop_server = waiting_session();
+    let mut noop_cfg = config(
+        &noop_server.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    noop_cfg.claim = false;
+    noop_cfg.started_state = None;
+    noop_cfg.needs_input_state = None;
+    let _ = run_while(noop_cfg, || ());
+    assert!(updates(&noop_server).is_empty());
+}
+
+#[test]
+fn transition_state_retries_on_429() {
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_attempts = std::sync::Arc::clone(&attempts);
+    let linear = StandIn::scripted(move |request, _| {
+        if request.query().starts_with("query Session") {
+            return Some(stand_in::reply(json!({
+                "viewer": { "id": APP_USER },
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "url": SESSION_URL,
+                    "creator": { "id": "user-1", "name": "Alice", "app": false },
+                    "issue": {
+                        "id": "issue-uuid",
+                        "identifier": "ENG-1",
+                        "url": "https://linear.example/acme/issue/ENG-1",
+                        "title": "Sample",
+                        "delegate": { "id": APP_USER },
+                        "state": { "id": "state-progress", "name": "In Progress", "type": "started" },
+                        "team": { "states": { "nodes": stand_in::team_states() } },
+                    },
+                    "activities": { "nodes": [] },
+                    "answers": { "nodes": [] },
+                }
+            })));
+        }
+        (request.query().contains("issueUpdate")
+            && seen_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+            .then(|| (429, vec![("retry-after", "0".to_owned())], "{}".to_owned()))
+    });
+    let mut cfg = config(
+        &linear.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    cfg.needs_input_state = Some("Waiting for Input".to_owned());
+    run_with(
+        cfg,
+        vec![Job::TransitionState("Waiting for Input".to_owned())],
+    );
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        updates(&linear)
+            .into_iter()
+            .filter_map(|v| v.get("input").cloned())
+            .collect::<Vec<_>>(),
+        vec![
+            json!({ "stateId": "state-waiting" }),
+            json!({ "stateId": "state-waiting" }),
+        ]
+    );
+}
+
+#[test]
+fn startup_429_beyond_deadline_fails_fast_with_start_failed() {
+    let linear = StandIn::scripted(|request, _| {
+        request.query().starts_with("query Issue").then(|| {
+            (
+                429,
+                vec![("retry-after", "3600".to_owned())],
+                "{}".to_owned(),
+            )
+        })
+    });
+    let mut cfg = config(
+        &linear.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Issue("ENG-1".to_owned()),
+    );
+    cfg.startup_timeout = Duration::from_millis(200);
+    let Ok(runtime) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    let (queue, queued) = async_channel::unbounded();
+    let (tell, told) = async_channel::unbounded();
+    let (done, closed) = std::sync::mpsc::channel();
+    queue.try_send(Job::Close(done)).ok();
+    let started_at = std::time::Instant::now();
+    runtime.spawn(run(
+        cfg,
+        rig_reqwest::shared(),
+        Redactor::default(),
+        queued,
+        tell,
+    ));
+    assert!(closed.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert!(
+        started_at.elapsed() < Duration::from_secs(2),
+        "startup 429 Retry-After: 3600 must fail fast within startup_timeout"
+    );
+    assert_eq!(told.try_recv().ok(), Some(Told::StartFailed));
 }
