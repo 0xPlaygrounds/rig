@@ -1,8 +1,8 @@
 //! Sessions: the one shape every model call runs on. A [`Machine`] is the
-//! pure state of a session: stepped with one [`Input`] and the time, it
-//! writes its events into a [`Tx`], and reads no socket and no clock. A
-//! [`Session`] is the only I/O: it polls the link a transport opens and a
-//! [`Clock`]'s timer, and steps the machine with what came.
+//! state of a session: stepped with one [`Input`] and the time, it writes
+//! its events into a [`Tx`], and does no I/O, reads no clock and takes no
+//! lock. A [`Session`] is the only I/O: it polls the link a transport opens
+//! and a [`Clock`]'s timer, and steps the machine with what came.
 //!
 //! A plain HTTP call is the session whose request went with the dial, so
 //! its machine takes no command and sends no frame.
@@ -74,8 +74,10 @@ impl<U, E> Tx<U, E> {
     }
 }
 
-/// The pure state of one session: the same inputs give the same outputs,
-/// with or without a link.
+/// The state of one session, stepped with or without a link. A machine and
+/// its session do no I/O, read no clock and take no lock. The reply machine
+/// also runs its wire's decoder and the fold, which may record tracing
+/// fields and mint an id for a tool call that came without one.
 pub trait Machine {
     /// What the owner asks of the session.
     type Command;
@@ -132,6 +134,8 @@ pub struct Session<M: Machine> {
     /// Armed when the link is pending under a deadline, with the deadline
     /// it was armed for: one that moved later costs no new timer.
     timer: Option<(Duration, WasmBoxedFuture<'static, ()>)>,
+    /// The deadline that was due when the last turn stepped a frame.
+    late: Option<Duration>,
 }
 
 enum Link<D> {
@@ -149,25 +153,28 @@ impl<M: Machine<Up = Infallible>> Session<M> {
             link: Link::Opening(opening),
             tx: Tx::default(),
             timer: None,
+            late: None,
         }
     }
 
     /// Run one turn: step the machine with the link's next input, or with
     /// [`Input::Tick`] when the link is pending and the timer `clock` set
     /// for the machine's deadline fired. An input in hand comes before a
-    /// tick that is due. `Break`, the step's error and the link's end or
-    /// failure each drop the link for good: every later turn is `Break`.
+    /// tick that is due, but a frame that leaves a due deadline where it was
+    /// is followed by the tick. `Break`, the step's error and the link's end
+    /// or failure each drop the link for good: every later turn is `Break`.
     pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Turn> {
+        let due = self.machine.deadline().filter(|at| *at <= clock.now());
         let polled = match &mut self.link {
             Link::Closed => return Poll::Ready(Ok(ControlFlow::Break(()))),
-            Link::Opening(opening) => match Pin::new(opening).poll(cx) {
-                Poll::Ready(Ok(Opened { frames, meta })) => {
+            _ if due.is_some() && due == self.late => Poll::Ready(Input::Tick),
+            Link::Opening(opening) => Pin::new(opening).poll(cx).map(|opened| match opened {
+                Ok(Opened { frames, meta }) => {
                     self.link = Link::Open(frames);
-                    Poll::Ready(Input::Opened(meta))
+                    Input::Opened(meta)
                 }
-                Poll::Ready(Err(error)) => Poll::Ready(Input::Failed(error)),
-                Poll::Pending => Poll::Pending,
-            },
+                Err(error) => Input::Failed(error),
+            }),
             Link::Open(frames) => Pin::new(frames).poll_next(cx).map(|next| match next {
                 Some(Ok(frame)) => Input::Frame(frame),
                 Some(Err(error)) => Input::Failed(error),
@@ -181,8 +188,7 @@ impl<M: Machine<Up = Infallible>> Session<M> {
                     self.timer = None;
                     return Poll::Pending;
                 };
-                // An earlier deadline replaces the timer. A later one waits
-                // the timer out and arms the next, with no tick between.
+                // An earlier deadline replaces the timer; a later one waits it out, with no tick.
                 self.timer.take_if(|(armed, _)| *armed > at);
                 let (_, timer) = self
                     .timer
@@ -193,6 +199,7 @@ impl<M: Machine<Up = Infallible>> Session<M> {
                 }
             },
         };
+        self.late = due.filter(|_| matches!(input, Input::Frame(_)));
         let last = matches!(input, Input::Eof | Input::Failed(_));
         let flow = self.machine.step(clock.now(), input, &mut self.tx);
         if last || !matches!(flow, Ok(ControlFlow::Continue(()))) {

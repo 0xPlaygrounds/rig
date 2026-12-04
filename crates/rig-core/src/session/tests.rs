@@ -40,8 +40,7 @@ impl Clock for Manual {
     }
 }
 
-// `None` is the stall.
-type Flow = Poll<Option<ControlFlow<()>>>;
+type Flow = Poll<Option<ControlFlow<()>>>; // `None` is the stall.
 const MORE: Flow = Poll::Ready(Some(ControlFlow::Continue(())));
 const DONE: Flow = Poll::Ready(Some(ControlFlow::Break(())));
 
@@ -67,14 +66,17 @@ fn a_tick_comes_when_the_injected_clock_reaches_the_deadline_wherever_it_moved()
 }
 
 #[test]
-fn an_input_in_hand_comes_before_a_due_tick_and_a_link_that_ended_is_not_polled_again() {
+fn an_input_in_hand_comes_before_a_due_tick_that_ready_frames_do_not_starve() {
     let now = Arc::new(AtomicU64::new(LIMIT.as_secs()));
-    // `Idle` goes on after the link's end; the tick that is due never comes.
-    let mut fed = Session::new(Idle(LIMIT), Opening::ready(Opened::once(Ok(7))));
-    assert_eq!(turns(&mut fed, &now), [MORE, MORE, MORE, DONE]);
+    // The frame in hand comes first. It left the deadline due, so the tick is next.
+    let busy = Opened::new(futures::stream::repeat(Ok(7)));
+    let mut fed = Session::new(Idle(LIMIT), Opening::ready(busy));
+    assert_eq!(turns(&mut fed, &now), [MORE, MORE, Poll::Ready(None), DONE]);
     assert_eq!((fed.event(), fed.event()), (Some(7), None));
     assert_eq!(Arc::strong_count(&now), 1);
-    // It goes on after a failure too, and a completed opening panics if polled.
+    // `Idle` goes on after a link's end or failure; a completed opening panics if polled.
+    let mut ended = Session::new(Idle(2 * LIMIT), Opening::ready(Opened::once(Ok(7))));
+    assert_eq!(turns(&mut ended, &now), [MORE, MORE, MORE, DONE]);
     let mut failed = Session::new(Idle(LIMIT), Opening::failed(ProviderError::Truncated));
     assert_eq!(turns(&mut failed, &now), [MORE, DONE]);
 }

@@ -502,8 +502,8 @@ pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Opti
     pub(crate) state: State<Op>,
     /// Builds both once the link opened, told whether as a whole document.
     make: Option<M>,
-    decoder: Option<D>,
-    reassembler: Option<R>,
+    pub(crate) decoder: Option<D>,
+    pub(crate) reassembler: Option<R>,
     /// What the transport reported, which a unary reply's decoding failure
     /// carries: `None` for a stream.
     http: Option<(Option<http::StatusCode>, Option<http::HeaderMap>)>,
@@ -621,7 +621,8 @@ where
         if matches!(flow, Ok(Flow::More)) {
             return Ok(ControlFlow::Continue(()));
         }
-        // What the reassembler rebuilt is the reply's `raw`, unless null.
+        // The reply ended: only its state is kept, with what the reassembler rebuilt as `raw`.
+        (self.make, self.decoder) = (None, None);
         let rebuilt = self.reassembler.take().map(|document| document.finish());
         if let Some(document) = rebuilt.filter(|document| !document.is_null()) {
             state.raw = Some(document);
@@ -698,12 +699,10 @@ pub(crate) fn settle<Op: Operation>(
     emitted.extend(fed.err().map(Err));
     state.document = Some(raw).filter(|raw| !raw.is_null());
     let mut items = Vec::new();
-    while let Some(item) = state.take(&mut emitted) {
-        let failed = item.is_err();
+    while !matches!(items.last(), Some(Err(_)))
+        && let Some(item) = state.take(&mut emitted)
+    {
         items.push(item);
-        if failed {
-            break;
-        }
     }
     let outcome = match items.last() {
         Some(Err(error)) => Err(error.clone()),

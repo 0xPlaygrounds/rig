@@ -268,10 +268,8 @@ fn websocket_frame_to_text_maps_control_frames() {
 fn a_turn_records_the_response_its_events_rebuild() {
     let wire = test_wire("wss://api.openai.com/v1");
     let fold = ReplyFold::relayed("openai");
-    let mut reply = (
-        Turn::new(fold, wire.decoder(), Some(wire.reassembler())),
-        Default::default(),
-    );
+    let turn = Turn::new(fold, wire.decoder(), Some(wire.reassembler()));
+    let mut reply = (turn, Default::default());
     let item = json!({
         "type": "message",
         "id": "msg_1",

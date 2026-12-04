@@ -117,7 +117,7 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
     /// The reply's state and the items not taken yet.
     fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>);
     fn state(&self) -> &State<Op>;
-    /// Drop the link, keeping the state.
+    /// Drop the link and the decoder, keeping the state.
     fn abort(&mut self);
     fn into_state(self: Box<Self>) -> State<Op>;
 }
@@ -144,6 +144,7 @@ where
 
     fn abort(&mut self) {
         Session::abort(self);
+        (self.machine.decoder, self.machine.reassembler) = (None, None);
     }
 
     fn into_state(self: Box<Self>) -> State<Op> {
@@ -223,16 +224,12 @@ impl<Op: Operation> Streamed<Op> {
                 record_request_id(&self.span, state.request_id.as_deref());
             }
             self.ended = !matches!(turn, Ok(ControlFlow::Continue(())));
-            match turn {
-                Ok(ControlFlow::Continue(())) => {}
-                Ok(ControlFlow::Break(())) => {
-                    if let Some(document) = state.raw.as_ref().or(state.document.as_ref()) {
-                        trace_json(LogTarget::Completions, "reply", document);
-                    }
-                }
-                // The error is the reply's last item.
-                Err(error) => items.push_back(Err(error)),
+            let whole = state.raw.as_ref().or(state.document.as_ref());
+            if let (Ok(ControlFlow::Break(())), Some(document)) = (&turn, whole) {
+                trace_json(LogTarget::Completions, "reply", document);
             }
+            // The error is the reply's last item.
+            items.extend(turn.err().map(Err));
         }
     }
 
