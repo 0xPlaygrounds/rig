@@ -248,8 +248,9 @@ jobs:
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
 
-  # nextest does not run doctests. All features of each selected package, so
-  # feature-gated examples compile.
+  # nextest does not run doctests. All features of each selected package but
+  # the store ones, the graph `stable / test` caches; the stores' doctests
+  # run in `stable / services`.
   doctest:
     name: stable / doctest
     needs: plan

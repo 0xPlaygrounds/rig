@@ -247,7 +247,7 @@ fn diff_plan(
     })
 }
 
-/// The packages `tests` and `service-tests` run in full: the workspace,
+/// The packages the test and doctest checks run in full: the workspace,
 /// every package with all its features, split by [`plan::scoped`]'s rule.
 fn full_scope(graph: &graph::Graph, id: &str) -> Option<plan::Scope> {
     let every = graph
@@ -255,7 +255,7 @@ fn full_scope(graph: &graph::Graph, id: &str) -> Option<plan::Scope> {
         .iter()
         .map(|p| (p.name.clone(), graph::Features::All))
         .collect();
-    ["tests", "service-tests"]
+    ["tests", "service-tests", "doctests", "store-doctests"]
         .contains(&id)
         .then(|| plan::Scope::Packages(plan::scoped(id, graph, &every)))
 }

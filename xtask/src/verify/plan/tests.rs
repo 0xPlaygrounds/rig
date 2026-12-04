@@ -85,6 +85,19 @@ fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
     assert_eq!(plan.get("guard-facade-features"), Some(&Scope::Full));
 }
 
+/// A core change's doctests build what the test run builds, and its store
+/// doctests what the service suites build, so each reuses that build.
+#[test]
+fn a_core_change_leaves_the_store_doctests_to_the_services_job() {
+    let plan = planned(&["crates/rig-core/src/lib.rs"]);
+    let tests = packages(&plan, "tests");
+    assert!(tests.contains_key("rig-core"));
+    assert_eq!(packages(&plan, "doctests"), tests);
+    let services = packages(&plan, "service-tests");
+    assert!(services.contains_key("rig-lancedb"));
+    assert_eq!(packages(&plan, "store-doctests"), services);
+}
+
 #[test]
 fn a_shared_input_or_a_path_in_no_package_runs_everything() {
     let full = full(&checks::all());

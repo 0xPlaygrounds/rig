@@ -37,7 +37,14 @@ pub(crate) enum Scope {
 pub(crate) type Plan = BTreeMap<String, Scope>;
 
 /// The checks whose commands take a package scope.
-pub(crate) const SCOPED: [&str; 5] = ["tests", "doctests", "docs", "clippy", "service-tests"];
+pub(crate) const SCOPED: [&str; 6] = [
+    "tests",
+    "doctests",
+    "store-doctests",
+    "docs",
+    "clippy",
+    "service-tests",
+];
 
 /// Packages the main test run leaves to their own checks: the Docker suites
 /// (`service-tests`), the trybuild and proc-macro tests (`derive`), the
@@ -339,24 +346,36 @@ pub(crate) fn scoped(
             .and_then(|p| graph.packages.get(p))
             .is_some_and(|p| p.lib)
     };
-    tests
+    let selected: BTreeMap<String, Features> = tests
         .iter()
         .filter_map(|(name, features)| {
             let keep = match id {
                 // Every service suite sits behind a store feature: with none
-                // the suite would run zero tests.
-                "service-tests" => {
+                // the suite would run zero tests. `store-doctests` selects the
+                // same, so its build reuses the suites'.
+                "service-tests" | "store-doctests" => {
                     STORES.contains(&name.as_str())
                         || (name.as_str() == "rig-service-tests"
                             && *features != Features::Default(BTreeSet::new()))
                 }
-                "tests" => return main_run(graph, name, features).map(|f| (name.clone(), f)),
-                "doctests" | "docs" => lib(name) && name.as_str() != "rig-service-tests",
+                // Doctests run over the test run's packages and features, so
+                // the cache it saves covers them. The stores' doctests run in
+                // `store-doctests`, rig-derive's in `derive`.
+                "tests" | "doctests" => {
+                    return main_run(graph, name, features).map(|f| (name.clone(), f));
+                }
+                "docs" => lib(name) && name.as_str() != "rig-service-tests",
                 _ => true,
             };
             keep.then(|| (name.clone(), features.clone()))
         })
-        .collect()
+        .collect();
+    // `cargo test --doc` skips a package without a library, but fails when
+    // no selected package has one.
+    if id.ends_with("doctests") && !selected.keys().any(|name| lib(name)) {
+        return BTreeMap::new();
+    }
+    selected
 }
 
 /// How the main test run (`tests`) runs `name`, selected with `features`:
@@ -369,6 +388,11 @@ fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> 
     if OWN_CHECK.contains(&name) || STORES.contains(&name) || package.untested_example {
         return None;
     }
+    Some(without_stores(graph, p, features))
+}
+
+/// Package `p`'s `features`, without the features that bring in a store.
+fn without_stores(graph: &Graph, p: usize, features: &Features) -> Features {
     let store = |f: &str| {
         graph
             .resolve(p, &Features::Default(BTreeSet::from([f.to_owned()])), true)
@@ -376,7 +400,12 @@ fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> 
             .any(|&q| STORES.contains(&graph.name(q)))
     };
     let requested: Vec<&str> = match features {
-        Features::All => package.feature_names().collect(),
+        Features::All => graph
+            .packages
+            .get(p)
+            .into_iter()
+            .flat_map(|package| package.feature_names())
+            .collect(),
         Features::Default(extra) => extra.iter().map(String::as_str).collect(),
     };
     let kept: BTreeSet<String> = requested
@@ -385,8 +414,8 @@ fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> 
         .map(|f| (*f).to_owned())
         .collect();
     match features {
-        Features::All if kept.len() == requested.len() => Some(Features::All),
-        _ => Some(Features::Default(kept)),
+        Features::All if kept.len() == requested.len() => Features::All,
+        _ => Features::Default(kept),
     }
 }
 

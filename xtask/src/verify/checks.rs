@@ -506,6 +506,9 @@ pub(super) fn all() -> Vec<Check> {
                 cargo(&["test", "--locked", "-p", "rig-derive", "--doc"]),
             ],
         ),
+        // In full the planner runs both over `plan::scoped`'s packages:
+        // `doctests` in the test run's graph, `store-doctests` in the
+        // service suites' graph, in the services job.
         check(
             "doctests",
             vec![cargo(&[
@@ -515,6 +518,10 @@ pub(super) fn all() -> Vec<Check> {
                 "--workspace",
                 "--all-features",
             ])],
+        ),
+        check(
+            "store-doctests",
+            vec![cargo(&["test", "--locked", "--doc"])],
         ),
         check(
             "docs",
@@ -711,7 +718,7 @@ pub(crate) fn job(id: &str) -> &'static str {
     match id {
         "fmt" | "source-guards" | "tooling" | "acceptance" | "bank" => "guards",
         "tests" => "test",
-        "service-tests" => "services",
+        "service-tests" | "store-doctests" => "services",
         "doctests" => "doctest",
         "docs" => "doc",
         "clippy" => "clippy",
@@ -759,7 +766,7 @@ pub(crate) fn scoped(
                 &[],
             )]
         }
-        "doctests" => vec![with(&["test", "--locked", "--doc"], &[])],
+        "doctests" | "store-doctests" => vec![with(&["test", "--locked", "--doc"], &[])],
         "docs" => {
             vec![with(&["doc", "--locked", "--no-deps"], &[]).env("RUSTDOCFLAGS", "-D warnings")]
         }
