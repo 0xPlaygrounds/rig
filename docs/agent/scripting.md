@@ -26,9 +26,11 @@ failures go to stderr.
 
 | Code | When |
 | --- | --- |
-| 0 | The turn ended with an answer. |
+| 0 | The turn ended with an answer, a slash command succeeded, or a run restarted on a reload had nothing left to do. |
 | 1 | The turn failed or ended with no answer, or a plugin such as the budget stopped its work, answer or not. |
+| 1 | No model can be reached and none was named. |
 | 1 | The agent did not start because `RIG_HOME/settings.toml` cannot be read, is not TOML or has a `[plugins]` table that does not read. stderr says why. |
+| 2 | `rig -p` got no prompt and nothing was piped in. |
 | 2 | A slash command was refused. |
 | 2 | A plugin's settings table does not read. |
 | 2 | Piped input is over 64 MiB, fails to read or is not UTF-8. |
@@ -37,7 +39,9 @@ failures go to stderr.
 | 2 | `rig -r <id or name> -p` with no prompt found no turn to carry on ([Resuming](#resuming-a-session)). |
 | 130 | The run was cut off, as by a signal or a reader of stdout that went away. |
 
-A run of several turns exits with the worst of their codes.
+A run of several turns exits with the worst of their codes. A launcher that
+a signal such as SIGTERM ends exits as that signal says (143), while its
+agent's `exit` line says 130.
 
 ### Slash commands
 
@@ -55,7 +59,7 @@ A prompt may be a slash command, such as `rig -p "/login chatgpt"`.
 | Stream | On a terminal | Piped or redirected |
 | --- | --- | --- |
 | stdout | The answer's markdown, drawn and word-wrapped to the terminal's width (`COLUMNS`, else its size), with code lines kept whole | The answer's raw markdown, unchanged |
-| stderr | Each tool call, dim, after the narration before it, fit to the width of the terminal stderr is | Failures, notices and each tool's progress lines, but no row per tool call |
+| stderr | Failures, warnings and each tool's progress lines (every notice for a slash command), and a dim row per tool call after the narration before it, fit to the width of the terminal stderr is | The same, with no narration and no row per tool call |
 
 The rows for tool calls show on a terminal stderr whatever stdout is. A
 shell call shows its command, one line per command line, wrapped. `read`,
@@ -111,12 +115,13 @@ final answers.
   order as a chain.
 - Each runs for at most 600 seconds unless the call gives its own
   `timeout`.
-- `[helpers] at_once` and `timeout_secs` in `settings.toml` change both,
-  with no upper bound.
+- `[helpers] at_once` and `timeout_secs` in `settings.toml` change both.
+  Each is at least 1.
 
 What a child spends, its own helpers included, is the caller's as it
 reports it. `/usage` shows it live as purpose `helper`, beside what each
 agent and the agents below it spent.
 
-A helper runs the same home's build as its parent, and gets its budget from
-it ([Budget](terminal.md#budget)).
+A helper is a fresh `rig -p --json` in the same home, so plugins changed
+since its parent started can give it another build. It gets its budget from
+its parent ([Budget](terminal.md#budget)).

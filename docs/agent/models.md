@@ -47,7 +47,9 @@ effort = "high"   # or "default", "off", another level, or "1024 tokens"
 - You may set both by hand. Rig rewrites only those two keys and keeps your
   comments.
 - `effort` is read the way the starting model reads `/effort`. A value that
-  model does not take is reset to its default with a warning.
+  is not `default`, `off`, a level or `<n> tokens` refuses the start and
+  names the key. A value that model does not take is reset to its default
+  with a warning.
 - A project's `[model]` is not read.
 - `-m`, an editor's choice over ACP and an automatic pick are never saved.
 
@@ -130,7 +132,8 @@ Once signed in, `/model` lists the plan's models as `chatgpt/...`, marked
 - Rig asks once per run, when first needed, and once more if ChatGPT refuses
   a model it listed.
 - Until ChatGPT answers, the models are marked as being checked.
-- A timeout or an unavailable backend is retried as a model call is.
+- A timeout or an unavailable backend is retried up to twice, with a model
+  call's waits. `[retry]` does not change this.
 - If it still cannot be asked, the plan's models are refused with the
   reason. The next request asks again, after any wait ChatGPT asked for, and
   so does `/model` 10 seconds later.

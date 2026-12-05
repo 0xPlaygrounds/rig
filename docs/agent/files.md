@@ -2,7 +2,7 @@
 
 Part of the [agent guide](../agent.md).
 
-Every file rig writes lives under `RIG_HOME`, the home, which defaults to
+Every file rig keeps for itself lives under `RIG_HOME`, the home, which defaults to
 `~/.rig`. Several `rig` processes can share one home. Set `RIG_HOME` to put
 everything elsewhere, for example under a cache directory.
 
@@ -70,10 +70,12 @@ The settings tables this guide describes:
 | `[plugins]` | [Plugins](plugins.md#settingstoml) |
 | `[model]` | [Models](models.md#what-a-new-session-starts-with) |
 | `[login]` | [Models](models.md#signing-in) |
-| `[status]`, `[activity]` | [The terminal view](terminal.md#the-status-line) |
+| `[status]` | [The terminal view](terminal.md#hiding-parts) |
+| `[activity]` | [The terminal view](terminal.md#other-rows-and-marks) |
 | `[budget]` | [Budget](terminal.md#budget) |
 | `[fold]` | [Folded output](terminal.md#folded-output) |
-| `[compaction]`, `[retry]`, `[tools]` | [Context](context.md#compaction) |
+| `[compaction]` | [Context](context.md#compaction) |
+| `[retry]`, `[tools]` | [Context](context.md#retries) |
 | `[remote.hosts]` | [Remote hosts](tools.md#remote-hosts) |
 | `[subagents]` | [Subagents](tools.md#subagents) |
 | `[helpers]` | [Helpers](scripting.md#helpers) |

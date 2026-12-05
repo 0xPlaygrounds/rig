@@ -13,8 +13,8 @@ compaction, usage, activity, each tool, `@path` attachments, `/reload`,
 
 Each comes from a plugin crate in [`plugins/`](../../plugins), most from
 [`rig-basics`](../../plugins/rig-basics), so any of them can be turned off
-or replaced. The
-[`rig-harness` README](../../crates/rig-harness/README.md) lists them.
+or replaced. `rig plugin list` lists them, and the
+[`rig-basics` README](../../plugins/rig-basics/README.md) lists its modules.
 
 The agent is built with exactly the plugins that are on, which it adds as
 one Bevy `PluginGroup`. So turning a plugin on or off, or changing an
@@ -23,7 +23,8 @@ generated crate compiles again, and a plugin's own crate the first time it
 is on.
 
 Only your `settings.toml` says which plugins run. A helper, `/reload` and
-anything else a session starts run the same home's build.
+anything else a session starts run the same home's build, as the settings
+are then.
 
 ## Quick reference
 
@@ -261,8 +262,8 @@ Without a terminal:
 
 - `/plugins` prints each plugin's name, type path and state.
 - `/plugins defaults` asks nothing and prints the `rig plugin enable` and
-  `rig plugin disable` commands that do it from a shell. Under `rig -p` it
-  counts as a refused command and exits 2.
+  `rig plugin disable` commands that do it from a shell. When there is
+  something to go back to, `rig -p "/plugins defaults"` exits 2.
 
 When `settings.toml` does not read, `/plugins` names the file, the error
 and its fix instead of opening.
@@ -305,7 +306,7 @@ the details.
 | [`rig-fold`](../../plugins/rig-fold) | `rig_fold::FoldPlugin` | [Folded output](terminal.md#folded-output) in the terminal view. |
 | [`rig-traffic`](../../plugins/rig-traffic) | On by default | Optionally records provider HTTP exchanges in the session's `traffic.jsonl`. Its README covers `--traffic-log`, persistent settings, transport coverage, and joining traffic with the separately enabled effect log. |
 
-`rig-basics` has optional plugins of its own:
+Some of `rig-basics`' own optional plugins:
 
 | Plugin | Type path | Where it is described |
 | --- | --- | --- |
@@ -314,6 +315,7 @@ the details.
 | Redaction | `rig_basics::redact::RedactPlugin` | [Redaction](sessions.md#redaction) |
 | Budget | `rig_basics::budget::BudgetPlugin` | [Budget](terminal.md#budget) |
 | Helpers | `rig_basics::helpers::HelpersPlugin` | [Helpers](scripting.md#helpers) |
+| Effect log | `rig_basics::telemetry::effect_log::EffectLogPlugin` | [Files](files.md#sign-in-and-sessions) |
 
 ## Code mode
 
@@ -354,12 +356,12 @@ A fan-out that reviews three directories at once and gathers the findings:
 ### Limits
 
 `[steel]` in `RIG_HOME/settings.toml` changes each limit, with no upper
-bound:
+bound (`max_seconds` is at least 1):
 
 | Key | Default | What it bounds |
 | --- | --- | --- |
 | `max_seconds` | 60 | Seconds of execution. Waits on agents and tools are not counted. |
 | `max_calls` | 1000 | Calls to agents and tools. |
-| `max_output_bytes` | 64 KiB | What the program prints and returns. |
+| `max_output_bytes` | `65536` (64 KiB) | What the program prints and returns. |
 
 Esc stops a program sooner.

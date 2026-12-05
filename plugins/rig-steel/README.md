@@ -10,5 +10,5 @@ spawns agents, sends them requests and waits for their replies. It builds on
 rig-ecs, and on rig-harness for
 its settings: `[steel]` in `RIG_HOME/settings.toml` sets `max_seconds` (60 by
 default), `max_calls` (1000) and `max_output_bytes` (64 KiB). The
-[agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md)
+[agent guide's plugins page](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md#code-mode)
 shows how to enable it and an example program.
