@@ -38,7 +38,9 @@ One task:
 
 A conversation:
   rig --json              Reads one request per line on stdin and writes
-                          events on stdout. Closing stdin ends rig at once.
+                          events on stdout. Closing stdin ends rig at once,
+                          or once it has started: a run that cannot start
+                          still writes its exit line.
                           A line of more than 64 MiB, or one that is not
                           UTF-8, is answered with an error reply, and the
                           next line is read.

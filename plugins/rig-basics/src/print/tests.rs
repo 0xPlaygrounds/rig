@@ -739,6 +739,117 @@ fn a_refused_json_run_ends_refused_whatever_its_input() {
     assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
 }
 
+/// A long-lived `--json` run with `options` besides `--json`, its lines and
+/// the sender of its request lines, before its first frame.
+fn json_conversation(
+    model: Option<&str>,
+    options: Vec<(String, Option<String>)>,
+) -> (App, Lines, Sender<RequestLine>) {
+    let invoked = Invocation {
+        model: model.map(str::to_owned),
+        flags: [vec![(JSON.to_owned(), None)], options].concat(),
+        ..Invocation::default()
+    };
+    let lines = Lines::default();
+    let (input, requests) = JsonIn::channel();
+    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    app.insert_resource(JsonOut::new(lines.clone()))
+        .insert_resource(requests)
+        .insert_resource(scripted_models([(MODEL, &silent())]))
+        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
+    app.finish();
+    app.cleanup();
+    (app, lines, input)
+}
+
+/// Ends the run's input, and runs frames until the run has started
+/// reading it and seen its end, and one more, in which an exit it asked
+/// for shows.
+fn end_input(app: &mut App, input: Sender<RequestLine>) {
+    drop(input);
+    run_until(app, |world| {
+        let mut reading = world.query_filtered::<(), (With<Requests>, With<Running>)>();
+        !world.contains_resource::<JsonIn>() && reading.iter(world).next().is_none()
+    });
+    if app.should_exit().is_none() {
+        app.update();
+    }
+}
+
+/// The code and the error of the run's `exit` line.
+fn exit_line(lines: &Lines) -> Option<(Value, String)> {
+    let exits = lines.of("exit");
+    let exit = exits.first()?;
+    let error = at(exit, "error").as_str().unwrap_or_default();
+    Some((at(exit, "code").clone(), error.to_owned()))
+}
+
+/// A long-lived `--json` run whose input ended while a plugin held its
+/// start waits for the start, and then ends refused for a `--tools` name
+/// no tool has, with its `exit` line.
+#[test]
+fn a_json_run_whose_input_ended_as_it_started_still_refuses_an_unknown_tool() {
+    let tools = (
+        rig_harness::run::TOOLS.to_owned(),
+        Some("nosuch".to_owned()),
+    );
+    let (mut app, lines, input) = json_conversation(None, vec![tools]);
+    let starting = app.world_mut().spawn(Starting).id();
+    end_input(&mut app, input);
+    assert_eq!(app.should_exit(), None, "the start is not over");
+    app.world_mut().despawn(starting);
+    run_until(&mut app, |_| false);
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
+    let exit = exit_line(&lines);
+    assert!(
+        matches!(&exit, Some((code, error)) if *code == 2 && error.contains("unknown tool `nosuch`")),
+        "{exit:?}"
+    );
+}
+
+/// With nothing wrong, such a run ends cleanly once it has started, with
+/// no `exit` line.
+#[test]
+fn a_json_run_whose_input_ended_as_it_started_ends_cleanly_once_started() {
+    let (mut app, lines, input) = json_conversation(None, Vec::new());
+    let starting = app.world_mut().spawn(Starting).id();
+    end_input(&mut app, input);
+    assert_eq!(app.should_exit(), None, "the start is not over");
+    app.world_mut().despawn(starting);
+    run_until(&mut app, |_| false);
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+    assert_eq!(lines.of("exit"), Vec::<Value>::new());
+}
+
+/// Input that ends while the run waits to see whether its model connected
+/// does not end it first: a `--model` the catalog lacks still ends it
+/// refused, with its `exit` line.
+#[test]
+fn a_json_run_whose_input_ended_as_its_model_connected_still_refuses_the_model() {
+    let (mut app, lines, input) = json_conversation(Some("nosuch/x"), Vec::new());
+    app.update();
+    let step = app.world().resource::<Run>().step;
+    assert!(matches!(step, Step::Connecting { .. }), "not connecting");
+    // The input ends in this very step, whatever the reader's thread does.
+    let world = app.world_mut();
+    let requests = world
+        .query_filtered::<Entity, With<Requests>>()
+        .single(world);
+    assert!(requests.is_ok());
+    if let Ok(requests) = requests {
+        world.entity_mut(requests).remove::<Running>();
+    }
+    world.flush();
+    drop(input);
+    run_until(&mut app, |_| false);
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
+    let exit = exit_line(&lines);
+    assert!(
+        matches!(&exit, Some((code, error)) if *code == 2 && error.contains("nosuch/x")),
+        "{exit:?}"
+    );
+}
+
 /// `rig -m <MODEL> -p hi` on `store`, killed two frames in, before any
 /// reply; its model, which got no request.
 fn killed_two_frames_in(store: &MemoryStore) -> MockCompletionModel {

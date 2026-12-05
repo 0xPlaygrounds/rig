@@ -12,7 +12,8 @@
 //! the agent exits, after its session log, with why the run failed as its
 //! `error`, and nothing is written after it. Without `-p` it is
 //! long-lived: each line on stdin is a request, answered by a `reply`
-//! line, and the end of stdin ends the agent at once. Nobody answers a
+//! line, and the end of stdin ends the agent at once, or once its start
+//! is over, so a run that cannot start still says why. Nobody answers a
 //! one-shot run's questions: each is refused, with why, unless
 //! `--answer=ID[,ID…]` ([`ANSWER`]) gives choices to answer with. A
 //! long-lived run is an [`Answerer`]: a question is an `ask` event, and
@@ -570,6 +571,10 @@ struct Run {
     /// Whether the run was interrupted before its first frame, which then
     /// exits: nothing is sent.
     interrupted: bool,
+    /// Whether a long-lived run's input ended while it was starting
+    /// ([`Step::starting`]): [`drive`] ends the run once it has started,
+    /// unless it ended first for its own reason.
+    input_ended: bool,
     /// What says that nobody reads the run's output any more, which cuts
     /// it off ([`ExitWhenUnread`]).
     unread: Option<fn() -> bool>,
@@ -699,6 +704,14 @@ enum Step {
         agent: Entity,
     },
     Done,
+}
+
+impl Step {
+    /// Whether the run has yet to learn that it can start: its `--tools`
+    /// are unchecked, or its model is not connected.
+    fn starting(self) -> bool {
+        matches!(self, Self::Start | Self::Connecting { .. })
+    }
 }
 
 /// The agents as the run reads them.
@@ -832,8 +845,14 @@ fn drive(
         }
         Step::Done => None,
     };
-    if let Some(ended) = ended {
-        end(&mut run, ended, commands);
+    match ended {
+        Some(ended) => end(&mut run, ended, commands),
+        // Started with its input ended already: nothing more can come.
+        None if run.input_ended && matches!(run.step, Step::Sent { .. } | Step::Waiting { .. }) => {
+            run.input_ended = false;
+            commands.trigger(Exit(ExitReason::Quit));
+        }
+        None => {}
     }
 }
 
@@ -1766,21 +1785,27 @@ fn listen(
 
 /// The end of stdin ends the run; as cut off when the replies it asked
 /// for passed [`pipes::BACKLOG_LIMIT`] unread, which a last batch of
-/// requests may do in the frame its input ends.
+/// requests may do in the frame its input ends. Input that ends while the
+/// run is starting ([`Step::starting`]) ends it once it has started
+/// ([`drive`]), so a refused `--tools`, a refused `--model` or no model to
+/// reach still ends it with its own code.
 fn input_ended(
     ended: On<Remove<Running>>,
     requests: Query<(), With<Requests>>,
     out: Option<Res<JsonOut>>,
+    run: Option<ResMut<Run>>,
     mut commands: Commands,
 ) {
-    if requests.contains(ended.entity) {
-        let unread = out.is_some_and(|out| out.out.is_gone());
-        let reason = if unread {
-            ExitReason::Signal
-        } else {
-            ExitReason::Quit
-        };
-        commands.trigger(Exit(reason));
+    if !requests.contains(ended.entity) {
+        return;
+    }
+    if out.is_some_and(|out| out.out.is_gone()) {
+        commands.trigger(Exit(ExitReason::Signal));
+        return;
+    }
+    match run {
+        Some(mut run) if run.step.starting() => run.input_ended = true,
+        _ => commands.trigger(Exit(ExitReason::Quit)),
     }
 }
 
