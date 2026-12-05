@@ -34,6 +34,12 @@ async fn an_error_is_the_last_item_and_finish_returns_it() {
     assert_eq!(partial.text(), "kept", "the text taken so far stays");
     let finished = stream.finish().await.expect_err("the error stands");
     assert_eq!(finished.to_string(), yielded.to_string());
+    // Items behind an error are dropped with it, as when a fold rejects the first of a frame's.
+    let mut stream = stream_of(vec![]);
+    let items = stream.reading.reply().1;
+    items.extend((0..2).map(|_| Err(ProviderError::Truncated)));
+    assert!(stream.next().await.is_some_and(|item| item.is_err()));
+    assert!(stream.reading.reply().1.is_empty());
 }
 
 /// A reply the provider did not end is a failed turn by construction: its
@@ -61,36 +67,26 @@ async fn a_partial_turn_after_an_error_is_marked_failed() {
 /// more.
 #[tokio::test]
 async fn anthropic_partial_usage_reaches_the_relay_before_content() {
+    use crate::driver::{Opened, Opening, Reply};
     use crate::providers::anthropic::streaming::MessagesDecoder;
     use crate::providers::anthropic::wire::Quirks;
-    use crate::wire::{Decoder, Out, WireEvent, WireFrame};
+    use crate::wire::{WireFrame, document::Unreassembled};
 
-    let shared = Arc::new(Mutex::new(Shared::new(ReplyFold::relayed("anthropic"))));
-    let writer = Arc::clone(&shared);
-    let reading = async_stream::stream! {
-        let mut decoder = MessagesDecoder::new(Quirks::anthropic());
-        for frame in [
-            serde_json::json!({"type": "message_start", "message": {
-                "id": "msg_1", "type": "message", "role": "assistant",
-                "model": "claude-sonnet-4-6", "content": [],
-                "usage": {"input_tokens": 10, "output_tokens": 0}
-            }}),
-            serde_json::json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 3}}),
-        ] {
-            if let WireEvent::Known(event) = decoder.classify(WireFrame::Text(frame.to_string())) {
-                let result = decoder.decode(event, Out::new(&writer));
-                assert!(result.is_ok(), "{result:?}");
-            }
-            yield ();
-        }
-        futures::future::pending::<()>().await;
-    };
-    let stream = CompletionStream::new(
-        Box::pin(reading),
-        shared,
-        tracing::Span::none(),
-        "anthropic",
-    );
+    let frames = [
+        serde_json::json!({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-4-6", "content": [],
+            "usage": {"input_tokens": 10, "output_tokens": 0}
+        }}),
+        serde_json::json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 3}}),
+    ]
+    .map(|frame| Ok(WireFrame::Text(frame.to_string())));
+    let frames = futures::stream::iter(frames).chain(futures::stream::pending());
+    let decoder = MessagesDecoder::new(Quirks::anthropic());
+    let fold = ReplyFold::relayed("anthropic");
+    let reply = Reply::new(fold, decoder, None::<Unreassembled>);
+    let reading = crate::session::Session::new(reply, Opening::ready(Opened::new(frames)));
+    let stream = CompletionStream::new(Box::new(reading), tracing::Span::none(), "anthropic");
     let mut relay = stream.into_relay();
     assert!(matches!(relay.next().await, Some(Ok(Relayed::Origin(_)))));
     for output in [0, 3] {

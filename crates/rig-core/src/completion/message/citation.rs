@@ -281,28 +281,24 @@ impl Text {
 /// Attach `wire` to `text`, the block the provider's item at `index` became:
 /// each span resolved to bytes of the text, after `kept`, the citations the
 /// block holds already. A span that does not resolve, or covers other text
-/// than the provider quoted, drops its citation with a warning; a citation
-/// never fails a reply. The completion fold is the only caller.
+/// than the provider quoted, drops its citation; a citation never fails a
+/// reply. Returns why each dropped citation was dropped, for the caller to
+/// report. The completion fold is the only caller.
 pub(crate) fn attach(
     text: &mut Text,
     kept: Vec<Citation>,
     wire: Vec<WireCitation>,
-    provider: &str,
-    index: usize,
-) {
-    let mut list = kept;
+) -> Vec<&'static str> {
+    let (mut list, mut dropped) = (kept, Vec::new());
     for citation in wire {
         let WireCitation { span, sources } = citation;
-        let span = match span.map(|span| resolve(&text.text, &span)).transpose() {
-            Ok(span) => span,
-            Err(reason) => {
-                tracing::warn!(provider, index, reason, "dropped a citation");
-                continue;
-            }
-        };
-        list.push(Citation { span, sources });
+        match span.map(|span| resolve(&text.text, &span)).transpose() {
+            Ok(span) => list.push(Citation { span, sources }),
+            Err(reason) => dropped.push(reason),
+        }
     }
     text.bind(list);
+    dropped
 }
 
 /// The byte span `span` names in `text`.

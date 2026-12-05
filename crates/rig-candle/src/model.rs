@@ -361,7 +361,7 @@ impl rig_core::wire::Wire for Generation {
     type Payload = CandleRequest;
     type Frame = CandleFrame;
     type Event = CandleFrame;
-    type Decoder<'id> = CandleAdapter<'id>;
+    type Decoder = CandleAdapter;
     type Reassembler = CandleDocument;
 
     fn describe(&self) -> rig_core::wire::Descriptor<'_> {
@@ -397,8 +397,8 @@ impl rig_core::wire::Wire for Generation {
         Ok(CandleRequest { request, params })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        CandleAdapter::default()
+    fn decoder(&self) -> Self::Decoder {
+        CandleAdapter
     }
 }
 
@@ -522,11 +522,9 @@ impl rig_core::wire::document::Reassemble<CandleFrame> for CandleDocument {
 /// reply is truncated. Local generation has no provider items: every block
 /// is canonical.
 #[derive(Default)]
-pub struct CandleAdapter<'id> {
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
-}
+pub struct CandleAdapter;
 
-impl<'id> rig_core::wire::Decoder<'id, Completion, CandleFrame> for CandleAdapter<'id> {
+impl rig_core::wire::Decoder<Completion, CandleFrame> for CandleAdapter {
     type Event = CandleFrame;
 
     fn classify(&self, frame: CandleFrame) -> WireEvent<Self::Event> {
@@ -536,7 +534,7 @@ impl<'id> rig_core::wire::Decoder<'id, Completion, CandleFrame> for CandleAdapte
     fn decode(
         &mut self,
         frame: CandleFrame,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let event = match frame {
             CandleFrame::Event(event) => event,

@@ -7,8 +7,9 @@ use crate::completion::{CompletionRequest, CompletionResponse};
 use crate::message::AssistantContent;
 use crate::operation::Completion;
 use crate::providers::ollama::OllamaConfig;
+use crate::session::{Input, Machine};
 use crate::streaming::{Item, PartKind, StreamEvent};
-use crate::wire::{Call, Mode, Operation, Shared, Wire};
+use crate::wire::{Call, Mode, Operation, Wire};
 use serde_json::json;
 
 const MODEL: &str = "llama3.2";
@@ -68,27 +69,30 @@ fn blocks(response: &CompletionResponse) -> Vec<(&'static str, String)> {
 /// The events the consumer has seen after each of `records` is decoded,
 /// before the reply ends: what streaming shows as it goes.
 fn events_after_each(model: &str, records: &[Value]) -> Vec<Vec<StreamEvent>> {
+    stepped(model, 0, records)
+}
+
+/// [`events_after_each`], for a reply whose rig-issued call ids come from `seed`.
+fn stepped(model: &str, seed: u128, records: &[Value]) -> Vec<Vec<StreamEvent>> {
     let wire = OllamaConfig::new().native_completion(model);
     let describe = wire.describe();
     let fold = Completion::fold(
         &CompletionRequest::new("hi"),
         &mut Call::new(&describe, Mode::Streaming),
-    );
-    let shared = std::sync::Mutex::new(Shared::new(fold));
-    let mut decoder = wire.decoder();
+    )
+    .seeded(seed);
+    let mut reply = crate::driver::Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
+    let mut out = crate::driver::Emitted::<Completion, _>::default();
     let mut seen = Vec::new();
     let mut taken = Vec::new();
     for frame in frames(records) {
-        crate::driver::step(
-            &mut decoder,
-            None::<&mut crate::wire::document::Unreassembled>,
-            &shared,
-            frame,
-        )
-        .map(drop)
-        .expect("the record decodes");
-        let mut shared = shared.lock().expect("the reply is not poisoned");
-        while let Some(item) = shared.take() {
+        let turn = reply.step(
+            std::time::Duration::ZERO,
+            Input::Frame(crate::link::Sole, frame),
+            &mut out,
+        );
+        assert!(turn.is_ok(), "the record decodes: {turn:?}");
+        while let Some(item) = reply.state.take(&mut out.events) {
             if let Ok(Item::Event(event)) = item {
                 taken.push(event);
             }
@@ -188,6 +192,39 @@ fn thinking_is_reasoning() {
             ("text", "Blue.".to_owned())
         ]
     );
+}
+
+/// The same frames from the same id seed give the same events, ids and all:
+/// a step draws no entropy. The ids a reply issues for calls the daemon did
+/// not name differ from each other, and come from the seed.
+#[test]
+fn a_reply_stepped_twice_from_one_seed_emits_the_same_events_and_call_ids() {
+    let call = |city: &str| json!({"function": {"name": "weather", "arguments": {"city": city}}});
+    let records = [
+        record(
+            MODEL,
+            json!({"role": "assistant", "content": "", "tool_calls": [call("Paris"), call("Rome")]}),
+        ),
+        done(MODEL, "stop"),
+    ];
+    let ids = |events: &[StreamEvent]| -> Vec<String> {
+        let ended = events.iter().filter_map(|event| match event {
+            StreamEvent::End {
+                content: AssistantContent::ToolCall(call),
+                ..
+            } => Some(call.id.wire().into_owned()),
+            _ => None,
+        });
+        ended.collect()
+    };
+    let first = stepped(MODEL, 7, &records).pop().unwrap_or_default();
+    let again = stepped(MODEL, 7, &records).pop().unwrap_or_default();
+    let other = stepped(MODEL, 1 << 90, &records).pop().unwrap_or_default();
+    assert_eq!(first, again);
+    let issued = ids(&first);
+    assert_eq!(issued.len(), 2);
+    assert_ne!(issued.first(), issued.last());
+    assert!(ids(&other).iter().all(|id| !issued.contains(id)));
 }
 
 /// Ollama sends each call whole, its arguments an object. Each call starts

@@ -56,6 +56,9 @@ pub mod image_generation;
 /// Not part of rig-core's stable public API.
 #[doc(hidden)]
 pub mod json_utils;
+#[cfg(any(test, feature = "kit"))]
+pub mod kit;
+pub mod link;
 pub mod loaders;
 pub mod markers;
 pub mod model;
@@ -66,6 +69,7 @@ pub mod providers;
 pub mod redact;
 pub mod rerank;
 pub mod serve;
+pub mod session;
 
 pub mod streaming;
 pub mod structured_output;

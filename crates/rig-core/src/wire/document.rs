@@ -99,14 +99,14 @@ impl<Op: Operation<Emit = Free>> Serves<Op> for Unreassembled {}
 /// The document `frames` rebuild: each frame `decoder` classifies as known
 /// is handed to `reassembler`, as the driver hands it.
 #[cfg(test)]
-pub(crate) fn rebuild<'id, Op, F, D, R>(
+pub(crate) fn rebuild<Op, F, D, R>(
     decoder: &D,
     mut reassembler: R,
     frames: impl IntoIterator<Item = F>,
 ) -> serde_json::Value
 where
     Op: Operation,
-    D: super::Decoder<'id, Op, F>,
+    D: super::Decoder<Op, F>,
     R: Reassemble<D::Event>,
 {
     for frame in frames {

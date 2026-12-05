@@ -94,7 +94,7 @@ impl Wire for Embeddings {
     type Payload = EmbeddingBatch;
     type Frame = EmbeddingFrame;
     type Event = EmbeddingFrame;
-    type Decoder<'id> = EmbeddingsDecoder;
+    type Decoder = EmbeddingsDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -124,7 +124,7 @@ impl Wire for Embeddings {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         EmbeddingsDecoder::default()
     }
 }
@@ -175,7 +175,7 @@ pub struct EmbeddingsDecoder {
     failure: Option<ProviderError>,
 }
 
-impl<'id> Decoder<'id, rig_core::operation::Embedding, EmbeddingFrame> for EmbeddingsDecoder {
+impl Decoder<rig_core::operation::Embedding, EmbeddingFrame> for EmbeddingsDecoder {
     type Event = EmbeddingFrame;
 
     fn classify(&self, frame: EmbeddingFrame) -> WireEvent<EmbeddingFrame> {
@@ -185,7 +185,7 @@ impl<'id> Decoder<'id, rig_core::operation::Embedding, EmbeddingFrame> for Embed
     fn decode(
         &mut self,
         frame: EmbeddingFrame,
-        _out: Out<'id, rig_core::operation::Embedding>,
+        _out: Out<'_, rig_core::operation::Embedding>,
     ) -> Result<Flow, ProviderError> {
         let (document, response) = match frame {
             EmbeddingFrame::Embedded { document, response } => (document, response),
@@ -208,7 +208,7 @@ impl<'id> Decoder<'id, rig_core::operation::Embedding, EmbeddingFrame> for Embed
 
     fn eof(
         &mut self,
-        mut out: Out<'id, rig_core::operation::Embedding>,
+        mut out: Out<'_, rig_core::operation::Embedding>,
     ) -> Result<Flow, ProviderError> {
         if let Some(error) = self.failure.take() {
             return Err(error);

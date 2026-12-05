@@ -356,7 +356,7 @@ impl Wire for Speech {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = Value;
-    type Decoder<'id> = DocumentDecoder<AudioGeneration, Value>;
+    type Decoder = DocumentDecoder<AudioGeneration, Value>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -383,7 +383,7 @@ impl Wire for Speech {
 
     /// The last audio item of an interaction, with its usage and identity.
     /// An interaction with no inline audio is a response error.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(
             |body| classify_marker_keyed_frame(body, &["steps", "status", "usage", "id"]),
             speech_of,

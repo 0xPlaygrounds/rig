@@ -19,9 +19,10 @@ use super::chat::PLAN;
 use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{CallId, Source, SourceLocation, ToolName};
+use crate::message::{Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
+use crate::wire::reply::Note;
 use crate::wire::{Decoder, Flow, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
 
 /// The stream's event tags; any other tag classifies as unknown.
@@ -218,7 +219,7 @@ impl ChatDecoder {
                 .unwrap_or_default(),
         ) {
             Ok(name) => {
-                let id = CallId::from_wire(&id);
+                let id = out.call_id(&id);
                 out.open(index, Block::Call { id, name }, item)?;
             }
             // A nameless call: the writer drops it with a warning.
@@ -267,10 +268,8 @@ impl ChatDecoder {
             )?
         };
         let Some(kind) = self.started.get(&index) else {
-            tracing::warn!(
-                index,
-                "Cohere cited a block the reply never opened; dropping it"
-            );
+            let what = "Cohere cited a block the reply never opened; dropping it";
+            out.note(Note::Item(what, index));
             return Ok(());
         };
         if *kind == Kind::Text
@@ -491,7 +490,7 @@ fn usage_of(usage: Option<&Value>) -> Result<Usage, ProviderError> {
     })
 }
 
-impl<'id> Decoder<'id, Completion> for ChatDecoder {
+impl Decoder<Completion> for ChatDecoder {
     type Event = ChatEvent;
 
     /// A stream event by its `type`; a frame without one is the whole
@@ -521,7 +520,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
     fn decode(
         &mut self,
         event: ChatEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event.kind() {
             "" => return self.whole(&event.fields, out),

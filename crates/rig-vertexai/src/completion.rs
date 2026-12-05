@@ -63,7 +63,7 @@ impl Wire for GenerateContent {
     /// ([`rest_chunk`]) and read by the Gemini API's decoder.
     type Frame = GenerateContentChunk;
     type Event = GenerateContentChunk;
-    type Decoder<'id> = GenerateContentDecoder;
+    type Decoder = GenerateContentDecoder;
     type Reassembler = GenerateContentResponse;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -97,7 +97,7 @@ impl Wire for GenerateContent {
         Ok(body.deserialize()?)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         GenerateContentDecoder::default()
     }
 }

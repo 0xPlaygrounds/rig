@@ -258,7 +258,7 @@ impl Wire for VoiceClones {
     type Event = Vec<u8>;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Decoder<'id> = VoiceClonesDecoder;
+    type Decoder = VoiceClonesDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -306,7 +306,7 @@ impl Wire for VoiceClones {
         }
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         VoiceClonesDecoder
     }
 }
@@ -314,18 +314,14 @@ impl Wire for VoiceClones {
 /// Decodes either voice-cloning reply after checking its status envelope.
 pub struct VoiceClonesDecoder;
 
-impl<'id> Decoder<'id, VoiceCloning> for VoiceClonesDecoder {
+impl Decoder<VoiceCloning> for VoiceClonesDecoder {
     type Event = Vec<u8>;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
         WireEvent::Known(frame.into_bytes())
     }
 
-    fn decode(
-        &mut self,
-        body: Vec<u8>,
-        out: Out<'id, VoiceCloning>,
-    ) -> Result<Flow, ProviderError> {
+    fn decode(&mut self, body: Vec<u8>, out: Out<'_, VoiceCloning>) -> Result<Flow, ProviderError> {
         Ok(out.end(super::decode_reply(&body)?))
     }
 }

@@ -14,7 +14,7 @@ use crate::wire::{Out, SpanUnit, WireCitation, WireSpan};
 fn write(
     write: impl for<'id> FnOnce(&mut Out<'id, Completion>) -> Result<(), ProviderError>,
 ) -> Decoded<Completion> {
-    decode_with(ReplyFold::relayed("test"), "test", |reply| {
+    decode_with(ReplyFold::relayed("test"), "test", |mut reply| {
         let mut out = reply.out();
         write(&mut out)?;
         let _ = out.end(Finish::default());
@@ -218,7 +218,7 @@ fn write_on_wire(
         call_id_slot: slot,
         ..ReplyFold::relayed("test")
     };
-    decode_with(turn, "test", |reply| {
+    decode_with(turn, "test", |mut reply| {
         let mut out = reply.out();
         write(&mut out)?;
         let _ = out.end(finish);
@@ -272,7 +272,7 @@ fn a_reply_records_where_each_item_keeps_its_blob() {
         blob_slots: &["/sig"],
         ..ReplyFold::relayed("test")
     };
-    let decoded = decode_with(turn, "test", |reply| {
+    let decoded = decode_with(turn, "test", |mut reply| {
         let mut out = reply.out();
         let reasoning = Block::Reasoning { redacted: false };
         out.whole(0, reasoning, json!({"sig": "a"}), "plan")?;
@@ -752,7 +752,7 @@ fn a_placeholder_null_waits_for_the_real_arguments() {
 
 #[test]
 fn a_reply_that_fails_mid_call_never_ends_the_call() {
-    let decoded = decode_with(ReplyFold::relayed("test"), "test", |reply| {
+    let decoded = decode_with(ReplyFold::relayed("test"), "test", |mut reply| {
         let mut out = reply.out();
         out.fragment(
             Some(0),
@@ -1052,7 +1052,7 @@ fn write_from(
     end: Finish,
     write: impl for<'id> FnOnce(&mut Out<'id, Completion>) -> Result<(), ProviderError>,
 ) -> CompletionResponse {
-    response(decode_with(ReplyFold::new(origin), "test", |reply| {
+    response(decode_with(ReplyFold::new(origin), "test", |mut reply| {
         let mut out = reply.out();
         write(&mut out)?;
         let _ = out.end(end);
@@ -1186,11 +1186,12 @@ fn late_citations_land_on_the_closed_text() {
 
     // The consumer took the block before the provider cited it.
     let mut turn = ReplyFold::relayed("test");
-    let mut items = super::Items::new();
+    let (mut items, mut notes) = (super::Items::new(), Vec::new());
     turn.open_item(&mut items, 0, Block::Text, Value::Null)
         .expect("opens");
-    turn.push_item(&mut items, 0, "Dock Seven").expect("writes");
-    turn.close_item(&mut items, 0, super::Closing::Complete)
+    turn.push_item(&mut items, &mut notes, 0, "Dock Seven")
+        .expect("writes");
+    turn.close_item(&mut items, &mut notes, 0, super::Closing::Complete)
         .expect("closes");
     for item in items.drain(..) {
         if let Ok(Item::Event(event)) = item {
@@ -1198,11 +1199,29 @@ fn late_citations_land_on_the_closed_text() {
         }
     }
     let whole = |url: &str| WireCitation::new(None, vec![url_source(url)]);
-    turn.cite_item(&mut items, 0, vec![whole("https://a.example")], false);
-    turn.cite_item(&mut items, 0, vec![whole("https://b.example")], false);
+    turn.cite_item(
+        &mut items,
+        &mut notes,
+        0,
+        vec![whole("https://a.example")],
+        false,
+    );
+    turn.cite_item(
+        &mut items,
+        &mut notes,
+        0,
+        vec![whole("https://b.example")],
+        false,
+    );
     let response = turn.partial(Some(&Finish::default()), &reply(), None);
     assert_eq!(cited(&response).len(), 2);
-    turn.cite_item(&mut items, 0, vec![whole("https://c.example")], true);
+    turn.cite_item(
+        &mut items,
+        &mut notes,
+        0,
+        vec![whole("https://c.example")],
+        true,
+    );
     let response = turn.partial(Some(&Finish::default()), &reply(), None);
     assert_eq!(
         cited(&response),
@@ -1346,13 +1365,11 @@ fn native_anthropic_stream_pricing_uses_the_reassembled_cache_split() {
             "anthropic",
             "claude-opus-5-5",
         );
-        let decoded = decode_with(ReplyFold::new(origin), "anthropic", |reply| {
-            reply.feed(
-                &mut MessagesDecoder::new(crate::providers::anthropic::wire::Quirks::anthropic()),
-                Some(document::Message::default()),
-                frames.map(|frame| WireFrame::Text(frame.to_string())),
-            )
-        });
+        let decoder = MessagesDecoder::new(crate::providers::anthropic::wire::Quirks::anthropic());
+        let reassembler = Some(document::Message::default());
+        let frames = frames.map(|frame| WireFrame::Text(frame.to_string()));
+        let decoded = crate::driver::Reply::new(ReplyFold::new(origin), decoder, reassembler)
+            .decode(frames, "anthropic", serde_json::Value::Null);
         let response = response(decoded);
         assert!(
             response
@@ -1389,7 +1406,7 @@ fn a_reply_is_priced_by_the_wire_facts() {
             usage: tokens(1_000_000, 1_000_000),
             ..Finish::default()
         };
-        let response = response(decode_with(turn, "test", |reply| {
+        let response = response(decode_with(turn, "test", |mut reply| {
             let _ = reply.out().end(end);
             Ok(())
         }));
@@ -1452,7 +1469,7 @@ fn subscription_and_local_providers_have_no_catalog_cost() {
         );
         let unpriced = |usage: Usage| {
             let fold = ReplyFold::new(origin(vendor, model));
-            response(decode_with(fold, "test", |reply| {
+            response(decode_with(fold, "test", |mut reply| {
                 let _ = reply.out().end(Finish {
                     usage,
                     ..Finish::default()
@@ -1486,7 +1503,7 @@ fn a_wire_that_names_no_replay_target_cannot_prepare_a_request() {
 /// each is one of the reply's unfinished calls.
 #[test]
 fn calls_closed_unfinished_at_one_index_both_end_with_the_reply() {
-    let decoded = decode_with(ReplyFold::relayed("test"), "test", |reply| {
+    let decoded = decode_with(ReplyFold::relayed("test"), "test", |mut reply| {
         let mut out = reply.out();
         for (id, arguments) in [("call_a", r#"{"x":"#), ("call_b", r#"{"y":"#)] {
             out.open(

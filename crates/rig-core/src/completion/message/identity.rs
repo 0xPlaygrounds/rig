@@ -210,6 +210,53 @@ impl LocalCallId {
     }
 }
 
+/// The rig-issued call ids of one reply. Its seed is drawn when the reply's
+/// fold is created, before the reply's first step, so the steps draw no
+/// entropy: the same seed and the same frames name the same calls.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CallIds {
+    seed: u128,
+    issued: u64,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    /// The seed a test gave the replies whose folds this thread creates.
+    static SEED: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
+}
+
+impl CallIds {
+    /// Seed every source this thread makes with [`Self::random`], until `None`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn seed(seed: Option<u128>) {
+        SEED.set(seed);
+    }
+
+    /// A source that issues from `seed`.
+    pub(crate) fn seeded(seed: u128) -> Self {
+        Self { seed, issued: 0 }
+    }
+
+    /// A source with a random seed, or with the one a test gave this thread.
+    pub(crate) fn random() -> Self {
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(seed) = SEED.get() {
+            return Self::seeded(seed);
+        }
+        Self::seeded(uuid::Uuid::new_v4().as_u128())
+    }
+
+    /// The next id: a v4 UUID, as [`LocalCallId::new`] makes.
+    pub(crate) fn issue(&mut self) -> LocalCallId {
+        let bytes = self
+            .seed
+            .wrapping_add(u128::from(self.issued))
+            .to_be_bytes();
+        self.issued += 1;
+        LocalCallId(uuid::Builder::from_random_bytes(bytes).into_uuid())
+    }
+}
+
 impl Default for LocalCallId {
     fn default() -> Self {
         Self::new()

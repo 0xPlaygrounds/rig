@@ -117,7 +117,7 @@ impl Wire for Responses {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = super::streaming::ResponsesEvent;
-    type Decoder<'id> = ResponsesDecoder;
+    type Decoder = ResponsesDecoder;
     type Reassembler = super::streaming::document::Response;
 
     /// The xAI contract does not compose native structured output with tools.
@@ -178,7 +178,7 @@ impl Wire for Responses {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         ResponsesDecoder::new()
     }
 }

@@ -53,7 +53,7 @@ impl Wire for Embeddings {
     type Payload = Vec<(String, EmbedContentRequest)>;
     type Frame = (String, proto::EmbedContentResponse);
     type Event = (String, proto::EmbedContentResponse);
-    type Decoder<'id> = EmbeddingsDecoder;
+    type Decoder = EmbeddingsDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -94,7 +94,7 @@ impl Wire for Embeddings {
             .collect())
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         EmbeddingsDecoder::default()
     }
 }
@@ -131,7 +131,7 @@ pub struct EmbeddingsDecoder {
     failure: Option<ProviderError>,
 }
 
-impl<'id> Decoder<'id, Embedding, (String, proto::EmbedContentResponse)> for EmbeddingsDecoder {
+impl Decoder<Embedding, (String, proto::EmbedContentResponse)> for EmbeddingsDecoder {
     type Event = (String, proto::EmbedContentResponse);
 
     fn classify(
@@ -144,7 +144,7 @@ impl<'id> Decoder<'id, Embedding, (String, proto::EmbedContentResponse)> for Emb
     fn decode(
         &mut self,
         (document, response): Self::Event,
-        _out: Out<'id, Embedding>,
+        _out: Out<'_, Embedding>,
     ) -> Result<Flow, ProviderError> {
         match response.embedding {
             Some(embedding) => self.embeddings.push(embeddings::Embedding {
@@ -162,7 +162,7 @@ impl<'id> Decoder<'id, Embedding, (String, proto::EmbedContentResponse)> for Emb
 
     /// The transport sends every text before its frames end, so the batch
     /// ends there.
-    fn eof(&mut self, out: Out<'id, Embedding>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, Embedding>) -> Result<Flow, ProviderError> {
         if let Some(error) = self.failure.take() {
             return Err(error);
         }

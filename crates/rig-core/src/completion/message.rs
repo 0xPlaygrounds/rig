@@ -28,6 +28,7 @@ mod native;
 
 pub use citation::{Citation, DocumentRange, Source, SourceLocation, Span};
 
+pub(crate) use identity::CallIds;
 pub use identity::{CallId, EmptyCallId, EmptyToolName, LocalCallId, ProviderCallId, ToolName};
 pub(crate) use native::Canonical;
 pub use native::{Api, Blob, Fingerprint, Native, Opaque, Origin, StopReason};

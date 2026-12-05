@@ -552,7 +552,7 @@ fn call_fields(
 
 /// EOF without `interaction.completed` is truncation, not successful
 /// completion, so the decoder has nothing to add at the end of the reply.
-impl<'id> Decoder<'id, Completion> for InteractionsDecoder {
+impl Decoder<Completion> for InteractionsDecoder {
     type Event = InteractionsEvent;
 
     /// Classify a frame by its `event_type` tag, or as a whole resource by
@@ -574,7 +574,7 @@ impl<'id> Decoder<'id, Completion> for InteractionsDecoder {
     fn decode(
         &mut self,
         event: InteractionsEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let SseEvent {
             event_type,

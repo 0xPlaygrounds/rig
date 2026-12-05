@@ -948,7 +948,7 @@ fn output_index(frame: &Value) -> Result<Option<usize>, ProviderError> {
         .transpose()
 }
 
-impl<'id> Decoder<'id, Completion> for ResponsesDecoder {
+impl Decoder<Completion> for ResponsesDecoder {
     type Event = ResponsesEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ResponsesEvent> {
@@ -958,7 +958,7 @@ impl<'id> Decoder<'id, Completion> for ResponsesDecoder {
     fn decode(
         &mut self,
         event: ResponsesEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         // A terminal may state items the stream never announced; they take
         // their place by output index.

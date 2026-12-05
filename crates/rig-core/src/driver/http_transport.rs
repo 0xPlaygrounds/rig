@@ -2,6 +2,10 @@
 //! delivers their replies as [`WireFrame`]s. It owns every HTTP concern:
 //! headers, framing, status and content-type checks, and request ids.
 
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
 use bytes::Bytes;
 use futures::StreamExt;
 
@@ -96,15 +100,19 @@ impl HttpExchange {
         // reply is an event stream would otherwise hand its decoder a
         // document it cannot parse.
         let document = serde_json::from_slice(&sent.body).ok();
-        let frames = self.framing.split(&sent.body);
-        let frames = futures::stream::iter(frames.into_iter().map(Ok));
-        Opened {
-            document,
-            ..Opened::new(frames)
-                .with_request_id(sent.provider_request_id)
-                .with_http(sent.status, sent.headers)
-                .with_route(self.path)
-        }
+        let mut frames = self.framing.split(&sent.body);
+        let mut opened = match frames.pop() {
+            // The one frame of a whole reply is held inline.
+            Some(frame) if frames.is_empty() => Opened::once(Ok(frame)),
+            last => Opened::new(futures::stream::iter(
+                frames.into_iter().chain(last).map(Ok),
+            )),
+        };
+        opened.meta.document = document;
+        opened
+            .with_request_id(sent.provider_request_id)
+            .with_http(sent.status, sent.headers)
+            .with_route(self.path)
     }
 
     /// Open a streamed reply and frame its body as it arrives.
@@ -112,7 +120,7 @@ impl HttpExchange {
         self,
         http: &H,
         request: http::Request<Bytes>,
-        mut framer: Framer,
+        framer: Framer,
     ) -> Opened<WireFrame> {
         let response = match http.send_streaming(request).await {
             // Custom transports may return rejected responses directly; preserve
@@ -144,36 +152,59 @@ impl HttpExchange {
         let request_id = request_id_from(response.headers(), self.request_id_header);
         let status = response.status();
         let headers = response.headers().clone();
-        let mut body = response.into_body();
-        let frames = async_stream::stream! {
-            while let Some(chunk) = body.next().await {
-                let chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        yield Err(ProviderError::from_transport_error(error));
-                        return;
-                    }
-                };
-                for frame in framer.push(&chunk) {
-                    let frame = match frame {
-                        Ok(frame) => frame,
-                        Err(refused) => {
-                            let why = format!("the reply sent a frame of {refused}");
-                            yield Err(ProviderError::Response(why));
-                            return;
-                        }
-                    };
-                    yield Ok(frame);
-                }
-            }
-            if let Some(frame) = framer.finish() {
-                yield Ok(frame);
-            }
+        let frames = Framed {
+            body: Some(response.into_body()),
+            framer,
+            ready: VecDeque::new(),
         };
         Opened::new(frames)
             .with_request_id(request_id)
             .with_http(status, headers)
             .with_route(self.path)
+    }
+}
+
+/// A streamed reply's frames, split from its body as it arrives. A chunk is
+/// read only once the frames of the one before were taken.
+struct Framed {
+    /// `None` once the body ended or a frame failed.
+    body: Option<http_client::BoxedStream>,
+    framer: Framer,
+    ready: VecDeque<Result<WireFrame, ProviderError>>,
+}
+
+impl futures::Stream for Framed {
+    type Item = Result<WireFrame, ProviderError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(frame) = this.ready.pop_front() {
+                // A failure is the last frame.
+                if frame.is_err() {
+                    (this.body, this.ready) = Default::default();
+                }
+                return Poll::Ready(Some(frame));
+            }
+            let Some(body) = &mut this.body else {
+                return Poll::Ready(None);
+            };
+            match ready!(body.poll_next_unpin(cx)) {
+                Some(Ok(chunk)) => this.ready.extend(this.framer.push(&chunk).map(|frame| {
+                    frame.map_err(|size| {
+                        ProviderError::Response(format!("the reply sent a frame of {size}"))
+                    })
+                })),
+                Some(Err(error)) => {
+                    this.ready
+                        .push_back(Err(ProviderError::from_transport_error(error)));
+                }
+                None => {
+                    this.body = None;
+                    this.ready.extend(this.framer.finish().map(Ok));
+                }
+            }
+        }
     }
 }
 

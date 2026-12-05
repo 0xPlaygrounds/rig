@@ -212,7 +212,7 @@ impl Wire for Converse {
     type Payload = ConverseRequest;
     type Frame = ConverseFrame;
     type Event = ConverseFrame;
-    type Decoder<'id> = StreamState;
+    type Decoder = StreamState;
     type Reassembler = crate::streaming::document::ConverseOutput;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -232,7 +232,7 @@ impl Wire for Converse {
         Ok(ConverseRequest { model, body })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         StreamState::default()
     }
 }
