@@ -236,3 +236,15 @@ fn the_lane_tables_of_the_contract_say_what_the_model_does_in_every_cell() {
     let after = model.send(L::Y, false);
     assert_eq!((waits, after), ([Went::Ok, Went::Full], Went::Ok));
 }
+
+#[test]
+fn the_ends_the_model_lets_out_are_a_log_and_clearing_it_changes_nothing_the_lane_limit_counts() {
+    let mut model = Model::<L>::default();
+    for op in [Op::Send(X), Op::Reset(X), Op::Stop(X)] {
+        model.apply(op);
+    }
+    assert_eq!(model.ends.len(), 2);
+    model.ends.clear();
+    model.apply(Op::Send(L::Y));
+    assert_eq!(model.calls.last(), Some(&Went::Ok));
+}

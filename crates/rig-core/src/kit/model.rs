@@ -153,8 +153,8 @@ pub struct Model<L> {
     held: Vec<Held<L>>,
     blocked: Vec<L>,
     caps: Caps,
-    /// How many of `ends` the edge had at the last hand-over.
-    handed: usize,
+    /// The lane ends not handed over yet. `ends` is a log, and no count.
+    waiting: usize,
     /// What each call returned, in call order.
     pub calls: Vec<Went>,
     /// The frames (`None`) and lane events the machine was stepped with.
@@ -190,7 +190,7 @@ impl<L: Lane> Model<L> {
             held: vec![Held::new(L::MAIN)],
             blocked: Vec::new(),
             caps,
-            handed: 0,
+            waiting: 0,
             calls: Vec::new(),
             seen: Vec::new(),
             ends: Vec::new(),
@@ -262,12 +262,12 @@ impl<L: Lane> Model<L> {
         let live =
             |held: &Held<L>| held.hears || !matches!(held.send, Sending::None | Sending::Over(_));
         self.held.retain(|held| held.lane == L::MAIN || live(held));
-        self.handed = self.ends.len();
+        self.waiting = 0;
     }
 
-    /// Whether one more lane may be held: an end not handed over holds a place.
+    /// Whether the table is under the lane limit: an end not handed over yet counts.
     fn room(&self) -> bool {
-        self.held.len() + self.ends.len() - self.handed < self.caps.lanes
+        self.held.len() + self.waiting < self.caps.lanes
     }
 
     fn find(&mut self, lane: L) -> Option<&mut Held<L>> {
@@ -347,6 +347,7 @@ impl<L: Lane> Model<L> {
         match (how, held.send) {
             (End::Stop(_), _) if held.hears => {
                 held.hears = false;
+                self.waiting += 1;
                 self.ends.push((lane, how));
             }
             (End::Finish, Sending::Open) => held.send = Sending::Finishing,
@@ -354,6 +355,7 @@ impl<L: Lane> Model<L> {
             (End::Reset(_), Sending::Open | Sending::Finishing) => {
                 self.cleared += held.shed();
                 held.send = Sending::Over(EndedBy::Reset);
+                self.waiting += 1;
                 self.ends.push((lane, how));
             }
             (End::Finish | End::Reset(_), Sending::Stopped) => {
