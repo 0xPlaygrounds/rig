@@ -225,8 +225,10 @@ fn the_lane_tables_of_the_contract_say_what_the_model_does_in_every_cell() {
     let columns = [Op::Frame(X), OPENED, finished, Op::Stop(X)];
     check("| State | The edge delivers a frame", &states, &columns);
     // A lane end that waits for the edge holds a place among the lanes until the hand-over.
-    let mut limits = Limits::default();
-    limits.lanes = 3;
+    let limits = Limits {
+        lanes: 3,
+        ..Limits::default()
+    };
     let mut model = Model::<L>::with_limits(&limits, 1);
     model.apply(Op::Send(X));
     let waits = [model.ended(X, End::Stop(9)), model.send(L::Y, false)];
