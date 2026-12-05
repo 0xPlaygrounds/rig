@@ -870,6 +870,18 @@ fn a_datagram_the_ending_step_queued_alone_is_handed_over() {
     let taken = real.memory.script().datagrams.len();
     assert_eq!((taken, model.sent_datagrams), (1, 1));
     assert_eq!(real.edge(), (Vec::new(), 0, None));
+    // A deadline that moved and was set back to the time it ticked at ticks again.
+    let to = |secs| {
+        let tick = Some(std::time::Duration::from_secs(secs));
+        Op::Command(Do {
+            tick,
+            ..Do::default()
+        })
+    };
+    let ops = [to(0), Op::Turn, Op::Turn, to(1), to(0), Op::Turn];
+    let (real, ..) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
+    let ticks = real.seen.iter().filter(|saw| **saw == Saw::Tick);
+    assert_eq!(ticks.count(), 2);
 }
 
 #[test]
