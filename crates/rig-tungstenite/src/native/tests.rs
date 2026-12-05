@@ -342,12 +342,12 @@ async fn a_close_is_a_frame_this_side_sends_and_the_sinks_close_sends_none() {
 }
 
 #[tokio::test]
-async fn a_transport_that_ends_with_no_close_is_an_error() {
+async fn a_peer_that_drops_the_transport_ends_the_stream_with_no_close_frame() {
     use futures::StreamExt as _;
 
     let (url, served) = serve(|socket| async move { drop(socket) }).await;
     let mut socket = connect(&url).await;
     served.await.expect("server");
-    let end = socket.stream.next().await.expect("an item");
-    assert!(end.is_err(), "a reset is not an orderly end: {end:?}");
+    let end = socket.stream.next().await;
+    assert!(end.is_none(), "no close frame and no error: {end:?}");
 }

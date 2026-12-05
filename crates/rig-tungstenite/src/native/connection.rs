@@ -97,10 +97,15 @@ impl Stream for Down {
                         // A raw frame carries no protocol payload.
                         None => {}
                     },
+                    // A peer that dropped the transport sent no close: the
+                    // stream ends, and its reader sees that none came.
+                    None
+                    | Some(Err(tungstenite::Error::Protocol(
+                        tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                    ))) => return Poll::Ready(None),
                     Some(Err(error)) => {
                         return Poll::Ready(Some(Err(super::from_tungstenite(error))));
                     }
-                    None => return Poll::Ready(None),
                 }
             }
         })

@@ -82,8 +82,9 @@ pub trait WebSocketClientExt: Clone + WasmCompatSend + WasmCompatSync + 'static 
 /// A close is a [`Frame::Close`] sent like any frame. Closing the sink only
 /// flushes it and sends no frame. The backend answers a ping itself, and has
 /// written and flushed its reply to the peer's close before the stream yields
-/// that close. The stream ends after the peer's close, and a transport that
-/// ends without one is an error. Dropping both halves drops the transport
+/// that close. The stream ends when the transport does: after the peer's
+/// close, or with no close frame when the peer dropped the transport, which
+/// is for the reader to tell apart. Dropping both halves drops the transport
 /// with no closing handshake.
 pub struct WebSocket {
     /// The status of the handshake's reply.
