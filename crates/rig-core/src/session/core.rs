@@ -575,7 +575,8 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     }
 
     /// The end of a hand-over: with a close asked for, nothing left queued
-    /// and the flush returned, the edge's shutdown with the status.
+    /// and the flush returned, the edge's shutdown with the status. A plain
+    /// reply settles here, or refuses what it cannot carry.
     fn shut(self, now: At, hand: Hand, flushed: Option<Flushed>) -> Act<'a, M, E> {
         if !self.tx.close.asked() {
             return self.rest(now, hand);
@@ -592,8 +593,8 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
                 }
             }
             Kind::Plain => {
-                let status = self.tx.close.owes_status();
-                self.ended(verdict(How::Plain { status }))
+                let (status, waits) = (self.tx.close.owes_status(), self.tx.lanes.waits());
+                self.ended(verdict(How::Plain { status, waits }))
             }
             Kind::Opening | Kind::Gone => self.rest(now, hand),
         }

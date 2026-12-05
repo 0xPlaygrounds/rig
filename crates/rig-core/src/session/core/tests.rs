@@ -675,6 +675,46 @@ fn the_step_that_ends_a_session_has_what_it_queued_handed_over_and_its_close_dri
     }
 }
 
+#[test]
+fn a_plain_reply_refuses_a_close_while_it_holds_a_lane_end_it_cannot_hand_over() {
+    for end in 0..4 {
+        for by_turn in [false, true] {
+            let (mut s, mut w) = open(Wire::Plain(()), Some(10), 64);
+            let ended = match end {
+                0 => Ok(()),
+                1 => s.tx.reset(L::Main, 1),
+                2 => s.tx.stop(L::Main, 1),
+                _ => s.tx.finish(L::Main),
+            };
+            assert!(ended.is_ok());
+            // The owner's close, and the hand-over of a turn after a step asked for one.
+            let closed = match by_turn {
+                true => {
+                    s.tx.close(None);
+                    Some(turn(&mut s, &mut w))
+                }
+                false => {
+                    close(&mut s, &mut w).map(|closed| closed.map_ok(|_| ControlFlow::Break(())))
+                }
+            };
+            let refused = matches!(
+                closed,
+                Some(Poll::Ready(Err(ProviderError::Link(
+                    LinkError::Unsupported { .. }
+                ))))
+            );
+            let settled = closed.is_some_and(|closed| is(&closed, &BROKE));
+            let want = match end {
+                0 => (false, true, Some(Gone::Settled)),
+                _ => (true, false, Some(Gone::Dropped)),
+            };
+            let what = format!("end {end}, by a turn {by_turn}");
+            assert_eq!((refused, settled, s.gone()), want, "{what}");
+            assert_eq!(w.trace, [], "{what}");
+        }
+    }
+}
+
 /// What a sequence does to a session and its edge.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Op {
@@ -809,13 +849,13 @@ fn apply(s: &mut Sess, w: &mut World, known: &mut Known, op: Op) -> Result<(), S
         }
     }
     // A close succeeds only if the edge's shutdown settled with nothing left
-    // queued, or a plain reply was asked for no status, or the link never
-    // opened and nothing was owed.
+    // queued, or a plain reply was asked for no status and held no frame or
+    // lane end, or the link never opened and nothing was owed.
     if closed == Some(true) {
         let owed = s.tx.lanes.stats.pending_reliable > 0 || s.machine.status;
         let orderly = match w.opened {
             Some(Opens::Full) => w.settled && s.tx.lanes.stats.pending_reliable == 0,
-            Some(Opens::Plain) => !s.machine.status && !known.aborted,
+            Some(Opens::Plain) => !s.machine.status && !known.aborted && !s.tx.lanes.waits(),
             Some(Opens::Never | Opens::Fails) | None => !owed && !(known.aborted && known.accepted),
         };
         if !orderly || s.gone().is_none() {

@@ -195,8 +195,9 @@ mod verdict {
         /// The edge's shutdown answered, asked for after its flush returned.
         Shut(Flushed, Result<(), ProviderError>),
         /// A plain reply: it has nothing to shut down, and nowhere to put a
-        /// status. `status`: one was asked for.
-        Plain { status: bool },
+        /// status, a frame or a lane end. `status`: one was asked for.
+        /// `waits`: the session holds a frame or a lane end for the edge.
+        Plain { status: bool, waits: bool },
         /// The link was gone already. `owed`: a reliable frame is queued or a
         /// status was asked for, and nothing can take either.
         Gone { gone: Gone, owed: bool },
@@ -208,8 +209,11 @@ mod verdict {
         match how {
             How::Shut(_flushed, Ok(())) => Ok(Settled(())),
             How::Shut(_flushed, Err(error)) => Err(error),
-            How::Plain { status: false } => Ok(Settled(())),
-            How::Plain { status: true } => unsupported("a close status on a plain reply"),
+            How::Plain { status: true, .. } => unsupported("a close status on a plain reply"),
+            How::Plain { waits: true, .. } => {
+                unsupported("a frame or a lane end that waits on a plain reply")
+            }
+            How::Plain { .. } => Ok(Settled(())),
             How::Gone { gone, owed } => match gone {
                 Gone::Settled => Ok(Settled(())),
                 Gone::Unopened if !owed => Ok(Settled(())),
