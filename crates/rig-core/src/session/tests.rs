@@ -206,6 +206,11 @@ mod lanes {
     const SEC: Duration = Duration::from_secs(1);
     const FAR: Duration = Duration::from_secs(3600);
 
+    /// A manual clock that fails its test when a poll spins on it and does not return.
+    fn clock() -> kit::Manual {
+        kit::Manual::capped(1_000_000)
+    }
+
     fn session(deadline: Option<Duration>) -> (Session<Relay>, Memory<Two>) {
         let link = Memory::<Two>::default();
         (Session::from_opened(Relay(deadline), link.opened()), link)
@@ -265,7 +270,7 @@ mod lanes {
 
     #[test]
     fn a_blocked_lane_stalls_no_other_lane_no_read_and_no_due_tick() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(Some(5 * SEC));
         run(&mut session, &now);
         link.script().blocked.push(L::B);
@@ -286,7 +291,7 @@ mod lanes {
 
     #[test]
     fn every_expirable_frame_is_taken_in_time_or_counted_and_a_reliable_one_is_never_dropped() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         let limits = Limits {
             expirable_frames: 8,
@@ -349,7 +354,7 @@ mod lanes {
 
     #[test]
     fn a_reliable_frame_that_waits_past_the_bound_fails_the_session_as_stuck() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         run(&mut session, &now);
         link.script().blocked.push(L::B);
@@ -370,7 +375,7 @@ mod lanes {
 
     #[test]
     fn a_lane_that_still_moves_is_never_stuck_and_the_bound_runs_from_its_last_frame_taken() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         // One hand-over a poll: a lane that takes a frame a second.
         session = session.with_limits(Limits {
@@ -416,7 +421,7 @@ mod lanes {
 
     #[test]
     fn a_lane_that_stops_is_stuck_at_its_own_bound_while_another_lane_stays_busy() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         run(&mut session, &now);
         link.script().blocked.push(L::B);
@@ -452,7 +457,7 @@ mod lanes {
 
     #[test]
     fn one_poll_steps_one_input_and_hands_over_at_most_the_budget_then_wakes_itself() {
-        let now = kit::Manual::default();
+        let now = clock();
         let limits = |budget| Limits {
             budget,
             ..Limits::default()
@@ -507,13 +512,14 @@ mod lanes {
 
     #[test]
     fn one_poll_reads_at_most_the_budget_of_inputs_the_table_drops_then_wakes_itself() {
-        let now = kit::Manual::default();
+        let now = clock();
         for (budget, each) in [(4, 4), (0, 1)] {
             // A peer that never stops sending on a lane it never opened: always ready, always dropped.
             let read = Arc::new(AtomicU64::new(0));
             let counted = read.clone();
             let flood = futures::stream::repeat_with(move || {
-                counted.fetch_add(1, Ordering::Relaxed);
+                let reads = counted.fetch_add(1, Ordering::Relaxed);
+                assert!(reads < 1000, "the session reads on past its budget");
                 Ok(Recv::Frame(L::B, 0))
             });
             let limits = Limits {
@@ -556,7 +562,7 @@ mod lanes {
 
     #[test]
     fn a_frame_that_expires_during_the_step_that_queued_it_is_not_handed_over() {
-        let now = kit::Manual::default();
+        let now = clock();
         let link = Memory::<Two>::default();
         let mut session = Session::from_opened(Slow(now.clone()), link.opened());
         link.script().inbound.push_back(Recv::Frame(L::A, 0));
@@ -571,7 +577,7 @@ mod lanes {
 
     #[test]
     fn the_byte_caps_are_the_reason_for_an_eviction_and_for_full() {
-        let now = kit::Manual::default();
+        let now = clock();
         // Every frame of `Two` is 10 bytes: the frame caps are far away, the byte caps are not.
         let limits = |expirable_bytes| Limits {
             reliable_bytes: 25,
@@ -616,7 +622,7 @@ mod lanes {
 
     #[test]
     fn a_finish_follows_its_lanes_frames_a_reset_drops_them_and_a_close_is_orderly() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         run(&mut session, &now);
         link.script().blocked.extend([L::A, L::B]);
@@ -658,7 +664,7 @@ mod lanes {
 
     #[test]
     fn the_lane_table_returns_to_its_floor_and_a_stopped_lane_is_over() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         run(&mut session, &now);
         assert!(ask(&mut session, &now, Ask::Send(L::A, 0)).is_ok());
@@ -741,7 +747,7 @@ mod lanes {
 
     #[test]
     fn a_stopped_lane_steps_no_frame_and_no_event_and_none_is_made_up() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         run(&mut session, &now);
         link.script()
@@ -776,7 +782,7 @@ mod lanes {
 
     #[test]
     fn a_close_that_does_not_settle_times_out_at_the_bound_and_is_an_abort() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         run(&mut session, &now);
         link.script().settles = false;
@@ -846,7 +852,7 @@ mod lanes {
 
     #[test]
     fn a_close_begun_past_a_lanes_stuck_deadline_waits_for_its_own_bound_on_a_frozen_clock() {
-        let now = Counted(kit::Manual::default(), AtomicU64::new(0));
+        let now = Counted(clock(), AtomicU64::new(0));
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         let (mut session, link) = session(None);
         run(&mut session, &now.0);
@@ -872,7 +878,7 @@ mod lanes {
 
     #[test]
     fn a_close_past_its_bound_is_timed_out_though_the_shutdown_is_ready_by_then() {
-        let now = kit::Manual::default();
+        let now = clock();
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         // The machine's close: the edge would settle, but only after the bound.
         let (mut session, link) = session(None);
@@ -950,7 +956,7 @@ mod lanes {
 
     #[test]
     fn a_drop_an_abort_and_a_close_dropped_before_its_end_left_start_no_orderly_end() {
-        let now = kit::Manual::default();
+        let now = clock();
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         let untouched = |link: &Memory<Two>| {
             let script = link.script();
@@ -993,7 +999,7 @@ mod lanes {
 
     #[test]
     fn a_close_that_times_out_or_is_dropped_after_its_status_left_has_still_sent_it() {
-        let now = kit::Manual::default();
+        let now = clock();
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         let bye = Some(Some(Close::new(1000, "bye")));
         for timed_out in [true, false] {
@@ -1025,7 +1031,7 @@ mod lanes {
     #[test]
     fn a_close_waits_for_a_link_that_is_still_opening_and_drops_nothing_queued_for_it() {
         use std::sync::atomic::AtomicBool;
-        let now = kit::Manual::default();
+        let now = clock();
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         let opening = |link: &Memory<Two>, gate: &Arc<AtomicBool>| {
             let (link, gate) = (link.clone(), gate.clone());
@@ -1062,7 +1068,7 @@ mod lanes {
     #[test]
     fn a_links_close_status_reaches_the_machine_and_a_read_error_fails_a_folded_close() {
         use futures::SinkExt;
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         run(&mut session, &now);
         let close = Close::new(77, "done");
@@ -1085,7 +1091,7 @@ mod lanes {
 
     #[test]
     fn a_link_with_real_lanes_and_no_datagrams_keeps_its_lanes_apart_and_ends_each() {
-        let now = kit::Manual::default();
+        let now = clock();
         let link = Memory::<One>::default();
         let mut session = Session::from_opened(Folds, link.ordered());
         run(&mut session, &now);
@@ -1111,7 +1117,7 @@ mod lanes {
 
     #[test]
     fn datagrams_are_taken_refused_or_evicted_and_each_is_counted() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         session = session.with_limits(Limits {
             datagrams: 4,
@@ -1147,7 +1153,7 @@ mod lanes {
 
     #[test]
     fn a_finish_the_edge_was_handed_stays_sent_when_the_session_is_then_aborted() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         run(&mut session, &now);
         assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
@@ -1169,7 +1175,7 @@ mod lanes {
 
     #[test]
     fn once_a_step_closed_the_link_it_is_not_read_again() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = session(None);
         run(&mut session, &now);
         link.script().settles = false;
@@ -1189,7 +1195,7 @@ mod lanes {
 
     #[test]
     fn a_bound_too_long_for_the_clock_to_reach_arms_no_timer_and_ends_nothing() {
-        let now = kit::Manual::default();
+        let now = clock();
         now.set(SEC);
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         let unbounded = || {
@@ -1223,7 +1229,7 @@ mod lanes {
 
     #[test]
     fn a_session_whose_opening_failed_closes_without_polling_the_opening_again() {
-        let now = kit::Manual::default();
+        let now = clock();
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         // `Relay` goes on after `Failed`. A completed opening panics if it is polled again.
         let mut session = Session::new(Relay(None), Opening::failed(ProviderError::Truncated));
@@ -1254,7 +1260,8 @@ mod lanes {
         );
     }
 
-    /// Ends at its first frame: after a last frame of its own, and for a frame other than 0 a close.
+    /// Ends at its first frame: after a last frame of its own, and for a frame other than 0 a
+    /// close. A frame of 2 has it send one datagram and nothing else.
     struct Leaves;
 
     impl Machine for Leaves {
@@ -1266,6 +1273,10 @@ mod lanes {
             let Input::Frame(_, frame) = input else {
                 return Ok(ControlFlow::Continue(()));
             };
+            if frame == 2 {
+                out.datagram(5);
+                return Ok(ControlFlow::Break(()));
+            }
             out.send(L::A, 1)?;
             if frame != 0 {
                 out.close(Some(Close::new(1000, "bye")));
@@ -1276,7 +1287,7 @@ mod lanes {
 
     #[test]
     fn the_step_that_ends_a_session_on_a_live_link_has_what_it_queued_handed_over() {
-        let now = kit::Manual::default();
+        let now = clock();
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         let leaves = |frame| {
             let link = Memory::<Two>::default();
@@ -1303,6 +1314,65 @@ mod lanes {
         let mut closing = Box::pin(session.close(&now));
         assert!(matches!(closing.as_mut().poll(cx), Poll::Ready(Ok(_))));
         assert_eq!(link.script().sent, [(L::A, 1)]);
+    }
+
+    #[test]
+    fn the_step_that_ends_a_session_has_a_datagram_it_queued_alone_handed_over() {
+        let now = clock();
+        let link = Memory::<Two>::default();
+        link.script().inbound.push_back(Recv::Frame(L::A, 2));
+        let mut session = Session::from_opened(Leaves, link.opened());
+        // Nothing but the datagram waits for the edge when the step returns `Break`.
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+        assert_eq!(link.script().datagrams, [5]);
+        assert!(link.script().sent.is_empty());
+        assert_eq!(session.stats().datagrams_taken, 1);
+    }
+
+    #[test]
+    fn a_turn_that_is_pending_during_a_close_arms_its_timer_for_the_closes_bound() {
+        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+        // With nothing queued, no close and no deadline, a pending turn asks for no timer.
+        let now = clock();
+        let (mut session, link) = session(None);
+        run(&mut session, &now);
+        assert_eq!(now.timers(), []);
+        // A reliable frame the edge does not take: the timer is for its lane's stuck deadline.
+        link.script().blocked.push(L::B);
+        now.set(2 * SEC);
+        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
+        assert!(session.poll_turn(cx, &now).is_pending());
+        assert_eq!(now.timers(), [12 * SEC]);
+
+        // A close whose shutdown does not settle: the one timer is for the close's bound, ten
+        // seconds from its first hand-over. Nothing else wakes the turn when the bound passes.
+        let now = clock();
+        let (mut session, link) = self::session(None);
+        run(&mut session, &now);
+        link.script().settles = false;
+        now.set(5 * SEC);
+        assert!(ask(&mut session, &now, Ask::Close).is_ok());
+        assert!(session.poll_turn(cx, &now).is_pending());
+        assert_eq!(now.timers(), [15 * SEC]);
+        // The owner's close goes on under the same bound, and waits on the same time.
+        now.set(6 * SEC);
+        let mut closing = Box::pin(session.close(&now));
+        assert!(closing.as_mut().poll(cx).is_pending());
+        assert_eq!(now.timers(), [15 * SEC]);
+        drop(closing);
+        assert_eq!(now.timers(), []);
+
+        // A lane blocked since before the close has no say in it: only the close's bound is armed.
+        let now = clock();
+        let (mut session, link) = self::session(None);
+        run(&mut session, &now);
+        link.script().blocked.push(L::B);
+        now.set(2 * SEC);
+        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
+        now.set(5 * SEC);
+        assert!(ask(&mut session, &now, Ask::Close).is_ok());
+        assert!(session.poll_turn(cx, &now).is_pending());
+        assert_eq!(now.timers(), [15 * SEC]);
     }
 
     /// A wire whose every frame reports the largest size there is.
@@ -1338,7 +1408,7 @@ mod lanes {
 
     #[test]
     fn dropped_datagrams_of_the_largest_size_overflow_no_count() {
-        let now = kit::Manual::default();
+        let now = clock();
         let link = Memory::<Vast>::default();
         link.script().room = 0;
         let limits = Limits {
@@ -1360,7 +1430,7 @@ mod lanes {
     #[test]
     fn a_folded_link_whose_stream_ended_is_closed_without_reading_it_again() {
         use futures::SinkExt;
-        let now = kit::Manual::default();
+        let now = clock();
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         type Ending = fn() -> Option<Result<Recv<u8, L>, ProviderError>>;
         let ends: [Ending; 3] = [
@@ -1413,7 +1483,7 @@ mod lanes {
 
     #[test]
     fn an_ended_session_hands_nothing_over_and_checks_no_bound() {
-        let now = kit::Manual::default();
+        let now = clock();
         // A close that settled: a turn past the close's bound is the end, not a timeout.
         let (mut session, link) = session(None);
         run(&mut session, &now);
@@ -1508,7 +1578,7 @@ mod lanes {
 
     #[test]
     fn a_frame_that_expires_while_its_lane_becomes_ready_is_not_handed_over() {
-        let now = kit::Manual::default();
+        let now = clock();
         let link = Memory::<Two>::default();
         let late = Late(link.clone(), now.clone(), 2 * SEC);
         let mut session = Session::from_opened(Relay(None), Opened::datagram_link(late));
@@ -1574,7 +1644,7 @@ mod lanes {
 
     #[test]
     fn on_a_folded_link_a_commit_follows_its_appends_and_a_cancel_passes_them() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = folded();
         run(&mut session, &now);
         link.script().blocked.push(L::A);
@@ -1612,7 +1682,7 @@ mod lanes {
 
     #[test]
     fn a_commit_sent_on_the_control_lane_passes_the_audio_it_commits() {
-        let now = kit::Manual::default();
+        let now = clock();
         let (mut session, link) = folded();
         run(&mut session, &now);
         link.script().blocked.push(L::A);
@@ -1627,7 +1697,7 @@ mod lanes {
 
     #[test]
     fn a_folded_link_refuses_the_ends_it_cannot_do_and_sends_its_close_status() {
-        let now = kit::Manual::default();
+        let now = clock();
         for (command, what) in [
             (3, "stop on a folded lane"),
             (4, "finish on a folded lane"),
@@ -1722,7 +1792,7 @@ mod lanes {
 
     #[test]
     fn a_close_status_the_sink_cannot_carry_fails_the_close_before_the_sink_is_closed() {
-        let now = kit::Manual::default();
+        let now = clock();
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let down = futures::stream::pending();
         let opened = Opened::duplex(Statusless(log.clone()), down);
@@ -1741,7 +1811,7 @@ mod lanes {
 
     #[test]
     fn a_folded_link_refuses_a_close_status_once_its_main_lane_finished() {
-        let now = kit::Manual::default();
+        let now = clock();
         let what = "a close status after the main lane finished";
         // The sink closed for the finish, or is still closing: neither takes the status.
         for settles in [true, false] {
@@ -1767,7 +1837,7 @@ mod lanes {
     #[test]
     fn a_folded_close_gives_the_poll_back_while_the_peer_never_stops_sending() {
         use futures::SinkExt;
-        let now = kit::Manual::default();
+        let now = clock();
         for by_machine in [true, false] {
             // Always ready with an ordinary frame; a close that reads it without end fails here.
             let reads = AtomicU64::new(0);
@@ -1843,7 +1913,7 @@ mod lanes {
 
     /// The events and the per-lane sequences of one run under `seed`.
     fn replies(seed: u64, by_control: bool) -> (Vec<(u8, u32)>, Vec<Vec<u8>>) {
-        let now = kit::Manual::default();
+        let now = clock();
         let link = Memory::<Two>::default();
         let machine = Replies {
             by_control,
@@ -1891,7 +1961,7 @@ mod lanes {
             for frame in 0..30 {
                 assert!(session.command(Duration::ZERO, frame).is_ok());
             }
-            run(&mut session, &kit::Manual::default());
+            run(&mut session, &clock());
             link.script().sent.clone()
         });
         let orders: std::collections::HashSet<_> = orders.collect();

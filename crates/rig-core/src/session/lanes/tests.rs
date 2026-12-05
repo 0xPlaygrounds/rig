@@ -3,7 +3,7 @@ use std::task::{Context, Poll};
 
 use crate::error::{EndedBy, LinkError, ProviderError};
 use crate::kit::model::{Model, Op, Probe, RESET, STOP, Saw, Went, sequence};
-use crate::kit::{Manual, Memory};
+use crate::kit::{Manual, Memory, located};
 use crate::link::{Dir, End, Lane, LaneEvent, Ordered, Protocol, Recv};
 use crate::session::{Clock, Limits, LinkStats, Session};
 
@@ -86,7 +86,8 @@ impl Real {
             false => link.ordered(),
         };
         let session = Session::from_opened(Probe::default(), opened).with_limits(limits);
-        let (clock, calls, seen) = (Manual::default(), Vec::new(), Vec::new());
+        // A poll that spins on the clock fails the run past this many reads.
+        let (clock, calls, seen) = (Manual::capped(100_000), Vec::new(), Vec::new());
         let mut real = Self {
             session,
             link,
@@ -249,10 +250,12 @@ fn a_session_agrees_with_the_model_of_the_lane_table_on_generated_sequences() {
         let ops = sequence(seed, &LANES, 40, true);
         let limits = limits(seed);
         let mut model = Model::with_limits(&limits, 1);
-        let mut real = Real::new(false, limits);
+        // A panic of the session, or of a clock read too often, names the seed and the operation.
+        let what = |at: usize| format!("seed {seed}, op {at} of {ops:?}");
+        let mut real = located(|| what(0), || Real::new(false, limits));
         for (at, op) in ops.iter().enumerate() {
             let (was, held) = (model.clone(), real.holds());
-            real.apply(*op);
+            located(|| what(at), || real.apply(*op));
             model.apply(*op);
             let differs = real.differs(&model, true);
             assert!(
@@ -277,30 +280,34 @@ fn a_folded_link_refuses_every_end_the_table_hands_it_but_the_finish_of_its_main
         let ops = sequence(seed, &LANES, 40, true);
         let limits = limits(seed);
         let mut model = Model::with_limits(&limits, 1);
-        let mut real = Real::new(true, limits);
+        let stopped = |at: usize| format!("seed {seed}, op {at} of {ops:?}");
+        let mut real = located(|| stopped(0), || Real::new(true, limits));
         for (at, op) in ops.iter().enumerate() {
             let sent = model.taken.len();
             let finished = model.ends.contains(&(L::Main, End::Finish));
             let (was, held) = (model.clone(), real.holds());
             // A folded link has one readiness: its sink's, which is the main lane's.
-            match *op {
-                Op::Block(_) => {
-                    real.apply(Op::Block(L::Main));
-                    LANES
-                        .into_iter()
-                        .for_each(|lane| model.apply(Op::Block(lane)));
-                }
-                Op::Unblock(_) => {
-                    real.apply(Op::Unblock(L::Main));
-                    LANES
-                        .into_iter()
-                        .for_each(|lane| model.apply(Op::Unblock(lane)));
-                }
-                op => {
-                    real.apply(op);
-                    model.apply(op);
-                }
-            }
+            located(
+                || stopped(at),
+                || match *op {
+                    Op::Block(_) => {
+                        real.apply(Op::Block(L::Main));
+                        LANES
+                            .into_iter()
+                            .for_each(|lane| model.apply(Op::Block(lane)));
+                    }
+                    Op::Unblock(_) => {
+                        real.apply(Op::Unblock(L::Main));
+                        LANES
+                            .into_iter()
+                            .for_each(|lane| model.apply(Op::Unblock(lane)));
+                    }
+                    op => {
+                        real.apply(op);
+                        model.apply(op);
+                    }
+                },
+            );
             // The one end a folded link has closes its sink: a frame offered after it has nowhere
             // to go. A call changes the queues before the hand-over; anything else comes after it.
             let foreign = model.ends.iter().any(|end| *end != (L::Main, End::Finish));
@@ -427,7 +434,7 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     assert!(lanes.send(L::Both(1), 0, far).is_ok());
     assert_eq!((lanes.reliable_bytes, lanes.expirable()), (usize::MAX, 1));
     // An expirable frame found past its time at the hand-over is counted the same way.
-    let (clock, link) = (Manual::default(), Memory::<Huge>::default());
+    let (clock, link) = (Manual::capped(100_000), Memory::<Huge>::default());
     clock.set(std::time::Duration::from_secs(3600));
     let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
     let mut edge: std::pin::Pin<Box<dyn crate::link::Link<u8, u8, L>>> = Box::pin(link.clone());

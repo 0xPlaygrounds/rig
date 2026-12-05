@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,14 +8,19 @@ use std::task::{Context, Poll};
 use super::{Do, Flow, Kind, Model, Op, Probe, Saw, Setup, Went, sequence};
 use crate::driver::{Opened, Opening};
 use crate::error::ProviderError;
-use crate::kit::{Manual, Memory};
-use crate::link::{Close, Downlink, Lane, Link, Ordered, Protocol, Recv, Sole};
-use crate::session::{Clock, Limits, Session};
+use crate::kit::{Manual, Memory, located};
+use crate::link::{Close, Datagrams, Downlink, Lane, Link, Ordered, Protocol, Recv, Sole};
+use crate::session::{Clock, Limits, Session, Tx};
+
+/// The clock reads one session may make: a poll that spins fails its test past them.
+const READS: u64 = 10_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum L {
     Main,
     Side,
+    /// A lane the probe never opens: the lane table drops what the peer sends on it.
+    Stray,
 }
 
 impl Lane for L {
@@ -32,24 +38,43 @@ impl Protocol for Wire {
     type Mode = Ordered;
 }
 
+/// The same wire in the datagram mode.
+struct Grams;
+
+impl Protocol for Grams {
+    type Dial = ();
+    type Up = bool;
+    type Down = Do;
+    type Lane = L;
+    type Mode = Datagrams;
+}
+
 /// A protocol the model's sessions run on: how its memory link opens, and what its frames are.
-trait Runs: Protocol<Down = Do, Mode = Ordered> + Sized {
+trait Runs: Protocol<Down = Do> + Sized {
     const SIDE: Self::Lane;
+    /// A lane that is never open, where the wire has one.
+    const STRAY: Option<Self::Lane>;
     fn frame(expirable: bool) -> Option<Self::Up>;
-    fn opened(kind: Kind, memory: &Memory<Self>) -> Opened<Do, Self::Up, Self::Lane>;
+    /// Send one datagram, where the wire has them.
+    fn datagram(out: &mut Tx<Self, Saw>);
+    fn opened(setup: &Setup, memory: &Memory<Self>)
+    -> Opened<Do, Self::Up, Self::Lane, Self::Mode>;
     /// A frame the edge took: whether on the second lane, and whether expirable.
     fn took(sent: &(Self::Lane, Self::Up)) -> (bool, bool);
 }
 
 impl Runs for Wire {
     const SIDE: L = L::Side;
+    const STRAY: Option<L> = Some(L::Stray);
 
     fn frame(expirable: bool) -> Option<bool> {
         Some(expirable)
     }
 
-    fn opened(kind: Kind, memory: &Memory<Self>) -> Opened<Do, bool, L> {
-        match kind {
+    fn datagram(_out: &mut Tx<Self, Saw>) {}
+
+    fn opened(setup: &Setup, memory: &Memory<Self>) -> Opened<Do, bool, L> {
+        match setup.kind {
             Kind::Folded => memory.folded(),
             _ => memory.ordered(),
         }
@@ -60,15 +85,44 @@ impl Runs for Wire {
     }
 }
 
-/// A plain reply: the memory link's frames as a stream that ends with the peer's close.
+impl Runs for Grams {
+    const SIDE: L = L::Side;
+    const STRAY: Option<L> = Some(L::Stray);
+
+    fn frame(expirable: bool) -> Option<bool> {
+        Some(expirable)
+    }
+
+    fn datagram(out: &mut Tx<Self, Saw>) {
+        out.datagram(false);
+    }
+
+    fn opened(_setup: &Setup, memory: &Memory<Self>) -> Opened<Do, bool, L, Datagrams> {
+        memory.opened()
+    }
+
+    fn took(sent: &(L, bool)) -> (bool, bool) {
+        (sent.0 == L::Side, sent.1)
+    }
+}
+
+/// A plain reply: the memory link's frames as a stream that ends with the
+/// peer's close, or one frame and no stream.
 impl Runs for Downlink<Do> {
     const SIDE: Sole = Sole;
+    const STRAY: Option<Sole> = None;
 
     fn frame(_expirable: bool) -> Option<std::convert::Infallible> {
         None
     }
 
-    fn opened(_kind: Kind, memory: &Memory<Self>) -> Opened<Do> {
+    fn datagram(_out: &mut Tx<Self, Saw>) {}
+
+    fn opened(setup: &Setup, memory: &Memory<Self>) -> Opened<Do> {
+        if let Some(frame) = setup.once {
+            let frame = frame.then_some(setup.opened);
+            return Opened::once(frame.ok_or(ProviderError::Truncated));
+        }
         let memory = memory.clone();
         Opened::new(futures::stream::poll_fn(move |cx| {
             let next = Pin::new(&mut memory.clone()).poll_recv(cx);
@@ -93,6 +147,8 @@ type Edge = (Vec<(bool, bool)>, usize, Option<Option<u64>>);
 /// A session on the memory link, its dial, and what its machine reported.
 struct Real<'c, P: Runs> {
     kind: Kind,
+    /// Whether the link is one frame, which holds no memory link.
+    once: bool,
     clock: &'c Manual,
     memory: Memory<P>,
     /// How the dial went, whether it gave a link, and whether it was polled after it completed.
@@ -115,7 +171,7 @@ where
         memory.script().refuses = setup.refuses;
         let dial = Arc::new(Mutex::new(setup.opens));
         let (opened, again) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
-        let mut link = Some(P::opened(setup.kind, &memory));
+        let mut link = Some(P::opened(&setup, &memory));
         let (went, gave, repolled) = (dial.clone(), opened.clone(), again.clone());
         // A link that was accepted is given open, with no dial to poll.
         let accepted = link.take_if(|_| setup.accepted).map(Opening::ready);
@@ -135,12 +191,14 @@ where
         }));
         let limits = Limits {
             stuck: setup.stuck,
+            budget: setup.budget,
             ..Limits::default()
         };
         let opening = accepted.unwrap_or(dialed);
-        let probe = Probe::new(setup, clock.clone(), P::frame, P::SIDE);
+        let probe = Probe::new(setup, clock.clone(), P::frame, P::SIDE, P::datagram);
         Self {
             kind: setup.kind,
+            once: setup.once.is_some(),
             clock,
             memory,
             dial,
@@ -154,7 +212,7 @@ where
     }
 
     fn lane(&self, side: bool) -> P::Lane {
-        match side && self.kind == Kind::Lanes {
+        match side && matches!(self.kind, Kind::Lanes | Kind::Datagrams) {
             true => P::SIDE,
             false => P::Lane::MAIN,
         }
@@ -180,6 +238,10 @@ where
             (Op::Deliver(plan), _) => {
                 let frame = Recv::Frame(P::Lane::MAIN, plan);
                 self.memory.script().inbound.push_back(frame);
+            }
+            (Op::Stray, _) => {
+                let frame = P::STRAY.map(|lane| Recv::Frame(lane, Do::default()));
+                self.memory.script().inbound.extend(frame);
             }
             (Op::Closes(status), _) => {
                 let close = status.map(|code| Close::new(code, ""));
@@ -242,12 +304,23 @@ where
 
     /// Where this session and `model` differ, or which rule of an ending it broke.
     fn differs(&self, model: &Model) -> Option<String> {
-        let (edge, alive) = (self.edge(), self.memory.links() > 0);
+        // A reply that is one frame holds no memory link to count.
+        let (edge, alive) = (self.edge(), self.memory.links() > 0 || self.once);
         let want = (model.taken.clone(), model.ends, model.closed);
         let stats = self.session.as_ref().map(Session::stats);
         let queued = stats.map(|stats| (stats.pending_reliable, stats.pending_expirable));
         let held = queued.is_none_or(|queued| queued == (model.queued(false), model.queued(true)));
-        let agrees = self.seen == model.seen && edge == want && alive == model.alive() && held;
+        let alive = alive == (model.alive() || self.once);
+        // The one timer the session holds is armed for the time the model has: the earliest
+        // of the deadline, the next expiry, the stuck bound and the close's bound.
+        let (timers, datagrams) = (self.clock.timers(), self.memory.script().datagrams.len());
+        let armed = timers == Vec::from_iter(model.timer());
+        let agrees = self.seen == model.seen
+            && edge == want
+            && alive
+            && held
+            && armed
+            && datagrams == model.sent_datagrams;
         let overread = self.memory.script().overread || self.again.load(Ordering::Relaxed);
         // A folded link's sink is handed nothing after its close status or once its shutdown began.
         let late = self.memory.script().late;
@@ -259,11 +332,13 @@ where
                     .is_some_and(|code| edge.2 != Some(Some(code))));
         (!agrees || overread || late || lost).then(|| {
             format!(
-                "seen {:?}\nwant {:?}\nedge {edge:?}\nwant {want:?}\nalive {alive} want {}, queued {queued:?} want {:?}, read after its end: {overread}, a sink asked after its shutdown began: {late}, settled with something lost: {lost}",
+                "seen {:?}\nwant {:?}\nedge {edge:?}\nwant {want:?}\nalive as the model has it: {alive}, want {}, queued {queued:?} want {:?}, timers {timers:?} want {:?}, datagrams {datagrams} want {}, read after its end: {overread}, a sink asked after its shutdown began: {late}, settled with something lost: {lost}",
                 self.seen,
                 model.seen,
                 model.alive(),
                 (model.queued(false), model.queued(true)),
+                model.timer(),
+                model.sent_datagrams,
             )
         })
     }
@@ -302,6 +377,14 @@ struct Reached {
     dropped: u64,
     /// Operations after a close's bound was spent.
     spent: u64,
+    /// Datagrams the edge took, ticks the machine was stepped with, operations
+    /// that left a timer armed, inputs the lane table dropped, and runs on a
+    /// reply that is one frame.
+    datagrams: u64,
+    ticks: u64,
+    armed: u64,
+    strays: u64,
+    once: u64,
 }
 
 fn at(went: Went) -> usize {
@@ -319,13 +402,20 @@ fn at(went: Went) -> usize {
 }
 
 /// Run `ops` up to each of its lengths on a session and on the model, then
-/// close both, with `tail` while the close is pending. Returns the first disagreement.
-fn run<P: Runs>(setup: Setup, ops: &[Op], tail: &[Op], reached: &mut Reached) -> Result<(), String>
+/// close both, with `tail` while the close is pending. Returns the first
+/// disagreement. `doing` is kept at the length and the operation in hand.
+fn run<P: Runs>(
+    setup: Setup,
+    ops: &[Op],
+    tail: &[Op],
+    reached: &mut Reached,
+    doing: &Cell<(usize, usize)>,
+) -> Result<(), String>
 where
     P::Up: Send,
 {
     for cut in 0..=ops.len() {
-        let clock = Manual::default();
+        let clock = Manual::capped(READS);
         let (mut real, mut model) = (Real::<P>::new(setup, &clock), Model::new(setup));
         let check = |real: &Real<'_, P>, model: &Model, what: String, went, want| {
             let differs = real.differs(model);
@@ -339,6 +429,7 @@ where
             }
         };
         for (step, op) in ops.iter().take(cut).enumerate() {
+            doing.set((cut, step));
             let (spent, edge) = (model.spent(), real.edge());
             let (went, want) = (real.apply(*op), model.apply(*op));
             check(
@@ -356,6 +447,8 @@ where
             }
             reached.ops += 1;
             reached.spent += u64::from(spent);
+            reached.armed += u64::from(model.timer().is_some());
+            reached.strays += u64::from(*op == Op::Stray && setup.kind != Kind::Plain);
             let turned = went.filter(|_| *op == Op::Turn);
             if let Some(count) = turned.and_then(|went| reached.turns.get_mut(at(went))) {
                 *count += 1;
@@ -363,6 +456,7 @@ where
         }
         let (mut went, mut polls) = (Went::Pending, 0);
         for op in std::iter::once(None).chain(tail.iter().copied().map(Some)) {
+            doing.set((cut, cut + polls));
             let (spent, edge) = (model.spent(), real.edge());
             if let Some(op) = op {
                 real.apply(op);
@@ -389,6 +483,9 @@ where
         }
         reached.runs += 1;
         reached.late += u64::from(polls > 1 && went == Went::Closed);
+        reached.datagrams += model.sent_datagrams as u64;
+        reached.ticks += model.seen.iter().filter(|saw| **saw == Saw::Tick).count() as u64;
+        reached.once += u64::from(setup.once.is_some());
         if let Some(count) = reached.closes.get_mut(at(went)) {
             *count += 1;
         }
@@ -425,12 +522,23 @@ fn a_session_agrees_with_the_model_of_its_ending_on_generated_sequences() {
     let mut reached = Reached::default();
     for seed in 0..sequences(6000) {
         let (setup, ops, tail) = sequence(seed, 12);
-        let ran = match setup.kind {
-            Kind::Plain => run::<Downlink<Do>>(setup, &ops, &tail, &mut reached),
-            _ => run::<Wire>(setup, &ops, &tail, &mut reached),
+        let what = || format!("seed {seed}, {setup:?}\nops {ops:?}\ntail {tail:?}\n");
+        // A panic of the session, or of a clock read too often, is this seed's failure too.
+        let at = Cell::new((0, 0));
+        let stopped = || {
+            let (cut, op) = at.get();
+            format!(
+                "{}cut {cut}, at op {op} (past the cut: of the tail)",
+                what()
+            )
         };
+        let ran = located(stopped, || match setup.kind {
+            Kind::Plain => run::<Downlink<Do>>(setup, &ops, &tail, &mut reached, &at),
+            Kind::Datagrams => run::<Grams>(setup, &ops, &tail, &mut reached, &at),
+            _ => run::<Wire>(setup, &ops, &tail, &mut reached, &at),
+        });
         if let Err(differs) = ran {
-            panic!("seed {seed}, {setup:?}\nops {ops:?}\ntail {tail:?}\n{differs}");
+            panic!("{}{differs}", what());
         }
     }
     println!("MEASURE kit ending_model {reached:?}");
@@ -457,6 +565,15 @@ fn a_session_agrees_with_the_model_of_its_ending_on_generated_sequences() {
         reached.late > 0 && reached.dropped > 0 && reached.spent > 0,
         "{reached:?}"
     );
+    // So were datagrams, ticks, a timer left armed, dropped inputs and a reply of one frame.
+    let more = [
+        reached.datagrams,
+        reached.ticks,
+        reached.armed,
+        reached.strays,
+        reached.once,
+    ];
+    assert!(more.iter().all(|count| *count > 0), "{reached:?}");
 }
 
 /// The step that leaves: a reliable frame, a close with a status, `Break`.
@@ -464,6 +581,8 @@ const LEAVE: Do = Do {
     reliable: 1,
     expirable: 0,
     side: false,
+    datagrams: 0,
+    tick: None,
     finish: false,
     close: Some(Some(7)),
     slow: std::time::Duration::ZERO,
@@ -503,7 +622,7 @@ fn a_close_the_ending_step_asked_for_is_under_its_bound_from_that_step() {
         ..LEAVE
     };
     for plan in [LEAVE, stay] {
-        let clock = Manual::default();
+        let clock = Manual::capped(READS);
         let ops = [Op::Turn, Op::Deliver(plan), Op::Turn];
         let (mut real, _, calls) = pinned::<Wire>(zero, &clock, &ops);
         assert_eq!(calls, [Went::Continue, Went::TimedOut]);
@@ -524,7 +643,7 @@ fn a_close_the_ending_step_asked_for_is_under_its_bound_from_that_step() {
         flow: Flow::Continue,
         ..LEAVE
     };
-    let clock = Manual::default();
+    let clock = Manual::capped(READS);
     let ops = [Op::Command(asks), Op::Turn, Op::Opens(true), Op::Turn];
     let (real, _, calls) = pinned::<Wire>(dialing, &clock, &ops);
     assert_eq!(calls, [Went::Continue, Went::Pending, Went::TimedOut]);
@@ -533,7 +652,7 @@ fn a_close_the_ending_step_asked_for_is_under_its_bound_from_that_step() {
         ((Vec::new(), 0, None), 0)
     );
     // The owner's close of a session whose machine began one is under the bound that began then.
-    let clock = Manual::default();
+    let clock = Manual::capped(READS);
     let ops = [Op::Turn, Op::Settles(false), Op::Deliver(LEAVE), Op::Turn];
     let (mut real, _, calls) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
     assert_eq!(calls, [Went::Continue, Went::Break]);
@@ -554,13 +673,13 @@ fn a_close_status_the_link_cannot_carry_is_refused_and_no_later_close_succeeds()
             close: Some(close),
             ..LEAVE
         };
-        let clock = Manual::default();
+        let clock = Manual::capped(READS);
         let ops = [Op::Turn, Op::Deliver(leave), Op::Turn];
         let (mut real, _, calls) = pinned::<Downlink<Do>>(Setup::open(Kind::Plain), &clock, &ops);
         assert_eq!(calls, [Went::Continue, turn]);
         assert_eq!((real.memory.links(), real.close()), (0, later));
     }
-    let clock = Manual::default();
+    let clock = Manual::capped(READS);
     let (mut real, ..) = pinned::<Downlink<Do>>(Setup::open(Kind::Plain), &clock, &[Op::Turn]);
     assert_eq!(real.close(), Went::Closed);
     // An edge that refuses the status after it took the last frame: the link is dropped unsettled.
@@ -568,7 +687,7 @@ fn a_close_status_the_link_cannot_carry_is_refused_and_no_later_close_succeeds()
         refuses: true,
         ..Setup::open(Kind::Lanes)
     };
-    let clock = Manual::default();
+    let clock = Manual::capped(READS);
     let ops = [Op::Turn, Op::Deliver(LEAVE), Op::Turn];
     let (mut real, _, calls) = pinned::<Wire>(refuses, &clock, &ops);
     assert_eq!(calls, [Went::Continue, Went::Unsupported]);
@@ -581,7 +700,7 @@ fn a_close_status_the_link_cannot_carry_is_refused_and_no_later_close_succeeds()
             flow: Flow::Continue,
             ..LEAVE
         };
-        let clock = Manual::default();
+        let clock = Manual::capped(READS);
         let ops = [Op::Turn, Op::Deliver(stay), Op::Turn, end, Op::Turn];
         let (mut real, ..) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
         assert_eq!((real.edge().0.len(), real.memory.links()), (1, 0));
@@ -593,7 +712,7 @@ fn a_close_status_the_link_cannot_carry_is_refused_and_no_later_close_succeeds()
             opens: Some(false),
             ..Setup::open(Kind::Lanes)
         };
-        let clock = Manual::default();
+        let clock = Manual::capped(READS);
         let asks = Do {
             flow: Flow::Continue,
             ..owed
@@ -634,7 +753,7 @@ fn a_folded_sink_is_handed_nothing_after_its_close_status() {
         Op::Command(sends),
         Op::Turn,
     ];
-    let clock = Manual::default();
+    let clock = Manual::capped(READS);
     let (mut real, _, calls) = pinned::<Wire>(Setup::open(Kind::Folded), &clock, &ops);
     let went = [
         Went::Continue,
@@ -649,7 +768,7 @@ fn a_folded_sink_is_handed_nothing_after_its_close_status() {
     assert!(!real.memory.script().late);
     assert_eq!((real.memory.links(), real.close()), (0, Went::Unsupported));
     // Without the frame, a shutdown that is pending is only polled again, and settles.
-    let clock = Manual::default();
+    let clock = Manual::capped(READS);
     let (mut real, ..) = pinned::<Wire>(
         Setup::open(Kind::Folded),
         &clock,
@@ -675,7 +794,7 @@ fn a_close_waits_for_the_flush_of_what_the_edge_took_under_its_bound() {
     for kind in [Kind::Lanes, Kind::Folded] {
         // The edge took a frame and its flush is pending: the shutdown is not asked for.
         let ops = [Op::Turn, Op::Flushes(false), Op::Deliver(stay), Op::Turn];
-        let clock = Manual::default();
+        let clock = Manual::capped(READS);
         let (mut real, mut model, _) = pinned::<Wire>(Setup::open(kind), &clock, &ops);
         for _ in 0..3 {
             assert_eq!(
@@ -690,7 +809,7 @@ fn a_close_waits_for_the_flush_of_what_the_edge_took_under_its_bound() {
         assert_eq!(real.close(), Went::Closed, "{kind:?}");
         assert_eq!(real.edge(), (vec![(false, false)], 0, Some(None)));
         // A flush that never returns is the close's bound, and no shutdown was asked for.
-        let clock = Manual::default();
+        let clock = Manual::capped(READS);
         let (mut real, mut model, _) = pinned::<Wire>(Setup::open(kind), &clock, &ops);
         assert_eq!(
             (real.close(), model.close()),
@@ -716,7 +835,7 @@ fn a_link_that_was_given_open_is_dropped_by_an_abort_before_its_first_turn() {
             accepted: true,
             ..Setup::open(kind)
         };
-        let clock = Manual::default();
+        let clock = Manual::capped(READS);
         let closed = match kind {
             Kind::Plain => {
                 let (mut real, ..) = pinned::<Downlink<Do>>(accepted, &clock, &[Op::Abort]);
@@ -735,7 +854,7 @@ fn a_link_that_was_given_open_is_dropped_by_an_abort_before_its_first_turn() {
         accepted: true,
         ..Setup::open(Kind::Lanes)
     };
-    let clock = Manual::default();
+    let clock = Manual::capped(READS);
     let (real, _, calls) = pinned::<Wire>(accepted, &clock, &[Op::Turn]);
     assert_eq!(
         (calls, real.seen.as_slice()),
@@ -751,4 +870,64 @@ fn a_link_that_was_given_open_is_dropped_by_an_abort_before_its_first_turn() {
     };
     let (mut real, ..) = pinned::<Wire>(dialing, &clock, &[Op::Abort]);
     assert_eq!((real.memory.links(), real.close()), (0, Went::Closed));
+}
+
+#[test]
+fn a_datagram_the_ending_step_queued_alone_is_handed_over() {
+    // Nothing but a datagram waits for the edge when the step returns `Break` on a live link.
+    let only = Do {
+        datagrams: 1,
+        flow: Flow::Break,
+        ..Do::default()
+    };
+    let clock = Manual::capped(READS);
+    let ops = [Op::Turn, Op::Deliver(only), Op::Turn];
+    let (real, model, calls) = pinned::<Grams>(Setup::open(Kind::Datagrams), &clock, &ops);
+    assert_eq!(calls, [Went::Continue, Went::Break]);
+    let taken = real.memory.script().datagrams.len();
+    assert_eq!((taken, model.sent_datagrams), (1, 1));
+    assert_eq!(real.edge(), (Vec::new(), 0, None));
+}
+
+#[test]
+fn a_turn_that_is_pending_holds_one_timer_for_the_earliest_time_it_must_look_again() {
+    let sends = Do {
+        close: None,
+        flow: Flow::Continue,
+        ..LEAVE
+    };
+    let asks = Do {
+        reliable: 0,
+        flow: Flow::Continue,
+        ..LEAVE
+    };
+    let sec = std::time::Duration::from_secs(1);
+    let clock = Manual::capped(READS);
+    // Nothing queued and no deadline: no timer.
+    let (mut real, mut model, _) =
+        pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &[Op::Turn, Op::Turn]);
+    assert_eq!(clock.timers(), []);
+    let mut both = |op| {
+        let (went, want) = (real.apply(op), model.apply(op));
+        assert_eq!((went, real.differs(&model)), (want, None), "{op:?}");
+        clock.timers()
+    };
+    // A reliable frame the edge does not take: its lane's stuck deadline, ten seconds on.
+    both(Op::Block(false));
+    both(Op::Advance(2 * sec));
+    both(Op::Command(sends));
+    assert_eq!(both(Op::Turn), [12 * sec]);
+    // A close in progress replaces it with the close's bound once the earlier timer fired.
+    both(Op::Advance(3 * sec));
+    both(Op::Command(asks));
+    assert_eq!(both(Op::Turn), [12 * sec]);
+    both(Op::Advance(7 * sec));
+    assert_eq!(both(Op::Turn), [15 * sec]);
+    // A machine's deadline before it is the earliest.
+    let waits = Do {
+        tick: Some(sec),
+        ..Do::default()
+    };
+    both(Op::Command(waits));
+    assert_eq!(both(Op::Turn), [13 * sec]);
 }

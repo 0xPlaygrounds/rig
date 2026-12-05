@@ -27,6 +27,15 @@ pub enum Kind {
     Folded,
     /// A link with real lanes.
     Lanes,
+    /// A link with real lanes that takes datagrams too.
+    Datagrams,
+}
+
+impl Kind {
+    /// Whether the link keeps its lanes apart.
+    fn lanes(self) -> bool {
+        matches!(self, Self::Lanes | Self::Datagrams)
+    }
 }
 
 /// How a step of the probe returns.
@@ -50,6 +59,10 @@ pub struct Do {
     pub expirable: u8,
     /// Whether they go on the second lane. Only a link with real lanes has one.
     pub side: bool,
+    /// Datagrams it sends. Only a link in the datagram mode takes one.
+    pub datagrams: u8,
+    /// The deadline it sets: this long after the time of the step.
+    pub tick: Option<Duration>,
     /// Whether it finishes the main lane.
     pub finish: bool,
     /// The `Tx::close` it calls, with the code of its status.
@@ -72,12 +85,20 @@ pub struct Setup {
     pub accepted: bool,
     /// [`Limits::stuck`].
     pub stuck: Option<Duration>,
+    /// [`Limits::budget`].
+    pub budget: usize,
     /// Whether the edge refuses a close status.
     pub refuses: bool,
+    /// A plain reply that is one frame and no stream: the frame, which
+    /// asks for what `opened` does, or the failure that came instead. What
+    /// the peer does later is not this link's.
+    pub once: Option<bool>,
     /// What the machine does when stepped with `Opened`.
     pub opened: Do,
     /// What it does when stepped with `Closed` or `Failed`.
     pub ended: Do,
+    /// What it does when stepped with `Tick`.
+    pub ticked: Do,
 }
 
 impl Setup {
@@ -88,9 +109,12 @@ impl Setup {
             opens: Some(true),
             accepted: false,
             stuck: Limits::default().stuck,
+            budget: Limits::default().budget,
             refuses: false,
+            once: None,
             opened: Do::default(),
             ended: Do::default(),
+            ticked: Do::default(),
         }
     }
 }
@@ -108,6 +132,8 @@ pub enum Op {
     Abort,
     /// The peer sends a frame: the machine does this when stepped with it.
     Deliver(Do),
+    /// The peer sends a frame on a lane that is not open: the lane table drops it.
+    Stray,
     /// The peer closes the link, with this status code.
     Closes(Option<u64>),
     /// The next read fails, once what was delivered is read.
@@ -181,6 +207,8 @@ pub enum Saw {
     Command,
     /// A frame.
     Frame,
+    /// `Tick`.
+    Tick,
     /// `Closed`, with the code of its status.
     Closed(Option<u64>),
     /// `Failed`.
@@ -209,10 +237,18 @@ enum Sink {
     Closed,
 }
 
-/// One lane's unsent frames, oldest first: whether each is expirable.
+/// What the peer sent that was not read yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Peer {
+    Frame(Do),
+    Stray,
+    Closes(Option<u64>),
+}
+
+/// One lane's unsent frames, oldest first: when each expires, `None` for a reliable one.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 struct Sends {
-    queue: VecDeque<bool>,
+    queue: VecDeque<Option<Duration>>,
     /// When it first held a reliable frame or last had a frame taken.
     moved: Duration,
     blocked: bool,
@@ -230,8 +266,16 @@ pub struct Model {
     lanes: [Sends; 2],
     /// The main lane's finish: asked for, and handed to the edge.
     finish: (bool, bool),
-    /// What the peer sent that was not read yet: a frame, or its close with a status.
-    inbound: VecDeque<Result<Do, Option<u64>>>,
+    inbound: VecDeque<Peer>,
+    /// Datagrams queued for the edge.
+    datagrams: usize,
+    /// The machine's deadline, the one it was last ticked for, and the one
+    /// already past when the last turn stepped a frame.
+    deadline: Option<Duration>,
+    ticked: Option<Duration>,
+    late: Option<Duration>,
+    /// The time the session's one timer is armed for.
+    timer: Option<Duration>,
     cut: bool,
     broken: bool,
     settles: bool,
@@ -248,6 +292,8 @@ pub struct Model {
     pub taken: Vec<(bool, bool)>,
     /// The lane ends a link with real lanes was handed.
     pub ends: usize,
+    /// The datagrams the edge took.
+    pub sent_datagrams: usize,
     /// What the edge was closed with, and the code of the status.
     pub closed: Option<Option<u64>>,
 }
@@ -255,6 +301,10 @@ pub struct Model {
 impl Model {
     /// The table before the first call.
     pub fn new(setup: Setup) -> Self {
+        let inbound = match setup.once {
+            Some(true) => vec![Peer::Frame(setup.opened), Peer::Closes(None)],
+            _ => Vec::new(),
+        };
         Self {
             setup,
             link: Link::Opening,
@@ -264,8 +314,13 @@ impl Model {
             now: Duration::ZERO,
             lanes: Default::default(),
             finish: (false, false),
-            inbound: VecDeque::new(),
-            cut: false,
+            inbound: inbound.into(),
+            datagrams: 0,
+            deadline: None,
+            ticked: None,
+            late: None,
+            timer: None,
+            cut: setup.once == Some(false),
             broken: false,
             settles: true,
             flushes: true,
@@ -276,8 +331,14 @@ impl Model {
             seen: Vec::new(),
             taken: Vec::new(),
             ends: 0,
+            sent_datagrams: 0,
             closed: None,
         }
+    }
+
+    /// The time the session's timer is armed for, if it holds one.
+    pub fn timer(&self) -> Option<Duration> {
+        self.timer
     }
 
     /// Whether the session still holds its link, opening or open.
@@ -297,7 +358,8 @@ impl Model {
 
     /// The frames queued on both lanes: the expirable ones, or the reliable ones.
     pub fn queued(&self, expirable: bool) -> usize {
-        let count = |lane: &Sends| lane.queue.iter().filter(|kind| **kind == expirable).count();
+        let kind = |until: &&Option<Duration>| until.is_some() == expirable;
+        let count = |lane: &Sends| lane.queue.iter().filter(kind).count();
         self.lanes.iter().map(count).sum()
     }
 
@@ -309,6 +371,13 @@ impl Model {
 
     /// Apply `op`. `Some` with what the call returned when the owner made it.
     pub fn apply(&mut self, op: Op) -> Option<Went> {
+        // A reply that is one frame has no peer behind it, and a plain reply has one lane.
+        let peer = matches!(op, Op::Deliver(_) | Op::Closes(_) | Op::Cut | Op::Stray);
+        if peer
+            && (self.setup.once.is_some() || (op == Op::Stray && self.setup.kind == Kind::Plain))
+        {
+            return None;
+        }
         match op {
             Op::Turn => return Some(self.turn()),
             Op::Command(plan) => {
@@ -319,8 +388,9 @@ impl Model {
                 return Some(self.end(false, flow));
             }
             Op::Abort => self.abort(),
-            Op::Deliver(plan) => self.inbound.push_back(Ok(plan)),
-            Op::Closes(status) => self.inbound.push_back(Err(status)),
+            Op::Deliver(plan) => self.inbound.push_back(Peer::Frame(plan)),
+            Op::Stray => self.inbound.push_back(Peer::Stray),
+            Op::Closes(status) => self.inbound.push_back(Peer::Closes(status)),
             Op::Cut => self.cut = true,
             Op::Block(side) => self.lane(side).blocked = true,
             Op::Unblock(side) => self.lane(side).blocked = false,
@@ -336,12 +406,52 @@ impl Model {
     /// One poll of `Session::close`. Dropping a close that is pending is [`Op::Abort`].
     pub fn close(&mut self) -> Went {
         self.close.get_or_insert(None);
-        self.ending(true).unwrap_or(Went::Pending)
+        loop {
+            let mut budget = self.setup.budget.max(1);
+            if let Some(closed) = self.ending(true, &mut budget) {
+                return closed;
+            }
+            // A timer that fired, for the bound or an earlier time, has the bound checked again.
+            let bound = self.began.zip(self.setup.stuck);
+            let Some(at) = bound.and_then(|(began, stuck)| began.checked_add(stuck)) else {
+                return Went::Pending;
+            };
+            if self.wait(at).is_none() {
+                return Went::Pending;
+            }
+        }
+    }
+
+    /// The session's one timer, asked for `at`: an earlier time replaces
+    /// it, a later one waits it out. `Some` once it fired, with whether it
+    /// was armed for `at`.
+    fn wait(&mut self, at: Duration) -> Option<bool> {
+        self.timer.take_if(|armed| *armed > at);
+        let armed = *self.timer.get_or_insert(at);
+        (armed <= self.now).then(|| self.timer.take() == Some(at))
+    }
+
+    /// When a pending turn must look again: the earliest of the deadline,
+    /// the next expiry, the stuck bound and the close's bound.
+    fn wake(&self, due: Option<Duration>) -> Option<Duration> {
+        let holds = |lane: &&Sends| lane.queue.contains(&None);
+        let moved = self.lanes.iter().filter(holds).map(|lane| lane.moved).min();
+        let (stuck, closing) = (self.setup.stuck, self.close.is_some());
+        let idle = stuck.filter(|_| !closing).zip(moved);
+        let idle = idle.and_then(|(stuck, moved)| moved.checked_add(stuck));
+        let bound = self.began.zip(stuck);
+        let bound = bound.and_then(|(began, stuck)| began.checked_add(stuck));
+        let expiry = self
+            .lanes
+            .iter()
+            .flat_map(|lane| lane.queue.iter().flatten());
+        let expiry = expiry.min().copied();
+        [due, expiry, idle, bound].into_iter().flatten().min()
     }
 
     fn lane(&mut self, side: bool) -> &mut Sends {
         let [main, second] = &mut self.lanes;
-        match side && self.setup.kind == Kind::Lanes {
+        match side && self.setup.kind.lanes() {
             true => second,
             false => main,
         }
@@ -356,7 +466,13 @@ impl Model {
         self.lanes.iter().any(|lane| !lane.queue.is_empty()) || self.finish == (true, false)
     }
 
+    /// Anything waits for the edge: a hand-over has something to do.
+    fn pending(&self) -> bool {
+        self.waits() || self.datagrams > 0 || self.close.is_some()
+    }
+
     fn abort(&mut self) {
+        self.timer = None;
         self.link = match self.link {
             // A link that was given open is one before its first turn too.
             Link::Opening if !self.setup.accepted => Link::Unopened,
@@ -369,7 +485,7 @@ impl Model {
     fn step(&mut self, saw: Saw, plan: Do) -> Went {
         self.seen.push(saw);
         let (at, kind) = (self.now, self.setup.kind);
-        let (sends, side) = (kind != Kind::Plain, plan.side && kind == Kind::Lanes);
+        let (sends, side) = (kind != Kind::Plain, plan.side && kind.lanes());
         let asked = self.finish.0;
         let lane = self.lane(side);
         // The probe sends nothing on a lane it finished, and nothing on a plain reply.
@@ -380,14 +496,20 @@ impl Model {
                     false => plan.reliable,
                 };
                 for _ in 0..frames {
-                    if !expirable && !lane.queue.contains(&false) {
+                    if !expirable && !lane.queue.contains(&None) {
                         lane.moved = at;
                     }
-                    lane.queue.push_back(expirable);
+                    lane.queue.push_back(expirable.then_some(at + HOUR));
                 }
             }
         }
+        if kind == Kind::Datagrams {
+            self.datagrams += usize::from(plan.datagrams);
+        }
         self.finish.0 |= sends && plan.finish;
+        if let Some(after) = plan.tick {
+            self.deadline = Some(at + after);
+        }
         if let Some(close) = plan.close {
             self.close.get_or_insert(close);
         }
@@ -412,31 +534,66 @@ impl Model {
         if self.ended() {
             return Went::Break;
         }
-        let full = self.link == Link::Open && self.setup.kind != Kind::Plain;
-        if (full || self.waits() || self.close.is_some())
-            && let Some(ended) = self.ending(false)
-        {
-            return ended;
-        }
-        let (saw, plan) = match (self.link, self.setup.opens) {
-            (Link::Opening, Some(true)) => {
-                self.link = Link::Open;
-                (Saw::Opened, self.setup.opened)
+        // One poll hands over at most the budget of lane frames and reads at most as many inputs.
+        let mut budget = self.setup.budget.max(1);
+        let mut reads = budget;
+        let tick = (Saw::Tick, self.setup.ticked);
+        let (saw, plan, due, past) = loop {
+            let full = self.link == Link::Open && self.setup.kind != Kind::Plain;
+            if (full || self.pending())
+                && let Some(ended) = self.ending(false, &mut budget)
+            {
+                return ended;
             }
-            (Link::Opening, Some(false)) => (Saw::Failed, self.setup.ended),
-            // Once a step asked for a close the link is not read.
-            (Link::Open, _) if self.close.is_none() => match self.inbound.pop_front() {
-                Some(Ok(plan)) => (Saw::Frame, plan),
-                Some(Err(status)) => {
-                    self.drained = true;
-                    let status = status.filter(|_| self.setup.kind != Kind::Plain);
-                    (Saw::Closed(status), self.setup.ended)
+            let due = self.deadline.filter(|at| self.ticked != Some(*at));
+            let past = due.filter(|at| *at < self.now);
+            let read = match (self.link, self.setup.opens) {
+                // The tick follows a frame that left a deadline already past where it was.
+                _ if past.is_some() && past == self.late => Some(tick),
+                (Link::Opening, Some(true)) => {
+                    self.link = Link::Open;
+                    Some((Saw::Opened, self.setup.opened))
                 }
-                None if std::mem::take(&mut self.cut) => (Saw::Failed, self.setup.ended),
+                (Link::Opening, Some(false)) => Some((Saw::Failed, self.setup.ended)),
+                // Once a step asked for a close the link is not read.
+                (Link::Open, _) if self.close.is_none() => match self.inbound.pop_front() {
+                    Some(Peer::Frame(plan)) => Some((Saw::Frame, plan)),
+                    Some(Peer::Stray) => {
+                        // An input the lane table drops is read and not stepped.
+                        reads -= 1;
+                        if reads == 0 {
+                            return Went::Pending;
+                        }
+                        continue;
+                    }
+                    Some(Peer::Closes(status)) => {
+                        self.drained = true;
+                        let status = status.filter(|_| self.setup.kind != Kind::Plain);
+                        Some((Saw::Closed(status), self.setup.ended))
+                    }
+                    None if std::mem::take(&mut self.cut) => Some((Saw::Failed, self.setup.ended)),
+                    None => None,
+                },
+                _ => None,
+            };
+            if let Some((saw, plan)) = read {
+                break (saw, plan, due, past);
+            }
+            // Nothing to read: the turn waits on one timer, for the earliest time it has.
+            let Some(at) = self.wake(due) else {
+                self.timer = None;
+                return Went::Pending;
+            };
+            match self.wait(at) {
                 None => return Went::Pending,
-            },
-            _ => return Went::Pending,
+                Some(true) if due == Some(at) => break (tick.0, tick.1, due, past),
+                Some(_) => {}
+            }
         };
+        self.late = past.filter(|_| saw == Saw::Frame);
+        if saw == Saw::Tick {
+            self.ticked = due;
+        }
         // A link that failed is dropped before the machine hears of it.
         if saw == Saw::Failed {
             self.abort();
@@ -445,8 +602,8 @@ impl Model {
         let mut flow = self.step(saw, plan);
         if flow != Went::Failed
             && !last
-            && (self.waits() || self.close.is_some())
-            && let Some(ended) = self.ending(false)
+            && self.pending()
+            && let Some(ended) = self.ending(false, &mut budget)
         {
             flow = ended;
         }
@@ -456,8 +613,10 @@ impl Model {
     /// One hand-over. `Some` once the link is gone: [`Went::Break`] for a
     /// close that settled, as the turn that settles it returns; `owner`
     /// turns that into [`Went::Closed`].
-    fn ending(&mut self, owner: bool) -> Option<Went> {
-        let ended = self.drive(owner)?;
+    fn ending(&mut self, owner: bool, budget: &mut usize) -> Option<Went> {
+        let ended = self.drive(owner, budget)?;
+        // However the link went, the session lets go of its timer with it.
+        self.timer = None;
         match ended {
             Went::Break if self.alive() => self.link = Link::Settled,
             _ => self.abort(),
@@ -468,7 +627,7 @@ impl Model {
         })
     }
 
-    fn drive(&mut self, owner: bool) -> Option<Went> {
+    fn drive(&mut self, owner: bool, budget: &mut usize) -> Option<Went> {
         let (now, closing, kind) = (self.now, self.close.is_some(), self.setup.kind);
         let owed = self.queued(false) > 0 || self.status().is_some();
         match self.link {
@@ -484,10 +643,10 @@ impl Model {
                 return Some(Went::TimedOut);
             }
             for lane in &mut self.lanes {
-                lane.queue.retain(|expirable| !expirable);
+                lane.queue.retain(Option::is_none);
             }
         } else if let Some(stuck) = self.setup.stuck {
-            let holds = |lane: &Sends| lane.queue.contains(&false);
+            let holds = |lane: &Sends| lane.queue.contains(&None);
             let idle = |lane: &Sends| now.saturating_sub(lane.moved) >= stuck;
             if self.lanes.iter().any(|lane| holds(lane) && idle(lane)) {
                 return Some(Went::Stuck);
@@ -503,35 +662,48 @@ impl Model {
         let (fold, mut flushed) = (kind == Kind::Folded, true);
         if self.link == Link::Open && kind != Kind::Plain {
             // A folded link whose sink is shutting, or closed, takes no frame;
-            // one whose sink closed asks nothing more of it.
+            // one whose sink closed asks nothing more of it. A frame is
+            // offered only inside the budget: past it, it waits for the next poll.
             let queued = self.lanes.iter().any(|lane| !lane.queue.is_empty());
+            let offered = queued && *budget > 0;
             match self.sink {
-                Sink::Shutting { .. } | Sink::Closed if queued => return Some(Went::Unsupported),
-                Sink::Open if self.broken => return Some(Went::Failed),
+                Sink::Shutting { .. } | Sink::Closed if offered => return Some(Went::Unsupported),
+                Sink::Open if self.broken => {
+                    // A frame offered is refused first; with none the datagrams go before the flush fails.
+                    if !offered {
+                        self.sent_datagrams += std::mem::take(&mut self.datagrams);
+                    }
+                    return Some(Went::Failed);
+                }
                 _ => {}
             }
             // Reliable heads first, then expirable ones, the main lane before the second.
-            loop {
+            while *budget > 0 {
                 // A folded link takes one frame at a time: the last one must have been flushed.
                 let room = !(fold && self.unflushed && !self.flushes);
                 let ready = |expirable: bool| {
-                    let head =
-                        |lane: &Sends| !lane.blocked && lane.queue.front() == Some(&expirable);
+                    let head = |lane: &Sends| {
+                        let next = lane.queue.front();
+                        !lane.blocked && next.is_some_and(|until| until.is_some() == expirable)
+                    };
                     self.lanes.iter().position(head).filter(|_| room)
                 };
                 let Some(at) = ready(false).or_else(|| ready(true)) else {
                     break;
                 };
                 let lane = self.lanes.get_mut(at)?;
-                let expirable = lane.queue.pop_front()?;
+                let until = lane.queue.pop_front()?;
                 lane.moved = now;
-                self.taken.push((at == 1, expirable));
+                self.taken.push((at == 1, until.is_some()));
                 self.unflushed = true;
+                *budget -= 1;
             }
+            // Datagrams are not counted in the budget: every one queued goes.
+            self.sent_datagrams += std::mem::take(&mut self.datagrams);
             let [main, _] = &self.lanes;
             if self.finish == (true, false) && main.queue.is_empty() {
                 self.finish.1 = true;
-                self.ends += usize::from(kind == Kind::Lanes);
+                self.ends += usize::from(kind.lanes());
             }
             // The flush. A folded link's also closes its sink for a finished main lane.
             let closes = match self.sink {
@@ -561,8 +733,8 @@ impl Model {
             Kind::Plain => Some(Went::Break),
             // The shutdown is asked for once the edge took everything and flushed it.
             _ if self.waits() || !flushed => None,
-            Kind::Lanes if refused => Some(Went::Unsupported),
-            Kind::Lanes => self.settles.then(|| {
+            Kind::Lanes | Kind::Datagrams if refused => Some(Went::Unsupported),
+            Kind::Lanes | Kind::Datagrams => self.settles.then(|| {
                 self.closed = Some(status);
                 Went::Break
             }),
@@ -612,7 +784,7 @@ impl Model {
         // What the peer still sends is discarded, up to its close.
         while !self.drained {
             match self.inbound.pop_front() {
-                Some(next) => self.drained = next.is_err(),
+                Some(next) => self.drained = matches!(next, Peer::Closes(_)),
                 None if std::mem::take(&mut self.cut) => return Some(Went::Failed),
                 None => return None,
             }
@@ -630,7 +802,10 @@ pub struct Probe<P: Protocol> {
     /// A frame to send, reliable or expirable, and the second lane.
     frame: fn(bool) -> Option<P::Up>,
     side: P::Lane,
+    /// Sends one datagram, on a wire that has them.
+    datagram: fn(&mut Tx<P, Saw>),
     finished: bool,
+    deadline: Option<Duration>,
     /// The reliable frames it queued.
     pub reliable: usize,
     /// The first close it asked for, with the code of its status.
@@ -640,19 +815,23 @@ pub struct Probe<P: Protocol> {
 impl<P: Protocol> Probe<P> {
     /// The probe of `setup`, which moves `clock` in a slow step, sends the
     /// frames `frame` makes (`None`: it sends nothing and finishes
-    /// nothing) and has `side` for its second lane.
+    /// nothing), has `side` for its second lane and sends each datagram
+    /// with `datagram`.
     pub fn new(
         setup: Setup,
         clock: Manual,
         frame: fn(bool) -> Option<P::Up>,
         side: P::Lane,
+        datagram: fn(&mut Tx<P, Saw>),
     ) -> Self {
         Self {
             setup,
             clock,
             frame,
             side,
+            datagram,
             finished: false,
+            deadline: None,
             reliable: 0,
             close: None,
         }
@@ -671,10 +850,11 @@ impl<P: Protocol<Down = Do>> Machine for Probe<P> {
             Input::Frame(_, plan) => (Saw::Frame, plan),
             Input::Closed(close) => (Saw::Closed(close.map(|close| close.code)), self.setup.ended),
             Input::Failed(_) => (Saw::Failed, self.setup.ended),
+            Input::Tick => (Saw::Tick, self.setup.ticked),
             _ => return Ok(ControlFlow::Continue(())),
         };
         out.emit(saw)?;
-        let side = plan.side && self.setup.kind == Kind::Lanes;
+        let side = plan.side && self.setup.kind.lanes();
         let lane = match side {
             true => self.side,
             false => P::Lane::MAIN,
@@ -692,9 +872,13 @@ impl<P: Protocol<Down = Do>> Machine for Probe<P> {
                 }
             }
         }
+        (0..plan.datagrams).for_each(|_| (self.datagram)(out));
         if plan.finish && !self.finished && (self.frame)(false).is_some() {
             out.finish(P::Lane::MAIN)?;
             self.finished = true;
+        }
+        if let Some(after) = plan.tick {
+            self.deadline = Some(now + after);
         }
         if let Some(close) = plan.close {
             out.close(close.map(|code| Close::new(code, "")));
@@ -707,15 +891,21 @@ impl<P: Protocol<Down = Do>> Machine for Probe<P> {
             Flow::Fail => Err(ProviderError::Truncated),
         }
     }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.deadline
+    }
 }
 
 /// A session to run, the operations on it, and what happens while its
 /// close is pending, all chosen by `seed`: every way a step returns, each
-/// with frames, a finish and a close with and without a status; an edge
-/// that blocks, fails, refuses a status and settles late; a dial that
-/// opens, fails, stays pending or was never needed; an edge whose flush
-/// is pending; a peer that closes and a read that fails; and a clock that
-/// passes the bound or does not.
+/// with frames, datagrams, a finish, a deadline and a close with and
+/// without a status; an edge that blocks, fails, refuses a status and
+/// settles late; a dial that opens, fails, stays pending or was never
+/// needed; an edge whose flush is pending; a peer that closes, a read
+/// that fails and frames the lane table drops, under a budget they spend;
+/// a reply that is one frame; and a clock that passes the bound and the
+/// deadline or does not.
 pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = |below: u64| {
@@ -724,10 +914,11 @@ pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
         state ^= state << 17;
         (state >> 16) % below.max(1)
     };
-    let kind = match seed % 3 {
-        0 => Kind::Plain,
-        1 => Kind::Folded,
-        _ => Kind::Lanes,
+    let kind = match (seed % 3, seed / 3 % 2) {
+        (0, _) => Kind::Plain,
+        (1, _) => Kind::Folded,
+        (_, 0) => Kind::Lanes,
+        _ => Kind::Datagrams,
     };
     let stuck = match next(4) {
         0 => Some(Duration::ZERO),
@@ -742,7 +933,13 @@ pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
     let plan = |next: &mut dyn FnMut(u64) -> u64, flows: u64| Do {
         reliable: (next(3) == 0).into(),
         expirable: (next(4) == 0).into(),
-        side: kind == Kind::Lanes && next(3) == 0,
+        side: kind.lanes() && next(3) == 0,
+        datagrams: (next(4) == 0).into(),
+        tick: match next(8) {
+            0 => Some(Duration::ZERO),
+            1 => Some(unit / 2),
+            _ => None,
+        },
         finish: next(8) == 0,
         close: match next(8) {
             0 => Some(None),
@@ -768,10 +965,20 @@ pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
         },
         accepted: false,
         stuck,
+        budget: match next(4) {
+            0 => 1,
+            1 => 2,
+            _ => Limits::default().budget,
+        },
         refuses: next(4) == 0,
+        once: None,
         opened: plan(&mut next, 16),
         ended: plan(&mut next, 3),
+        ticked: plan(&mut next, 10),
     };
+    // A plain reply is, one time in four, one frame or one failure and no stream.
+    let once = (kind == Kind::Plain && next(4) == 0).then(|| next(3) > 0);
+    let setup = Setup { once, ..setup };
     // A link that opens is, one time in three, given to the session already open.
     let accepted = setup.opens == Some(true) && next(3) == 0;
     let setup = Setup { accepted, ..setup };
@@ -779,7 +986,8 @@ pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
         0..=9 if owner => Op::Turn,
         10..=15 if owner => Op::Command(plan(next, 10)),
         16 if owner => Op::Abort,
-        0..=21 => Op::Deliver(plan(next, 10)),
+        0..=19 => Op::Deliver(plan(next, 10)),
+        20 | 21 => Op::Stray,
         22 | 23 => Op::Closes((next(2) == 0).then_some(4000)),
         24 => Op::Cut,
         25..=27 => Op::Block(next(2) == 0),

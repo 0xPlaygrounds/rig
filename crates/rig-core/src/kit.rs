@@ -323,33 +323,115 @@ impl<P: Protocol> futures::Sink<Outgoing<P::Up>> for Memory<P> {
     }
 }
 
-/// A clock that moves only when the test moves it, in microseconds.
+/// A clock that moves only when the test moves it, in microseconds. It
+/// keeps the time of every timer asked of it that is still held, and can
+/// cap how often it is read.
 #[derive(Clone, Default)]
-pub struct Manual(Arc<AtomicU64>);
+pub struct Manual(Arc<Dial>);
+
+#[derive(Default)]
+struct Dial {
+    micros: AtomicU64,
+    reads: AtomicU64,
+    /// The reads allowed; 0 for no cap.
+    cap: u64,
+    timers: Mutex<Vec<Duration>>,
+}
 
 impl Manual {
+    /// A clock that fails the test once it was read more than `reads`
+    /// times: a poll that spins on the clock ends the test and does not
+    /// hang it.
+    ///
+    /// # Panics
+    ///
+    /// [`Clock::now`] panics at read `reads + 1`.
+    pub fn capped(reads: u64) -> Self {
+        Self(Arc::new(Dial {
+            cap: reads,
+            ..Dial::default()
+        }))
+    }
+
     /// Move the clock to `at`.
     pub fn set(&self, at: Duration) {
-        self.0.store(at.as_micros() as u64, Ordering::Relaxed);
+        self.0
+            .micros
+            .store(at.as_micros() as u64, Ordering::Relaxed);
     }
 
     /// Move the clock on by `by`.
     pub fn advance(&self, by: Duration) {
-        self.0.fetch_add(by.as_micros() as u64, Ordering::Relaxed);
+        let by = by.as_micros() as u64;
+        self.0.micros.fetch_add(by, Ordering::Relaxed);
+    }
+
+    /// The times of the timers asked of this clock that were not dropped
+    /// yet, in the order they were asked for. A session holds at most one.
+    pub fn timers(&self) -> Vec<Duration> {
+        self.held().clone()
+    }
+
+    fn held(&self) -> MutexGuard<'_, Vec<Duration>> {
+        let timers = self.0.timers.lock();
+        timers.unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn read(&self) -> Duration {
+        Duration::from_micros(self.0.micros.load(Ordering::Relaxed))
     }
 }
 
 impl Clock for Manual {
     fn now(&self) -> Duration {
-        Duration::from_micros(self.0.load(Ordering::Relaxed))
+        let (reads, cap) = (self.0.reads.fetch_add(1, Ordering::Relaxed), self.0.cap);
+        assert!(
+            cap == 0 || reads < cap,
+            "a capped clock was read more than {cap} times: a poll does not return"
+        );
+        self.read()
     }
 
     /// Ready when polled at or after `at`: a test polls again after it moved the clock.
     fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
-        let clock = self.clone();
-        let due = move || clock.now() >= at;
-        std::future::poll_fn(move |_| due().then_some(()).map_or(Poll::Pending, Poll::Ready))
+        self.held().push(at);
+        Timer(self.clone(), at)
     }
+}
+
+/// A timer of a [`Manual`] clock, on the clock's record until it is dropped.
+struct Timer(Manual, Duration);
+
+impl Future for Timer {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        match self.0.read() >= self.1 {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        let mut held = self.0.held();
+        if let Some(at) = held.iter().position(|at| *at == self.1) {
+            held.remove(at);
+        }
+    }
+}
+
+/// Run `run`, and fail with `what` in front of the message if it panics:
+/// the seed and the operation of a generated run, for a panic that knows neither.
+#[cfg(test)]
+pub(crate) fn located<T>(what: impl FnOnce() -> String, run: impl FnOnce() -> T) -> T {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    caught.unwrap_or_else(|panic| {
+        let why = panic.downcast_ref::<String>().map(String::as_str);
+        let why = why.or(panic.downcast_ref::<&str>().copied());
+        panic!("{}: {}", what(), why.unwrap_or("a panic"))
+    })
 }
 
 /// One order of every item of `lanes` that keeps each lane's own order, chosen by `seed`.
