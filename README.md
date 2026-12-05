@@ -64,7 +64,7 @@ rig --model claude-code/claude-opus-5-5
 ## The library
 
 ```bash
-cargo add rig anyhow
+cargo add rig
 cargo add tokio --features macros,rt-multi-thread
 ```
 
@@ -73,7 +73,7 @@ use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Reads OPENAI_API_KEY.
     let model = OpenAI::from_env()?.completion(openai::GPT_6_2_SOL);
     let agent = AgentBuilder::new(model)
