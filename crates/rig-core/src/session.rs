@@ -3,7 +3,7 @@
 //! its events into a [`Tx`], and does no I/O, reads no clock and takes no
 //! lock. A [`Session`] is the only I/O: it polls the link a transport opens
 //! and a [`Clock`]'s timer, and steps the machine with what came. A plain
-//! HTTP call is the session whose request went with the dial, so its
+//! HTTP call is the session whose request went with the dial: its
 //! machine takes no command and sends no frame. The rules that span calls
 //! (loss, order, the lane lifecycle, close and drop, the turn) follow the
 //! example: they are the crate's `CONTRACT.md`, kept in that one file.
@@ -76,7 +76,7 @@ pub enum Input<C, P: Protocol> {
     Closed(Option<Close>),
     /// The whole link failed, opening or after. Nothing follows.
     Failed(ProviderError),
-    /// The machine's [`deadline`](Machine::deadline) passed.
+    /// The machine's [`deadline`](Machine::deadline) came.
     Tick,
 }
 
@@ -125,7 +125,7 @@ pub struct Limits {
     /// How long a lane that holds reliable frames may go without the edge
     /// taking a frame from it, counted from when the lane came to hold such
     /// a frame, having held none, or last had a frame taken, whichever is
-    /// later. Past it the session fails with [`LinkError::Stuck`]. No other lane,
+    /// later. At it the session fails with [`LinkError::Stuck`]. No other lane,
     /// no datagram and no readiness refreshes it, and it runs while the link is still opening.
     /// The same length bounds a close, from when the close is first driven,
     /// as [`LinkError::CloseTimedOut`]; during a close only that bound
@@ -176,9 +176,10 @@ pub struct LinkStats {
     /// Datagrams the edge took.
     pub datagrams_taken: u64,
     /// Expirable frames the session dropped before hand-over because the
-    /// clock passed their `until`.
+    /// clock reached their `until`.
     pub expired: u64,
-    /// Expirable frames and datagrams the session dropped to make room.
+    /// Expirable frames and datagrams the session dropped for room: the
+    /// oldest to admit a new one, or a new frame that could never fit.
     pub evicted: u64,
     /// Frames the session dropped by `clear`, `reset`, a peer's stop, or close.
     pub cleared: u64,
@@ -192,7 +193,7 @@ pub struct LinkStats {
     /// Expirable frames queued now, all lanes.
     pub pending_expirable: usize,
     /// How long the oldest queued reliable frame had been queued at the last
-    /// turn or command. It is not read from a clock when asked for, and it
+    /// step or hand-over. It is not read from a clock when asked for, and it
     /// is not the no-progress time [`Limits::stuck`] bounds.
     pub oldest_wait: Option<Duration>,
     /// Lanes the session holds state for, the main lane among them: 1 or
@@ -235,7 +236,7 @@ impl<P: Protocol, E> Tx<P, E> {
     }
 
     /// Send `frame` on `lane`, after everything already queued on that lane.
-    /// Never dropped. Opens the lane on first use: its sending half, and
+    /// Never dropped for age or room. Opens the lane on first use: its sending half, and
     /// the receiving half of a two-way lane.
     ///
     /// A frame that refers to earlier frames goes on their lane. Two lanes
@@ -243,8 +244,8 @@ impl<P: Protocol, E> Tx<P, E> {
     /// lane than the audio it commits can pass that audio.
     ///
     /// A lane's name is used once. The session forgets a lane when neither
-    /// half of it is open, and cannot refuse a later send under the same
-    /// name: it would open a second lane of that name. It forgets the lane
+    /// half of it is open, and does not know a later send under the same
+    /// name from a first: it would open a second lane of that name. It forgets the lane
     /// before the step that is given the event ending its last half, so a
     /// send under that name in that same step already opens the second
     /// lane. A protocol with lanes made at run time numbers them, and both
@@ -292,7 +293,7 @@ impl<P: Protocol, E> Tx<P, E> {
     }
 
     /// Drop the expirable frames queued on `lane` that the edge has not
-    /// taken. Reliable frames stay, in order, and the lane stays open.
+    /// taken. Reliable frames stay, in order, and no half of the lane changes.
     /// Returns how many were dropped.
     pub fn clear(&mut self, lane: P::Lane) -> usize {
         self.lanes.clear(lane)
@@ -306,8 +307,8 @@ impl<P: Protocol, E> Tx<P, E> {
     /// frames: finish a lane once, or ignore the result of a repeat. On a
     /// lane the peer stopped, this and [`Self::reset`] let the lane go and
     /// hand nothing to the edge. A folded link can finish only its main lane: another
-    /// lane's end fails the session with [`LinkError::Unsupported`] at the
-    /// next hand-over. A plain reply can be handed no lane end: a finish, a
+    /// lane's end fails the session with [`LinkError::Unsupported`] when it
+    /// is handed over. A plain reply can be handed no lane end: a finish, a
     /// reset or a stop called for one waits, and a close while it waits is
     /// [`LinkError::Unsupported`].
     ///
@@ -328,7 +329,7 @@ impl<P: Protocol, E> Tx<P, E> {
     /// hand-over is the last point at which a send can be cancelled, and
     /// says nothing of delivery. A folded link has no reset, of the
     /// main lane either: the session fails with [`LinkError::Unsupported`]
-    /// at the next hand-over, and its socket is dropped.
+    /// when the reset is handed over, and its socket is dropped.
     ///
     /// # Errors
     ///
@@ -341,9 +342,10 @@ impl<P: Protocol, E> Tx<P, E> {
     /// From this call the machine gets no more frames of the lane and no
     /// `Finished` or `Reset` for it, whatever the edge still delivers: the
     /// stop is the end of its incoming side, and no event is made up to say
-    /// so. This side's own sending on the lane goes on, and a peer's
-    /// `Stopped` for it still comes. A folded link cannot stop a lane: the
-    /// session fails with [`LinkError::Unsupported`] at the next hand-over.
+    /// so. The lane's sending half is not changed: its frames still go, and
+    /// a peer's `Stopped` for it is stepped as before. A folded link cannot
+    /// stop a lane: the session fails with [`LinkError::Unsupported`] when
+    /// the stop is handed over.
     ///
     /// # Errors
     ///
@@ -365,8 +367,8 @@ impl<P: Protocol, E> Tx<P, E> {
     /// each hand-over of a turn, under the rules of the ending table of the
     /// [module's contract](self#how-a-session-ends-one-state-table): from
     /// the one after this step when it has one, from the next
-    /// turn's for a command's step. A session that ended before it settled
-    /// leaves it to [`Session::close`]. The table says what follows from
+    /// turn's for a command's step. A session that ended before it settled,
+    /// with its link kept, leaves it to [`Session::close`]. The table says what follows from
     /// not reading.
     pub fn close(&mut self, close: Option<Close>) {
         self.close.ask(close);
@@ -475,8 +477,10 @@ pub trait Machine {
     }
 }
 
-/// Where a session reads the time, as time since the session began. A
-/// test's clock moves only when the test moves it.
+/// Where a session reads the time. "Since the session began" means since
+/// this clock's zero: the session has no other, and the owner gives
+/// [`Session::command`] a time on the same clock. A test's clock moves only
+/// when the test moves it.
 pub trait Clock {
     /// The time since the session began.
     fn now(&self) -> Duration;
@@ -534,7 +538,8 @@ enum Done {
 }
 
 impl<M: Machine> Session<M> {
-    /// Over the link `opening` opens. Nothing is sent until the first turn.
+    /// Over the link `opening` opens. Making it sends nothing: the first
+    /// turn, or [`Self::close`], drives the link.
     /// The time is the clock's own, and runs while the link is still opening too.
     pub fn new(machine: M, opening: Opening<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>) -> Self {
         Self {
@@ -752,12 +757,12 @@ impl<M: Machine> Session<M> {
     /// past where it was. `Break`, the step's error, a stuck send and the
     /// link's end or failure each end the session: every later turn is
     /// `Break`, hands nothing over and checks no bound. After a step that
-    /// returned `Ok` on any other input, `Break` too, the turn hands over
+    /// returned `Ok` on any other input, `Break` too, the turn offers the edge
     /// what the step queued, inside this poll's budget, as the ending table
     /// of the [module's contract](self#how-a-session-ends-one-state-table) says: a close the step asked for is under its bound
     /// from there, and the turn in which it settles is `Break`. A step
     /// given the link's end or failure hands nothing over. What an ended
-    /// session still holds is sent by [`Self::close`] where the link is
+    /// session still holds is left to [`Self::close`] where the link is
     /// kept, and abandoned with the link otherwise. An error, of a step, of
     /// the edge or of a read, drops the link at once; otherwise
     /// [`Self::abort`] does, after the last events. While [`Limits::events`] events wait,
@@ -787,7 +792,7 @@ impl<M: Machine> Session<M> {
     /// the link opened queues like any other: its frames can expire, and a
     /// reliable one can fail the session as stuck, before the dial completes.
     /// A command hands nothing over, so one whose step ends the session has
-    /// no next turn: what that step queued is sent by [`Self::close`], or
+    /// no next turn: what that step queued is left to [`Self::close`], or
     /// abandoned with the link. A step that fails drops the link. On a
     /// session that ended the machine is not stepped, and the result is `Break`.
     pub fn command(&mut self, now: Duration, command: M::Command) -> Turn {
@@ -828,16 +833,16 @@ impl<M: Machine> Session<M> {
         &self.machine
     }
 
-    /// End in order and give the machine back. Success means: every queued
+    /// End in order and give the machine back. Success on a link that opened means: every queued
     /// reliable frame was taken and flushed, every lane finished, and the
     /// edge's orderly shutdown settled. It does not mean the peer's
     /// application read anything. A link that is still opening is waited
     /// for first, and the machine is not stepped with its opening. Bounded
     /// by [`Limits::stuck`] on `clock` unless that is `None`, from the first poll, or from the
-    /// hand-over that began a close the machine had asked for: past it the
-    /// link is dropped and the result is [`LinkError::CloseTimedOut`]. The
+    /// hand-over that began a close the machine had asked for: once it is
+    /// reached the link is dropped and the result is [`LinkError::CloseTimedOut`]. The
     /// bound is asked before each step of a hand-over, the shutdown too:
-    /// past it the shutdown is not polled, and an answer a poll begun
+    /// once reached the shutdown is not polled, and an answer a poll begun
     /// inside it returns is taken. Dropping the future drops the link too.
     ///
     /// On a session that ended it closes the link the session kept, with
@@ -849,8 +854,8 @@ impl<M: Machine> Session<M> {
     /// [module's contract](self#how-a-session-ends-one-state-table).
     ///
     /// A drop, an [`abort`](Self::abort) and a failed step start no new
-    /// orderly end. What a `finish` had already handed to the edge stays
-    /// sent: the peer may have read that lane as finished. A close that
+    /// orderly end. What a `finish` had already handed to the edge is not
+    /// taken back: the peer may have read that lane as finished. A close that
     /// timed out, failed or was dropped part-way cannot take back what the
     /// edge already sent: the peer may hold a close status or a finished
     /// lane and read the end as orderly.
@@ -902,7 +907,7 @@ impl<M: Machine> Session<M> {
         Ok(self.give(settled))
     }
 
-    /// The machine of a session whose link ended in order.
+    /// The machine of a session whose close succeeded.
     fn give(self, _settled: Settled) -> M {
         self.machine
     }

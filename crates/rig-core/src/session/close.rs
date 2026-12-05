@@ -20,7 +20,7 @@ pub(crate) use within::Within;
 pub(crate) enum Gone {
     /// Its close settled in order.
     Settled,
-    /// It never opened: the dial failed, or the session let go of it first.
+    /// The session never had it open: the dial failed, or the session let go of the dial first.
     Unopened,
     /// It opened, and was dropped with no close that settled.
     Dropped,

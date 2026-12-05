@@ -50,7 +50,8 @@ pub enum Flow {
     Fail,
 }
 
-/// What the probe does in one step, in this order.
+/// What the probe does in one step: it sends its frames and datagrams,
+/// finishes, sets its deadline, asks for the close, moves the clock and returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Do {
     /// Frames it sends with `send`.
@@ -102,7 +103,7 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// A link of `kind` that is open, under the default limits, whose machine only goes on.
+    /// A link of `kind` whose dial opens it, under the default limits, whose machine only goes on.
     pub fn open(kind: Kind) -> Self {
         Self {
             kind,
@@ -296,7 +297,7 @@ pub struct Model {
     pub ends: usize,
     /// The datagrams the edge took.
     pub sent_datagrams: usize,
-    /// What the edge was closed with, and the code of the status.
+    /// The close the edge was given, with the code of its status: a folded sink has a status from when it took it.
     pub closed: Option<Option<u64>>,
 }
 
@@ -440,7 +441,8 @@ impl Model {
     }
 
     /// When a pending turn must look again: the earliest of the deadline,
-    /// the next expiry, the stuck bound and the close's bound.
+    /// the next expiry and the stuck bound, or the close's bound in its
+    /// place once a close was asked for.
     fn wake(&self, due: Option<Duration>) -> Option<Duration> {
         let holds = |lane: &&Sends| lane.queue.contains(&None);
         let moved = self.lanes.iter().filter(holds).map(|lane| lane.moved).min();

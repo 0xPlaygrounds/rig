@@ -297,12 +297,12 @@ pub(crate) mod reply {
         pub(crate) request_id: Option<String>,
         pub(crate) document: Option<serde_json::Value>,
         pub(crate) route: String,
-        /// What the steps reported for the log, until an item is taken.
+        /// What the steps reported for the log, until an item is next asked for.
         pub(crate) notes: Vec<Note>,
     }
 
     /// What a step reports for the reply's log. A step only queues it: it
-    /// is logged under the call's span when the step's items are taken.
+    /// is logged under the call's span when the reply's items are next asked for.
     pub enum Note {
         /// The kind and size of a frame the wire does not model.
         Unmodeled(String, usize),
@@ -378,7 +378,7 @@ pub(crate) mod reply {
         }
 
         /// Take the next of `items`: an event is absorbed by the fold before
-        /// it leaves, and an error is stamped with the reply's request id.
+        /// it leaves, and an error with no request id gets the reply's.
         pub(crate) fn take(
             &mut self,
             items: &mut Items<Op>,

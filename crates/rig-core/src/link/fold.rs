@@ -29,7 +29,7 @@ pub(crate) enum By {
 pub(crate) enum Up {
     /// The sink takes frames. `unflushed`: one was handed to it and its flush has not returned.
     Open { unflushed: bool },
-    /// This side finished the main lane: the next flush flushes the sink, then shuts it.
+    /// This side finished the main lane: the next flush flushes the sink and, once that returned, begins to shut it.
     Finishing,
     /// A close gave a status the sink has not taken yet. Frames still go before it.
     Owed { unflushed: bool },
@@ -37,7 +37,7 @@ pub(crate) enum Up {
     Shutting(By),
     /// The sink closed.
     Closed(By),
-    /// The sink failed and is let go of: nothing is asked of it again.
+    /// The sink failed: nothing is asked of it again.
     Dropped,
 }
 
@@ -87,8 +87,8 @@ pub(crate) enum Do {
     Status,
     /// Close the sink, then report [`Ask::Shut`].
     Shut,
-    /// Poll the sink's close and report [`Ask::Shut`] if it returned. The
-    /// call is done either way: a flush waits for frames, not for a finish's shutdown.
+    /// Poll the sink's close and report [`Ask::Shut`] if it closed. The call
+    /// is done while it is pending too: a flush waits for frames, not for a finish's shutdown.
     Push,
     /// The sink is closed: read until the peer's side ends.
     Drain,
@@ -206,14 +206,14 @@ impl Up {
     }
 }
 
-/// The frames one poll of a folded close reads and discards before it wakes
+/// The inputs one poll of a folded close reads and discards before it wakes
 /// itself and is pending.
 pub(crate) const DISCARDS: u8 = 64;
 
 /// The reading side of a folded link.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Down {
-    /// The stream may have more. `discards`: the frames the close's poll in
+    /// The stream may have more. `discards`: the inputs the close's poll in
     /// progress read and dropped.
     Open { discards: u8 },
     /// The stream gave its end, the peer's close or an error: it is not polled again.
@@ -251,7 +251,7 @@ impl Down {
         }
     }
 
-    /// The drain read a frame and dropped it.
+    /// The drain read an input and dropped it.
     pub(crate) fn discarded(self) -> (Self, Drain) {
         match self {
             Self::Open { discards } => {

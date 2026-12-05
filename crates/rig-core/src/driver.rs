@@ -302,7 +302,7 @@ pub(crate) struct Sending {
     pub(crate) extensions: http::Extensions,
 }
 
-/// One link, opened when first polled. `F` is the frame it delivers, `U`
+/// One link that is opening, or was given open. `F` is the frame it delivers, `U`
 /// the frame it takes, `L` its lanes and `M` its mode: a plain reply takes
 /// none on one, in order.
 pub struct Opening<F, U = Infallible, L: Lane = Sole, M: LinkMode = Ordered> {
@@ -494,8 +494,8 @@ impl<F: WasmCompatSend + 'static, U: WasmCompatSend + 'static, L: Lane> Opened<F
     /// sending on it is announced in `down` with `Lane(lane, Opened)`
     /// before its first frame, or the session drops its frames.
     ///
-    /// Its ends: a finish of the main lane closes `up` at the next flush
-    /// and goes on reading `down`. Every other lane end the session hands
+    /// Its ends: after a finish of the main lane the next flush that
+    /// returns begins to close `up`, and `down` is still read. Every other lane end the session hands
     /// it, a reset of the main lane among them, is
     /// [`LinkError::Unsupported`] and fails the session: a socket has no
     /// reset to send, and a machine aborts by failing its step.
@@ -687,11 +687,11 @@ pub(crate) type Emitted<Op, F> =
 /// One reply's machine: it classifies each frame, decodes it into the
 /// step's writer and ends at the provider's end. When the transport reported
 /// no whole document, the reassembler sees every known event before the
-/// decoder decodes it, and what it rebuilds is the reply's `raw` however the
-/// reply ends. A call, a relay and frames already in hand all run on it.
+/// decoder decodes it, and what it rebuilds, unless that is null, is the
+/// reply's `raw` however the reply ends. A call, a relay and frames already in hand all run on it.
 pub(crate) struct Reply<Op: Operation, F, D, R, M = fn(bool) -> (Option<R>, Option<D>)> {
     pub(crate) state: State<Op>,
-    /// Builds both once the link opened, told whether as a whole document.
+    /// Builds them once the link opened, told whether as a whole document: a whole one needs no reassembler.
     make: Option<M>,
     pub(crate) decoder: Option<D>,
     pub(crate) reassembler: Option<R>,
@@ -727,8 +727,8 @@ impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassembl
         Self::with(fold, None, Some(decoder), reassembler)
     }
 
-    /// Step with `frames` already in hand, then with the link's end, and
-    /// fold the reply as a stream does. `raw` is the reply's whole document
+    /// Step with `frames` already in hand, then with the link's end, up to
+    /// the step that ends the reply, and fold it as a stream does. `raw` is the reply's whole document
     /// as a transport reports it; `Null` lets the reassembler's stand.
     pub(crate) fn decode(
         mut self,

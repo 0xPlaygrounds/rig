@@ -45,8 +45,7 @@ pub trait Protocol: 'static {
     type Mode: LinkMode;
 
     /// The bytes `frame` takes on the wire, as near as the protocol knows. 0
-    /// means "not counted": the byte limits then do nothing and only the
-    /// frame limits apply.
+    /// means "not counted": the frame adds nothing to a byte limit.
     fn size(_frame: &Self::Up) -> usize {
         0
     }
@@ -152,8 +151,8 @@ pub enum LaneEvent {
     /// hands nothing to the edge, which answers the transport's stop
     /// itself. Do so in the step that gets this event: a
     /// machine that does not keeps one entry per stopped lane, and a
-    /// `send(..)?` on the lane ends the session. A stop of a sending half
-    /// that is not open, or is over already, is not stepped.
+    /// `send(..)?` on the lane ends the session. A stop is stepped only for
+    /// a sending half that is open or finishing.
     Stopped(u64),
 }
 
@@ -231,7 +230,7 @@ pub trait Link<D, U, L: Lane = Sole>: WasmCompatSend + 'static {
     /// its machine only with what a lane's state allows, so an edge filters
     /// nothing: what it still delivers for a lane's receiving half after
     /// `end(lane, Stop(_))` is dropped by the session. A peer's `Stopped`
-    /// for that lane is about its sending half, and is still stepped.
+    /// for that lane is about its sending half, which that stop does not change.
     fn poll_recv(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -281,7 +280,7 @@ pub trait Link<D, U, L: Lane = Sole>: WasmCompatSend + 'static {
     /// before may have gone. On a connection the peer's close has ended
     /// nothing more can be sent: the shutdown is local, `Ok` with `None`
     /// and nothing owed, an error otherwise. The session
-    /// bounds the wait with its clock and drops the link past the bound;
+    /// bounds the wait with its clock and drops the link at the bound;
     /// what was already sent cannot be taken back.
     fn poll_close(
         self: Pin<&mut Self>,
@@ -340,8 +339,8 @@ impl<D: 'static, U: 'static, L: Lane> Boxed<D, U, L> {
 
 /// One ordered reliable stream both ways, as a link: every lane is folded
 /// onto the sink, one frame at a time, and every frame read arrives as the
-/// stream delivers it. Its only lane end is `Finish` of the main lane, which
-/// begins to close the sink at the next flush and goes on reading. What each call
+/// stream delivers it. Its only lane end is `Finish` of the main lane: the
+/// next flush that returns begins to close the sink, and reading goes on. What each call
 /// does with the sink is decided by [`fold::Up::on`], and whether the
 /// stream is polled by [`fold::Down`]; this type does it.
 pub(crate) struct Folded<Up, Down> {

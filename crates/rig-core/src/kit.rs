@@ -36,7 +36,7 @@ pub struct Script<P: Protocol> {
     pub inbound: VecDeque<Recv<P::Down, P::Lane>>,
     /// Lanes that are not ready.
     pub blocked: Vec<P::Lane>,
-    /// When set, each readiness poll of a lane is pending or ready by this seed.
+    /// When set, each readiness poll of a lane that is not blocked is pending or ready by this seed.
     pub shuffle: Option<u64>,
     /// Whether a flush returns.
     pub flushes: bool,
@@ -64,7 +64,8 @@ pub struct Script<P: Protocol> {
     pub datagrams: Vec<P::Up>,
     /// Lane ends handed over, in order.
     pub ends: Vec<(P::Lane, End)>,
-    /// The close the link was given, once closed.
+    /// The close the link was given: set once it closed, and for a folded
+    /// link's status when the sink took it.
     pub closed: Option<Option<Close>>,
     ended: bool,
     /// The sink took a close status, or its close was polled.
@@ -135,13 +136,14 @@ where
     P::Down: WasmCompatSend,
 {
     /// How many other handles of this memory are alive: a link with real
-    /// lanes is one, a folded link two. 0 once the session dropped its
-    /// link: an abort.
+    /// lanes is one, a folded link two, and each clone the caller keeps one
+    /// more. A session that let go of its link, by an abort or after a
+    /// close, holds none.
     pub fn links(&self) -> usize {
         Arc::strong_count(&self.0) - 1
     }
 
-    /// The script, to read and change. Changing it wakes the session.
+    /// The script, to read and change. Taking it wakes a session that waits on the link.
     pub fn script(&self) -> MutexGuard<'_, Script<P>> {
         let mut script = self
             .0
@@ -450,7 +452,7 @@ pub(crate) fn sequences(var: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// The draws of `seed`: each call gives a number below its argument.
+/// The draws of `seed`: each call gives a number below its argument, 0 for 0.
 #[cfg(test)]
 pub(crate) fn draws(seed: u64) -> impl FnMut(u64) -> u64 {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;

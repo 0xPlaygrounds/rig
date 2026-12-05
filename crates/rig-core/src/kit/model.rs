@@ -2,8 +2,8 @@
 //! written as one pure function over each lane's queue of frame kinds and
 //! the session's limits, with a machine that reports what it was told and a
 //! generator of operation sequences. A session on any edge must agree with
-//! the model on what its machine saw, what each call returned and how many
-//! lanes it holds.
+//! the model on what its machine saw, what each call but `clear` returned
+//! and how many lanes it holds.
 //!
 //! ```
 //! use rig_core::kit::model::{Model, Op, Went};
@@ -146,7 +146,7 @@ impl<L: Lane> Held<L> {
     }
 }
 
-/// The lane table, and everything it let out: what each call returned, what
+/// The lane table, and everything it let out: what each call but `clear` returned, what
 /// the machine was stepped with, and what the edge was handed.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Model<L> {
@@ -155,7 +155,7 @@ pub struct Model<L> {
     caps: Caps,
     /// The lane ends not handed over yet. `ends` is a log, and no count.
     waiting: usize,
-    /// What each call returned, in call order.
+    /// What each call but `clear` returned, in call order.
     pub calls: Vec<Went>,
     /// The frames (`None`) and lane events the machine was stepped with.
     pub seen: Vec<(L, Option<LaneEvent>)>,
@@ -179,9 +179,10 @@ impl<L: Lane> Model<L> {
     /// The table under `limits`, for a probe whose every frame has `size` by [`Protocol::size`].
     ///
     /// It is the lane table and no more, so it agrees with a session only on a run
-    /// that keeps three things out of play: `limits.stuck` is `None`,
+    /// that keeps four things out of play: `limits.stuck` is `None`,
     /// `limits.events` is 1 or more and the owner takes the events after every
-    /// operation, and `limits.budget` is more than the frames queued at once.
+    /// operation, `limits.budget` is more than the frames queued at once, and
+    /// the clock stays within the hour the probe gives each `SendUntil`.
     pub fn with_limits(limits: &Limits, size: usize) -> Self {
         let caps = Caps {
             reliable_frames: limits.reliable_frames,
@@ -413,8 +414,8 @@ pub enum Saw<L> {
 }
 
 /// A machine that makes the lane call it is commanded to, reports how the
-/// call went and reports every frame and lane event it is stepped with. It
-/// never fails its step.
+/// call went, a `clear` apart, and reports every frame and lane event it is
+/// stepped with. It never fails its step.
 pub struct Probe<P>(PhantomData<fn(P)>);
 
 impl<P> Default for Probe<P> {
@@ -463,9 +464,9 @@ where
     }
 }
 
-/// `len` operations on `lanes`, chosen by `seed`: every call and every peer
-/// event on every lane, whatever its direction and whoever opened it, legal
-/// or not. `pressure` adds what builds and sheds a queue: lanes the edge
+/// `len` operations on `lanes`, chosen by `seed`, none when `lanes` is
+/// empty: each is any call or any peer event on any of the lanes, whatever
+/// its direction and whoever opened it, legal or not. `pressure` adds what builds and sheds a queue: lanes the edge
 /// stops taking frames from, sends that may be dropped, and `clear`.
 pub fn sequence<L: Lane>(seed: u64, lanes: &[L], len: usize, pressure: bool) -> Vec<Op<L>> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;

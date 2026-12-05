@@ -234,7 +234,7 @@ pub(crate) enum Act<'a, M: Machine, E: Edge> {
     Wake(Woken),
     /// What the turn returns.
     Return(Poll<Turn>),
-    /// The link ended, or a close is pending. A turn in which the link ends is `Break`.
+    /// The link ended, or a close is pending. A turn given this as `Ok` is `Break`.
     Closed(Poll<Result<Settled, ProviderError>>),
 }
 
@@ -627,7 +627,7 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     }
 
     /// The one owner of how a link ends: `Ok` with the permit of a close
-    /// that settled in order, or of a link that was gone with nothing owed.
+    /// that succeeded, as [`verdict`] says.
     /// An error drops the link; one that is gone keeps how it ended.
     fn ended(mut self, ended: Result<Settled, ProviderError>) -> Act<'a, M, E> {
         match &ended {
@@ -645,8 +645,8 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     }
 
     /// The input of a turn: a tick that a frame left past, the dial, or the
-    /// link's next. A close reads nothing more, and nor does a session
-    /// whose owner has left too many events untaken.
+    /// link's next. A close reads the link no more, and nor does a session
+    /// whose owner has left too many events untaken: the dial is polled all the same.
     fn input(mut self, now: At, run: Run) -> Act<'a, M, E> {
         let due = self.deadline();
         let mark = self.ticks.0.map(|(_, mark)| mark);

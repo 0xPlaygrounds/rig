@@ -1,8 +1,9 @@
 //! The lane table: the one owner of every lane's two halves. Every lane call
 //! of a machine, every frame and lane event of an edge and every hand-over
 //! goes through [`Lanes`], and nothing else decides what a lane's state
-//! allows. A lane is held from its first send or the peer's `Opened` until
-//! neither half is live; a lane that is not held is not open.
+//! allows. The main lane is always held; another is held from its first
+//! send or the peer's `Opened` until neither half is live. A lane that is
+//! not held is not open.
 //!
 //! The table touches no link, clock or waker. A call that can be refused is
 //! asked of `&self` first and committed after, and a hand-over is asked for
@@ -167,7 +168,7 @@ fn name(lane: impl Lane) -> String {
 }
 
 /// A send the table said it would take: [`Lanes::admits`] makes one, and
-/// [`Lanes::commit`] queues the frame for it.
+/// [`Lanes::commit`] carries it out.
 pub(super) struct Admit<L> {
     lane: L,
     size: Bytes,
@@ -219,7 +220,7 @@ pub(crate) struct Receipt<L> {
 pub(crate) enum Taken<L, U> {
     /// A frame for the edge, with what counts it.
     Frame(Owed<U>, Receipt<L>),
-    /// An expirable frame past its time: dropped and counted.
+    /// An expirable frame whose time had come: dropped and counted.
     Expired,
     /// The lane holds no frame.
     Nothing,
@@ -231,7 +232,8 @@ pub(super) struct Lanes<P: Protocol> {
     main: Held<P::Lane, P::Up>,
     /// The other held lanes, by first use.
     rest: Vec<Held<P::Lane, P::Up>>,
-    /// Lane ends due at the next hand-over, in the order they became due.
+    /// Lane ends not handed to the edge yet, in the order they were listed: a
+    /// reset and a stop at their call, a finish by [`Lanes::next_end`].
     ends: Vec<(P::Lane, End)>,
     pub(super) limits: Limits,
     /// Its `pending_reliable` is the count the reliable limit and a close read.
@@ -339,7 +341,8 @@ impl<P: Protocol> Lanes<P> {
         Ok(Admit { lane, size, opens })
     }
 
-    /// Queue `frame` for a send the table admitted, opening its lane on first use.
+    /// Carry out a send the table admitted: its lane opens on first use, and
+    /// `frame` is queued unless it is an expirable one that can never fit.
     pub(super) fn commit(&mut self, admit: Admit<P::Lane>, frame: P::Up, until: Option<At>) {
         let Admit { lane, size, opens } = admit;
         let (at, limits) = (self.now, self.limits);
@@ -391,7 +394,7 @@ impl<P: Protocol> Lanes<P> {
         self.dropped(evicted, Dropped::Evicted);
     }
 
-    /// Queue `frame` on `lane`, which opens on first use.
+    /// Send `frame` on `lane`, which opens on first use.
     pub(super) fn send(
         &mut self,
         lane: P::Lane,
@@ -600,7 +603,7 @@ impl<P: Protocol> Lanes<P> {
         self.all().filter_map(first).min()
     }
 
-    /// Drop the expirable frames past their time, or all of them when the
+    /// Drop the expirable frames whose time has come, or all of them when the
     /// link is closing; otherwise fail if a lane that holds reliable frames
     /// had none of its frames taken for too long.
     pub(super) fn keep(&mut self, now: At, closing: bool) -> Result<(), ProviderError> {
