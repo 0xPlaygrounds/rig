@@ -117,7 +117,10 @@ where
         let (opened, again) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
         let mut link = Some(P::opened(setup.kind, &memory));
         let (went, gave, repolled) = (dial.clone(), opened.clone(), again.clone());
-        let opening = Opening::new(std::future::poll_fn(move |_| {
+        // A link that was accepted is given open, with no dial to poll.
+        let accepted = link.take_if(|_| setup.accepted).map(Opening::ready);
+        opened.store(accepted.is_some(), Ordering::Relaxed);
+        let dialed = Opening::new(std::future::poll_fn(move |_| {
             let went = *went.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(opens) = went else {
                 return Poll::Pending;
@@ -134,6 +137,7 @@ where
             stuck: setup.stuck,
             ..Limits::default()
         };
+        let opening = accepted.unwrap_or(dialed);
         let probe = Probe::new(setup, clock.clone(), P::frame, P::SIDE);
         Self {
             kind: setup.kind,
@@ -189,6 +193,7 @@ where
             }
             (Op::Breaks, _) => self.memory.script().broken = true,
             (Op::Settles(settles), _) => self.memory.script().settles = settles,
+            (Op::Flushes(flushes), _) => self.memory.script().flushes = flushes,
             (Op::Opens(opens), _) => {
                 let mut dial = self
                     .dial
@@ -244,15 +249,17 @@ where
         let held = queued.is_none_or(|queued| queued == (model.queued(false), model.queued(true)));
         let agrees = self.seen == model.seen && edge == want && alive == model.alive() && held;
         let overread = self.memory.script().overread || self.again.load(Ordering::Relaxed);
+        // A folded link's sink is handed nothing after its close status or once its shutdown began.
+        let late = self.memory.script().late;
         // A link that settled sent the status asked for, and holds no reliable frame.
         let lost = model.settled()
             && (model.queued(false) > 0
                 || model
                     .status()
                     .is_some_and(|code| edge.2 != Some(Some(code))));
-        (!agrees || overread || lost).then(|| {
+        (!agrees || overread || late || lost).then(|| {
             format!(
-                "seen {:?}\nwant {:?}\nedge {edge:?}\nwant {want:?}\nalive {alive} want {}, queued {queued:?} want {:?}, read after its end: {overread}, settled with something lost: {lost}",
+                "seen {:?}\nwant {:?}\nedge {edge:?}\nwant {want:?}\nalive {alive} want {}, queued {queued:?} want {:?}, read after its end: {overread}, a sink asked after its shutdown began: {late}, settled with something lost: {lost}",
                 self.seen,
                 model.seen,
                 model.alive(),
@@ -594,4 +601,154 @@ fn a_close_status_the_link_cannot_carry_is_refused_and_no_later_close_succeeds()
         let (mut real, ..) = pinned::<Wire>(failed, &clock, &[Op::Command(asks), Op::Turn]);
         assert_eq!(real.close(), later);
     }
+}
+
+#[test]
+fn the_model_hands_over_what_a_leaving_step_queued_and_closes_with_its_status() {
+    let mut model = Model::new(Setup::open(Kind::Lanes));
+    model.apply(Op::Deliver(LEAVE));
+    assert_eq!(model.apply(Op::Turn), Some(Went::Continue));
+    assert_eq!(model.apply(Op::Turn), Some(Went::Break));
+    assert_eq!((model.taken.len(), model.closed), (1, Some(Some(7))));
+    assert_eq!(model.close(), Went::Closed);
+}
+
+#[test]
+fn a_folded_sink_is_handed_nothing_after_its_close_status() {
+    // The status is taken and the sink's shutdown is pending; then a command queues a reliable frame.
+    let asks = Do {
+        reliable: 0,
+        flow: Flow::Continue,
+        ..LEAVE
+    };
+    let sends = Do {
+        close: None,
+        flow: Flow::Continue,
+        ..LEAVE
+    };
+    let ops = [
+        Op::Turn,
+        Op::Settles(false),
+        Op::Command(asks),
+        Op::Turn,
+        Op::Command(sends),
+        Op::Turn,
+    ];
+    let clock = Manual::default();
+    let (mut real, _, calls) = pinned::<Wire>(Setup::open(Kind::Folded), &clock, &ops);
+    let went = [
+        Went::Continue,
+        Went::Continue,
+        Went::Pending,
+        Went::Continue,
+        Went::Unsupported,
+    ];
+    assert_eq!(calls, went);
+    // The frame never reached the sink, which was asked nothing after its status.
+    assert_eq!(real.edge(), (Vec::new(), 0, Some(Some(7))));
+    assert!(!real.memory.script().late);
+    assert_eq!((real.memory.links(), real.close()), (0, Went::Unsupported));
+    // Without the frame, a shutdown that is pending is only polled again, and settles.
+    let clock = Manual::default();
+    let (mut real, ..) = pinned::<Wire>(
+        Setup::open(Kind::Folded),
+        &clock,
+        ops.get(..4).unwrap_or_default(),
+    );
+    for _ in 0..3 {
+        assert_eq!(real.apply(Op::Turn), Some(Went::Pending));
+    }
+    real.apply(Op::Settles(true));
+    real.apply(Op::Closes(None));
+    assert_eq!(real.apply(Op::Turn), Some(Went::Break));
+    assert!(!real.memory.script().late);
+    assert_eq!(real.edge(), (Vec::new(), 0, Some(Some(7))));
+}
+
+#[test]
+fn a_close_waits_for_the_flush_of_what_the_edge_took_under_its_bound() {
+    let stay = Do {
+        close: None,
+        flow: Flow::Continue,
+        ..LEAVE
+    };
+    for kind in [Kind::Lanes, Kind::Folded] {
+        // The edge took a frame and its flush is pending: the shutdown is not asked for.
+        let ops = [Op::Turn, Op::Flushes(false), Op::Deliver(stay), Op::Turn];
+        let clock = Manual::default();
+        let (mut real, mut model, _) = pinned::<Wire>(Setup::open(kind), &clock, &ops);
+        for _ in 0..3 {
+            assert_eq!(
+                (real.close(), model.close()),
+                (Went::Pending, Went::Pending)
+            );
+            assert_eq!(real.edge(), (vec![(false, false)], 0, None), "{kind:?}");
+        }
+        // Once the flush returns, the close goes on and settles.
+        real.apply(Op::Flushes(true));
+        real.apply(Op::Closes(None));
+        assert_eq!(real.close(), Went::Closed, "{kind:?}");
+        assert_eq!(real.edge(), (vec![(false, false)], 0, Some(None)));
+        // A flush that never returns is the close's bound, and no shutdown was asked for.
+        let clock = Manual::default();
+        let (mut real, mut model, _) = pinned::<Wire>(Setup::open(kind), &clock, &ops);
+        assert_eq!(
+            (real.close(), model.close()),
+            (Went::Pending, Went::Pending)
+        );
+        let late = Op::Advance(std::time::Duration::from_secs(10));
+        real.apply(late);
+        model.apply(late);
+        assert_eq!(
+            (real.close(), model.close()),
+            (Went::TimedOut, Went::TimedOut)
+        );
+        assert_eq!(real.edge(), (vec![(false, false)], 0, None), "{kind:?}");
+        assert_eq!(real.memory.links(), 0);
+    }
+}
+
+#[test]
+fn a_link_that_was_given_open_is_dropped_by_an_abort_before_its_first_turn() {
+    // An accepted link is open before the machine hears of it: letting go of it is no orderly end.
+    for kind in [Kind::Lanes, Kind::Folded, Kind::Plain] {
+        let accepted = Setup {
+            accepted: true,
+            ..Setup::open(kind)
+        };
+        let clock = Manual::default();
+        let closed = match kind {
+            Kind::Plain => {
+                let (mut real, ..) = pinned::<Downlink<Do>>(accepted, &clock, &[Op::Abort]);
+                (real.memory.links(), real.close(), real.edge())
+            }
+            _ => {
+                let (mut real, ..) = pinned::<Wire>(accepted, &clock, &[Op::Abort]);
+                (real.memory.links(), real.close(), real.edge())
+            }
+        };
+        let untouched = (Vec::new(), 0, None);
+        assert_eq!(closed, (0, Went::Unsupported, untouched), "{kind:?}");
+    }
+    // It still opens for its machine at the first turn, and closes in order without one.
+    let accepted = Setup {
+        accepted: true,
+        ..Setup::open(Kind::Lanes)
+    };
+    let clock = Manual::default();
+    let (real, _, calls) = pinned::<Wire>(accepted, &clock, &[Op::Turn]);
+    assert_eq!(
+        (calls, real.seen.as_slice()),
+        (vec![Went::Continue], [Saw::Opened].as_slice())
+    );
+    let (mut real, ..) = pinned::<Wire>(accepted, &clock, &[]);
+    assert_eq!((real.close(), real.edge().2), (Went::Closed, Some(None)));
+    assert!(real.seen.is_empty());
+    // A dial that is still pending never opened: with nothing owed, its close is a success.
+    let dialing = Setup {
+        opens: None,
+        ..Setup::open(Kind::Lanes)
+    };
+    let (mut real, ..) = pinned::<Wire>(dialing, &clock, &[Op::Abort]);
+    assert_eq!((real.memory.links(), real.close()), (0, Went::Closed));
 }

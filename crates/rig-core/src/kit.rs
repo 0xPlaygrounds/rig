@@ -1,8 +1,8 @@
 //! The test kit of the link contract: a memory link with real lanes and
 //! scripted per-lane readiness, the same as a folded link, a manual clock,
 //! and seeded interleavings to show a machine does not depend on order
-//! between lanes. [`model`] holds the lane lifecycle as a model and
-//! [`ending`] a session's ending, each to compare a session on any edge with.
+//! between lanes. [`model`] holds the lane lifecycle as a model to compare
+//! a session on any edge with.
 //!
 //! ```
 //! use rig_core::kit::interleave;
@@ -11,7 +11,8 @@
 //! assert_eq!(merged.len(), 4);
 //! ```
 
-pub mod ending;
+#[cfg(test)]
+mod ending;
 pub mod model;
 
 use std::collections::VecDeque;
@@ -51,6 +52,10 @@ pub struct Script<P: Protocol> {
     pub refuses: bool,
     /// Whether the link was read again after it delivered `Closed` or an error.
     pub overread: bool,
+    /// Whether the link, as the sink of a folded link, was asked for
+    /// anything but its close after it took a close status or after its
+    /// close was first polled.
+    pub late: bool,
     /// Datagrams the link still has room for.
     pub room: usize,
     /// Frames taken, in hand-over order.
@@ -62,10 +67,17 @@ pub struct Script<P: Protocol> {
     /// The close the link was given, once closed.
     pub closed: Option<Option<Close>>,
     ended: bool,
+    /// The sink took a close status, or its close was polled.
+    shutting: bool,
     waker: Option<Waker>,
 }
 
 impl<P: Protocol> Script<P> {
+    /// Record a request of a sink that is shutting.
+    fn asked(&mut self) {
+        self.late |= self.shutting;
+    }
+
     /// The error of a sending side that failed.
     fn sends(&self) -> Result<(), ProviderError> {
         match self.broken {
@@ -104,12 +116,14 @@ impl<P: Protocol> Default for Memory<P> {
             cut: false,
             refuses: false,
             overread: false,
+            late: false,
             room: usize::MAX,
             sent: Vec::new(),
             datagrams: Vec::new(),
             ends: Vec::new(),
             closed: None,
             ended: false,
+            shutting: false,
             waker: None,
         })))
     }
@@ -269,27 +283,32 @@ impl<P: Protocol> futures::Sink<Outgoing<P::Up>> for Memory<P> {
     type Error = ProviderError;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
+        self.script().asked();
         self.ready(cx, P::Lane::MAIN)
     }
 
     fn start_send(self: Pin<&mut Self>, item: Outgoing<P::Up>) -> Result<(), ProviderError> {
         let mut script = self.script();
+        script.asked();
         match item {
             Outgoing::Frame(frame) => script.sent.push((P::Lane::MAIN, frame)),
             Outgoing::Close(close) => {
                 script.carries(true)?;
                 script.closed = Some(Some(close));
+                script.shutting = true;
             }
         }
         Ok(())
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
+        self.script().asked();
         Link::poll_flush(self, cx)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
         let mut script = self.script();
+        script.shutting = true;
         script.sends()?;
         match script.settles {
             true => {

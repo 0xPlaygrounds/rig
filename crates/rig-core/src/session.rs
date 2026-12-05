@@ -316,8 +316,9 @@ impl<P: Protocol, E> Tx<P, E> {
     /// peer still sends is the edge's to discard while its shutdown
     /// settles. The turn that settles it is `Break`. The first call decides
     /// the status: a later call changes nothing. The close is driven at
-    /// each hand-over of a turn from this step's own, under the rules of
-    /// [`Session`]'s ending table; a session that ended before it settled
+    /// each hand-over of a turn, under the rules of [`Session`]'s ending
+    /// table: from the one after this step when it has one, from the next
+    /// turn's for a command's step. A session that ended before it settled
     /// leaves it to [`Session::close`].
     ///
     /// Two things follow from not reading. A peer's `Stopped` cannot clear
@@ -468,10 +469,10 @@ impl Clock for web_time::Instant {
 /// |---|---|---|
 /// | opening, open | the dial; the link's `Opened` | drives the close: `Ok` once it settled |
 /// | close begun | [`Tx::close`], or `close` itself | the same close, under the bound that began at its first hand-over |
-/// | ended by the peer | the link's `Closed` was stepped; the link is kept | drives the close: `Ok` once it settled |
+/// | ended by the peer | the link's `Closed` was stepped and that step returned `Ok`; the link is kept | drives the close: `Ok` once it settled |
 /// | settled in order | the close's shutdown settled; that turn was `Break` | `Ok` |
 /// | never opened | the dial failed, or the link was let go of while opening | `Ok` with nothing owed; [`LinkError::Unsupported`] with a reliable frame queued or a close status asked for |
-/// | dropped | opened, then: a read error, an error of the edge, a failed step, [`LinkError::Stuck`], [`LinkError::CloseTimedOut`], a status the link refused, [`abort`](Self::abort) | [`LinkError::Unsupported`] |
+/// | dropped | opened, or given open ([`from_opened`](Self::from_opened)), then: a read error, an error of the edge, a failed step, [`LinkError::Stuck`], [`LinkError::CloseTimedOut`], a status the link refused, [`abort`](Self::abort) | [`LinkError::Unsupported`] |
 ///
 /// A hand-over is what a turn does before it reads and again after a step
 /// that returned `Ok` on an input other than `Closed` or `Failed`, and what
@@ -480,8 +481,8 @@ impl Clock for web_time::Instant {
 /// [`Limits::stuck`] has passed since, the result is
 /// [`LinkError::CloseTimedOut`] and nothing more is handed over or shut
 /// down); expiry and the stuck bound; frames, lane ends and a flush; then,
-/// with a close asked for and nothing left queued, the edge's shutdown
-/// with the status. A command hands nothing over.
+/// with a close asked for, nothing left queued and that flush returned,
+/// the edge's shutdown with the status. A command hands nothing over.
 pub struct Session<M: Machine> {
     pub(crate) machine: M,
     link: State<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>,
@@ -657,15 +658,16 @@ impl<M: Machine> Session<M> {
     }
 
     /// Hand the edge what it can take now, up to `budget` lane frames, then
-    /// datagrams, lane ends and one flush that is not waited for.
+    /// datagrams, lane ends and one flush. Whether the flush returned: the
+    /// edge then holds nothing it took and has not pushed on.
     fn pump(
         &mut self,
         cx: &mut Context<'_>,
         clock: &impl Clock,
         budget: &mut usize,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<bool, ProviderError> {
         let State::Open(Frames::Link(link)) = &mut self.link else {
-            return Ok(());
+            return Ok(true);
         };
         let tx = &mut self.tx;
         tx.lanes.hand_frames(link.link(), cx, clock, budget)?;
@@ -681,10 +683,8 @@ impl<M: Machine> Session<M> {
         }
         tx.lanes.hand_ends(link.link())?;
         // Pushed without waiting: only a close waits for a flush.
-        if let Poll::Ready(flushed) = link.link().poll_flush(cx) {
-            flushed?;
-        }
-        Ok(())
+        let flushed = link.link().poll_flush(cx)?;
+        Ok(flushed.is_ready())
     }
 
     /// One hand-over, and the one owner of how a link ends: every rule of
@@ -750,12 +750,13 @@ impl<M: Machine> Session<M> {
         {
             self.link = State::Open(opened?.frames);
         }
-        self.pump(cx, clock, budget)?;
+        let flushed = self.pump(cx, clock, budget)?;
         let Some(status) = &self.tx.close else {
             return Poll::Pending;
         };
         match &mut self.link {
-            State::Open(Frames::Link(_)) if self.tx.lanes.waits() => Poll::Pending,
+            // The shutdown is asked for once the edge took everything and flushed it.
+            State::Open(Frames::Link(_)) if self.tx.lanes.waits() || !flushed => Poll::Pending,
             State::Open(Frames::Link(link)) => link.link().poll_close(cx, status.as_ref()),
             // A plain reply has nothing to shut down, and nowhere to put a status.
             State::Open(_) if status.is_some() => Poll::Ready(Err(LinkError::unsupported(
@@ -944,13 +945,15 @@ impl<M: Machine> Session<M> {
     }
 
     /// Abort: nothing more is read or sent. Dropping the session does the
-    /// same. A link that had opened is dropped unsettled, and a later
-    /// [`Self::close`] says so; one that is already gone stays as it ended.
+    /// same. A link that had opened, or was given open, is dropped
+    /// unsettled, and a later [`Self::close`] says so; one that is already
+    /// gone stays as it ended.
     pub fn abort(&mut self) {
-        self.link = State::Gone(match self.link {
-            State::Opening(_) => Gone::Unopened,
-            State::Open(_) => Gone::Dropped,
-            State::Gone(gone) => gone,
+        self.link = State::Gone(match &self.link {
+            // A link that was given open is one before its first turn too.
+            State::Opening(opening) if !opening.accepted => Gone::Unopened,
+            State::Opening(_) | State::Open(_) => Gone::Dropped,
+            State::Gone(gone) => *gone,
         });
         self.timer = None;
     }

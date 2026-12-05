@@ -23,6 +23,8 @@ use crate::error::{LinkError, ProviderError};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::Wire;
 
+mod fold;
+
 /// The types of one wire.
 pub trait Protocol: 'static {
     /// What opens the link: an HTTP request, a handshake, a room or track dial.
@@ -311,30 +313,13 @@ impl<D: 'static, U: 'static, L: Lane> Boxed<D, U, L> {
 /// One ordered reliable stream both ways, as a link: every lane is folded
 /// onto the sink, one frame at a time, and every frame read arrives as the
 /// stream delivers it. Its only lane end is `Finish` of the main lane, which
-/// closes the sink at the next flush and goes on reading.
+/// closes the sink at the next flush and goes on reading. What each call
+/// does with the sink is decided by [`fold::Up::on`]; this type does it.
 pub(crate) struct Folded<Up, Down> {
-    up: Option<Pin<Box<Up>>>,
+    up: Pin<Box<Up>>,
+    /// The stream, until it ended.
     down: Option<Pin<Box<Down>>>,
-    /// A frame was handed to the sink and its flush has not returned yet.
-    unflushed: bool,
-    /// This side finished the main lane: the sink is being closed.
-    finishing: bool,
-    /// The close status went to the sink; the sink closed.
-    status_sent: bool,
-    sink_closed: bool,
-}
-
-impl<Up, Down> Folded<Up, Down> {
-    pub(crate) fn new(up: Up, down: Down) -> Self {
-        Self {
-            up: Some(Box::pin(up)),
-            down: Some(Box::pin(down)),
-            unflushed: false,
-            finishing: false,
-            status_sent: false,
-            sink_closed: false,
-        }
-    }
+    side: fold::Up,
 }
 
 /// The frames one poll of a folded close reads and discards before it
@@ -343,6 +328,110 @@ const DISCARDS: usize = 64;
 
 fn unsupported<L: Lane>(lane: L, what: &'static str) -> ProviderError {
     LinkError::unsupported_on(lane, what).into()
+}
+
+impl<Up, Down> Folded<Up, Down> {
+    pub(crate) fn new(up: Up, down: Down) -> Self {
+        Self {
+            up: Box::pin(up),
+            down: Some(Box::pin(down)),
+            side: fold::Up::Open { unflushed: false },
+        }
+    }
+
+    /// Ask the sending side what to do, and keep the state it gives.
+    fn ask(&mut self, ask: fold::Ask) -> fold::Do {
+        let (side, act) = self.side.on(ask);
+        self.side = side;
+        act
+    }
+
+    /// What the sink returned. A sink that failed is asked nothing more.
+    fn sink<T>(&mut self, did: Result<T, ProviderError>) -> Result<T, ProviderError> {
+        if did.is_err() {
+            self.ask(fold::Ask::Failed);
+        }
+        did
+    }
+
+    /// One call of the link: each step [`fold::Up::on`] names is done on
+    /// the sink and reported back, until the call is done or the sink is
+    /// pending. `close` is the status of a close.
+    fn drive<D, U, L>(
+        &mut self,
+        cx: &mut Context<'_>,
+        call: fold::Call,
+        close: Option<&Close>,
+    ) -> Poll<Result<(), ProviderError>>
+    where
+        L: Lane,
+        Up: futures::Sink<Outgoing<U>, Error = ProviderError>,
+        Down: futures::Stream<Item = Result<Recv<D, L>, ProviderError>>,
+    {
+        let mut act = self.ask(fold::Ask::Call(call));
+        loop {
+            let did = match act {
+                fold::Do::Refuse(what) => return Poll::Ready(Err(unsupported(L::MAIN, what))),
+                fold::Do::Done => return Poll::Ready(Ok(())),
+                fold::Do::Ready => {
+                    let ready = ready!(self.up.as_mut().poll_ready(cx));
+                    return Poll::Ready(self.sink(ready));
+                }
+                fold::Do::Flush => {
+                    let flushed = ready!(self.up.as_mut().poll_flush(cx));
+                    self.sink(flushed)?;
+                    fold::Ask::Flushed(call)
+                }
+                fold::Do::Status => {
+                    let Some(close) = close else {
+                        let what = "a close status that was not given";
+                        return Poll::Ready(Err(unsupported(L::MAIN, what)));
+                    };
+                    let ready = ready!(self.up.as_mut().poll_ready(cx));
+                    self.sink(ready)?;
+                    let sent = self.up.as_mut().start_send(Outgoing::Close(close.clone()));
+                    self.sink(sent)?;
+                    fold::Ask::StatusTaken
+                }
+                fold::Do::Shut => {
+                    let shut = ready!(self.up.as_mut().poll_close(cx));
+                    self.sink(shut)?;
+                    fold::Ask::Shut(call)
+                }
+                fold::Do::Push => {
+                    let Poll::Ready(shut) = self.up.as_mut().poll_close(cx) else {
+                        return Poll::Ready(Ok(()));
+                    };
+                    self.sink(shut)?;
+                    fold::Ask::Shut(call)
+                }
+                fold::Do::Drain => break,
+            };
+            act = self.ask(did);
+        }
+        // Settled when the peer's side ended too: its close, or the stream's
+        // end. Frames read meanwhile are discarded; a read error is the close's.
+        // A peer that never stops sending must not keep this poll: the caller's bound is
+        // checked between polls.
+        for _ in 0..DISCARDS {
+            let Some(down) = &mut self.down else {
+                return Poll::Ready(Ok(()));
+            };
+            match ready!(down.as_mut().poll_next(cx)) {
+                Some(Ok(Recv::Closed(_))) | None => self.down = None,
+                Some(Err(error)) => {
+                    self.down = None;
+                    return Poll::Ready(Err(error));
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+        if self.down.is_none() {
+            return Poll::Ready(Ok(()));
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
 }
 
 impl<D, U, L, Up, Down> Link<D, U, L> for Folded<Up, Down>
@@ -373,62 +462,28 @@ where
         cx: &mut Context<'_>,
         _lane: L,
     ) -> Poll<Result<(), ProviderError>> {
-        let this = self.get_mut();
-        // A sink that a finish or a close shut, or is shutting, takes no frame.
-        let Some(up) = this
-            .up
-            .as_mut()
-            .filter(|_| !this.finishing && !this.sink_closed)
-        else {
-            return Poll::Ready(Err(unsupported(L::MAIN, "a send on a closed folded link")));
-        };
-        // One frame between the session and the socket: the last one must have left.
-        if this.unflushed {
-            ready!(up.as_mut().poll_flush(cx))?;
-            this.unflushed = false;
-        }
-        up.as_mut().poll_ready(cx)
+        self.get_mut().drive::<D, U, L>(cx, fold::Call::Offer, None)
     }
 
     fn start_send(self: Pin<&mut Self>, _lane: L, frame: U) -> Result<(), ProviderError> {
         let this = self.get_mut();
-        let Some(up) = &mut this.up else {
-            return Err(unsupported(L::MAIN, "a send on a closed folded link"));
-        };
-        this.unflushed = true;
-        up.as_mut().start_send(Outgoing::Frame(frame))
+        if let fold::Do::Refuse(what) = this.ask(fold::Ask::Frame) {
+            return Err(unsupported(L::MAIN, what));
+        }
+        let sent = this.up.as_mut().start_send(Outgoing::Frame(frame));
+        this.sink(sent)
     }
 
     fn end(self: Pin<&mut Self>, lane: L, how: End) -> Result<(), ProviderError> {
-        let this = self.get_mut();
-        match how {
-            End::Finish if lane == L::MAIN => this.finishing = true,
-            // A socket has no reset to send: a machine aborts by failing its step.
-            End::Reset(_) if lane == L::MAIN => {
-                return Err(unsupported(lane, "reset of the main lane on a folded link"));
-            }
-            End::Finish => return Err(unsupported(lane, "finish on a folded lane")),
-            End::Reset(_) => return Err(unsupported(lane, "reset on a folded lane")),
-            End::Stop(_) => return Err(unsupported(lane, "stop on a folded lane")),
+        let main = lane == L::MAIN;
+        if let fold::Do::Refuse(what) = self.get_mut().ask(fold::Ask::End { main, how }) {
+            return Err(unsupported(lane, what));
         }
         Ok(())
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
-        let this = self.get_mut();
-        let Some(up) = &mut this.up else {
-            return Poll::Ready(Ok(()));
-        };
-        if this.sink_closed {
-            return Poll::Ready(Ok(()));
-        }
-        ready!(up.as_mut().poll_flush(cx))?;
-        this.unflushed = false;
-        if this.finishing {
-            ready!(up.as_mut().poll_close(cx))?;
-            this.sink_closed = true;
-        }
-        Poll::Ready(Ok(()))
+        self.get_mut().drive::<D, U, L>(cx, fold::Call::Flush, None)
     }
 
     fn poll_close(
@@ -436,45 +491,8 @@ where
         cx: &mut Context<'_>,
         close: Option<&Close>,
     ) -> Poll<Result<(), ProviderError>> {
-        let this = self.get_mut();
-        let Some(up) = &mut this.up else {
-            return Poll::Ready(Ok(()));
-        };
-        // A sink that is closed, or closing, for a finished main lane takes no status.
-        if close.is_some() && this.finishing && !this.status_sent {
-            let what = "a close status after the main lane finished";
-            return Poll::Ready(Err(unsupported(L::MAIN, what)));
-        }
-        if !this.sink_closed {
-            if let Some(close) = close.filter(|_| !this.status_sent) {
-                ready!(up.as_mut().poll_ready(cx))?;
-                up.as_mut().start_send(Outgoing::Close(close.clone()))?;
-                this.status_sent = true;
-            }
-            ready!(up.as_mut().poll_close(cx))?;
-            this.sink_closed = true;
-        }
-        // Settled when the peer's side ended too: its close, or the stream's
-        // end. Frames read meanwhile are discarded; a read error is the close's.
-        // A peer that never stops sending must not keep this poll: the caller's bound is
-        // checked between polls.
-        for _ in 0..DISCARDS {
-            let Some(down) = &mut this.down else {
-                return Poll::Ready(Ok(()));
-            };
-            match ready!(down.as_mut().poll_next(cx)) {
-                Some(Ok(Recv::Closed(_))) | None => this.down = None,
-                Some(Err(error)) => {
-                    this.down = None;
-                    return Poll::Ready(Err(error));
-                }
-                Some(Ok(_)) => {}
-            }
-        }
-        if this.down.is_none() {
-            return Poll::Ready(Ok(()));
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        let status = close.is_some();
+        self.get_mut()
+            .drive::<D, U, L>(cx, fold::Call::Close { status }, close)
     }
 }

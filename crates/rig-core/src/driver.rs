@@ -307,6 +307,8 @@ pub(crate) struct Sending {
 /// none on one, in order.
 pub struct Opening<F, U = Infallible, L: Lane = Sole, M: LinkMode = Ordered> {
     open: WasmBoxedFuture<'static, Result<Opened<F, U, L, M>, ProviderError>>,
+    /// Whether the link was open when this was made: [`Self::ready`].
+    pub(crate) accepted: bool,
 }
 
 impl<F: WasmCompatSend + 'static, U: WasmCompatSend + 'static, L: Lane, M: LinkMode>
@@ -318,12 +320,17 @@ impl<F: WasmCompatSend + 'static, U: WasmCompatSend + 'static, L: Lane, M: LinkM
     ) -> Self {
         Self {
             open: Box::pin(open),
+            accepted: false,
         }
     }
 
-    /// A link that is already open.
+    /// A link that is already open. A session that lets go of it, before
+    /// its first turn too, dropped a link that had opened.
     pub fn ready(opened: Opened<F, U, L, M>) -> Self {
-        Self::new(std::future::ready(Ok(opened)))
+        Self {
+            accepted: true,
+            ..Self::new(std::future::ready(Ok(opened)))
+        }
     }
 
     /// A link that failed to open with `error`.

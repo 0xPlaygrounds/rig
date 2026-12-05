@@ -1,21 +1,10 @@
-//! A session's ending as a model: the ending table of `CONTRACT.md` a second
-//! time, as one pure state over what a session was asked and what its edge
-//! did, with a machine that does what it is told and a generator of
-//! sequences. A session on the kit's links must agree with the model after
-//! every operation on what each call returned, what its machine was stepped
-//! with, what its edge was handed and what a close of it returns.
-//!
-//! ```
-//! use rig_core::kit::ending::{Do, Flow, Kind, Model, Op, Setup, Went};
-//!
-//! let mut model = Model::new(Setup::open(Kind::Lanes));
-//! let leave = Do { reliable: 1, close: Some(Some(7)), flow: Flow::Break, ..Do::default() };
-//! model.apply(Op::Deliver(leave));
-//! model.apply(Op::Turn);
-//! assert_eq!(model.apply(Op::Turn), Some(Went::Break));
-//! assert_eq!((model.taken.len(), model.closed), (1, Some(Some(7))));
-//! assert_eq!(model.close(), Went::Closed);
-//! ```
+//! A session's ending as a model, for this crate's own tests: the ending
+//! table of `CONTRACT.md` a second time, as one pure state over what a
+//! session was asked and what its edge did, with a machine that does what
+//! it is told and a generator of sequences. A session on the kit's links
+//! must agree with the model after every operation on what each call
+//! returned, what its machine was stepped with, what its edge was handed
+//! and what a close of it returns.
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
@@ -79,6 +68,8 @@ pub struct Setup {
     pub kind: Kind,
     /// How the dial went: `None` while it is still pending.
     pub opens: Option<bool>,
+    /// Whether the session was given the link already open, with no dial. `opens` is then `Some(true)`.
+    pub accepted: bool,
     /// [`Limits::stuck`].
     pub stuck: Option<Duration>,
     /// Whether the edge refuses a close status.
@@ -95,6 +86,7 @@ impl Setup {
         Self {
             kind,
             opens: Some(true),
+            accepted: false,
             stuck: Limits::default().stuck,
             refuses: false,
             opened: Do::default(),
@@ -128,17 +120,12 @@ pub enum Op {
     Breaks,
     /// Whether the edge's shutdown settles, from now.
     Settles(bool),
+    /// Whether the edge's flush returns, from now.
+    Flushes(bool),
     /// A dial that was pending completes: it opened, or it failed.
     Opens(bool),
     /// The clock moves on.
     Advance(Duration),
-}
-
-impl Op {
-    /// Whether the session's owner does this. The rest can happen while a close is pending.
-    pub fn owner(self) -> bool {
-        matches!(self, Self::Turn | Self::Command(_) | Self::Abort)
-    }
 }
 
 /// How a call of the session went.
@@ -210,6 +197,18 @@ enum Link {
     Dropped,
 }
 
+/// A folded link's sink.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sink {
+    Open,
+    /// Its close was polled, or its status went. `finished`: for a finished
+    /// main lane, which the flush drives; a close drives its own.
+    Shutting {
+        finished: bool,
+    },
+    Closed,
+}
+
 /// One lane's unsent frames, oldest first: whether each is expirable.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 struct Sends {
@@ -236,8 +235,13 @@ pub struct Model {
     cut: bool,
     broken: bool,
     settles: bool,
-    /// A folded link's sink closed, its status went, and its incoming stream ended.
-    folded: (bool, bool, bool),
+    flushes: bool,
+    /// A folded link's sink, whether it holds a frame its flush has not
+    /// returned for, whether its status went, and whether its incoming stream ended.
+    sink: Sink,
+    unflushed: bool,
+    sent: bool,
+    drained: bool,
     /// What the machine was stepped with, in order.
     pub seen: Vec<Saw>,
     /// Each frame the edge took, in order: whether on the second lane, and whether expirable.
@@ -264,7 +268,11 @@ impl Model {
             cut: false,
             broken: false,
             settles: true,
-            folded: (false, false, false),
+            flushes: true,
+            sink: Sink::Open,
+            unflushed: false,
+            sent: false,
+            drained: false,
             seen: Vec::new(),
             taken: Vec::new(),
             ends: 0,
@@ -318,6 +326,7 @@ impl Model {
             Op::Unblock(side) => self.lane(side).blocked = false,
             Op::Breaks => self.broken = true,
             Op::Settles(settles) => self.settles = settles,
+            Op::Flushes(flushes) => self.flushes = flushes,
             Op::Opens(opens) => self.setup.opens = self.setup.opens.or(Some(opens)),
             Op::Advance(by) => self.now += by,
         }
@@ -349,8 +358,9 @@ impl Model {
 
     fn abort(&mut self) {
         self.link = match self.link {
-            Link::Opening => Link::Unopened,
-            Link::Open => Link::Dropped,
+            // A link that was given open is one before its first turn too.
+            Link::Opening if !self.setup.accepted => Link::Unopened,
+            Link::Opening | Link::Open => Link::Dropped,
             gone => gone,
         };
     }
@@ -418,7 +428,7 @@ impl Model {
             (Link::Open, _) if self.close.is_none() => match self.inbound.pop_front() {
                 Some(Ok(plan)) => (Saw::Frame, plan),
                 Some(Err(status)) => {
-                    self.folded.2 = true;
+                    self.drained = true;
                     let status = status.filter(|_| self.setup.kind != Kind::Plain);
                     (Saw::Closed(status), self.setup.ended)
                 }
@@ -490,20 +500,24 @@ impl Model {
                 None => {}
             }
         }
+        let (fold, mut flushed) = (kind == Kind::Folded, true);
         if self.link == Link::Open && kind != Kind::Plain {
-            // A folded link whose sink closed asks nothing more of it, and takes no frame.
+            // A folded link whose sink is shutting, or closed, takes no frame;
+            // one whose sink closed asks nothing more of it.
             let queued = self.lanes.iter().any(|lane| !lane.queue.is_empty());
-            match kind == Kind::Folded && self.folded.0 {
-                true if queued => return Some(Went::Unsupported),
-                false if self.broken => return Some(Went::Failed),
+            match self.sink {
+                Sink::Shutting { .. } | Sink::Closed if queued => return Some(Went::Unsupported),
+                Sink::Open if self.broken => return Some(Went::Failed),
                 _ => {}
             }
             // Reliable heads first, then expirable ones, the main lane before the second.
             loop {
+                // A folded link takes one frame at a time: the last one must have been flushed.
+                let room = !(fold && self.unflushed && !self.flushes);
                 let ready = |expirable: bool| {
                     let head =
                         |lane: &Sends| !lane.blocked && lane.queue.front() == Some(&expirable);
-                    self.lanes.iter().position(head)
+                    self.lanes.iter().position(head).filter(|_| room)
                 };
                 let Some(at) = ready(false).or_else(|| ready(true)) else {
                     break;
@@ -512,16 +526,29 @@ impl Model {
                 let expirable = lane.queue.pop_front()?;
                 lane.moved = now;
                 self.taken.push((at == 1, expirable));
+                self.unflushed = true;
             }
             let [main, _] = &self.lanes;
             if self.finish == (true, false) && main.queue.is_empty() {
                 self.finish.1 = true;
                 self.ends += usize::from(kind == Kind::Lanes);
             }
-            // A folded link closes its sink for a finished main lane at the flush.
-            if kind == Kind::Folded && self.finish.1 && !self.folded.0 && self.settles {
-                self.folded.0 = true;
-                self.closed.get_or_insert(None);
+            // The flush. A folded link's also closes its sink for a finished main lane.
+            let closes = match self.sink {
+                Sink::Open if !self.flushes => {
+                    flushed = false;
+                    false
+                }
+                Sink::Open => {
+                    self.unflushed = false;
+                    fold && self.finish.1
+                }
+                Sink::Shutting { finished } => finished,
+                Sink::Closed => false,
+            };
+            // The flush polls that close and does not wait for it.
+            if closes && let Err(failed) = self.shut(true) {
+                return Some(failed);
             }
         }
         if !closing || self.link == Link::Opening {
@@ -532,7 +559,8 @@ impl Model {
         match kind {
             Kind::Plain if status.is_some() => Some(Went::Unsupported),
             Kind::Plain => Some(Went::Break),
-            _ if self.waits() => None,
+            // The shutdown is asked for once the edge took everything and flushed it.
+            _ if self.waits() || !flushed => None,
             Kind::Lanes if refused => Some(Went::Unsupported),
             Kind::Lanes => self.settles.then(|| {
                 self.closed = Some(status);
@@ -542,34 +570,49 @@ impl Model {
         }
     }
 
+    /// Poll the close of a folded link's sink, which is shutting from here
+    /// on. `Ok` with whether it closed; `Err` with how a sink that failed ends the link.
+    fn shut(&mut self, finished: bool) -> Result<bool, Went> {
+        self.sink = Sink::Shutting { finished };
+        if self.broken {
+            return Err(Went::Failed);
+        }
+        if self.settles {
+            self.sink = Sink::Closed;
+            self.closed.get_or_insert(None);
+        }
+        Ok(self.settles)
+    }
+
     /// A folded link's close: the status and the sink's close, then the peer's end.
     fn fold(&mut self, status: Option<u64>) -> Option<Went> {
-        let (closed, sent, _) = &mut self.folded;
-        // A sink that is closed, or closing, for a finished main lane takes no status.
-        if status.is_some() && self.finish.1 && !*sent {
-            return Some(Went::Unsupported);
-        }
-        if !*closed {
-            if status.is_some() && !*sent {
-                let [main, _] = &self.lanes;
-                if main.blocked {
-                    return None;
-                }
-                if self.setup.refuses {
-                    return Some(Went::Unsupported);
-                }
-                (self.closed, *sent) = (Some(status), true);
+        if status.is_some() && !self.sent {
+            // A sink that is closed, or closing, takes no status.
+            if self.sink != Sink::Open || self.finish.1 {
+                return Some(Went::Unsupported);
             }
-            if !self.settles {
+            let [main, _] = &self.lanes;
+            if main.blocked {
                 return None;
             }
-            self.closed.get_or_insert(None);
-            *closed = true;
+            if self.setup.refuses {
+                return Some(Went::Unsupported);
+            }
+            (self.closed, self.sent) = (Some(status), true);
+            self.sink = Sink::Shutting { finished: false };
+        }
+        if self.sink != Sink::Closed {
+            let finished = self.sink == Sink::Shutting { finished: true };
+            match self.shut(finished) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(failed) => return Some(failed),
+            }
         }
         // What the peer still sends is discarded, up to its close.
-        while !self.folded.2 {
+        while !self.drained {
             match self.inbound.pop_front() {
-                Some(next) => self.folded.2 = next.is_err(),
+                Some(next) => self.drained = next.is_err(),
                 None if std::mem::take(&mut self.cut) => return Some(Went::Failed),
                 None => return None,
             }
@@ -670,8 +713,9 @@ impl<P: Protocol<Down = Do>> Machine for Probe<P> {
 /// close is pending, all chosen by `seed`: every way a step returns, each
 /// with frames, a finish and a close with and without a status; an edge
 /// that blocks, fails, refuses a status and settles late; a dial that
-/// opens, fails or stays pending; a peer that closes and a read that
-/// fails; and a clock that passes the bound or does not.
+/// opens, fails, stays pending or was never needed; an edge whose flush
+/// is pending; a peer that closes and a read that fails; and a clock that
+/// passes the bound or does not.
 pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = |below: u64| {
@@ -722,12 +766,16 @@ pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
             1 => None,
             _ => Some(true),
         },
+        accepted: false,
         stuck,
         refuses: next(4) == 0,
         opened: plan(&mut next, 16),
         ended: plan(&mut next, 3),
     };
-    let op = |next: &mut dyn FnMut(u64) -> u64, owner: bool| match next(40) {
+    // A link that opens is, one time in three, given to the session already open.
+    let accepted = setup.opens == Some(true) && next(3) == 0;
+    let setup = Setup { accepted, ..setup };
+    let op = |next: &mut dyn FnMut(u64) -> u64, owner: bool| match next(44) {
         0..=9 if owner => Op::Turn,
         10..=15 if owner => Op::Command(plan(next, 10)),
         16 if owner => Op::Abort,
@@ -742,7 +790,9 @@ pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
         35 | 36 => Op::Opens(next(3) > 0),
         37 => Op::Advance(unit / 4),
         38 => Op::Advance(unit / 2),
-        _ => Op::Advance(unit),
+        39 => Op::Advance(unit),
+        40 | 41 => Op::Flushes(false),
+        _ => Op::Flushes(true),
     };
     let ops = (0..len).map(|_| op(&mut next, true)).collect();
     let tail = (0..len / 2).map(|_| op(&mut next, false)).collect();
