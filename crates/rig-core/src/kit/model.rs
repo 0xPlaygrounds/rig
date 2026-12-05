@@ -479,3 +479,7 @@ pub fn sequence<L: Lane>(seed: u64, lanes: &[L], len: usize, pressure: bool) -> 
     }
     ops
 }
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects, clippy::wildcard_enum_match_arm)]
+mod tests;

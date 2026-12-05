@@ -88,7 +88,7 @@ RECEIVE half (`Both` and `Down` lanes).
 
 | State | The edge delivers a frame | `Opened` | `Finished` or `Reset(c)` | `stop(c)` |
 |---|---|---|---|---|
-| not open (no entry) | dropped | at `Limits::lanes` entries: dropped. Otherwise makes the entry; the machine sees `Lane(l, Opened)` | dropped | `Err(NotOpen)` |
+| not open (no entry) | dropped | dropped at `Limits::lanes` entries. Otherwise makes the entry; the machine sees `Lane(l, Opened)` | dropped | `Err(NotOpen)` |
 | open | the machine sees `Frame(l, _)` | dropped: the lane is held | the machine sees it; → over | hands `End::Stop(c)`, → over; from this call nothing of the half is stepped |
 | over (the entry is still held for SEND, or is `MAIN`'s) | dropped | dropped | dropped | `Err(NotOpen)` |
 

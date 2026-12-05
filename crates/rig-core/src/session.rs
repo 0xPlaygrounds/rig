@@ -5,8 +5,8 @@
 //! and a [`Clock`]'s timer, and steps the machine with what came. A plain
 //! HTTP call is the session whose request went with the dial, so its
 //! machine takes no command and sends no frame. The rules that span calls
-//! (loss, order, the lane lifecycle, close and drop, the turn) are in the
-//! crate's `CONTRACT.md`.
+//! (loss, order, the lane lifecycle, close and drop, the turn) follow the
+//! example: they are the crate's `CONTRACT.md`, kept in that one file.
 //!
 //! ```
 //! use rig_core::session::Tx;
@@ -15,7 +15,8 @@
 //! assert!(out.emit("first").is_ok());
 //! assert_eq!(out.take(), Some("first"));
 //! ```
-
+//!
+#![doc = include_str!("../CONTRACT.md")]
 #![deny(
     clippy::arithmetic_side_effects,
     clippy::wildcard_enum_match_arm,
@@ -347,16 +348,12 @@ impl<P: Protocol, E> Tx<P, E> {
     /// peer still sends is the edge's to discard while its shutdown
     /// settles. The turn that settles it is `Break`. The first call decides
     /// the status: a later call changes nothing. The close is driven at
-    /// each hand-over of a turn, under the rules of [`Session`]'s ending
-    /// table: from the one after this step when it has one, from the next
+    /// each hand-over of a turn, under the rules of the ending table of the
+    /// [module's contract](self#how-a-session-ends-one-state-table): from
+    /// the one after this step when it has one, from the next
     /// turn's for a command's step. A session that ended before it settled
-    /// leaves it to [`Session::close`].
-    ///
-    /// Two things follow from not reading. A peer's `Stopped` cannot clear
-    /// a lane that is blocked and a peer's `Closed` or `Reset` is not seen,
-    /// so the close ends only by settling, by an error of the edge, or as
-    /// [`LinkError::CloseTimedOut`]. And the machine is never stepped with
-    /// [`Input::Closed`] for a close it began.
+    /// leaves it to [`Session::close`]. The table says what follows from
+    /// not reading.
     pub fn close(&mut self, close: Option<Close>) {
         self.close.ask(close);
     }
@@ -488,34 +485,9 @@ impl Clock for web_time::Instant {
 /// has not handed to the edge yet. It is the only place a frame is read or
 /// sent, or a timer armed.
 ///
-/// How a session ends is one table, kept by the session's private core, and the
-/// crate's `CONTRACT.md` has it in full. A session is over after a turn or
-/// a command that returned `Break` or an error, and after a step given the
-/// link's `Closed` or `Failed`: every later turn is `Break`, a later
-/// command is not stepped, and neither hands anything over or checks a
-/// bound. Its link is in one of these states:
-///
-/// | Link | How it got there | A later [`close`](Self::close) |
-/// |---|---|---|
-/// | opening, open | the dial; the link's `Opened` | drives the close: `Ok` once it settled |
-/// | close begun | [`Tx::close`], or `close` itself | the same close, under the bound that began at its first hand-over |
-/// | ended by the peer | the link's `Closed` was stepped and that step returned `Ok`; the link is kept | drives the close: `Ok` once it settled |
-/// | settled in order | the close's shutdown settled; that turn was `Break` | `Ok` |
-/// | never opened | the dial failed, or the link was let go of while opening | `Ok` with nothing owed; [`LinkError::Unsupported`] with a reliable frame queued or a close status asked for |
-/// | dropped | opened, or given open ([`from_opened`](Self::from_opened)), then: a read error, an error of the edge, a failed step, [`LinkError::Stuck`], [`LinkError::CloseTimedOut`], a status the link refused, [`abort`](Self::abort) | [`LinkError::Unsupported`] |
-///
-/// A hand-over is what a turn does before it reads and again after a step
-/// that returned `Ok` on an input other than `Closed` or `Failed`, and what
-/// every poll of `close` does. In this order: the close's bound (it begins
-/// at the first hand-over with a close asked for, and once
-/// [`Limits::stuck`] has passed since, the result is
-/// [`LinkError::CloseTimedOut`] and nothing more is handed over or shut
-/// down); expiry and the stuck bound; frames, lane ends and a flush; then,
-/// with a close asked for, nothing left queued and that flush returned,
-/// the edge's shutdown with the status. The close's bound is asked again
-/// with the time of each of those steps: before each frame, lane end and
-/// datagram, before the flush and before the shutdown. A command hands
-/// nothing over.
+/// How a session ends, what each of its calls hands over and what a later
+/// [`close`](Self::close) gives are the ending table of the
+/// [module's contract](self#how-a-session-ends-one-state-table).
 pub struct Session<M: Machine> {
     pub(crate) machine: M,
     pub(crate) tx: Tx<M::Link, M::Event>,
@@ -764,7 +736,7 @@ impl<M: Machine> Session<M> {
     /// `Break`, hands nothing over and checks no bound. After a step that
     /// returned `Ok` on any other input, `Break` too, the turn hands over
     /// what the step queued, inside this poll's budget, as the ending table
-    /// of [`Session`] says: a close the step asked for is under its bound
+    /// of the [module's contract](self#how-a-session-ends-one-state-table) says: a close the step asked for is under its bound
     /// from there, and the turn in which it settles is `Break`. A step
     /// given the link's end or failure hands nothing over. What an ended
     /// session still holds is sent by [`Self::close`] where the link is
@@ -852,7 +824,8 @@ impl<M: Machine> Session<M> {
     /// what it still holds and the status the machine asked for. A plain
     /// reply has no shutdown: its close settles at once, and a status asked
     /// for it is [`LinkError::Unsupported`]. What a link that is gone gives
-    /// is in the table on [`Session`].
+    /// is in the ending table of the
+    /// [module's contract](self#how-a-session-ends-one-state-table).
     ///
     /// A drop, an [`abort`](Self::abort) and a failed step start no new
     /// orderly end. What a `finish` had already handed to the edge stays
