@@ -146,7 +146,7 @@ folded link, `finish(MAIN)` has closed the sending side), and a later failure or
 back: the peer may have read that lane as ended in order, and then sees the abort for the rest. Once an
 orderly close has begun, the promise ends as well. A
 FIN or a close status that left cannot be taken back, so a close that passes its bound returns `CloseTimedOut`
-to the caller and drops what remains, and to the peer it may already look orderly. A successful close means the queued reliable frames were handed over and the edge's shutdown settled; it
+to the caller and drops what remains, and to the peer it may already look orderly. A successful close means the queued reliable frames were handed over and the edge's shutdown settled (a `Session::close` on a link that is already gone, with reliable frames still queued, fails with `Unsupported`); it
 is not the peer's acknowledgement of anything, and a peer's reply still in flight on an owned connection may be
 cut by the close. An abort asks for resets and stops; it does not promise the peer saw them. A close status the
 transport cannot carry fails with `Unsupported` before anything is sent. On a folded link that includes a
@@ -193,7 +193,14 @@ One `poll_turn`, the same for every kind of call:
    `budget`, and return. When that budget is spent and lane frames remain, the session wakes itself
    before it returns. Either budget being spent with work left triggers a self-wake, the read budget on
    dropped inputs or the hand-over budget with lane frames remaining, and nothing else in a turn does; in both
-   cases the `Pending` gives the executor a turn, in which it may run other tasks, not a guarantee. At the
+   cases the `Pending` gives the executor a turn, in which it may run other tasks, not a guarantee. A step that
+   ends the session with `Break` while its link lives is such a step: what it queued is handed over in that
+   poll, inside the same budget, and a close it asked for with `Tx::close` is driven once, there. A step given
+   the link's `Closed` or `Failed`, and a step that returned an error, hand nothing over: the link is gone.
+   After the turn that ended a session every turn is `Break`, hands nothing over and checks no bound, and a
+   command is not stepped; so a command whose step ends the session has nothing handed over by a turn. What an
+   ended session still holds goes with `Session::close` where the link lives, and is abandoned with it
+   otherwise. At the
    events cap the link is not read and nothing wakes the turn when the owner takes an event: that is the owner's
    backpressure, and the owner drains events between turns.
 6. If nothing was ready, arm one timer for the earliest of `deadline()`, the next expiry and the stuck bound.

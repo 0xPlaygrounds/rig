@@ -48,13 +48,23 @@ struct Held<L, U> {
     moved: Duration,
 }
 
-/// What a shed took out of a lane's queue: frames and bytes, and of them the reliable ones.
+/// What a shed took out of a lane's queue: its frames, and of them the
+/// reliable ones with their exact bytes. `bytes` is the total to report,
+/// and stops at `u64::MAX`.
 #[derive(Default)]
 struct Shed {
     frames: usize,
-    bytes: usize,
+    bytes: u64,
     reliable: usize,
     reliable_bytes: usize,
+}
+
+impl Shed {
+    /// Count `frames` more frames of `bytes` in all.
+    fn add(&mut self, frames: usize, bytes: u64) {
+        self.frames += frames;
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
 }
 
 impl<L: Lane, U> Held<L, U> {
@@ -88,20 +98,24 @@ impl<L: Lane, U> Held<L, U> {
     /// Drop the queued frames `gone` selects.
     fn shed(&mut self, mut gone: impl FnMut(&Queued<U>) -> bool) -> Shed {
         let mut shed = Shed::default();
+        // Each class is summed apart: either sum is at most what its own cap admitted.
+        let mut expirable_bytes = 0;
         self.queue.retain(|queued| {
             let goes = gone(queued);
             if goes {
-                shed.frames += 1;
-                shed.bytes += queued.size;
-                if queued.until.is_none() {
-                    shed.reliable += 1;
-                    shed.reliable_bytes += queued.size;
+                shed.add(1, queued.size as u64);
+                match queued.until {
+                    None => {
+                        shed.reliable += 1;
+                        shed.reliable_bytes += queued.size;
+                    }
+                    Some(_) => expirable_bytes += queued.size,
                 }
             }
             !goes
         });
         self.expirable -= shed.frames - shed.reliable;
-        self.expirable_bytes -= shed.bytes - shed.reliable_bytes;
+        self.expirable_bytes -= expirable_bytes;
         shed
     }
 }
@@ -159,9 +173,14 @@ impl<P: Protocol> Lanes<P> {
     /// Count what a shed dropped, as `count` selects.
     fn dropped(&mut self, shed: Shed, count: fn(&mut LinkStats) -> &mut u64) {
         *count(&mut self.stats) += shed.frames as u64;
-        self.stats.dropped_bytes += shed.bytes as u64;
+        self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(shed.bytes);
         self.reliable -= shed.reliable;
         self.reliable_bytes -= shed.reliable_bytes;
+    }
+
+    /// Count `size` more dropped bytes.
+    pub(super) fn dropped_bytes(&mut self, size: usize) {
+        self.stats.dropped_bytes = self.stats.dropped_bytes.saturating_add(size as u64);
     }
 
     /// Queue `frame` on `lane`, which opens on first use.
@@ -223,12 +242,10 @@ impl<P: Protocol> Lanes<P> {
                 {
                     let mut first = true;
                     let shed = out.shed(|q| q.until.is_some() && std::mem::take(&mut first));
-                    evicted.frames += shed.frames;
-                    evicted.bytes += shed.bytes;
+                    evicted.add(shed.frames, shed.bytes);
                 }
                 if !fits {
-                    evicted.frames += 1;
-                    evicted.bytes += size;
+                    evicted.add(1, size as u64);
                 } else {
                     out.expirable += 1;
                     out.expirable_bytes += size;
@@ -363,7 +380,8 @@ impl<P: Protocol> Lanes<P> {
                             out.expirable_bytes -= queued.size;
                             if until <= now {
                                 self.stats.expired += 1;
-                                self.stats.dropped_bytes += queued.size as u64;
+                                self.stats.dropped_bytes =
+                                    self.stats.dropped_bytes.saturating_add(queued.size as u64);
                                 continue 'hand;
                             }
                         }
@@ -429,8 +447,7 @@ impl<P: Protocol> Lanes<P> {
         for out in std::iter::once(&mut self.main).chain(&mut self.rest) {
             if out.expirable > 0 {
                 let shed = out.shed(|q| q.until.is_some_and(|until| closing || until <= now));
-                gone.frames += shed.frames;
-                gone.bytes += shed.bytes;
+                gone.add(shed.frames, shed.bytes);
             }
         }
         match closing {

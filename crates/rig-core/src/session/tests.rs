@@ -1233,6 +1233,155 @@ mod lanes {
         ));
         let mut closing = Box::pin(session.close(&now));
         assert!(matches!(closing.as_mut().poll(cx), Poll::Ready(Ok(_))));
+        // A reliable frame queued before the opening failed was never sent: the close says so.
+        let mut session = Session::new(Relay(None), Opening::failed(ProviderError::Truncated));
+        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
+        assert!(matches!(
+            session.poll_turn(cx, &now),
+            Poll::Ready(Ok(ControlFlow::Continue(())))
+        ));
+        let mut closing = Box::pin(session.close(&now));
+        let closed = closing.as_mut().poll(cx).map(|closed| closed.err());
+        assert!(
+            matches!(
+                &closed,
+                Poll::Ready(Some(ProviderError::Link(LinkError::Unsupported {
+                    lane: None,
+                    ..
+                })))
+            ),
+            "{closed:?}"
+        );
+    }
+
+    /// Ends at its first frame: after a last frame of its own, and for a frame other than 0 a close.
+    struct Leaves;
+
+    impl Machine for Leaves {
+        type Link = Two;
+        type Command = ();
+        type Event = ();
+
+        fn step(&mut self, _now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Turn {
+            let Input::Frame(_, frame) = input else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            out.send(L::A, 1)?;
+            if frame != 0 {
+                out.close(Some(Close::new(1000, "bye")));
+            }
+            Ok(ControlFlow::Break(()))
+        }
+    }
+
+    #[test]
+    fn the_step_that_ends_a_session_on_a_live_link_has_what_it_queued_handed_over() {
+        let now = kit::Manual::default();
+        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+        let leaves = |frame| {
+            let link = Memory::<Two>::default();
+            link.script().inbound.push_back(Recv::Frame(L::A, frame));
+            (Session::from_opened(Leaves, link.opened()), link)
+        };
+        // A ready edge takes the frame in the turn of the step that queued it.
+        let (mut session, link) = leaves(0);
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+        assert_eq!(link.script().sent, [(L::A, 1)]);
+        assert_eq!(link.script().closed, None);
+        // A close that step asked for is driven in the same turn, after the frame.
+        let (mut session, link) = leaves(9);
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+        assert_eq!(link.script().sent, [(L::A, 1)]);
+        assert_eq!(link.script().closed, Some(Some(Close::new(1000, "bye"))));
+        // What the edge could not take then is handed over by no later turn, and by the owner's close.
+        let (mut session, link) = leaves(0);
+        link.script().blocked.push(L::A);
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+        link.script().blocked.clear();
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+        assert!(link.script().sent.is_empty());
+        let mut closing = Box::pin(session.close(&now));
+        assert!(matches!(closing.as_mut().poll(cx), Poll::Ready(Ok(_))));
+        assert_eq!(link.script().sent, [(L::A, 1)]);
+    }
+
+    /// A wire whose every frame reports the largest size there is.
+    struct Vast;
+
+    impl Protocol for Vast {
+        type Dial = ();
+        type Up = u8;
+        type Down = u8;
+        type Lane = L;
+        type Mode = Datagrams;
+
+        fn size(_frame: &u8) -> usize {
+            usize::MAX
+        }
+    }
+
+    /// Sends three datagrams for each command.
+    struct Sprays;
+
+    impl Machine for Sprays {
+        type Link = Vast;
+        type Command = ();
+        type Event = ();
+
+        fn step(&mut self, _now: Duration, input: Input<(), Vast>, out: &mut Tx<Vast, ()>) -> Turn {
+            if let Input::Command(()) = input {
+                (0..3).for_each(|frame| out.datagram(frame));
+            }
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[test]
+    fn dropped_datagrams_of_the_largest_size_overflow_no_count() {
+        let now = kit::Manual::default();
+        let link = Memory::<Vast>::default();
+        link.script().room = 0;
+        let limits = Limits {
+            datagrams: 2,
+            ..Limits::default()
+        };
+        let mut session = Session::from_opened(Sprays, link.opened()).with_limits(limits);
+        run(&mut session, &now);
+        // One is evicted for room, the edge refuses the two that stayed, then four more are evicted.
+        assert!(session.command(now.now(), ()).is_ok());
+        run(&mut session, &now);
+        assert!(session.command(now.now(), ()).is_ok());
+        assert!(session.command(now.now(), ()).is_ok());
+        let stats = session.stats();
+        assert_eq!((stats.evicted, stats.refused), (5, 2));
+        assert!(stats.dropped_bytes >= usize::MAX as u64);
+    }
+
+    #[test]
+    fn a_folded_link_whose_stream_ended_is_closed_without_reading_it_again() {
+        use futures::SinkExt;
+        let now = kit::Manual::default();
+        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+        type Ending = fn() -> Option<Result<Recv<u8, L>, ProviderError>>;
+        let ends: [Ending; 3] = [
+            || None,
+            || Some(Ok(Recv::Closed(None))),
+            || Some(Err(ProviderError::Truncated)),
+        ];
+        for end in ends {
+            // Not fused: a poll after its end fails the test.
+            let mut ended = false;
+            let down = futures::stream::poll_fn(move |_| {
+                let again = std::mem::replace(&mut ended, true);
+                assert!(!again, "a stream that ended was polled again");
+                Poll::Ready(end())
+            });
+            let up = futures::sink::drain().sink_map_err(|never| match never {});
+            let mut session = Session::from_opened(Folds, Opened::duplex(up, down));
+            assert!(matches!(run(&mut session, &now).1, Last::Done));
+            let mut closing = Box::pin(session.close(&now));
+            assert!(matches!(closing.as_mut().poll(cx), Poll::Ready(Ok(_))));
+        }
     }
 
     /// Sends a frame when its link ends, and goes on.

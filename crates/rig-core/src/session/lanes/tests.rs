@@ -406,6 +406,35 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     assert!(lanes.send(L::Both(1), 1, far).is_ok());
     assert_eq!((lanes.stats.evicted, lanes.expirable()), (1, 1));
     assert_eq!(lanes.queued(L::Both(1)), 1);
+    // A reset of a lane that holds both classes takes each out of its own total.
+    assert!(lanes.send(L::Main, 1, far).is_ok());
+    assert!(lanes.end(L::Main, End::Reset(RESET)).is_ok());
+    let held = (lanes.reliable, lanes.reliable_bytes, lanes.expirable());
+    assert_eq!((lanes.stats.cleared, held), (2, (0, 0, 1)));
+    // Two lanes that expire in one turn, after drops that already filled the byte total.
+    assert!(lanes.send(L::Both(1), 0, far).is_ok());
+    assert!(lanes.send(L::Both(2), 0, far).is_ok());
+    assert!(
+        lanes
+            .keep(std::time::Duration::from_secs(3600), false)
+            .is_ok()
+    );
+    assert_eq!((lanes.stats.evicted, lanes.stats.expired), (2, 2));
+    assert!(lanes.stats.dropped_bytes >= usize::MAX as u64);
+    // What was dropped is out of the queues exactly: both caps have their room again.
+    assert_eq!(lanes.expirable(), 0);
+    assert!(lanes.send(L::Both(1), 0, None).is_ok());
+    assert!(lanes.send(L::Both(1), 0, far).is_ok());
+    assert_eq!((lanes.reliable_bytes, lanes.expirable()), (usize::MAX, 1));
+    // An expirable frame found past its time at the hand-over is counted the same way.
+    let (clock, link) = (Manual::default(), Memory::<Huge>::default());
+    clock.set(std::time::Duration::from_secs(3600));
+    let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+    let mut edge: std::pin::Pin<Box<dyn crate::link::Link<u8, u8, L>>> = Box::pin(link.clone());
+    let handed = lanes.hand_frames(edge.as_mut(), cx, &clock, &mut 8);
+    assert!(handed.is_ok());
+    assert_eq!(link.script().sent, [(L::Both(1), 0)]);
+    assert_eq!((lanes.stats.expired, lanes.expirable()), (3, 0));
 }
 
 fn opened(lane: L) -> Op<L> {

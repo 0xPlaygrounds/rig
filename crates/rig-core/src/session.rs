@@ -151,7 +151,8 @@ pub struct LinkStats {
     pub cleared: u64,
     /// Datagrams the edge refused.
     pub refused: u64,
-    /// Bytes of everything counted in the four fields above, by [`Protocol::size`].
+    /// Bytes of everything counted in the four fields above, by
+    /// [`Protocol::size`]. It stops at `u64::MAX`.
     pub dropped_bytes: u64,
     /// Reliable frames queued now, all lanes.
     pub pending_reliable: usize,
@@ -313,7 +314,9 @@ impl<P: Protocol, E> Tx<P, E> {
     /// with `close`. From this step on the link is not read: the machine
     /// is stepped with no more of its frames or lane events, and what the
     /// peer still sends is the edge's to discard while its shutdown
-    /// settles. The turn that settles it is `Break`.
+    /// settles. The turn that settles it is `Break`. A step that calls this
+    /// and returns `Break` has its close driven once, in that turn: one
+    /// that does not settle there is left to [`Session::close`].
     ///
     /// Two things follow from not reading. A peer's `Stopped` cannot clear
     /// a lane that is blocked and a peer's `Closed` or `Reset` is not seen,
@@ -393,7 +396,7 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
                 break;
             };
             self.lanes.stats.evicted += 1;
-            self.lanes.stats.dropped_bytes += P::size(&oldest) as u64;
+            self.lanes.dropped_bytes(P::size(&oldest));
         }
     }
 }
@@ -628,12 +631,12 @@ impl<M: Machine> Session<M> {
         let tx = &mut self.tx;
         tx.lanes.hand_frames(link.link(), cx, clock, budget)?;
         for frame in tx.datagrams.drain(..) {
-            let size = <M::Link as Protocol>::size(&frame) as u64;
+            let size = <M::Link as Protocol>::size(&frame);
             match link.datagram(frame)? {
                 Sent::Taken => tx.lanes.stats.datagrams_taken += 1,
                 Sent::Dropped => {
                     tx.lanes.stats.refused += 1;
-                    tx.lanes.stats.dropped_bytes += size;
+                    tx.lanes.dropped_bytes(size);
                 }
             }
         }
@@ -671,7 +674,13 @@ impl<M: Machine> Session<M> {
     /// due tick, but the tick follows a frame that leaves a deadline already
     /// past where it was. `Break`, the step's error, a stuck send and the
     /// link's end or failure each end the session: every later turn is
-    /// `Break`. An error drops the link at once; otherwise [`Self::abort`]
+    /// `Break`, hands nothing over and checks no bound. The turn of a step
+    /// that returns `Break` on a link that has not ended still hands over
+    /// what the step queued, inside this poll's budget, and drives a close
+    /// the step asked for once. A step given the link's end or failure
+    /// hands nothing over. What an ended session still holds is sent by
+    /// [`Self::close`] where the link lives, and abandoned with the link
+    /// otherwise. An error drops the link at once; otherwise [`Self::abort`]
     /// does, after the last events. While [`Limits::events`] events wait,
     /// the link is not read, and taking one does not wake a pending turn:
     /// the owner takes events between turns. Nor is it read once a step
@@ -809,7 +818,8 @@ impl<M: Machine> Session<M> {
         Some(Err(error))
     }
 
-    /// Step the machine, then hand the edge what the step queued.
+    /// Step the machine, then hand the edge what the step queued, unless the
+    /// step failed or `last` says its input was the link's end.
     fn step<C: Clock>(
         &mut self,
         now: Duration,
@@ -820,15 +830,25 @@ impl<M: Machine> Session<M> {
         self.tx.lanes.now = now;
         let mut flow = self.machine.step(now, input, &mut self.tx);
         self.over = last || !matches!(flow, Ok(ControlFlow::Continue(())));
+        let live = flow.is_ok() && !last;
         // The step took time: the clock is read again before its frames are handed over.
-        if let Some((cx, clock, budget)) = pump.filter(|_| !self.over && self.tx.pending())
-            && let Err(error) = self
-                .tx
-                .lanes
-                .keep(clock.now(), self.tx.close.is_some())
-                .and_then(|()| self.pump(cx, clock, budget))
-        {
-            flow = Err(error);
+        if let Some((cx, clock, budget)) = pump.filter(|_| live && self.tx.pending()) {
+            let closing = self.tx.close.is_some();
+            let mut handed = self.tx.lanes.keep(clock.now(), closing);
+            if handed.is_ok() {
+                handed = self.pump(cx, clock, budget);
+            }
+            // No later turn drives the close of the step that ended the session.
+            if handed.is_ok()
+                && self.over
+                && closing
+                && let Poll::Ready(closed) = self.poll_closing(cx)
+            {
+                handed = closed;
+            }
+            if let Err(error) = handed {
+                flow = Err(error);
+            }
         }
         flow.inspect_err(|_| self.abort())
     }
@@ -842,6 +862,8 @@ impl<M: Machine> Session<M> {
     /// the step queued leaves at the next turn. A command stepped before
     /// the link opened queues like any other: its frames can expire, and a
     /// reliable one can fail the session as stuck, before the dial completes.
+    /// A command whose step ends the session has no next turn: what that
+    /// step queued is sent by [`Self::close`], or abandoned with the link.
     pub fn command(&mut self, now: Duration, command: M::Command) -> Turn {
         if self.over || matches!(self.link, State::Closed) {
             return Ok(ControlFlow::Break(()));
@@ -891,6 +913,9 @@ impl<M: Machine> Session<M> {
     /// link is dropped and the result is [`LinkError::CloseTimedOut`]. The
     /// bound is checked first in every poll: a shutdown that would settle
     /// after it is not accepted. Dropping the future drops the link too.
+    /// A session whose link is already gone (a failed opening, an abort)
+    /// while reliable frames are queued fails with
+    /// [`LinkError::Unsupported`]: nothing can take them.
     ///
     /// A drop, an [`abort`](Self::abort) and a failed step start no new
     /// orderly end. What a `finish` had already handed to the edge stays
@@ -952,6 +977,11 @@ impl<M: Machine> Session<M> {
             let kept = self.tx.lanes.keep(now, true);
             if let Err(error) = kept.and_then(|()| self.pump(cx, clock, &mut budget)) {
                 return Poll::Ready(Err(error));
+            }
+            // A link that is gone took nothing: the reliable frames still queued were not sent.
+            if matches!(self.link, State::Closed) && self.tx.lanes.reliable > 0 {
+                let what = "a close with reliable frames unsent on a link that is gone";
+                return Poll::Ready(Err(LinkError::unsupported(what).into()));
             }
             if let Poll::Ready(closed) = self.poll_closing(cx) {
                 return Poll::Ready(closed);

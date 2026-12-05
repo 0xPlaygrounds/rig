@@ -355,16 +355,17 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Recv<D, L>, ProviderError>> {
-        match &mut self.get_mut().down {
-            Some(down) => down
-                .as_mut()
-                .poll_next(cx)
-                .map(|next| next.unwrap_or(Ok(Recv::Closed(None)))),
-            None => Poll::Ready(Err(unsupported(
-                L::MAIN,
-                "a read on a folded link after its close",
-            ))),
+        let this = self.get_mut();
+        let Some(down) = &mut this.down else {
+            let what = "a read on a folded link after its close";
+            return Poll::Ready(Err(unsupported(L::MAIN, what)));
+        };
+        let next = ready!(down.as_mut().poll_next(cx)).unwrap_or(Ok(Recv::Closed(None)));
+        // A stream that ended is not polled again, by a later close either.
+        if matches!(next, Ok(Recv::Closed(_)) | Err(_)) {
+            this.down = None;
         }
+        Poll::Ready(next)
     }
 
     fn poll_ready(
