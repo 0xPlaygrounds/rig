@@ -454,6 +454,17 @@ mod lanes {
         assert!(ask(&mut session, &now, Ask::Send(L::A, 3)).is_ok());
         let held = asleep(&mut session, &now);
         assert_eq!((count(&blocked), count(&sent), count(&held)), (0, 1, 0));
+        // A datagram, a lane's end and a close that does not settle: each call finds a waker saved.
+        link.script().flushes = true;
+        link.script().settles = false;
+        let mut quiet = vec![asleep(&mut session, &now)];
+        for step in [Ask::Datagram(4), Ask::Reset(L::B), Ask::Close] {
+            assert!(ask(&mut session, &now, step).is_ok());
+            quiet.push(asleep(&mut session, &now));
+        }
+        assert!(quiet.iter().all(|wakes| count(wakes) == 0));
+        let script = link.script();
+        assert_eq!((script.datagrams.len(), script.ends.len()), (1, 1));
 
         let (mut session, link) = folded();
         run(&mut session, &now);
@@ -466,6 +477,11 @@ mod lanes {
         assert!(session.command(now.now(), 2).is_ok());
         asleep(&mut session, &now);
         assert_eq!((count(&idle), count(&blocked), count(&sent)), (1, 1, 0));
+        link.script().settles = false;
+        let quiet = asleep(&mut session, &now);
+        assert!(session.command(now.now(), 9).is_ok());
+        let closing = asleep(&mut session, &now);
+        assert_eq!((count(&quiet), count(&closing)), (0, 0));
     }
 
     /// Queues one expirable frame for half a second on, then takes a second of the clock in its step.
