@@ -652,6 +652,36 @@ fn the_shutdown_is_asked_for_only_after_a_flush_that_returned() {
 }
 
 #[test]
+fn the_step_that_ends_a_session_has_what_it_queued_handed_over_and_its_close_driven() {
+    for (datagram, closes) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut s, mut w) = open(Wire::Full(()), Some(10), 64);
+        w.inbound.push_back(Recv::Frame(L::Main, 1));
+        s.machine.todo.push_back(Do {
+            reliable: u8::from(!datagram),
+            datagram,
+            close: closes.then_some(None),
+            ends: true,
+            ..Do::default()
+        });
+        assert!(is(&turn(&mut s, &mut w), &BROKE));
+        let went = (w.sent, w.count(Did::Datagram), w.count(Did::Shut));
+        let want = (
+            usize::from(!datagram),
+            usize::from(datagram),
+            usize::from(closes),
+        );
+        assert_eq!(
+            went, want,
+            "datagram {datagram}, closes {closes}: {:?}",
+            w.trace
+        );
+        // The link is kept for a close unless the step's own close settled.
+        assert_eq!(s.gone(), closes.then_some(Gone::Settled));
+        assert_eq!(w.broke(), None);
+    }
+}
+
+#[test]
 fn nothing_is_read_and_nothing_stepped_after_a_links_end() {
     for last in [Some(Recv::Closed(None)), None] {
         let (mut s, mut w) = open(Wire::Full(()), None, 64);
