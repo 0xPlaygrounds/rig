@@ -21,7 +21,8 @@ use crate::providers::openai::responses_api::streaming::{
 };
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::session::{Clock, Input, Machine, Session, Turn, Tx};
-use crate::wire::{Call, Mode, Operation, Wire, WireEvent, WireFrame};
+use crate::streaming::Item;
+use crate::wire::{Call, Mode, Operation, Wire, WireFrame};
 use crate::ws_client::{ConnectOptions, WebSocketClientExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -905,32 +906,33 @@ fn parse_server_event(payload: &str) -> Result<Option<ResponsesWebSocketEvent>, 
         "response.done" => serde_json::from_str(payload)
             .map(|d| Some(ResponsesWebSocketEvent::Done(d)))
             .map_err(ProviderError::from),
-        _ => Ok(match classify_responses_payload(payload) {
-            WireEvent::Known(ResponsesEvent::Frame {
-                kind, mut frame, ..
-            }) => {
-                if is_lifecycle_event(&kind) {
-                    let response = frame
-                        .as_object_mut()
-                        .and_then(|frame| remove_preserving_order(frame, "response"))
-                        .unwrap_or_else(|| Value::Object(Map::new()));
-                    Some(ResponsesWebSocketEvent::Response { kind, response })
-                } else {
-                    Some(ResponsesWebSocketEvent::Item(frame))
+        _ => Ok(
+            match crate::driver::triage(classify_responses_payload(payload))? {
+                Item::Event(ResponsesEvent::Frame {
+                    kind, mut frame, ..
+                }) => {
+                    if is_lifecycle_event(&kind) {
+                        let response = frame
+                            .as_object_mut()
+                            .and_then(|frame| remove_preserving_order(frame, "response"))
+                            .unwrap_or_else(|| Value::Object(Map::new()));
+                        Some(ResponsesWebSocketEvent::Response { kind, response })
+                    } else {
+                        Some(ResponsesWebSocketEvent::Item(frame))
+                    }
                 }
-            }
-            // Only the event types above reach here: a frame without a
-            // `type` is not a websocket event.
-            WireEvent::Known(ResponsesEvent::Whole(value)) => {
-                Some(ResponsesWebSocketEvent::Unknown(value.into()))
-            }
-            WireEvent::Known(ResponsesEvent::Failure(body)) => {
-                return Err(ProviderError::from_provider_body(body));
-            }
-            WireEvent::Known(ResponsesEvent::Sentinel) => None,
-            WireEvent::Unknown { value, .. } => Some(ResponsesWebSocketEvent::Unknown(value)),
-            WireEvent::Corrupt(error) => return Err(error.into()),
-        }),
+                // Only the event types above reach here: a frame without a
+                // `type` is not a websocket event.
+                Item::Event(ResponsesEvent::Whole(value)) => {
+                    Some(ResponsesWebSocketEvent::Unknown(value.into()))
+                }
+                Item::Event(ResponsesEvent::Failure(body)) => {
+                    return Err(ProviderError::from_provider_body(body));
+                }
+                Item::Event(ResponsesEvent::Sentinel) => None,
+                Item::Unknown(value) => Some(ResponsesWebSocketEvent::Unknown(value)),
+            },
+        ),
     }
 }
 

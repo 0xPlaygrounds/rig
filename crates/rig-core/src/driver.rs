@@ -850,6 +850,16 @@ pub(crate) struct Decoded<Op: Operation> {
     pub(crate) outcome: Result<Op::Response, ProviderError>,
 }
 
+/// A classified frame for a reader beside the reply: an event, an unmodeled
+/// payload, which the reply it is fed to notes, or a corrupt frame's error.
+pub(crate) fn triage<E>(event: WireEvent<E>) -> Result<Item<E>, ProviderError> {
+    match event {
+        WireEvent::Known(event) => Ok(Item::Event(event)),
+        WireEvent::Unknown { value, .. } => Ok(Item::Unknown(value)),
+        WireEvent::Corrupt(error) => Err(error.into()),
+    }
+}
+
 /// Fold a fed reply as a stream does: its items, then its response, or the
 /// error that ended it. `raw` stands unless it is null, when the decoder's
 /// record does.

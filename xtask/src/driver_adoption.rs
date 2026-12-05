@@ -455,7 +455,7 @@ const SINGLE_FILE_STREAMING_MODULES: &[&str] =
     &["providers/copilot/mod.rs", "providers/chatgpt/mod.rs"];
 
 /// Identifiers a file cannot mention without taking part in wire handling.
-const WIRE_MACHINERY_MARKERS: &[&str] = &["WireEvent", "WireFrame"];
+const WIRE_MACHINERY_MARKERS: &[&str] = &["WireEvent", "WireFrame", "triage("];
 
 /// Whether the serde wall scans `path`: its basename says streaming or
 /// websocket, it is in [`SINGLE_FILE_STREAMING_MODULES`], or its shipped
