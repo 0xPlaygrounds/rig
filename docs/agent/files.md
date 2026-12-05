@@ -90,6 +90,7 @@ The settings tables this guide describes:
 | `sessions/<id>/spill/` | The whole output of a `shell` call that was cut. |
 | `sessions/<id>/images/` | The images pasted into the input. |
 | `sessions/<id>/agent.log` | The session's agent log. |
+| `sessions/<id>/saved`, `started`, `launcher.lock` | Empty markers: the session is saved, an agent started in it, and the lock the launcher running it holds. |
 | `names.lock` | Held while a rig checks and writes a session's name, so two never take one. |
 | `data/` | Plugins' data across sessions and projects. |
 | `projects/` | Plugins' data per project, such as the prompt history `projects/<name>-<key>/tui/history.jsonl`. |
