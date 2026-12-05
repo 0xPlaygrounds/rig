@@ -25,11 +25,15 @@ use std::time::Duration;
 
 use crate::driver::{Exchange, Frames, LinkMeta, Opened, Opening, Transport};
 use crate::error::{LinkError, ProviderError};
-use crate::link::{Close, Datagrams, End, Lane, LaneEvent, Protocol, Recv, Sent};
+#[cfg(test)]
+use crate::link::Sent;
+use crate::link::{Close, Datagrams, End, Lane, LaneEvent, Link, Protocol, Recv};
 
 mod lanes;
+mod units;
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
-use lanes::Lanes;
+use lanes::{Lanes, Scan, Taken};
+use units::At;
 
 /// How a step or a turn went: `Break` ends the session, as an error does.
 pub type Turn = Result<ControlFlow<()>, ProviderError>;
@@ -398,8 +402,7 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
             let Some(oldest) = self.datagrams.pop_front() else {
                 break;
             };
-            self.lanes.stats.evicted += 1;
-            self.lanes.dropped_bytes(P::size(&oldest));
+            self.lanes.evicted(P::size(&oldest));
         }
     }
 }
@@ -672,16 +675,12 @@ impl<M: Machine> Session<M> {
         let tx = &mut self.tx;
         tx.lanes.hand_frames(link.link(), cx, clock, budget)?;
         for frame in tx.datagrams.drain(..) {
-            let size = <M::Link as Protocol>::size(&frame);
-            match link.datagram(frame)? {
-                Sent::Taken => tx.lanes.stats.datagrams_taken += 1,
-                Sent::Dropped => {
-                    tx.lanes.stats.refused += 1;
-                    tx.lanes.dropped_bytes(size);
-                }
-            }
+            let size = units::Bytes::of(<M::Link as Protocol>::size(&frame));
+            tx.lanes.posted(link.datagram(frame)?, size);
         }
-        tx.lanes.hand_ends(link.link())?;
+        while let Some((lane, how)) = tx.lanes.next_end() {
+            link.link().end(lane, how)?;
+        }
         // Pushed without waiting: only a close waits for a flush.
         let flushed = link.link().poll_flush(cx)?;
         Ok(flushed.is_ready())
@@ -861,6 +860,7 @@ impl<M: Machine> Session<M> {
                 Poll::Pending => {
                     // One timer, for the earliest of the deadline, the next expiry and the bounds.
                     let queues = self.tx.lanes.wake_at(self.tx.close.is_some());
+                    let queues = queues.map(At::get);
                     let wake = [due, queues, self.bound()].into_iter().flatten().min();
                     let Some(at) = wake else {
                         self.timer = None;
@@ -911,7 +911,7 @@ impl<M: Machine> Session<M> {
         last: bool,
         pump: Option<(&mut Context<'_>, &C, &mut usize)>,
     ) -> Turn {
-        self.tx.lanes.now = now;
+        self.tx.lanes.now = At::of(now);
         let mut flow = self.machine.step(now, input, &mut self.tx);
         let live = flow.is_ok() && !last && self.tx.pending();
         // The step took time: the clock is read again before its frames are handed over.
@@ -969,7 +969,7 @@ impl<M: Machine> Session<M> {
         LinkStats {
             pending_reliable: lanes.reliable,
             pending_expirable: lanes.expirable(),
-            oldest_wait: lanes.oldest().map(|at| lanes.now.saturating_sub(at)),
+            oldest_wait: lanes.oldest().map(|at| lanes.now.since(at)),
             lanes: lanes.count(),
             ..lanes.stats
         }
@@ -1065,6 +1065,41 @@ impl<M: Machine> Session<M> {
     /// Abort and give the machine back.
     pub fn into_machine(self) -> M {
         self.machine
+    }
+}
+
+impl<P: Protocol> Lanes<P> {
+    /// Hand the edge the frames it can take now, up to `budget`: the steps
+    /// of the lane table's hand-over, done on a link. The clock is read at
+    /// each admission.
+    fn hand_frames(
+        &mut self,
+        mut link: Pin<&mut dyn Link<P::Down, P::Up, P::Lane>>,
+        cx: &mut Context<'_>,
+        clock: &impl Clock,
+        budget: &mut usize,
+    ) -> Result<(), ProviderError> {
+        let mut scan = Scan::START;
+        while *budget > 0 {
+            let Some((lane, next)) = self.offer(scan) else {
+                break;
+            };
+            scan = next;
+            if link.as_mut().poll_ready(cx, lane)?.is_pending() {
+                continue;
+            }
+            if let Taken::Frame(frame, receipt) = self.take(lane, At::of(clock.now())) {
+                link.as_mut().start_send(lane, frame.taken())?;
+                self.sent(receipt);
+                *budget -= 1;
+            }
+            scan = Scan::START;
+        }
+        // No readiness was polled for what the spent budget left queued.
+        if *budget == 0 && self.holds() {
+            cx.waker().wake_by_ref();
+        }
+        Ok(())
     }
 }
 
