@@ -2,13 +2,13 @@
 //! the interaction, and its reply holds the tape of every message both ways.
 //!
 //! The session is the real one, on the real socket adapter. Replay hands it
-//! a taped socket and virtual time, so the cell needs no key, no network
+//! a taped socket and virtual time, so the cell needs no key, no upstream
 //! and no wall clock.
 
 use rig::completion::{AssistantContent, CompletionRequest};
 use rig::providers::openai;
 
-use super::super::support::with_openai_links_cassette;
+use super::super::support::{RESPONSES_SOCKET_RULES, with_openai_links_cassette};
 
 fn text(choice: impl IntoIterator<Item = AssistantContent>) -> String {
     let texts = choice.into_iter().filter_map(|content| match content {
@@ -16,6 +16,27 @@ fn text(choice: impl IntoIterator<Item = AssistantContent>) -> String {
         _ => None,
     });
     texts.collect()
+}
+
+/// The gate that keeps a storing create from leaving while a cell records:
+/// only an explicit `store: false` passes.
+#[test]
+fn a_create_leaves_only_with_an_explicit_store_false() {
+    use rig_cassette::http::link::Message;
+    let gate =
+        |create: serde_json::Value| (RESPONSES_SOCKET_RULES.before_send)(&Message::Json(&create));
+    assert_eq!(
+        gate(serde_json::json!({"type": "response.create"})),
+        Err("store")
+    );
+    assert_eq!(
+        gate(serde_json::json!({"type": "response.create", "store": true})),
+        Err("store")
+    );
+    assert_eq!(
+        gate(serde_json::json!({"type": "response.create", "store": false})),
+        Ok(())
+    );
 }
 
 /// Two turns on one socket: the second is chained to the first by its

@@ -1,5 +1,6 @@
 //! Every replay rule and every refusal of the recorder, on tapes built by
-//! hand and a scripted backend: no network.
+//! hand and a scripted backend: no upstream, and no socket but the
+//! cassette's own loopback listener.
 
 use super::*;
 use crate::http::{
@@ -21,13 +22,15 @@ const DONE: Like = Like {
     values: &["done", "failed"],
 };
 
-/// A wire of four message kinds: an `ask` causes what follows it and needs
-/// the last `done`, a `note` is independent, and a `strict` keeps listed fields only.
+/// A made-up wire. An `ask` causes what follows it and needs the last `done`
+/// or `failed`. A `note`, a `told` and the text `plain` gate nothing. A
+/// `strict` keeps listed fields only, and a close of code 1001 no reason.
 const RULES: LinkRules = LinkRules {
     before_send: |message| match message {
         Message::Json(ask) if ASK.is(ask) && ask.get("keep") != Some(&Value::Bool(false)) => {
             Err("keep")
         }
+        Message::Close(Some((4000, _))) => Err("code"),
         _ => Ok(()),
     },
     classify: |dir, message| match message {
@@ -42,6 +45,7 @@ const RULES: LinkRules = LinkRules {
         Message::Text(text) if *text == "plain" => Ok(Layout::Whole),
         Message::Text(_) => Err("kind"),
         Message::Close(Some((_, reason))) if reason.contains("refuse") => Err("close"),
+        Message::Close(Some((1001, _))) => Ok(Layout::Fields(&[])),
         Message::Close(_) if dir == Up => Ok(Layout::Whole),
         Message::Close(_) => Ok(Layout::Fields(&[])),
     },
@@ -112,8 +116,16 @@ impl Cell {
         mode: CassetteMode,
         live: Live,
     ) -> std::result::Result<Self, CassetteError> {
+        Self::start_as(dir, mode, live, CassetteSpec::new("links")).await
+    }
+
+    async fn start_as(
+        dir: assert_fs::TempDir,
+        mode: CassetteMode,
+        live: Live,
+        spec: CassetteSpec,
+    ) -> std::result::Result<Self, CassetteError> {
         let (fixture, attempts) = (dir.path().join("links.yaml"), dir.path().join("attempts"));
-        let spec = CassetteSpec::new("links");
         let upstream = "https://upstream.invalid/v1";
         let cassette = ProviderCassette::try_start_with_attempts(
             RecordVia::Direct,
@@ -135,10 +147,14 @@ impl Cell {
 
     /// Replay a fixture of these interactions.
     async fn replaying(interactions: &[CassetteInteraction]) -> Self {
+        Self::replaying_as(interactions, CassetteSpec::new("links")).await
+    }
+
+    async fn replaying_as(interactions: &[CassetteInteraction], spec: CassetteSpec) -> Self {
         let dir = assert_fs::TempDir::new().expect("scratch directory");
         let yaml = serialize_cassette_interactions(interactions);
         std::fs::write(dir.path().join("links.yaml"), yaml).expect("write fixture");
-        Self::start(dir, CassetteMode::Replay, Live::default())
+        Self::start_as(dir, CassetteMode::Replay, Live::default(), spec)
             .await
             .expect("replay starts")
     }
@@ -174,20 +190,23 @@ fn written(root: &std::path::Path) -> String {
         for entry in std::fs::read_dir(dir).expect("directory").flatten() {
             match entry.path() {
                 path if path.is_dir() => dirs.push(path),
-                path => text.push_str(&std::fs::read_to_string(path).unwrap_or_default()),
+                path => text.push_str(&std::fs::read_to_string(path).expect("text")),
             }
         }
     }
     text
 }
 
-/// A scripted backend: what the peer sends, what reached it, and whether it rejects the dial.
+/// A scripted backend: what the peer sends, what reached it, and whether it
+/// rejects the dial, never answers it, or fails every write.
 #[derive(Clone, Default)]
 struct Live {
     frames: Arc<Mutex<Vec<Result<Frame>>>>,
     forwarded: Arc<Mutex<Vec<Frame>>>,
     dialled: Arc<Mutex<Vec<String>>>,
     rejects: bool,
+    hangs: bool,
+    broken: bool,
 }
 
 impl WebSocketClientExt for Live {
@@ -203,6 +222,9 @@ impl WebSocketClientExt for Live {
             "sec-websocket-accept",
             http::HeaderValue::from_static("accepted"),
         );
+        if self.hangs {
+            return std::future::pending().await;
+        }
         if self.rejects {
             let refused = http::StatusCode::UNAUTHORIZED;
             return Err(Error::non_success_with_details(
@@ -216,6 +238,13 @@ impl WebSocketClientExt for Live {
             lock(&forwarded).push(frame);
             Ok(forwarded)
         });
+        // A sender whose receiver is gone fails its readiness and its hand-over.
+        let (gone, _) = futures::channel::mpsc::channel(0);
+        let gone = gone.sink_map_err(|error| Error::transient(std::io::Error::other(error)));
+        let sink: FrameSink = match self.broken {
+            true => Box::pin(gone),
+            false => Box::pin(sink),
+        };
         let frames = std::mem::take(&mut *lock(&self.frames));
         let (status, stream) = (
             http::StatusCode::SWITCHING_PROTOCOLS,
@@ -224,7 +253,7 @@ impl WebSocketClientExt for Live {
         Ok(WebSocket {
             status,
             headers,
-            sink: Box::pin(sink),
+            sink,
             stream: Box::pin(stream),
         })
     }
@@ -248,8 +277,8 @@ fn text(text: impl Into<String>) -> Frame {
     Frame::Text(text.into())
 }
 
-/// Dial, send each of `sends` in turn, then read to the stream's end.
-/// Returns how each send went, what was read, and the clock at each read.
+/// Dial, send each of `sends` in turn, then read to the stream's end or its
+/// first error. Returns how each send went, what was read, and the clock at each read.
 async fn talk(links: Links, sends: Vec<Frame>) -> (Vec<bool>, Vec<Frame>, Vec<u64>) {
     let clock = links.clock();
     let mut socket = dial(&links).await.expect("the dial is accepted");
@@ -295,8 +324,8 @@ async fn a_tape_replays_its_events_in_order_at_their_recorded_times_and_finishes
 }
 
 /// How a session went that reads `reads` events before each of `sends`,
-/// stops at the first send that fails and otherwise reads to the end: how
-/// each send went, and what the replay failed with.
+/// stops at the first send that fails and otherwise reads to the end or the
+/// first error: how each send went, and what the replay failed with.
 async fn fault(
     tape: &[(Dir, u64, &str)],
     sends: Vec<(usize, Frame)>,
@@ -366,6 +395,33 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
         matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 4),
         "{fault}"
     );
+
+    // A close is compared as it was recorded: where the layout keeps no reason, any reason matches.
+    let tape = [
+        (Down, 0, "open"),
+        (Up, 10, "plain"),
+        (Up, 20, "close:1001:"),
+        (Down, 30, "close"),
+    ];
+    let away = Frame::Close(Some(CloseFrame {
+        code: 1001,
+        reason: "going".to_owned(),
+    }));
+    let cell = Cell::tape(&tape).await;
+    let links = cell.links.clone();
+    let (sent, ..) = cell
+        .links
+        .drive(talk(links, vec![text("plain"), away]))
+        .await;
+    assert_eq!(sent, [true, true]);
+    assert!(cell.cassette.try_finish().await.is_ok());
+    // Plain text is not the JSON string that spells it.
+    let (sent, fault) = super::tests::fault(&tape, vec![(0, text(r#""plain""#))]).await;
+    assert_eq!(sent, [false]);
+    assert!(
+        matches!(fault, CassetteError::LinkMismatch { .. }),
+        "{fault}"
+    );
 }
 
 #[tokio::test]
@@ -382,19 +438,17 @@ async fn a_send_the_tape_does_not_hold_next_is_unexpected() {
             ],
             None,
         ),
-        (vec![(0, Frame::Binary("b".into()))], None),
+        // A tape holds text and closes: no other kind of frame is ever its next send.
+        (vec![(0, Frame::Binary("b".into()))], Some(1)),
+        (vec![(0, Frame::Ping("p".into()))], Some(1)),
     ];
     for (sends, entry) in cases {
-        let binary = matches!(sends.first(), Some((_, Frame::Binary(_))));
         let (sent, fault) = fault(WHOLE, sends).await;
         assert_eq!(sent.last(), Some(&false), "{fault}");
-        match fault {
-            CassetteError::LinkUnexpected { next, .. } => {
-                assert_eq!(next.map(|next| next.entry), entry)
-            }
-            CassetteError::LinkMismatch { at, .. } if binary => assert_eq!(at.entry, 1),
-            fault => panic!("{fault}"),
-        }
+        let CassetteError::LinkUnexpected { next, .. } = fault else {
+            panic!("{fault}")
+        };
+        assert_eq!(next.map(|next| next.entry), entry);
     }
 }
 
@@ -479,6 +533,19 @@ async fn a_send_made_before_the_event_it_needs_was_read_is_early() {
     });
     assert_eq!(asked.await, (true, 2));
     assert!(cell.cassette.try_finish().await.is_ok());
+
+    // A third ask needs the end of the turn before it, not of the first: the nearest earlier.
+    let (third, done) = (ask(3), message("done"));
+    let mut three = TWO[..6].to_vec();
+    three.extend([(Up, 1_150, third.as_str()), (Down, 1_180, done.as_str())]);
+    three.extend_from_slice(&TWO[6..]);
+    let sends = vec![(0, text(ask(1))), (2, text(ask(2))), (0, text(ask(3)))];
+    let (sent, fault) = super::tests::fault(&three, sends).await;
+    assert_eq!(sent, [true, true, false]);
+    assert!(
+        matches!(&fault, CassetteError::LinkEarly { needs, .. } if needs.entry == 5),
+        "{fault}"
+    );
 }
 
 #[tokio::test]
@@ -547,27 +614,14 @@ async fn the_driver_makes_one_thing_happen_at_a_time_in_virtual_time() {
         );
         let told = socket.stream.next();
         let raced = futures::future::select(Box::pin(first), told).await;
-        order.push((
-            if matches!(raced, futures::future::Either::Right(_)) {
-                "entry"
-            } else {
-                "timer"
-            },
-            micros(&clock),
-        ));
-        let raced = futures::future::select(
-            Box::pin(clock.wait_until(Duration::from_secs(300))),
-            Box::pin(second),
-        )
-        .await;
-        order.push((
-            if matches!(raced, futures::future::Either::Right(_)) {
-                "second"
-            } else {
-                "later"
-            },
-            micros(&clock),
-        ));
+        let futures::future::Either::Right((_, first)) = raced else {
+            panic!("a timer fired before the entry at its instant")
+        };
+        order.push(("entry", micros(&clock)));
+        // The later timer is polled first, and the earlier one still fires first.
+        let raced = futures::future::select(Box::pin(second), first).await;
+        let fired = matches!(raced, futures::future::Either::Right(_));
+        order.push((if fired { "first" } else { "second" }, micros(&clock)));
         // A deadline far away costs no real time, and a timer already past is ready.
         clock.wait_until(Duration::from_secs(300)).await;
         clock.wait_until(Duration::ZERO).await;
@@ -583,7 +637,7 @@ async fn the_driver_makes_one_thing_happen_at_a_time_in_virtual_time() {
             ("opened", 800),
             ("timer", 1_200),
             ("entry", 1_500),
-            ("second", 1_500),
+            ("first", 1_500),
             ("deadline", 300_000_000)
         ]
     );
@@ -594,6 +648,9 @@ async fn the_driver_makes_one_thing_happen_at_a_time_in_virtual_time() {
 #[tokio::test]
 async fn a_body_with_nothing_left_to_happen_stalls_and_a_poll_outside_the_driver_is_undriven() {
     let cell = Cell::tape(WHOLE).await;
+    // A timer that was dropped is not a happening: nothing moves the clock.
+    let clock = cell.links.clock();
+    drop(clock.wait_until(Duration::from_secs(300)));
     let stalled = cell.links.try_drive(std::future::pending::<()>()).await;
     assert!(
         matches!(
@@ -601,6 +658,26 @@ async fn a_body_with_nothing_left_to_happen_stalls_and_a_poll_outside_the_driver
             Err(CassetteError::LinkStalled { waits: None, .. })
         ),
         "{stalled:?}"
+    );
+    assert_eq!(clock.now(), Duration::ZERO);
+    // A body that woke itself is polled again, and no timer fires before its time.
+    let later = cell.links.try_drive(async {
+        let mut woken = false;
+        let wake = std::future::poll_fn(|cx| match std::mem::replace(&mut woken, true) {
+            true => Poll::Ready(()),
+            false => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        });
+        wake.await;
+        clock.wait_until(Duration::from_nanos(1)).await;
+        clock.now()
+    });
+    let later = later.await;
+    assert!(
+        later.as_ref().is_ok_and(|now| now.as_nanos() >= 1),
+        "{later:?}"
     );
 
     // A timer cannot fail: outside the driver it completes at once, and the fault is kept.
@@ -686,6 +763,23 @@ async fn a_dial_matches_only_a_link_and_an_http_request_never_does() {
     // The miss is still the session's failure.
     assert!(cell.cassette.try_finish().await.is_err());
 
+    // An unordered cell matches a dial to any unplayed link, and an ordered one to the next only.
+    for unordered in [false, true] {
+        let spec = CassetteSpec::new("links");
+        let spec = if unordered { spec.unordered() } else { spec };
+        let mut other = rejected.clone();
+        other.when.path = "/v1/other".into();
+        let cell = Cell::replaying_as(&[other, rejected.clone()], spec).await;
+        let links = cell.links.clone();
+        let refused = cell.links.drive(async move { dial(&links).await.err() });
+        let matched = matches!(
+            refused.await,
+            Some(Error::InvalidStatusCodeWithDetails { .. })
+        );
+        assert_eq!(matched, unordered);
+        assert!(cell.cassette.try_finish().await.is_err(), "a link is left");
+    }
+
     // A dial does not take a plain interaction of the same request line.
     let cell = Cell::replaying(&[plain]).await;
     let links = cell.links.clone();
@@ -723,8 +817,10 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         tape: entries.iter().map(entry).collect(),
         rejected: false,
     };
-    let mut two_keys = link(WHOLE);
-    two_keys.tape[2].close = Some(Closed::default());
+    // Each breaks one rule only: the tape's closes stay as they were.
+    let (mut two_keys, mut no_key) = (link(WHOLE), link(WHOLE));
+    two_keys.tape[2].open = Some(Open {});
+    no_key.tape[2].text = None;
     let mut half_status = link(WHOLE);
     half_status.tape[5].close = Some(Closed {
         code: Some(1000),
@@ -748,6 +844,7 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         link(&[WHOLE[0], WHOLE[4], WHOLE[4], WHOLE[5]]),
         link(&[WHOLE[0], WHOLE[5], WHOLE[5]]),
         two_keys,
+        no_key,
         half_status,
     ];
     assert!(link(WHOLE).check().is_ok());
@@ -819,18 +916,24 @@ async fn a_whole_recording_becomes_a_tape_that_replays_itself() {
         vec![
             text(ask(1)),
             text("plain"),
+            // What the dial taught the scrubber is replaced where the session says it again.
+            text(json!({"type": "note", "said": CANARY}).to_string()),
             Frame::Close(Some(CloseFrame {
                 code: 1000,
-                reason: "done".to_owned(),
+                reason: format!("done {CANARY}"),
             })),
         ]
     };
     let (cell, live) = Cell::recording(peer()).await;
     let links = cell.links.clone();
-    let (sent, read, _) = cell.links.drive(talk(links, sends())).await;
+    let late = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        talk(links, sends()).await
+    };
+    let (sent, read, _) = cell.links.drive(late).await;
     assert_eq!(
         (sent, read.len()),
-        (vec![true, true, true], 4),
+        (vec![true; 4], 4),
         "the session reads the ping too"
     );
     assert_eq!(
@@ -868,6 +971,7 @@ async fn a_whole_recording_becomes_a_tape_that_replays_itself() {
         (Down, "open"),
         (Up, "text"),
         (Up, "text"),
+        (Up, "text"),
         (Up, "close"),
         (Down, "text"),
         (Down, "text"),
@@ -878,20 +982,27 @@ async fn a_whole_recording_becomes_a_tape_that_replays_itself() {
         "no ping, and one tape in the order the session saw"
     );
     assert!(link.tape.windows(2).all(|pair| pair[0].us <= pair[1].us));
+    assert!(
+        link.tape[0].us >= 5_000,
+        "counted from the driver's start, not from the dial"
+    );
     // An `up` close keeps its reason under these rules, and a `down` close does not.
     let reasons: Vec<_> = link
         .tape
         .iter()
         .filter_map(|entry| entry.close.clone()?.reason)
         .collect();
-    assert_eq!(reasons, ["done", ""]);
+    assert!(
+        matches!(reasons.as_slice(), [kept, dropped] if kept.starts_with("done ") && dropped.is_empty()),
+        "{reasons:?}"
+    );
 
     let cell = Cell::start(dir, CassetteMode::Replay, Live::default())
         .await
         .expect("replay starts");
     let links = cell.links.clone();
     let (sent, read, _) = cell.links.drive(talk(links, sends())).await;
-    assert_eq!((sent, read.len()), (vec![true, true, true], 3));
+    assert_eq!((sent, read.len()), (vec![true; 4], 3));
     assert!(cell.cassette.try_finish().await.is_ok());
 }
 
@@ -948,104 +1059,220 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
             .extend(extra.as_object().cloned().unwrap_or_default());
         text(strict.to_string())
     };
-    let status = |reason: &str| {
-        Frame::Close(Some(CloseFrame {
-            code: 1000,
-            reason: reason.to_owned(),
-        }))
+    let status = |code: u16, reason: &str| {
+        let reason = reason.to_owned();
+        Frame::Close(Some(CloseFrame { code, reason }))
     };
-    // What the session sends after one kept message, what the peer sends, and the rule that refuses.
-    let cases: Vec<(Vec<Frame>, Vec<Result<Frame>>, &str)> = vec![
+    // What the session sends after one kept message, what the peer sends, and what the
+    // attempt holds of the refusal. Every payload a case adds holds the word `marker`.
+    let up = |kind: &str, rule: &str| format!("entry 2 up {kind} refused by rule `{rule}`");
+    let down = |at: u32, kind: &str, rule: &str| {
+        format!("entry {at} down {kind} refused by rule `{rule}`")
+    };
+    let told = || Ok(text(json!({"type": "told", "said": "marker"}).to_string()));
+    let cases: Vec<(Vec<Frame>, Vec<Result<Frame>>, String)> = vec![
         (
-            vec![text(r#"{"type":"ask","keep":true,"keep":false}"#)],
+            vec![text(
+                r#"{"type":"ask","said":"marker","keep":true,"keep":false}"#,
+            )],
             peer(),
-            "duplicate key",
+            up("text", "duplicate key"),
         ),
-        (vec![text(r#"{"type":"ask","n":1}"#)], peer(), "keep"),
         (
-            vec![text(r#"{"type":"ask","n":1,"keep":true}"#)],
+            vec![text(r#"{"type":"ask","said":"marker"}"#)],
             peer(),
-            "keep",
+            up("text", "keep"),
         ),
-        (vec![Frame::Binary("bytes".into())], peer(), "binary"),
-        (vec![text(message("unheard-of"))], peer(), "kind"),
-        (vec![text("not json")], peer(), "kind"),
-        (vec![strict(json!({"extra": "field"}))], peer(), "layout"),
         (
-            vec![strict(json!({"list": [{"n": "one"}]}))],
+            vec![text(r#"{"type":"ask","said":"marker","keep":true}"#)],
             peer(),
-            "layout",
+            up("text", "keep"),
         ),
-        (vec![status("refuse this")], peer(), "close"),
+        (vec![status(4000, "marker")], peer(), up("close", "code")),
         (
-            vec![],
-            vec![Ok(text(message("unheard-of"))), Ok(Frame::Close(None))],
-            "kind",
+            vec![Frame::Binary("marker".into())],
+            peer(),
+            up("binary", "binary"),
         ),
         (
-            vec![],
-            vec![Ok(Frame::Binary("bytes".into())), Ok(Frame::Close(None))],
-            "binary",
+            vec![Frame::Ping("marker".into())],
+            peer(),
+            up("ping", "control"),
+        ),
+        (
+            vec![text(message("unheard-of-marker"))],
+            peer(),
+            up("text", "kind"),
+        ),
+        (vec![text("not json marker")], peer(), up("text", "kind")),
+        (
+            vec![strict(json!({"extra": "marker"}))],
+            peer(),
+            up("text", "layout"),
+        ),
+        (
+            vec![strict(json!({"list": [{"n": "marker"}]}))],
+            peer(),
+            up("text", "layout"),
+        ),
+        // A key is one step of a pointer, a list is not an object, and an empty field is a field.
+        (
+            vec![strict(json!({"list/*/n": 7}))],
+            peer(),
+            up("text", "layout"),
+        ),
+        (
+            vec![strict(json!({"list": {"*": {"n": 7}}}))],
+            peer(),
+            up("text", "layout"),
+        ),
+        (
+            vec![strict(json!({"extra": {}}))],
+            peer(),
+            up("text", "layout"),
+        ),
+        (
+            vec![status(1000, "refuse this marker")],
+            peer(),
+            up("close", "close"),
         ),
         (
             vec![],
             vec![
-                Ok(text(message("told"))),
-                Err(Error::transient(std::io::Error::other("reset"))),
+                Ok(text(message("unheard-of-marker"))),
+                Ok(Frame::Close(None)),
             ],
-            "transport error",
+            down(2, "text", "kind"),
         ),
         (
             vec![],
-            vec![Ok(text(message("told")))],
-            "exactly one `down` close",
+            vec![Ok(Frame::Binary("marker".into())), Ok(Frame::Close(None))],
+            down(2, "binary", "binary"),
         ),
+        (
+            vec![],
+            vec![
+                told(),
+                Err(Error::transient(std::io::Error::other("reset marker"))),
+            ],
+            down(3, "error", "transport error"),
+        ),
+        (vec![], vec![told()], "exactly one `down` close".to_owned()),
     ];
-    for (refused, peer, rule) in cases {
+    let mut wrong = Vec::new();
+    for (refused, peer, line) in cases {
         let (cell, live) = Cell::recording(peer).await;
         let (links, upward) = (cell.links.clone(), !refused.is_empty());
         let sends: Vec<_> = [text(marked.clone())].into_iter().chain(refused).collect();
         let (sent, ..) = cell.links.drive(talk(links, sends)).await;
         // A message a rule refuses is not forwarded: only the kept one reached the peer.
-        assert_eq!(
-            sent,
-            if upward {
-                vec![true, false]
-            } else {
-                vec![true]
-            },
-            "{rule}"
-        );
-        assert_eq!(*lock(&live.forwarded), [text(marked.clone())], "{rule}");
+        let forwarded = lock(&live.forwarded).clone() == [text(marked.clone())];
         let Cell { dir, cassette, .. } = cell;
-        let Err(CassetteError::RecordingRefused {
-            refusals, kept_at, ..
-        }) = cassette.try_finish().await
-        else {
-            panic!("the recording was accepted: {rule}")
-        };
-        assert!(
-            refusals.iter().all(|refusal| !refusal.contains("marker")),
-            "{refusals:?}"
-        );
-        assert!(kept_at.is_some(), "{rule}");
+        let finished = cassette.try_finish().await;
         let written = written(dir.path());
-        assert!(written.contains(rule), "{rule}: {written}");
-        assert!(
-            written.contains("entry 1 up text")
-                && !written.contains("marker")
-                && !written.contains("canary"),
-            "{rule}: {written}"
-        );
+        let structure = matches!(
+            &finished,
+            Err(CassetteError::RecordingRefused { refusals, kept_at: Some(_), .. })
+                if refusals.iter().all(|refusal| !refusal.contains("marker"))
+        ) && written.contains(&line)
+            && written.contains("entry 1 up text")
+            && !written.contains("marker")
+            && !written.contains("canary");
+        if sent.len() != 1 + usize::from(upward) || !forwarded || !structure {
+            wrong.push(format!(
+                "{line}: sent {sent:?}, forwarded {forwarded}, {finished:?}\n{written}"
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
     // A layout's listed fields are kept, and a close reason outside its rule is written as ''.
     let (cell, _) = Cell::recording(peer()).await;
-    let links = cell.links.clone();
-    let (sent, ..) = cell
-        .links
-        .drive(talk(links, vec![strict(json!({})), Frame::Close(None)]))
-        .await;
+    let (links, kept) = (cell.links.clone(), strict(json!({})));
+    let sends = vec![kept.clone(), Frame::Close(None)];
+    let (sent, ..) = cell.links.drive(talk(links, sends)).await;
     assert_eq!(sent, [true, true]);
-    assert!(cell.cassette.try_finish().await.is_ok());
+    let Cell { dir, cassette, .. } = cell;
+    assert!(cassette.try_finish().await.is_ok());
+    let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
+    let recorded = try_parse_cassette_interactions(dir.path(), &yaml).expect("it parses");
+    let link = recorded.into_iter().find_map(|dial| dial.then.link);
+    let held = link.iter().flat_map(|link| &link.tape);
+    let held: Vec<_> = held
+        .filter_map(|entry| entry.text.clone().or_else(|| entry.close.clone()?.reason))
+        .collect();
+    assert_eq!(held.first().cloned().map(text), Some(kept));
+    assert_eq!(held.last().map(String::as_str), Some(""), "{held:?}");
+}
+
+/// The live socket took nothing of a send it failed, so nothing of it is kept.
+#[tokio::test]
+async fn a_send_the_live_socket_fails_refuses_the_recording() {
+    // The failure comes from the socket's readiness, and from the hand-over itself.
+    for (ready, line) in [
+        (true, "entry 1 up error refused by rule `transport error`"),
+        (false, "entry 1 up text refused by rule `transport error`"),
+    ] {
+        let dir = assert_fs::TempDir::new().expect("scratch directory");
+        let live = Live {
+            frames: Arc::new(Mutex::new(vec![Ok(Frame::Close(None))])),
+            broken: true,
+            ..Live::default()
+        };
+        let cell = Cell::start(dir, CassetteMode::Record, live).await;
+        let cell = cell.expect("recording starts");
+        let (links, said) = (
+            cell.links.clone(),
+            json!({"type": "note", "said": "marker"}),
+        );
+        let failed = cell.links.drive(async move {
+            let mut socket = dial(&links).await.expect("the dial is accepted");
+            let sent = match ready {
+                true => socket.sink.send(text(said.to_string())).await,
+                false => socket.sink.as_mut().start_send(text(said.to_string())),
+            };
+            (sent.is_err(), socket.stream.count().await)
+        });
+        assert_eq!(failed.await, (true, 1));
+        let Cell { dir, cassette, .. } = cell;
+        let finished = cassette.try_finish().await;
+        let written = written(dir.path());
+        assert!(
+            matches!(finished, Err(CassetteError::RecordingRefused { .. }))
+                && written.contains(line)
+                && !written.contains("marker"),
+            "{finished:?}\n{written}"
+        );
+    }
+}
+
+/// A dial takes its place among the exchanges under way until it is refused,
+/// dropped, or its link ends.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_dial_is_refused_at_once_and_a_link_left_open_after_five_seconds() {
+    let refusals = |finished| match finished {
+        Err(CassetteError::RecordingRefused { refusals, .. }) => refusals.join("\n"),
+        finished => panic!("the recording was accepted: {finished:?}"),
+    };
+    let dir = assert_fs::TempDir::new().expect("scratch directory");
+    let hangs = Live {
+        hangs: true,
+        ..Live::default()
+    };
+    let cell = Cell::start(dir, CassetteMode::Record, hangs).await;
+    let cell = cell.expect("recording starts");
+    assert!(futures::poll!(std::pin::pin!(dial(&cell.links))).is_pending());
+    let refused = refusals(cell.cassette.try_finish().await);
+    assert!(
+        refused.contains("dropped") && !refused.contains("still under way"),
+        "{refused}"
+    );
+
+    let (cell, _) = Cell::recording(peer()).await;
+    let links = cell.links.clone();
+    let open = cell.links.drive(async move { dial(&links).await });
+    let open = open.await.expect("the dial is accepted");
+    let refused = refusals(cell.cassette.try_finish().await);
+    assert!(refused.contains("still under way 5s"), "{refused}");
+    drop(open);
 }

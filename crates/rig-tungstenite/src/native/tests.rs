@@ -277,9 +277,10 @@ async fn the_reply_to_a_peers_close_has_left_when_the_stream_yields_that_close()
     let close = socket.stream.next().await.expect("a frame").expect("read");
     assert_eq!(close, Frame::Close(None));
     // Nothing is polled between the close being yielded and the peer reading the reply.
-    replied
+    tokio::time::timeout(std::time::Duration::from_secs(5), replied)
         .await
-        .expect("the reply was flushed before the close was yielded");
+        .expect("the reply was flushed before the close was yielded")
+        .expect("the server reads the reply");
     // Closing the sink sends no second close, and the stream ends after the close.
     socket.sink.close().await.expect("the sink's close flushes");
     assert!(socket.stream.next().await.is_none());
@@ -339,6 +340,28 @@ async fn a_close_is_a_frame_this_side_sends_and_the_sinks_close_sends_none() {
         "one text and one close: {read:?}"
     );
     assert_eq!(read.first(), Some(&Message::text("last")));
+}
+
+#[tokio::test]
+async fn closing_the_sink_flushes_what_was_sent_and_starts_no_close() {
+    use futures::{SinkExt as _, StreamExt as _};
+    use rig_http::ws_client::Frame;
+
+    let (url, served) = serve(|mut socket| async move {
+        let mut read = Vec::new();
+        while let Some(Ok(message)) = socket.next().await {
+            read.push(message);
+        }
+        read
+    })
+    .await;
+    let mut socket = connect(&url).await;
+    let last = Frame::Text("last".to_owned());
+    socket.sink.send(last).await.expect("text");
+    socket.sink.close().await.expect("the sink's close flushes");
+    drop(socket);
+    let read = served.await.expect("server");
+    assert_eq!(read, vec![tungstenite::Message::text("last")]);
 }
 
 #[tokio::test]

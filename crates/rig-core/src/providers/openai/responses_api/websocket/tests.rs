@@ -257,7 +257,7 @@ fn ask(session: &mut Session<ResponsesTurns>, now: Duration, prompt: &str) -> Tu
     session.command(now, ResponsesAsk::Create(create))
 }
 
-/// Deliver `events` and turn the session once for each: every one is stepped, and the session goes on.
+/// Deliver `events`, turning the session once for each, and check that each turn goes on.
 fn read(
     session: &mut Session<ResponsesTurns>,
     link: &Memory<ResponsesSocket>,
@@ -367,6 +367,15 @@ fn each_terminal_event_ends_the_turn_and_decides_the_chain() {
         ),
         (done("completed"), Some("resp_2")),
         (done("in_progress"), Some("resp_1")),
+        // A turn that ended well leaves its own id or none, never the turn's before it.
+        (
+            json!({"type": "response.done", "response": {"status": "completed"}}),
+            None,
+        ),
+        (
+            json!({"type": "response.done", "response": {"id": "resp_2"}}),
+            Some("resp_2"),
+        ),
         (done("cancelled"), None),
     ];
     for (terminal, chained) in cases {
@@ -448,6 +457,13 @@ fn a_turn_that_reads_no_event_for_the_event_timeout_stalls() {
         None,
         "no turn in flight, no deadline"
     );
+    // The last turn's trailing done is not this turn's event, and restarts nothing.
+    assert!(ask(&mut session, Duration::from_secs(10), "second").is_ok());
+    clock.set(Duration::from_secs(12));
+    let late =
+        json!({"type": "response.done", "response": {"id": "resp_1", "status": "completed"}});
+    read(&mut session, &link, &clock, [late]);
+    assert_eq!(session.machine().deadline(), Some(Duration::from_secs(15)));
 }
 
 /// The link's end fails a turn in flight, naming the peer's reason, and

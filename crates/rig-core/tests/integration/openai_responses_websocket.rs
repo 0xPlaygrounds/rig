@@ -18,7 +18,6 @@ use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::responses_api::websocket::{
     ResponsesSocket, ResponsesWebSocketSession,
 };
-use rig_core::session::Clock as _;
 use rig_core::test_utils::RecordingHttpClient;
 use serde_json::json;
 use std::future::Future;
@@ -59,7 +58,7 @@ fn sent(link: &Link) -> Vec<String> {
     sent.into_iter().map(|(Sole, frame)| frame).collect()
 }
 
-/// One poll of `future`: a wait on a clock that has not moved is pending.
+/// One poll of `future`, with a waker that does nothing.
 fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
@@ -237,49 +236,6 @@ async fn event_timeout_rejects_reuse_and_allows_close() {
     assert!(link.script().closed.is_none(), "an abort is no close");
 }
 
-#[tokio::test]
-async fn events_within_the_event_timeout_never_stall_a_turn() {
-    // Each event comes half the timeout after the last, the whole turn over
-    // twice the timeout: every event restarts the wait, so the turn ends.
-    let timeout = Duration::from_millis(200);
-    let mut turn = vec![response_event(
-        "response.created",
-        response_with("resp_1", "in_progress"),
-        1,
-    )];
-    for sequence in 2..5 {
-        turn.push(response_event(
-            "response.in_progress",
-            response_with("resp_1", "in_progress"),
-            sequence,
-        ));
-    }
-    turn.push(response_event(
-        "response.completed",
-        response_with("resp_1", "completed"),
-        5,
-    ));
-
-    let (mut session, link, clock) = session_with_timeout(Some(timeout));
-    let mut completion = std::pin::pin!(session.completion(CompletionRequest::new("hello")));
-    let mut response = Poll::Pending;
-    for event in turn {
-        assert!(
-            poll(completion.as_mut()).is_pending(),
-            "the turn is not over"
-        );
-        clock.advance(timeout / 2);
-        serve(&link, [event]);
-        response = poll(completion.as_mut());
-    }
-    let Poll::Ready(response) = response else {
-        panic!("a turn whose events keep coming completes")
-    };
-    let response = response.expect("a turn whose events keep coming completes");
-    assert_eq!(raw_response(response)["id"], "resp_1");
-    assert_eq!(clock.now(), timeout / 2 * 5, "longer than the timeout");
-}
-
 /// One completed turn: the terminal `response.completed`, then the trailing
 /// `response.done` OpenAI may emit after it.
 fn completed_turn_with_late_done(response_id: &str, sequence: u64) -> Vec<String> {
@@ -292,37 +248,6 @@ fn completed_turn_with_late_done(response_id: &str, sequence: u64) -> Vec<String
         })
         .to_string(),
     ]
-}
-
-#[tokio::test]
-async fn late_response_done_is_ignored_on_next_turn() {
-    let mut turns = [
-        completed_turn_with_late_done("resp_1", 1),
-        completed_turn_with_late_done("resp_2", 3),
-    ]
-    .into_iter();
-
-    let (mut session, link) = session();
-
-    serve(&link, turns.next().expect("a scripted turn"));
-    let first = raw_response(
-        session
-            .completion(CompletionRequest::new("first"))
-            .await
-            .expect("first response should complete"),
-    );
-    assert_eq!(first["id"], "resp_1");
-    assert_eq!(session.previous_response_id(), Some("resp_1"));
-
-    serve(&link, turns.next().expect("a scripted turn"));
-    let second = raw_response(
-        session
-            .completion(CompletionRequest::new("second"))
-            .await
-            .expect("second response should complete"),
-    );
-    assert_eq!(second["id"], "resp_2");
-    assert_eq!(session.previous_response_id(), Some("resp_2"));
 }
 
 #[tokio::test]
@@ -391,56 +316,6 @@ async fn failed_turn_keeps_late_done_out_of_next_request() {
             .expect("second response should complete"),
     );
     assert_eq!(second["id"], "resp_2");
-}
-
-#[tokio::test]
-async fn done_first_failed_turn_does_not_chain_next_request() {
-    let failed = response_with("resp_failed", "failed");
-    let mut turns = [
-        vec![
-            json!({
-                "type": "response.done",
-                "response": failed,
-            })
-            .to_string(),
-        ],
-        vec![
-            json!({
-                "type": "response.done",
-                "response": response_with("resp_2", "completed"),
-            })
-            .to_string(),
-        ],
-    ]
-    .into_iter();
-
-    let (mut session, link) = session();
-
-    serve(&link, turns.next().expect("a scripted turn"));
-    let error = session
-        .completion(CompletionRequest::new("first"))
-        .await
-        .expect_err("failed response should error");
-    assert!(error.to_string().contains("failed response"));
-    assert_eq!(session.previous_response_id(), None);
-
-    serve(&link, turns.next().expect("a scripted turn"));
-    let second = raw_response(
-        session
-            .completion(CompletionRequest::new("second"))
-            .await
-            .expect("second response should complete"),
-    );
-    assert_eq!(second["id"], "resp_2");
-    assert_eq!(session.previous_response_id(), Some("resp_2"));
-
-    // A failed turn must not chain: the retry starts a fresh conversation.
-    let sent = sent(&link);
-    assert!(
-        !sent[1].contains("previous_response_id"),
-        "a failed turn must not chain, got {}",
-        sent[1]
-    );
 }
 
 /// A `response.done` without a response id ends the turn when no earlier
@@ -523,25 +398,31 @@ async fn close_is_idempotent() {
     );
 }
 
+/// A turn whose terminal event the session read, but the caller did not, is
+/// still the caller's turn: the next one cannot start and take its reply.
 #[tokio::test]
-async fn send_while_in_flight_returns_error() {
-    // The turn is accepted and stays open: the session must refuse a second
-    // `response.create` rather than interleaving turns.
-    let (mut session, _link) = session();
-
+async fn a_turn_is_in_flight_until_the_caller_read_its_terminal_event() {
+    let (mut session, link) = session();
+    let completed = |id| response_event("response.completed", response_with(id, "completed"), 1);
+    serve(&link, [completed("resp_1")]);
+    let first = session.completion(CompletionRequest::new("first")).await;
+    assert_eq!(raw_response(first.expect("the first turn"))["id"], "resp_1");
+    // The send's own poll reads the second turn's end, which waits for the caller.
+    serve(&link, [completed("resp_2")]);
     session
-        .send(CompletionRequest::new("first"))
-        .await
-        .expect("first request should send");
-
-    let error = session
         .send(CompletionRequest::new("second"))
         .await
-        .expect_err("second send while in-flight should error");
+        .expect("second request should send");
+    assert_eq!(session.previous_response_id(), Some("resp_2"));
+    let third = session.completion(CompletionRequest::new("third")).await;
+    let refused = third.expect_err("the second turn's reply is not the third's");
     assert!(
-        error.to_string().contains("already in flight"),
-        "expected in-flight error, got {error}"
+        refused.to_string().contains("already in flight"),
+        "{refused}"
     );
+    let second = session.next_event().await.expect("the second turn's end");
+    assert_eq!(second.response_id(), Some("resp_2"));
+    assert!(session.next_event().await.is_err(), "no turn is in flight");
 }
 
 #[tokio::test]

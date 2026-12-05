@@ -1,5 +1,6 @@
 use std::ops::ControlFlow;
 use std::sync::Mutex;
+use std::task::Waker;
 use std::time::Duration;
 
 use futures::executor::block_on;
@@ -43,7 +44,14 @@ impl Machine for Relay {
             Input::Command(Ask::Say(text)) => out.send(Sole, text.to_owned())?,
             Input::Command(Ask::Close(status)) => out.close(status),
             Input::Frame(Sole, text) => out.emit(text)?,
-            Input::Opened(meta) => out.emit(format!("{:?}", meta.status))?,
+            Input::Opened(meta) => {
+                out.emit(format!(
+                    "{:?} {:?}",
+                    meta.status,
+                    meta.headers
+                        .and_then(|headers| headers.get("x-id").cloned())
+                ))?;
+            }
             Input::Closed(status) => {
                 out.emit(format!("{status:?}"))?;
                 return Ok(ControlFlow::Break(()));
@@ -57,6 +65,9 @@ impl Machine for Relay {
 
 type Sent = Arc<Mutex<Vec<Frame>>>;
 
+/// What the machine is told of the handshake: its status and a header.
+const OPENED: &str = r#"Some(101) Some("req_1")"#;
+
 /// A socket that reads `frames`, then ends or stays open, and records what it is sent.
 fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (Session<Relay>, Sent) {
     let sent = Sent::default();
@@ -67,7 +78,10 @@ fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (Session<Relay>, Sen
     let frames = stream::iter(frames);
     let socket = WebSocket {
         status: http::StatusCode::SWITCHING_PROTOCOLS,
-        headers: http::HeaderMap::new(),
+        headers: [("x-id".parse(), "req_1".parse())]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.ok()?, value.ok()?)))
+            .collect(),
         sink: Box::pin(sink),
         stream: match ends {
             true => Box::pin(frames),
@@ -132,7 +146,10 @@ fn any_sequence_of_closes_makes_at_most_one_close_frame_and_none_after_the_peers
 fn a_status_a_close_frame_cannot_carry_is_refused() {
     let long = "r".repeat(124);
     for refused in [Close::new(65_536, ""), Close::new(1000, long)] {
-        let made = Closes::default().local(Some(refused.clone()));
+        let closes = Closes::default();
+        let made = closes.local(Some(refused.clone()));
+        let after = closes.local(None);
+        assert!(matches!(after, Ok(Some(Frame::Close(None)))), "{after:?}");
         let unsupported = LinkError::unsupported("a close status this websocket cannot carry");
         assert_eq!(
             made.err().map(|error| error.to_string()),
@@ -156,7 +173,7 @@ fn text_reaches_the_machine_and_control_frames_do_not() {
     let (mut session, sent) = socket(frames, false);
     let (events, last) = turns(&mut session, 4);
     let closed = format!("{:?}", Some(Close::new(1001, "away")));
-    assert_eq!(events, ["Some(101)", "one", "two", closed.as_str()]);
+    assert_eq!(events, [OPENED, "one", "two", closed.as_str()]);
     assert!(matches!(last, Ok(ControlFlow::Break(()))));
     assert!(sent.lock().expect("lock").is_empty());
 }
@@ -196,10 +213,36 @@ fn a_close_after_the_peers_close_sends_no_close_frame_and_refuses_a_status() {
 }
 
 #[test]
+fn a_close_the_sink_held_back_is_not_sent_once_the_peers_close_was_read() {
+    let (sender, mut sent) = futures::channel::mpsc::channel(0);
+    let failed = |error| Error::transient(std::io::Error::other(error));
+    let closes = Arc::new(Closes::default());
+    let mut up = Up {
+        sink: Box::pin(futures::SinkExt::sink_map_err(sender, failed)),
+        closes: closes.clone(),
+        owed: None,
+        shutting: false,
+    };
+    let (mut up, cx) = (Pin::new(&mut up), &mut Context::from_waker(Waker::noop()));
+    assert!(up.as_mut().poll_ready(cx).is_ready());
+    assert!(
+        up.as_mut()
+            .start_send(Outgoing::Frame("held".into()))
+            .is_ok()
+    );
+    assert!(up.as_mut().poll_close(cx).is_pending(), "no room yet");
+    // The reading half reads the peer's close, which the backend answered.
+    closes.peer.store(true, Relaxed);
+    assert_eq!(block_on(sent.next()), Some(Frame::Text("held".into())));
+    assert!(up.as_mut().poll_close(cx).is_ready());
+    assert_eq!(block_on(sent.next()), None, "no close frame followed");
+}
+
+#[test]
 fn an_end_with_no_close_frame_is_truncated_before_this_sides_close_and_the_links_end_after() {
     let (mut session, _) = socket(vec![Ok(Frame::Text("one".to_owned()))], true);
     let (events, last) = turns(&mut session, 3);
-    assert_eq!(events, ["Some(101)", "one"]);
+    assert_eq!(events, [OPENED, "one"]);
     assert!(matches!(last, Err(ProviderError::Truncated)), "{last:?}");
 
     let (session, sent) = socket(Vec::new(), true);

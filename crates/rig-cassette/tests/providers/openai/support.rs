@@ -348,8 +348,9 @@ const CREATE: Like = Like {
     values: &["response.create"],
 };
 
-/// Every event that ends a turn: with one kind missing, a turn that ended
-/// in it would tie the next create to an older turn.
+/// The events that end a turn in this cell's recordings: with one kind
+/// missing, a turn that ended in it would tie the next create to an older
+/// turn. A turn ended by a bare `response.done` refuses the recording.
 const TERMINAL: Like = Like {
     pointer: "/type",
     values: &[
@@ -373,11 +374,11 @@ const TEXT_TURN: &[&str] = &[
 ];
 
 /// The rules of a Responses WebSocket link. A create leaves only with an
-/// explicit `store: false`, so a recording stores nothing. A create and the
+/// explicit `store: false`. A create and the
 /// events of a turn of text are kept whole, any other kind refuses the
 /// recording, and the peer's close reason is not kept. A create causes the
 /// events after it, and needs the terminal event of the turn before it.
-const RESPONSES_SOCKET_RULES: LinkRules = LinkRules {
+pub(super) const RESPONSES_SOCKET_RULES: LinkRules = LinkRules {
     before_send: |message| match message {
         Message::Json(create) if create.get("store") != Some(&serde_json::Value::Bool(false)) => {
             Err("store")
@@ -411,7 +412,7 @@ const RESPONSES_SOCKET_RULES: LinkRules = LinkRules {
 /// A cell that holds Responses WebSocket sessions on the cassette's links.
 /// The body gets the client and the links: it opens its sessions on
 /// `links.sockets()`, times them by `links.clock()`, and makes no HTTP call.
-/// The client sends `store: false`, which the rules require of every create.
+/// The body sets `store: false` on its model: the rules refuse a create without it.
 pub(super) async fn with_openai_links_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
     F: FnOnce(OpenAiCassette, Links) -> Fut,
