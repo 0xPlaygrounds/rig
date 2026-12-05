@@ -1,7 +1,8 @@
 //! A websocket as a link. [`opened`] is the only place an accepted socket
 //! becomes one: a folded link whose frames are the socket's text messages,
 //! all on the main lane, with the handshake's status and headers. It sends
-//! exactly one close frame for a link's close, however the close reaches it.
+//! at most one close frame for a link's close, however the close reaches it,
+//! and none once the peer's close was read.
 //!
 //! ```
 //! use rig_core::link::{Sole, socket};
@@ -37,15 +38,16 @@ impl Closes {
     /// The close frame this side owes for a close with `status`, asked once
     /// for the status and once for the sink's close. Only the first call can
     /// give a frame, and none is owed once the peer closed: the backend's
-    /// reply settled that. A status that cannot go is refused, never dropped.
+    /// reply settled that. A status that cannot go is refused, never dropped,
+    /// and begins no close.
     fn local(&self, status: Option<Close>) -> Result<Option<Frame>, ProviderError> {
-        let (began, answered) = (self.local.swap(true, Relaxed), self.peer.load(Relaxed));
+        let (began, answered) = (|| self.local.swap(true, Relaxed), self.peer.load(Relaxed));
         let Some(Close { code, reason }) = status else {
-            return Ok((!began && !answered).then_some(Frame::Close(None)));
+            return Ok((!began() && !answered).then_some(Frame::Close(None)));
         };
         // A control frame carries 125 bytes, two of them the code.
         match u16::try_from(code) {
-            Ok(code) if !began && !answered && reason.len() <= 123 => {
+            Ok(code) if reason.len() <= 123 && !answered && !began() => {
                 Ok(Some(Frame::Close(Some(CloseFrame { code, reason }))))
             }
             _ => Err(LinkError::unsupported("a close status this websocket cannot carry").into()),
@@ -94,7 +96,8 @@ impl Sink<Outgoing<String>> for Up {
         if !self.shutting {
             (self.owed, self.shutting) = (self.closes.local(None)?, true);
         }
-        if self.owed.is_some() {
+        // The peer's close, read while this one waited for room, settled it.
+        if self.owed.is_some() && !self.closes.peer.load(Relaxed) {
             ready!(self.as_mut().poll_ready(cx))?;
             if let Some(close) = self.owed.take() {
                 Self::sent(self.sink.as_mut().start_send(close))?;
@@ -110,9 +113,9 @@ impl Sink<Outgoing<String>> for Up {
 /// and pongs are dropped: the backend answers them. The peer's close frame
 /// is the link's `Closed`, with its status.
 ///
-/// A close sends one close frame: with the status when the link was given
-/// one, and otherwise with none when its sink is closed. No frame is sent
-/// once the peer's close was read, and a status asked for then is
+/// A close sends one close frame at most: with the status when the link was
+/// given one, and otherwise with none when its sink is closed. No frame is
+/// sent once the peer's close was read, and a status asked for then is
 /// [`LinkError::Unsupported`], as is one a close frame cannot carry.
 ///
 /// The stream's end without a close frame is [`ProviderError::Truncated`]
