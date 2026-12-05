@@ -101,6 +101,14 @@ pub struct Limits {
     pub expirable_bytes: usize,
     /// Datagrams queued between a step and the next hand-over. Over it, the oldest is dropped.
     pub datagrams: usize,
+    /// Lanes the session holds at once, the main lane among them, as
+    /// [`LinkStats::lanes`] counts them: a lane with nothing queued is one.
+    /// At it, a `send` or `send_until` that would open a lane fails with
+    /// [`LinkError::Full`], and a peer's `Opened` is dropped: the machine is
+    /// stepped with nothing of that lane. The edge is not told, and no reset
+    /// or stop is sent for it: the cap bounds what the session holds, and an
+    /// edge bounds the streams it accepts by its transport's own limit.
+    pub lanes: usize,
     /// Events not taken at which the session stops reading its link. The
     /// owner takes events between turns: a turn that waits at this cap is
     /// not woken by taking one.
@@ -135,6 +143,7 @@ impl Default for Limits {
             expirable_frames: 256,
             expirable_bytes: 1 << 20,
             datagrams: 256,
+            lanes: 64,
             events: 1024,
             stuck: Some(Duration::from_secs(10)),
             budget: 64,
@@ -175,7 +184,8 @@ pub struct LinkStats {
     /// turn or command. It is not read from a clock when asked for, and it
     /// is not the no-progress time [`Limits::stuck`] bounds.
     pub oldest_wait: Option<Duration>,
-    /// Lanes the session holds state for. Returns to its floor when lanes end.
+    /// Lanes the session holds state for, the main lane among them: at
+    /// most [`Limits::lanes`]. Returns to its floor when lanes end.
     pub lanes: usize,
 }
 
@@ -235,7 +245,8 @@ impl<P: Protocol, E> Tx<P, E> {
     /// [`LinkError::WrongWay`] (a lane only the peer sends on),
     /// [`LinkError::Ended`] with the cause (the session holds the lane and
     /// its sending half is finished, reset, or stopped by the peer),
-    /// [`LinkError::Full`] (the reliable limit is spent). Nothing is queued
+    /// [`LinkError::Full`] (the reliable limit is spent, or the send would
+    /// open a lane past [`Limits::lanes`]). Nothing is queued
     /// and no lane is opened on an error: every check comes before the
     /// lane's entry is made. One passed on with `?` ends the session; one
     /// the machine handles does not.
@@ -252,8 +263,9 @@ impl<P: Protocol, E> Tx<P, E> {
     /// still opening too. Expiry is checked up to the hand-over only: a
     /// frame the edge took is never recalled. An expirable frame larger
     /// than [`Limits::expirable_bytes`] is dropped and counted at once: the
-    /// call is still `Ok` and has still opened the lane. A frame the peer
-    /// cannot do without is sent with `send`.
+    /// call is still `Ok` and has still opened the lane. The one limit that
+    /// refuses the call is [`Limits::lanes`], for a frame that would open a
+    /// lane. A frame the peer cannot do without is sent with `send`.
     pub fn send_until(
         &mut self,
         lane: P::Lane,
@@ -802,7 +814,6 @@ impl<M: Machine> Session<M> {
     pub fn stats(&self) -> LinkStats {
         let lanes = &self.tx.lanes;
         LinkStats {
-            pending_reliable: lanes.reliable,
             pending_expirable: lanes.expirable(),
             oldest_wait: lanes.oldest().map(|at| lanes.now.since(at)),
             lanes: lanes.count(),

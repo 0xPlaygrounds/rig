@@ -212,8 +212,8 @@ pub(super) struct Lanes<P: Protocol> {
     /// Lane ends due at the next hand-over, in the order they became due.
     ends: Vec<(P::Lane, End)>,
     pub(super) limits: Limits,
+    /// Its `pending_reliable` is the count the reliable limit and a close read.
     pub(super) stats: LinkStats,
-    pub(super) reliable: usize,
     reliable_bytes: usize,
     /// The time of the step or turn in progress.
     pub(super) now: At,
@@ -227,7 +227,6 @@ impl<P: Protocol> Default for Lanes<P> {
             ends: Vec::new(),
             limits: Limits::default(),
             stats: LinkStats::default(),
-            reliable: 0,
             reliable_bytes: 0,
             now: At::default(),
         }
@@ -254,7 +253,8 @@ impl<P: Protocol> Lanes<P> {
     fn dropped(&mut self, shed: Shed, count: fn(&mut LinkStats) -> &mut u64) {
         tally(count(&mut self.stats), shed.frames.get() as u64);
         tally(&mut self.stats.dropped_bytes, shed.bytes);
-        self.reliable = self.reliable.saturating_sub(shed.reliable.get());
+        let reliable = &mut self.stats.pending_reliable;
+        *reliable = reliable.saturating_sub(shed.reliable.get());
         self.reliable_bytes = self
             .reliable_bytes
             .saturating_sub(shed.reliable_bytes.get());
@@ -302,9 +302,11 @@ impl<P: Protocol> Lanes<P> {
             let lane = name(lane);
             return Err(LinkError::Ended { lane, by }.into());
         }
-        let (frames, bytes) = (self.reliable, self.reliable_bytes);
+        let (frames, bytes) = (self.stats.pending_reliable, self.reliable_bytes);
         let room = Bytes::of(bytes).fits(size, self.limits.reliable_bytes);
-        if reliable && (frames >= self.limits.reliable_frames || !room) {
+        let opens = held.is_none();
+        if (opens && !self.room()) || (reliable && (frames >= self.limits.reliable_frames || !room))
+        {
             let lane = name(lane);
             return Err(LinkError::Full {
                 lane,
@@ -313,7 +315,6 @@ impl<P: Protocol> Lanes<P> {
             }
             .into());
         }
-        let opens = held.is_none();
         Ok(Admit { lane, size, opens })
     }
 
@@ -363,7 +364,7 @@ impl<P: Protocol> Lanes<P> {
             });
         }
         if until.is_none() {
-            self.reliable = self.reliable.saturating_add(1);
+            self.stats.pending_reliable = self.stats.pending_reliable.saturating_add(1);
             self.reliable_bytes = self.reliable_bytes.saturating_add(size.get());
         }
         self.dropped(evicted, |stats| &mut stats.evicted);
@@ -453,9 +454,9 @@ impl<P: Protocol> Lanes<P> {
     /// The edge delivered a frame (`None`) or an event of `lane`. Whether
     /// the machine is stepped with it: only what a half's state allows is.
     pub(super) fn heard(&mut self, lane: P::Lane, event: Option<LaneEvent>) -> bool {
-        let now = self.now;
+        let (now, room) = (self.now, self.room());
         let Some(out) = self.held(lane) else {
-            let opens = event == Some(LaneEvent::Opened) && lane.dir() != Dir::Up;
+            let opens = room && event == Some(LaneEvent::Opened) && lane.dir() != Dir::Up;
             if opens {
                 self.rest.push(Held::new(lane, now));
             }
@@ -522,7 +523,7 @@ impl<P: Protocol> Lanes<P> {
                 }
             }
             None => {
-                self.reliable = self.reliable.saturating_sub(1);
+                self.stats.pending_reliable = self.stats.pending_reliable.saturating_sub(1);
                 self.reliable_bytes = self.reliable_bytes.saturating_sub(queued.size.get());
             }
         }
@@ -634,6 +635,11 @@ impl<P: Protocol> Lanes<P> {
     /// The lanes held, the frames queued on `lane`, and the expirable ones queued on all.
     pub(super) fn count(&self) -> usize {
         self.rest.len().saturating_add(1)
+    }
+
+    /// Whether one more lane may be held.
+    fn room(&self) -> bool {
+        self.count() < self.limits.lanes
     }
 
     pub(super) fn queued(&self, lane: P::Lane) -> usize {

@@ -44,7 +44,8 @@ impl Protocol for Wire {
 }
 
 /// The limits a seed runs under: the defaults, then caps a sequence
-/// reaches, by frames, by bytes, and with no room for an expirable frame.
+/// reaches, by frames, by bytes (both with room for three lanes), and
+/// with no room for an expirable frame.
 fn limits(seed: u64) -> Limits {
     let roomy = Limits {
         stuck: None,
@@ -57,6 +58,7 @@ fn limits(seed: u64) -> Limits {
         _ => (1, roomy.reliable_bytes, 3, 0),
     };
     Limits {
+        lanes: [roomy.lanes, 3][usize::from(seed % 4 < 3)],
         reliable_frames,
         reliable_bytes,
         expirable_frames,
@@ -198,6 +200,8 @@ struct Refused {
     /// `Full`, and of those the ones on a lane with no entry.
     full: u64,
     full_unopened: u64,
+    /// `Full` for a `send_until`, which only the lane limit refuses.
+    full_lanes: u64,
     evicted: u64,
 }
 
@@ -224,6 +228,8 @@ impl Refused {
                 let unopened = asked.calls.last() == Some(&Went::NotOpen);
                 self.full += u64::from(went == Some(Went::Full));
                 self.full_unopened += u64::from(went == Some(Went::Full) && unopened);
+                let until = matches!(op, Op::SendUntil(_));
+                self.full_lanes += u64::from(went == Some(Went::Full) && until);
             }
             _ => return,
         }
@@ -262,7 +268,8 @@ fn a_session_agrees_with_the_model_of_the_lane_table_on_generated_sequences() {
         refused.evicted += model.evicted;
     }
     println!("MEASURE kit lane_model {refused:?}");
-    let reached = [refused.full, refused.full_unopened, refused.evicted];
+    let lanes = refused.full_lanes;
+    let reached = [refused.full, refused.full_unopened, lanes, refused.evicted];
     assert!(reached.iter().all(|count| *count > 0), "{refused:?}");
 }
 
@@ -340,7 +347,8 @@ fn a_folded_link_refuses_every_end_the_table_hands_it_but_the_finish_of_its_main
         unsupported > 0 && whole > 0,
         "{unsupported} unsupported, {whole} whole"
     );
-    let reached = [refused.full, refused.full_unopened, refused.evicted];
+    let lanes = refused.full_lanes;
+    let reached = [refused.full, refused.full_unopened, lanes, refused.evicted];
     assert!(reached.iter().all(|count| *count > 0), "{refused:?}");
 }
 
@@ -409,7 +417,8 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     // A reset of a lane that holds both classes takes each out of its own total.
     assert!(lanes.send(L::Main, 1, far).is_ok());
     assert!(lanes.end(L::Main, End::Reset(RESET)).is_ok());
-    let held = (lanes.reliable, lanes.reliable_bytes, lanes.expirable());
+    let reliable = (lanes.stats.pending_reliable, lanes.reliable_bytes);
+    let held = (reliable.0, reliable.1, lanes.expirable());
     assert_eq!((lanes.stats.cleared, held), (2, (0, 0, 1)));
     // Two lanes that expire in one turn, after drops that already filled the byte total.
     assert!(lanes.send(L::Both(1), 0, far).is_ok());
@@ -504,5 +513,40 @@ fn a_stop_needs_an_open_receiving_half_and_a_call_on_a_half_the_lane_lacks_is_wr
     assert_eq!(real.calls.get(..4), Some(&before[..]));
     assert_eq!(real.calls.get(4..), Some(&wrong[..]));
     assert_eq!(real.link.script().ends.len(), 1);
+    assert!(real.failed.is_none());
+}
+
+#[test]
+fn the_lanes_held_at_once_are_capped_whoever_opens_them_and_a_lane_that_leaves_makes_room() {
+    let cap = Limits::default().lanes;
+    assert_eq!(cap, 64);
+    let mut real = Real::new(false, limits(0));
+    // Peer opens with no frame: past the cap the machine is stepped with nothing of the lane.
+    for id in 0..=u8::MAX {
+        real.apply(opened(L::Both(id)));
+    }
+    real.apply(Op::Frame(L::Both(u8::MAX)));
+    assert_eq!(
+        (real.seen.len(), real.session.stats().lanes),
+        (cap - 1, cap)
+    );
+    // A send that would open a lane is refused, an expirable one too; one on a held lane is not.
+    let held = [Op::Send(L::Main), Op::Send(L::Both(0))];
+    for op in [Op::Send(L::Up), Op::SendUntil(L::Up)]
+        .into_iter()
+        .chain(held)
+    {
+        real.apply(op);
+    }
+    assert_eq!(real.calls, [Went::Full, Went::Full, Went::Ok, Went::Ok]);
+    // A lane whose two halves are over leaves, and the next lane opens.
+    for op in [
+        Op::Reset(L::Both(0)),
+        Op::Stop(L::Both(0)),
+        Op::SendUntil(L::Up),
+    ] {
+        real.apply(op);
+    }
+    assert_eq!(real.calls.get(4..), Some(&[Went::Ok; 3][..]));
     assert!(real.failed.is_none());
 }

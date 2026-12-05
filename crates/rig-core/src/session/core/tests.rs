@@ -812,9 +812,9 @@ fn apply(s: &mut Sess, w: &mut World, known: &mut Known, op: Op) -> Result<(), S
     // queued, or a plain reply was asked for no status, or the link never
     // opened and nothing was owed.
     if closed == Some(true) {
-        let owed = s.tx.lanes.reliable > 0 || s.machine.status;
+        let owed = s.tx.lanes.stats.pending_reliable > 0 || s.machine.status;
         let orderly = match w.opened {
-            Some(Opens::Full) => w.settled && s.tx.lanes.reliable == 0,
+            Some(Opens::Full) => w.settled && s.tx.lanes.stats.pending_reliable == 0,
             Some(Opens::Plain) => !s.machine.status && !known.aborted,
             Some(Opens::Never | Opens::Fails) | None => !owed && !(known.aborted && known.accepted),
         };

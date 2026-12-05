@@ -117,6 +117,7 @@ struct Caps {
     reliable_bytes: usize,
     expirable_frames: usize,
     expirable_bytes: usize,
+    lanes: usize,
     size: usize,
 }
 
@@ -180,6 +181,7 @@ impl<L: Lane> Model<L> {
             reliable_bytes: limits.reliable_bytes,
             expirable_frames: limits.expirable_frames,
             expirable_bytes: limits.expirable_bytes,
+            lanes: limits.lanes,
             size,
         };
         Self {
@@ -275,6 +277,9 @@ impl<L: Lane> Model<L> {
             Some(Sending::None) => return Went::WrongWay,
         }
         let (caps, reliable) = (self.caps, self.queued(false));
+        if self.find(lane).is_none() && self.held.len() >= caps.lanes {
+            return Went::Full;
+        }
         let over = |frames: usize, most: usize, bytes: usize| {
             frames >= most || (caps.size > 0 && (frames + 1) * caps.size > bytes)
         };
@@ -351,8 +356,9 @@ impl<L: Lane> Model<L> {
     }
 
     fn heard(&mut self, lane: L, event: Option<LaneEvent>) {
+        let room = self.held.len() < self.caps.lanes;
         let stepped = match (self.held.iter_mut().find(|held| held.lane == lane), event) {
-            (None, Some(LaneEvent::Opened)) if lane.dir() != Dir::Up => {
+            (None, Some(LaneEvent::Opened)) if room && lane.dir() != Dir::Up => {
                 self.held.push(Held::new(lane));
                 true
             }

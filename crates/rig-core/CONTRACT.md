@@ -51,7 +51,9 @@ machine, every frame and lane event the edge delivers and every hand-over goes t
 decides what a lane may do. A lane with no entry is **not open**. `MAIN` always has an entry, open from the dial.
 
 - **An entry is made** by this side's first `send` or `send_until` on the lane that returns `Ok`, or by the
-  peer's `Opened` for it, and by nothing else. Whoever makes it, it starts with every half the lane's direction has, open.
+  peer's `Opened` for it, and by nothing else. Neither makes one while the session holds `Limits::lanes`
+  entries, `MAIN`'s among them: the call is `Err(Full)` and the `Opened` is dropped. Whoever makes it, it
+  starts with every half the lane's direction has, open.
 - **An entry leaves** at the moment neither half is live: SEND is live while `Open`, `Finishing` or `Stopped`,
   RECEIVE while open. `MAIN`'s entry never leaves.
 - **An id is never reused.** That rule is the machine's, and the peer's. The session keeps no record of an entry
@@ -63,7 +65,7 @@ start of the next poll after a `command`.
 
 | State | `send`, `send_until` | `finish` | `reset(c)` | The edge delivers `Stopped(c)` | Hand-over |
 |---|---|---|---|---|---|
-| not open (no entry) | `send` over the reliable limit: `Err(Full)`, and no entry is made. Otherwise makes the entry, → `Open`, queues the frame | `Err(NotOpen)` | `Err(NotOpen)` | dropped: the machine is not stepped | nothing |
+| not open (no entry) | at `Limits::lanes` entries, and `send` over the reliable limit: `Err(Full)`, and no entry is made. Otherwise makes the entry, → `Open`, queues the frame | `Err(NotOpen)` | `Err(NotOpen)` | dropped: the machine is not stepped | nothing |
 | `Open` | `send` over the reliable limit: `Err(Full)`. Otherwise queues the frame | → `Finishing` | drops the queue (`cleared`), hands `End::Reset(c)`, → `Over(Reset)` | drops the queue (`cleared`), → `Stopped`; the machine sees `Lane(l, Stopped(c))` | frames, in order, as the edge takes them |
 | `Finishing` | `Err(Ended { by: Finished })` | `Ok`, nothing changes | as `Open` | as `Open`; the finish not handed over yet is dropped with the queue | frames; when the queue is empty hands `End::Finish`, → `Over(Finished)` |
 | `Stopped` | `Err(Ended { by: PeerStopped })` | lets go: → `Over(PeerStopped)`, hands nothing | the same | dropped | nothing |
@@ -73,7 +75,7 @@ RECEIVE half (`Both` and `Down` lanes).
 
 | State | The edge delivers a frame | `Opened` | `Finished` or `Reset(c)` | `stop(c)` |
 |---|---|---|---|---|
-| not open (no entry) | dropped | makes the entry; the machine sees `Lane(l, Opened)` | dropped | `Err(NotOpen)` |
+| not open (no entry) | dropped | at `Limits::lanes` entries: dropped. Otherwise makes the entry; the machine sees `Lane(l, Opened)` | dropped | `Err(NotOpen)` |
 | open | the machine sees `Frame(l, _)` | dropped: the lane is held | the machine sees it; → over | hands `End::Stop(c)`, → over; from this call nothing of the half is stepped |
 | over (the entry is still held for SEND, or is `MAIN`'s) | dropped | dropped | dropped | `Err(NotOpen)` |
 
@@ -83,11 +85,22 @@ The direction check comes before both tables. `send`, `send_until`, `finish` and
 error on with `?`. That holds for every error of every call: each check that can refuse a call, the direction,
 the half's state and the limits, runs before anything is changed, so a `send` that is `Full` on a lane with
 no entry makes no entry, the lane is still not open, `LinkStats::lanes` is what it was, and a later `Opened`
-for it is stepped. `send_until` has no limit that refuses it: over its lane's expirable limit it drops the
+for it is stepped when there is room for the entry. No queue limit refuses `send_until` (the lane limit does, on a lane with no entry): over its lane's expirable limit it drops the
 oldest expirable frames, and a frame larger than the byte cap is dropped at once (`evicted`), and in both
 cases the call is `Ok` and has opened the lane, also when nothing was queued. "Dropped" for something the edge delivered means the machine is not stepped with it and no
 state changes. `clear` drops what is queued and expirable and returns the count, 0 in every state but `Open`
 and `Finishing`.
+
+`Limits::lanes` bounds the entries the session holds, counted as `LinkStats::lanes` counts them, so an entry
+with nothing queued is one and `MAIN` is one. It is 64 unless the owner says otherwise: no protocol of the
+design holds more than a few lanes at once, and a number is not measured until one does. At the cap a send
+that would open a lane is `Err(Full)`, as for the reliable limit, and `LinkStats::lanes` equal to
+`Limits::lanes` says which limit it was. A peer's `Opened` at the cap is dropped like any delivery for a lane
+that is not open, and so is everything that follows for that lane; an `Opened` is not delivered twice, so the
+lane does not open later when there is room. The cap bounds the session's table, not the edge's streams: the
+edge is not told of the drop, the session asks for no reset or stop of that stream, and an edge bounds the
+streams it accepts with its transport's own limit (QUIC's stream credit), set no higher than the session's.
+Room comes back when an entry leaves.
 
 What the tables answer, case by case:
 
