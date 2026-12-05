@@ -424,6 +424,50 @@ mod lanes {
         }
     }
 
+    /// Three polls that are each pending, and the count of the wakes they and anything later give.
+    fn asleep<M: Machine>(session: &mut Session<M>, now: &kit::Manual) -> Arc<Wakes> {
+        let wakes = Arc::new(Wakes(AtomicU64::new(0)));
+        let waker = std::task::Waker::from(wakes.clone());
+        let cx = &mut Context::from_waker(&waker);
+        for _ in 0..3 {
+            assert!(session.poll_turn(cx, now).is_pending());
+        }
+        wakes
+    }
+
+    #[test]
+    fn the_kits_link_wakes_a_session_for_a_script_that_was_taken_and_never_for_its_own_calls() {
+        let now = clock();
+        let count = |wakes: &Wakes| wakes.0.load(Ordering::Relaxed);
+        let (mut session, link) = session(None);
+        run(&mut session, &now);
+        // Nothing to do, a send that is blocked, a flush that does not return: the session sleeps.
+        let idle = asleep(&mut session, &now);
+        assert_eq!(count(&idle), 0);
+        link.script().blocked.push(L::B);
+        assert_eq!(count(&idle), 1);
+        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
+        let blocked = asleep(&mut session, &now);
+        assert_eq!(count(&blocked), 0);
+        link.script().flushes = false;
+        assert_eq!(count(&blocked), 1);
+        assert!(ask(&mut session, &now, Ask::Send(L::A, 2)).is_ok());
+        let unflushed = asleep(&mut session, &now);
+        assert_eq!((count(&unflushed), link.script().sent.len()), (0, 1));
+        assert_eq!(count(&unflushed), 1);
+
+        // The same on a folded link, whose sink and stream are this one memory.
+        let (mut session, link) = folded();
+        run(&mut session, &now);
+        let idle = asleep(&mut session, &now);
+        link.script().blocked.push(L::A);
+        assert!(session.command(now.now(), 2).is_ok());
+        let blocked = asleep(&mut session, &now);
+        assert_eq!((count(&idle), count(&blocked)), (1, 0));
+        link.script().blocked.clear();
+        assert_eq!(count(&blocked), 1);
+    }
+
     /// Queues one expirable frame for half a second on, then takes a second of the clock in its step.
     struct Slow(kit::Manual);
 

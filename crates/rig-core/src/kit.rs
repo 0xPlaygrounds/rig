@@ -145,14 +145,17 @@ where
 
     /// The script, to read and change. Taking it wakes a session that waits on the link.
     pub fn script(&self) -> MutexGuard<'_, Script<P>> {
-        let mut script = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut script = self.own();
         if let Some(waker) = script.waker.take() {
             waker.wake();
         }
         script
+    }
+
+    /// The script for the link's own calls, which wake nobody.
+    fn own(&self) -> MutexGuard<'_, Script<P>> {
+        let script = self.0.lock();
+        script.unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// This link with real lanes, in the mode `M`.
@@ -174,7 +177,7 @@ where
     }
 
     fn ready(&self, cx: &mut Context<'_>, lane: P::Lane) -> Poll<Result<(), ProviderError>> {
-        let mut script = self.script();
+        let mut script = self.own();
         script.sends()?;
         let mut pending = script.blocked.contains(&lane);
         if let Some(seed) = &mut script.shuffle {
@@ -204,7 +207,7 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Recv<P::Down, P::Lane>, ProviderError>> {
-        let mut script = self.script();
+        let mut script = self.own();
         script.overread |= script.ended;
         let next = script.inbound.pop_front().map(Ok);
         let cut = next.is_none() && std::mem::take(&mut script.cut);
@@ -225,19 +228,19 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
     }
 
     fn start_send(self: Pin<&mut Self>, lane: P::Lane, frame: P::Up) -> Result<(), ProviderError> {
-        self.script().sent.push((lane, frame));
+        self.own().sent.push((lane, frame));
         Ok(())
     }
 
     fn end(self: Pin<&mut Self>, lane: P::Lane, how: End) -> Result<(), ProviderError> {
-        let mut script = self.script();
+        let mut script = self.own();
         script.sends()?;
         script.ends.push((lane, how));
         Ok(())
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
-        let mut script = self.script();
+        let mut script = self.own();
         script.sends()?;
         match script.flushes {
             true => Poll::Ready(Ok(())),
@@ -253,7 +256,7 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
         cx: &mut Context<'_>,
         close: Option<&Close>,
     ) -> Poll<Result<(), ProviderError>> {
-        let mut script = self.script();
+        let mut script = self.own();
         script.sends()?;
         script.carries(close.is_some())?;
         match script.settles {
@@ -271,7 +274,7 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
 
 impl<P: Protocol> DatagramLink<P::Down, P::Up, P::Lane> for Memory<P> {
     fn datagram(self: Pin<&mut Self>, frame: P::Up) -> Result<Sent, ProviderError> {
-        let mut script = self.script();
+        let mut script = self.own();
         if script.room == 0 {
             return Ok(Sent::Dropped);
         }
@@ -286,12 +289,12 @@ impl<P: Protocol> futures::Sink<Outgoing<P::Up>> for Memory<P> {
     type Error = ProviderError;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
-        self.script().asked();
+        self.own().asked();
         self.ready(cx, P::Lane::MAIN)
     }
 
     fn start_send(self: Pin<&mut Self>, item: Outgoing<P::Up>) -> Result<(), ProviderError> {
-        let mut script = self.script();
+        let mut script = self.own();
         script.asked();
         match item {
             Outgoing::Frame(frame) => script.sent.push((P::Lane::MAIN, frame)),
@@ -305,12 +308,12 @@ impl<P: Protocol> futures::Sink<Outgoing<P::Up>> for Memory<P> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
-        self.script().asked();
+        self.own().asked();
         Link::poll_flush(self, cx)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
-        let mut script = self.script();
+        let mut script = self.own();
         script.shutting = true;
         script.sends()?;
         match script.settles {
