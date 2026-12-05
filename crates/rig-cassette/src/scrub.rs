@@ -445,7 +445,7 @@ fn compressed_media(media: &str) -> bool {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum JsonFailure {
+pub(crate) enum JsonFailure {
     DuplicateKey,
     Invalid,
 }
@@ -508,7 +508,7 @@ impl<'de> serde::de::Visitor<'de> for UniqueJson<'_> {
     }
 }
 
-fn decode_json(text: &str) -> Result<Value, JsonFailure> {
+pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
     use serde::de::DeserializeSeed;
     let mut duplicate = false;
     let mut deserializer = serde_json::Deserializer::from_str(text);

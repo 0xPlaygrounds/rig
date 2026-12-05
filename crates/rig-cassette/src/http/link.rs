@@ -1,0 +1,1072 @@
+//! Record and replay for two-way links. A link is recorded as the reply to
+//! the request that opened it: `then.link`, a format number and one tape of
+//! the connection's messages in both directions, in the order the session
+//! saw them. Replay hands the session a taped socket whose sends are
+//! compared with the tape and whose events come in tape order, in virtual
+//! time that only [`Links::drive`] moves.
+//!
+//! The engine names no provider. What may be recorded, which sends cause
+//! which events and what a send needs reach it as data, in [`LinkRules`].
+//!
+//! ```no_run
+//! # use rig_cassette::http::{ProviderCassette, link::LinkRules};
+//! # async fn cell(cassette: ProviderCassette, rules: LinkRules, live: impl rig_core::ws_client::WebSocketClientExt) {
+//! let links = cassette.links(rules, live);
+//! let (sockets, clock) = (links.sockets(), links.clock());
+//! links.drive(async move { /* open a session on `sockets`, timed by `clock` */ }).await;
+//! cassette.finish().await;
+//! # }
+//! ```
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use axum::http;
+use futures::{Sink, Stream, future::BoxFuture};
+use rig_core::http_client::{Error, NoBody, Request, Result};
+use rig_core::ws_client::{
+    CloseFrame, ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{
+    CassetteError, CassetteInteraction, CassetteResponse, DirectRecorder, IncomingRequest,
+    ReplayBody, ReplayMiss, ReplayState, recorded_request, recorded_response, request_line_matches,
+    unplayed_matching_index,
+};
+use crate::lock;
+use crate::scrub::{Scrubber, decode_json};
+
+mod player;
+use player::{Due, Player, Sent};
+
+/// The format this engine writes, and the only one it reads.
+const FORMAT: u32 = 1;
+
+/// The most bytes a fixture that holds a link may have.
+pub const MAX_LINK_FIXTURE: usize = 262_144;
+
+/// A link as the reply to the request that opened it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Link {
+    pub(crate) v: u32,
+    /// An accepted dial's messages, from the connection's opening.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tape: Vec<Entry>,
+    /// The dial was refused: the reply beside this is the refusal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) rejected: bool,
+}
+
+/// Which way a tape entry went.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dir {
+    /// From this side.
+    Up,
+    /// From the peer or the transport.
+    Down,
+}
+
+impl Dir {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+/// One event of a connection: its direction, its time in whole microseconds
+/// since [`Links::drive`] began, and exactly one of `open`, `text`, `close`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Entry {
+    pub(crate) dir: Dir,
+    pub(crate) us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) open: Option<Open>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) close: Option<Closed>,
+}
+
+/// The connection opened.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Open {}
+
+/// A close: `{}` with no status, or its code and reason.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Closed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
+impl Entry {
+    fn kind(&self) -> &'static str {
+        match (&self.open, &self.text, &self.close) {
+            (Some(_), None, None) => "open",
+            (None, Some(_), None) => "text",
+            (None, None, Some(_)) => "close",
+            _ => "invalid",
+        }
+    }
+}
+
+impl Link {
+    /// Why this link cannot be replayed or committed: an unknown format, an
+    /// entry with no payload key or two, a tape that does not begin with
+    /// the connection's `open` or holds another, a time that goes back, or
+    /// closes other than at most one `up` and exactly one `down`.
+    pub(crate) fn check(&self) -> std::result::Result<(), String> {
+        if self.v != FORMAT {
+            return Err(format!("link format {} is not {FORMAT}", self.v));
+        }
+        if self.rejected {
+            let empty = self.tape.is_empty();
+            return empty
+                .then_some(())
+                .ok_or_else(|| "a rejected link holds a tape".to_owned());
+        }
+        let (mut last, mut closes) = (0, [0_usize; 2]);
+        for (index, entry) in self.tape.iter().enumerate() {
+            let opens = entry.kind() == "open";
+            if entry.kind() == "invalid" {
+                return Err(format!(
+                    "entry {index} does not hold exactly one payload key"
+                ));
+            }
+            if opens != (index == 0) || (opens && entry.dir != Dir::Down) {
+                return Err(format!(
+                    "entry {index}: entry 0, and only it, is the `down` `open`"
+                ));
+            }
+            if entry.us < last {
+                return Err(format!("entry {index} goes back in time"));
+            }
+            if let Some(close) = &entry.close {
+                if close.code.is_some() != close.reason.is_some() {
+                    return Err(format!(
+                        "entry {index}: a close holds a code and a reason, or neither"
+                    ));
+                }
+                closes[usize::from(entry.dir == Dir::Down)] += 1;
+            }
+            last = entry.us;
+        }
+        match (self.tape.is_empty(), closes) {
+            (false, [0 | 1, 1]) => Ok(()),
+            _ => Err(
+                "a tape holds its `open`, at most one `up` close and exactly one `down` close"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Scrub every message and close reason again, as the session's last
+    /// scrub does once it knows every credential.
+    pub(crate) fn scrub(&mut self, scrubber: &mut Scrubber) {
+        for entry in &mut self.tape {
+            if let Some(text) = &mut entry.text {
+                *text = scrubbed(scrubber, text);
+            }
+            if let Some(reason) = entry.close.as_mut().and_then(|close| close.reason.as_mut()) {
+                *reason = scrubber.scrub_text(reason);
+            }
+        }
+    }
+}
+
+/// `text` as it is held: scrubbed field by field when it is JSON, as text otherwise.
+fn scrubbed(scrubber: &mut Scrubber, text: &str) -> String {
+    match decode_json(text) {
+        Ok(mut value) => {
+            scrubber.scrub_json_value(None, &mut value);
+            value.to_string()
+        }
+        Err(_) => scrubber.scrub_text(text),
+    }
+}
+
+/// One message as the rules see it, parsed once.
+pub enum Message<'a> {
+    /// A text message that is JSON.
+    Json(&'a Value),
+    /// A text message that is not.
+    Text(&'a str),
+    /// A close, with its code and reason when it has a status.
+    Close(Option<(u16, &'a str)>),
+}
+
+/// The type of a kept field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    /// A string.
+    String,
+    /// A number.
+    Number,
+    /// A boolean.
+    Bool,
+    /// Null.
+    Null,
+}
+
+/// What is kept of a message of one kind.
+#[derive(Clone, Copy, Debug)]
+pub enum Layout {
+    /// Every field, after the scrubber. For a close, its reason too.
+    Whole,
+    /// These fields only, each by its JSON pointer (an array index is `*`)
+    /// and type. A field outside the list refuses the message. A close
+    /// keeps its code and has its reason written as `''`.
+    Fields(&'static [(&'static str, Kind)]),
+}
+
+/// "The value at this JSON pointer is one of these strings."
+#[derive(Clone, Copy, Debug)]
+pub struct Like {
+    /// The JSON pointer.
+    pub pointer: &'static str,
+    /// The values.
+    pub values: &'static [&'static str],
+}
+
+impl Like {
+    fn is(&self, message: &Value) -> bool {
+        let value = message.pointer(self.pointer).and_then(Value::as_str);
+        value.is_some_and(|value| self.values.contains(&value))
+    }
+}
+
+/// A wire's rules for its links, written once in its test support. The
+/// first two are asked while recording, and name the rule that refuses; the
+/// last two are replay's.
+#[derive(Clone, Copy)]
+pub struct LinkRules {
+    /// Before a message goes to the live socket: an `Err` refuses the send,
+    /// and the message is not forwarded.
+    pub before_send: fn(&Message<'_>) -> std::result::Result<(), &'static str>,
+    /// For every message and close in both directions, before it is held:
+    /// the layout it is held by. A kind with no layout is refused.
+    pub classify: fn(Dir, &Message<'_>) -> std::result::Result<Layout, &'static str>,
+    /// The sends that cause what follows them: an event recorded after one
+    /// is delivered only once that send was made. A close always is one.
+    pub causes: &'static [Like],
+    /// Pairs of a send and an event: such a send needs the nearest earlier
+    /// such event to have been read, or it is [`CassetteError::LinkEarly`].
+    pub needs: &'static [(Like, Like)],
+}
+
+/// What the recorder holds of `frame`, or the rule that refuses it. A ping
+/// and a pong are not recorded. The order is parse, `before_send`,
+/// `classify`, scrub.
+fn capture(
+    rules: &LinkRules,
+    scrubber: &mut Scrubber,
+    dir: Dir,
+    frame: &Frame,
+) -> std::result::Result<Option<Entry>, &'static str> {
+    let entry = |text, close| Entry {
+        dir,
+        us: 0,
+        open: None,
+        text,
+        close,
+    };
+    let (text, json) = match frame {
+        Frame::Ping(_) | Frame::Pong(_) => return Ok(None),
+        Frame::Binary(_) => return Err("binary"),
+        Frame::Close(close) => {
+            let status = close
+                .as_ref()
+                .map(|close| (close.code, close.reason.as_str()));
+            let layout = (rules.classify)(dir, &Message::Close(status))?;
+            let held = close.as_ref().map(|close| match layout {
+                Layout::Whole => scrubber.scrub_text(&close.reason),
+                Layout::Fields(_) => String::new(),
+            });
+            let code = close.as_ref().map(|close| close.code);
+            return Ok(Some(entry(None, Some(Closed { code, reason: held }))));
+        }
+        Frame::Text(text) => match decode_json(text) {
+            Ok(json) => (text, Some(json)),
+            Err(crate::scrub::JsonFailure::DuplicateKey) => return Err("duplicate key"),
+            Err(crate::scrub::JsonFailure::Invalid) => (text, None),
+        },
+    };
+    let message = json.as_ref().map_or(Message::Text(text), Message::Json);
+    if dir == Dir::Up {
+        (rules.before_send)(&message)?;
+    }
+    match ((rules.classify)(dir, &message)?, &json) {
+        (Layout::Whole, _) => {}
+        (Layout::Fields(kept), Some(json)) => fields(json, &mut String::new(), kept)?,
+        (Layout::Fields(_), None) => return Err("layout"),
+    }
+    Ok(Some(entry(Some(scrubbed(scrubber, text)), None)))
+}
+
+/// Refuse a field of `value`, found at `at`, that `kept` does not list with its type.
+fn fields(
+    value: &Value,
+    at: &mut String,
+    kept: &[(&str, Kind)],
+) -> std::result::Result<(), &'static str> {
+    let mut under = |key: &str, value: &Value| {
+        let length = at.len();
+        at.push('/');
+        at.push_str(key);
+        let checked = fields(value, at, kept);
+        at.truncate(length);
+        checked
+    };
+    let kind = match value {
+        Value::Object(object) => {
+            return object.iter().try_for_each(|(key, value)| under(key, value));
+        }
+        Value::Array(array) => return array.iter().try_for_each(|value| under("*", value)),
+        Value::String(_) => Kind::String,
+        Value::Number(_) => Kind::Number,
+        Value::Bool(_) => Kind::Bool,
+        Value::Null => Kind::Null,
+    };
+    let listed = kept
+        .iter()
+        .any(|(pointer, listed)| *pointer == at.as_str() && *listed == kind);
+    listed.then_some(()).ok_or("layout")
+}
+
+type Live =
+    dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket>> + Send + Sync;
+
+/// The links of one cassette session: its sockets, its clock and its driver.
+#[derive(Clone)]
+pub struct Links(Arc<Shared>);
+
+struct Shared {
+    rules: LinkRules,
+    path: std::path::PathBuf,
+    mode: Mode,
+}
+
+enum Mode {
+    Record {
+        recorder: DirectRecorder,
+        live: Box<Live>,
+        /// The start of [`Links::drive`]: time zero.
+        zero: OnceLock<Instant>,
+    },
+    Replay {
+        state: Arc<tokio::sync::Mutex<ReplayState>>,
+        deck: Arc<Mutex<Deck>>,
+    },
+}
+
+impl super::ProviderCassette {
+    /// The session's links, under a wire's `rules`. `live` is the backend a
+    /// recording dials the provider with; replay never calls it.
+    pub fn links(&self, rules: LinkRules, live: impl WebSocketClientExt) -> Links {
+        let mode = match &self.server {
+            super::CassetteServer::Replay(server) => Mode::Replay {
+                state: server.state.clone(),
+                deck: server.links.clone(),
+            },
+            super::CassetteServer::Recording { recorder, .. } => Mode::Record {
+                recorder: recorder.clone(),
+                live: Box::new(move |request, options| {
+                    let live = live.clone();
+                    Box::pin(async move { live.connect(request, options).await })
+                }),
+                zero: OnceLock::new(),
+            },
+        };
+        let path = self.cassette_path.clone();
+        Links(Arc::new(Shared { rules, path, mode }))
+    }
+}
+
+impl Links {
+    /// The sockets of this session. Recording dials the real upstream
+    /// origin, whatever host the request names, and copies each message to
+    /// the tape through the rules. Replay returns taped sockets.
+    pub fn sockets(&self) -> LinkSockets {
+        LinkSockets(self.clone())
+    }
+
+    /// The clock of this session's links: wall time while recording,
+    /// virtual time on replay, both from the start of [`Self::drive`].
+    pub fn clock(&self) -> LinkClock {
+        LinkClock(self.clone())
+    }
+
+    /// Run `body`, which holds every session on these links and all their
+    /// waits, and makes no HTTP call. Its start is time zero. Recording
+    /// awaits it. Replay polls it, and whenever it is pending and nothing
+    /// woke it, makes the earliest thing happen: the next entry a tape may
+    /// deliver, or the earliest timer of the clock. Panics with
+    /// [`CassetteError::LinkStalled`] when nothing can.
+    pub async fn drive<F: Future>(&self, body: F) -> F::Output {
+        self.try_drive(body)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// [`Self::drive`] without panicking.
+    pub async fn try_drive<F: Future>(
+        &self,
+        body: F,
+    ) -> std::result::Result<F::Output, CassetteError> {
+        let deck = match &self.0.mode {
+            Mode::Record { zero, .. } => {
+                zero.get_or_init(Instant::now);
+                return Ok(body.await);
+            }
+            Mode::Replay { deck, .. } => deck,
+        };
+        let mut body = std::pin::pin!(body);
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(woken.clone());
+        loop {
+            lock(deck).driving = true;
+            let polled = body.as_mut().poll(&mut Context::from_waker(&waker));
+            lock(deck).driving = false;
+            if let Poll::Ready(output) = polled {
+                return Ok(output);
+            }
+            if !woken.0.swap(false, Ordering::SeqCst) {
+                lock(deck).happen(&self.0.path)?;
+            }
+        }
+    }
+}
+
+/// Whether the body woke itself during its poll.
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Replay's state for every link of a session: virtual time, the tapes, the
+/// timers, and the failures kept for `finish`.
+#[derive(Default)]
+pub(crate) struct Deck {
+    /// Virtual microseconds since the driver began.
+    now: u64,
+    /// Whether the driver is polling the body.
+    driving: bool,
+    players: Vec<(Player, Option<Waker>)>,
+    /// Each timer's id, time, whether it fired, and its waiter.
+    timers: Vec<(u64, u64, bool, Option<Waker>)>,
+    registered: u64,
+    faults: Vec<CassetteError>,
+}
+
+impl Deck {
+    /// Make the earliest happening happen, one at a time: a tape's next
+    /// entry before a timer at the same instant, and two timers in the
+    /// order they were registered.
+    fn happen(&mut self, path: &std::path::Path) -> std::result::Result<(), CassetteError> {
+        let now = self.now;
+        let due = |(slot, (player, _)): (usize, &(Player, Option<Waker>))| match player.due() {
+            Due::At(_, us) => Some((us.max(now), slot)),
+            Due::Blocked { .. } | Due::Done => None,
+        };
+        let entry = self.players.iter().enumerate().filter_map(due).min();
+        let timers = self.timers.iter_mut().filter(|timer| !timer.2);
+        let timer = timers.min_by_key(|timer| (timer.1.max(now), timer.0));
+        let timer_at = timer.as_ref().map(|timer| timer.1.max(now));
+        let entry = entry.filter(|(at, _)| timer_at.is_none_or(|timer| *at <= timer));
+        let waiter = if let Some((at, slot)) = entry {
+            self.now = at;
+            let (player, waiter) = self
+                .players
+                .get_mut(slot)
+                .ok_or_else(|| undriven(path, "a tape"))?;
+            player.release();
+            waiter.take()
+        } else if let Some(timer) = timer {
+            (self.now, timer.2) = (timer.1.max(now), true);
+            timer.3.take()
+        } else {
+            return Err(self.stalled(path));
+        };
+        waiter.into_iter().for_each(Waker::wake);
+        Ok(())
+    }
+
+    /// Nothing can run: which entry the tapes wait for, and why.
+    fn stalled(&self, path: &std::path::Path) -> CassetteError {
+        let blocked = self
+            .players
+            .iter()
+            .find_map(|(player, _)| match player.due() {
+                Due::Blocked { waits, by } => Some((player.place(waits), player.place(by))),
+                Due::At(..) | Due::Done => None,
+            });
+        let (waits, why) = match blocked {
+            Some((waits, by)) => (
+                Some(waits),
+                format!("the send recorded as entry {} was not made", by.entry),
+            ),
+            None => (
+                None,
+                "no entry is left to deliver and no timer is registered".to_owned(),
+            ),
+        };
+        CassetteError::LinkStalled {
+            path: path.to_path_buf(),
+            waits,
+            why,
+        }
+    }
+
+    /// Keep `fault` for `finish` and the drop guard, and fail the call with its text.
+    fn fault(&mut self, fault: CassetteError) -> Error {
+        let failed = Error::permanent(std::io::Error::other(fault.to_string()));
+        self.faults.push(fault);
+        failed
+    }
+
+    /// The first failure a link kept, or the entries no session played (R4).
+    pub(crate) fn finish(
+        &mut self,
+        path: &std::path::Path,
+    ) -> std::result::Result<(), CassetteError> {
+        if !self.faults.is_empty() {
+            return Err(self.faults.remove(0));
+        }
+        let unplayed: Vec<_> = self
+            .players
+            .iter()
+            .flat_map(|(player, _)| player.unplayed())
+            .collect();
+        match unplayed.is_empty() {
+            true => Ok(()),
+            false => Err(CassetteError::LinkUnplayed {
+                path: path.to_path_buf(),
+                unplayed,
+            }),
+        }
+    }
+}
+
+fn undriven(path: &std::path::Path, what: &'static str) -> CassetteError {
+    CassetteError::LinkUndriven {
+        path: path.to_path_buf(),
+        what,
+    }
+}
+
+/// The clock of a session's links, for `Session::turn`, `Session::close` and
+/// the time given to `Session::command`.
+#[derive(Clone)]
+pub struct LinkClock(Links);
+
+impl rig_core::session::Clock for LinkClock {
+    fn now(&self) -> Duration {
+        match &self.0.0.mode {
+            Mode::Record { zero, .. } => zero.get().map_or(Duration::ZERO, Instant::elapsed),
+            Mode::Replay { deck, .. } => Duration::from_micros(lock(deck).now),
+        }
+    }
+
+    fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + Send + 'static {
+        let timer: BoxFuture<'static, ()> = match &self.0.0.mode {
+            Mode::Record { .. } => Box::pin(tokio::time::sleep(at.saturating_sub(self.now()))),
+            Mode::Replay { deck, .. } => {
+                let at = u64::try_from(at.as_micros()).unwrap_or(u64::MAX);
+                let mut held = lock(deck);
+                held.registered += 1;
+                let id = held.registered;
+                held.timers.push((id, at, false, None));
+                Box::pin(Timer {
+                    links: self.0.clone(),
+                    deck: deck.clone(),
+                    id,
+                })
+            }
+        };
+        timer
+    }
+}
+
+/// A timer of replay's virtual clock, registered until it is dropped.
+struct Timer {
+    links: Links,
+    deck: Arc<Mutex<Deck>>,
+    id: u64,
+}
+
+impl Future for Timer {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut deck = lock(&self.deck);
+        if !deck.driving {
+            // A timer cannot fail: the fault is kept, and it completes at once.
+            let fault = undriven(&self.links.0.path, "a timer of the link clock");
+            deck.faults.push(fault);
+            return Poll::Ready(());
+        }
+        // Ready once the driver fired it: one happening at a time.
+        match deck.timers.iter_mut().find(|timer| timer.0 == self.id) {
+            Some(timer) if !timer.2 => {
+                timer.3 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            _ => Poll::Ready(()),
+        }
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        lock(&self.deck).timers.retain(|timer| timer.0 != self.id);
+    }
+}
+
+/// The sockets of a cassette session's links: a websocket backend.
+#[derive(Clone)]
+pub struct LinkSockets(Links);
+
+impl WebSocketClientExt for LinkSockets {
+    async fn connect(
+        &self,
+        request: Request<NoBody>,
+        options: ConnectOptions,
+    ) -> Result<WebSocket> {
+        let links = &self.0;
+        match &links.0.mode {
+            Mode::Record {
+                recorder,
+                live,
+                zero,
+            } => record(links, recorder, live, zero, request, options).await,
+            Mode::Replay { state, deck } => replay(links, state, deck, request).await,
+        }
+    }
+}
+
+/// Replay a dial: it matches only an interaction with `then.link`, by the
+/// request line, under the cell's ordered or unordered policy.
+async fn replay(
+    links: &Links,
+    state: &tokio::sync::Mutex<ReplayState>,
+    deck: &Arc<Mutex<Deck>>,
+    request: Request<NoBody>,
+) -> Result<WebSocket> {
+    let (parts, _) = request.into_parts();
+    let scrubber = Scrubber::for_request(&parts.uri.to_string(), &parts.headers);
+    let dial = IncomingRequest {
+        method: parts.method,
+        uri: parts.uri,
+        headers: parts.headers,
+        body: Default::default(),
+        context: Default::default(),
+    };
+    let (index, link, reply) = {
+        let mut state = state.lock().await;
+        let policy = state.policy;
+        let dialled = |_: usize, interaction: &super::ReplayInteraction| {
+            interaction.link.is_some() && request_line_matches(policy, &dial, &interaction.when)
+        };
+        let found = unplayed_matching_index(policy, &state.interactions, dialled, |_| 0);
+        let found = found.and_then(|index| Some((index, state.interactions.get_mut(index)?)));
+        let Some((index, interaction)) = found else {
+            let diagnostic = format!(
+                "a dial of {} {} matches no unplayed interaction that holds a link",
+                dial.method,
+                dial.uri.path()
+            );
+            state.misses.push(ReplayMiss {
+                diagnostic: diagnostic.clone(),
+            });
+            return Err(Error::permanent(std::io::Error::other(diagnostic)));
+        };
+        interaction.consumed = true;
+        let reply = &interaction.reply;
+        let body = match &reply.body {
+            ReplayBody::Whole(body) => String::from_utf8_lossy(body).into_owned(),
+            ReplayBody::Sse(_) => String::new(),
+        };
+        (
+            index,
+            interaction.link.clone(),
+            (reply.status, reply.headers.clone(), body),
+        )
+    };
+    let (status, headers, body) = reply;
+    let Some(Link {
+        tape,
+        rejected: false,
+        ..
+    }) = link
+    else {
+        return Err(Error::non_success_with_details(status, headers, body));
+    };
+    let slot = {
+        let mut deck = lock(deck);
+        let player = Player::new((links.0.path.clone(), index), tape, links.0.rules, scrubber);
+        deck.players.push((player, None));
+        deck.players.len() - 1
+    };
+    let taped = Taped {
+        links: links.clone(),
+        deck: deck.clone(),
+        slot,
+    };
+    // The socket is returned when the tape's `open` is due.
+    let mut opening = Taped { ..taped.clone() };
+    let opened = std::future::poll_fn(|cx| Pin::new(&mut opening).poll_next(cx)).await;
+    match opened {
+        Some(Ok(_)) | None => {}
+        Some(Err(error)) => return Err(error),
+    }
+    let (sink, stream) = (Box::pin(taped.clone()), Box::pin(taped));
+    Ok(WebSocket {
+        status,
+        headers,
+        sink,
+        stream,
+    })
+}
+
+/// Both halves of a taped socket.
+#[derive(Clone)]
+struct Taped {
+    links: Links,
+    deck: Arc<Mutex<Deck>>,
+    slot: usize,
+}
+
+impl Taped {
+    fn with<T>(&self, play: impl FnOnce(&mut Deck, usize) -> T) -> T {
+        play(&mut lock(&self.deck), self.slot)
+    }
+}
+
+/// R1 and R6. Always ready, and closing it matches nothing.
+impl Sink<Frame> for Taped {
+    type Error = Error;
+
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<()> {
+        let sent = match frame {
+            Frame::Text(text) => Sent::Text(text),
+            Frame::Close(close) => Sent::Close(Closed {
+                code: close.as_ref().map(|close| close.code),
+                reason: close.map(|close| close.reason),
+            }),
+            Frame::Binary(_) | Frame::Ping(_) | Frame::Pong(_) => {
+                Sent::Text("<a message that is not text>".to_owned())
+            }
+        };
+        self.with(|deck, slot| {
+            let played = match deck.players.get_mut(slot) {
+                Some((player, _)) => player.send(sent),
+                None => Err(undriven(&self.links.0.path, "a tape")),
+            };
+            played.map_err(|fault| deck.fault(fault))
+        })
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// R2 and R3: the entries the driver released, in tape order.
+impl Stream for Taped {
+    type Item = Result<Frame>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
+        let path = &self.links.0.path;
+        self.with(|deck, slot| {
+            if !deck.driving {
+                let fault = deck.fault(undriven(path, "a taped socket"));
+                return Poll::Ready(Some(Err(fault)));
+            }
+            let Some((player, waiter)) = deck.players.get_mut(slot) else {
+                return Poll::Ready(None);
+            };
+            let entry = match player.take() {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return Poll::Ready(None),
+                Err(()) => {
+                    *waiter = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            };
+            let frame = match (entry.text, entry.close) {
+                (Some(text), _) => Frame::Text(text),
+                (
+                    None,
+                    Some(Closed {
+                        code: Some(code),
+                        reason,
+                    }),
+                ) => {
+                    let reason = reason.unwrap_or_default();
+                    Frame::Close(Some(CloseFrame { code, reason }))
+                }
+                (None, Some(_)) => Frame::Close(None),
+                // The connection's `open`: the dial reads it.
+                (None, None) => Frame::Pong(Default::default()),
+            };
+            Poll::Ready(Some(Ok(frame)))
+        })
+    }
+}
+
+/// Record a dial. It takes its place among the session's exchanges when it
+/// starts, and its interaction is kept when the link ends.
+async fn record(
+    links: &Links,
+    recorder: &DirectRecorder,
+    live: &Live,
+    zero: &OnceLock<Instant>,
+    mut request: Request<NoBody>,
+    options: ConnectOptions,
+) -> Result<WebSocket> {
+    let invalid =
+        |error: &dyn std::fmt::Display| Error::permanent(std::io::Error::other(error.to_string()));
+    // The upstream origin, with the request's own path and query.
+    let mut uri = url::Url::parse(&recorder.ledger.origin).map_err(|error| invalid(&error))?;
+    let secure = uri.scheme() == "https" || uri.scheme() == "wss";
+    uri.set_scheme(if secure { "wss" } else { "ws" })
+        .map_err(|()| invalid(&"an upstream origin with no websocket form"))?;
+    uri.set_path(request.uri().path());
+    uri.set_query(request.uri().query());
+    *request.uri_mut() = uri.as_str().parse().map_err(|error| invalid(&error))?;
+    let number = recorder.next_number();
+    recorder.exchange_opened();
+    lock(&recorder.scrubber)
+        .learn_request(uri.as_str(), crate::scrub::header_pairs(request.headers()));
+    let headers = request.headers().iter();
+    let headers = headers.filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)));
+    let when = recorded_request("GET", uri.as_str(), headers, b"");
+    let reply = |status: http::StatusCode, headers: &http::HeaderMap, body: &str, link| {
+        let headers = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), String::from_utf8_lossy(value.as_bytes())));
+        let then = CassetteResponse {
+            link,
+            ..recorded_response(status.as_u16(), headers, body.as_bytes())
+        };
+        CassetteInteraction {
+            when: when.clone(),
+            then,
+        }
+    };
+    let socket = match live(request, options).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            match &error {
+                Error::InvalidStatusCodeWithDetails {
+                    status,
+                    body,
+                    headers,
+                } => {
+                    let rejected = Link {
+                        v: FORMAT,
+                        tape: Vec::new(),
+                        rejected: true,
+                    };
+                    recorder.keep(number, reply(*status, headers, body, Some(rejected)));
+                }
+                _ => recorder.refuse(format!("the dial of exchange {number} got no reply")),
+            }
+            recorder.exchange_closed();
+            return Err(error);
+        }
+    };
+    let taping = Arc::new(Taping {
+        recorder: recorder.clone(),
+        rules: links.0.rules,
+        zero: *zero.get_or_init(Instant::now),
+        number,
+        accepted: reply(socket.status, &socket.headers, "", None),
+        held: Mutex::default(),
+    });
+    let open = Entry {
+        dir: Dir::Down,
+        us: 0,
+        open: Some(Open {}),
+        text: None,
+        close: None,
+    };
+    taping.hold(Dir::Down, Ok(Some(open)));
+    let sink = Box::pin(Recording {
+        half: socket.sink,
+        taping: taping.clone(),
+    });
+    let stream = Box::pin(Recording {
+        half: socket.stream,
+        taping,
+    });
+    Ok(WebSocket {
+        status: socket.status,
+        headers: socket.headers,
+        sink,
+        stream,
+    })
+}
+
+/// One recorded link: its tape so far, and why it is refused.
+struct Taping {
+    recorder: DirectRecorder,
+    rules: LinkRules,
+    zero: Instant,
+    number: u64,
+    /// The dial and its reply, with no link yet.
+    accepted: CassetteInteraction,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    tape: Vec<Entry>,
+    /// Each entry reached, by number, direction and kind, and the rule that refused one.
+    structure: Vec<String>,
+    refused: bool,
+}
+
+impl Taping {
+    /// Stamp and hold what [`capture`] made of a frame, or note the rule that refused it.
+    fn hold(
+        &self,
+        dir: Dir,
+        captured: std::result::Result<Option<Entry>, &'static str>,
+    ) -> Option<&'static str> {
+        let mut held = lock(&self.held);
+        let number = held.structure.len();
+        match captured {
+            Ok(None) => None,
+            Ok(Some(entry)) => {
+                let us = u64::try_from(self.zero.elapsed().as_micros()).unwrap_or(u64::MAX);
+                held.structure
+                    .push(format!("entry {number} {} {}", dir.name(), entry.kind()));
+                held.tape.push(Entry { us, ..entry });
+                None
+            }
+            Err(rule) => {
+                held.structure.push(format!(
+                    "entry {number} {} refused by rule `{rule}`",
+                    dir.name()
+                ));
+                held.refused = true;
+                Some(rule)
+            }
+        }
+    }
+
+    /// Capture `frame` through the rules: the rule that refused it, if one did.
+    fn note(&self, dir: Dir, frame: &Frame) -> Option<&'static str> {
+        let captured = capture(&self.rules, &mut lock(&self.recorder.scrubber), dir, frame);
+        self.hold(dir, captured)
+    }
+}
+
+/// The link ended: both halves are gone. A tape that is whole becomes the
+/// interaction. A refused or incomplete one leaves its structure and no payload.
+impl Drop for Taping {
+    fn drop(&mut self) {
+        let Held {
+            tape,
+            mut structure,
+            refused,
+        } = std::mem::take(&mut *lock(&self.held));
+        let mut interaction = self.accepted.clone();
+        let link = Link {
+            v: FORMAT,
+            tape,
+            rejected: false,
+        };
+        match link.check() {
+            Ok(()) if !refused => interaction.then.link = Some(link),
+            checked => {
+                let why = checked
+                    .err()
+                    .unwrap_or_else(|| "a rule refused a message".to_owned());
+                self.recorder.refuse(format!(
+                    "the link of exchange {} was not recorded: {why}",
+                    self.number
+                ));
+                structure.push(format!("refused: {why}"));
+                interaction.then.body = Some(structure.join("\n"));
+            }
+        }
+        self.recorder.keep(self.number, interaction);
+        self.recorder.exchange_closed();
+    }
+}
+
+/// One half of a live socket, copied to the tape as the session uses it.
+struct Recording<H> {
+    half: H,
+    taping: Arc<Taping>,
+}
+
+impl Sink<Frame> for Recording<FrameSink> {
+    type Error = Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.half.as_mut().poll_ready(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, frame: Frame) -> Result<()> {
+        // A refused message is not forwarded.
+        if let Some(rule) = self.taping.note(Dir::Up, &frame) {
+            let refused = format!("the recorder's rule `{rule}` refused a message");
+            return Err(Error::permanent(std::io::Error::other(refused)));
+        }
+        self.half.as_mut().start_send(frame)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.half.as_mut().poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.half.as_mut().poll_close(cx)
+    }
+}
+
+impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame>> + Send>>> {
+    type Item = Result<Frame>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
+        let next = std::task::ready!(self.half.as_mut().poll_next(cx));
+        // What the peer sent is the session's to read: a refusal fails the recording, not the read.
+        match &next {
+            Some(Ok(frame)) => self.taping.note(Dir::Down, frame),
+            Some(Err(_)) => self.taping.hold(Dir::Down, Err("transport error")),
+            None => None,
+        };
+        Poll::Ready(next)
+    }
+}
+
+#[cfg(test)]
+mod tests;
