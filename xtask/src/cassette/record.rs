@@ -335,7 +335,8 @@ impl Session<'_> {
         };
         if passed && changed.iter().any(holds_link) {
             let replay = log.with_extension("replay.log");
-            passed = run_test(self.root, self.attempts, test, &replay, false).unwrap_or(false);
+            passed = run_test(self.root, self.attempts, test, &replay, false).unwrap_or(false)
+                && !ran_nothing(&std::fs::read_to_string(&replay).unwrap_or_default());
             if !passed {
                 note.push_str(&format!("; its replay failed, log {}", replay.display()));
             }
@@ -454,8 +455,8 @@ fn run_test(
         "-E",
         &format!("test(={test})"),
     ]);
-    let keys = std::env::vars().map(|(name, _)| name);
-    for key in keys.filter(|name| !record && name.ends_with("_API_KEY")) {
+    let keys = std::env::vars_os().map(|(name, _)| name);
+    for key in keys.filter(|name| !record && name.to_string_lossy().ends_with("_API_KEY")) {
         command.env_remove(key);
     }
     let status = command
