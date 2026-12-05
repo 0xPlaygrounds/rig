@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/rig-agent-v0.47.2...rig-agent-v0.48.0) - 2026-12-05
+
+### Fixed
+
+- *(effect, rig-agent, rig-ecs)* check custom effect kind at bind, dispatch, and ECS ([#3536](https://github.com/0xPlaygrounds/rig/pull/3536)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- *(effect)* [**breaking**] implement Family on request types and remove family markers ([#3555](https://github.com/0xPlaygrounds/rig/pull/3555)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] inline HandlerFuture and StreamEvents type aliases ([#3535](https://github.com/0xPlaygrounds/rig/pull/3535)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-agent)* decide a tool's cancellation from its report (drop ToolExit) ([#3526](https://github.com/0xPlaygrounds/rig/pull/3526)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] delete the unread Serve::Family, Served and family::Dynamic ([#3512](https://github.com/0xPlaygrounds/rig/pull/3512)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3512
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-agent-v0.47.0...rig-agent-v0.47.1) - 2026-11-25
 
 ### Other

@@ -57,6 +57,62 @@ your PR description.## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.
 
 * [mateobelanger](https://github.com/mateobelanger)
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/v0.47.2...v0.48.0) - 2026-12-05
+
+### Fixed
+
+- *(rig-basics, rig-tui)* a first start with no model names /login, and a refused command promises no model that is not connected ([#3575](https://github.com/0xPlaygrounds/rig/pull/3575)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-basics)* a --json run whose stdin ended at once still says why it cannot start ([#3571](https://github.com/0xPlaygrounds/rig/pull/3571)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http)* SSE recording mode is chosen per push, so later pushes keep the size limit ([#3543](https://github.com/0xPlaygrounds/rig/pull/3543)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-candle)* [**breaking**] refuse a concurrency limit above the semaphore maximum instead of panicking ([#3540](https://github.com/0xPlaygrounds/rig/pull/3540)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(effect, rig-agent, rig-ecs)* check custom effect kind at bind, dispatch, and ECS ([#3536](https://github.com/0xPlaygrounds/rig/pull/3536)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-traffic)* add AgentPlugin in tests so Persist runs flush on exit ([#3541](https://github.com/0xPlaygrounds/rig/pull/3541)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-tools)* [**breaking**] decide whether a capped read was cut from its bytes (drop fs::Prefix) ([#3521](https://github.com/0xPlaygrounds/rig/pull/3521)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-memory)* round token estimates up with an integer ceiling ([#3518](https://github.com/0xPlaygrounds/rig/pull/3518)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-linear)* format SessionPlan in rig-linear and clarify SessionCloseSystems ([#3494](https://github.com/0xPlaygrounds/rig/pull/3494)) (by [mateobelanger](https://github.com/mateobelanger))
+
+### Other
+
+- corrections to the agent guide and help-agents from an audit against the code ([#3576](https://github.com/0xPlaygrounds/rig/pull/3576)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3576
+- *(rig-harness)* plugin guide: a task table, commands and tools before stages, and what to do when a build fails ([#3574](https://github.com/0xPlaygrounds/rig/pull/3574)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-cli)* correct help-agents on stop, recalled messages and stopped-call usage ([#3568](https://github.com/0xPlaygrounds/rig/pull/3568)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(agent)* rewrite the agent guide as a getting-started page and nine topic pages ([#3567](https://github.com/0xPlaygrounds/rig/pull/3567)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(readme)* rewrite the root README, restore the rig-core downloads badge ([#3566](https://github.com/0xPlaygrounds/rig/pull/3566)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(xtask)* doctests build the test job's graph; store doctests run in services ([#3551](https://github.com/0xPlaygrounds/rig/pull/3551)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-live-fakes)* scripted fake live-voice servers for offline tests ([#3559](https://github.com/0xPlaygrounds/rig/pull/3559)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- Revert "ci: build dependencies at opt-level 1 so tests run faster ([#3544](https://github.com/0xPlaygrounds/rig/pull/3544))" ([#3558](https://github.com/0xPlaygrounds/rig/pull/3558)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3558
+- *(effect)* [**breaking**] implement Family on request types and remove family markers ([#3555](https://github.com/0xPlaygrounds/rig/pull/3555)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-cassette)* the corpus replay imports the producer's hooks and handlers instead of a copy ([#3547](https://github.com/0xPlaygrounds/rig/pull/3547)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] every dialect states its option policy (no name-based fallback) ([#3546](https://github.com/0xPlaygrounds/rig/pull/3546)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-cassette)* parse replay interactions once at load ([#3539](https://github.com/0xPlaygrounds/rig/pull/3539)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- build dependencies at opt-level 1 so tests run faster ([#3544](https://github.com/0xPlaygrounds/rig/pull/3544)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3544
+- *(rig-core)* [**breaking**] inline HandlerFuture and StreamEvents type aliases ([#3535](https://github.com/0xPlaygrounds/rig/pull/3535)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] inline ToolCallback into DynamicTool ([#3534](https://github.com/0xPlaygrounds/rig/pull/3534)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] fold ModelPage into ModelList ([#3532](https://github.com/0xPlaygrounds/rig/pull/3532)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-linear)* close the plan from the ending activity's outcome (drop plan::End) ([#3533](https://github.com/0xPlaygrounds/rig/pull/3533)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] collapse RowGap into RowDiff ([#3530](https://github.com/0xPlaygrounds/rig/pull/3530)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] make Layer private and delete StreamTap ([#3531](https://github.com/0xPlaygrounds/rig/pull/3531)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http)* [**breaking**] inline RecordedSseEvent into SseBatch ([#3529](https://github.com/0xPlaygrounds/rig/pull/3529)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* replace Stamp trait with stamping functions ([#3528](https://github.com/0xPlaygrounds/rig/pull/3528)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- give the Actions cache a budget ([#3522](https://github.com/0xPlaygrounds/rig/pull/3522)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3522
+- *(rig-linear)* fold Content and Activity into one enum ([#3527](https://github.com/0xPlaygrounds/rig/pull/3527)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-agent)* decide a tool's cancellation from its report (drop ToolExit) ([#3526](https://github.com/0xPlaygrounds/rig/pull/3526)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-bridge)* list a harness's models with one type ([#3524](https://github.com/0xPlaygrounds/rig/pull/3524)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-linear)* reuse OutcomeKind and SessionLink from rig-basics ([#3517](https://github.com/0xPlaygrounds/rig/pull/3517)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-memory)* [**breaking**] replace HeuristicTokenCounter with message_estimate and tool_estimate ([#3516](https://github.com/0xPlaygrounds/rig/pull/3516)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(examples)* [**breaking**] make the agent demos binaries of the agent package ([#3513](https://github.com/0xPlaygrounds/rig/pull/3513)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] delete the unread Serve::Family, Served and family::Dynamic ([#3512](https://github.com/0xPlaygrounds/rig/pull/3512)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3512
+- *(rig-core)* [**breaking**] read a handler key's parts from the key itself (drop KeyParts) ([#3511](https://github.com/0xPlaygrounds/rig/pull/3511)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* make ThinkTool infallible ([#3514](https://github.com/0xPlaygrounds/rig/pull/3514)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- wait for conditions, not timeouts, in the slowest timing tests ([#3504](https://github.com/0xPlaygrounds/rig/pull/3504)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3504
+- *(xtask)* run xtask's tests once, in tooling, and build the planner's test checkout once ([#3500](https://github.com/0xPlaygrounds/rig/pull/3500)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- one cache key per job whatever rustc the runner image ships, and stop caching unused builds ([#3502](https://github.com/0xPlaygrounds/rig/pull/3502)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3502
+- *(xtask)* select only what a root manifest or test-support change touches ([#3481](https://github.com/0xPlaygrounds/rig/pull/3481)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
+* [mateobelanger](https://github.com/mateobelanger)
 
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.47.0...v0.47.1) - 2026-11-25
 

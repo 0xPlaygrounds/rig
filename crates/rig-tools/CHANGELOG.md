@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/rig-tools-v0.47.2...rig-tools-v0.48.0) - 2026-12-05
+
+### Fixed
+
+- *(rig-tools)* [**breaking**] decide whether a capped read was cut from its bytes (drop fs::Prefix) ([#3521](https://github.com/0xPlaygrounds/rig/pull/3521)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- wait for conditions, not timeouts, in the slowest timing tests ([#3504](https://github.com/0xPlaygrounds/rig/pull/3504)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3504
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-tools-v0.47.0...rig-tools-v0.47.1) - 2026-11-24
 
 ### Other
