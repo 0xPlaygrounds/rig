@@ -147,7 +147,7 @@ enum Link<D> {
     Closed,
 }
 
-impl<M: Machine<Up = Infallible>> Session<M> {
+impl<M: Machine<Up = Infallible, Down: 'static>> Session<M> {
     /// The session of `machine` over the link `opening` opens. Nothing is sent until its first turn.
     pub fn new(machine: M, opening: Opening<M::Down>) -> Self {
         Self {
@@ -176,7 +176,7 @@ impl<M: Machine<Up = Infallible>> Session<M> {
             _ if self.over => return Poll::Ready(Ok(ControlFlow::Break(()))),
             _ if past.is_some() && past == self.late => Poll::Ready(Input::Tick),
             Link::Opening(opening) => Pin::new(opening).poll(cx).map(|opened| match opened {
-                Ok(Opened { frames, meta }) => {
+                Ok(Opened { frames, meta, .. }) => {
                     self.link = Link::Open(frames);
                     Input::Opened(meta)
                 }

@@ -24,7 +24,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::error::ProviderError;
+use crate::error::{LinkError, ProviderError};
+use crate::link::{
+    Boxed, DatagramLink, Folded, Lane, Link, LinkMode, Ordered, Outgoing, Protocol, Recv, Sole,
+};
 use crate::session::{Input, Machine, Session, Turn, Tx};
 use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
@@ -34,6 +37,7 @@ use crate::wire::{
     Call, Capabilities, Decoder, Descriptor, Flow, Mode, Operation, Out, Request, Response, State,
     Wire, WireEvent,
 };
+use std::marker::PhantomData;
 
 mod dyn_model;
 pub(crate) mod http_transport;
@@ -203,18 +207,72 @@ pub(crate) fn without_messages(
     }
 }
 
-/// Sends a wire's payloads and delivers its replies' frames.
+/// An edge: opens links for a protocol over one real transport. For a
+/// wire, that is sending its payloads and delivering its replies' frames.
 ///
 /// HTTP clients ([`HttpClientExt`](crate::http_client::HttpClientExt)) are
 /// transports for every wire that encodes [`Encoded`](crate::wire::Encoded)
 /// requests and reads [`WireFrame`](crate::wire::WireFrame)s. A local
 /// runtime, a proxy or a mock is a transport for the wires it serves.
-pub trait Transport<W: Wire>: Clone + WasmCompatSend + WasmCompatSync + 'static {
-    /// Open the reply to one payload. Nothing is sent until the opening is
+///
+/// An edge serves a protocol in the mode its links have. One whose links
+/// are a socket's serves an [`Ordered`] protocol:
+///
+/// ```
+/// # use futures::SinkExt;
+/// # use rig_core::driver::{Exchange, Opened, Opening, Transport};
+/// # use rig_core::link::{Ordered, Protocol, Sole};
+/// struct Chat;
+/// impl Protocol for Chat {
+///     type Dial = ();
+///     type Up = ();
+///     type Down = ();
+///     type Lane = Sole;
+///     type Mode = Ordered;
+/// }
+/// #[derive(Clone)]
+/// struct Socket;
+/// impl Transport<Chat> for Socket {
+///     fn send(&self, _dial: (), _exchange: Exchange) -> Opening<(), ()> {
+///         let up = futures::sink::drain().sink_map_err(|never| match never {});
+///         Opening::ready(Opened::duplex(up, futures::stream::pending()))
+///     }
+/// }
+/// ```
+///
+/// and cannot return a socket for a protocol that needs datagrams:
+///
+/// ```compile_fail,E0308
+/// # use futures::SinkExt;
+/// # use rig_core::driver::{Exchange, Opened, Opening, Transport};
+/// # use rig_core::link::{Datagrams, Protocol, Sole};
+/// struct Voice;
+/// impl Protocol for Voice {
+///     type Dial = ();
+///     type Up = ();
+///     type Down = ();
+///     type Lane = Sole;
+///     type Mode = Datagrams;
+/// }
+/// #[derive(Clone)]
+/// struct Socket;
+/// impl Transport<Voice> for Socket {
+///     fn send(&self, _dial: (), _exchange: Exchange) -> Opening<(), (), Sole, Datagrams> {
+///         let up = futures::sink::drain().sink_map_err(|never| match never {});
+///         Opening::ready(Opened::duplex(up, futures::stream::pending()))
+///     }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` opens no link for the protocol `{P}`",
+    note = "an edge serves a protocol in the mode its links have: compare `{P}`'s `Protocol::Mode` with the protocols `{Self}` implements `Transport` for"
+)]
+pub trait Transport<P: Protocol>: Clone + WasmCompatSend + WasmCompatSync + 'static {
+    /// Open the link for one dial. Nothing is sent until the opening is
     /// first polled. A payload the transport cannot send in the exchange's
     /// mode fails the opening; a failure after the reply opened is its last
     /// frame.
-    fn send(&self, payload: W::Payload, exchange: Exchange) -> Opening<W::Frame>;
+    fn send(&self, dial: P::Dial, exchange: Exchange) -> Opening<P::Down, P::Up, P::Lane, P::Mode>;
 }
 
 /// What the driver tells a transport about one send.
@@ -227,6 +285,15 @@ pub struct Exchange {
     pub(crate) extensions: http::Extensions,
 }
 
+impl Exchange {
+    /// The exchange of a dial that is not a model call: a socket, a stream
+    /// session.
+    pub fn duplex() -> Self {
+        let (mode, extensions) = (Mode::Streaming, http::Extensions::new());
+        Self { mode, extensions }
+    }
+}
+
 /// What a caller adds to one send besides the request: the HTTP request's
 /// extensions.
 #[derive(Default)]
@@ -234,45 +301,50 @@ pub(crate) struct Sending {
     pub(crate) extensions: http::Extensions,
 }
 
-/// One reply, opened when first polled.
-pub struct Opening<F> {
-    open: WasmBoxedFuture<'static, Result<Opened<F>, ProviderError>>,
+/// One link, opened when first polled. `F` is the frame it delivers, `U`
+/// the frame it takes, `L` its lanes and `M` its mode: a plain reply takes
+/// none on one, in order.
+pub struct Opening<F, U = Infallible, L: Lane = Sole, M: LinkMode = Ordered> {
+    open: WasmBoxedFuture<'static, Result<Opened<F, U, L, M>, ProviderError>>,
 }
 
-impl<F: WasmCompatSend + 'static> Opening<F> {
-    /// The reply `open` opens.
+impl<F: WasmCompatSend + 'static, U: WasmCompatSend + 'static, L: Lane, M: LinkMode>
+    Opening<F, U, L, M>
+{
+    /// The link `open` opens.
     pub fn new(
-        open: impl Future<Output = Result<Opened<F>, ProviderError>> + WasmCompatSend + 'static,
+        open: impl Future<Output = Result<Opened<F, U, L, M>, ProviderError>> + WasmCompatSend + 'static,
     ) -> Self {
         Self {
             open: Box::pin(open),
         }
     }
 
-    /// A reply that is already open.
-    pub fn ready(opened: Opened<F>) -> Self {
+    /// A link that is already open.
+    pub fn ready(opened: Opened<F, U, L, M>) -> Self {
         Self::new(std::future::ready(Ok(opened)))
     }
 
-    /// A reply that failed to open with `error`.
+    /// A link that failed to open with `error`.
     pub fn failed(error: ProviderError) -> Self {
         Self::new(std::future::ready(Err(error)))
     }
 }
 
-impl<F> Future for Opening<F> {
-    type Output = Result<Opened<F>, ProviderError>;
+impl<F, U, L: Lane, M: LinkMode> Future for Opening<F, U, L, M> {
+    type Output = Result<Opened<F, U, L, M>, ProviderError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.open.as_mut().poll(cx)
     }
 }
 
-/// One reply a transport opened: its frames, and the facts the transport
+/// One link a transport opened: its frames, and the facts the transport
 /// owns.
-pub struct Opened<F> {
-    pub(crate) frames: Frames<F>,
+pub struct Opened<F, U = Infallible, L: Lane = Sole, M: LinkMode = Ordered> {
+    pub(crate) frames: Frames<F, U, L>,
     pub(crate) meta: LinkMeta,
+    mode: PhantomData<fn() -> M>,
 }
 
 /// The facts a transport owns about a link it opened: what
@@ -291,21 +363,48 @@ pub struct LinkMeta {
     pub document: Option<serde_json::Value>,
 }
 
-/// A link's frames: one already in hand, held inline, or a stream.
-pub(crate) enum Frames<F> {
+/// A link: one frame already in hand, held inline, a stream of them, or the
+/// full shape.
+pub(crate) enum Frames<F, U = Infallible, L: Lane = Sole> {
     Once(Option<Result<F, ProviderError>>),
     Stream(WasmBoxedStream<'static, Result<F, ProviderError>>),
+    Link(Boxed<F, U, L>),
 }
 
-impl<F> Unpin for Frames<F> {}
+impl<F, U, L: Lane> Unpin for Frames<F, U, L> {}
 
-impl<F> futures::Stream for Frames<F> {
-    type Item = Result<F, ProviderError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.get_mut() {
+impl<F: 'static, U: 'static, L: Lane> Frames<F, U, L> {
+    /// The next thing the link has: a stream's frames are the main lane's,
+    /// and its end is the link's, with no close status.
+    pub(crate) fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Recv<F, L>, ProviderError>> {
+        let next = match self {
             Self::Once(frame) => Poll::Ready(frame.take()),
             Self::Stream(frames) => frames.as_mut().poll_next(cx),
+            Self::Link(link) => return link.link().poll_recv(cx),
+        };
+        next.map(|next| match next {
+            Some(frame) => frame.map(|frame| Recv::Frame(L::MAIN, frame)),
+            None => Ok(Recv::Closed(None)),
+        })
+    }
+}
+
+impl<F: 'static, U: 'static, L: Lane> futures::Stream for Frames<F, U, L> {
+    type Item = Result<F, ProviderError>;
+
+    /// The frames of every lane, as one stream that ends with the link.
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let frames = self.get_mut();
+        loop {
+            return Poll::Ready(match std::task::ready!(frames.poll_recv(cx)) {
+                Ok(Recv::Frame(_, frame) | Recv::Datagram(frame)) => Some(Ok(frame)),
+                Ok(Recv::Lane(..)) => continue,
+                Ok(Recv::Closed(_)) => None,
+                Err(error) => Some(Err(error)),
+            });
         }
     }
 }
@@ -315,19 +414,122 @@ impl<F: WasmCompatSend + 'static> Opened<F> {
     pub fn new(
         frames: impl futures::Stream<Item = Result<F, ProviderError>> + WasmCompatSend + 'static,
     ) -> Self {
-        let (frames, meta) = (Frames::Stream(Box::pin(frames)), LinkMeta::default());
-        Self { frames, meta }
+        Self::of(Frames::Stream(Box::pin(frames)))
     }
 
     /// A reply that is one `frame`, or the failure that came instead.
     pub fn once(frame: Result<F, ProviderError>) -> Self {
-        let (frames, meta) = (Frames::Once(Some(frame)), LinkMeta::default());
-        Self { frames, meta }
+        Self::of(Frames::Once(Some(frame)))
     }
 
     /// A reply that failed with `error` before any frame.
     pub fn failed(error: ProviderError) -> Self {
         Self::once(Err(error))
+    }
+
+    /// The same reply, its frames passed through `frames`: what a transport
+    /// that wraps another uses to watch or rewrite a reply in flight. Only a
+    /// plain reply has it.
+    ///
+    /// A reply made by [`Self::new`], [`Self::once`] or [`Self::failed`]
+    /// is mapped. One made by `link`, `duplex` or `datagram_link`, which
+    /// the type of a plain reply also admits, is refused: its link is
+    /// dropped, `frames` is not called, and the reply is the one failure
+    /// [`LinkError::Unsupported`].
+    ///
+    /// ```
+    /// # use rig_core::driver::Opened;
+    /// fn mapped(reply: Opened<u8>) -> Opened<u8> {
+    ///     reply.map_frames(|frames| frames)
+    /// }
+    /// ```
+    ///
+    /// A link whose protocol sends frames, names lanes or needs datagrams
+    /// is not a stream of frames, so it cannot be mapped into one and keep
+    /// its mode:
+    ///
+    /// ```compile_fail,E0599
+    /// # use rig_core::driver::Opened;
+    /// # use rig_core::link::{Datagrams, Sole};
+    /// fn mapped(link: Opened<u8, u8, Sole, Datagrams>) {
+    ///     let _ = link.map_frames(|frames| frames);
+    /// }
+    /// ```
+    pub fn map_frames<S>(
+        mut self,
+        frames: impl FnOnce(WasmBoxedStream<'static, Result<F, ProviderError>>) -> S,
+    ) -> Self
+    where
+        S: futures::Stream<Item = Result<F, ProviderError>> + WasmCompatSend + 'static,
+    {
+        let boxed = match self.frames {
+            Frames::Stream(frames) => frames,
+            Frames::Link(_) => {
+                let refused = LinkError::unsupported("map_frames on a link with lane calls");
+                self.frames = Frames::Once(Some(Err(refused.into())));
+                return self;
+            }
+            once => Box::pin(once),
+        };
+        self.frames = Frames::Stream(Box::pin(frames(boxed)));
+        self
+    }
+}
+
+impl<F: WasmCompatSend + 'static, U: WasmCompatSend + 'static, L: Lane> Opened<F, U, L> {
+    /// A folded link: one ordered reliable stream each way. Every lane this
+    /// side sends on is folded onto `up`, one frame at a time: the next is
+    /// offered only after the flush of the last returned and the sink is
+    /// ready, so every other frame is still the session's to expire, clear
+    /// or pass. `down` says which lane each frame belongs to (the main lane
+    /// unless the edge knows better) and yields the peer's close status. A
+    /// lane other than the main one that this side has not opened by
+    /// sending on it is announced in `down` with `Lane(lane, Opened)`
+    /// before its first frame, or the session drops its frames.
+    ///
+    /// Its ends: a finish of the main lane closes `up` at the next flush
+    /// and goes on reading `down`. Every other lane end the session hands
+    /// it, a reset of the main lane among them, is
+    /// [`LinkError::Unsupported`] and fails the session: a socket has no
+    /// reset to send, and a machine aborts by failing its step.
+    ///
+    /// Its close: the status, if one was given, is sent as
+    /// [`Outgoing::Close`], then `up` is closed, then `down` is read until
+    /// the peer's close or the stream's end. Frames read meanwhile are
+    /// discarded, and a read error is the close's error. What counts as the
+    /// stream's end after this side's close began (a peer that drops the
+    /// socket without answering, say) is the edge's to define in `down`.
+    ///
+    /// Control waits behind what the sink has already taken. A socket edge
+    /// that claims a bound on that wait flushes to the wire: no user-space
+    /// write buffer, no delay, and a bounded backlog of unsent bytes in the
+    /// kernel. It claims the bound only for a configuration it measured.
+    pub fn duplex(
+        up: impl futures::Sink<Outgoing<U>, Error = ProviderError> + WasmCompatSend + 'static,
+        down: impl futures::Stream<Item = Result<Recv<F, L>, ProviderError>> + WasmCompatSend + 'static,
+    ) -> Self {
+        Self::link(Folded::new(up, down))
+    }
+
+    /// A link with real lanes and no datagrams: each lane is the edge's
+    /// own stream, ready and ended on its own.
+    pub fn link(link: impl Link<F, U, L>) -> Self {
+        Self::of(Frames::Link(Boxed::Lanes(Box::pin(link))))
+    }
+}
+
+impl<F: WasmCompatSend + 'static, U: WasmCompatSend + 'static, L: Lane, M: LinkMode>
+    Opened<F, U, L, M>
+{
+    fn of(frames: Frames<F, U, L>) -> Self {
+        let (meta, mode) = (LinkMeta::default(), PhantomData);
+        Self { frames, meta, mode }
+    }
+
+    /// A link with real lanes and datagrams. It serves either mode, and is
+    /// the only way to make a link in the [`Datagrams`](crate::link::Datagrams) mode.
+    pub fn datagram_link(link: impl DatagramLink<F, U, L>) -> Self {
+        Self::of(Frames::Link(Boxed::Datagrams(Box::pin(link))))
     }
 
     /// The provider's transport request id, when the reply carried one. An
@@ -354,23 +556,6 @@ impl<F: WasmCompatSend + 'static> Opened<F> {
     /// with one is not fed to the wire's reassembler.
     pub fn with_document(mut self, document: serde_json::Value) -> Self {
         self.meta.document = Some(document);
-        self
-    }
-
-    /// The same reply, its frames passed through `frames`: what a transport
-    /// that wraps another uses to watch or rewrite a reply in flight.
-    pub fn map_frames<S>(
-        mut self,
-        frames: impl FnOnce(WasmBoxedStream<'static, Result<F, ProviderError>>) -> S,
-    ) -> Self
-    where
-        S: futures::Stream<Item = Result<F, ProviderError>> + WasmCompatSend + 'static,
-    {
-        let boxed = match self.frames {
-            Frames::Stream(frames) => frames,
-            once => Box::pin(once),
-        };
-        self.frames = Frames::Stream(Box::pin(frames(boxed)));
         self
     }
 }

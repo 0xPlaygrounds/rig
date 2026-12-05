@@ -56,6 +56,7 @@ pub mod image_generation;
 /// Not part of rig-core's stable public API.
 #[doc(hidden)]
 pub mod json_utils;
+pub mod link;
 pub mod loaders;
 pub mod markers;
 pub mod model;

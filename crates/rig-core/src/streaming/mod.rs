@@ -125,7 +125,7 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
 impl<Op, F, D, R, M> Reading<Op> for Session<Reply<Op, F, D, R, M>>
 where
     Op: Operation,
-    F: WasmCompatSend,
+    F: WasmCompatSend + 'static,
     D: Decoder<Op, F> + WasmCompatSend,
     R: Reassemble<D::Event>,
     M: FnOnce(bool) -> (Option<R>, Option<D>) + WasmCompatSend,
