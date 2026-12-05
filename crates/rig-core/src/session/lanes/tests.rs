@@ -416,7 +416,7 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     assert!(lanes.send(L::Both(2), 0, far).is_ok());
     assert!(
         lanes
-            .keep(std::time::Duration::from_secs(3600), false)
+            .keep(super::At::of(std::time::Duration::from_secs(3600)), false)
             .is_ok()
     );
     assert_eq!((lanes.stats.evicted, lanes.stats.expired), (2, 2));

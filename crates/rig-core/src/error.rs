@@ -494,8 +494,8 @@ impl fmt::Display for ProviderError {
                 idle.as_secs_f64()
             ),
             Self::UnsupportedOption(option) => write!(f, "RequestError: {option}"),
-            Self::Link(LinkError::Stuck { .. } | LinkError::CloseTimedOut(_)) => {
-                write!(f, "TimeoutError: {}", self.link_text())
+            Self::Link(error @ (LinkError::Stuck { .. } | LinkError::CloseTimedOut(_))) => {
+                write!(f, "TimeoutError: {error}")
             }
             Self::Link(error) => write!(f, "RequestError: {error}"),
         }
@@ -522,13 +522,6 @@ impl From<url::ParseError> for ProviderError {
 }
 
 impl ProviderError {
-    fn link_text(&self) -> String {
-        match self {
-            Self::Link(error) => error.to_string(),
-            _ => String::new(),
-        }
-    }
-
     /// A request that could not be built, for the given reason.
     pub fn request(reason: impl Into<BoxError>) -> Self {
         Self::Request(Arc::from(reason.into()))

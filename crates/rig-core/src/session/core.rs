@@ -494,7 +494,7 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
             Ok(within) => within,
             Err(spent) => return self.ended(Err(spent.into())),
         };
-        if let Err(stuck) = self.tx.lanes.keep(now.get(), self.tx.close.asked()) {
+        if let Err(stuck) = self.tx.lanes.keep(now, self.tx.close.asked()) {
             return self.ended(Err(stuck));
         }
         let hand = Hand { run, why, within };
@@ -531,9 +531,6 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     /// The edge is ready for `lane`: its head leaves the queue for the edge,
     /// unless it is past its time at this admission.
     fn admit(self, now: At, hand: Hand, lane: LaneOf<M>, next: Scan) -> Act<'a, M, E> {
-        if self.phase.kind() != Kind::Full {
-            return self.shut(now, hand, None);
-        }
         match self.tx.lanes.take(lane, now) {
             Taken::Frame(frame, receipt) => match self.full() {
                 Ok((link, _)) => Act::Send(link, lane, frame, Handing(hand, receipt)),

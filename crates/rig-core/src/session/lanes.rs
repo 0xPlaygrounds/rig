@@ -527,12 +527,11 @@ impl<P: Protocol> Lanes<P> {
             }
         }
         let expirable = queued.until.is_some();
-        let at = now;
         Taken::Frame(
             Owed::new(queued.frame),
             Receipt {
                 lane,
-                at,
+                at: now,
                 expirable,
             },
         )
@@ -592,8 +591,7 @@ impl<P: Protocol> Lanes<P> {
     /// Drop the expirable frames past their time, or all of them when the
     /// link is closing; otherwise fail if a lane that holds reliable frames
     /// had none of its frames taken for too long.
-    pub(super) fn keep(&mut self, now: Duration, closing: bool) -> Result<(), ProviderError> {
-        let now = At::of(now);
+    pub(super) fn keep(&mut self, now: At, closing: bool) -> Result<(), ProviderError> {
         self.now = now;
         let mut gone = Shed::default();
         for out in std::iter::once(&mut self.main).chain(&mut self.rest) {
