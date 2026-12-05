@@ -1248,8 +1248,10 @@ async fn a_send_the_live_socket_fails_refuses_the_recording() {
 
 /// A dial takes its place among the exchanges under way until it is refused,
 /// dropped, or its link ends.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_dropped_dial_is_refused_at_once_and_a_link_left_open_after_five_seconds() {
+    // The five seconds pass on tokio's paused clock.
+    tokio::time::pause();
     let refusals = |finished| match finished {
         Err(CassetteError::RecordingRefused { refusals, .. }) => refusals.join("\n"),
         finished => panic!("the recording was accepted: {finished:?}"),
