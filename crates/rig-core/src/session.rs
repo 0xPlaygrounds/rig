@@ -122,10 +122,10 @@ pub struct Limits {
     /// waits at this cap is not woken by taking one.
     pub events: usize,
     /// How long a lane that holds reliable frames may go without the edge
-    /// taking a frame from it, counted from when the lane first held such a
-    /// frame or last had one taken, whichever is later. Past it the session
-    /// fails with [`LinkError::Stuck`]. No other lane, no datagram and no
-    /// readiness refreshes it, and it runs while the link is still opening.
+    /// taking a frame from it, counted from when the lane came to hold such
+    /// a frame, having held none, or last had a frame taken, whichever is
+    /// later. Past it the session fails with [`LinkError::Stuck`]. No other lane,
+    /// no datagram and no readiness refreshes it, and it runs while the link is still opening.
     /// The same length bounds a close, from when the close is first driven,
     /// as [`LinkError::CloseTimedOut`]; during a close only that bound
     /// applies. `None`: neither bound; say so on purpose. It is checked

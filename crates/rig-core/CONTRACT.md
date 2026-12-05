@@ -367,8 +367,9 @@ could begin. The model is not part of the kit: its operations script the memory 
 One `poll_turn`, the same for every kind of call:
 
 1. Drop expirable frames past `until`. With `Limits::stuck` set, fail with `Stuck` if a lane that holds
-   reliable frames has had none of its frames taken for that long, counted from when the edge accepted
-   the last one. Both run while the link is still opening.
+   reliable frames has had none of its frames taken for that long, counted from when the lane came to hold
+   such a frame, having held none, or last had a frame taken, whichever is later. Both run while the link is
+   still opening.
 2. Hand over, up to `budget` lane frames in this poll: pick the first lane (MAIN, then first use) whose head
    frame is reliable and whose `poll_ready` is `Ready`; if there is none, the first lane whose head is expirable
    and ready. Read the clock again at that moment: an expirable head past `until` is dropped and counted, not

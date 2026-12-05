@@ -55,7 +55,7 @@ struct Held<L, U> {
     expirable_bytes: Bytes,
     send: Sending,
     hears: bool,
-    /// When the lane first held a reliable frame or last had a frame taken, whichever is later.
+    /// When the lane came to hold a reliable frame, having held none, or last had a frame taken, whichever is later.
     moved: At,
 }
 

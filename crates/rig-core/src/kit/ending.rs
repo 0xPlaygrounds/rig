@@ -249,7 +249,7 @@ enum Peer {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 struct Sends {
     queue: VecDeque<Option<Duration>>,
-    /// When it first held a reliable frame or last had a frame taken.
+    /// When it came to hold a reliable frame, having held none, or last had a frame taken.
     moved: Duration,
     blocked: bool,
 }
