@@ -1,0 +1,230 @@
+use std::ops::ControlFlow;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use futures::executor::block_on;
+
+use super::*;
+use crate::http_client::Error;
+use crate::kit::Manual;
+use crate::link::{Ordered, Protocol, Sole};
+use crate::session::{Input, Machine, Session, Turn, Tx};
+
+struct Text;
+
+impl Protocol for Text {
+    type Dial = ();
+    type Up = String;
+    type Down = String;
+    type Lane = Sole;
+    type Mode = Ordered;
+}
+
+/// Sends what it is told, closes when told, and reports what it read.
+struct Relay;
+
+enum Ask {
+    Say(&'static str),
+    Close(Option<Close>),
+}
+
+impl Machine for Relay {
+    type Link = Text;
+    type Command = Ask;
+    type Event = String;
+
+    fn step(
+        &mut self,
+        _now: Duration,
+        input: Input<Ask, Text>,
+        out: &mut Tx<Text, String>,
+    ) -> Turn {
+        match input {
+            Input::Command(Ask::Say(text)) => out.send(Sole, text.to_owned())?,
+            Input::Command(Ask::Close(status)) => out.close(status),
+            Input::Frame(Sole, text) => out.emit(text)?,
+            Input::Opened(meta) => out.emit(format!("{:?}", meta.status))?,
+            Input::Closed(status) => {
+                out.emit(format!("{status:?}"))?;
+                return Ok(ControlFlow::Break(()));
+            }
+            Input::Failed(error) => return Err(error),
+            Input::Datagram(_) | Input::Lane(..) | Input::Tick => {}
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+}
+
+type Sent = Arc<Mutex<Vec<Frame>>>;
+
+/// A socket that reads `frames`, then ends or stays open, and records what it is sent.
+fn socket(frames: Vec<Result<Frame, Error>>, ends: bool) -> (Session<Relay>, Sent) {
+    let sent = Sent::default();
+    let sink = futures::sink::unfold(sent.clone(), |sent, frame| async move {
+        sent.lock().expect("lock").push(frame);
+        Ok(sent)
+    });
+    let frames = stream::iter(frames);
+    let socket = WebSocket {
+        status: http::StatusCode::SWITCHING_PROTOCOLS,
+        headers: http::HeaderMap::new(),
+        sink: Box::pin(sink),
+        stream: match ends {
+            true => Box::pin(frames),
+            false => Box::pin(frames.chain(stream::pending())),
+        },
+    };
+    (Session::from_opened(Relay, opened(socket)), sent)
+}
+
+fn closes(sent: &Sent) -> Vec<Frame> {
+    let sent = sent.lock().expect("lock");
+    let closes = sent.iter().filter(|frame| matches!(frame, Frame::Close(_)));
+    closes.cloned().collect()
+}
+
+fn status(code: u16, reason: &str) -> CloseFrame {
+    let reason = reason.to_owned();
+    CloseFrame { code, reason }
+}
+
+/// The session's events after `turns` turns, and how the last turn went.
+fn turns(session: &mut Session<Relay>, turns: usize) -> (Vec<String>, Turn) {
+    let clock = Manual::default();
+    let mut last = Ok(ControlFlow::Continue(()));
+    for _ in 0..turns {
+        last = block_on(session.turn(&clock));
+    }
+    (std::iter::from_fn(|| session.event()).collect(), last)
+}
+
+#[test]
+fn any_sequence_of_closes_makes_at_most_one_close_frame_and_none_after_the_peers() {
+    let asks = [None, Some(Close::new(1000, "done"))];
+    for peer in [false, true] {
+        for first in &asks {
+            for second in &asks {
+                for third in &asks {
+                    let closes = Closes::default();
+                    closes.peer.store(peer, Relaxed);
+                    let made = [first, second, third].map(|ask| closes.local(ask.clone()));
+                    let frames = made
+                        .iter()
+                        .filter(|made| matches!(made, Ok(Some(_))))
+                        .count();
+                    let what = format!("peer {peer}: {first:?} {second:?} {third:?} gave {made:?}");
+                    assert_eq!(frames, usize::from(!peer), "{what}");
+                    assert!(
+                        matches!(made.first(), Some(Ok(_))) || first.is_some(),
+                        "{what}"
+                    );
+                    // A status is sent or refused, never dropped in silence.
+                    for (ask, made) in [first, second, third].iter().zip(&made).skip(1) {
+                        assert_eq!(ask.is_some(), made.is_err(), "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_status_a_close_frame_cannot_carry_is_refused() {
+    let long = "r".repeat(124);
+    for refused in [Close::new(65_536, ""), Close::new(1000, long)] {
+        let made = Closes::default().local(Some(refused.clone()));
+        let unsupported = LinkError::unsupported("a close status this websocket cannot carry");
+        assert_eq!(
+            made.err().map(|error| error.to_string()),
+            Some(ProviderError::from(unsupported).to_string()),
+            "{refused:?}"
+        );
+    }
+    let made = Closes::default().local(Some(Close::new(65_535, "r".repeat(123))));
+    assert!(matches!(made, Ok(Some(Frame::Close(Some(_))))));
+}
+
+#[test]
+fn text_reaches_the_machine_and_control_frames_do_not() {
+    let frames = vec![
+        Ok(Frame::Ping("p".into())),
+        Ok(Frame::Text("one".to_owned())),
+        Ok(Frame::Pong("p".into())),
+        Ok(Frame::Binary("two".into())),
+        Ok(Frame::Close(Some(status(1001, "away")))),
+    ];
+    let (mut session, sent) = socket(frames, false);
+    let (events, last) = turns(&mut session, 4);
+    let closed = format!("{:?}", Some(Close::new(1001, "away")));
+    assert_eq!(events, ["Some(101)", "one", "two", closed.as_str()]);
+    assert!(matches!(last, Ok(ControlFlow::Break(()))));
+    assert!(sent.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn a_close_with_no_status_sends_one_close_frame_after_the_frames() {
+    let (mut session, sent) = socket(vec![Ok(Frame::Close(None))], false);
+    assert!(session.command(Duration::ZERO, Ask::Say("last")).is_ok());
+    assert!(block_on(session.close(&Manual::default())).is_ok());
+    let sent = sent.lock().expect("lock").clone();
+    assert_eq!(sent, [Frame::Text("last".to_owned()), Frame::Close(None)]);
+}
+
+#[test]
+fn a_close_with_a_status_sends_that_one_close_frame() {
+    let (mut session, sent) = socket(vec![Ok(Frame::Close(None))], false);
+    let asked = Ask::Close(Some(Close::new(1000, "done")));
+    assert!(session.command(Duration::ZERO, asked).is_ok());
+    assert!(block_on(session.close(&Manual::default())).is_ok());
+    assert_eq!(closes(&sent), [Frame::Close(Some(status(1000, "done")))]);
+}
+
+#[test]
+fn a_close_after_the_peers_close_sends_no_close_frame_and_refuses_a_status() {
+    for asked in [None, Some(Close::new(1000, "done"))] {
+        let (mut session, sent) = socket(vec![Ok(Frame::Close(None))], false);
+        let (_, last) = turns(&mut session, 2);
+        assert!(matches!(last, Ok(ControlFlow::Break(()))));
+        let refused = asked.is_some();
+        if let Some(status) = asked {
+            session.tx.close(Some(status));
+        }
+        let closed = block_on(session.close(&Manual::default()));
+        assert_eq!(closed.is_err(), refused);
+        assert_eq!(closes(&sent), []);
+    }
+}
+
+#[test]
+fn a_stream_that_ends_with_no_close_is_truncated_before_this_sides_close_and_its_end_after() {
+    let (mut session, _) = socket(vec![Ok(Frame::Text("one".to_owned()))], true);
+    let (events, last) = turns(&mut session, 3);
+    assert_eq!(events, ["Some(101)", "one"]);
+    assert!(matches!(last, Err(ProviderError::Truncated)), "{last:?}");
+
+    let (session, sent) = socket(Vec::new(), true);
+    assert!(block_on(session.close(&Manual::default())).is_ok());
+    assert_eq!(closes(&sent), [Frame::Close(None)]);
+}
+
+#[test]
+fn a_read_error_and_a_binary_message_that_is_not_text_fail_the_link() {
+    let failures = [
+        Err(Error::transient(std::io::Error::other("reset"))),
+        Ok(Frame::Binary(vec![0xff].into())),
+    ];
+    for failure in failures {
+        let (mut session, sent) = socket(vec![failure], false);
+        let (_, last) = turns(&mut session, 2);
+        assert!(
+            matches!(
+                last,
+                Err(ProviderError::Http(_) | ProviderError::Response(_))
+            ),
+            "{last:?}"
+        );
+        // A failed link is dropped: no close frame follows.
+        assert!(block_on(session.close(&Manual::default())).is_err());
+        assert_eq!(closes(&sent), []);
+    }
+}
