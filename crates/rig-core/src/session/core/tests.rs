@@ -595,8 +595,8 @@ fn a_close_is_checked_against_its_bound_at_every_step_of_a_hand_over() {
     for bound in 1..6 {
         for slow in 0..8 {
             // The owner's close, a turn's hand-over before it reads, and the
-            // hand-over after the step that asked for the close.
-            for way in 0..3 {
+            // hand-over after the step that asked for the close and went on, or ended.
+            for way in 0..4 {
                 let (mut s, mut w) = open(Wire::Full(()), Some(bound), 64);
                 w.slow = slow;
                 let late = match way {
@@ -617,6 +617,7 @@ fn a_close_is_checked_against_its_bound_at_every_step_of_a_hand_over() {
                         s.machine.todo.push_back(Do {
                             reliable: 1,
                             close: Some(None),
+                            ends: way == 3,
                             ..Do::default()
                         });
                         timed_out(&turn(&mut s, &mut w))
