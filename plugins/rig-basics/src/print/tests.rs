@@ -739,6 +739,59 @@ fn a_refused_json_run_ends_refused_whatever_its_input() {
     assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
 }
 
+/// A long-lived `--json` run whose `--tools` names no tool ends refused,
+/// with its `exit` line, though its input had ended before the start
+/// checked the name.
+#[test]
+fn a_json_run_with_an_unknown_tool_ends_refused_though_its_input_ended() {
+    let invoked = Invocation {
+        flags: vec![
+            (JSON.to_owned(), None),
+            (
+                rig_harness::run::TOOLS.to_owned(),
+                Some("nosuch".to_owned()),
+            ),
+        ],
+        ..Invocation::default()
+    };
+    let lines = Lines::default();
+    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    app.insert_resource(JsonOut::new(lines.clone()))
+        .insert_resource(JsonIn(pipes::read_lines(std::io::empty(), REQUEST_LIMIT)))
+        .insert_resource(scripted_models([(MODEL, &silent())]))
+        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
+    app.finish();
+    app.cleanup();
+    run_until(&mut app, |_| false);
+    assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
+    let exits = lines.of("exit");
+    let error = exits.first().map(|exit| at(exit, "error").to_string());
+    assert!(
+        error.is_some_and(|error| error.contains("unknown tool `nosuch`")),
+        "{:?}",
+        lines.parsed()
+    );
+}
+
+/// A long-lived `--json` run whose input ended before its start was over
+/// still ends cleanly once it is.
+#[test]
+fn a_json_run_whose_input_ended_at_once_ends_cleanly() {
+    let invoked = Invocation {
+        flags: vec![(JSON.to_owned(), None)],
+        ..Invocation::default()
+    };
+    let (mut app, _) = noting(&MemoryStore::default(), invoked);
+    app.insert_resource(JsonOut::new(Lines::default()))
+        .insert_resource(JsonIn(pipes::read_lines(std::io::empty(), REQUEST_LIMIT)))
+        .insert_resource(scripted_models([(MODEL, &silent())]))
+        .add_plugins((SessionLogPlugin, ExitPlugin, PrintPlugin));
+    app.finish();
+    app.cleanup();
+    run_until(&mut app, |_| false);
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+}
+
 /// `rig -m <MODEL> -p hi` on `store`, killed two frames in, before any
 /// reply; its model, which got no request.
 fn killed_two_frames_in(store: &MemoryStore) -> MockCompletionModel {
