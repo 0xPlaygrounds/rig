@@ -26,7 +26,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use axum::http;
-use futures::{Sink, Stream, future::BoxFuture};
+use futures::future::{BoxFuture, Either};
+use futures::{Sink, Stream};
 use rig_core::http_client::{Error, NoBody, Request, Result};
 use rig_core::ws_client::{
     CloseFrame, ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt,
@@ -718,7 +719,7 @@ impl WebSocketClientExt for LinkSockets {
                 live,
                 zero,
             } => record(links, recorder, live, zero, request, options).await,
-            Mode::Replay { state, deck } => replay(links, state, deck, request).await,
+            Mode::Replay { state, deck } => replay(links, state, deck, request, options).await,
         }
     }
 }
@@ -730,6 +731,7 @@ async fn replay(
     state: &tokio::sync::Mutex<ReplayState>,
     deck: &Arc<Mutex<Deck>>,
     request: Request<NoBody>,
+    options: ConnectOptions,
 ) -> Result<WebSocket> {
     let (parts, _) = request.into_parts();
     let scrubber = Scrubber::for_request(&parts.uri.to_string(), &parts.headers);
@@ -791,9 +793,25 @@ async fn replay(
         deck: deck.clone(),
         slot,
     };
-    // The socket is returned when the tape's `open` is due.
+    // The socket is returned when the tape's `open` is due, if that is
+    // within the dial's timeout on the link clock.
     let mut opening = Taped { ..taped.clone() };
-    let opened = std::future::poll_fn(|cx| Pin::new(&mut opening).poll_next(cx)).await;
+    let opened = std::future::poll_fn(|cx| Pin::new(&mut opening).poll_next(cx));
+    let clock = links.clock();
+    let opened = match options.timeout {
+        None => opened.await,
+        Some(within) => {
+            use rig_core::session::Clock;
+            let late = std::pin::pin!(clock.wait_until(clock.now() + within));
+            match futures::future::select(std::pin::pin!(opened), late).await {
+                Either::Left((opened, _)) => opened,
+                Either::Right(_) => {
+                    let late = format!("timed out connecting the websocket after {within:?}");
+                    return Err(Error::transient(std::io::Error::other(late)));
+                }
+            }
+        }
+    };
     match opened {
         Some(Ok(_)) | None => {}
         Some(Err(error)) => return Err(error),

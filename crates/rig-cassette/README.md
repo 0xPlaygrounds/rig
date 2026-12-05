@@ -278,8 +278,9 @@ payload; other interactions of the attempt are kept as HTTP attempts are. A
 link still open leaves nothing.
 
 Replay returns taped sockets. A dial matches only an interaction with
-`then.link`, by the request line, and an HTTP request never matches one. On a
-tape:
+`then.link`, by the request line, and an HTTP request never matches one. A
+dial whose `open` is due after its connect timeout on the link clock fails as
+timed out, and leaves its tape unplayed. On a tape:
 
 - the k-th message the session sends is compared with the k-th `up` entry
   after scrubbing: JSON as canonical JSON, text that is not JSON as the same

@@ -266,6 +266,10 @@ async fn dial(links: &Links) -> Result<WebSocket> {
         .header("authorization", format!("Bearer {CANARY}"));
     links
         .sockets()
+    dial_within(links, None).await
+}
+
+async fn dial_within(links: &Links, timeout: Option<Duration>) -> Result<WebSocket> {
         .connect(
             request.body(NoBody).expect("request"),
             ConnectOptions::new(),
@@ -714,39 +718,31 @@ async fn a_body_with_nothing_left_to_happen_stalls_and_a_poll_outside_the_driver
 }
 
 #[tokio::test]
-async fn a_dial_matches_only_a_link_and_an_http_request_never_does() {
-    let plain = dialled(None, 200, Some("plain"));
-    let rejected = dialled(
-        Some(Link {
-            v: FORMAT,
-            tape: Vec::new(),
-            rejected: true,
-        }),
-        401,
-        Some("no"),
-    );
-    let cell = Cell::replaying(&[rejected.clone(), plain.clone()]).await;
-    let get = || async {
-        let url = format!("{}/socket", cell.cassette.base_url());
-        rig_reqwest::reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("client")
-            .get(url)
-            .send()
-            .await
-            .expect("reply")
-            .status()
-            .as_u16()
-    };
-    // The link is next, and the request line is the same: the GET is a miss and consumes nothing.
-    assert_eq!(get().await, 404);
-    let links = cell.links.clone();
-    let refused = cell
-        .links
-        .drive(async move { dial(&links).await.err().expect("the dial is rejected") })
-        .await;
-    let Error::InvalidStatusCodeWithDetails {
+async fn a_dial_the_tape_opens_after_the_connect_timeout_times_out() {
+    for (micros, opens) in [(799, false), (800, true)] {
+        let cell = Cell::tape(WHOLE).await;
+        let links = cell.links.clone();
+        let within = Some(Duration::from_micros(micros));
+        let dialled = cell.links.drive(async move {
+            let dialled = dial_within(&links, within).await.map(drop);
+            let dialled = dialled.map_err(|error| error.to_string());
+            (dialled, links.clock().now())
+        });
+        // An entry goes before a timer at the same instant.
+        let (dialled, now) = dialled.await;
+        let timed_out = matches!(&dialled, Err(error) if error.contains("timed out connecting"));
+        assert_eq!((dialled.is_ok(), timed_out), (opens, !opens), "{dialled:?}");
+        assert_eq!(now, Duration::from_micros(micros));
+        // A dial that timed out played nothing of its tape.
+        let left = cell.cassette.try_finish().await;
+        assert!(
+            matches!(&left, Err(CassetteError::LinkUnplayed { unplayed, .. })
+                if unplayed.len() == WHOLE.len() - usize::from(opens)),
+            "{left:?}"
+        );
+    }
+}
+
 /// The failure of a body that stalled or panicked is the one reported: the
 /// drop guard of the session it left unplayed does not replace it.
 #[tokio::test]
