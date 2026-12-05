@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Rig is a harness, a Rust library for writing AI agents, and a coding agent built on top of it.
+  Rig is a harness: a Rust library for writing AI agents, and a coding agent built on top of it.
 </p>
 
 <p align="center">
