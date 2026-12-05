@@ -75,6 +75,52 @@ to completion adapters unless the request supplies one explicitly; contexts
 must distinguish concurrent logical calls, and adapter facts are not effect-log
 entries.
 
+## Steering a running agent
+
+`AgentRunner::steering_handle` returns a cloneable, run-scoped handle: user
+content submitted through it from any task is committed to the run's history
+as a user message at the model call that answers it, after any running tool
+batch has settled, so steering reaches `messages` and survives a serialized
+run's resume. A run that would finish with a message waiting continues within
+its model-call budget: budget at least two calls when a run may be steered,
+since one that settles within its budget accepts the message but never
+delivers it, reporting `DroppedAtBudget` to the sender. A message steered
+after a complete answer reopens the run: it answers again, the new answer
+becomes the response's output while the earlier one stays in `messages`, and
+a failure on that continuation fails the run even though an answer existed;
+the reopened attempt validates its output within a fresh output-retry
+budget, still bounded by the model-call budget. Every steered message
+has exactly one receipt, taken through the same handle's `take_receipts`:
+delivered at its answering call, or dropped when the run settles at its
+budget, fails, is cancelled, or is abandoned; `steer` returning `Ok` means
+the run took the message, not that it was answered. `steer` returns the
+message's `SteerTicket`, which `retract` takes a still-queued message back
+by. Once a run settles, fails, is cancelled, or is dropped, its queue
+closes and later input returns `SteeringError::RunClosed`, so steering never
+leaks into another run or a public clone of the runner. A host driving
+`AgentRun` itself queues with `AgentRun::steer`, which refuses a failed run,
+and keeps undelivered steering readable through `pending_steering` and the
+serialized run, including what a run settling at its budget holds.
+
+Rig steers in two places, and this crate and the coding agent's kernel
+(`rig-ecs`) answer the gesture differently by design. The kernel's
+`rig_ecs::inbox::DeliveryMode` interrupts the running batch: `Steer` lets the
+calls already running finish and answers the reply's unstarted calls with
+`ToolResult::skipped`, `Queue` holds input until the turn would end, and
+`Inform` never makes a call. A classic run does not cut a batch short: its
+driver answers every call of the issued `CallTools` step, so a steer waits for
+the batch to settle and the next model call the run issues delivers it. The
+kernel budgets no model calls, so a steer there carries its turn on; a classic
+run is bounded by `max_turns`, and a steer under a spent budget reports
+`DroppedAtBudget`. The kernel accepts any author's message, keeps what its turn
+did not send in the agent's inbox for the next turn, and reports through
+`Unsent`, `Recalled` and `DeliveredIn`; a classic run accepts user content
+only, serializes undelivered steering with the run, and receipts each message
+once through `take_receipts`. Neither policy is a subset of the other: the
+[kernel's](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md) is
+what a `rig` user sees, this crate's is what a run driven by this crate's
+futures can promise.
+
 ## The run protocol
 
 `rig_agent::run::AgentRun` is a steppable, serializable state machine: it owns

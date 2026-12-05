@@ -119,7 +119,8 @@ pub mod prelude {
     pub use crate::tool::{Tool, ToolContext};
     #[cfg(feature = "agent")]
     pub use rig_agent::prelude::{
-        Agent, AgentBuilder, MultiTurnStreamItem, PromptError, RunEvents, StreamingResult,
+        Agent, AgentBuilder, MultiTurnStreamItem, PromptError, RetractOutcome, RunEvents,
+        SteerOutcome, SteerReceipt, SteerTicket, SteeringError, SteeringHandle, StreamingResult,
         StructuredOutputError, ToolSet,
     };
     pub use rig_core::prelude::*;

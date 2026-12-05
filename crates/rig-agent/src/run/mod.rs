@@ -2,7 +2,10 @@
 //!
 //! Drivers act on [`AgentRunStep`] and supply responses or tool results before
 //! advancing. A run owns no models, tools, or hooks; drivers
-//! provide those services and lifecycle policy.
+//! provide those services and lifecycle policy. A done run that takes
+//! steering reopens within its model-call budget when driven again, so
+//! [`AgentRunStep::Done`] is final only while nothing waits in
+//! [`AgentRun::pending_steering`].
 //!
 //! ```
 //! use rig_agent::run::{AgentRun, AgentRunStep};
@@ -95,7 +98,10 @@ pub enum AgentRunStep {
         /// The current assistant turn's unanswered tool calls, in emission order.
         calls: Vec<PendingToolCall>,
     },
-    /// The run is complete.
+    /// The run is complete. Not necessarily final: a done run that takes
+    /// steering reopens within its model-call budget when driven again, so a
+    /// driver that stops here should read
+    /// [`pending_steering`](AgentRun::pending_steering) first.
     Done(PromptResponse),
 }
 
@@ -259,13 +265,16 @@ enum RunState {
     /// [`AgentRun::resolve_invalid_tool_call`].
     ResolvingToolCalls(ResolvingState),
     /// The turn was accepted; ready to emit [`AgentRunStep::CallTools`] or
-    /// [`AgentRunStep::Done`].
+    /// [`AgentRunStep::Done`], or [`AgentRunStep::CallModel`] again when
+    /// queued steering reopens the run within its budget.
     AwaitingAdvance(TurnState),
     /// Waiting for results for these tool calls. Carrying the calls and the
     /// answers so far keeps a serialized run self-contained: a resumed
     /// process re-obtains the unanswered calls from [`AgentRun::next_step`].
     ExecutingTools(ToolBatch, TurnPolicy),
-    /// Terminal: the run completed successfully.
+    /// Terminal unless steering was queued within the model-call budget,
+    /// in which case `next_step` reopens the run and it continues to the
+    /// model call that answers the steering.
     Done(PromptResponse),
     /// Terminal: the run returned an error.
     Failed,
@@ -310,6 +319,11 @@ pub struct AgentRun {
     /// Append-only: see [`project`].
     #[serde(rename = "new_messages")]
     history: committed::CommittedLog,
+    /// Steering messages waiting for the model call that answers them, in
+    /// the order they were sent. Delivered as committed user messages only
+    /// where the run issues that call, so they reach `messages` and a
+    /// serialized run; a resumed run still delivers them.
+    steering: Vec<Message>,
     current_turn: usize,
     usage: Usage,
     completion_calls: Vec<CompletionCall>,
@@ -337,7 +351,7 @@ pub struct AgentRun {
 }
 
 /// The [`AgentRun`] envelope format this crate writes and reads.
-pub const RUN_FORMAT: u32 = 7;
+pub const RUN_FORMAT: u32 = 8;
 
 /// Deserialize the envelope's `format`, refusing any other than
 /// [`RUN_FORMAT`] by name so a run persisted by another rig is never loaded
@@ -364,6 +378,41 @@ pub struct TurnTools {
     pub definitions: Vec<Arc<ToolDefinition>>,
 }
 
+/// Whether `content` is a part of a user message a run may commit as
+/// steering: text, an image, audio, a video or a document.
+///
+/// This is [`pairing`](rig_core::conversation::pairing)'s rule cut down to
+/// one part: a tool result answers no call of the run, so results alone are an
+/// [`OrphanToolResult`](rig_core::conversation::pairing::PairingError::OrphanToolResult)
+/// and no canonical-history resume
+/// ([`validate`](rig_core::conversation::pairing::validate)) accepts that
+/// transcript. The whole-history half of the rule is the state machine's:
+/// a run commits steering only at a request it is about to issue, with every
+/// call of its batch answered.
+///
+/// The match is exhaustive, so a new [`UserContent`] kind is a compile
+/// error with a decision to take, never a silent yes.
+pub(crate) fn is_steerable_content(content: &UserContent) -> bool {
+    match content {
+        UserContent::Text(_)
+        | UserContent::Image(_)
+        | UserContent::Audio(_)
+        | UserContent::Video(_)
+        | UserContent::Document(_) => true,
+        UserContent::ToolResult(_) => false,
+    }
+}
+
+/// Whether `message` may be committed as steering: a user message whose
+/// every part is [steerable](is_steerable_content). An assistant or system
+/// message is never steerable, whatever its parts.
+pub(crate) fn is_steerable_message(message: &Message) -> bool {
+    match message {
+        Message::User { content } => content.iter().all(is_steerable_content),
+        Message::System { .. } | Message::Assistant(_) => false,
+    }
+}
+
 impl AgentRun {
     /// Create a run for one prompt with no input history, a one-model-call
     /// budget, and no invalid tool-call retries.
@@ -380,6 +429,7 @@ impl AgentRun {
             output_retries: 0,
             chat_history: None,
             history: committed::CommittedLog::new(prompt.into()),
+            steering: Vec::new(),
             current_turn: 0,
             usage: Usage::default(),
             completion_calls: Vec::new(),
@@ -421,6 +471,101 @@ impl AgentRun {
             return Ok(());
         }
         Err(self.cancel_error("the initial prompt can only be rewritten before the run starts"))
+    }
+
+    /// Queue `content`, a steerable part of a user message (text, an
+    /// image, audio, a video or a document), for the model call that
+    /// answers it.
+    ///
+    /// The message is committed to the run's history at the next model call,
+    /// after any running tool batch has settled, so it survives
+    /// serialization, reaches `messages`, and a failed run's error history
+    /// names what was asked. The run's first model call is still its own
+    /// prompt: steering queued before it waits until it has returned, unless
+    /// no call can come, in which case the error the budget raises carries
+    /// the steering anyway. A run that has settled reopens when driven
+    /// again, within its model-call budget; at the limit it stays settled
+    /// with the message queued. A failed run refuses steering. A steer
+    /// that reopens a settled answer makes the run answer again: the new
+    /// answer becomes the response's output while the earlier one stays in
+    /// `messages`, and the reopened attempt retries output validation
+    /// within a fresh output-retry budget.
+    ///
+    /// This is the host path: a host driving the run itself reads what
+    /// waits through [`pending_steering`](Self::pending_steering). A
+    /// runner-driven run steers through
+    /// [`steering_handle`](crate::agent::AgentRunner::steering_handle)
+    /// instead, whose queue receipts every message's fate (see
+    /// [`SteerOutcome`](crate::agent::SteerOutcome)) and hands a still-
+    /// queued message back by its
+    /// [`SteerTicket`](crate::agent::SteerTicket).
+    ///
+    /// Only user content steers: an assistant or system message does not
+    /// compile, and a tool result, a user part that answers no call of the
+    /// run, is refused at runtime with
+    /// [`PromptError::Cancelled`], since committing it
+    /// would leave a history no provider accepts and no resume validates.
+    ///
+    /// ```compile_fail
+    /// use rig_agent::AgentRun;
+    ///
+    /// let mut run = AgentRun::new("start");
+    /// // An assistant message is not a steering message.
+    /// run.steer(rig_agent::completion::Message::assistant("spoken for the model"));
+    /// ```
+    pub fn steer(&mut self, content: impl Into<UserContent>) -> Result<(), PromptError> {
+        self.steer_messages(vec![Message::from(content.into())])
+    }
+
+    /// The steering messages queued and not yet delivered, in send order.
+    ///
+    /// A failed run keeps its inbox here even once the queue that filled
+    /// it receipted the messages dropped: a runner-driven failure
+    /// discards the run with its error, and a resumed failed run refuses
+    /// its inbox at the drain, so what stays is never delivered.
+    pub fn pending_steering(&self) -> &[Message] {
+        &self.steering
+    }
+
+    /// [`steer`](Self::steer) for what a driver drained, already built as
+    /// user messages, refusing the same failed-run state. Steering
+    /// nothing is a no-op, never a refusal, so a failed run resumed
+    /// without steering still fails for its own reason. Every message must
+    /// be [steerable](is_steerable_message): a tool result, or a message
+    /// that is not a user message, is refused, since committing it would
+    /// poison the run's history, and the whole batch is refused, not the
+    /// offending message alone: nothing is queued, and the caller that
+    /// drained an inbox decides what to do with its good messages itself.
+    pub(crate) fn steer_messages(&mut self, messages: Vec<Message>) -> Result<(), PromptError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.state, RunState::Failed) {
+            return Err(self.protocol_violation("steer called on a run that has failed"));
+        }
+        if messages
+            .iter()
+            .any(|message| !is_steerable_message(message))
+        {
+            return Err(self.protocol_violation(
+                "steering must be a user message of text, image, audio, video or document \
+                 parts, not a tool result, which answers no call of the run",
+            ));
+        }
+        self.steering.extend(messages);
+        Ok(())
+    }
+
+    /// Commit queued steering as user messages, where the run issues the
+    /// model call that answers them. A run that has issued no call is still
+    /// its prompt's own; when its budget is spent anyway, it commits, so
+    /// the error that follows names what was asked.
+    fn deliver_steering(&mut self) {
+        if self.current_turn == 0 && self.max_turns > 0 {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.steering);
+        self.history.commit(waiting);
     }
 
     /// Append one host record without interpreting or validating its contents.
@@ -741,7 +886,11 @@ impl AgentRun {
         Some(batch.interrupt())
     }
 
-    /// Whether the run reached [`AgentRunStep::Done`].
+    /// Whether the run reached [`AgentRunStep::Done`]. Not final: a done
+    /// run that is steered reopens within its budget when driven again, so
+    /// a driver that breaks on this can strand
+    /// [`pending_steering`](Self::pending_steering). Read it before
+    /// abandoning the loop.
     pub fn is_done(&self) -> bool {
         matches!(self.state, RunState::Done(_))
     }
@@ -809,6 +958,11 @@ impl AgentRun {
     /// in any non-terminal state except a pending invalid tool-call
     /// resolution.
     ///
+    /// A done run that is steered reopens within its budget when driven
+    /// again: this returns a fresh [`AgentRunStep::CallModel`] that answers
+    /// the steering, so `Done` is final only while nothing waits in
+    /// [`pending_steering`](Self::pending_steering).
+    ///
     /// A re-issued [`AgentRunStep::CallModel`] is the same attempt: it carries
     /// the same `turn`, and the run cannot tell its response from a late one of
     /// the attempt it replaces. Before re-issuing, the driver drops (or
@@ -833,6 +987,9 @@ impl AgentRun {
             // attempt stays recorded and billed if it was.
             state @ (RunState::PreparingRequest { .. } | RunState::AwaitingModel { .. }) => {
                 if let RunState::PreparingRequest { .. } = state {
+                    // Steering is committed before the budget check, so an
+                    // exhausted budget's history names what was asked.
+                    self.deliver_steering();
                     if self.current_turn >= self.max_turns
                         && let Some(prompt) = self.history.last()
                     {
@@ -972,7 +1129,7 @@ impl AgentRun {
 
                     let content = response::finalize_output_tool_choice(&items, &output)
                         .unwrap_or_else(|| vec![AssistantContent::text(output)]);
-                    return Ok(self.finish(content, output_tool_calls));
+                    return self.finish_or_continue(content, output_tool_calls);
                 }
 
                 let slots: Option<Vec<ToolSlot>> = has_tool_calls.then(|| {
@@ -1034,7 +1191,7 @@ impl AgentRun {
 
                     // Empty turns may succeed but cannot form provider history entries.
                     self.history.commit(assistant_turn(head, items.clone()));
-                    Ok(self.finish(items, 0))
+                    self.finish_or_continue(items, 0)
                 }
             }
             RunState::ExecutingTools(batch, policy) => {
@@ -1043,6 +1200,11 @@ impl AgentRun {
                 Ok(AgentRunStep::CallTools { calls })
             }
             RunState::Done(response) => {
+                if self.covered_by_budget() {
+                    // Steering raced the run's settlement: answer it by
+                    // reopening, within the model-call budget.
+                    return self.reopen_for_steering();
+                }
                 let step = AgentRunStep::Done(response.clone());
                 self.state = RunState::Done(response);
                 Ok(step)
@@ -1114,6 +1276,41 @@ impl AgentRun {
         self.completion_call_index += 1;
         self.usage += call.usage;
         self.completion_calls.push(call);
+    }
+
+    /// Finalize, unless steering waits: the run then continues with it
+    /// within its model-call budget, issuing the model call that answers it.
+    /// Shared by the output-tool and plain-text finalization paths in
+    /// `next_step`, like [`finish`](Self::finish) below it.
+    fn finish_or_continue(
+        &mut self,
+        content: Vec<AssistantContent>,
+        output_tool_calls: usize,
+    ) -> Result<AgentRunStep, PromptError> {
+        if self.covered_by_budget() {
+            return self.reopen_for_steering();
+        }
+        Ok(self.finish(content, output_tool_calls))
+    }
+
+    /// Reopen a run that would settle while steering waits: it continues
+    /// within its model-call budget, issuing the model call that answers
+    /// the waiting message. The steer starts a new finalization attempt,
+    /// so its output retries begin fresh, as every attempt that follows a
+    /// tool batch does; the model-call budget still bounds them.
+    fn reopen_for_steering(&mut self) -> Result<AgentRunStep, PromptError> {
+        self.output_retries = 0;
+        self.state = RunState::READY;
+        self.next_step()
+    }
+
+    /// Whether a queued steer can be answered: steering never buys a model
+    /// call beyond [`RunSpec::max_turns`]. A run that finishes at the limit
+    /// settles with its answer and keeps the steering queued, where
+    /// [`pending_steering`](Self::pending_steering) reads it and
+    /// serialization keeps it.
+    fn covered_by_budget(&self) -> bool {
+        !self.steering.is_empty() && self.current_turn < self.max_turns
     }
 
     /// Build the run's final [`PromptResponse`], park it in

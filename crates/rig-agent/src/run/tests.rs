@@ -2595,3 +2595,594 @@ fn output_reprompt_feedback_answers_the_output_call_when_a_peer_shares_its_id() 
     );
     assert!(output.contains("not a JSON object"), "{output}");
 }
+
+/// Owned copies of a step's shared history, for whole-message comparison.
+fn owned(history: &[Arc<Message>]) -> Vec<Message> {
+    history.iter().map(|message| (**message).clone()).collect()
+}
+
+#[test]
+fn steering_waits_for_the_first_turn_and_delivers_at_the_next_call() {
+    let mut run = AgentRun::new("start").max_turns(4);
+    run.steer("not that file")
+        .expect("an open run accepts steering");
+
+    let (prompt, history, turn) = expect_call_model(&mut run);
+    assert_eq!(turn, 1);
+    assert_eq!(*prompt, Message::user("start"));
+    assert!(history.is_empty());
+    assert_eq!(
+        run.pending_steering(),
+        [Message::user("not that file")],
+        "a run that has not started holds steering undelivered"
+    );
+
+    expect_continue(
+        run.model_response(text_turn("first answer"))
+            .expect("the model turn is accepted"),
+    );
+    let (prompt, history, turn) = expect_call_model(&mut run);
+    assert_eq!(turn, 2);
+    assert_eq!(*prompt, Message::user("not that file"));
+    assert_eq!(
+        owned(&history),
+        [Message::user("start"), Message::assistant("first answer")],
+        "the first turn commits ahead of the steering message"
+    );
+    assert!(run.pending_steering().is_empty());
+}
+
+#[test]
+fn steering_delivers_after_a_settled_tool_batch() {
+    let mut run = AgentRun::new("add something").max_turns(4);
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(tool_call_turn("tc-1", "add"))
+            .expect("the model turn is accepted"),
+    );
+    run.steer("while the tools run")
+        .expect("an open run accepts steering");
+    answer_calls(&mut run, "3").expect("the batch answers");
+
+    let (prompt, history, _) = expect_call_model(&mut run);
+    assert_eq!(*prompt, Message::user("while the tools run"));
+    let last_before_prompt = history.last().expect("a settled batch precedes it");
+    assert!(
+        matches!(
+            &**last_before_prompt,
+            Message::User { content }
+                if content.iter().any(|part| matches!(part, UserContent::ToolResult(_)))
+        ),
+        "the tool results commit before the steering message: {history:?}"
+    );
+    // Each steering message is its own history entry, never merged into the
+    // tool-results message.
+    assert_eq!(
+        history.len(),
+        3,
+        "prompt, tool results, steering: {history:?}"
+    );
+    assert_resumable(run.full_history());
+}
+
+#[test]
+fn a_steer_waiting_at_a_schema_reprompt_rides_with_it() {
+    // A steer queued before the run waits for the prompt's own call. When
+    // that answer misses the output schema, the re-prompted call is the one
+    // that issues next, so the steer commits there: after the feedback the
+    // run wrote, as its own message.
+    let schema = json!({"type": "object", "required": ["answer"]});
+    let mut run = AgentRun::new("summarize")
+        .max_turns(3)
+        .with_output_validation(Some(schema), 1);
+    run.steer("keep it to one word")
+        .expect("an open run accepts steering");
+
+    let (prompt, history, _) = expect_call_model(&mut run);
+    assert_eq!(*prompt, Message::user("summarize"));
+    assert!(
+        history
+            .iter()
+            .all(|message| !matches!(&**message, Message::User { content }
+                if content.iter().any(|part| matches!(part, UserContent::Text(text)
+                    if text.text == "keep it to one word")))),
+        "the first call is the prompt's own: {history:?}"
+    );
+    assert_eq!(run.pending_steering().len(), 1);
+
+    expect_continue(
+        run.model_response(text_turn("plain prose"))
+            .expect("the model turn is accepted"),
+    );
+    let (prompt, history, turn) = expect_call_model(&mut run);
+    assert_eq!(turn, 2, "the re-prompt is the second call");
+    assert_eq!(*prompt, Message::user("keep it to one word"));
+    assert!(
+        run.pending_steering().is_empty(),
+        "committing it is what the re-prompted call does"
+    );
+    assert!(
+        matches!(
+            history.last().map(|message| &**message),
+            Some(Message::User { content })
+                if content.iter().any(|part| matches!(part, UserContent::Text(text)
+                    if text.text.contains("answer")))
+        ),
+        "the re-prompt feedback precedes the steer the call carries: {history:?}"
+    );
+    assert_eq!(
+        owned(&history).len(),
+        3,
+        "prompt, the refused answer, the feedback: {history:?}"
+    );
+
+    expect_continue(
+        run.model_response(text_turn(r#"{"answer": "done"}"#))
+            .expect("the model turn is accepted"),
+    );
+    let AgentRunStep::Done(response) = run.next_step().expect("the run settles") else {
+        panic!("a validated answer settles the run");
+    };
+    assert_eq!(response.output(), r#"{"answer": "done"}"#);
+    assert_resumable(response.messages);
+}
+
+#[test]
+fn steering_delivers_every_message_in_send_order() {
+    let mut run = AgentRun::new("start").max_turns(4);
+    run.steer("first update")
+        .expect("an open run accepts steering");
+    run.steer("second update")
+        .expect("an open run accepts steering");
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(text_turn("first answer"))
+            .expect("the model turn is accepted"),
+    );
+
+    let (prompt, history, _) = expect_call_model(&mut run);
+    assert_eq!(*prompt, Message::user("second update"));
+    assert_eq!(
+        owned(&history),
+        [
+            Message::user("start"),
+            Message::assistant("first answer"),
+            Message::user("first update"),
+        ]
+    );
+    assert!(run.pending_steering().is_empty());
+    assert_resumable(run.full_history());
+}
+
+#[test]
+fn a_tool_free_turn_with_steering_continues_instead_of_settling() {
+    let mut run = AgentRun::new("start").max_turns(3);
+    run.steer("first update")
+        .expect("an open run accepts steering");
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(text_turn("first answer"))
+            .expect("the model turn is accepted"),
+    );
+
+    let (prompt, history, _) = expect_call_model(&mut run);
+    assert_eq!(*prompt, Message::user("first update"));
+    assert_eq!(
+        owned(&history),
+        [Message::user("start"), Message::assistant("first answer")]
+    );
+    assert!(run.pending_steering().is_empty());
+
+    expect_continue(
+        run.model_response(text_turn("revised answer"))
+            .expect("the model turn is accepted"),
+    );
+    let response = expect_done(&mut run);
+    assert_eq!(response.output(), "revised answer");
+    // The steered continuation reaches the finished run's messages, so a
+    // host keeping the conversation restores what the model saw.
+    assert_eq!(
+        response.messages,
+        [
+            Message::user("start"),
+            Message::assistant("first answer"),
+            Message::user("first update"),
+            Message::assistant("revised answer"),
+        ]
+    );
+}
+
+#[test]
+fn steering_after_a_settled_run_reopens_within_budget() {
+    let mut run = AgentRun::new("hello").max_turns(3);
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(text_turn("first answer"))
+            .expect("the model turn is accepted"),
+    );
+    let first = expect_done(&mut run);
+    assert_eq!(first.output(), "first answer");
+
+    run.steer("one more thing")
+        .expect("an open run accepts steering");
+    let (prompt, history, _) = expect_call_model(&mut run);
+    assert_eq!(*prompt, Message::user("one more thing"));
+    assert_eq!(
+        owned(&history),
+        [Message::user("hello"), Message::assistant("first answer")]
+    );
+
+    expect_continue(
+        run.model_response(text_turn("revised answer"))
+            .expect("the model turn is accepted"),
+    );
+    let response = expect_done(&mut run);
+    assert_eq!(response.output(), "revised answer");
+}
+
+#[test]
+fn steering_at_a_spent_budget_settles_with_the_answer_and_keeps_the_message() {
+    let mut run = AgentRun::new("hello").max_turns(1);
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(text_turn("answer"))
+            .expect("the model turn is accepted"),
+    );
+    expect_done(&mut run);
+    run.steer("one more thing")
+        .expect("an open run accepts steering");
+
+    // Driving again buys no call past the budget, and does not destroy the
+    // settled answer over a message that cannot be answered.
+    let again = expect_done(&mut run);
+    assert_eq!(again.output(), "answer");
+    assert_eq!(
+        run.pending_steering(),
+        [Message::user("one more thing")],
+        "the undeliverable message stays queued, not stranded"
+    );
+
+    // It survives serialization, so a later continuation can deliver it.
+    let serialized = serde_json::to_string(&run).expect("run serializes");
+    let restored: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
+    assert_eq!(
+        restored.pending_steering(),
+        [Message::user("one more thing")]
+    );
+}
+
+#[test]
+fn steering_before_a_run_that_cannot_call_names_it_in_the_error() {
+    let mut run = AgentRun::new("hello").max_turns(0);
+    run.steer("no call to answer it")
+        .expect("an open run accepts steering");
+
+    let error = run.next_step().expect_err("no call can be issued");
+    let PromptError::MaxTurns { chat_history, .. } = error else {
+        panic!("a budget error, got {error:?}")
+    };
+    assert!(
+        chat_history
+            .iter()
+            .any(|message| *message == Message::user("no call to answer it")),
+        "the error's history names what was asked: {chat_history:?}"
+    );
+}
+
+#[test]
+fn steering_after_an_empty_first_turn_delivers_at_the_next_call() {
+    // A blank turn commits nothing, so the history still holds only the
+    // prompt: the next call must still carry the steering, not a resend.
+    let blank = ModelTurn::new(
+        rig_core::message::AssistantMessage::default(),
+        Vec::new(),
+        Usage::default(),
+        policy(&["add"]),
+        hand_raw(),
+    );
+    let mut run = AgentRun::new("start").max_turns(3);
+    run.steer("use the other file")
+        .expect("an open run accepts steering");
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(blank)
+            .expect("the model turn is accepted"),
+    );
+
+    let (prompt, history, _) = expect_call_model(&mut run);
+    assert_eq!(
+        *prompt,
+        Message::user("use the other file"),
+        "the second call answers the steering, not a resend of the prompt"
+    );
+    assert_eq!(
+        owned(&history),
+        [Message::user("start")],
+        "the blank turn committed nothing: {history:?}"
+    );
+    assert!(run.pending_steering().is_empty());
+}
+
+#[test]
+fn steering_survives_serialization_and_delivers_after_resume() {
+    let mut run = AgentRun::new("start").max_turns(4);
+    run.steer("queued across a restart")
+        .expect("an open run accepts steering");
+
+    let serialized = serde_json::to_string(&run).expect("run serializes");
+    let mut run: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
+    assert_eq!(
+        run.pending_steering(),
+        [Message::user("queued across a restart")]
+    );
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(text_turn("first answer"))
+            .expect("the model turn is accepted"),
+    );
+    let (prompt, _, _) = expect_call_model(&mut run);
+    assert_eq!(
+        *prompt,
+        Message::user("queued across a restart"),
+        "a resumed run delivers the steering it was serialized with"
+    );
+}
+
+#[test]
+fn an_empty_inbox_serializes_with_the_run() {
+    let run = AgentRun::new("p");
+    let value = serde_json::to_value(&run).expect("serializes");
+    assert_eq!(
+        value.get("steering"),
+        Some(&serde_json::json!([])),
+        "the inbox is part of every serialized run: {value:?}"
+    );
+}
+
+#[test]
+fn steering_a_failed_run_is_refused() {
+    // A tool turn that a stop answers parks the run as Failed.
+    let mut failed = AgentRun::new("start").max_turns(2);
+    expect_call_model(&mut failed);
+    expect_continue(
+        failed
+            .model_response(ModelTurn::new(
+                AssistantMessage::default(),
+                vec![
+                    tool_call("c1", "add"),
+                    AssistantContent::ToolCall(ToolCall::from_wire(
+                        "c2",
+                        ToolFunction::parse(
+                            rig_core::message::ToolName::new("add").expect("tool name"),
+                            "{\"x\":",
+                        ),
+                    )),
+                ],
+                Usage::default(),
+                policy(&["add"]),
+                hand_raw(),
+            ))
+            .expect("model_response"),
+    );
+    let mut calls = expect_call_tools(&mut failed);
+    let Some(PendingToolCall::Malformed(malformed)) = calls.pop() else {
+        panic!("the second call is malformed");
+    };
+    let executed = exec_call(calls.remove(0));
+    let error = failed
+        .answer_all([
+            executed.answer(success("executed")),
+            malformed.answer(Some(InvalidToolCallAction::Stop {
+                reason: "stop".to_string(),
+            })),
+        ])
+        .expect_err("stop cancels the run");
+    assert!(matches!(error, PromptError::Cancelled { .. }));
+
+    let refused = failed
+        .steer("after the failure")
+        .expect_err("a failed run refuses steering");
+    assert!(
+        refused.to_string().contains("failed"),
+        "the refusal names the failed run: {refused:?}"
+    );
+    assert!(
+        failed.pending_steering().is_empty(),
+        "nothing was queued onto the failed run"
+    );
+}
+
+/// A steered tool result is refused at the boundary: committed, it would
+/// be a user message answering no call, which no provider request accepts
+/// and no resume validates. The refusal queues nothing, and the run is
+/// unharmed; it still calls, still delivers good steering, and the
+/// history it commits is still canonical.
+/// Steerability is pairing's rule cut down to one part, so the two must
+/// agree: every content kind a user message may hold is compared against
+/// `pairing::validate`, which owns the rule. A kind pairing refuses for a
+/// lone message is not steerable, and every kind it accepts is.
+#[test]
+fn steering_accepts_exactly_the_parts_pairing_accepts() {
+    let parts = [
+        UserContent::text("hello"),
+        UserContent::image_base64("AAAA", None, None),
+        UserContent::audio_base64("AAAA", None),
+        UserContent::video_base64("AAAA", None),
+        UserContent::document_text("notes", None),
+        tool_result("call-1", "3"),
+    ];
+    for part in parts {
+        let canonical = validate(&[Message::from(part.clone())]).is_ok();
+        assert_eq!(
+            is_steerable_content(&part),
+            canonical,
+            "steerability and pairing disagree about {part:?}"
+        );
+    }
+}
+
+#[test]
+fn steering_a_tool_result_is_refused_and_keeps_the_run_canonical() {
+    let mut run = AgentRun::new("start").max_turns(4);
+    let refused = run
+        .steer(tool_result("call_1", "3"))
+        .expect_err("a tool result is not steerable");
+    assert!(
+        matches!(refused, PromptError::Cancelled { .. }),
+        "the refusal is a protocol violation: {refused:?}"
+    );
+    assert!(
+        refused.to_string().contains("tool result"),
+        "the refusal names what cannot be steered: {refused}"
+    );
+    assert!(
+        run.pending_steering().is_empty(),
+        "nothing was queued onto the run"
+    );
+
+    run.steer("not a tool result")
+        .expect("the run still accepts steering");
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(text_turn("first answer"))
+            .expect("the model turn is accepted"),
+    );
+    let (prompt, history, turn) = expect_call_model(&mut run);
+    assert_eq!(turn, 2);
+    assert_eq!(*prompt, Message::user("not a tool result"));
+    assert_eq!(
+        owned(&history),
+        [Message::user("start"), Message::assistant("first answer")],
+        "only the good steering was committed"
+    );
+    assert_resumable(run.full_history());
+}
+
+/// What a driver drains is held to the same rule: a batch holding a tool
+/// result, or a message that is not a user message, is refused whole, so
+/// nothing of it reaches the run's inbox.
+#[test]
+fn drained_steering_is_refused_whole_when_it_is_not_steerable() {
+    let mut run = AgentRun::new("start").max_turns(2);
+
+    let refused = run
+        .steer_messages(vec![
+            Message::user("good"),
+            Message::from(tool_result("call_1", "3")),
+        ])
+        .expect_err("a tool result is not steerable");
+    assert!(
+        matches!(refused, PromptError::Cancelled { .. }),
+        "{refused:?}"
+    );
+    assert!(
+        run.pending_steering().is_empty(),
+        "the whole batch is refused, not the offending message alone"
+    );
+
+    let refused = run
+        .steer_messages(vec![Message::assistant("spoken for the model")])
+        .expect_err("an assistant message is not steerable");
+    assert!(
+        matches!(refused, PromptError::Cancelled { .. }),
+        "{refused:?}"
+    );
+    assert!(run.pending_steering().is_empty());
+}
+
+/// A steer that reopens a settled answer starts a new finalization
+/// attempt, so its output retries begin fresh: a steered answer that
+/// misses the schema is reprompted while the model-call budget lasts,
+/// not failed on the retries an earlier attempt spent.
+#[test]
+fn a_reopened_answer_gets_a_fresh_output_retry_budget() {
+    let schema = json!({"type": "object", "required": ["answer"]});
+    let mut run = AgentRun::new("summarize")
+        .max_turns(8)
+        .with_output_validation(Some(schema), 1);
+
+    // Attempt 1: misses the schema, reprompted once (budget spent).
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(text_turn("plain prose"))
+            .expect("model turn is accepted"),
+    );
+    let _ = expect_call_model(&mut run);
+
+    // Attempt 2: a valid answer, but steering waits, so the run reopens.
+    expect_continue(
+        run.model_response(text_turn(r#"{"answer": 1}"#))
+            .expect("model turn is accepted"),
+    );
+    run.steer("one more thing").expect("steer is accepted");
+    let (prompt, _, turn) = expect_call_model(&mut run);
+    assert_eq!(*prompt, Message::user("one more thing"));
+    assert_eq!(turn, 3);
+
+    // The steered answer misses the schema: the reopened finalization
+    // attempt must carry its own output-retry budget.
+    expect_continue(
+        run.model_response(text_turn("more prose"))
+            .expect("model turn is accepted"),
+    );
+    let (_, _, turn) = expect_call_model(&mut run);
+    assert_eq!(turn, 4, "the steered answer is reprompted, not fatal");
+
+    expect_continue(
+        run.model_response(text_turn(r#"{"answer": 2}"#))
+            .expect("model turn is accepted"),
+    );
+    let response = expect_done(&mut run);
+    assert_eq!(response.output(), r#"{"answer": 2}"#);
+}
+
+/// A run finalized through its output tool reopens for steering like a
+/// text answer does: the steered call answers the message, and the new
+/// answer becomes the run's output while the earlier one stays in history.
+#[test]
+fn steering_reopens_a_run_finalized_through_its_output_tool() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"],
+    });
+    let mut run = AgentRun::new("summarize")
+        .max_turns(3)
+        .with_output_tool_name("final_result")
+        .with_output_validation(Some(schema), 1);
+
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(output_tool_turn(r#"{"answer": 1}"#))
+            .expect("model turn is accepted"),
+    );
+
+    run.steer("one more thing").expect("steer is accepted");
+    let (prompt, history, turn) = expect_call_model(&mut run);
+    assert_eq!(*prompt, Message::user("one more thing"));
+    assert_eq!(turn, 2);
+    assert_eq!(
+        owned(&history),
+        [
+            Message::user("summarize"),
+            Message::assistant(r#"{"answer":1}"#),
+        ],
+        "the committed output-tool answer carries the output as text, \
+         its tool call answered"
+    );
+
+    expect_continue(
+        run.model_response(output_tool_turn(r#"{"answer": 2}"#))
+            .expect("model turn is accepted"),
+    );
+    let response = expect_done(&mut run);
+    assert_eq!(response.output(), r#"{"answer":2}"#);
+    assert_eq!(response.output_tool_calls(), 1);
+}

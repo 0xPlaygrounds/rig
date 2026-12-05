@@ -40,6 +40,7 @@ use super::{
         ToolCallDelta,
     },
     runner::AgentRunner,
+    steering::SteerOutcome,
     telemetry::{build_chat_span, new_execute_tool_span},
 };
 use crate::run::{
@@ -160,6 +161,14 @@ where
         macro_rules! fail {
             ($err:expr, $($exit:tt)+) => {{
                 let err: PromptError = $err;
+                // The failed run hands its undelivered steering back, in
+                // one lock with the queue's close: a sole queue drops it, a
+                // shared one keeps it for the attempt that retries. The
+                // receipt names how the run ended, cancelled or failed.
+                runner.steering.fail(
+                    run.pending_steering(),
+                    SteerOutcome::for_run_error(&err),
+                );
                 store_error_usage(&runner, &run);
                 let reason = err.to_string();
                 settle_run(&runner, &hook_ctx, &run, SettledOutcome::Error(&reason)).await;
@@ -190,6 +199,32 @@ where
                 }
                 cursor = run.messages().len();
             }};
+        }
+        // Steering moves from the runner's queue into the run's inbox at
+        // each step boundary, so a serialized run holds what has not been
+        // delivered. The state machine commits it only where it issues the
+        // model call that answers it.
+        macro_rules! drain_steering {
+            ($label:lifetime) => {{
+                let drained = runner.steering.drain();
+                let refused = run.steer_messages(drained).err();
+                if let Some(err) = refused {
+                    fail!(err, break $label);
+                }
+            }};
+        }
+
+        // A run whose budget cannot deliver steering tells the sender
+        // once, at the start of the run that takes its messages: the
+        // default single-call budget is the prompt's own call, and
+        // answering a steer needs one more.
+        if runner.config.max_turns() < 2 && runner.steering.take_undeliverable_notice() {
+            tracing::warn!(
+                max_turns = runner.config.max_turns(),
+                "this run's model-call budget cannot deliver steering: every \
+                 steer will be receipted as dropped at the budget; give a run \
+                 that may be steered a max_turns of at least two"
+            );
         }
 
         // The conversation a memory store keeps: a fresh run goes on from it,
@@ -242,11 +277,25 @@ where
 
         'outer: loop {
             flush_entries!();
+            drain_steering!('outer);
             // A failed step is not projected: a failed turn may have committed
             // calls it never answers, and the error carries that history.
             let step = match run.next_step() {
                 Ok(step) => step,
-                Err(err) => fail!(err, break 'outer),
+                Err(err) => {
+                    // A steer the failed step committed and its budget check
+                    // then refused: named in the error's history, never
+                    // answered. The pending inbox is empty then, because
+                    // `deliver_steering` commits the whole inbox at once, so
+                    // what is in flight resolved as budget-refused here and
+                    // not as run-failed below.
+                    if matches!(err, PromptError::MaxTurns { .. })
+                        && run.pending_steering().is_empty()
+                    {
+                        runner.steering.ack_budget_refused();
+                    }
+                    fail!(err, break 'outer)
+                }
             };
             project!('outer);
 
@@ -416,6 +465,23 @@ where
                     project!('outer);
                 }
                 AgentRunStep::Done(response) => {
+                    // Settle atomically with senders: steering that raced the
+                    // settlement is handed to the run before it may settle;
+                    // an empty queue closes so late input is refused instead
+                    // of stranded.
+                    if let Some(messages) = runner.steering.drain_or_close() {
+                        let refused = run.steer_messages(messages).err();
+                        if let Some(err) = refused {
+                            fail!(err, break 'outer);
+                        }
+                        continue 'outer;
+                    }
+                    // Settling: steering still in flight here waited for a
+                    // call the budget refused to buy. The run keeps it for a
+                    // serialized resume, but a runner-driven run discards
+                    // its copy with the run, so the sender learns the fate
+                    // instead of holding a message nothing will answer.
+                    runner.steering.ack_budget_refused();
                     flush_entries!();
                     if let Some((store, log, conversation)) = &mut memory {
                         conversation.extend(run.messages().iter().cloned());

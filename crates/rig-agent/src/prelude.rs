@@ -11,7 +11,8 @@
 
 pub use crate::agent::{
     Agent, AgentBuilder, AgentHook, HookContext, ModelHandle, ModelRef, ModelSelection,
-    ModelSelectionAction, MultiTurnStreamItem, RunEvents, StreamingResult,
+    ModelSelectionAction, MultiTurnStreamItem, RetractOutcome, RunEvents, SteerOutcome,
+    SteerReceipt, SteerTicket, SteeringError, SteeringHandle, StreamingResult,
 };
 pub use crate::completion::{Message, PromptError, StructuredOutputError};
 pub use crate::tool::{Tool, ToolSet};
