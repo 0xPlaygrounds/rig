@@ -55,6 +55,14 @@ pub(crate) fn json_body(request: &http::Request<crate::wire::Body>) -> serde_jso
 #[cfg(test)]
 pub(crate) use crate::driver::decode_reply;
 
+/// Issue the call ids of every reply this thread opens from `seed`, each
+/// reply from the seed's start, until it is called with `None`. A reply
+/// draws its seed where it opens, so a test that decodes the same frames
+/// twice under one seed compares the two outputs whole.
+pub fn seed_call_ids(seed: Option<u128>) {
+    crate::completion::message::CallIds::seed(seed);
+}
+
 /// The documents a prepared request sent, as `(id, text)`: `prepare` folds
 /// a request's documents into its first user message as `<file id: ...>`
 /// text documents.

@@ -219,14 +219,30 @@ pub(crate) struct CallIds {
     issued: u64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    /// The seed a test gave the replies this thread opens.
+    static SEED: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
+}
+
 impl CallIds {
+    /// Seed every source this thread makes with [`Self::random`], until `None`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn seed(seed: Option<u128>) {
+        SEED.set(seed);
+    }
+
     /// A source that issues from `seed`.
     pub(crate) fn seeded(seed: u128) -> Self {
         Self { seed, issued: 0 }
     }
 
-    /// A source with a random seed.
+    /// A source with a random seed, or with the one a test gave this thread.
     pub(crate) fn random() -> Self {
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(seed) = SEED.get() {
+            return Self::seeded(seed);
+        }
         Self::seeded(uuid::Uuid::new_v4().as_u128())
     }
 

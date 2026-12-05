@@ -40,7 +40,7 @@ use rig::bedrock::client::BedrockRuntime;
 use rig::bedrock::completion::Converse;
 use rig::completion::{CompletionRequest, Usage};
 use rig::driver::Model;
-use rig::message::{AssistantContent, CallId, LocalCallId, ToolCall, ToolFunction, ToolName};
+use rig::message::AssistantContent;
 use rig::operation::Completion;
 use rig::providers::anthropic::wire::AnthropicConfig;
 use rig::providers::copilot;
@@ -50,7 +50,6 @@ use rig::providers::openai::wire::{
     COHERE, DEEPSEEK, DOUBLEWORD, Dialect, GROQ, LLAMACPP, MISTRAL, OLLAMA, OPENAI, OPENROUTER,
     OpenAIConfig, PERPLEXITY, VENICE,
 };
-use rig::streaming::{Item, StreamEvent};
 use rig::test_utils::{MockHttpResponse, SequencedHttpClient};
 use rig::wire::{Framing, WireFrame};
 
@@ -501,23 +500,18 @@ fn replaying_model(
 }
 
 /// Decode one recorded reply the way rig read it: its usage, and everything
-/// the reply gave (each streamed item, then the response), as text in which
-/// the call ids rig issued are named by position.
+/// the reply gave (each streamed item, then the response), as text.
 async fn decode(model: DynModel<Completion>, streamed: bool) -> (Result<Usage, String>, String) {
     let mut request = CompletionRequest::from("census");
     // A wire that cannot default `max_tokens` for an unknown model still encodes.
     request.max_tokens = Some(1024);
     let mut gave = String::new();
-    let mut issued = Vec::new();
     let response = if streamed {
         match model.stream(request) {
             Ok(mut stream) => {
                 let mut failed = None;
                 while let Some(item) = stream.next().await {
                     gave.push_str(&format!("{item:?}\n"));
-                    if let Ok(Item::Event(StreamEvent::End { content, .. })) = &item {
-                        note_issued(&mut issued, [content]);
-                    }
                     failed = failed.or(item.err());
                 }
                 match failed {
@@ -531,77 +525,72 @@ async fn decode(model: DynModel<Completion>, streamed: bool) -> (Result<Usage, S
         model.call(request).await
     };
     gave.push_str(&format!("{response:?}"));
-    if let Ok(response) = &response {
-        note_issued(&mut issued, &response.choice);
-    }
     let usage = response
         .map(|response| response.usage)
         .map_err(|error| error.to_string());
-    (usage, without_issued_ids(&gave, &issued))
+    (usage, gave)
 }
 
-/// Add to `issued` the ids rig issued for the calls among `parts`, read
-/// from each call's typed id, in order and once each.
-fn note_issued<'a>(
-    issued: &mut Vec<String>,
-    parts: impl IntoIterator<Item = &'a AssistantContent>,
-) {
-    let calls = parts.into_iter().filter_map(AssistantContent::as_tool_call);
-    for call in calls.filter(|call| call.id.is_local()) {
-        let id = call.id.wire().into_owned();
-        if !issued.contains(&id) {
-            issued.push(id);
-        }
-    }
+/// The seed both decodes of one reply issue their call ids from.
+const SEED: u128 = 0x5eed_0ca1_1005;
+
+/// Decode the reply `model` replays twice under one seed: the first
+/// decode's usage, and what each decode gave, with nothing replaced. The
+/// ids rig issues for calls a provider did not name come from the reply's
+/// seed, so under one seed two decodes of the same frames give the same
+/// text, and any other difference between them shows.
+async fn decode_twice(
+    model: impl Fn() -> DynModel<Completion>,
+    streamed: bool,
+) -> (Result<Usage, String>, String, String) {
+    rig::test_utils::seed_call_ids(Some(SEED));
+    let (usage, gave) = decode(model(), streamed).await;
+    let (_, again) = decode(model(), streamed).await;
+    rig::test_utils::seed_call_ids(None);
+    (usage, gave, again)
 }
 
-/// `text`, the debug form of what a decode gave, with each id of `issued`
-/// replaced by its position there, where it names a call and where a later
-/// part refers to it. The ids rig issues for calls a provider did not name
-/// come from a seed drawn per reply, so two decodes agree on everything but
-/// their values. Nothing else is replaced, whatever it looks like: a decode
-/// that gave a fresh value anywhere else differs from the next.
-fn without_issued_ids(text: &str, issued: &[String]) -> String {
-    let mut out = text.to_owned();
-    for (order, id) in issued.iter().enumerate() {
-        out = out.replace(id, &format!("<issued {order}>"));
-    }
-    out
-}
-
-#[test]
-fn only_the_call_ids_rig_issued_are_compared_by_position() {
-    /// What a reply of `parts` gave, as the replay check compares it.
-    fn gave(parts: &[AssistantContent]) -> String {
-        let mut issued = Vec::new();
-        note_issued(&mut issued, parts);
-        without_issued_ids(&format!("{parts:?}"), &issued)
-    }
-    let call = || {
-        let id = CallId::from_wire("");
-        let refers = AssistantContent::text(format!("answers {id}"));
-        let name = ToolName::new("lookup").expect("a tool name");
-        let function = ToolFunction::new(name, json!({}));
-        [
-            AssistantContent::ToolCall(ToolCall::new(id, function)),
-            refers,
-        ]
+#[tokio::test]
+async fn two_replies_that_differ_only_where_one_quotes_a_rig_issued_call_id_do_not_compare_equal() {
+    // Gemini names no call, so rig issues the id of this one.
+    let reply = |said: &str| {
+        let call = json!({ "functionCall": { "name": "lookup", "args": {} } });
+        let parts = json!([call, { "text": said }]);
+        let candidate =
+            json!({ "content": { "role": "model", "parts": parts }, "finishReason": "STOP" });
+        let usage =
+            json!({ "promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2 });
+        json!({ "candidates": [candidate], "usageMetadata": usage }).to_string()
     };
-    // Another seed names the same call otherwise: the two decodes agree.
-    assert_eq!(gave(&call()), gave(&call()));
-    // A fresh UUID that no call is named by is a decode that differs, as plain text
-    // and written the way a rig-issued id prints.
-    let fresh = |written: fn(&LocalCallId) -> String| {
-        let said = AssistantContent::text(written(&LocalCallId::new()));
-        gave(&[said])
+    let model = |body: &str| {
+        let body = body.as_bytes().to_vec();
+        replaying_model(Route::GenerateContent, "gemini-2.5-flash".into(), &[], body)
     };
-    for written in [
-        (|id| format!("see {id}")) as fn(&LocalCallId) -> String,
-        |id| format!("see {id:?}"),
-        |id| format!("Local({id:?})"),
-    ] {
-        assert_ne!(fresh(written), fresh(written));
-    }
+    rig::test_utils::seed_call_ids(Some(SEED));
+    let response = model(&reply("see it"))
+        .call(CompletionRequest::from("census"))
+        .await;
+    rig::test_utils::seed_call_ids(None);
+    let response = response.expect("the reply decodes");
+    let mut calls = response
+        .choice
+        .iter()
+        .filter_map(AssistantContent::as_tool_call);
+    let id = calls.next().expect("the reply holds a call").id.clone();
+    assert!(id.is_local(), "{id:?}");
+    // One reply quotes the id its call was issued; the other says something else there.
+    let (quotes, other) = (
+        reply(&format!("see {}", id.wire())),
+        reply("see <issued 0>"),
+    );
+    let (_, gave, again) = decode_twice(|| model(&quotes), false).await;
+    assert!(gave.matches(&*id.wire()).count() >= 2, "{gave}");
+    assert_eq!(gave, again);
+    let (_, differs, _) = decode_twice(|| model(&other), false).await;
+    assert_ne!(gave, differs);
+    // Without the one seed the same reply names its call otherwise each time.
+    let (_, unseeded) = decode(model(&quotes), false).await;
+    assert_ne!(gave, unseeded);
 }
 
 /// The payloads of a recorded reply, one JSON document per frame.
@@ -728,8 +717,8 @@ async fn take_census() -> Census {
                     let model = recorded_model(route, path, &request);
                     replaying_model(route, model, &interaction.then.header, body)
                 };
-                let (decoded, gave) = decode(replaying(body.clone()), streamed).await;
-                let (_, again) = decode(replaying(body), streamed).await;
+                let (decoded, gave, again) =
+                    decode_twice(|| replaying(body.clone()), streamed).await;
                 let replay_differs = gave != again;
                 calls.push(Call {
                     key,
@@ -788,9 +777,8 @@ async fn the_recorded_completions_are_censused_and_keep_the_usage_contract() {
 
 /// A reply's machine reads no clock, no socket and no shared state: the
 /// same frames give the same items and the same response, whichever decode
-/// it is. The ids rig issues are compared by position, since each decode
-/// draws its own seed; that one seed gives the same ids is pinned in
-/// rig-core.
+/// it is. Both decodes issue their call ids from one seed, and what they
+/// gave is compared whole.
 fn every_recorded_reply_gives_the_same_when_decoded_again(census: &Census) {
     let differing: Vec<&str> = census
         .calls
