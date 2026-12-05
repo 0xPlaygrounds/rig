@@ -643,8 +643,8 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     /// The input of a turn: a tick that a frame left past, the dial, or the
     /// link's next. A close reads nothing more, and nor does a session
     /// whose owner has left too many events untaken.
-    fn input(self, now: At, run: Run) -> Act<'a, M, E> {
-        let due = self.machine.deadline().map(At::of);
+    fn input(mut self, now: At, run: Run) -> Act<'a, M, E> {
+        let due = self.deadline();
         let due = due.filter(|at| self.ticks.ticked != Some(*at));
         let past = due.filter(|at| *at < now);
         let due = Due { due, past };
@@ -748,7 +748,17 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
 
     fn stepped(&mut self, now: At, input: Input<M::Command, M::Link>) -> Turn {
         self.tx.lanes.now = now;
-        self.machine.step(now.get(), input, self.tx)
+        let flow = self.machine.step(now.get(), input, self.tx);
+        self.deadline();
+        flow
+    }
+
+    /// The machine's deadline. One that is not where the last tick was has
+    /// moved: that tick is forgotten, so a deadline set there again ticks.
+    fn deadline(&mut self) -> Option<At> {
+        let due = self.machine.deadline().map(At::of);
+        self.ticks.ticked.take_if(|at| due != Some(*at));
+        due
     }
 
     /// What a step's result leaves of the session. `last`: its input was the link's end.

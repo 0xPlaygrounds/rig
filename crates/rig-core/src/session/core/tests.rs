@@ -52,6 +52,8 @@ struct Do {
     datagram: bool,
     finish: bool,
     close: Option<Option<u64>>,
+    /// The deadline it sets.
+    deadline: Option<Option<u64>>,
     ends: bool,
 }
 
@@ -111,6 +113,7 @@ impl Machine for Plan {
             self.status |= first && status.is_some();
             out.close(status.map(|code| Close::new(code, "")));
         }
+        self.deadline = todo.deadline.unwrap_or(self.deadline);
         Ok(match todo.ends {
             true => ControlFlow::Break(()),
             false => ControlFlow::Continue(()),
@@ -481,6 +484,50 @@ fn a_tick_comes_once_the_time_reaches_the_deadline_and_once_for_each_deadline() 
             assert_eq!(w.broke(), None, "{what}");
         }
     }
+    // A deadline that moved and came back to a time that ticked has moved: it ticks again.
+    let (mut s, mut w) = open(Wire::Plain(()), None, 64);
+    w.now = 5;
+    let to = |deadline| Do {
+        deadline: Some(deadline),
+        ..Do::default()
+    };
+    let set = |s: &mut Sess, deadline| assert!(s.core().command(at(5), to(deadline)).is_ok());
+    // Whether a turn stepped, and the ticks so far.
+    let go = |s: &mut Sess, w: &mut World| {
+        let stepped = is(&turn(s, w), &CONTINUE);
+        let ticks = s.machine.seen.iter().filter(|saw| **saw == Saw::Tick(5));
+        (stepped, ticks.count())
+    };
+    set(&mut s, Some(5));
+    // The tick's own step sets the same time again: it did not move.
+    s.machine.todo.push_back(to(Some(5)));
+    assert_eq!(go(&mut s, &mut w), (true, 1));
+    assert_eq!((go(&mut s, &mut w), s.timer()), ((false, 1), None));
+    // To none, which a turn sees, and back.
+    set(&mut s, None);
+    assert_eq!((go(&mut s, &mut w), s.timer()), ((false, 1), None));
+    set(&mut s, Some(5));
+    assert_eq!(go(&mut s, &mut w), (true, 2));
+    // To a later time and back, with no turn between.
+    set(&mut s, Some(9));
+    set(&mut s, Some(5));
+    assert_eq!(go(&mut s, &mut w), (true, 3));
+    // To a later time a turn waits for, back in the step of a frame, and on in the tick's
+    // own step to a time already past, which that step's turn leaves for the next.
+    set(&mut s, Some(9));
+    assert_eq!((go(&mut s, &mut w), s.timer()), ((false, 3), Some(9)));
+    w.inbound.push_back(Recv::Frame(L::Main, 1));
+    s.machine.todo.extend([to(Some(5)), to(Some(2))]);
+    assert_eq!(go(&mut s, &mut w), (true, 3));
+    assert_eq!(go(&mut s, &mut w), (true, 4));
+    assert_eq!(go(&mut s, &mut w), (true, 5));
+    assert_eq!((go(&mut s, &mut w), s.timer()), ((false, 5), None));
+    // With no step at all: a machine may read its deadline from what its owner holds.
+    s.machine.deadline = None;
+    assert_eq!((go(&mut s, &mut w), s.timer()), ((false, 5), None));
+    s.machine.deadline = Some(2);
+    assert_eq!(go(&mut s, &mut w), (true, 6));
+    assert_eq!(w.broke(), None);
 }
 
 #[test]

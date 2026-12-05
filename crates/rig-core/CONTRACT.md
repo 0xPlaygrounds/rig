@@ -47,9 +47,9 @@ media buffer its owner does not drain) is the edge's to count.
 4. Between two lanes, and between a lane and datagrams: no order, on any edge. A folded link happens to deliver
    in one order; a machine must not use it. The test kit permutes both directions to catch one that does.
 5. A frame that refers to earlier frames goes on their lane (see `Tx::send`).
-6. A `Tick` comes at or after `deadline()`, once for a deadline until it moves. An input in hand comes first.
-   When a frame was stepped with the deadline already past and left it where it was, the tick comes before
-   the next input.
+6. A `Tick` comes at or after `deadline()`, once for a deadline until it moves: one that moved and was set
+   back to a time that ticked ticks again. An input in hand comes first. When a frame was stepped with the
+   deadline already past and left it where it was, the tick comes before the next input.
 
 ## The lane lifecycle: one state table
 
