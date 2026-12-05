@@ -272,8 +272,9 @@ fn a_refused_command_comes_back_whole_and_enter_sends_it_as_a_message() {
             .map(|(_, notice)| notice.text.as_str())
             .collect();
         assert_eq!(input.text(), typed);
+        // The agent has no model, so nothing promises to send it to one.
         assert!(
-            matches!(shown.as_slice(), [.., last] if last.starts_with(why)),
+            matches!(shown.as_slice(), [.., last] if last == &why),
             "{shown:?}"
         );
     }
@@ -309,6 +310,16 @@ fn a_refused_command_typed_again_after_ctrl_c_is_refused_again() {
     assert!(delivered(&app).is_empty(), "{:?}", delivered(&app));
     press(&mut app, "enter");
     assert_eq!(delivered(&app), ["/zzzfoo"]);
+}
+
+/// A refused command says Enter sends it to the model only for an agent
+/// with a model connected.
+#[test]
+fn a_refused_command_names_the_model_only_when_one_is_connected() {
+    let why = "Unknown command /zzzfoo.";
+    assert_eq!(view::refused_notice(why, false), why);
+    let said = "Unknown command /zzzfoo. Enter sends it to the model as it is.";
+    assert_eq!(view::refused_notice(why, true), said);
 }
 
 #[test]

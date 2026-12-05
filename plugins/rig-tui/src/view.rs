@@ -27,6 +27,7 @@ use super::pick::PickerInput;
 use super::selection::Selection;
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, NoticeLevel};
 use rig_ecs::inbox::Recalled;
+use rig_ecs::model::Connection;
 use rig_ecs::prelude::{Aside, AsideId, MessageId};
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::prelude::{ExitReason, PluginData};
@@ -805,6 +806,15 @@ pub(crate) fn collect_notices(
 /// What the view says of a message it puts back in the input.
 const BACK: &str = "Your message is back in the input: press Enter to send it again.";
 
+/// What the view says of a refused command: why, and that Enter sends it
+/// to the model, when the agent has one connected to send it to.
+pub(crate) fn refused_notice(why: &str, connected: bool) -> String {
+    match connected {
+        true => format!("{why} Enter sends it to the model as it is."),
+        false => why.to_owned(),
+    }
+}
+
 /// Puts what was typed and not sent back in the input, before what is
 /// typed there now, and says so, or why a refused command was. What comes back
 /// to an agent not shown waits until it is, and all of it while a question
@@ -812,7 +822,7 @@ const BACK: &str = "Your message is back in the input: press Enter to send it ag
 pub(crate) fn recall_messages(
     mut recalled: MessageReader<Recalled>,
     mut waiting: Local<Vec<Recalled>>,
-    agents: Query<(&AgentId, &Conversation)>,
+    agents: Query<(&AgentId, &Conversation, Has<Connection>)>,
     shown: Res<ShownAgent>,
     (mut view, mut notices): (ResMut<TuiView>, ResMut<Notices>),
     (mut input, showing): (Query<&mut Editor, With<MainEditor>>, Query<&PickerInput>),
@@ -830,18 +840,20 @@ pub(crate) fn recall_messages(
     for recalled in now {
         if let Some(why) = &recalled.why {
             let agent = agents.get(recalled.agent).ok();
+            let connected = agent.is_some_and(|(.., connected)| connected);
+            let text = refused_notice(why, connected);
             notices.keep(ShownNotice {
-                agent: agent.map(|(id, _)| id.clone()),
-                at: agent.and_then(|(id, conversation)| anchor(id, conversation)),
+                agent: agent.map(|(id, ..)| id.clone()),
+                at: agent.and_then(|(id, conversation, _)| anchor(id, conversation)),
                 level: NoticeLevel::Error,
-                text: format!("{why} Enter sends it to the model as it is."),
+                text,
             });
             view.refused = Some(recalled.text.clone());
         } else {
             let agent = agents.get(recalled.agent).ok();
             notices.keep(ShownNotice {
-                agent: agent.map(|(id, _)| id.clone()),
-                at: agent.and_then(|(id, conversation)| anchor(id, conversation)),
+                agent: agent.map(|(id, ..)| id.clone()),
+                at: agent.and_then(|(id, conversation, _)| anchor(id, conversation)),
                 level: NoticeLevel::Info,
                 text: BACK.to_owned(),
             });

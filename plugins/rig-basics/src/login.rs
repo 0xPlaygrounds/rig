@@ -80,6 +80,7 @@ pub struct LoginPlugin;
 
 impl Plugin for LoginPlugin {
     fn build(&self, app: &mut App) {
+        app.insert_resource(crate::models::CanSignIn);
         // One reader of the credential for every request, so concurrent
         // calls refresh it once. It never starts a sign-in on its own.
         let store = FileTokenStore::new(RigHome::of(app.world()).auth());
