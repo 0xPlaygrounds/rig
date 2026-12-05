@@ -1017,11 +1017,7 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
             "{rule}"
         );
         assert_eq!(*lock(&live.forwarded), [text(marked.clone())], "{rule}");
-        let Cell {
-            dir,
-            cassette,
-            ..
-        } = cell;
+        let Cell { dir, cassette, .. } = cell;
         let Err(CassetteError::RecordingRefused {
             refusals, kept_at, ..
         }) = cassette.try_finish().await
