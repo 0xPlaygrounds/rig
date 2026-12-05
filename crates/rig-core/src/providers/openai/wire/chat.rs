@@ -26,11 +26,12 @@ use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::object;
 use crate::providers::internal::wire::classify_chat_completions_frame;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::wire::reply::Note;
 use crate::wire::{
     Capabilities, Decoder, Descriptor, Encoded, Flow, Framing, Mode, Out, Wire, WireEvent,
     WireFrame,
 };
-use finish::{finish_reason, native_finish_reason, provider_error_envelope};
+use finish::{envelope_message, finish_reason, native_finish_reason, provider_error_envelope};
 
 use super::dto::merge_fields;
 use super::{BodyRewrite, OpenAIConfig, OutputCap, Quirks};
@@ -1871,7 +1872,12 @@ impl Decoder<Completion> for ChatDecoder {
                 self.write(Writing::Text, &text, &mut out)?;
                 self.end(out)
             }
-            ChatEvent::Failure(error) => Err(error),
+            ChatEvent::Failure(error) => {
+                if let Some(message) = envelope_message(&error) {
+                    out.note(Note::Failure(message));
+                }
+                Err(error)
+            }
         }
     }
 

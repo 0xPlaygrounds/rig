@@ -317,6 +317,8 @@ pub(crate) mod reply {
         Renamed(crate::message::CallId),
         /// A field of the call's span.
         Record(&'static str, String),
+        /// The message of an error the provider sent in the reply's stream.
+        Failure(String),
     }
 
     impl Note {
@@ -343,6 +345,9 @@ pub(crate) mod reply {
                 ),
                 Self::Record(field, value) => {
                     tracing::Span::current().record(field, value);
+                }
+                Self::Failure(message) => {
+                    tracing::warn!(message, "provider returned a streaming error event");
                 }
             }
         }
