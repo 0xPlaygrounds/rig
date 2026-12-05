@@ -244,6 +244,35 @@ async fn connect(url: &str) -> rig_http::ws_client::WebSocket {
         .expect("the upgrade is accepted")
 }
 
+/// What a flush means on this edge: nothing waits in user space or for an
+/// acknowledgement, and on Linux the kernel holds 4 KiB unsent at most.
+#[tokio::test]
+async fn an_opened_socket_has_the_settings_of_a_folded_link() {
+    let (url, _served) = serve(|socket| async move { drop(socket) }).await;
+    let request = url.into_client_request().expect("request");
+    let (socket, _) = handshake(request, None).await.expect("the upgrade");
+    let tcp = socket.get_ref().get_ref();
+    let no_delay = tcp.nodelay().expect("the option reads");
+    assert_eq!((socket.get_config().write_buffer_size, no_delay), (0, true));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let (mut unsent, mut size): (libc::c_int, libc::socklen_t) = (0, 4);
+        let (level, option) = (libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT);
+        // SAFETY: the descriptor is the live socket's, and `unsent` is a C int of `size` bytes.
+        let read = unsafe {
+            libc::getsockopt(
+                tcp.as_raw_fd(),
+                level,
+                option,
+                (&raw mut unsent).cast(),
+                &raw mut size,
+            )
+        };
+        assert_eq!((read, unsent), (0, 4 * 1024));
+    }
+}
+
 #[tokio::test]
 async fn the_reply_to_a_peers_close_has_left_when_the_stream_yields_that_close() {
     use futures::{SinkExt as _, StreamExt as _};

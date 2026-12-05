@@ -14757,6 +14757,7 @@ dependencies = [
  "bytes",
  "futures",
  "http",
+ "libc",
  "rig-http",
  "thiserror 2.0.21",
  "tokio",

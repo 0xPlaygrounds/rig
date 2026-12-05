@@ -7,10 +7,19 @@ mod connection;
 use rig_http::http_client::{Error, NoBody, Request, Result};
 use rig_http::ws_client::{ConnectOptions, WebSocket, WebSocketClientExt};
 use std::time::Duration;
+use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
 /// A stateless websocket backend that takes handshake configuration from each
 /// request.
+///
+/// Every socket is opened with the settings a folded link asks of its edge:
+/// no user-space write buffer, `TCP_NODELAY`, and on Linux and Android a
+/// `TCP_NOTSENT_LOWAT` of 4 KiB. On other systems no bound on the kernel's
+/// unsent bytes is set. A setting that cannot be applied fails `connect`.
+/// No bound on how long a control frame waits behind frames already handed
+/// over is claimed on any system: this backend has not been measured.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TungsteniteClient;
 
@@ -68,8 +77,14 @@ async fn handshake(
     timeout: Option<Duration>,
 ) -> Result<(connection::Socket, tungstenite::handshake::client::Response)> {
     let connect = async {
-        let connected = tokio_tungstenite::connect_async(request).await;
-        connected.map_err(from_tungstenite)
+        // No user-space write buffer and no send delay: a setting that
+        // cannot be applied fails the connection.
+        let config = WebSocketConfig::default().write_buffer_size(0);
+        let connected = connect_async_with_config(request, Some(config), true).await;
+        let (socket, response) = connected.map_err(from_tungstenite)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        bound_unsent(socket.get_ref().get_ref()).map_err(|error| from_tungstenite(error.into()))?;
+        Ok((socket, response))
     };
 
     let Some(timeout) = timeout else {
@@ -79,6 +94,29 @@ async fn handshake(
     match rig_http::wasm_compat::timeout(timeout, connect).await {
         Ok(result) => result,
         Err(_) => Err(Error::transient(ConnectTimeout(timeout))),
+    }
+}
+
+/// Set `TCP_NOTSENT_LOWAT` to 4 KiB: the kernel reports the socket writable
+/// only while it holds fewer unsent bytes than that.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bound_unsent(socket: &tokio::net::TcpStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (unsent, size): (libc::c_int, libc::socklen_t) = (4 * 1024, 4);
+    let (level, option) = (libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT);
+    // SAFETY: the descriptor is the live socket's, and `unsent` is a C int of `size` bytes.
+    let set = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            option,
+            (&raw const unsent).cast(),
+            size,
+        )
+    };
+    match set {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
 }
 
