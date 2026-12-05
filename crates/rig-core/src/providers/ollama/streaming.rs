@@ -43,7 +43,8 @@ pub struct ChatRecord(pub Map<String, Value>);
 /// `thinking` and `content` each continue the block of the record before
 /// while the kind stays the same, and each call is a whole block. The
 /// reply ends at the record that says `done`; its `done_reason` is the
-/// finish reason, `tool_calls` when a `stop` reply called a tool, and its
+/// finish reason, a tool call either when the reason is `tool_calls` or
+/// when a `stop` reply called a tool (older daemons), and its
 /// `prompt_eval_count`, `prompt_eval_cached_count` (the part of the prompt
 /// read from the daemon's cache) and `eval_count` are the usage.
 ///
@@ -141,6 +142,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
         out.end_run()?;
         let reason = record.str("done_reason").map(|reason| match reason {
             "stop" if self.called => FinishReason::ToolCalls,
+            "tool_calls" => FinishReason::ToolCalls,
             "stop" => FinishReason::Stop,
             "length" => FinishReason::Length,
             other => FinishReason::Other(other.to_owned()),

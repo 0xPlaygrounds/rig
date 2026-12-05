@@ -260,12 +260,13 @@ fn call_arguments_as_text_or_absent() {
     assert_eq!(response.tool_calls().count(), 0);
 }
 
-/// `done_reason` maps to the finish reason: `stop`, `length`, and anything
-/// else carried as Ollama spells it.
+/// `done_reason` maps to the finish reason: `stop`, `tool_calls`, `length`,
+/// and anything else carried as Ollama spells it.
 #[test]
 fn done_reason_is_the_finish_reason() {
     for (reason, expected) in [
         ("stop", FinishReason::Stop),
+        ("tool_calls", FinishReason::ToolCalls),
         ("length", FinishReason::Length),
         ("unload", FinishReason::Other("unload".to_owned())),
     ] {
