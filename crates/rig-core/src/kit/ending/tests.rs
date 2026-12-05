@@ -1,0 +1,597 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use super::{Do, Flow, Kind, Model, Op, Probe, Saw, Setup, Went, sequence};
+use crate::driver::{Opened, Opening};
+use crate::error::ProviderError;
+use crate::kit::{Manual, Memory};
+use crate::link::{Close, Downlink, Lane, Link, Ordered, Protocol, Recv, Sole};
+use crate::session::{Clock, Limits, Session};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum L {
+    Main,
+    Side,
+}
+
+impl Lane for L {
+    const MAIN: Self = L::Main;
+}
+
+/// A wire with two lanes whose frame says whether it may expire.
+struct Wire;
+
+impl Protocol for Wire {
+    type Dial = ();
+    type Up = bool;
+    type Down = Do;
+    type Lane = L;
+    type Mode = Ordered;
+}
+
+/// A protocol the model's sessions run on: how its memory link opens, and what its frames are.
+trait Runs: Protocol<Down = Do, Mode = Ordered> + Sized {
+    const SIDE: Self::Lane;
+    fn frame(expirable: bool) -> Option<Self::Up>;
+    fn opened(kind: Kind, memory: &Memory<Self>) -> Opened<Do, Self::Up, Self::Lane>;
+    /// A frame the edge took: whether on the second lane, and whether expirable.
+    fn took(sent: &(Self::Lane, Self::Up)) -> (bool, bool);
+}
+
+impl Runs for Wire {
+    const SIDE: L = L::Side;
+
+    fn frame(expirable: bool) -> Option<bool> {
+        Some(expirable)
+    }
+
+    fn opened(kind: Kind, memory: &Memory<Self>) -> Opened<Do, bool, L> {
+        match kind {
+            Kind::Folded => memory.folded(),
+            _ => memory.ordered(),
+        }
+    }
+
+    fn took(sent: &(L, bool)) -> (bool, bool) {
+        (sent.0 == L::Side, sent.1)
+    }
+}
+
+/// A plain reply: the memory link's frames as a stream that ends with the peer's close.
+impl Runs for Downlink<Do> {
+    const SIDE: Sole = Sole;
+
+    fn frame(_expirable: bool) -> Option<std::convert::Infallible> {
+        None
+    }
+
+    fn opened(_kind: Kind, memory: &Memory<Self>) -> Opened<Do> {
+        let memory = memory.clone();
+        Opened::new(futures::stream::poll_fn(move |cx| {
+            let next = Pin::new(&mut memory.clone()).poll_recv(cx);
+            next.map(|next| match next {
+                Ok(Recv::Frame(_, frame)) => Some(Ok(frame)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+        }))
+    }
+
+    fn took(_sent: &(Sole, std::convert::Infallible)) -> (bool, bool) {
+        (false, false)
+    }
+}
+
+type Closing<'c, P> = Pin<Box<dyn Future<Output = Result<Probe<P>, ProviderError>> + 'c>>;
+
+/// What an edge was handed: frames, lane ends and its close.
+type Edge = (Vec<(bool, bool)>, usize, Option<Option<u64>>);
+
+/// A session on the memory link, its dial, and what its machine reported.
+struct Real<'c, P: Runs> {
+    kind: Kind,
+    clock: &'c Manual,
+    memory: Memory<P>,
+    /// How the dial went, whether it gave a link, and whether it was polled after it completed.
+    dial: Arc<Mutex<Option<bool>>>,
+    opened: Arc<AtomicBool>,
+    again: Arc<AtomicBool>,
+    session: Option<Session<Probe<P>>>,
+    closing: Option<Closing<'c, P>>,
+    /// The machine a close gave back.
+    back: Option<Probe<P>>,
+    seen: Vec<Saw>,
+}
+
+impl<'c, P: Runs> Real<'c, P>
+where
+    P::Up: Send,
+{
+    fn new(setup: Setup, clock: &'c Manual) -> Self {
+        let memory = Memory::<P>::default();
+        memory.script().refuses = setup.refuses;
+        let dial = Arc::new(Mutex::new(setup.opens));
+        let (opened, again) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let mut link = Some(P::opened(setup.kind, &memory));
+        let (went, gave, repolled) = (dial.clone(), opened.clone(), again.clone());
+        let opening = Opening::new(std::future::poll_fn(move |_| {
+            let went = *went.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(opens) = went else {
+                return Poll::Pending;
+            };
+            // Not fused: a poll after it completed is recorded.
+            let Some(link) = link.take() else {
+                repolled.store(true, Ordering::Relaxed);
+                return Poll::Pending;
+            };
+            gave.store(opens, Ordering::Relaxed);
+            Poll::Ready(opens.then_some(link).ok_or(ProviderError::Truncated))
+        }));
+        let limits = Limits {
+            stuck: setup.stuck,
+            ..Limits::default()
+        };
+        let probe = Probe::new(setup, clock.clone(), P::frame, P::SIDE);
+        Self {
+            kind: setup.kind,
+            clock,
+            memory,
+            dial,
+            opened,
+            again,
+            session: Some(Session::new(probe, opening).with_limits(limits)),
+            closing: None,
+            back: None,
+            seen: Vec::new(),
+        }
+    }
+
+    fn lane(&self, side: bool) -> P::Lane {
+        match side && self.kind == Kind::Lanes {
+            true => P::SIDE,
+            false => P::Lane::MAIN,
+        }
+    }
+
+    /// Apply `op`: what the call returned when the owner made it.
+    fn apply(&mut self, op: Op) -> Option<Went> {
+        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+        let mut went = None;
+        match (op, &mut self.session) {
+            (Op::Turn, Some(session)) => {
+                went = Some(match session.poll_turn(cx, self.clock) {
+                    Poll::Ready(turn) => Went::turn(&turn),
+                    Poll::Pending => Went::Pending,
+                });
+            }
+            (Op::Command(plan), Some(session)) => {
+                went = Some(Went::turn(&session.command(self.clock.now(), plan)));
+            }
+            (Op::Abort, Some(session)) => session.abort(),
+            // A close that is pending is aborted by dropping it.
+            (Op::Abort, None) => self.closing = None,
+            (Op::Deliver(plan), _) => {
+                let frame = Recv::Frame(P::Lane::MAIN, plan);
+                self.memory.script().inbound.push_back(frame);
+            }
+            (Op::Closes(status), _) => {
+                let close = status.map(|code| Close::new(code, ""));
+                self.memory.script().inbound.push_back(Recv::Closed(close));
+            }
+            (Op::Cut, _) => self.memory.script().cut = true,
+            (Op::Block(side), _) => self.memory.script().blocked.push(self.lane(side)),
+            (Op::Unblock(side), _) => {
+                let lane = self.lane(side);
+                self.memory.script().blocked.retain(|held| *held != lane);
+            }
+            (Op::Breaks, _) => self.memory.script().broken = true,
+            (Op::Settles(settles), _) => self.memory.script().settles = settles,
+            (Op::Opens(opens), _) => {
+                let mut dial = self
+                    .dial
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dial.get_or_insert(opens);
+            }
+            (Op::Advance(by), _) => self.clock.advance(by),
+            _ => {}
+        }
+        while let Some(saw) = self.session.as_mut().and_then(Session::event) {
+            self.seen.push(saw);
+        }
+        went
+    }
+
+    /// One poll of the owner's close, begun at the first.
+    fn close(&mut self) -> Went {
+        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+        if let Some(session) = self.session.take() {
+            self.closing = Some(Box::pin(session.close(self.clock)));
+        }
+        let Some(closing) = &mut self.closing else {
+            return Went::Pending;
+        };
+        let Poll::Ready(closed) = closing.as_mut().poll(cx) else {
+            return Went::Pending;
+        };
+        self.closing = None;
+        match closed {
+            Ok(probe) => {
+                self.back = Some(probe);
+                Went::Closed
+            }
+            Err(error) => Went::error(&error),
+        }
+    }
+
+    fn edge(&self) -> Edge {
+        let script = self.memory.script();
+        let closed = script.closed.as_ref();
+        let closed = closed.map(|close| close.as_ref().map(|close| close.code));
+        let taken = script.sent.iter().map(P::took).collect();
+        (taken, script.ends.len(), closed)
+    }
+
+    /// Where this session and `model` differ, or which rule of an ending it broke.
+    fn differs(&self, model: &Model) -> Option<String> {
+        let (edge, alive) = (self.edge(), self.memory.links() > 0);
+        let want = (model.taken.clone(), model.ends, model.closed);
+        let stats = self.session.as_ref().map(Session::stats);
+        let queued = stats.map(|stats| (stats.pending_reliable, stats.pending_expirable));
+        let held = queued.is_none_or(|queued| queued == (model.queued(false), model.queued(true)));
+        let agrees = self.seen == model.seen && edge == want && alive == model.alive() && held;
+        let overread = self.memory.script().overread || self.again.load(Ordering::Relaxed);
+        // A link that settled sent the status asked for, and holds no reliable frame.
+        let lost = model.settled()
+            && (model.queued(false) > 0
+                || model
+                    .status()
+                    .is_some_and(|code| edge.2 != Some(Some(code))));
+        (!agrees || overread || lost).then(|| {
+            format!(
+                "seen {:?}\nwant {:?}\nedge {edge:?}\nwant {want:?}\nalive {alive} want {}, queued {queued:?} want {:?}, read after its end: {overread}, settled with something lost: {lost}",
+                self.seen,
+                model.seen,
+                model.alive(),
+                (model.queued(false), model.queued(true)),
+            )
+        })
+    }
+
+    /// Which promise of a successful close this one broke, if it did.
+    fn broke(&self) -> Option<&'static str> {
+        let (probe, (taken, _, closed)) = (self.back.as_ref()?, self.edge());
+        let reliable = taken.iter().filter(|(_, expirable)| !expirable).count();
+        let opened = self.opened.load(Ordering::Relaxed);
+        if probe.reliable != reliable {
+            return Some("success with a reliable frame the edge never took");
+        }
+        if opened && self.kind != Kind::Plain && closed.is_none() {
+            return Some("success for an opened link that was not closed in order");
+        }
+        if let Some(Some(code)) = probe.close
+            && closed != Some(Some(code))
+        {
+            return Some("success with the status asked for not sent");
+        }
+        None
+    }
+}
+
+/// How often the generated runs reached each ending, to show they did.
+#[derive(Default, Debug)]
+struct Reached {
+    runs: u64,
+    ops: u64,
+    /// Closes by how they returned: `Went` in declaration order.
+    closes: [u64; 8],
+    /// Turns that returned each `Went`.
+    turns: [u64; 8],
+    /// Closes that were pending at first and settled later, and closes dropped while pending.
+    late: u64,
+    dropped: u64,
+    /// Operations after a close's bound was spent.
+    spent: u64,
+}
+
+fn at(went: Went) -> usize {
+    let all = [
+        Went::Pending,
+        Went::Continue,
+        Went::Break,
+        Went::Closed,
+        Went::TimedOut,
+        Went::Stuck,
+        Went::Unsupported,
+        Went::Failed,
+    ];
+    all.iter().position(|one| *one == went).unwrap_or_default()
+}
+
+/// Run `ops` up to each of its lengths on a session and on the model, then
+/// close both, with `tail` while the close is pending. Returns the first disagreement.
+fn run<P: Runs>(setup: Setup, ops: &[Op], tail: &[Op], reached: &mut Reached) -> Result<(), String>
+where
+    P::Up: Send,
+{
+    for cut in 0..=ops.len() {
+        let clock = Manual::default();
+        let (mut real, mut model) = (Real::<P>::new(setup, &clock), Model::new(setup));
+        let check = |real: &Real<'_, P>, model: &Model, what: String, went, want| {
+            let differs = real.differs(model);
+            let broke = real.broke();
+            match went == want && differs.is_none() && broke.is_none() {
+                true => Ok(()),
+                false => Err(format!(
+                    "{what}: {went:?}, want {want:?}; {broke:?}\n{}",
+                    differs.unwrap_or_default()
+                )),
+            }
+        };
+        for (step, op) in ops.iter().take(cut).enumerate() {
+            let (spent, edge) = (model.spent(), real.edge());
+            let (went, want) = (real.apply(*op), model.apply(*op));
+            check(
+                &real,
+                &model,
+                format!("cut {cut}, op {step} {op:?}"),
+                went,
+                want,
+            )?;
+            // Nothing is handed over once a close's bound is spent.
+            if spent && real.edge() != edge {
+                return Err(format!(
+                    "cut {cut}, op {step} {op:?}: handed over past the bound"
+                ));
+            }
+            reached.ops += 1;
+            reached.spent += u64::from(spent);
+            let turned = went.filter(|_| *op == Op::Turn);
+            if let Some(count) = turned.and_then(|went| reached.turns.get_mut(at(went))) {
+                *count += 1;
+            }
+        }
+        let (mut went, mut polls) = (Went::Pending, 0);
+        for op in std::iter::once(None).chain(tail.iter().copied().map(Some)) {
+            let (spent, edge) = (model.spent(), real.edge());
+            if let Some(op) = op {
+                real.apply(op);
+                model.apply(op);
+            }
+            let want = model.close();
+            went = real.close();
+            check(
+                &real,
+                &model,
+                format!("cut {cut}, close after {op:?}"),
+                Some(went),
+                Some(want),
+            )?;
+            if spent && real.edge() != edge {
+                return Err(format!(
+                    "cut {cut}, close after {op:?}: handed over past the bound"
+                ));
+            }
+            polls += 1;
+            if went != Went::Pending {
+                break;
+            }
+        }
+        reached.runs += 1;
+        reached.late += u64::from(polls > 1 && went == Went::Closed);
+        if let Some(count) = reached.closes.get_mut(at(went)) {
+            *count += 1;
+        }
+        if went == Went::Pending {
+            // Dropping the close drops the link, and starts no orderly end.
+            let edge = real.edge();
+            real.apply(Op::Abort);
+            model.apply(Op::Abort);
+            reached.dropped += 1;
+            check(
+                &real,
+                &model,
+                format!("cut {cut}, close dropped"),
+                None,
+                None,
+            )?;
+            if real.edge() != edge || real.memory.links() > 0 {
+                return Err(format!("cut {cut}: a dropped close handed something over"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sequences(default: u64) -> u64 {
+    let asked = std::env::var("ENDING_SEQUENCES").ok();
+    asked
+        .and_then(|asked| asked.parse().ok())
+        .unwrap_or(default)
+}
+
+#[test]
+fn a_session_agrees_with_the_model_of_its_ending_on_generated_sequences() {
+    let mut reached = Reached::default();
+    for seed in 0..sequences(6000) {
+        let (setup, ops, tail) = sequence(seed, 12);
+        let ran = match setup.kind {
+            Kind::Plain => run::<Downlink<Do>>(setup, &ops, &tail, &mut reached),
+            _ => run::<Wire>(setup, &ops, &tail, &mut reached),
+        };
+        if let Err(differs) = ran {
+            panic!("seed {seed}, {setup:?}\nops {ops:?}\ntail {tail:?}\n{differs}");
+        }
+    }
+    println!("MEASURE kit ending_model {reached:?}");
+    // Every way a close and a turn can go was reached, and so were a late settlement and a spent bound.
+    // A close is never `Stuck`: only its own bound applies. A turn never returns the machine.
+    let closes = [
+        Went::Pending,
+        Went::Closed,
+        Went::TimedOut,
+        Went::Unsupported,
+        Went::Failed,
+    ];
+    let closed = |went: &Went| {
+        reached
+            .closes
+            .get(at(*went))
+            .is_some_and(|count| *count > 0)
+    };
+    assert!(closes.iter().all(closed), "{reached:?}");
+    let turned = |(went, count): (usize, &u64)| (went == at(Went::Closed)) != (*count > 0);
+    assert!(reached.turns.iter().enumerate().all(turned), "{reached:?}");
+    assert_eq!(reached.closes.get(at(Went::Stuck)), Some(&0), "{reached:?}");
+    assert!(
+        reached.late > 0 && reached.dropped > 0 && reached.spent > 0,
+        "{reached:?}"
+    );
+}
+
+/// The step that leaves: a reliable frame, a close with a status, `Break`.
+const LEAVE: Do = Do {
+    reliable: 1,
+    expirable: 0,
+    side: false,
+    finish: false,
+    close: Some(Some(7)),
+    slow: std::time::Duration::ZERO,
+    flow: Flow::Break,
+};
+
+/// Run `ops` on a session of `setup` and on the model, and give both back with what the calls returned.
+fn pinned<'c, P: Runs>(
+    setup: Setup,
+    clock: &'c Manual,
+    ops: &[Op],
+) -> (Real<'c, P>, Model, Vec<Went>)
+where
+    P::Up: Send,
+{
+    let (mut real, mut model, mut calls) =
+        (Real::<P>::new(setup, clock), Model::new(setup), Vec::new());
+    for op in ops {
+        let (went, want) = (real.apply(*op), model.apply(*op));
+        assert_eq!(went, want, "{op:?}");
+        assert_eq!(real.differs(&model), None, "{op:?}");
+        calls.extend(went);
+    }
+    (real, model, calls)
+}
+
+#[test]
+fn a_close_the_ending_step_asked_for_is_under_its_bound_from_that_step() {
+    // A bound of zero is spent as the close begins: nothing is handed over, by any way of ending.
+    let zero = Setup {
+        stuck: Some(std::time::Duration::ZERO),
+        ..Setup::open(Kind::Lanes)
+    };
+    let stay = Do {
+        flow: Flow::Continue,
+        reliable: 0,
+        ..LEAVE
+    };
+    for plan in [LEAVE, stay] {
+        let clock = Manual::default();
+        let ops = [Op::Turn, Op::Deliver(plan), Op::Turn];
+        let (mut real, _, calls) = pinned::<Wire>(zero, &clock, &ops);
+        assert_eq!(calls, [Went::Continue, Went::TimedOut]);
+        assert_eq!(real.edge(), (Vec::new(), 0, None));
+        assert_eq!((real.memory.links(), real.close()), (0, Went::Unsupported));
+    }
+    // A close begun by a command while the link opens, whose bound passes in the step given `Opened`.
+    let slow = Do {
+        slow: std::time::Duration::from_secs(10),
+        ..LEAVE
+    };
+    let dialing = Setup {
+        opens: None,
+        opened: slow,
+        ..Setup::open(Kind::Lanes)
+    };
+    let asks = Do {
+        flow: Flow::Continue,
+        ..LEAVE
+    };
+    let clock = Manual::default();
+    let ops = [Op::Command(asks), Op::Turn, Op::Opens(true), Op::Turn];
+    let (real, _, calls) = pinned::<Wire>(dialing, &clock, &ops);
+    assert_eq!(calls, [Went::Continue, Went::Pending, Went::TimedOut]);
+    assert_eq!(
+        (real.edge(), real.memory.links()),
+        ((Vec::new(), 0, None), 0)
+    );
+    // The owner's close of a session whose machine began one is under the bound that began then.
+    let clock = Manual::default();
+    let ops = [Op::Turn, Op::Settles(false), Op::Deliver(LEAVE), Op::Turn];
+    let (mut real, _, calls) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
+    assert_eq!(calls, [Went::Continue, Went::Break]);
+    real.apply(Op::Settles(true));
+    real.apply(Op::Advance(std::time::Duration::from_secs(10)));
+    assert_eq!(real.close(), Went::TimedOut);
+    assert_eq!(real.edge(), (vec![(false, false)], 0, None));
+}
+
+#[test]
+fn a_close_status_the_link_cannot_carry_is_refused_and_no_later_close_succeeds() {
+    // A plain reply has nowhere to put a status; without one its close settles at once.
+    for (close, turn, later) in [
+        (Some(7), Went::Unsupported, Went::Unsupported),
+        (None, Went::Break, Went::Closed),
+    ] {
+        let leave = Do {
+            close: Some(close),
+            ..LEAVE
+        };
+        let clock = Manual::default();
+        let ops = [Op::Turn, Op::Deliver(leave), Op::Turn];
+        let (mut real, _, calls) = pinned::<Downlink<Do>>(Setup::open(Kind::Plain), &clock, &ops);
+        assert_eq!(calls, [Went::Continue, turn]);
+        assert_eq!((real.memory.links(), real.close()), (0, later));
+    }
+    let clock = Manual::default();
+    let (mut real, ..) = pinned::<Downlink<Do>>(Setup::open(Kind::Plain), &clock, &[Op::Turn]);
+    assert_eq!(real.close(), Went::Closed);
+    // An edge that refuses the status after it took the last frame: the link is dropped unsettled.
+    let refuses = Setup {
+        refuses: true,
+        ..Setup::open(Kind::Lanes)
+    };
+    let clock = Manual::default();
+    let ops = [Op::Turn, Op::Deliver(LEAVE), Op::Turn];
+    let (mut real, _, calls) = pinned::<Wire>(refuses, &clock, &ops);
+    assert_eq!(calls, [Went::Continue, Went::Unsupported]);
+    assert_eq!(real.edge(), (vec![(false, false)], 0, None));
+    assert_eq!(real.close(), Went::Unsupported);
+    // So is a link aborted after the edge took a frame, and one whose read failed.
+    for end in [Op::Abort, Op::Cut] {
+        let stay = Do {
+            close: None,
+            flow: Flow::Continue,
+            ..LEAVE
+        };
+        let clock = Manual::default();
+        let ops = [Op::Turn, Op::Deliver(stay), Op::Turn, end, Op::Turn];
+        let (mut real, ..) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
+        assert_eq!((real.edge().0.len(), real.memory.links()), (1, 0));
+        assert_eq!(real.close(), Went::Unsupported);
+    }
+    // A dial that never opened closes with success only when nothing is owed.
+    for (owed, later) in [(Do::default(), Went::Closed), (LEAVE, Went::Unsupported)] {
+        let failed = Setup {
+            opens: Some(false),
+            ..Setup::open(Kind::Lanes)
+        };
+        let clock = Manual::default();
+        let asks = Do {
+            flow: Flow::Continue,
+            ..owed
+        };
+        let (mut real, ..) = pinned::<Wire>(failed, &clock, &[Op::Command(asks), Op::Turn]);
+        assert_eq!(real.close(), later);
+    }
+}

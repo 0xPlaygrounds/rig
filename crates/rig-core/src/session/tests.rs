@@ -1380,8 +1380,19 @@ mod lanes {
             let mut session = Session::from_opened(Folds, Opened::duplex(up, down));
             assert!(matches!(run(&mut session, &now).1, Last::Done));
             let mut closing = Box::pin(session.close(&now));
-            assert!(matches!(closing.as_mut().poll(cx), Poll::Ready(Ok(_))));
+            // The peer's end leaves a link to close; a read that failed dropped it unsettled.
+            let failed = matches!(end(), Some(Err(_)));
+            let closed = closing.as_mut().poll(cx).map(|closed| closed.err());
+            match (failed, closed) {
+                (false, Poll::Ready(None)) => {}
+                (true, Poll::Ready(Some(error))) => assert!(unsupported(&error), "{error:?}"),
+                (_, closed) => panic!("{closed:?}"),
+            }
         }
+    }
+
+    fn unsupported(error: &ProviderError) -> bool {
+        matches!(error, ProviderError::Link(LinkError::Unsupported { .. }))
     }
 
     /// Sends a frame when its link ends, and goes on.

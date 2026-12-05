@@ -374,7 +374,12 @@ where
         _lane: L,
     ) -> Poll<Result<(), ProviderError>> {
         let this = self.get_mut();
-        let Some(up) = this.up.as_mut().filter(|_| !this.finishing) else {
+        // A sink that a finish or a close shut, or is shutting, takes no frame.
+        let Some(up) = this
+            .up
+            .as_mut()
+            .filter(|_| !this.finishing && !this.sink_closed)
+        else {
             return Poll::Ready(Err(unsupported(L::MAIN, "a send on a closed folded link")));
         };
         // One frame between the session and the socket: the last one must have left.

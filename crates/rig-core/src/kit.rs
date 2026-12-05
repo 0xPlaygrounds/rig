@@ -1,8 +1,8 @@
 //! The test kit of the link contract: a memory link with real lanes and
 //! scripted per-lane readiness, the same as a folded link, a manual clock,
 //! and seeded interleavings to show a machine does not depend on order
-//! between lanes. [`model`] holds the lane lifecycle as a model, to compare
-//! a session on any edge with.
+//! between lanes. [`model`] holds the lane lifecycle as a model and
+//! [`ending`] a session's ending, each to compare a session on any edge with.
 //!
 //! ```
 //! use rig_core::kit::interleave;
@@ -11,6 +11,7 @@
 //! assert_eq!(merged.len(), 4);
 //! ```
 
+pub mod ending;
 pub mod model;
 
 use std::collections::VecDeque;
@@ -23,7 +24,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::driver::Opened;
-use crate::error::ProviderError;
+use crate::error::{LinkError, ProviderError};
 use crate::link::{Close, DatagramLink, End, Lane, Link, LinkMode, Outgoing, Protocol, Recv, Sent};
 use crate::session::Clock;
 use crate::wasm_compat::WasmCompatSend;
@@ -40,6 +41,16 @@ pub struct Script<P: Protocol> {
     pub flushes: bool,
     /// Whether a close settles.
     pub settles: bool,
+    /// Whether the sending side failed: readiness, a lane end, a flush and a
+    /// close each return [`ProviderError::Truncated`].
+    pub broken: bool,
+    /// Whether the next read, once `inbound` is empty, fails with
+    /// [`ProviderError::Truncated`]. It fails once.
+    pub cut: bool,
+    /// Whether a close status is refused with [`LinkError::Unsupported`].
+    pub refuses: bool,
+    /// Whether the link was read again after it delivered `Closed` or an error.
+    pub overread: bool,
     /// Datagrams the link still has room for.
     pub room: usize,
     /// Frames taken, in hand-over order.
@@ -50,7 +61,26 @@ pub struct Script<P: Protocol> {
     pub ends: Vec<(P::Lane, End)>,
     /// The close the link was given, once closed.
     pub closed: Option<Option<Close>>,
+    ended: bool,
     waker: Option<Waker>,
+}
+
+impl<P: Protocol> Script<P> {
+    /// The error of a sending side that failed.
+    fn sends(&self) -> Result<(), ProviderError> {
+        match self.broken {
+            true => Err(ProviderError::Truncated),
+            false => Ok(()),
+        }
+    }
+
+    /// The error of a close status the link refuses.
+    fn carries(&self, status: bool) -> Result<(), ProviderError> {
+        match status && self.refuses {
+            true => Err(LinkError::unsupported("a close status on this memory link").into()),
+            false => Ok(()),
+        }
+    }
 }
 
 /// A memory link, and the handle a test scripts it with.
@@ -70,11 +100,16 @@ impl<P: Protocol> Default for Memory<P> {
             shuffle: None,
             flushes: true,
             settles: true,
+            broken: false,
+            cut: false,
+            refuses: false,
+            overread: false,
             room: usize::MAX,
             sent: Vec::new(),
             datagrams: Vec::new(),
             ends: Vec::new(),
             closed: None,
+            ended: false,
             waker: None,
         })))
     }
@@ -123,6 +158,7 @@ where
 
     fn ready(&self, cx: &mut Context<'_>, lane: P::Lane) -> Poll<Result<(), ProviderError>> {
         let mut script = self.script();
+        script.sends()?;
         let mut pending = script.blocked.contains(&lane);
         if let Some(seed) = &mut script.shuffle {
             // xorshift: a lane is ready on about half its polls.
@@ -152,11 +188,15 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Recv<P::Down, P::Lane>, ProviderError>> {
         let mut script = self.script();
-        if let Some(recv) = script.inbound.pop_front() {
-            return Poll::Ready(Ok(recv));
-        }
-        script.waker = Some(cx.waker().clone());
-        Poll::Pending
+        script.overread |= script.ended;
+        let next = script.inbound.pop_front().map(Ok);
+        let cut = next.is_none() && std::mem::take(&mut script.cut);
+        let Some(next) = next.or(cut.then_some(Err(ProviderError::Truncated))) else {
+            script.waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        script.ended = matches!(next, Ok(Recv::Closed(_)) | Err(_));
+        Poll::Ready(next)
     }
 
     fn poll_ready(
@@ -173,12 +213,15 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
     }
 
     fn end(self: Pin<&mut Self>, lane: P::Lane, how: End) -> Result<(), ProviderError> {
-        self.script().ends.push((lane, how));
+        let mut script = self.script();
+        script.sends()?;
+        script.ends.push((lane, how));
         Ok(())
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
         let mut script = self.script();
+        script.sends()?;
         match script.flushes {
             true => Poll::Ready(Ok(())),
             false => {
@@ -194,6 +237,8 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
         close: Option<&Close>,
     ) -> Poll<Result<(), ProviderError>> {
         let mut script = self.script();
+        script.sends()?;
+        script.carries(close.is_some())?;
         match script.settles {
             true => {
                 script.closed = Some(close.cloned());
@@ -228,9 +273,13 @@ impl<P: Protocol> futures::Sink<Outgoing<P::Up>> for Memory<P> {
     }
 
     fn start_send(self: Pin<&mut Self>, item: Outgoing<P::Up>) -> Result<(), ProviderError> {
+        let mut script = self.script();
         match item {
-            Outgoing::Frame(frame) => self.script().sent.push((P::Lane::MAIN, frame)),
-            Outgoing::Close(close) => self.script().closed = Some(Some(close)),
+            Outgoing::Frame(frame) => script.sent.push((P::Lane::MAIN, frame)),
+            Outgoing::Close(close) => {
+                script.carries(true)?;
+                script.closed = Some(Some(close));
+            }
         }
         Ok(())
     }
@@ -241,6 +290,7 @@ impl<P: Protocol> futures::Sink<Outgoing<P::Up>> for Memory<P> {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
         let mut script = self.script();
+        script.sends()?;
         match script.settles {
             true => {
                 script.closed.get_or_insert(None);

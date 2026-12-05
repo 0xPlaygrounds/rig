@@ -314,9 +314,11 @@ impl<P: Protocol, E> Tx<P, E> {
     /// with `close`. From this step on the link is not read: the machine
     /// is stepped with no more of its frames or lane events, and what the
     /// peer still sends is the edge's to discard while its shutdown
-    /// settles. The turn that settles it is `Break`. A step that calls this
-    /// and returns `Break` has its close driven once, in that turn: one
-    /// that does not settle there is left to [`Session::close`].
+    /// settles. The turn that settles it is `Break`. The first call decides
+    /// the status: a later call changes nothing. The close is driven at
+    /// each hand-over of a turn from this step's own, under the rules of
+    /// [`Session`]'s ending table; a session that ended before it settled
+    /// leaves it to [`Session::close`].
     ///
     /// Two things follow from not reading. A peer's `Stopped` cannot clear
     /// a lane that is blocked and a peer's `Closed` or `Reset` is not seen,
@@ -324,7 +326,7 @@ impl<P: Protocol, E> Tx<P, E> {
     /// [`LinkError::CloseTimedOut`]. And the machine is never stepped with
     /// [`Input::Closed`] for a close it began.
     pub fn close(&mut self, close: Option<Close>) {
-        self.close = Some(close);
+        self.close.get_or_insert(close);
     }
 
     /// Whether anything waits for the edge.
@@ -454,6 +456,32 @@ impl Clock for web_time::Instant {
 /// One session: a machine, the link it reads and writes, and the frames it
 /// has not handed to the edge yet. It is the only place a frame is read or
 /// sent, or a timer armed.
+///
+/// How a session ends is one table, kept by one private function, and the
+/// crate's `CONTRACT.md` has it in full. A session is over after a turn or
+/// a command that returned `Break` or an error, and after a step given the
+/// link's `Closed` or `Failed`: every later turn is `Break`, a later
+/// command is not stepped, and neither hands anything over or checks a
+/// bound. Its link is in one of these states:
+///
+/// | Link | How it got there | A later [`close`](Self::close) |
+/// |---|---|---|
+/// | opening, open | the dial; the link's `Opened` | drives the close: `Ok` once it settled |
+/// | close begun | [`Tx::close`], or `close` itself | the same close, under the bound that began at its first hand-over |
+/// | ended by the peer | the link's `Closed` was stepped; the link is kept | drives the close: `Ok` once it settled |
+/// | settled in order | the close's shutdown settled; that turn was `Break` | `Ok` |
+/// | never opened | the dial failed, or the link was let go of while opening | `Ok` with nothing owed; [`LinkError::Unsupported`] with a reliable frame queued or a close status asked for |
+/// | dropped | opened, then: a read error, an error of the edge, a failed step, [`LinkError::Stuck`], [`LinkError::CloseTimedOut`], a status the link refused, [`abort`](Self::abort) | [`LinkError::Unsupported`] |
+///
+/// A hand-over is what a turn does before it reads and again after a step
+/// that returned `Ok` on an input other than `Closed` or `Failed`, and what
+/// every poll of `close` does. In this order: the close's bound (it begins
+/// at the first hand-over with a close asked for, and once
+/// [`Limits::stuck`] has passed since, the result is
+/// [`LinkError::CloseTimedOut`] and nothing more is handed over or shut
+/// down); expiry and the stuck bound; frames, lane ends and a flush; then,
+/// with a close asked for and nothing left queued, the edge's shutdown
+/// with the status. A command hands nothing over.
 pub struct Session<M: Machine> {
     pub(crate) machine: M,
     link: State<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>,
@@ -464,16 +492,27 @@ pub struct Session<M: Machine> {
     /// The deadline already past when the last turn stepped a frame, and the last one ticked.
     late: Option<Duration>,
     ticked: Option<Duration>,
-    /// When the machine's close began.
+    /// When the close began: its first hand-over, by a turn or by [`Session::close`].
     closing: Option<Duration>,
-    /// Whether a turn ended the session. Its link is kept until aborted.
+    /// Whether a turn or a command ended the session. A link that is open is kept until aborted.
     over: bool,
 }
 
 enum State<D, U, L: Lane, Mode: crate::link::LinkMode> {
     Opening(Opening<D, U, L, Mode>),
     Open(Frames<D, U, L>),
-    Closed,
+    Gone(Gone),
+}
+
+/// How a link that is gone ended.
+#[derive(Clone, Copy)]
+enum Gone {
+    /// Its close settled in order.
+    Settled,
+    /// It never opened: the dial failed, or the session let go of it first.
+    Unopened,
+    /// It opened, and was dropped with no close that settled.
+    Dropped,
 }
 
 impl<M: Machine> Session<M> {
@@ -648,21 +687,106 @@ impl<M: Machine> Session<M> {
         Ok(())
     }
 
-    /// Close the link in order once it opened and everything queued has gone.
-    fn poll_closing(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ProviderError>> {
-        let link = match &mut self.link {
-            State::Open(Frames::Link(link)) => link,
-            State::Opening(_) => return Poll::Pending,
-            _ => return Poll::Ready(Ok(())),
+    /// One hand-over, and the one owner of how a link ends: every rule of
+    /// the ending table is here and in [`Self::drive`]. `Some` once the
+    /// link is gone, `Ok` when its close settled in order or it never
+    /// opened with nothing owed. `owner` is [`Self::close`]: it opens a
+    /// link that is still opening without stepping the machine, and is
+    /// told how a link that is already gone ended.
+    fn ending(
+        &mut self,
+        cx: &mut Context<'_>,
+        clock: &impl Clock,
+        now: Duration,
+        budget: &mut usize,
+        owner: bool,
+    ) -> Option<Result<(), ProviderError>> {
+        let Poll::Ready(ended) = self.drive(cx, clock, now, budget, owner) else {
+            return None;
         };
-        if self.tx.lanes.waits() {
-            return Poll::Pending;
+        if ended.is_ok() && !matches!(self.link, State::Gone(_)) {
+            self.link = State::Gone(Gone::Settled);
         }
-        let close = self.tx.close.as_ref().and_then(Option::as_ref);
-        let closed = ready!(link.link().poll_close(cx, close));
-        self.link = State::Closed;
-        self.timer = None;
-        Poll::Ready(closed)
+        // An error drops the link; one that is gone keeps how it ended.
+        self.abort();
+        Some(ended)
+    }
+
+    /// The steps of [`Self::ending`], in the table's order. Ready when the link ended.
+    fn drive(
+        &mut self,
+        cx: &mut Context<'_>,
+        clock: &impl Clock,
+        now: Duration,
+        budget: &mut usize,
+        owner: bool,
+    ) -> Poll<Result<(), ProviderError>> {
+        let status = self.tx.close.as_ref();
+        if let State::Gone(gone) = self.link {
+            // Nothing can take what a link that is gone was owed.
+            let owed = self.tx.lanes.reliable > 0 || status.is_some_and(Option::is_some);
+            let what = match gone {
+                Gone::Settled => return Poll::Ready(Ok(())),
+                Gone::Unopened if !owed => return Poll::Ready(Ok(())),
+                Gone::Unopened => {
+                    "a close with a reliable frame or a status on a link that never opened"
+                }
+                Gone::Dropped => "a close of a link that was dropped without settling",
+            };
+            return Poll::Ready(Err(LinkError::unsupported(what).into()));
+        }
+        // A close past its bound is over before anything more is handed over, opened or shut down.
+        if status.is_some() {
+            let began = *self.closing.get_or_insert(now);
+            let stuck = self.tx.lanes.limits.stuck;
+            if let Some(bound) = stuck.filter(|bound| now.saturating_sub(began) >= *bound) {
+                return Poll::Ready(Err(LinkError::CloseTimedOut(bound).into()));
+            }
+        }
+        self.tx.lanes.keep(now, status.is_some())?;
+        if owner
+            && let State::Opening(opening) = &mut self.link
+            && let Poll::Ready(opened) = Pin::new(opening).poll(cx)
+        {
+            self.link = State::Open(opened?.frames);
+        }
+        self.pump(cx, clock, budget)?;
+        let Some(status) = &self.tx.close else {
+            return Poll::Pending;
+        };
+        match &mut self.link {
+            State::Open(Frames::Link(_)) if self.tx.lanes.waits() => Poll::Pending,
+            State::Open(Frames::Link(link)) => link.link().poll_close(cx, status.as_ref()),
+            // A plain reply has nothing to shut down, and nowhere to put a status.
+            State::Open(_) if status.is_some() => Poll::Ready(Err(LinkError::unsupported(
+                "a close status on a plain reply",
+            )
+            .into())),
+            State::Open(_) => Poll::Ready(Ok(())),
+            _ => Poll::Pending,
+        }
+    }
+
+    /// Whether the session ended: nothing more is stepped or handed over by a turn.
+    fn ended(&self) -> bool {
+        self.over || matches!(self.link, State::Gone(_))
+    }
+
+    /// When the close's bound passes. A bound past what a `Duration` holds has no time.
+    fn bound(&self) -> Option<Duration> {
+        let bound = self.closing.zip(self.tx.lanes.limits.stuck);
+        bound.and_then(|(began, stuck)| began.checked_add(stuck))
+    }
+
+    /// Poll the one timer, armed for `at`: an earlier time replaces it, a
+    /// later one waits it out. Whether the timer that fired was armed for `at`.
+    fn wait(&mut self, cx: &mut Context<'_>, clock: &impl Clock, at: Duration) -> Poll<bool> {
+        self.timer.take_if(|(armed, _)| *armed > at);
+        let (_, timer) = self
+            .timer
+            .get_or_insert_with(|| (at, Box::pin(clock.wait_until(at))));
+        ready!(timer.as_mut().poll(cx));
+        Poll::Ready(self.timer.take().is_some_and(|(armed, _)| armed == at))
     }
 
     /// Run one turn: drop what expired, hand the edge the frames it can
@@ -674,14 +798,16 @@ impl<M: Machine> Session<M> {
     /// due tick, but the tick follows a frame that leaves a deadline already
     /// past where it was. `Break`, the step's error, a stuck send and the
     /// link's end or failure each end the session: every later turn is
-    /// `Break`, hands nothing over and checks no bound. The turn of a step
-    /// that returns `Break` on a link that has not ended still hands over
-    /// what the step queued, inside this poll's budget, and drives a close
-    /// the step asked for once. A step given the link's end or failure
-    /// hands nothing over. What an ended session still holds is sent by
-    /// [`Self::close`] where the link lives, and abandoned with the link
-    /// otherwise. An error drops the link at once; otherwise [`Self::abort`]
-    /// does, after the last events. While [`Limits::events`] events wait,
+    /// `Break`, hands nothing over and checks no bound. After a step that
+    /// returned `Ok` on any other input, `Break` too, the turn hands over
+    /// what the step queued, inside this poll's budget, as the ending table
+    /// of [`Session`] says: a close the step asked for is under its bound
+    /// from there, and the turn in which it settles is `Break`. A step
+    /// given the link's end or failure hands nothing over. What an ended
+    /// session still holds is sent by [`Self::close`] where the link is
+    /// kept, and abandoned with the link otherwise. An error, of a step, of
+    /// the edge or of a read, drops the link at once; otherwise
+    /// [`Self::abort`] does, after the last events. While [`Limits::events`] events wait,
     /// the link is not read, and taking one does not wake a pending turn:
     /// the owner takes events between turns. Nor is it read once a step
     /// called [`Tx::close`]. A frame or a lane event that
@@ -691,7 +817,7 @@ impl<M: Machine> Session<M> {
     /// that many, all dropped, the turn wakes itself and is pending.
     pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Turn> {
         // An ended session hands nothing over and checks no bound.
-        if self.over || matches!(self.link, State::Closed) {
+        if self.ended() {
             return Poll::Ready(Ok(ControlFlow::Break(())));
         }
         let mut budget = self.tx.lanes.limits.budget.max(1);
@@ -701,9 +827,9 @@ impl<M: Machine> Session<M> {
             // A full link is flushed every turn: the edge may hold a frame its lane could not take.
             let full = matches!(self.link, State::Open(Frames::Link(_)));
             if (full || self.tx.pending())
-                && let Some(turn) = self.hand_over(cx, clock, now, &mut budget)
+                && let Some(ended) = self.ending(cx, clock, now, &mut budget, false)
             {
-                return Poll::Ready(turn);
+                return Poll::Ready(ended.map(|()| ControlFlow::Break(())));
             }
             let due = self.machine.deadline().filter(|t| self.ticked != Some(*t));
             let past = due.filter(|at| *at < now);
@@ -711,18 +837,14 @@ impl<M: Machine> Session<M> {
             let reading =
                 self.tx.close.is_none() && self.tx.events.len() < self.tx.lanes.limits.events;
             let polled = match &mut self.link {
-                State::Closed => return Poll::Ready(Ok(ControlFlow::Break(()))),
+                State::Gone(_) => return Poll::Ready(Ok(ControlFlow::Break(()))),
                 _ if past.is_some() && past == self.late => Poll::Ready(Input::Tick),
                 State::Opening(opening) => Pin::new(opening).poll(cx).map(|opened| match opened {
                     Ok(Opened { frames, meta, .. }) => {
                         self.link = State::Open(frames);
                         Input::Opened(meta)
                     }
-                    Err(error) => {
-                        // A completed opening is not polled again, by a later close either.
-                        self.link = State::Closed;
-                        Input::Failed(error)
-                    }
+                    Err(error) => Input::Failed(error),
                 }),
                 State::Open(frames) if reading => frames.poll_recv(cx).map(|next| match next {
                     Ok(Recv::Frame(lane, frame)) => Input::Frame(lane, frame),
@@ -737,25 +859,14 @@ impl<M: Machine> Session<M> {
                 Poll::Ready(input) => input,
                 Poll::Pending => {
                     // One timer, for the earliest of the deadline, the next expiry and the bounds.
-                    // A bound past what a `Duration` holds arms none.
-                    let bound = self
-                        .closing
-                        .zip(self.tx.lanes.limits.stuck)
-                        .and_then(|(at, stuck)| at.checked_add(stuck));
                     let queues = self.tx.lanes.wake_at(self.tx.close.is_some());
-                    let wake = [due, queues, bound].into_iter().flatten().min();
+                    let wake = [due, queues, self.bound()].into_iter().flatten().min();
                     let Some(at) = wake else {
                         self.timer = None;
                         return Poll::Pending;
                     };
-                    // An earlier time replaces the timer; a later one waits it out.
-                    self.timer.take_if(|(armed, _)| *armed > at);
-                    let (_, timer) = self
-                        .timer
-                        .get_or_insert_with(|| (at, Box::pin(clock.wait_until(at))));
-                    ready!(timer.as_mut().poll(cx));
                     // A timer that fired before the clock read its time is armed again.
-                    let fired = self.timer.take().is_some_and(|(armed, _)| armed == at);
+                    let fired = ready!(self.wait(cx, clock, at));
                     if fired && due == Some(at) && clock.now() >= at {
                         Input::Tick
                     } else {
@@ -780,42 +891,14 @@ impl<M: Machine> Session<M> {
             self.late = past.filter(|_| matches!(input, Input::Frame(..)));
             self.ticked = due.filter(|_| matches!(input, Input::Tick)).or(self.ticked);
             let last = matches!(input, Input::Closed(_) | Input::Failed(_));
+            // A link that failed is dropped before its machine hears of it: neither a
+            // completed opening nor a read that failed is polled again, by a later close either.
+            if matches!(input, Input::Failed(_)) {
+                self.abort();
+            }
             let pump = Some((cx, clock, &mut budget));
             return Poll::Ready(self.step(clock.now(), input, last, pump));
         }
-    }
-
-    /// The first part of a turn: expiry and the bounds, the hand-over, and
-    /// the machine's close. `Some` when it ended the session.
-    fn hand_over(
-        &mut self,
-        cx: &mut Context<'_>,
-        clock: &impl Clock,
-        now: Duration,
-        budget: &mut usize,
-    ) -> Option<Turn> {
-        let closing = self.tx.close.is_some();
-        let began = closing.then(|| *self.closing.get_or_insert(now));
-        // A close past its bound is over before anything more is handed over or accepted.
-        let bound = self.tx.lanes.limits.stuck.zip(began);
-        let spent = bound.filter(|(bound, began)| now.saturating_sub(*began) >= *bound);
-        let mut kept = match spent {
-            Some((bound, _)) => Err(LinkError::CloseTimedOut(bound).into()),
-            None => self.tx.lanes.keep(now, closing),
-        };
-        if kept.is_ok() {
-            kept = self.pump(cx, clock, budget);
-        }
-        if kept.is_ok()
-            && closing
-            && let Poll::Ready(closed) = self.poll_closing(cx)
-        {
-            self.over = true;
-            return Some(closed.map(|()| ControlFlow::Break(())));
-        }
-        let error = kept.err()?;
-        self.abort();
-        Some(Err(error))
     }
 
     /// Step the machine, then hand the edge what the step queued, unless the
@@ -829,27 +912,14 @@ impl<M: Machine> Session<M> {
     ) -> Turn {
         self.tx.lanes.now = now;
         let mut flow = self.machine.step(now, input, &mut self.tx);
-        self.over = last || !matches!(flow, Ok(ControlFlow::Continue(())));
-        let live = flow.is_ok() && !last;
+        let live = flow.is_ok() && !last && self.tx.pending();
         // The step took time: the clock is read again before its frames are handed over.
-        if let Some((cx, clock, budget)) = pump.filter(|_| live && self.tx.pending()) {
-            let closing = self.tx.close.is_some();
-            let mut handed = self.tx.lanes.keep(clock.now(), closing);
-            if handed.is_ok() {
-                handed = self.pump(cx, clock, budget);
-            }
-            // No later turn drives the close of the step that ended the session.
-            if handed.is_ok()
-                && self.over
-                && closing
-                && let Poll::Ready(closed) = self.poll_closing(cx)
-            {
-                handed = closed;
-            }
-            if let Err(error) = handed {
-                flow = Err(error);
-            }
+        if let Some((cx, clock, budget)) = pump.filter(|_| live)
+            && let Some(ended) = self.ending(cx, clock, clock.now(), budget, false)
+        {
+            flow = ended.map(|()| ControlFlow::Break(()));
         }
+        self.over = last || !matches!(flow, Ok(ControlFlow::Continue(())));
         flow.inspect_err(|_| self.abort())
     }
 
@@ -862,18 +932,26 @@ impl<M: Machine> Session<M> {
     /// the step queued leaves at the next turn. A command stepped before
     /// the link opened queues like any other: its frames can expire, and a
     /// reliable one can fail the session as stuck, before the dial completes.
-    /// A command whose step ends the session has no next turn: what that
-    /// step queued is sent by [`Self::close`], or abandoned with the link.
+    /// A command hands nothing over, so one whose step ends the session has
+    /// no next turn: what that step queued is sent by [`Self::close`], or
+    /// abandoned with the link. A step that fails drops the link. On a
+    /// session that ended the machine is not stepped, and the result is `Break`.
     pub fn command(&mut self, now: Duration, command: M::Command) -> Turn {
-        if self.over || matches!(self.link, State::Closed) {
+        if self.ended() {
             return Ok(ControlFlow::Break(()));
         }
         self.step::<web_time::Instant>(now, Input::Command(command), false, None)
     }
 
-    /// Abort: nothing more is read or sent. Dropping the session does the same.
+    /// Abort: nothing more is read or sent. Dropping the session does the
+    /// same. A link that had opened is dropped unsettled, and a later
+    /// [`Self::close`] says so; one that is already gone stays as it ended.
     pub fn abort(&mut self) {
-        self.link = State::Closed;
+        self.link = State::Gone(match self.link {
+            State::Opening(_) => Gone::Unopened,
+            State::Open(_) => Gone::Dropped,
+            State::Gone(gone) => gone,
+        });
         self.timer = None;
     }
 
@@ -909,13 +987,21 @@ impl<M: Machine> Session<M> {
     /// edge's orderly shutdown settled. It does not mean the peer's
     /// application read anything. A link that is still opening is waited
     /// for first, and the machine is not stepped with its opening. Bounded
-    /// by [`Limits::stuck`] on `clock`, from the first poll: past it the
+    /// by [`Limits::stuck`] on `clock`, from the first poll, or from the
+    /// hand-over that began a close the machine had asked for: past it the
     /// link is dropped and the result is [`LinkError::CloseTimedOut`]. The
     /// bound is checked first in every poll: a shutdown that would settle
     /// after it is not accepted. Dropping the future drops the link too.
-    /// A session whose link is already gone (a failed opening, an abort)
-    /// while reliable frames are queued fails with
-    /// [`LinkError::Unsupported`]: nothing can take them.
+    ///
+    /// On a session that ended it closes the link the session kept, with
+    /// what it still holds and the status the machine asked for. The one
+    /// other success is a link that never opened with nothing owed. A link
+    /// that never opened with a reliable frame queued or a close status
+    /// asked for, and a link that opened and was dropped without settling
+    /// (an error, an [`abort`](Self::abort)), fail with
+    /// [`LinkError::Unsupported`]. A plain reply has no shutdown: its close
+    /// settles at once, and a status asked for it is
+    /// [`LinkError::Unsupported`]. The table on [`Session`] has every case.
     ///
     /// A drop, an [`abort`](Self::abort) and a failed step start no new
     /// orderly end. What a `finish` had already handed to the edge stays
@@ -956,48 +1042,20 @@ impl<M: Machine> Session<M> {
     /// ```
     pub async fn close(mut self, clock: &impl Clock) -> Result<M, ProviderError> {
         self.tx.close.get_or_insert(None);
-        let (bound, began) = (self.tx.lanes.limits.stuck, clock.now());
-        // A bound past what a `Duration` holds arms no timer: each poll still checks it.
-        let at = bound.and_then(|bound| began.checked_add(bound));
-        let mut timer = at.map(|at| Box::pin(clock.wait_until(at)));
-        let closed = std::future::poll_fn(|cx| {
-            // Past the bound nothing more is handed over, and no shutdown is accepted.
-            let now = clock.now();
-            if let Some(bound) = bound.filter(|bound| now.saturating_sub(began) >= *bound) {
-                return Poll::Ready(Err(LinkError::CloseTimedOut(bound).into()));
-            }
-            if let State::Opening(opening) = &mut self.link {
-                match Pin::new(opening).poll(cx) {
-                    Poll::Ready(Ok(opened)) => self.link = State::Open(opened.frames),
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => {}
+        std::future::poll_fn(|cx| {
+            loop {
+                let mut budget = self.tx.lanes.limits.budget.max(1);
+                if let Some(closed) = self.ending(cx, clock, clock.now(), &mut budget, true) {
+                    return Poll::Ready(closed);
                 }
-            }
-            let mut budget = self.tx.lanes.limits.budget.max(1);
-            let kept = self.tx.lanes.keep(now, true);
-            if let Err(error) = kept.and_then(|()| self.pump(cx, clock, &mut budget)) {
-                return Poll::Ready(Err(error));
-            }
-            // A link that is gone took nothing: the reliable frames still queued were not sent.
-            if matches!(self.link, State::Closed) && self.tx.lanes.reliable > 0 {
-                let what = "a close with reliable frames unsent on a link that is gone";
-                return Poll::Ready(Err(LinkError::unsupported(what).into()));
-            }
-            if let Poll::Ready(closed) = self.poll_closing(cx) {
-                return Poll::Ready(closed);
-            }
-            match (&mut timer, bound) {
-                (Some(timer), Some(bound)) => timer
-                    .as_mut()
-                    .poll(cx)
-                    .map(|()| Err(LinkError::CloseTimedOut(bound).into())),
-                _ => Poll::Pending,
+                // A bound that has no time arms no timer: each poll still checks it.
+                let Some(at) = self.bound() else {
+                    return Poll::Pending;
+                };
+                ready!(self.wait(cx, clock, at));
             }
         })
-        .await;
-        // A close that failed or timed out drops the link: nothing more is finished.
-        self.abort();
-        closed?;
+        .await?;
         Ok(self.machine)
     }
 

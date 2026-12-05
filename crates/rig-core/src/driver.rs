@@ -498,7 +498,9 @@ impl<F: WasmCompatSend + 'static, U: WasmCompatSend + 'static, L: Lane> Opened<F
     /// Its close: the status, if one was given, is sent as
     /// [`Outgoing::Close`], then `up` is closed, then `down` is read until
     /// the peer's close or the stream's end. Frames read meanwhile are
-    /// discarded, and a read error is the close's error. What counts as the
+    /// discarded, and a read error is the close's error. Once `up` is
+    /// closed, by a finish or by a close, a frame the session still hands
+    /// over is [`LinkError::Unsupported`]. What counts as the
     /// stream's end after this side's close began (a peer that drops the
     /// socket without answering, say) is the edge's to define in `down`.
     ///
