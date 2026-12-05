@@ -46,6 +46,9 @@ It needs Rust 1.97.1 or newer and runs on Linux and macOS.
 - `/update` updates rig and restarts it on the same session.
 - `rig -p "fix the failing test"` answers one prompt and exits. Add `--json`
   to get the run as JSON lines.
+- `rig --json` stays running for a script or another agent to drive: one
+  request per line on stdin, one event per line on stdout, until stdin
+  closes. `rig help-agents` prints the whole protocol.
 
 Its tools, commands, sessions, sign-in and terminal view are each a Bevy
 plugin, so any of them can be turned off, replaced or added to. The
