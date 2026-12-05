@@ -1606,6 +1606,7 @@ async fn replay_request(
         &state.interactions,
         |_, interaction| {
             (interaction.when.withheld.is_some() || interaction.reply.withheld.is_some())
+                && interaction.link.is_none()
                 && request_line_matches(policy, &request, &interaction.when)
         },
         |_| 0,

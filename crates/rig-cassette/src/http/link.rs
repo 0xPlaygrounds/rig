@@ -48,7 +48,7 @@ use player::{Due, Player, Sent};
 /// The format this engine writes, and the only one it reads.
 const FORMAT: u32 = 1;
 
-/// The most bytes a fixture that holds a link may have.
+/// The most bytes a fixture that holds a link may have when recorded or committed.
 pub const MAX_LINK_FIXTURE: usize = 262_144;
 
 /// A link as the reply to the request that opened it.
@@ -199,6 +199,28 @@ fn scrubbed(scrubber: &mut Scrubber, text: &str) -> String {
     }
 }
 
+/// A close as it is held under its `layout`: its reason scrubbed where the
+/// layout keeps it, and `''` otherwise. Replay holds a sent close the same way.
+fn held_close(layout: Layout, scrubber: &mut Scrubber, close: Option<(u16, &str)>) -> Closed {
+    let reason = close.map(|(_, reason)| match layout {
+        Layout::Whole => scrubber.scrub_text(reason),
+        Layout::Fields(_) => String::new(),
+    });
+    let code = close.map(|(code, _)| code);
+    Closed { code, reason }
+}
+
+/// The kind of a frame, as a refusal names it.
+fn kind(frame: &Frame) -> &'static str {
+    match frame {
+        Frame::Text(_) => "text",
+        Frame::Binary(_) => "binary",
+        Frame::Ping(_) => "ping",
+        Frame::Pong(_) => "pong",
+        Frame::Close(_) => "close",
+    }
+}
+
 /// One message as the rules see it, parsed once.
 pub enum Message<'a> {
     /// A text message that is JSON.
@@ -227,9 +249,9 @@ pub enum Kind {
 pub enum Layout {
     /// Every field, after the scrubber. For a close, its reason too.
     Whole,
-    /// These fields only, each by its JSON pointer (an array index is `*`)
-    /// and type. A field outside the list refuses the message. A close
-    /// keeps its code and has its reason written as `''`.
+    /// These fields only, each by its JSON pointer (an array index is `*`, so
+    /// no key may be) and type. A field, a list or an object outside the list
+    /// refuses the message. A close keeps its code, with `''` for its reason.
     Fields(&'static [(&'static str, Kind)]),
 }
 
@@ -254,8 +276,8 @@ impl Like {
 /// last two are replay's.
 #[derive(Clone, Copy)]
 pub struct LinkRules {
-    /// Before a message goes to the live socket: an `Err` refuses the send,
-    /// and the message is not forwarded.
+    /// Before a text message or a close goes to the live socket: an `Err`
+    /// refuses the send, and it is not forwarded.
     pub before_send: fn(&Message<'_>) -> std::result::Result<(), &'static str>,
     /// For every message and close in both directions, before it is held:
     /// the layout it is held by. A kind with no layout is refused.
@@ -264,16 +286,16 @@ pub struct LinkRules {
     /// is delivered only once that send was made. A close always is one.
     pub causes: &'static [Like],
     /// Pairs of a send and an event: such a send needs the nearest earlier
-    /// such event to have been read, or it is [`CassetteError::LinkEarly`].
+    /// such event, if there is one, to have been read, or is [`CassetteError::LinkEarly`].
     pub needs: &'static [(Like, Like)],
 }
 
-/// What the recorder holds of `frame`, or the rule that refuses it. A ping
-/// and a pong are not recorded. The order is parse, `before_send`,
-/// `classify`, scrub.
+/// What the recorder holds of `frame`, or the rule that refuses it. The peer's
+/// ping or pong is not recorded, and this side's is refused. The order is
+/// parse, `before_send`, `classify`, scrub, the rules outside the scrubber's lock.
 fn capture(
     rules: &LinkRules,
-    scrubber: &mut Scrubber,
+    scrubber: &Mutex<Scrubber>,
     dir: Dir,
     frame: &Frame,
 ) -> std::result::Result<Option<Entry>, &'static str> {
@@ -284,45 +306,70 @@ fn capture(
         text,
         close,
     };
-    let (text, json) = match frame {
-        Frame::Ping(_) | Frame::Pong(_) => return Ok(None),
+    let sending = |message: &Message<'_>| match dir {
+        Dir::Up => (rules.before_send)(message),
+        Dir::Down => Ok(()),
+    };
+    let text = match frame {
+        Frame::Ping(_) | Frame::Pong(_) if dir == Dir::Down => return Ok(None),
+        Frame::Ping(_) | Frame::Pong(_) => return Err("control"),
         Frame::Binary(_) => return Err("binary"),
         Frame::Close(close) => {
             let status = close
                 .as_ref()
                 .map(|close| (close.code, close.reason.as_str()));
+            sending(&Message::Close(status))?;
             let layout = (rules.classify)(dir, &Message::Close(status))?;
-            let held = close.as_ref().map(|close| match layout {
-                Layout::Whole => scrubber.scrub_text(&close.reason),
-                Layout::Fields(_) => String::new(),
-            });
-            let code = close.as_ref().map(|close| close.code);
-            return Ok(Some(entry(None, Some(Closed { code, reason: held }))));
+            let held = held_close(layout, &mut lock(scrubber), status);
+            return Ok(Some(entry(None, Some(held))));
         }
-        Frame::Text(text) => match decode_json(text) {
-            Ok(json) => (text, Some(json)),
-            Err(crate::scrub::JsonFailure::DuplicateKey) => return Err("duplicate key"),
-            Err(crate::scrub::JsonFailure::Invalid) => (text, None),
-        },
+        Frame::Text(text) => text,
+    };
+    let mut json = match decode_json(text) {
+        Ok(json) => Some(json),
+        Err(crate::scrub::JsonFailure::DuplicateKey) => return Err("duplicate key"),
+        Err(crate::scrub::JsonFailure::Invalid) => None,
     };
     let message = json.as_ref().map_or(Message::Text(text), Message::Json);
-    if dir == Dir::Up {
-        (rules.before_send)(&message)?;
-    }
+    sending(&message)?;
     match ((rules.classify)(dir, &message)?, &json) {
         (Layout::Whole, _) => {}
         (Layout::Fields(kept), Some(json)) => fields(json, &mut String::new(), kept)?,
         (Layout::Fields(_), None) => return Err("layout"),
     }
-    Ok(Some(entry(Some(scrubbed(scrubber, text)), None)))
+    // The value the rules read is the one scrubbed and held.
+    let held = match &mut json {
+        Some(json) => {
+            lock(scrubber).scrub_json_value(None, json);
+            json.to_string()
+        }
+        None => lock(scrubber).scrub_text(text),
+    };
+    Ok(Some(entry(Some(held), None)))
 }
 
-/// Refuse a field of `value`, found at `at`, that `kept` does not list with its type.
+/// Refuse what `kept` does not list at `at`: a field with its type, or a list or object over none.
 fn fields(
     value: &Value,
     at: &mut String,
     kept: &[(&str, Kind)],
 ) -> std::result::Result<(), &'static str> {
+    let kind = match value {
+        Value::Object(_) | Value::Array(_) => None,
+        Value::String(_) => Some(Kind::String),
+        Value::Number(_) => Some(Kind::Number),
+        Value::Bool(_) => Some(Kind::Bool),
+        Value::Null => Some(Kind::Null),
+    };
+    let listed = |(pointer, listed): &(&str, Kind)| match (kind, pointer.strip_prefix(at.as_str()))
+    {
+        (Some(kind), Some("")) => *listed == kind,
+        (None, Some(under)) => under.starts_with('/'),
+        _ => false,
+    };
+    if !(kept.iter().any(listed) || (kind.is_none() && at.is_empty())) {
+        return Err("layout");
+    }
     let mut under = |key: &str, value: &Value| {
         let length = at.len();
         at.push('/');
@@ -331,20 +378,17 @@ fn fields(
         at.truncate(length);
         checked
     };
-    let kind = match value {
-        Value::Object(object) => {
-            return object.iter().try_for_each(|(key, value)| under(key, value));
-        }
-        Value::Array(array) => return array.iter().try_for_each(|value| under("*", value)),
-        Value::String(_) => Kind::String,
-        Value::Number(_) => Kind::Number,
-        Value::Bool(_) => Kind::Bool,
-        Value::Null => Kind::Null,
-    };
-    let listed = kept
-        .iter()
-        .any(|(pointer, listed)| *pointer == at.as_str() && *listed == kind);
-    listed.then_some(()).ok_or("layout")
+    match value {
+        // A key is one escaped step of a pointer, and `*` is a list's step only.
+        Value::Object(object) => object
+            .iter()
+            .try_for_each(|(key, value)| match key.as_str() {
+                "*" => Err("layout"),
+                key => under(&key.replace('~', "~0").replace('/', "~1"), value),
+            }),
+        Value::Array(array) => array.iter().try_for_each(|value| under("*", value)),
+        _ => Ok(()),
+    }
 }
 
 type Live =
@@ -405,13 +449,14 @@ impl Links {
     }
 
     /// The clock of this session's links: wall time while recording,
-    /// virtual time on replay, both from the start of [`Self::drive`].
+    /// virtual time on replay, both from the start of the first [`Self::drive`].
     pub fn clock(&self) -> LinkClock {
         LinkClock(self.clone())
     }
 
     /// Run `body`, which holds every session on these links and all their
-    /// waits, and makes no HTTP call. Its start is time zero. Recording
+    /// waits, and makes no HTTP call. Call it once for a cassette session:
+    /// the first call's start is time zero. Recording
     /// awaits it. Replay polls it, and whenever it is pending and nothing
     /// woke it, makes the earliest thing happen: the next entry a tape may
     /// deliver, or the earliest timer of the clock. Panics with
@@ -776,7 +821,7 @@ impl Taped {
     }
 }
 
-/// R1 and R6. Always ready, and closing it matches nothing.
+/// R1 and R6, driven or not. Always ready, and closing it matches nothing.
 impl Sink<Frame> for Taped {
     type Error = Error;
 
@@ -878,11 +923,12 @@ async fn record(
     *request.uri_mut() = uri.as_str().parse().map_err(|error| invalid(&error))?;
     let number = recorder.next_number();
     recorder.exchange_opened();
+    let dialling = Dialling(recorder, number);
     lock(&recorder.scrubber)
         .learn_request(uri.as_str(), crate::scrub::header_pairs(request.headers()));
     let headers = request.headers().iter();
     let headers = headers.filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)));
-    let when = recorded_request("GET", uri.as_str(), headers, b"");
+    let when = recorded_request(request.method().as_str(), uri.as_str(), headers, b"");
     let reply = |status: http::StatusCode, headers: &http::HeaderMap, body: &str, link| {
         let headers = headers
             .iter()
@@ -896,7 +942,9 @@ async fn record(
             then,
         }
     };
-    let socket = match live(request, options).await {
+    let dialled = live(request, options).await;
+    std::mem::forget(dialling);
+    let socket = match dialled {
         Ok(socket) => socket,
         Err(error) => {
             match &error {
@@ -933,7 +981,7 @@ async fn record(
         text: None,
         close: None,
     };
-    taping.hold(Dir::Down, Ok(Some(open)));
+    taping.hold(Dir::Down, "open", Ok(Some(open)));
     let sink = Box::pin(Recording {
         half: socket.sink,
         taping: taping.clone(),
@@ -948,6 +996,17 @@ async fn record(
         sink,
         stream,
     })
+}
+
+/// A dial under way: dropped unanswered, it is refused and no longer an open exchange.
+struct Dialling<'a>(&'a DirectRecorder, u64);
+
+impl Drop for Dialling<'_> {
+    fn drop(&mut self) {
+        let dropped = format!("the dial of exchange {} was dropped unanswered", self.1);
+        self.0.refuse(dropped);
+        self.0.exchange_closed();
+    }
 }
 
 /// One recorded link: its tape so far, and why it is refused.
@@ -970,38 +1029,41 @@ struct Held {
 }
 
 impl Taping {
-    /// Stamp and hold what [`capture`] made of a frame, or note the rule that refused it.
+    /// Stamp and hold what [`capture`] made of a frame of `kind`, or note the rule that refused it.
     fn hold(
         &self,
         dir: Dir,
+        kind: &'static str,
         captured: std::result::Result<Option<Entry>, &'static str>,
-    ) -> Option<&'static str> {
+    ) {
         let mut held = lock(&self.held);
-        let number = held.structure.len();
+        let place = format!("entry {} {} {kind}", held.structure.len(), dir.name());
         match captured {
-            Ok(None) => None,
+            Ok(None) => {}
             Ok(Some(entry)) => {
                 let us = u64::try_from(self.zero.elapsed().as_micros()).unwrap_or(u64::MAX);
-                held.structure
-                    .push(format!("entry {number} {} {}", dir.name(), entry.kind()));
+                held.structure.push(place);
                 held.tape.push(Entry { us, ..entry });
-                None
             }
             Err(rule) => {
-                held.structure.push(format!(
-                    "entry {number} {} refused by rule `{rule}`",
-                    dir.name()
-                ));
+                held.structure
+                    .push(format!("{place} refused by rule `{rule}`"));
                 held.refused = true;
-                Some(rule)
             }
         }
     }
 
-    /// Capture `frame` through the rules: the rule that refused it, if one did.
-    fn note(&self, dir: Dir, frame: &Frame) -> Option<&'static str> {
-        let captured = capture(&self.rules, &mut lock(&self.recorder.scrubber), dir, frame);
-        self.hold(dir, captured)
+    /// Capture `frame` through the rules, before it is forwarded or read on.
+    fn capture(&self, dir: Dir, frame: &Frame) -> std::result::Result<Option<Entry>, &'static str> {
+        capture(&self.rules, &self.recorder.scrubber, dir, frame)
+    }
+
+    /// A write the live socket failed refuses the recording.
+    fn wrote(&self, wrote: Poll<Result<()>>) -> Poll<Result<()>> {
+        if matches!(wrote, Poll::Ready(Err(_))) {
+            self.hold(Dir::Up, "error", Err("transport error"));
+        }
+        wrote
     }
 }
 
@@ -1048,25 +1110,35 @@ struct Recording<H> {
 impl Sink<Frame> for Recording<FrameSink> {
     type Error = Error;
 
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.half.as_mut().poll_ready(cx)
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let Self { half, taping } = self.get_mut();
+        taping.wrote(half.as_mut().poll_ready(cx))
     }
 
+    /// A refused frame is not forwarded, and one the socket did not take is not held.
     fn start_send(mut self: Pin<&mut Self>, frame: Frame) -> Result<()> {
-        // A refused message is not forwarded.
-        if let Some(rule) = self.taping.note(Dir::Up, &frame) {
-            let refused = format!("the recorder's rule `{rule}` refused a message");
-            return Err(Error::permanent(std::io::Error::other(refused)));
-        }
-        self.half.as_mut().start_send(frame)
+        let (kind, captured) = (kind(&frame), self.taping.capture(Dir::Up, &frame));
+        let sent = match captured {
+            Ok(_) => self.half.as_mut().start_send(frame),
+            Err(rule) => {
+                let refused = format!("the recorder's rule `{rule}` refused a message");
+                Err(Error::permanent(std::io::Error::other(refused)))
+            }
+        };
+        let taken =
+            captured.and_then(|entry| sent.as_ref().map(|()| entry).map_err(|_| "transport error"));
+        self.taping.hold(Dir::Up, kind, taken);
+        sent
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.half.as_mut().poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let Self { half, taping } = self.get_mut();
+        taping.wrote(half.as_mut().poll_flush(cx))
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.half.as_mut().poll_close(cx)
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let Self { half, taping } = self.get_mut();
+        taping.wrote(half.as_mut().poll_close(cx))
     }
 }
 
@@ -1077,9 +1149,12 @@ impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame>> + Send>>> {
         let next = std::task::ready!(self.half.as_mut().poll_next(cx));
         // What the peer sent is the session's to read: a refusal fails the recording, not the read.
         match &next {
-            Some(Ok(frame)) => self.taping.note(Dir::Down, frame),
-            Some(Err(_)) => self.taping.hold(Dir::Down, Err("transport error")),
-            None => None,
+            Some(Ok(frame)) => {
+                let captured = self.taping.capture(Dir::Down, frame);
+                self.taping.hold(Dir::Down, kind(frame), captured);
+            }
+            Some(Err(_)) => self.taping.hold(Dir::Down, "error", Err("transport error")),
+            None => {}
         };
         Poll::Ready(next)
     }
