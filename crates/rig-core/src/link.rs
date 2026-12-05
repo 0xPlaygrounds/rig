@@ -295,6 +295,17 @@ impl<D: 'static, U: 'static, L: Lane> Boxed<D, U, L> {
             Self::Datagrams(link) => link.as_mut(),
         }
     }
+
+    /// Hand over one datagram. A link without datagrams is reached by no
+    /// protocol that has the call, and refuses.
+    pub(crate) fn datagram(&mut self, frame: U) -> Result<Sent, ProviderError> {
+        match self {
+            Self::Lanes(_) => {
+                Err(LinkError::unsupported("datagrams on a link without them").into())
+            }
+            Self::Datagrams(link) => link.as_mut().datagram(frame),
+        }
+    }
 }
 
 /// One ordered reliable stream both ways, as a link: every lane is folded

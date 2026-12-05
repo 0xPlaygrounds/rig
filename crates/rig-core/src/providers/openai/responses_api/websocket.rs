@@ -728,18 +728,22 @@ type Turn = crate::driver::Reply<Completion, WireFrame, ResponsesDecoder, docume
 /// Step the turn's machine with one message. Returns whether it ended the
 /// turn.
 fn feed(
-    (reply, out): &mut (Turn, Emitted<Completion>),
+    (reply, out): &mut (Turn, Emitted<Completion, WireFrame>),
     payload: String,
 ) -> Result<bool, ProviderError> {
     reply
-        .step(Duration::ZERO, Input::Frame(WireFrame::Text(payload)), out)
+        .step(
+            Duration::ZERO,
+            Input::Frame(crate::link::Sole, WireFrame::Text(payload)),
+            out,
+        )
         .map(|turn| turn.is_break())
 }
 
 /// Fold the turn's events and end into the normalized response, whose raw
 /// is the `Response` the turn's events rebuild, as a stream's is.
 fn fold_reply(
-    (reply, out): (Turn, Emitted<Completion>),
+    (reply, out): (Turn, Emitted<Completion, WireFrame>),
     ended: bool,
     provider: &str,
 ) -> Result<completion::CompletionResponse, ProviderError> {

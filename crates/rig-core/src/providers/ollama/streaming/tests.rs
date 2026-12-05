@@ -76,11 +76,15 @@ fn events_after_each(model: &str, records: &[Value]) -> Vec<Vec<StreamEvent>> {
         &mut Call::new(&describe, Mode::Streaming),
     );
     let mut reply = crate::driver::Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
-    let mut out = crate::driver::Emitted::<Completion>::default();
+    let mut out = crate::driver::Emitted::<Completion, _>::default();
     let mut seen = Vec::new();
     let mut taken = Vec::new();
     for frame in frames(records) {
-        let turn = reply.step(std::time::Duration::ZERO, Input::Frame(frame), &mut out);
+        let turn = reply.step(
+            std::time::Duration::ZERO,
+            Input::Frame(crate::link::Sole, frame),
+            &mut out,
+        );
         assert!(turn.is_ok(), "the record decodes: {turn:?}");
         while let Some(item) = reply.state.take(&mut out.events) {
             if let Ok(Item::Event(event)) = item {

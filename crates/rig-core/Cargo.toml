@@ -107,6 +107,8 @@ tracing-opentelemetry = { workspace = true }
 default = ["derive", "rustls"]
 derive = ["dep:rig-derive"]
 test-utils = ["rig-http/test-utils", "dep:tracing-subscriber"]
+# The link contract's test kit: a memory link, a manual clock, seeded interleavings.
+kit = []
 pdf = ["dep:lopdf"]
 epub = ["dep:epub", "dep:quick-xml"]
 # Provider clients default to the bundled reqwest transport: `OpenAI::from_env()`

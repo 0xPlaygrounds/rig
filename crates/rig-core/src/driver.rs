@@ -26,7 +26,8 @@ use std::time::Duration;
 
 use crate::error::{LinkError, ProviderError};
 use crate::link::{
-    Boxed, DatagramLink, Folded, Lane, Link, LinkMode, Ordered, Outgoing, Protocol, Recv, Sole,
+    Boxed, DatagramLink, Downlink, Folded, Lane, Link, LinkMode, Ordered, Outgoing, Protocol, Recv,
+    Sole,
 };
 use crate::session::{Input, Machine, Session, Turn, Tx};
 use crate::streaming::{Item, Streamed};
@@ -287,7 +288,7 @@ pub struct Exchange {
 
 impl Exchange {
     /// The exchange of a dial that is not a model call: a socket, a stream
-    /// session.
+    /// session. What [`Session::open`] hands an edge.
     pub fn duplex() -> Self {
         let (mode, extensions) = (Mode::Streaming, http::Extensions::new());
         Self { mode, extensions }
@@ -672,7 +673,8 @@ where
 }
 
 /// What a reply's machine emits: its items, in order, an error last.
-pub(crate) type Emitted<Op> = Tx<Infallible, Result<Item<<Op as Operation>::Event>, ProviderError>>;
+pub(crate) type Emitted<Op, F> =
+    Tx<Downlink<F>, Result<Item<<Op as Operation>::Event>, ProviderError>>;
 
 /// One reply's machine: it classifies each frame, decodes it into the
 /// step's writer and ends at the provider's end. When the transport reported
@@ -709,7 +711,9 @@ impl<Op: Operation, F, D, R, M> Reply<Op, F, D, R, M> {
     }
 }
 
-impl<Op: Operation, F, D: Decoder<Op, F>, R: Reassemble<D::Event>> Reply<Op, F, D, R> {
+impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassemble<D::Event>>
+    Reply<Op, F, D, R>
+{
     /// [`Self::with`] a `decoder` and a `reassembler` already built.
     pub(crate) fn new(fold: Op::Fold, decoder: D, reassembler: Option<R>) -> Self {
         Self::with(fold, None, Some(decoder), reassembler)
@@ -724,8 +728,9 @@ impl<Op: Operation, F, D: Decoder<Op, F>, R: Reassemble<D::Event>> Reply<Op, F, 
         provider: &str,
         raw: serde_json::Value,
     ) -> Decoded<Op> {
-        let mut out = Emitted::<Op>::default();
-        let mut inputs = frames.into_iter().map(Input::Frame).chain([Input::Eof]);
+        let mut out = Emitted::<Op, F>::default();
+        let inputs = frames.into_iter().map(|frame| Input::Frame(Sole, frame));
+        let mut inputs = inputs.chain([Input::Closed(None)]);
         let fed = inputs.find_map(|input| match self.step(Duration::ZERO, input, &mut out) {
             Ok(ControlFlow::Continue(())) => None,
             ended => Some(ended.map(drop)),
@@ -734,17 +739,21 @@ impl<Op: Operation, F, D: Decoder<Op, F>, R: Reassemble<D::Event>> Reply<Op, F, 
     }
 }
 
-impl<Op: Operation, F, D: Decoder<Op, F>, R: Reassemble<D::Event>, M> Machine
-    for Reply<Op, F, D, R, M>
+impl<Op: Operation, F: WasmCompatSend + 'static, D: Decoder<Op, F>, R: Reassemble<D::Event>, M>
+    Machine for Reply<Op, F, D, R, M>
 where
     M: FnOnce(bool) -> (Option<R>, Option<D>),
 {
+    type Link = Downlink<F>;
     type Command = Infallible;
-    type Up = Infallible;
-    type Down = F;
     type Event = Result<Item<Op::Event>, ProviderError>;
 
-    fn step(&mut self, now: Duration, input: Input<Infallible, F>, out: &mut Emitted<Op>) -> Turn {
+    fn step(
+        &mut self,
+        now: Duration,
+        input: Input<Infallible, Downlink<F>>,
+        out: &mut Emitted<Op, F>,
+    ) -> Turn {
         let (state, items) = (&mut self.state, &mut out.events);
         // A link sends nothing before it opens, when the decoder is built.
         let decoder = self.decoder.as_mut().ok_or(ProviderError::Truncated);
@@ -761,7 +770,7 @@ where
                 self.reassembler.take_if(|_| state.document.is_some());
                 return Ok(ControlFlow::Continue(()));
             }
-            Input::Frame(frame) => {
+            Input::Frame(Sole, frame) => {
                 // Only a frame restarts the wait: opening the reply and its first frame share one.
                 self.last_frame = now;
                 let decoder = decoder?;
@@ -782,7 +791,7 @@ where
                 }
             }
             // A decoder that saw the provider's end may end the reply here.
-            Input::Eof => match decoder?.eof(Out::new(state, items)) {
+            Input::Closed(_) => match decoder?.eof(Out::new(state, items)) {
                 Ok(Flow::More) => Err(ProviderError::Truncated),
                 ended => ended,
             },
@@ -794,6 +803,8 @@ where
                 self.http = None;
                 Err(error)
             }
+            // One lane that only reads has no lane event, and no edge gives it a datagram.
+            Input::Lane(..) | Input::Datagram(_) => return Ok(ControlFlow::Continue(())),
             Input::Command(never) => match never {},
         };
         if matches!(flow, Ok(Flow::More)) {

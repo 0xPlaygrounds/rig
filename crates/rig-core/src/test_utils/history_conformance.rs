@@ -34,10 +34,14 @@ pub fn cut<W: Wire<Op = Completion>>(
     let request = CompletionRequest::new("restate");
     let fold = Completion::fold(&request, &mut Call::new(&describe, mode));
     let mut reply = crate::driver::Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
-    let mut emitted = crate::driver::Emitted::<Completion>::default();
+    let mut emitted = crate::driver::Emitted::<Completion, W::Frame>::default();
     let mut failure = None;
     for frame in frames {
-        let turn = reply.step(std::time::Duration::ZERO, Input::Frame(frame), &mut emitted);
+        let turn = reply.step(
+            std::time::Duration::ZERO,
+            Input::Frame(crate::link::Sole, frame),
+            &mut emitted,
+        );
         if !matches!(turn, Ok(std::ops::ControlFlow::Continue(()))) {
             failure = turn.err();
             break;
