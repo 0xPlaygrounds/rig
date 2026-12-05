@@ -34,6 +34,8 @@ pub struct StreamWriter {
     origin: Origin,
     turn: ReplyFold,
     items: std::collections::VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+    /// What the fold reported for the log, until the next flush.
+    notes: Vec<crate::wire::reply::Note>,
     raw: serde_json::Value,
     request_id: Option<String>,
 }
@@ -59,6 +61,7 @@ impl Reply {
             turn: ReplyFold::new(origin.clone()),
             origin,
             items: std::collections::VecDeque::new(),
+            notes: Vec::new(),
             raw: serde_json::Value::Null,
             request_id: None,
         };
@@ -92,7 +95,8 @@ impl StreamWriter {
     }
 
     async fn write(&mut self, block: Block, fragment: &str) -> Result<(), SinkClosed> {
-        if let Err(error) = self.turn.run_item(&mut self.items, block, fragment) {
+        let run = (&mut self.items, &mut self.notes);
+        if let Err(error) = self.turn.run_item(run.0, run.1, block, fragment) {
             return self.error(ErrorReport::from(&error)).await;
         }
         self.flush().await
@@ -115,10 +119,10 @@ impl StreamWriter {
             CallId::Local(LocalCallId::new()),
             ToolFunction::new(name, arguments),
         );
-        let written = self.turn.end_run(&mut self.items).and_then(|()| {
-            self.turn
-                .write_content(&mut self.items, AssistantContent::ToolCall(call))
-        });
+        let (turn, items, notes) = (&mut self.turn, &mut self.items, &mut self.notes);
+        let written = turn
+            .end_run(items, notes)
+            .and_then(|()| turn.write_content(items, notes, AssistantContent::ToolCall(call)));
         if let Err(error) = written {
             return self.error(ErrorReport::from(&error)).await;
         }
@@ -151,7 +155,8 @@ impl StreamWriter {
             .reason
             .as_ref()
             .is_some_and(crate::completion::FinishReason::truncated_output);
-        self.turn.close_open(&mut self.items, cut);
+        self.notes.extend(self.turn.unknown_finish(&finish));
+        self.turn.close_open(&mut self.items, &mut self.notes, cut);
         self.flush().await?;
         let reply = WireReply {
             provider: self.origin.provider.clone(),
@@ -173,6 +178,8 @@ impl StreamWriter {
 
     /// Send what the writer emitted, folding each event as it leaves.
     async fn flush(&mut self) -> Result<(), SinkClosed> {
+        let notes = self.notes.drain(..);
+        notes.for_each(crate::wire::reply::Note::log);
         while let Some(item) = self.items.pop_front() {
             let item = match item {
                 Ok(item) => {

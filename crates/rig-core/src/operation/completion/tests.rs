@@ -1186,11 +1186,12 @@ fn late_citations_land_on_the_closed_text() {
 
     // The consumer took the block before the provider cited it.
     let mut turn = ReplyFold::relayed("test");
-    let mut items = super::Items::new();
+    let (mut items, mut notes) = (super::Items::new(), Vec::new());
     turn.open_item(&mut items, 0, Block::Text, Value::Null)
         .expect("opens");
-    turn.push_item(&mut items, 0, "Dock Seven").expect("writes");
-    turn.close_item(&mut items, 0, super::Closing::Complete)
+    turn.push_item(&mut items, &mut notes, 0, "Dock Seven")
+        .expect("writes");
+    turn.close_item(&mut items, &mut notes, 0, super::Closing::Complete)
         .expect("closes");
     for item in items.drain(..) {
         if let Ok(Item::Event(event)) = item {
@@ -1198,11 +1199,29 @@ fn late_citations_land_on_the_closed_text() {
         }
     }
     let whole = |url: &str| WireCitation::new(None, vec![url_source(url)]);
-    turn.cite_item(&mut items, 0, vec![whole("https://a.example")], false);
-    turn.cite_item(&mut items, 0, vec![whole("https://b.example")], false);
+    turn.cite_item(
+        &mut items,
+        &mut notes,
+        0,
+        vec![whole("https://a.example")],
+        false,
+    );
+    turn.cite_item(
+        &mut items,
+        &mut notes,
+        0,
+        vec![whole("https://b.example")],
+        false,
+    );
     let response = turn.partial(Some(&Finish::default()), &reply(), None);
     assert_eq!(cited(&response).len(), 2);
-    turn.cite_item(&mut items, 0, vec![whole("https://c.example")], true);
+    turn.cite_item(
+        &mut items,
+        &mut notes,
+        0,
+        vec![whole("https://c.example")],
+        true,
+    );
     let response = turn.partial(Some(&Finish::default()), &reply(), None);
     assert_eq!(
         cited(&response),

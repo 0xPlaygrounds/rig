@@ -319,10 +319,13 @@ pub(crate) mod reply {
         Record(&'static str, String),
         /// The message of an error the provider sent in the reply's stream.
         Failure(String),
+        /// `provider` ended the reply with a finish reason rig does not
+        /// know, and whether the request accepts one.
+        UnknownFinish(String, String, bool),
     }
 
     impl Note {
-        fn log(self) {
+        pub(crate) fn log(self) {
             match self {
                 Self::Unmodeled(kind, payload_bytes) => {
                     tracing::warn!(kind, payload_bytes, "skipping unmodeled wire payload");
@@ -349,6 +352,12 @@ pub(crate) mod reply {
                 Self::Failure(message) => {
                     tracing::warn!(message, "provider returned a streaming error event");
                 }
+                Self::UnknownFinish(provider, reason, accepted) => tracing::warn!(
+                    provider,
+                    reason,
+                    accepted,
+                    "the provider ended the reply with an unknown finish reason"
+                ),
             }
         }
     }
@@ -374,8 +383,7 @@ pub(crate) mod reply {
             &mut self,
             items: &mut Items<Op>,
         ) -> Option<Result<Item<Op::Event>, ProviderError>> {
-            let written = <Op::Emit as Closing<Op>>::notes(&mut self.fold);
-            self.notes.drain(..).chain(written).for_each(Note::log);
+            self.notes.drain(..).for_each(Note::log);
             Some(match items.pop_front()? {
                 Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
                 Ok(unknown) => Ok(unknown),
@@ -397,7 +405,8 @@ pub(crate) mod reply {
         /// Fold the absorbed reply with the provider's end into the
         /// response, or return the response a relay's origin folded. A
         /// reply the provider did not end is [`ProviderError::Truncated`].
-        pub(crate) fn conclude(self, provider: &str) -> Result<Op::Response, ProviderError> {
+        pub(crate) fn conclude(mut self, provider: &str) -> Result<Op::Response, ProviderError> {
+            self.notes.drain(..).for_each(Note::log);
             if let Some(response) = self.response {
                 return Ok(response);
             }
@@ -421,11 +430,6 @@ pub(crate) mod reply {
     /// What the reply's end closes, after it is recorded.
     pub trait Closing<Op: Operation> {
         fn close(state: &mut State<Op>, items: &mut Items<Op>);
-
-        /// What the fold's writer reported for the log since the last look.
-        fn notes(_fold: &mut Op::Fold) -> Vec<Note> {
-            Vec::new()
-        }
     }
 }
 

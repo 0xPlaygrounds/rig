@@ -70,6 +70,30 @@ struct Shed {
     reliable_bytes: Bytes,
 }
 
+/// Why the session let go of a frame it held.
+#[derive(Clone, Copy)]
+enum Dropped {
+    Expired,
+    Evicted,
+    Cleared,
+    Refused,
+}
+
+impl LinkStats {
+    /// Count `frames` dropped frames of `bytes` in all: the one place a
+    /// drop is counted, so no cause has a frame without its bytes.
+    fn record_drop(&mut self, why: Dropped, frames: Count, bytes: u64) {
+        let count = match why {
+            Dropped::Expired => &mut self.expired,
+            Dropped::Evicted => &mut self.evicted,
+            Dropped::Cleared => &mut self.cleared,
+            Dropped::Refused => &mut self.refused,
+        };
+        tally(count, frames.get() as u64);
+        tally(&mut self.dropped_bytes, bytes);
+    }
+}
+
 impl Shed {
     /// Count `frames` more frames of `bytes` in all.
     fn add(&mut self, frames: Count, bytes: u64) {
@@ -249,10 +273,9 @@ impl<P: Protocol> Lanes<P> {
         std::iter::once(&self.main).chain(&self.rest)
     }
 
-    /// Count what a shed dropped, as `count` selects.
-    fn dropped(&mut self, shed: Shed, count: fn(&mut LinkStats) -> &mut u64) {
-        tally(count(&mut self.stats), shed.frames.get() as u64);
-        tally(&mut self.stats.dropped_bytes, shed.bytes);
+    /// Count what a shed dropped, and take its reliable frames out of the totals.
+    fn dropped(&mut self, shed: Shed, why: Dropped) {
+        self.stats.record_drop(why, shed.frames, shed.bytes);
         let reliable = &mut self.stats.pending_reliable;
         *reliable = reliable.saturating_sub(shed.reliable.get());
         self.reliable_bytes = self
@@ -262,8 +285,8 @@ impl<P: Protocol> Lanes<P> {
 
     /// A datagram left its queue to make room: dropped, and counted.
     pub(super) fn evicted(&mut self, size: usize) {
-        tally(&mut self.stats.evicted, 1);
-        tally(&mut self.stats.dropped_bytes, Bytes::of(size).total());
+        let bytes = Bytes::of(size).total();
+        self.stats.record_drop(Dropped::Evicted, Count::ONE, bytes);
     }
 
     /// What the edge said to a datagram of `size`.
@@ -271,8 +294,8 @@ impl<P: Protocol> Lanes<P> {
         match sent {
             Sent::Taken => tally(&mut self.stats.datagrams_taken, 1),
             Sent::Dropped => {
-                tally(&mut self.stats.refused, 1);
-                tally(&mut self.stats.dropped_bytes, size.total());
+                self.stats
+                    .record_drop(Dropped::Refused, Count::ONE, size.total());
             }
         }
     }
@@ -367,7 +390,7 @@ impl<P: Protocol> Lanes<P> {
             self.stats.pending_reliable = self.stats.pending_reliable.saturating_add(1);
             self.reliable_bytes = self.reliable_bytes.saturating_add(size.get());
         }
-        self.dropped(evicted, |stats| &mut stats.evicted);
+        self.dropped(evicted, Dropped::Evicted);
     }
 
     /// Queue `frame` on `lane`, which opens on first use.
@@ -388,7 +411,7 @@ impl<P: Protocol> Lanes<P> {
         let shed = self.held(lane).map(|out| out.shed(|q| q.until.is_some()));
         let shed = shed.unwrap_or_default();
         let frames = shed.frames.get();
-        self.dropped(shed, |stats| &mut stats.cleared);
+        self.dropped(shed, Dropped::Cleared);
         frames
     }
 
@@ -445,7 +468,7 @@ impl<P: Protocol> Lanes<P> {
                 Ends::LetGo => out.send = Sending::Over(EndedBy::PeerStopped),
             }
         }
-        self.dropped(shed, |stats| &mut stats.cleared);
+        self.dropped(shed, Dropped::Cleared);
         self.ends.extend(due.map(|how| (lane, how)));
         self.rest.retain(Held::live);
         Ok(())
@@ -477,7 +500,7 @@ impl<P: Protocol> Lanes<P> {
                 }
                 out.send = Sending::Stopped;
                 let shed = out.shed(|_| true);
-                self.dropped(shed, |stats| &mut stats.cleared);
+                self.dropped(shed, Dropped::Cleared);
                 true
             }
         }
@@ -517,8 +540,8 @@ impl<P: Protocol> Lanes<P> {
                 out.expirable = out.expirable.less(Count::ONE);
                 out.expirable_bytes = out.expirable_bytes.less(queued.size);
                 if until <= now {
-                    tally(&mut self.stats.expired, 1);
-                    tally(&mut self.stats.dropped_bytes, queued.size.total());
+                    let bytes = queued.size.total();
+                    self.stats.record_drop(Dropped::Expired, Count::ONE, bytes);
                     return Taken::Expired;
                 }
             }
@@ -602,8 +625,8 @@ impl<P: Protocol> Lanes<P> {
             }
         }
         match closing {
-            true => self.dropped(gone, |stats| &mut stats.cleared),
-            false => self.dropped(gone, |stats| &mut stats.expired),
+            true => self.dropped(gone, Dropped::Cleared),
+            false => self.dropped(gone, Dropped::Expired),
         }
         let Some(stuck) = self.limits.stuck.filter(|_| !closing) else {
             return Ok(());

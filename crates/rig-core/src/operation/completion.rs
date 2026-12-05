@@ -183,16 +183,15 @@ impl Operation for Completion {
 
 impl crate::wire::reply::Closing<Completion> for Assembled {
     fn close(state: &mut State<Completion>, items: &mut Items) {
-        let State { fold, end, .. } = state;
+        let State {
+            fold, end, notes, ..
+        } = state;
+        notes.extend(end.as_ref().and_then(|end| fold.unknown_finish(end)));
         let cut = end
             .as_ref()
             .and_then(|end| end.reason.as_ref())
             .is_some_and(crate::completion::FinishReason::truncated_output);
-        fold.close_open(items, cut);
-    }
-
-    fn notes(fold: &mut ReplyFold) -> Vec<Note> {
-        std::mem::take(&mut fold.notes)
+        fold.close_open(items, notes, cut);
     }
 }
 
@@ -273,8 +272,6 @@ pub struct ReplyFold {
     call_ids: HashSet<CallId>,
     /// Where the ids rig issues for this reply's calls come from.
     ids: CallIds,
-    /// What the writer reported for the log, until an item is taken.
-    notes: Vec<Note>,
     /// Whether the reply's end must name a finish reason: a wire's fold
     /// whose target states one (a relayed or written reply states its own).
     wire: bool,
@@ -526,7 +523,6 @@ impl ReplyFold {
             next_part: 0,
             call_ids: HashSet::new(),
             ids: CallIds::random(),
-            notes: Vec::new(),
             wire: false,
             call_id_slot: None,
             catalog_priced: None,
@@ -643,6 +639,7 @@ impl ReplyFold {
     pub(crate) fn push_item(
         &mut self,
         items: &mut Items,
+        notes: &mut Vec<Note>,
         index: usize,
         fragment: &str,
     ) -> Result<(), ProviderError> {
@@ -670,7 +667,7 @@ impl ReplyFold {
             } => {
                 let overflowed = arguments.push(fragment).then(|| name.clone());
                 stream_call(items, draft);
-                self.notes.extend(overflowed.map(Note::Overflow));
+                notes.extend(overflowed.map(Note::Overflow));
                 return Ok(());
             }
             Body::Image(image) => {
@@ -711,13 +708,14 @@ impl ReplyFold {
     /// which replay then fills with the id its result gets.
     fn distinct_call_id(
         &mut self,
+        notes: &mut Vec<Note>,
         id: Option<CallId>,
         item: serde_json::Value,
     ) -> (CallId, serde_json::Value) {
         let (id, item) = match id {
             Some(id) if !self.call_ids.contains(&id) => (id, item),
             Some(id) => {
-                self.notes.push(Note::Renamed(id));
+                notes.push(Note::Renamed(id));
                 (CallId::Local(self.ids.issue()), serde_json::Value::Null)
             }
             None if self.call_id_slot.is_some() => (CallId::Local(self.ids.issue()), item),
@@ -737,6 +735,7 @@ impl ReplyFold {
     fn close_item(
         &mut self,
         items: &mut Items,
+        notes: &mut Vec<Note>,
         index: usize,
         closing: Closing,
     ) -> Result<(), ProviderError> {
@@ -751,13 +750,14 @@ impl ReplyFold {
             self.held.push((index, draft));
             return Ok(());
         }
-        self.settle(items, index, draft, (closing, false))
+        self.settle(items, notes, index, draft, (closing, false))
     }
 
     /// Make the closed `draft` at `index` a block of the reply.
     fn settle(
         &mut self,
         items: &mut Items,
+        notes: &mut Vec<Note>,
         index: usize,
         draft: Draft,
         (closing, unfinished): (Closing, bool),
@@ -787,7 +787,7 @@ impl ReplyFold {
                 let mut text = Text::new(text);
                 let provider = &self.origin.provider;
                 let dropped = citation::attach(&mut text, Vec::new(), citations);
-                self.notes.extend(dropped.into_iter().map(|reason| {
+                notes.extend(dropped.into_iter().map(|reason| {
                     Note::Citation("dropped a citation", provider.clone(), index, Some(reason))
                 }));
                 self.with_item(AssistantContent::Text(text), item)
@@ -814,14 +814,14 @@ impl ReplyFold {
                 arguments,
             } => {
                 let Ok(name) = ToolName::new(name) else {
-                    self.notes.push(Note::Item(
+                    notes.push(Note::Item(
                         "the provider closed a tool call without a name; nothing can answer it",
                         index,
                     ));
                     return Ok(());
                 };
                 let function = arguments.function(name);
-                let (id, item) = self.distinct_call_id(id, item);
+                let (id, item) = self.distinct_call_id(notes, id, item);
                 if unfinished {
                     self.unfinished.push(id.clone());
                 }
@@ -896,6 +896,7 @@ impl ReplyFold {
     fn cite_item(
         &mut self,
         items: &mut Items,
+        notes: &mut Vec<Note>,
         index: usize,
         citations: Vec<WireCitation>,
         replace: bool,
@@ -905,7 +906,7 @@ impl ReplyFold {
         const NOT_TEXT: &str = "dropped citations of an item that is not text";
         if let Some(draft) = self.open.get_mut(&index) {
             if !matches!(draft.body, Body::Text(_)) {
-                self.notes.push(dropped(NOT_TEXT, None));
+                notes.push(dropped(NOT_TEXT, None));
             } else if replace {
                 draft.citations = citations;
             } else {
@@ -915,7 +916,7 @@ impl ReplyFold {
         }
         let Some(position) = self.ended.get(&index).copied() else {
             let what = "dropped citations of an item the reply never opened";
-            self.notes.push(dropped(what, None));
+            notes.push(dropped(what, None));
             return;
         };
         let content = ended_content(&mut self.choice, items, position);
@@ -928,16 +929,16 @@ impl ReplyFold {
                 };
                 let reasons = citation::attach(text, kept, citations);
                 let reasons = reasons.into_iter().map(Some);
-                self.notes
-                    .extend(reasons.map(|reason| dropped("dropped a citation", reason)));
+                notes.extend(reasons.map(|reason| dropped("dropped a citation", reason)));
             }
-            _ => self.notes.push(dropped(NOT_TEXT, None)),
+            _ => notes.push(dropped(NOT_TEXT, None)),
         }
     }
 
     pub(crate) fn run_item(
         &mut self,
         items: &mut Items,
+        notes: &mut Vec<Note>,
         block: Block,
         fragment: &str,
     ) -> Result<usize, ProviderError> {
@@ -959,20 +960,24 @@ impl ReplyFold {
         let index = match current {
             Some(index) => index,
             None => {
-                self.end_run(items)?;
+                self.end_run(items, notes)?;
                 let index = self.fresh_index();
                 self.open_item(items, index, block, serde_json::Value::Null)?;
                 self.run = Some(index);
                 index
             }
         };
-        self.push_item(items, index, fragment)?;
+        self.push_item(items, notes, index, fragment)?;
         Ok(index)
     }
 
-    pub(crate) fn end_run(&mut self, items: &mut Items) -> Result<(), ProviderError> {
+    pub(crate) fn end_run(
+        &mut self,
+        items: &mut Items,
+        notes: &mut Vec<Note>,
+    ) -> Result<(), ProviderError> {
         match self.run.take() {
-            Some(index) => self.close_item(items, index, Closing::Complete),
+            Some(index) => self.close_item(items, notes, index, Closing::Complete),
             None => Ok(()),
         }
     }
@@ -981,11 +986,13 @@ impl ReplyFold {
     pub(crate) fn write_content(
         &mut self,
         items: &mut Items,
+        notes: &mut Vec<Note>,
         content: AssistantContent,
     ) -> Result<(), ProviderError> {
         let content = match content {
             AssistantContent::ToolCall(mut call) => {
-                let (id, _) = self.distinct_call_id(Some(call.id.clone()), serde_json::Value::Null);
+                let (id, _) =
+                    self.distinct_call_id(notes, Some(call.id.clone()), serde_json::Value::Null);
                 if id != call.id {
                     call.native = None;
                 }
@@ -1008,7 +1015,7 @@ impl ReplyFold {
     /// is unfinished only when the reply was `cut` (its finish truncated
     /// the output), since a finish that did not cut it leaves it a call
     /// the provider sent as it is.
-    pub(crate) fn close_open(&mut self, items: &mut Items, cut: bool) {
+    pub(crate) fn close_open(&mut self, items: &mut Items, notes: &mut Vec<Note>, cut: bool) {
         let mut closing: Vec<(usize, Draft, (Closing, bool))> = std::mem::take(&mut self.held)
             .into_iter()
             .map(|(index, draft)| (index, draft, (Closing::Incomplete, cut)))
@@ -1026,10 +1033,23 @@ impl ReplyFold {
         for (index, mut draft, how) in closing {
             // A call streams what it has not yet, as when it closes.
             stream_call(items, &mut draft);
-            if let Err(error) = self.settle(items, index, draft, how) {
+            if let Err(error) = self.settle(items, notes, index, draft, how) {
                 items.push_back(Err(error));
             }
         }
+    }
+
+    /// What the log is told of an end whose finish reason rig does not know.
+    pub(crate) fn unknown_finish(&self, end: &Finish) -> Option<Note> {
+        let Some(FinishReason::Other(reason)) = &end.reason else {
+            return None;
+        };
+        let provider = self.origin.provider.clone();
+        Some(Note::UnknownFinish(
+            provider,
+            reason.clone(),
+            self.accept_unknown_finish,
+        ))
     }
 
     /// Record that the item at `position` never completed.
@@ -1305,14 +1325,6 @@ impl Fold<Completion> for ReplyFold {
     }
 
     fn finish(mut self, end: Finish, reply: Reply) -> Result<CompletionResponse, ProviderError> {
-        if let Some(FinishReason::Other(reason)) = &end.reason {
-            tracing::warn!(
-                provider = %self.origin.provider,
-                reason = %reason,
-                accepted = self.accept_unknown_finish,
-                "the provider ended the reply with an unknown finish reason"
-            );
-        }
         // The parts taken, in their position (in wire-index order on a wire
         // that asked for it, after the lead block); parts from the first
         // incomplete one on keep no provider item.
@@ -1366,8 +1378,8 @@ impl<'id> Out<'id, Completion> {
     /// Append a fragment to the open item at `index`: text, reasoning, or a
     /// call's argument JSON, by the item's block.
     pub fn push(&mut self, index: usize, fragment: &str) -> Result<(), ProviderError> {
-        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
-        fold.push_item(items, index, fragment)
+        let (State { fold, notes, .. }, items) = (&mut *self.state, &mut *self.items);
+        fold.push_item(items, notes, index, fragment)
     }
 
     /// Edit the item at `index` in place: apply a delta with [`merge`], or
@@ -1400,21 +1412,21 @@ impl<'id> Out<'id, Completion> {
     /// call that never got an id, or reuses one an earlier call took, gets
     /// one rig issues.
     pub fn close(&mut self, index: usize) -> Result<(), ProviderError> {
-        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
-        fold.close_item(items, index, Closing::Incomplete)
+        let (State { fold, notes, .. }, items) = (&mut *self.state, &mut *self.items);
+        fold.close_item(items, notes, index, Closing::Incomplete)
     }
 
     /// Close the item at `index` the provider stated complete: [`Self::close`],
     /// with the item as assembled becoming the block's native.
     pub fn finish(&mut self, index: usize) -> Result<(), ProviderError> {
-        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
-        fold.close_item(items, index, Closing::Complete)
+        let (State { fold, notes, .. }, items) = (&mut *self.state, &mut *self.items);
+        fold.close_item(items, notes, index, Closing::Complete)
     }
 
     /// End every item still open as stated complete, for a wire whose end
     /// of reply is the provider's statement that its items are done.
     pub fn finish_open(&mut self) -> Result<(), ProviderError> {
-        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
+        let (State { fold, notes, .. }, items) = (&mut *self.state, &mut *self.items);
         let mut open: Vec<(Part, usize)> = fold
             .open
             .iter()
@@ -1422,7 +1434,7 @@ impl<'id> Out<'id, Completion> {
             .collect();
         open.sort();
         for (_, index) in open {
-            fold.close_item(items, index, Closing::Complete)?;
+            fold.close_item(items, notes, index, Closing::Complete)?;
         }
         Ok(())
     }
@@ -1500,7 +1512,12 @@ impl<'id> Out<'id, Completion> {
         index: Option<usize>,
         fragment: CallFragment<'_>,
     ) -> Result<(), ProviderError> {
-        let (State { fold: turn, .. }, items) = (&mut *self.state, &mut *self.items);
+        let (
+            State {
+                fold: turn, notes, ..
+            },
+            items,
+        ) = (&mut *self.state, &mut *self.items);
         let new_id = fragment.id.filter(|id| stated(id));
         let index = match index {
             Some(index) => {
@@ -1524,7 +1541,7 @@ impl<'id> Out<'id, Completion> {
                     } else {
                         Closing::Incomplete
                     };
-                    turn.close_item(items, moved, closing)?;
+                    turn.close_item(items, notes, moved, closing)?;
                 }
                 index
             }
@@ -1582,7 +1599,7 @@ impl<'id> Out<'id, Completion> {
             .arguments
             .is_some_and(|fragment| arguments.push(fragment))
             .then(|| name.clone());
-        turn.notes.extend(overflowed.map(Note::Overflow));
+        notes.extend(overflowed.map(Note::Overflow));
         stream_call(items, turn.draft(index)?);
         Ok(())
     }
@@ -1610,15 +1627,15 @@ impl<'id> Out<'id, Completion> {
     /// otherwise closes that block and opens a new one. Returns the block's
     /// index, for merging its provider item.
     pub fn run(&mut self, block: Block, fragment: &str) -> Result<usize, ProviderError> {
-        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
-        fold.run_item(items, block, fragment)
+        let (State { fold, notes, .. }, items) = (&mut *self.state, &mut *self.items);
+        fold.run_item(items, notes, block, fragment)
     }
 
     /// Close the block [`Self::run`] is extending, if any: output of
     /// another kind interleaved it.
     pub fn end_run(&mut self) -> Result<(), ProviderError> {
-        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
-        fold.end_run(items)
+        let (State { fold, notes, .. }, items) = (&mut *self.state, &mut *self.items);
+        fold.end_run(items, notes)
     }
 
     /// Add `citation` to the text item at wire `index`, open or ended. Its
@@ -1628,23 +1645,23 @@ impl<'id> Out<'id, Completion> {
     /// warning, as do citations of an item that is not text: a citation
     /// never fails a reply.
     pub fn cite(&mut self, index: usize, citation: WireCitation) {
-        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
-        fold.cite_item(items, index, vec![citation], false);
+        let (State { fold, notes, .. }, items) = (&mut *self.state, &mut *self.items);
+        fold.cite_item(items, notes, index, vec![citation], false);
     }
 
     /// Put `citations` in place of the text item's own, for a provider that
     /// restates them; [`Self::cite`] otherwise.
     pub fn set_citations(&mut self, index: usize, citations: Vec<WireCitation>) {
-        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
-        fold.cite_item(items, index, citations, true);
+        let (State { fold, notes, .. }, items) = (&mut *self.state, &mut *self.items);
+        fold.cite_item(items, notes, index, citations, true);
     }
 
     /// A whole block of an already assembled response, at the next
     /// position, its native kept as given.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn content(&mut self, content: AssistantContent) -> Result<(), ProviderError> {
-        let (State { fold, .. }, items) = (&mut *self.state, &mut *self.items);
-        fold.write_content(items, content)
+        let (State { fold, notes, .. }, items) = (&mut *self.state, &mut *self.items);
+        fold.write_content(items, notes, content)
     }
 }
 
