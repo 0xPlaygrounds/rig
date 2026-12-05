@@ -134,8 +134,9 @@ where
     P::Up: WasmCompatSend,
     P::Down: WasmCompatSend,
 {
-    /// How many links made from this memory are alive. 0 once the session
-    /// dropped its link: an abort.
+    /// How many other handles of this memory are alive: a link with real
+    /// lanes is one, a folded link two. 0 once the session dropped its
+    /// link: an abort.
     pub fn links(&self) -> usize {
         Arc::strong_count(&self.0) - 1
     }

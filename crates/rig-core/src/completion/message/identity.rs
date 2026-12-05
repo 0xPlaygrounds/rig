@@ -210,9 +210,9 @@ impl LocalCallId {
     }
 }
 
-/// The rig-issued call ids of one reply. Its seed is drawn where the reply
-/// opens, outside the reply's steps, so the steps draw no entropy: the same
-/// seed and the same frames name the same calls.
+/// The rig-issued call ids of one reply. Its seed is drawn when the reply's
+/// fold is created, before the reply's first step, so the steps draw no
+/// entropy: the same seed and the same frames name the same calls.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CallIds {
     seed: u128,
@@ -221,7 +221,7 @@ pub(crate) struct CallIds {
 
 #[cfg(any(test, feature = "test-utils"))]
 thread_local! {
-    /// The seed a test gave the replies this thread opens.
+    /// The seed a test gave the replies whose folds this thread creates.
     static SEED: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
 }
 

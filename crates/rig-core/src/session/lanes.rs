@@ -643,7 +643,7 @@ impl<P: Protocol> Lanes<P> {
         [expiry, stuck].into_iter().flatten().min()
     }
 
-    /// The lanes held, the frames queued on `lane`, and the expirable ones queued on all.
+    /// The lanes held, the main lane among them.
     pub(super) fn count(&self) -> usize {
         self.rest.len().saturating_add(1)
     }

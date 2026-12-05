@@ -193,7 +193,7 @@ pub enum Outgoing<U> {
     /// One frame, of whichever lane.
     Frame(U),
     /// The close status to send, last, before the sink is closed. Sent only
-    /// when the machine or the owner gave one. A sink that cannot carry it
+    /// when the close was given one. A sink that cannot carry it
     /// returns [`LinkError::Unsupported`] before it writes that status or
     /// begins its close.
     Close(Close),

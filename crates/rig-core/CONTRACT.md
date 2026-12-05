@@ -336,8 +336,8 @@ before each thing it asks of the edge.
 What follows from the table:
 
 - No act of a hand-over begins once a check has found a close's bound spent, on any path: a turn before it reads, a turn after a
-  step that returned `Continue` or `Break`, and `Session::close` all run the one hand-over, and a session that
-  is over hands nothing over at all.
+  step that returned `Continue` or `Break`, and `Session::close` all run the one hand-over, and a later turn
+  on a session that is over hands nothing over.
 - A turn's step that ends a session with `Break`, on an input other than `Closed` or `Failed`, still has what
   it queued offered to the edge in that turn's hand-over, as readiness and the poll's budget allow, and a
   close it asked for driven there, under the bound. What the edge did not take then, and a close that did

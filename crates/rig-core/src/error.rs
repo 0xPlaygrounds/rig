@@ -386,7 +386,8 @@ pub enum LinkError {
     /// The link cannot do what was asked: `what` names it. An edge says so,
     /// and the session itself for what no edge of that link could take: a
     /// close status, a frame or a lane end on a plain reply, or a close of
-    /// a link that is gone with something owed.
+    /// a link that was dropped unsettled, or that never opened with
+    /// something owed.
     #[non_exhaustive]
     Unsupported {
         lane: Option<String>,

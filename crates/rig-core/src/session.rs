@@ -61,7 +61,8 @@ pub type DialOf<M> = <<M as Machine>::Link as Protocol>::Dial;
 
 /// What a machine is stepped with. An unhandled input is a compile error.
 pub enum Input<C, P: Protocol> {
-    /// The link opened, with what its edge learned. Always first.
+    /// The link opened, with what its edge learned. The first input that
+    /// comes from the link: a command can be stepped before it.
     Opened(LinkMeta),
     /// The owner asked for something.
     Command(C),
@@ -133,10 +134,11 @@ pub struct Limits {
     /// merely silent.
     pub stuck: Option<Duration>,
     /// Lane frames handed to the edge in one poll. When it is spent and
-    /// frames remain, the session wakes itself and returns. Datagrams and
-    /// lane ends are not counted: [`Self::datagrams`] and [`Self::lanes`]
-    /// bound them. The same number, counted on its own, bounds the inputs
-    /// one poll reads from the link: at most one of them is stepped, and
+    /// frames remain, the session wakes itself, and the rest of the poll
+    /// hands over no more of them. Datagrams and lane ends are not counted:
+    /// [`Self::datagrams`] and [`Self::lanes`] bound them. The same number,
+    /// counted on its own, bounds the inputs one poll reads from the link:
+    /// at most one of them is stepped, and
     /// one the lane table drops counts like any other. When the reads are
     /// spent on dropped inputs, the session wakes itself and returns
     /// pending. 0 is taken as 1.
@@ -505,7 +507,8 @@ pub struct Session<M: Machine> {
     pub(crate) machine: M,
     pub(crate) tx: Tx<M::Link, M::Event>,
     phase: Phase<Real<M>>,
-    /// Made when the link is pending under a deadline: one that moved later costs no new timer.
+    /// Made when the link is pending under a deadline: one that moved later
+    /// is waited for on the timer already made, until that one fires.
     timer: Timer<Real<M>>,
     ticks: Ticks,
 }
@@ -532,7 +535,7 @@ enum Done {
 
 impl<M: Machine> Session<M> {
     /// Over the link `opening` opens. Nothing is sent until the first turn.
-    /// Time runs from the first turn, while the link is still opening too.
+    /// The time is the clock's own, and runs while the link is still opening too.
     pub fn new(machine: M, opening: Opening<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>) -> Self {
         Self {
             machine,
@@ -681,8 +684,8 @@ impl<M: Machine> Session<M> {
         }
     }
 
-    /// Perform what the core says until it has a result. Every act is one
-    /// call of the edge, of the clock's timer or of the waker, answered at
+    /// Perform what the core says until it has a result. Every act is at most
+    /// one call of the edge, of the clock's timer or of the waker, answered at
     /// once; the clock is read before each decision.
     fn drive(
         &mut self,

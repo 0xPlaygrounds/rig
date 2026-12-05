@@ -1354,8 +1354,8 @@ impl<'id> Out<'id, Completion> {
 
     /// The id of a call the provider named `id`: the provider's, or the
     /// reply's next rig-issued id when `id` is empty. The reply's ids come
-    /// from one source seeded where the reply opened, so a step draws no
-    /// entropy.
+    /// from one source seeded when the reply's fold is created, before its
+    /// first step, so a step draws no entropy.
     pub fn call_id(&mut self, id: &str) -> CallId {
         let issue = || CallId::Local(self.state.fold.ids.issue());
         crate::message::ProviderCallId::new(id).map_or_else(issue, CallId::Provider)
