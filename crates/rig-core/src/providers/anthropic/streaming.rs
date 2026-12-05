@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use crate::completion::{FinishReason, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{CallId, DocumentRange, Source, SourceLocation, ToolName};
+use crate::message::{DocumentRange, Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire;
@@ -354,7 +354,7 @@ impl MessagesDecoder {
                 let input = block.get("input").cloned().unwrap_or_default();
                 match ToolName::new(block.str("name").unwrap_or_default()) {
                     Ok(name) => {
-                        let id = CallId::from_wire(&id);
+                        let id = out.call_id(&id);
                         out.open(index, Block::Call { id, name }, block)?;
                     }
                     // A nameless call: the writer drops it with a warning.

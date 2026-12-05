@@ -23,11 +23,12 @@ use crate::completion::{CompletionRequest, CompletionResponse, FinishReason, Usa
 use crate::error::ProviderError;
 use crate::message::citation;
 use crate::message::{
-    Api, AssistantContent, CallId, Image, LocalCallId, Opaque, Origin, Reasoning, Text, ToolCall,
+    Api, AssistantContent, CallId, CallIds, Image, Opaque, Origin, Reasoning, Text, ToolCall,
     ToolFunction, ToolName,
 };
 use crate::streaming::{Item, Part, PartKind, StreamEvent};
 use crate::telemetry::{GenAiOperation, SpanBuilder, SpanCombinator};
+use crate::wire::reply::Note;
 use crate::wire::{
     Assembled, Call, Descriptor, Emit, Fold, Mode, Operation, Out, Reply, State, WireCitation,
 };
@@ -189,6 +190,10 @@ impl crate::wire::reply::Closing<Completion> for Assembled {
             .is_some_and(crate::completion::FinishReason::truncated_output);
         fold.close_open(items, cut);
     }
+
+    fn notes(fold: &mut ReplyFold) -> Vec<Note> {
+        std::mem::take(&mut fold.notes)
+    }
 }
 
 impl Emit<Completion> for Assembled {}
@@ -266,6 +271,10 @@ pub struct ReplyFold {
     ended: HashMap<usize, usize>,
     next_part: u32,
     call_ids: HashSet<CallId>,
+    /// Where the ids rig issues for this reply's calls come from.
+    ids: CallIds,
+    /// What the writer reported for the log, until an item is taken.
+    notes: Vec<Note>,
     /// Whether the reply's end must name a finish reason: a wire's fold
     /// whose target states one (a relayed or written reply states its own).
     wire: bool,
@@ -382,7 +391,8 @@ struct Arguments {
 const MAX_TOOL_INPUT_BYTES: usize = 32 * 1024 * 1024;
 
 impl Arguments {
-    fn push(&mut self, fragment: &str, name: &str) {
+    /// Whether this fragment was the first to pass the accumulation bound.
+    fn push(&mut self, fragment: &str) -> bool {
         self.substantive |= !fragment.trim().is_empty();
         // Some OpenAI-compatible gateways send a literal `null` before the
         // real fragments; a non-blank fragment supersedes it.
@@ -390,16 +400,10 @@ impl Arguments {
             self.text.clear();
         }
         if self.text.len().saturating_add(fragment.len()) > MAX_TOOL_INPUT_BYTES {
-            if !self.overflowed {
-                self.overflowed = true;
-                tracing::warn!(
-                    tool = name,
-                    "streamed tool-call input exceeded the accumulation bound; truncating"
-                );
-            }
-        } else {
-            self.text.push_str(fragment);
+            return !std::mem::replace(&mut self.overflowed, true);
         }
+        self.text.push_str(fragment);
+        false
     }
 
     /// The call to `name` these arguments make: the announced ones when no
@@ -502,7 +506,15 @@ fn stream_call(items: &mut Items, draft: &mut Draft) {
 }
 
 impl ReplyFold {
-    /// The writer of a reply from `origin`.
+    /// This fold, issuing its call ids from `seed`.
+    #[cfg(test)]
+    pub(crate) fn seeded(mut self, seed: u128) -> Self {
+        self.ids = CallIds::seeded(seed);
+        self
+    }
+
+    /// The writer of a reply from `origin`. The seed of the ids it issues
+    /// is drawn here, before the reply's first step.
     pub(crate) fn new(origin: Origin) -> Self {
         Self {
             span: tracing::Span::none(),
@@ -513,6 +525,8 @@ impl ReplyFold {
             ended: HashMap::new(),
             next_part: 0,
             call_ids: HashSet::new(),
+            ids: CallIds::random(),
+            notes: Vec::new(),
             wire: false,
             call_id_slot: None,
             catalog_priced: None,
@@ -654,8 +668,9 @@ impl ReplyFold {
             Body::Call {
                 name, arguments, ..
             } => {
-                arguments.push(fragment, name);
+                let overflowed = arguments.push(fragment).then(|| name.clone());
                 stream_call(items, draft);
+                self.notes.extend(overflowed.map(Note::Overflow));
                 return Ok(());
             }
             Body::Image(image) => {
@@ -702,11 +717,11 @@ impl ReplyFold {
         let (id, item) = match id {
             Some(id) if !self.call_ids.contains(&id) => (id, item),
             Some(id) => {
-                tracing::warn!(%id, "the provider named two tool calls with one id; renaming the second");
-                (CallId::Local(LocalCallId::new()), serde_json::Value::Null)
+                self.notes.push(Note::Renamed(id));
+                (CallId::Local(self.ids.issue()), serde_json::Value::Null)
             }
-            None if self.call_id_slot.is_some() => (CallId::Local(LocalCallId::new()), item),
-            None => (CallId::Local(LocalCallId::new()), serde_json::Value::Null),
+            None if self.call_id_slot.is_some() => (CallId::Local(self.ids.issue()), item),
+            None => (CallId::Local(self.ids.issue()), serde_json::Value::Null),
         };
         self.call_ids.insert(id.clone());
         (id, item)
@@ -770,13 +785,11 @@ impl ReplyFold {
                 // Resolved at close: a provider may cite a text before its
                 // last fragment arrives.
                 let mut text = Text::new(text);
-                citation::attach(
-                    &mut text,
-                    Vec::new(),
-                    citations,
-                    &self.origin.provider,
-                    index,
-                );
+                let provider = &self.origin.provider;
+                let dropped = citation::attach(&mut text, Vec::new(), citations);
+                self.notes.extend(dropped.into_iter().map(|reason| {
+                    Note::Citation("dropped a citation", provider.clone(), index, Some(reason))
+                }));
                 self.with_item(AssistantContent::Text(text), item)
             }
             Body::Reasoning { text, redacted } => {
@@ -801,10 +814,10 @@ impl ReplyFold {
                 arguments,
             } => {
                 let Ok(name) = ToolName::new(name) else {
-                    tracing::warn!(
+                    self.notes.push(Note::Item(
+                        "the provider closed a tool call without a name; nothing can answer it",
                         index,
-                        "the provider closed a tool call without a name; nothing can answer it"
-                    );
+                    ));
                     return Ok(());
                 };
                 let function = arguments.function(name);
@@ -887,14 +900,12 @@ impl ReplyFold {
         citations: Vec<WireCitation>,
         replace: bool,
     ) {
-        let provider = self.origin.provider.as_str();
+        let provider = &self.origin.provider;
+        let dropped = |what, reason| Note::Citation(what, provider.clone(), index, reason);
+        const NOT_TEXT: &str = "dropped citations of an item that is not text";
         if let Some(draft) = self.open.get_mut(&index) {
             if !matches!(draft.body, Body::Text(_)) {
-                tracing::warn!(
-                    provider,
-                    index,
-                    "dropped citations of an item that is not text"
-                );
+                self.notes.push(dropped(NOT_TEXT, None));
             } else if replace {
                 draft.citations = citations;
             } else {
@@ -903,11 +914,8 @@ impl ReplyFold {
             return;
         }
         let Some(position) = self.ended.get(&index).copied() else {
-            tracing::warn!(
-                provider,
-                index,
-                "dropped citations of an item the reply never opened"
-            );
+            let what = "dropped citations of an item the reply never opened";
+            self.notes.push(dropped(what, None));
             return;
         };
         let content = ended_content(&mut self.choice, items, position);
@@ -918,13 +926,12 @@ impl ReplyFold {
                 } else {
                     text.citations().to_vec()
                 };
-                citation::attach(text, kept, citations, provider, index);
+                let reasons = citation::attach(text, kept, citations);
+                let reasons = reasons.into_iter().map(Some);
+                self.notes
+                    .extend(reasons.map(|reason| dropped("dropped a citation", reason)));
             }
-            _ => tracing::warn!(
-                provider,
-                index,
-                "dropped citations of an item that is not text"
-            ),
+            _ => self.notes.push(dropped(NOT_TEXT, None)),
         }
     }
 
@@ -1333,6 +1340,15 @@ impl<'id> Out<'id, Completion> {
         shared.fold.pricing(&origin)
     }
 
+    /// The id of a call the provider named `id`: the provider's, or the
+    /// reply's next rig-issued id when `id` is empty. The reply's ids come
+    /// from one source seeded where the reply opened, so a step draws no
+    /// entropy.
+    pub fn call_id(&mut self, id: &str) -> CallId {
+        let issue = || CallId::Local(self.state.fold.ids.issue());
+        crate::message::ProviderCallId::new(id).map_or_else(issue, CallId::Provider)
+    }
+
     /// Open the provider item at wire `index` as `block`: it takes the next
     /// position in the reply. `item` is the item as its first event states
     /// it, the base its deltas merge into; `Null` when the block keeps no
@@ -1562,9 +1578,11 @@ impl<'id> Out<'id, Completion> {
         {
             fragment.clone_into(name);
         }
-        if let Some(fragment) = fragment.arguments {
-            arguments.push(fragment, name);
-        }
+        let overflowed = fragment
+            .arguments
+            .is_some_and(|fragment| arguments.push(fragment))
+            .then(|| name.clone());
+        turn.notes.extend(overflowed.map(Note::Overflow));
         stream_call(items, turn.draft(index)?);
         Ok(())
     }

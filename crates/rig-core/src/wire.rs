@@ -297,8 +297,55 @@ pub(crate) mod reply {
         pub(crate) request_id: Option<String>,
         pub(crate) document: Option<serde_json::Value>,
         pub(crate) route: String,
-        /// The kind and size of each unmodeled frame, until one is taken.
-        pub(crate) unmodeled: Vec<(String, usize)>,
+        /// What the steps reported for the log, until an item is taken.
+        pub(crate) notes: Vec<Note>,
+    }
+
+    /// What a step reports for the reply's log. A step only queues it: it
+    /// is logged under the call's span when the step's items are taken.
+    pub enum Note {
+        /// The kind and size of a frame the wire does not model.
+        Unmodeled(String, usize),
+        Warn(&'static str),
+        /// A warning about the provider item at an index.
+        Item(&'static str, usize),
+        /// A citation of the item at an index that `provider` sent and the reply dropped.
+        Citation(&'static str, String, usize, Option<&'static str>),
+        /// A call's input passed the accumulation bound.
+        Overflow(String),
+        /// The provider named two calls with one id.
+        Renamed(crate::message::CallId),
+        /// A field of the call's span.
+        Record(&'static str, String),
+    }
+
+    impl Note {
+        fn log(self) {
+            match self {
+                Self::Unmodeled(kind, payload_bytes) => {
+                    tracing::warn!(kind, payload_bytes, "skipping unmodeled wire payload");
+                }
+                Self::Warn(message) => tracing::warn!("{message}"),
+                Self::Item(message, index) => tracing::warn!(index, "{message}"),
+                Self::Citation(message, provider, index, None) => {
+                    tracing::warn!(provider, index, "{message}");
+                }
+                Self::Citation(message, provider, index, Some(reason)) => {
+                    tracing::warn!(provider, index, reason, "{message}");
+                }
+                Self::Overflow(tool) => tracing::warn!(
+                    tool,
+                    "streamed tool-call input exceeded the accumulation bound; truncating"
+                ),
+                Self::Renamed(id) => tracing::warn!(
+                    %id,
+                    "the provider named two tool calls with one id; renaming the second"
+                ),
+                Self::Record(field, value) => {
+                    tracing::Span::current().record(field, value);
+                }
+            }
+        }
     }
 
     impl<Op: Operation> State<Op> {
@@ -312,7 +359,7 @@ pub(crate) mod reply {
                 request_id: None,
                 document: None,
                 route: String::new(),
-                unmodeled: Vec::new(),
+                notes: Vec::new(),
             }
         }
 
@@ -322,9 +369,8 @@ pub(crate) mod reply {
             &mut self,
             items: &mut Items<Op>,
         ) -> Option<Result<Item<Op::Event>, ProviderError>> {
-            for (kind, payload_bytes) in self.unmodeled.drain(..) {
-                tracing::warn!(kind, payload_bytes, "skipping unmodeled wire payload");
-            }
+            let written = <Op::Emit as Closing<Op>>::notes(&mut self.fold);
+            self.notes.drain(..).chain(written).for_each(Note::log);
             Some(match items.pop_front()? {
                 Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
                 Ok(unknown) => Ok(unknown),
@@ -370,6 +416,11 @@ pub(crate) mod reply {
     /// What the reply's end closes, after it is recorded.
     pub trait Closing<Op: Operation> {
         fn close(state: &mut State<Op>, items: &mut Items<Op>);
+
+        /// What the fold's writer reported for the log since the last look.
+        fn notes(_fold: &mut Op::Fold) -> Vec<Note> {
+            Vec::new()
+        }
     }
 }
 
@@ -613,6 +664,11 @@ impl<'id, Op: Operation> Out<'id, Op> {
     /// replaces it, and the end's usage is the whole.
     pub fn usage(&mut self, usage: crate::completion::Usage) {
         self.state.usage = Some(usage);
+    }
+
+    /// Report `note` for the reply's log. A decode step does not log.
+    pub(crate) fn note(&mut self, note: reply::Note) {
+        self.state.notes.push(note);
     }
 
     /// A payload the provider sent that this decoder does not model. It

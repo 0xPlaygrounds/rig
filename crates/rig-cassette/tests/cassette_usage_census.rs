@@ -245,6 +245,9 @@ struct Call {
     usage: Option<Usage>,
     reported_total: Option<u64>,
     error: Option<String>,
+    /// Whether the reply, decoded a second time, gave something else.
+    #[serde(skip)]
+    replay_differs: bool,
 }
 
 /// Per provider and wire counts.
@@ -495,27 +498,71 @@ fn replaying_model(
     }
 }
 
-/// Decode one recorded reply the way rig read it.
-async fn decode(model: DynModel<Completion>, streamed: bool) -> Result<Usage, String> {
+/// Decode one recorded reply the way rig read it: its usage, and everything
+/// the reply gave (each streamed item, then the response), as text.
+async fn decode(model: DynModel<Completion>, streamed: bool) -> (Result<Usage, String>, String) {
     let mut request = CompletionRequest::from("census");
     // A wire that cannot default `max_tokens` for an unknown model still encodes.
     request.max_tokens = Some(1024);
-    if !streamed {
-        return model
-            .call(request)
-            .await
-            .map(|response| response.usage)
-            .map_err(|error| error.to_string());
-    }
-    let mut stream = model.stream(request).map_err(|error| error.to_string())?;
-    while let Some(item) = stream.next().await {
-        item.map_err(|error| error.to_string())?;
-    }
-    stream
-        .finish()
-        .await
+    let mut gave = String::new();
+    let response = if streamed {
+        match model.stream(request) {
+            Ok(mut stream) => {
+                let mut failed = None;
+                while let Some(item) = stream.next().await {
+                    gave.push_str(&format!("{item:?}\n"));
+                    failed = failed.or(item.err());
+                }
+                match failed {
+                    Some(error) => Err(error),
+                    None => stream.finish().await,
+                }
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        model.call(request).await
+    };
+    gave.push_str(&format!("{response:?}"));
+    let usage = response
         .map(|response| response.usage)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string());
+    (usage, gave)
+}
+
+/// `text` with each distinct UUID in it replaced by its order of first
+/// appearance: the ids rig issues for calls a provider did not name come
+/// from a seed drawn per reply, so two decodes agree on everything but
+/// their values.
+fn without_issued_ids(text: &str) -> String {
+    let is_uuid = |at: &[u8]| {
+        at.len() == 36
+            && at.iter().enumerate().all(|(index, byte)| match index {
+                8 | 13 | 18 | 23 => *byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+    };
+    let (bytes, mut seen, mut out, mut at) = (text.as_bytes(), Vec::new(), String::new(), 0);
+    while at < text.len() {
+        let candidate = bytes.get(at..at + 36).filter(|window| is_uuid(window));
+        match candidate.and_then(|_| text.get(at..at + 36)) {
+            Some(id) => {
+                let known = seen.iter().position(|known| *known == id);
+                let order = known.unwrap_or_else(|| {
+                    seen.push(id);
+                    seen.len() - 1
+                });
+                out.push_str(&format!("<issued {order}>"));
+                at += 36;
+            }
+            None => {
+                let next = text[at..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&text[at..at + next]);
+                at += next;
+            }
+        }
+    }
+    out
 }
 
 /// The payloads of a recorded reply, one JSON document per frame.
@@ -638,13 +685,13 @@ async fn take_census() -> Census {
                     text.into_bytes()
                 };
                 let reported_total = reported_total(&reply_documents(route, streamed, &body));
-                let model = replaying_model(
-                    route,
-                    recorded_model(route, path, &request),
-                    &interaction.then.header,
-                    body,
-                );
-                let decoded = decode(model, streamed).await;
+                let replaying = |body| {
+                    let model = recorded_model(route, path, &request);
+                    replaying_model(route, model, &interaction.then.header, body)
+                };
+                let (decoded, gave) = decode(replaying(body.clone()), streamed).await;
+                let (_, again) = decode(replaying(body), streamed).await;
+                let replay_differs = without_issued_ids(&gave) != without_issued_ids(&again);
                 calls.push(Call {
                     key,
                     provider: provider.clone(),
@@ -653,6 +700,7 @@ async fn take_census() -> Census {
                     usage: decoded.as_ref().ok().copied(),
                     reported_total,
                     error: decoded.err(),
+                    replay_differs,
                 });
             }
         }
@@ -690,13 +738,32 @@ fn report(census: &Census) {
     }
 }
 
-/// Decoding the corpus is the cost, so one test decodes it once for both
-/// checks.
+/// Decoding the corpus is the cost, so one test decodes it for every check.
 #[tokio::test]
 async fn the_recorded_completions_are_censused_and_keep_the_usage_contract() {
     let census = take_census().await;
     every_recorded_completion_is_censused(&census);
     every_recorded_call_keeps_the_usage_contract(&census);
+    every_recorded_reply_gives_the_same_when_decoded_again(&census);
+}
+
+/// A reply's machine reads no clock, no socket and no shared state: the
+/// same frames give the same items and the same response, whichever decode
+/// it is. The ids rig issues are compared by position, since each decode
+/// draws its own seed; that one seed gives the same ids is pinned in
+/// rig-core.
+fn every_recorded_reply_gives_the_same_when_decoded_again(census: &Census) {
+    let differing: Vec<&str> = census
+        .calls
+        .iter()
+        .filter(|call| call.replay_differs)
+        .map(|call| call.key.as_str())
+        .collect();
+    assert!(
+        differing.is_empty(),
+        "replies that decode differently the second time:\n{}",
+        differing.join("\n")
+    );
 }
 
 /// Every provider directory is examined and every 200-status reply is either

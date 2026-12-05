@@ -19,9 +19,10 @@ use serde_json::{Map, Value};
 use crate::completion::{FinishReason, Usage, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{CallId, ToolName};
+use crate::message::ToolName;
 use crate::operation::{Block, Completion, Finish};
 use crate::providers::internal::wire;
+use crate::wire::reply::Note;
 use crate::wire::{Decoder, Flow, Out, WireEvent, WireFrame};
 
 /// The keys that make a JSON line a chat record: every record carries
@@ -116,7 +117,7 @@ impl Decoder<Completion> for ChatDecoder {
         if let Some(model) = record.str("model").filter(|model| !model.is_empty())
             && self.model.as_deref() != Some(model)
         {
-            tracing::Span::current().record("gen_ai.response.model", model);
+            out.note(Note::Record("gen_ai.response.model", model.to_owned()));
             self.model = Some(model.to_owned());
         }
         let message = record.get("message").unwrap_or(&Value::Null);
@@ -246,7 +247,9 @@ impl ChatDecoder {
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         ) else {
-            tracing::warn!("Ollama sent a tool call without a name; nothing can answer it");
+            out.note(Note::Warn(
+                "Ollama sent a tool call without a name; nothing can answer it",
+            ));
             return Ok(());
         };
         let arguments = match call.at("/function/arguments") {
@@ -257,7 +260,7 @@ impl ChatDecoder {
         self.release(out)?;
         out.end_run()?;
         self.called = true;
-        let id = CallId::from_wire(call.str("id").unwrap_or_default());
+        let id = out.call_id(call.str("id").unwrap_or_default());
         let index = out.fresh_index();
         out.open(index, Block::Call { id, name }, call.clone())?;
         out.push(index, &arguments)?;

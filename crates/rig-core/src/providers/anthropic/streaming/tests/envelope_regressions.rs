@@ -1,4 +1,5 @@
 use super::*;
+use crate::message::CallId;
 
 #[cfg(not(target_family = "wasm"))]
 #[tokio::test]

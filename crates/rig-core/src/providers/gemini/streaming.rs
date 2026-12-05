@@ -16,9 +16,10 @@ use super::completion::blocked_prompt_error;
 use super::completion::{map_google_finish_reason, usage_of};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{CallId, DocumentSourceKind, Image, ImageMediaType, MimeType, ToolName};
+use crate::message::{DocumentSourceKind, Image, ImageMediaType, MimeType, ToolName};
 use crate::operation::{Block, Completion, Finish};
 use crate::providers::internal::wire;
+use crate::wire::reply::Note;
 use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
 /// The recognizability markers of a `streamGenerateContent` chunk: every
@@ -103,17 +104,16 @@ impl Decoder<Completion> for GenerateContentDecoder {
             .map(Value::take);
         // Gemini repeats both on every chunk. Record a value when it changes:
         // every span record counts against the exporter's attribute limit.
-        let span = tracing::Span::current();
         if let Some(id) = data.str("responseId").filter(|id| !id.is_empty())
             && self.response_id.as_deref() != Some(id)
         {
-            span.record("gen_ai.response.id", id);
+            out.note(Note::Record("gen_ai.response.id", id.to_owned()));
             self.response_id = Some(id.to_owned());
         }
         if let Some(model) = data.str("modelVersion").filter(|model| !model.is_empty())
             && self.model_version.as_deref() != Some(model)
         {
-            span.record("gen_ai.response.model", model);
+            out.note(Note::Record("gen_ai.response.model", model.to_owned()));
             self.model_version = Some(model.to_owned());
         }
         if let Some(usage) = data.get_mut("usageMetadata") {
@@ -323,14 +323,16 @@ impl GenerateContentDecoder {
             let Ok(name) =
                 ToolName::new(call.get("name").and_then(Value::as_str).unwrap_or_default())
             else {
-                tracing::warn!("Gemini sent a function call without a name; nothing can answer it");
+                out.note(Note::Warn(
+                    "Gemini sent a function call without a name; nothing can answer it",
+                ));
                 return Ok(());
             };
             // Proto3 JSON leaves out an empty `args` Struct.
             let args = call
                 .get("args")
                 .map_or_else(|| "{}".to_owned(), Value::to_string);
-            let id = CallId::from_wire(call.get("id").and_then(Value::as_str).unwrap_or_default());
+            let id = out.call_id(call.get("id").and_then(Value::as_str).unwrap_or_default());
             return self.open(Block::Call { id, name }, part, &args, out);
         }
         if !thought

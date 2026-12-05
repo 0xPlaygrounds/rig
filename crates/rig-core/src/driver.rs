@@ -33,7 +33,7 @@ use crate::session::{Input, Machine, Session, Turn, Tx};
 use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::document::Reassemble;
-use crate::wire::reply::Items;
+use crate::wire::reply::{Items, Note};
 use crate::wire::{
     Call, Capabilities, Decoder, Descriptor, Flow, Mode, Operation, Out, Request, Response, State,
     Wire, WireEvent,
@@ -783,7 +783,7 @@ where
                     }
                     WireEvent::Unknown { event_type, value } => {
                         let size = crate::json_utils::json_len(&value);
-                        state.unmodeled.push((event_type, size));
+                        state.notes.push(Note::Unmodeled(event_type, size));
                         items.push_back(Ok(Item::Unknown(value)));
                         Ok(Flow::More)
                     }

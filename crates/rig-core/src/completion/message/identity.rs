@@ -210,6 +210,37 @@ impl LocalCallId {
     }
 }
 
+/// The rig-issued call ids of one reply. Its seed is drawn where the reply
+/// opens, outside the reply's steps, so the steps draw no entropy: the same
+/// seed and the same frames name the same calls.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CallIds {
+    seed: u128,
+    issued: u64,
+}
+
+impl CallIds {
+    /// A source that issues from `seed`.
+    pub(crate) fn seeded(seed: u128) -> Self {
+        Self { seed, issued: 0 }
+    }
+
+    /// A source with a random seed.
+    pub(crate) fn random() -> Self {
+        Self::seeded(uuid::Uuid::new_v4().as_u128())
+    }
+
+    /// The next id: a v4 UUID, as [`LocalCallId::new`] makes.
+    pub(crate) fn issue(&mut self) -> LocalCallId {
+        let bytes = self
+            .seed
+            .wrapping_add(u128::from(self.issued))
+            .to_be_bytes();
+        self.issued += 1;
+        LocalCallId(uuid::Builder::from_random_bytes(bytes).into_uuid())
+    }
+}
+
 impl Default for LocalCallId {
     fn default() -> Self {
         Self::new()
