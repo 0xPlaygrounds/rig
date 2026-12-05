@@ -145,7 +145,11 @@ fn any_sequence_of_closes_makes_at_most_one_close_frame_and_none_after_the_peers
 #[test]
 fn a_status_a_close_frame_cannot_carry_is_refused() {
     let long = "r".repeat(124);
-    for refused in [Close::new(65_536, ""), Close::new(1000, long)] {
+    // RFC 6455 section 7.4: a code below 1000 or above 4999, a reserved one,
+    // and the three that only report an end that sent no frame.
+    let codes = [65_536, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000];
+    let codes = codes.map(|code| Close::new(code, ""));
+    for refused in codes.into_iter().chain([Close::new(1000, long)]) {
         let closes = Closes::default();
         let made = closes.local(Some(refused.clone()));
         let after = closes.local(None);
@@ -157,8 +161,10 @@ fn a_status_a_close_frame_cannot_carry_is_refused() {
             "{refused:?}"
         );
     }
-    let made = Closes::default().local(Some(Close::new(65_535, "r".repeat(123))));
-    assert!(matches!(made, Ok(Some(Frame::Close(Some(_))))));
+    for code in [1000, 1003, 1007, 1014, 3000, 4000, 4999] {
+        let made = Closes::default().local(Some(Close::new(code, "r".repeat(123))));
+        assert!(matches!(made, Ok(Some(Frame::Close(Some(_))))), "{code}");
+    }
 }
 
 #[test]

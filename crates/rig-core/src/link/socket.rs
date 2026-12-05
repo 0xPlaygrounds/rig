@@ -45,9 +45,12 @@ impl Closes {
         let Some(Close { code, reason }) = status else {
             return Ok((!began() && !answered).then_some(Frame::Close(None)));
         };
-        // A control frame carries 125 bytes, two of them the code.
+        // A control frame carries 125 bytes, two of them the code, and only
+        // these codes may be sent in one (RFC 6455 section 7.4).
         match u16::try_from(code) {
-            Ok(code) if reason.len() <= 123 && !answered && !began() => {
+            Ok(code @ (1000..=1003 | 1007..=1014 | 3000..=4999))
+                if reason.len() <= 123 && !answered && !began() =>
+            {
                 Ok(Some(Frame::Close(Some(CloseFrame { code, reason }))))
             }
             _ => Err(LinkError::unsupported("a close status this websocket cannot carry").into()),
