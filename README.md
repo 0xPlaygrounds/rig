@@ -97,5 +97,5 @@ Rig is pre-1.0, so releases break APIs. The [changelog](CHANGELOG.md) and
 [migration notes](MIGRATING.md) say what changed. Rig is MIT licensed.
 
 <p align="center">
-<img src="img/built-by-playgrounds.svg" alt="Built by Playgrounds" width="30%">
+<a href="https://playgrounds.network/"><img src="img/built-by-playgrounds.svg" alt="Built by Playgrounds" width="30%"></a>
 </p>
