@@ -235,22 +235,23 @@ mod tui {
     }
 
     /// Draws the welcome asides.
-    fn draw(mut batch: ResMut<RenderBatch>) {
+    fn draw(mut batch: ResMut<RenderBatch>, sign_in: Option<Res<crate::models::CanSignIn>>) {
         for (aside, output) in batch.asides_mut(WELCOME) {
-            output.lines = lines(aside).into_iter().map(Into::into).collect();
+            let lines = lines(aside, sign_in.is_some());
+            output.lines = lines.into_iter().map(Into::into).collect();
         }
     }
 
     /// The mark in grays, and beside it rig's version, the model and the
     /// directory, on the terminal's own background.
-    pub(super) fn lines(view: &AsideRender) -> Vec<Line<'static>> {
+    pub(super) fn lines(view: &AsideRender, sign_in: bool) -> Vec<Line<'static>> {
         let says: Welcome = rig_core::json_utils::from_value(&view.aside.value).unwrap_or_default();
         let model = match says.model {
             Some(model) => vec![
                 Span::from(model).bold(),
                 Span::from(format!(" · reasoning {}", says.reasoning)).dim(),
             ],
-            None => vec![Span::from(crate::models::NO_MODEL).dim()],
+            None => vec![Span::from(crate::models::no_model(sign_in)).dim()],
         };
         let beside = [
             vec![Span::from(format!("rig v{}", says.version)).bold()],

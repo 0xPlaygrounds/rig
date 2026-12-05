@@ -33,9 +33,18 @@ use rig_harness::run::{RunStart, RunStartSystems};
 pub mod defaults;
 mod pick;
 
+/// That `/login` is there to sign in with: [`LoginPlugin`](crate::login::LoginPlugin) runs.
+#[derive(Resource)]
+pub(crate) struct CanSignIn;
+
 /// What the terminal view says in place of the model of an agent with none.
 #[cfg(feature = "tui")]
-pub(crate) const NO_MODEL: &str = "no model: /login signs in, /model picks one";
+pub(crate) fn no_model(sign_in: bool) -> &'static str {
+    match sign_in {
+        true => "no model: /login signs in, /model picks one",
+        false => "no model: /model picks one",
+    }
+}
 #[cfg(feature = "tui")]
 mod tui;
 

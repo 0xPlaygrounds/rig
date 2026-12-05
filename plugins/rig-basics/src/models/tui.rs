@@ -95,6 +95,7 @@ fn show(
         )>,
     >,
     mut unlabeled: RemovedComponents<ModelLabel>,
+    sign_in: Option<Res<super::CanSignIn>>,
 ) {
     for agent in changed.iter().chain(unlabeled.read()) {
         let Ok((model, label, &effort, connection, mut items)) = agents.get_mut(agent) else {
@@ -103,7 +104,7 @@ fn show(
         let model = match (label, model) {
             (Some(label), _) => &label.0,
             (None, Some(model)) => &model.0,
-            (None, None) => super::NO_MODEL,
+            (None, None) => super::no_model(sign_in.is_some()),
         };
         items.show(MODEL.says(model, Tone::Bold));
         let effort = effort_name(connection, effort);
