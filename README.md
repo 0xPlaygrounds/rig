@@ -9,43 +9,24 @@
 </p>
 
 <p align="center">
+  Build LLM applications in Rust, and a terminal coding agent built with it.
+</p>
+
+<p align="center">
   <a href="https://crates.io/crates/rig"><img src="https://img.shields.io/crates/v/rig.svg" alt="crates.io"></a>
+  <a href="https://crates.io/crates/rig-core"><img src="https://img.shields.io/crates/d/rig-core.svg?label=downloads" alt="rig-core downloads"></a>
   <a href="https://docs.rs/rig"><img src="https://img.shields.io/docsrs/rig" alt="docs.rs"></a>
   <a href="https://discord.gg/playgrounds"><img src="https://img.shields.io/discord/511303648119226382?label=Discord" alt="Discord"></a>
   <a href="https://ryzome.ai"><img src="img/ryzome-badge.svg" alt="Ryzome"></a>
 </p>
 
-Rig is a Rust library for building applications on large language models.
-It also ships `rig`, a terminal coding agent built on the library that you
-extend with Bevy plugins.
-
-## The coding agent
-
-```bash
-cargo install rig
-rig
-```
-
-This installs the launcher of the latest release. Each release's guide is on
-its tag, such as
-[0.47.0's guide](https://github.com/0xPlaygrounds/rig/blob/v0.47.0/docs/agent.md).
-The [agent guide](docs/agent.md#install-and-run) on `main` can be ahead of the
-release, and shows how to install `main` from a checkout. The agent needs Rust
-1.97.1 or newer and runs on Linux and macOS.
-
-The first `rig` builds the agent, which takes several minutes, and opens it.
-Run `/login` to sign in or save an API key, or export one such as
-`OPENAI_API_KEY` before starting. `/model` picks a model and `/help` lists
-the commands. `rig -p "fix the failing test"` answers one prompt and exits.
-
-Its tools, commands, sessions, sign-in and terminal view are each a plugin,
-so any of them can be turned off, replaced or added to. `/reload` rebuilds
-the agent with your changes and keeps the session.
-
-- The [agent guide](docs/agent.md) covers updating, models, sessions, tools,
-  settings and scripting.
-- The [plugin guide](crates/rig-harness/PLUGINS.md) explains the basics of a
-  plugin and points at working examples of each kind.
+<p align="center">
+  <a href="https://rig.rs/docs">Guides</a> ·
+  <a href="https://docs.rs/rig">API reference</a> ·
+  <a href="examples">Examples</a> ·
+  <a href="docs/agent.md">Agent guide</a> ·
+  <a href="crates/rig-harness/PLUGINS.md">Plugin guide</a>
+</p>
 
 ## The library
 
@@ -72,56 +53,38 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-Rig puts over 20 model providers and a dozen vector stores behind one
-interface. It has agents with tools, streaming and typed hooks. It covers
-completion, embedding, transcription, audio and image models and follows the
-OpenTelemetry GenAI conventions. `rig-core` and `rig-agent` build for browser
-WASM. See [`examples/`](examples), the [guides](https://rig.rs/docs) and the
-[API reference](https://docs.rs/rig).
+- Over 20 model providers and a dozen vector stores behind one interface.
+- Agents with tools, streaming and typed hooks.
+- Completion, embedding, transcription, audio and image models.
+- OpenTelemetry GenAI conventions.
+- `rig-core` and `rig-agent` build for browser WASM.
 
-## Crates
+Integrations such as vector stores, local models and saved conversations are
+Cargo features, for example `cargo add rig --features memory,fastembed`.
+[docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
 
-The `rig` crate re-exports `rig-core`. Its default features add `rig-agent`,
-the derive macros, the reqwest HTTP client with rustls and, on native targets,
-the `rig` launcher (feature `cli`, from `rig-cli`); `default-features = false`
-leaves them out. Each crate in the list below is a feature named after it
-without `rig-`:
+## The coding agent
 
 ```bash
-cargo add rig --features memory,fastembed
+cargo install rig
+rig
 ```
 
-- Agents and state: [`rig-agent`](crates/rig-agent),
-  [`rig-memory`](crates/rig-memory) (saved conversations),
-  [`rig-cassette`](crates/rig-cassette) (record and replay),
-  [`rig-rmcp`](crates/rig-rmcp) (MCP tools).
-- Models: [`rig-bedrock`](crates/rig-bedrock),
-  [`rig-vertexai`](crates/rig-vertexai),
-  [`rig-gemini-grpc`](crates/rig-gemini-grpc),
-  [`rig-candle`](crates/rig-candle) (local models),
-  [`rig-fastembed`](crates/rig-fastembed) (local embeddings),
-  [`rig-typesafeai`](crates/rig-typesafeai) (TypeSafe Jev judgments).
+The first `rig` builds the agent, which takes several minutes, and opens it.
+It needs Rust 1.97.1 or newer and runs on Linux and macOS.
 
-The vector stores, such as LanceDB, Qdrant and PostgreSQL, are companion
-crates behind features too; [docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
+- `/login` signs in or saves an API key. An exported key such as
+  `OPENAI_API_KEY` works too.
+- `/model` picks a model and `/help` lists the commands.
+- `rig -p "fix the failing test"` answers one prompt and exits.
+- `/reload` rebuilds the agent with your changes and keeps the session.
 
-Internals: [`rig-core`](crates/rig-core) (messages, models, tools,
-providers), [`rig-derive`](crates/rig-derive) (feature `derive`),
-[`rig-http`](crates/rig-http) (transport traits),
-[`rig-reqwest`](crates/rig-reqwest) (feature `reqwest`) and
-[`rig-tungstenite`](crates/rig-tungstenite) (feature `websocket`).
-
-Coding agent: [`rig-cli`](crates/rig-cli) (feature `cli`, the library of the `rig` binary)
-and, not facade features, [`rig-harness`](crates/rig-harness),
-[`rig-harness-protocol`](crates/rig-harness-protocol),
-[`rig-ecs`](crates/rig-ecs), [`rig-tools`](crates/rig-tools),
-[`rig-markdown`](crates/rig-markdown), and the plugins
-[`rig-basics`](plugins/rig-basics), [`rig-tui`](plugins/rig-tui),
-[`rig-fold`](plugins/rig-fold), [`rig-steel`](plugins/rig-steel),
-[`rig-mcp-client`](plugins/rig-mcp-client), [`rig-acp`](plugins/rig-acp),
-[`rig-linear`](plugins/rig-linear),
-[`rig-inspect`](plugins/rig-inspect), [`rig-traffic`](plugins/rig-traffic),
-[`rig-bridge`](plugins/rig-bridge) and [`rig-watch`](plugins/rig-watch).
+Its tools, commands, sessions, sign-in and terminal view are each a Bevy
+plugin, so any of them can be turned off, replaced or added to. The
+[agent guide](docs/agent.md) covers the rest, and the
+[plugin guide](crates/rig-harness/PLUGINS.md) shows how to write one. Both
+describe `main`; each release's guide is on its tag, such as
+[0.47.0's](https://github.com/0xPlaygrounds/rig/blob/v0.47.0/docs/agent.md).
 
 ## Community
 
