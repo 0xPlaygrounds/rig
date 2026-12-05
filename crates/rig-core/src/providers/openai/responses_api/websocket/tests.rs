@@ -50,7 +50,7 @@ fn rejection(
 #[test]
 fn websocket_provider_error_preserves_every_rejection_status() {
     for status in [200u16, 302, 400, 401, 403, 404, 429, 500, 503] {
-        let error = websocket_provider_error(rejection(status, None, Some("{}"), &[]));
+        let error = ProviderError::from_transport_error(rejection(status, None, Some("{}"), &[]));
         assert_eq!(
             error.provider_response_status(),
             Some(StatusCode::from_u16(status).expect("status should be valid")),
@@ -640,4 +640,46 @@ async fn the_handshake_session_id_is_the_cache_key() {
         headers.get("session-id").and_then(|v| v.to_str().ok()),
         Some("agent-1")
     );
+}
+
+/// A socket that fails after the upgrade with a reply its backend preserved:
+/// on a read, on a write, or on this side's close frame.
+#[tokio::test]
+async fn an_error_after_the_upgrade_keeps_the_providers_request_id() {
+    use futures::StreamExt;
+    let refusal = || rejection(503, Some("req_test"), Some("{}"), &[]);
+    for failing in ["read", "write", "close"] {
+        let sink = futures::sink::unfold((), move |(), frame| async move {
+            match (failing, frame) {
+                ("write", _) | ("close", crate::ws_client::Frame::Close(_)) => Err(refusal()),
+                _ => Ok(()),
+            }
+        });
+        let frames = futures::stream::iter((failing == "read").then(|| Err(refusal())));
+        let socket = WebSocket {
+            status: StatusCode::SWITCHING_PROTOCOLS,
+            headers: HeaderMap::new(),
+            sink: Box::pin(sink),
+            stream: Box::pin(frames.chain(futures::stream::pending())),
+        };
+        let (wire, opened) = (
+            test_wire("wss://api.openai.com/v1"),
+            crate::link::socket::opened(socket),
+        );
+        let mut session =
+            ResponsesWebSocketSession::from_opened(wire, opened, None, Manual::default());
+        let request = crate::completion::CompletionRequest::new("hello");
+        let failed = match failing {
+            "close" => session.close().await.expect_err("the close fails"),
+            _ => session
+                .completion(request)
+                .await
+                .expect_err("the turn fails"),
+        };
+        assert_eq!(
+            failed.provider_request_id(),
+            Some("req_test"),
+            "{failing}: {failed}"
+        );
+    }
 }

@@ -295,14 +295,13 @@ impl ResponsesWebSocketSessionBuilder {
         let backend = backend.clone();
         let opening = Opening::new(async move {
             let socket = backend.connect(request, options).await;
-            Ok(crate::link::socket::opened(
-                socket.map_err(websocket_provider_error)?,
-            ))
+            let socket = socket.map_err(ProviderError::from_transport_error)?;
+            Ok(crate::link::socket::opened(socket))
         });
         let machine = ResponsesTurns::new(self.wire, self.event_timeout);
         let mut session = Session::new(machine, opening);
         // The first input of a link is its opening, or the failure to open.
-        if session.turn(&clock).await?.is_break() {
+        if session.turn(&clock).await.map_err(identified)?.is_break() {
             return Err(closed());
         }
         let (session, awaited) = (Some(session), false);
@@ -713,7 +712,7 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
             Ok(ControlFlow::Break(())) => Err(closed()),
             Err(error) => {
                 self.session = None;
-                Err(error)
+                Err(identified(error))
             }
         }
     }
@@ -824,7 +823,9 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     /// A session that failed or was closed has nothing to close.
     pub async fn close(&mut self) -> Result<(), ProviderError> {
         match self.session.take() {
-            Some(session) => session.close(&self.clock).await.map(drop),
+            Some(session) => (session.close(&self.clock).await)
+                .map(drop)
+                .map_err(identified),
             None => Ok(()),
         }
     }
@@ -978,13 +979,13 @@ fn websocket_request(
     })
 }
 
-/// Convert transport errors, retaining rejected-upgrade status, body, and request ID.
-/// Failures without a provider response retain transport error classification.
-fn websocket_provider_error(error: http_client::Error) -> ProviderError {
-    let provider_request_id = error.non_success_headers().and_then(|headers| {
+/// `error` with the request ID of the reply it preserved, if its headers hold
+/// one: a rejected upgrade's, or a reply the socket's backend reported later.
+fn identified(error: ProviderError) -> ProviderError {
+    let provider_request_id = error.provider_response_headers().and_then(|headers| {
         crate::driver::http_transport::request_id_from(headers, REQUEST_ID_HEADER)
     });
-    ProviderError::from_transport_error(error).with_provider_request_id(provider_request_id)
+    error.with_provider_request_id(provider_request_id)
 }
 
 impl<T> Model<Responses, T> {
