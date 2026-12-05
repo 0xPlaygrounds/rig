@@ -190,6 +190,29 @@ The recorder refuses to write a fixture, and panics, in two cases:
   deleted. Send `store: false` unless the cell is a chain that deletes its
   own state.
 
+#### Link cells
+
+A cell that holds a two-way session (a WebSocket) records the connection as a
+link: the dial is the interaction, and its reply holds the tape of every
+message both ways (`crates/rig-cassette/README.md`, "Links"). Its wrapper
+takes the provider's `LinkRules`, hands the body the cassette's links, and
+runs the body inside `links.drive(..)`, as `with_openai_links_cassette` does.
+The body opens its sessions on `links.sockets()`, gives them `links.clock()`,
+keeps every session and wait in its one future, and makes no HTTP call.
+Record one like any fixture:
+
+```bash
+cargo xtask cassette record openai/responses_websocket/two_turns_and_an_orderly_close.yaml
+```
+
+A fixture that holds a link is accepted only after it replayed itself once
+with every `*_API_KEY` removed. The recorder refuses a message its rules do
+not keep, so a provider's new event kind costs a refused recording and a new
+line in the rules. A refused link recording keeps no payload under the
+attempt root, only which entry was refused and by which rule. A wrapper's
+name contains `cassette` and is listed in `PROVIDER_CASSETTE_SUITES`, or its
+fixture is an orphan.
+
 Fixtures older than the stored-state rule are listed in
 `crates/rig-cassette/tests/common/stored_state_grandfathered.txt`. When you
 re-record one with `store: false`, delete its line; the safety tests fail
@@ -424,7 +447,12 @@ re-recorded. Still review every cassette diff for:
 - no API keys, bearer tokens, cookies, or provider account identifiers;
 - expected request paths, methods, and bodies;
 - expected provider responses for the scenario;
-- no unrelated cassette churn.
+- no unrelated cassette churn;
+- in a link fixture, no credential in the dial: its headers, its query and
+  any subprotocol;
+- in a link fixture, the events are the scenario's, and each direction ends
+  with a close;
+- a link fixture's size, which the safety test caps at 262,144 bytes.
 
 ### History survival and portability
 

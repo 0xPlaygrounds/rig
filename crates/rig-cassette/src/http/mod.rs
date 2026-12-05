@@ -7,6 +7,7 @@
 //! engine; `bedrock` adds binary Smithy event-stream scrubbing. Invalid
 //! fixtures and failed replay assertions panic in `start_at` and `finish`;
 //! `try_start_at` and `try_finish` return them as a [`CassetteError`].
+//! [`link`] records and replays two-way links, such as a WebSocket.
 //!
 //! ```
 //! use rig_cassette::http::CassetteSpec;
