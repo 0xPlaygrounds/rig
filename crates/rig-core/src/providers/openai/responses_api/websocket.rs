@@ -1,5 +1,5 @@
 //! Stateful Responses WebSocket sessions. [`ResponsesTurns`] is the machine:
-//! one turn in flight, chained to the last completed or incomplete response.
+//! one turn in flight, chained to the response id the last turn left.
 //! [`ResponsesWebSocketSession`] runs it on a [`Session`] over a socket.
 //!
 //! ```
@@ -233,8 +233,8 @@ impl ResponsesWebSocketSessionBuilder {
     }
 
     /// Sets how long the turn in flight may send no event before it fails
-    /// as [`ProviderError::Stalled`], counted from when it was sent or its
-    /// last event; pings do not restart it.
+    /// as [`ProviderError::Stalled`], counted from when its create was queued
+    /// or its last event was read. A ping does not restart it.
     #[must_use]
     pub fn event_timeout(mut self, timeout: Duration) -> Self {
         self.event_timeout = Some(timeout);
@@ -305,8 +305,12 @@ impl ResponsesWebSocketSessionBuilder {
         if session.turn(&clock).await?.is_break() {
             return Err(closed());
         }
-        let session = Some(session);
-        Ok(ResponsesWebSocketSession { session, clock })
+        let (session, awaited) = (Some(session), false);
+        Ok(ResponsesWebSocketSession {
+            session,
+            awaited,
+            clock,
+        })
     }
 }
 
@@ -378,7 +382,7 @@ type Folding = (
 struct Flight {
     /// The turn's reply, until a frame fails it.
     folding: Result<Folding, ProviderError>,
-    /// When the turn was sent or last read an event.
+    /// When the create was queued, or the turn's last event was read.
     last_event: Duration,
 }
 
@@ -403,9 +407,10 @@ impl Flight {
 
 /// The state of a Responses WebSocket session: at most one turn in flight,
 /// and the response id the next turn chains from. A completed or incomplete
-/// response updates the chain, and a failed one or an error event clears it.
-/// A turn in flight that reads no event for the event timeout fails the
-/// session as [`ProviderError::Stalled`], as does a link that ends under it.
+/// response sets it, and a failed one, an error event or
+/// [`ResponsesAsk::Forget`] clears it. A turn in flight that reads no event
+/// for the event timeout fails the session as [`ProviderError::Stalled`]. A
+/// link that closes or fails under a turn fails the session with that end.
 pub struct ResponsesTurns {
     wire: Responses,
     previous_response_id: Option<String>,
@@ -515,17 +520,14 @@ impl ResponsesTurns {
     }
 
     /// Read one message. A trailing `response.done` of a turn that already
-    /// ended is dropped. Every other event is emitted, fed to the reply of
-    /// the turn in flight, and ends that turn when it is terminal.
+    /// ended is dropped. Every other event is emitted and, with a turn in flight,
+    /// restarts its timeout, is fed to its reply, and ends it when it is terminal.
     fn read(
         &mut self,
         now: Duration,
         payload: String,
         out: &mut Tx<ResponsesSocket, ResponsesTold>,
     ) -> Turn {
-        if let Some(flight) = &mut self.flight {
-            flight.last_event = now;
-        }
         let Some(event) = parse_server_event(&payload)? else {
             return Ok(ControlFlow::Continue(()));
         };
@@ -537,7 +539,10 @@ impl ResponsesTurns {
             return Ok(ControlFlow::Continue(()));
         }
         let ended = match &mut self.flight {
-            Some(flight) => flight.feed(reply_frame(&event, payload)),
+            Some(flight) => {
+                flight.last_event = now;
+                flight.feed(reply_frame(&event, payload))
+            }
             None => false,
         };
         let provider = self.wire.describe().name.to_owned();
@@ -568,12 +573,10 @@ impl ResponsesTurns {
             }
             ResponsesWebSocketEvent::Done(done) => {
                 match done.status() {
-                    Some("completed" | "incomplete") => {
-                        if let Some(response_id) = done.response_id() {
-                            self.previous_response_id = Some(response_id.to_string());
-                        }
+                    Some("completed" | "incomplete") | None => {
+                        self.previous_response_id = done.response_id().map(str::to_owned);
                     }
-                    Some("in_progress" | "queued") | None => {}
+                    Some("in_progress" | "queued") => {}
                     Some(_) => self.previous_response_id = None,
                 }
                 self.pending_done = None;
@@ -650,12 +653,15 @@ fn closed() -> ProviderError {
 
 /// Sequential Responses session with automatic response-ID chaining: a
 /// [`Session`] of [`ResponsesTurns`] and the clock it is timed by.
-/// Completed and incomplete responses update the chain unless a request supplies
-/// its own `previous_response_id`. Call [`Self::close`] to perform a close handshake.
-/// A session that failed has dropped its socket, and refuses every call but `close`.
+/// A request's own `previous_response_id` replaces the chain's for that request
+/// only. Call [`Self::close`] to perform a close handshake. A session that
+/// failed has dropped its socket and its chain, and refuses a send or a read.
+/// A turn whose reply is an error leaves the session open.
 pub struct ResponsesWebSocketSession<C = web_time::Instant> {
     /// `None` once the session failed or was closed.
     session: Option<Session<ResponsesTurns>>,
+    /// A turn was sent, and the caller has not read its terminal event.
+    awaited: bool,
     clock: C,
 }
 
@@ -672,8 +678,12 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
         clock: C,
     ) -> Self {
         let machine = ResponsesTurns::new(wire, event_timeout);
-        let session = Some(Session::from_opened(machine, opened));
-        Self { session, clock }
+        let (session, awaited) = (Some(Session::from_opened(machine, opened)), false);
+        Self {
+            session,
+            awaited,
+            clock,
+        }
     }
 
     /// Return the response ID retained for automatic chaining, if any.
@@ -722,15 +732,20 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
 
     /// Sends a `response.create` event with explicit websocket-mode options.
     /// The message is handed to the socket here when the socket is ready
-    /// for it, and by the next read of an event otherwise.
+    /// for it, and by a later read that polls the socket otherwise. Fails
+    /// while the caller has not read the last turn's terminal event.
     pub async fn send_with_options(
         &mut self,
         completion_request: crate::completion::CompletionRequest,
         options: ResponsesWebSocketCreateOptions,
     ) -> Result<(), ProviderError> {
         let session = self.session.as_mut().ok_or_else(closed)?;
+        if self.awaited {
+            return Err(in_flight());
+        }
         let create = session.machine().create(completion_request, options)?;
         self.command(ResponsesAsk::Create(create))?;
+        self.awaited = true;
         let Some(session) = self.session.as_mut() else {
             return Err(closed());
         };
@@ -743,7 +758,7 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
         }
     }
 
-    /// Reads the next server event for the current in-flight turn.
+    /// Returns the next server event, waiting for one only while a turn is in flight.
     pub async fn next_event(&mut self) -> Result<ResponsesWebSocketEvent, ProviderError> {
         Ok(self.told().await?.event)
     }
@@ -754,9 +769,10 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
         loop {
             let session = self.session.as_mut().ok_or_else(closed)?;
             if let Some(told) = session.event() {
+                self.awaited &= told.reply.is_none();
                 return Ok(told);
             }
-            if !session.machine().in_flight() {
+            if !self.awaited {
                 return Err(ProviderError::Provider(
                     "No OpenAI websocket response is currently in flight on this session"
                         .to_string(),
@@ -802,8 +818,9 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
         self.ended().await?.1.response()
     }
 
-    /// Closes the websocket connection in order: one close frame, then the
-    /// peer's close, bounded by the session's close bound on its clock.
+    /// Closes the websocket connection in order: this side's close frame,
+    /// unless the peer's was read first, then the peer's close or the
+    /// socket's end, bounded by the session's close bound on its clock.
     /// A session that failed or was closed has nothing to close.
     pub async fn close(&mut self) -> Result<(), ProviderError> {
         match self.session.take() {
@@ -973,7 +990,7 @@ fn websocket_provider_error(error: http_client::Error) -> ProviderError {
 impl<T> Model<Responses, T> {
     /// Start configuring a Responses WebSocket session for this model. Open
     /// it with [`connect_with`](ResponsesWebSocketSessionBuilder::connect_with)
-    /// and a backend, or, under the `tungstenite` feature, with
+    /// and a backend, or, under the `tungstenite` feature on native targets, with
     /// [`connect`](ResponsesWebSocketSessionBuilder::connect).
     pub fn responses_websocket(&self) -> ResponsesWebSocketSessionBuilder {
         ResponsesWebSocketSessionBuilder::new(self.wire.clone())
