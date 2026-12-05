@@ -115,7 +115,7 @@ impl Sink<Outgoing<String>> for Up {
 /// once the peer's close was read, and a status asked for then is
 /// [`LinkError::Unsupported`], as is one a close frame cannot carry.
 ///
-/// A stream that ends with no close frame is [`ProviderError::Truncated`]
+/// The stream's end without a close frame is [`ProviderError::Truncated`]
 /// before this side's close began, and the link's end after it.
 pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
     let closes = Arc::new(Closes::default());
