@@ -334,6 +334,126 @@ pub enum ProviderError {
     /// the wire or model cannot honour, under
     /// [`OnUnsupported::Error`](crate::completion::OnUnsupported::Error).
     UnsupportedOption(UnsupportedOption),
+    /// A link could not do what a session asked of it.
+    Link(LinkError),
+}
+
+/// What a session's link could not do.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    /// The reliable limit is spent: `frames` and `bytes` are what the session held.
+    #[non_exhaustive]
+    Full {
+        lane: String,
+        frames: usize,
+        bytes: usize,
+    },
+    /// A send on a lane the session holds as over, and what ended it.
+    #[non_exhaustive]
+    Ended { lane: String, by: EndedBy },
+    /// A call on a half the lane does not have at this endpoint: a send, a
+    /// finish or a reset on a lane only the peer sends on, a stop on a lane
+    /// only this side sends on.
+    #[non_exhaustive]
+    WrongWay { lane: String },
+    /// A finish, a reset or a stop of a half that is not open: it never
+    /// opened, or it is already over.
+    #[non_exhaustive]
+    NotOpen { lane: String },
+    /// A lane with queued reliable frames had none of its frames taken by
+    /// the edge for `idle`. Retryable.
+    #[non_exhaustive]
+    Stuck {
+        lane: String,
+        idle: std::time::Duration,
+    },
+    /// `close` did not settle in this long. The link was aborted. The peer
+    /// may already have received a close status or a finish.
+    CloseTimedOut(std::time::Duration),
+    /// The edge cannot do what was asked: `what` names it.
+    #[non_exhaustive]
+    Unsupported {
+        lane: Option<String>,
+        what: &'static str,
+    },
+}
+
+/// What ended a lane that a send was refused on.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndedBy {
+    /// This side finished it.
+    Finished,
+    /// This side reset it.
+    Reset,
+    /// The peer stopped it.
+    PeerStopped,
+}
+
+impl LinkError {
+    /// The link as a whole cannot do `what`.
+    pub fn unsupported(what: &'static str) -> Self {
+        Self::Unsupported { lane: None, what }
+    }
+
+    /// The link cannot do `what` on `lane`.
+    pub fn unsupported_on(lane: impl fmt::Debug, what: &'static str) -> Self {
+        let lane = Some(format!("{lane:?}"));
+        Self::Unsupported { lane, what }
+    }
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full {
+                lane,
+                frames,
+                bytes,
+            } => write!(
+                f,
+                "the session holds {frames} unsent reliable frames ({bytes} bytes): a send on the lane {lane} was refused"
+            ),
+            Self::Ended { lane, by } => {
+                let by = match by {
+                    EndedBy::Finished => "this side finished it",
+                    EndedBy::Reset => "this side reset it",
+                    EndedBy::PeerStopped => "the peer stopped it",
+                };
+                write!(f, "a frame was sent on the lane {lane} after {by}")
+            }
+            Self::WrongWay { lane } => {
+                write!(f, "the lane {lane} has no half that goes that way here")
+            }
+            Self::NotOpen { lane } => {
+                write!(f, "the lane {lane} has no open half to end")
+            }
+            Self::Stuck { lane, idle } => write!(
+                f,
+                "the lane {lane} took none of its queued frames for {}s",
+                idle.as_secs_f64()
+            ),
+            Self::CloseTimedOut(waited) => write!(
+                f,
+                "the link's close did not settle in {}s and it was aborted",
+                waited.as_secs_f64()
+            ),
+            Self::Unsupported {
+                lane: Some(lane),
+                what,
+            } => {
+                write!(f, "the link cannot do this on the lane {lane}: {what}")
+            }
+            Self::Unsupported { lane: None, what } => write!(f, "the link cannot do this: {what}"),
+        }
+    }
+}
+
+impl From<LinkError> for ProviderError {
+    fn from(error: LinkError) -> Self {
+        Self::Link(error)
+    }
 }
 
 impl fmt::Display for ProviderError {
@@ -374,6 +494,10 @@ impl fmt::Display for ProviderError {
                 idle.as_secs_f64()
             ),
             Self::UnsupportedOption(option) => write!(f, "RequestError: {option}"),
+            Self::Link(LinkError::Stuck { .. } | LinkError::CloseTimedOut(_)) => {
+                write!(f, "TimeoutError: {}", self.link_text())
+            }
+            Self::Link(error) => write!(f, "RequestError: {error}"),
         }
     }
 }
@@ -398,6 +522,13 @@ impl From<url::ParseError> for ProviderError {
 }
 
 impl ProviderError {
+    fn link_text(&self) -> String {
+        match self {
+            Self::Link(error) => error.to_string(),
+            _ => String::new(),
+        }
+    }
+
     /// A request that could not be built, for the given reason.
     pub fn request(reason: impl Into<BoxError>) -> Self {
         Self::Request(Arc::from(reason.into()))
@@ -441,6 +572,8 @@ impl ProviderError {
             }
             Self::Provider(_) => ErrorKind::Provider,
             Self::Stalled(_) => ErrorKind::Timeout,
+            Self::Link(LinkError::Stuck { .. } | LinkError::CloseTimedOut(_)) => ErrorKind::Timeout,
+            Self::Link(_) => ErrorKind::Request,
             Self::ProviderResponse(_)
             | Self::InvalidAuthentication(_)
             | Self::CacheExpired { .. } => ErrorKind::ProviderResponse,
@@ -463,6 +596,7 @@ impl ProviderError {
             Self::Truncated => true,
             // A stalled stream is dropped, so the next attempt starts afresh.
             Self::Stalled(_) => true,
+            Self::Link(LinkError::Stuck { .. }) => true,
             _ => false,
         }
     }
