@@ -571,8 +571,9 @@ struct Run {
     /// Whether the run was interrupted before its first frame, which then
     /// exits: nothing is sent.
     interrupted: bool,
-    /// Whether a long-lived run's input ended before its start was over:
-    /// [`drive`] ends the run once it is, unless the start refused it.
+    /// Whether a long-lived run's input ended while it was starting
+    /// ([`Step::starting`]): [`drive`] ends the run once it has started,
+    /// unless it ended first for its own reason.
     input_ended: bool,
     /// What says that nobody reads the run's output any more, which cuts
     /// it off ([`ExitWhenUnread`]).
@@ -703,6 +704,14 @@ enum Step {
         agent: Entity,
     },
     Done,
+}
+
+impl Step {
+    /// Whether the run has yet to learn that it can start: its `--tools`
+    /// are unchecked, or its model is not connected.
+    fn starting(self) -> bool {
+        matches!(self, Self::Start | Self::Connecting { .. })
+    }
 }
 
 /// The agents as the run reads them.
@@ -838,7 +847,8 @@ fn drive(
     };
     match ended {
         Some(ended) => end(&mut run, ended, commands),
-        None if run.input_ended && run.step != Step::Start => {
+        // Started with its input ended already: nothing more can come.
+        None if run.input_ended && matches!(run.step, Step::Sent { .. } | Step::Waiting { .. }) => {
             run.input_ended = false;
             commands.trigger(Exit(ExitReason::Quit));
         }
@@ -1775,9 +1785,10 @@ fn listen(
 
 /// The end of stdin ends the run; as cut off when the replies it asked
 /// for passed [`pipes::BACKLOG_LIMIT`] unread, which a last batch of
-/// requests may do in the frame its input ends. Input that ends before the
-/// start is over ends the run once it is ([`drive`]), so a refused
-/// `--tools` or no model to reach still ends it with its own code.
+/// requests may do in the frame its input ends. Input that ends while the
+/// run is starting ([`Step::starting`]) ends it once it has started
+/// ([`drive`]), so a refused `--tools`, a refused `--model` or no model to
+/// reach still ends it with its own code.
 fn input_ended(
     ended: On<Remove<Running>>,
     requests: Query<(), With<Requests>>,
@@ -1793,7 +1804,7 @@ fn input_ended(
         return;
     }
     match run {
-        Some(mut run) if run.step == Step::Start => run.input_ended = true,
+        Some(mut run) if run.step.starting() => run.input_ended = true,
         _ => commands.trigger(Exit(ExitReason::Quit)),
     }
 }
