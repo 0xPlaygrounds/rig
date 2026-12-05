@@ -109,6 +109,7 @@ pub struct Limits {
     /// stepped with nothing of that lane. A reset or a stop not handed to
     /// the edge yet holds a place as a lane does, until the next hand-over,
     /// so a lane opened and ended in one step frees its place after it.
+    /// 0 is taken as 1: the main lane is always held.
     /// The edge is not told of a dropped `Opened`, and no reset
     /// or stop is sent for it: the cap bounds what the session holds, and an
     /// edge bounds the streams it accepts by its transport's own limit.
@@ -820,8 +821,9 @@ impl<M: Machine> Session<M> {
     /// by [`Limits::stuck`] on `clock`, from the first poll, or from the
     /// hand-over that began a close the machine had asked for: past it the
     /// link is dropped and the result is [`LinkError::CloseTimedOut`]. The
-    /// bound is checked first in every poll: a shutdown that would settle
-    /// after it is not accepted. Dropping the future drops the link too.
+    /// bound is asked before each step of a hand-over, the shutdown too:
+    /// past it the shutdown is not polled, and an answer a poll begun
+    /// inside it returns is taken. Dropping the future drops the link too.
     ///
     /// On a session that ended it closes the link the session kept, with
     /// what it still holds and the status the machine asked for. A plain

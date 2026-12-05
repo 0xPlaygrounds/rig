@@ -346,8 +346,9 @@ pub enum LinkError {
     /// spent, or the send would open a lane with
     /// [`Limits::lanes`](crate::session::Limits::lanes) held. `frames` and
     /// `bytes` are the unsent reliable frames the session held, under either
-    /// limit; `LinkStats::lanes` at `Limits::lanes` says the lane limit
-    /// refused it.
+    /// limit. The lane limit refuses only a send that would open a lane, and
+    /// it alone refuses a `send_until`; a `send` it refused is one the
+    /// reliable limit had room for, by `frames` and `bytes`.
     #[non_exhaustive]
     Full {
         lane: String,

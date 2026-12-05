@@ -183,7 +183,7 @@ impl<L: Lane> Model<L> {
             reliable_bytes: limits.reliable_bytes,
             expirable_frames: limits.expirable_frames,
             expirable_bytes: limits.expirable_bytes,
-            lanes: limits.lanes,
+            lanes: limits.lanes.max(1),
             size,
         };
         Self {

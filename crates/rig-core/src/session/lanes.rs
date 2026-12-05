@@ -663,7 +663,7 @@ impl<P: Protocol> Lanes<P> {
     /// Whether one more lane may be held. A lane end not handed over yet
     /// holds a place, so the ends that wait are bounded as the lanes are.
     fn room(&self) -> bool {
-        self.count().saturating_add(self.ends.len()) < self.limits.lanes
+        self.count().saturating_add(self.ends.len()) < self.limits.lanes.max(1)
     }
 
     pub(super) fn queued(&self, lane: P::Lane) -> usize {
