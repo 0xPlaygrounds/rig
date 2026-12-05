@@ -747,6 +747,44 @@ async fn a_dial_matches_only_a_link_and_an_http_request_never_does() {
         .drive(async move { dial(&links).await.err().expect("the dial is rejected") })
         .await;
     let Error::InvalidStatusCodeWithDetails {
+/// The failure of a body that stalled or panicked is the one reported: the
+/// drop guard of the session it left unplayed does not replace it.
+#[tokio::test]
+async fn a_body_that_stalls_or_panics_is_the_failure_reported_after_the_test() {
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
+    for (stalls, expected) in [(true, "stalled waiting"), (false, "the body's own")] {
+        let cell = Cell::tape(WHOLE).await;
+        let links = cell.links.clone();
+        let body = cell.links.drive(async move {
+            let _socket = dial(&links).await.expect("the dial is accepted");
+            match stalls {
+                true => std::future::pending::<()>().await,
+                false => panic!("the body's own failure"),
+            }
+        });
+        let result = AssertUnwindSafe(body).catch_unwind().await;
+        let finished = match stalls {
+            true => {
+                AssertUnwindSafe(cell.cassette.finish_after_test(result))
+                    .catch_unwind()
+                    .await
+            }
+            false => AssertUnwindSafe(
+                cell.cassette
+                    .finish_after_test_result(result.map(Ok::<_, String>)),
+            )
+            .catch_unwind()
+            .await
+            .map(drop),
+        };
+        let payload = finished.expect_err("the failure is kept");
+        let said = payload.downcast_ref::<String>().map(String::as_str);
+        let said = said.or(payload.downcast_ref::<&str>().copied());
+        assert!(said.is_some_and(|said| said.contains(expected)), "{said:?}");
+    }
+}
+
         status,
         body,
         headers,

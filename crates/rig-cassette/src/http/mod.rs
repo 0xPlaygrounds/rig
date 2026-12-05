@@ -1129,7 +1129,7 @@ impl ProviderCassette {
     /// Finalize after a successful fallible test, preserving its failure otherwise.
     /// A failed recording is kept under [`attempt_root`], never over the fixture.
     pub async fn finish_after_test_result<E>(
-        mut self,
+        self,
         test_result: Result<Result<(), E>, PanicPayload>,
     ) -> Result<(), E> {
         match test_result {
@@ -1138,9 +1138,6 @@ impl ProviderCassette {
                 Ok(())
             }
             Ok(Err(error)) => {
-                // The test's own failure is the report; the session it left
-                // unplayed must not replace it with the drop guard's.
-                self.disarm_drop_guard();
                 self.keep_failed_attempt().await;
                 Err(error)
             }
@@ -1153,8 +1150,11 @@ impl ProviderCassette {
 
     /// Save a failed recording pass's exchanges under [`attempt_root`], so
     /// the ids it created stay recoverable. Replay sessions keep nothing.
-    async fn keep_failed_attempt(self) {
-        if !self.mode.records() {
+    async fn keep_failed_attempt(mut self) {
+        // The test's own failure is the report: the drop guard of the replay
+        // it left unplayed must not replace it.
+        if let CassetteServer::Replay(server) = &mut self.server {
+            server.checked = true;
             return;
         }
         let Self {
@@ -1168,12 +1168,6 @@ impl ProviderCassette {
             && let Some(path) = write_attempt(&attempt_root, provider, scenario, &yaml).await
         {
             eprintln!("failed recording kept at {}", path.display());
-        }
-    }
-
-    fn disarm_drop_guard(&mut self) {
-        if let CassetteServer::Replay(server) = &mut self.server {
-            server.checked = true;
         }
     }
 }
