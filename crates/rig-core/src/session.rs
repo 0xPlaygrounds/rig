@@ -97,6 +97,7 @@ pub struct Limits {
     /// The same cap in bytes of unsent reliable frames.
     pub reliable_bytes: usize,
     /// Unsent expirable frames, per lane. Over it, the lane's oldest expirable frame is dropped.
+    /// At 0 every expirable frame is dropped at once.
     pub expirable_frames: usize,
     /// The same cap in bytes, per lane. A frame larger than it is dropped at once.
     pub expirable_bytes: usize,
@@ -108,16 +109,17 @@ pub struct Limits {
     /// [`LinkStats::lanes`] counts them: one with nothing queued is one.
     /// At it, a `send` or `send_until` that would open a lane fails with
     /// [`LinkError::Full`], and a peer's `Opened` is dropped: the machine is
-    /// stepped with nothing of that lane. A reset or a stop counts until the
-    /// next hand-over, so a lane opened and ended in one step counts until
-    /// after it. 0 is taken as 1: the main lane is always held.
+    /// stepped with nothing of that lane. A reset or a stop counts until it
+    /// is handed to the edge, so a lane opened and ended in one step still
+    /// counts until the edge has its end. 0 is taken as 1: the main lane is
+    /// always held.
     /// The edge is not told of a dropped `Opened`, and no reset or stop is
     /// sent for it: the limit bounds what the session holds, and an edge
     /// bounds the streams it accepts by its transport's own limit.
     pub lanes: usize,
-    /// Events not taken at which the session stops reading its link. The
-    /// owner takes events between turns: a turn that waits at this cap is
-    /// not woken by taking one.
+    /// Events not taken at which the session stops reading its link: at 0
+    /// it never reads. The owner takes events between turns: a turn that
+    /// waits at this cap is not woken by taking one.
     pub events: usize,
     /// How long a lane that holds reliable frames may go without the edge
     /// taking a frame from it, counted from when the lane first held such a
@@ -273,7 +275,8 @@ impl<P: Protocol, E> Tx<P, E> {
     /// and the clock is read afresh at each hand-over, while the link is
     /// still opening too. Expiry is checked up to the hand-over only: a
     /// frame the edge took is never recalled. An expirable frame larger
-    /// than [`Limits::expirable_bytes`] is dropped and counted at once: the
+    /// than [`Limits::expirable_bytes`], or any at a
+    /// [`Limits::expirable_frames`] of 0, is dropped and counted at once: the
     /// call is still `Ok` and has still opened the lane. The one limit that
     /// refuses the call is the lane limit, [`Limits::lanes`], for a frame
     /// that would open a lane. A frame the peer cannot do without is sent with `send`.
@@ -302,7 +305,9 @@ impl<P: Protocol, E> Tx<P, E> {
     /// lane the peer stopped, this and [`Self::reset`] let the lane go and
     /// hand nothing to the edge. A folded link can finish only its main lane: another
     /// lane's end fails the session with [`LinkError::Unsupported`] at the
-    /// next hand-over.
+    /// next hand-over. A plain reply can be handed no lane end: a finish, a
+    /// reset or a stop called for one waits, and a close while it waits is
+    /// [`LinkError::Unsupported`].
     ///
     /// # Errors
     ///
@@ -656,7 +661,9 @@ impl<M: Machine> Session<M> {
         Self::new(machine, edge.send(dial, Exchange::duplex()))
     }
 
-    /// Replace the default limits. Before the first turn.
+    /// Replace the default limits. Before the first command or turn: a
+    /// limit refuses what would be added, and takes away nothing the
+    /// session already holds.
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.tx.lanes.limits = limits;
         self
@@ -771,7 +778,8 @@ impl<M: Machine> Session<M> {
     }
 
     /// Step the machine with `command` now. It never waits on a send: what
-    /// the step queued leaves at the next turn. A command stepped before
+    /// the step queued is offered to the edge at the next turn, as its
+    /// readiness and the poll's budget allow. A command stepped before
     /// the link opened queues like any other: its frames can expire, and a
     /// reliable one can fail the session as stuck, before the dial completes.
     /// A command hands nothing over, so one whose step ends the session has
@@ -821,7 +829,7 @@ impl<M: Machine> Session<M> {
     /// edge's orderly shutdown settled. It does not mean the peer's
     /// application read anything. A link that is still opening is waited
     /// for first, and the machine is not stepped with its opening. Bounded
-    /// by [`Limits::stuck`] on `clock`, from the first poll, or from the
+    /// by [`Limits::stuck`] on `clock` unless that is `None`, from the first poll, or from the
     /// hand-over that began a close the machine had asked for: past it the
     /// link is dropped and the result is [`LinkError::CloseTimedOut`]. The
     /// bound is asked before each step of a hand-over, the shutdown too:
@@ -831,7 +839,8 @@ impl<M: Machine> Session<M> {
     /// On a session that ended it closes the link the session kept, with
     /// what it still holds and the status the machine asked for. A plain
     /// reply has no shutdown: its close settles at once, and a status asked
-    /// for it is [`LinkError::Unsupported`]. What a link that is gone gives
+    /// for it is [`LinkError::Unsupported`], as is a close while a lane end
+    /// the machine called for waits. What a link that is gone gives
     /// is in the ending table of the
     /// [module's contract](self#how-a-session-ends-one-state-table).
     ///

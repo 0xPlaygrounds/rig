@@ -649,7 +649,8 @@ impl<P: Protocol> Lanes<P> {
     }
 
     /// Whether the session is under the lane limit. A lane end not handed
-    /// over yet counts, so the ends that wait are bounded as the lanes are.
+    /// over yet counts, so the ends that wait are bounded: a lane has at
+    /// most two, and a new lane needs room counting them.
     fn room(&self) -> bool {
         self.count().saturating_add(self.ends.len()) < self.limits.lanes.max(1)
     }

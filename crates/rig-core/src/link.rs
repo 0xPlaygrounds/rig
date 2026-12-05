@@ -229,8 +229,9 @@ pub trait Link<D, U, L: Lane = Sole>: WasmCompatSend + 'static {
     /// stream for a two-way name this side's stream holds is an error,
     /// never a second stream under that name. The session steps
     /// its machine only with what a lane's state allows, so an edge filters
-    /// nothing: what it still delivers for a lane after `end(lane, Stop(_))`
-    /// is dropped by the session.
+    /// nothing: what it still delivers for a lane's receiving half after
+    /// `end(lane, Stop(_))` is dropped by the session. A peer's `Stopped`
+    /// for that lane is about its sending half, and is still stepped.
     fn poll_recv(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -340,7 +341,7 @@ impl<D: 'static, U: 'static, L: Lane> Boxed<D, U, L> {
 /// One ordered reliable stream both ways, as a link: every lane is folded
 /// onto the sink, one frame at a time, and every frame read arrives as the
 /// stream delivers it. Its only lane end is `Finish` of the main lane, which
-/// closes the sink at the next flush and goes on reading. What each call
+/// begins to close the sink at the next flush and goes on reading. What each call
 /// does with the sink is decided by [`fold::Up::on`], and whether the
 /// stream is polled by [`fold::Down`]; this type does it.
 pub(crate) struct Folded<Up, Down> {

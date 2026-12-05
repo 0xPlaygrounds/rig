@@ -22,8 +22,8 @@ items leave. A companion crate's decoder may still log inside a step until it ha
 
 | Call | Dropped where | Counted as |
 |---|---|---|
-| `send` | never for age or pressure. If it cannot go, the session fails (`Full`, `Stuck`). It is abandoned only with its lane or its link: by this side's `reset`, a peer's stop, or an abort | `cleared` for a reset or a peer's stop; an abort is not counted |
-| `send_until` | in the session only, before hand-over: at `until`, when its lane is over the expirable limit (a frame larger than the byte cap goes at once), by `clear`, `reset`, a peer's stop, or close | `expired`, `evicted`, `cleared` |
+| `send` | never for age or pressure. A frame a limit refuses is not queued: the call is `Err(Full)`. A queued one whose lane is stuck for `Limits::stuck` fails the session (`Stuck`); with `stuck: None` it waits. It is abandoned only with its lane or its link: by this side's `reset`, a peer's stop, or a link that is dropped (an abort, a failure, a close past its bound) | `cleared` for a reset or a peer's stop; a dropped link is not counted |
+| `send_until` | in the session only, before hand-over: at `until`, when its lane is over the expirable limit (a frame larger than the byte cap, or any frame at a frame cap of 0, goes at once), by `clear`, `reset`, a peer's stop, or close | `expired`, `evicted`, `cleared` |
 | `datagram` | in the session (queue over limit), at the edge (refused), or after the edge took it | `evicted`, `refused`; after `Taken` nothing is known and nothing is counted |
 
 `taken` counts a lane frame only after `start_send` returned `Ok`. `Sent::Dropped` is ordinary loss; an `Err`
@@ -47,7 +47,9 @@ media buffer its owner does not drain) is the edge's to count.
 4. Between two lanes, and between a lane and datagrams: no order, on any edge. A folded link happens to deliver
    in one order; a machine must not use it. The test kit permutes both directions to catch one that does.
 5. A frame that refers to earlier frames goes on their lane (see `Tx::send`).
-6. A `Tick` comes at or after `deadline()`; an input in hand comes first unless the deadline was already past.
+6. A `Tick` comes at or after `deadline()`, once for a deadline until it moves. An input in hand comes first.
+   When a frame was stepped with the deadline already past and left it where it was, the tick comes before
+   the next input.
 
 ## The lane lifecycle: one state table
 
@@ -55,7 +57,8 @@ A lane has a SEND half and a RECEIVE half, and each ends on its own.
 `Lane::dir()` says which halves a lane has at this endpoint: `Both` has two, `Up` only SEND, `Down` only
 RECEIVE. The session holds one entry per lane in one type (`src/session/lanes.rs`, `Lanes`). Every lane call of the
 machine, every frame and lane event the edge delivers and every hand-over goes through it, and nothing else
-decides what a lane may do. A lane with no entry is **not open**. `MAIN` always has an entry, open from the dial.
+decides what a lane may do. A lane with no entry is **not open**. `MAIN` always has an entry, open from the
+session's start: a command stepped before the dial completes can send on it.
 
 - **An entry is made** by this side's first `send` or `send_until` on the lane that returns `Ok`, or by the
   peer's `Opened` for it, and by nothing else. Neither makes one at the lane limit: while the entries the
@@ -74,13 +77,14 @@ decides what a lane may do. A lane with no entry is **not open**. `MAIN` always 
   error from `poll_recv`, and never keeps two streams under one name. A folded link has no streams to
   collide and a fixed set of names: there a two-way lane both sides send on is one lane.
 
-SEND half (`Both` and `Up` lanes). "Hands" means at the next hand-over: in the same poll as the step, or at the
-start of the next poll after a `command`.
+SEND half (`Both` and `Up` lanes). "Hands" means at the next hand-over that reaches the lane ends, on a link
+that can be handed one: in the same poll as a turn's step, or at the start of the next turn after a
+`command`. The ending table says which steps have a hand-over after them.
 
 | State | `send`, `send_until` | `finish` | `reset(c)` | The edge delivers `Stopped(c)` | Hand-over |
 |---|---|---|---|---|---|
-| not open (no entry) | at the lane limit (`Limits::lanes`), or `send` over the reliable limit: `Err(Full)`, and no entry is made. Otherwise makes the entry, → `Open`, queues the frame | `Err(NotOpen)` | `Err(NotOpen)` | dropped: the machine is not stepped | nothing |
-| `Open` | `send` over the reliable limit: `Err(Full)`. Otherwise queues the frame | → `Finishing` | drops the queue (`cleared`), hands `End::Reset(c)`, → `Over(Reset)` | drops the queue (`cleared`), → `Stopped`; the machine sees `Lane(l, Stopped(c))` | frames, in order, as the edge takes them |
+| not open (no entry) | at the lane limit (`Limits::lanes`), or `send` over the reliable limit: `Err(Full)`, and no entry is made. Otherwise makes the entry, → `Open`, queues the frame (a `send_until`: as its lane's expirable limit allows, below) | `Err(NotOpen)` | `Err(NotOpen)` | dropped: the machine is not stepped | nothing |
+| `Open` | `send` over the reliable limit: `Err(Full)`. Otherwise queues the frame (a `send_until`: as its lane's expirable limit allows, below) | → `Finishing` | drops the queue (`cleared`), hands `End::Reset(c)`, → `Over(Reset)` | drops the queue (`cleared`), → `Stopped`; the machine sees `Lane(l, Stopped(c))` | frames, in order, as the edge takes them |
 | `Finishing` | `Err(Ended { by: Finished })` | `Ok`, nothing changes | as `Open` | as `Open`; the finish not handed over yet is dropped with the queue | frames; when the queue is empty hands `End::Finish`, → `Over(Finished)` |
 | `Stopped` | `Err(Ended { by: PeerStopped })` | lets go: → `Over(PeerStopped)`, hands nothing | the same | dropped | nothing |
 | `Over(by)` (the entry is still held for RECEIVE, or is `MAIN`'s) | `Err(Ended { by })` | `Err(NotOpen)` | `Err(NotOpen)` | dropped | nothing |
@@ -100,8 +104,9 @@ error on with `?`. That holds for every error of every call: each check that can
 the half's state and the limits, runs before anything is changed, so a `send` that is `Full` on a lane with
 no entry makes no entry, the lane is still not open, `LinkStats::lanes` is what it was, and a later `Opened`
 for it is stepped when there is room for the entry. No queue limit refuses `send_until` (the lane limit does, on a lane with no entry): over its lane's expirable limit it drops the
-oldest expirable frames, and a frame larger than the byte cap is dropped at once (`evicted`), and in both
-cases the call is `Ok` and has opened the lane, also when nothing was queued. "Dropped" for something the edge delivered means the machine is not stepped with it and no
+oldest expirable frames, and a frame that can never fit (one larger than the byte cap, or any frame when
+`Limits::expirable_frames` is 0) is itself dropped at once (`evicted`). In every one of these cases the
+call is `Ok` and has opened the lane, also when nothing was queued. "Dropped" for something the edge delivered means the machine is not stepped with it and no
 state changes. `clear` drops what is queued and expirable and returns the count, 0 in every state but `Open`
 and `Finishing`.
 
@@ -118,14 +123,17 @@ or by both. A `send` is over the reliable limit when its frame would take the un
 limit is over it with nothing held. `frames` and `bytes` of the error are the unsent reliable frames the
 session held before the send, whichever limit refused: both are 0 for that one frame, and for a
 `send_until` at the lane limit with none queued. A peer's `Opened` at the lane limit is dropped like any
-delivery for a lane that is not open, and so is everything that follows for that lane; an `Opened` is not
-delivered twice, so the lane does not open later when there is room. The lane limit bounds the session's table, not the edge's streams: the edge
+delivery for a lane that is not open, and so is everything that follows for that lane while it has no
+entry; an `Opened` is not delivered twice, so the peer's lane does not open later when there is room. The lane limit bounds the session's table, not the edge's streams: the edge
 is not told of the drop, the session asks for no reset or stop of that stream, and an edge bounds the
 streams it accepts with its transport's own limit (QUIC's stream credit), set no higher than the session's.
-A `reset` or a `stop` that is not handed over yet counts whether its entry has left or not, so the ends that
-wait for the edge are bounded as the entries are: a lane that is opened and ended between two hand-overs
-still counts until the second. Room comes back when an entry leaves and when the edge is handed the ends
-that wait. A peer's `Opened` is read after a hand-over, so only a send meets an end that waits.
+A `reset` or a `stop` that is not handed over yet counts whether its entry has left or not, until the edge
+is handed it: a lane that is opened and ended between two hand-overs still counts until the edge has its
+end. So the ends that wait for the edge are bounded: an entry has at most two, a reset and a stop, and a
+new entry needs room counting them. Ending a half the session holds is not refused at the lane limit. Room
+comes back when an entry leaves and when the edge is handed the ends that wait. On a link with lanes a
+peer's `Opened` is read after a hand-over that handed every end over, so only a send meets an end that
+waits.
 
 What the tables answer, case by case:
 
@@ -165,6 +173,11 @@ What the tables answer, case by case:
   its status or began to shut the sink. What the table refuses
   itself (`NotOpen`, `WrongWay`, `Ended`) is returned from the call, as on any link. No end succeeds in
   silence: it is an `Err` from the call, or `Unsupported` at the hand-over.
+- **A plain reply** has no sending side to end and no stream to stop, and is handed nothing. The table
+  still answers the call, since `Sole` has both halves: a `finish`, a `reset` or a `stop` of its main lane
+  is `Ok` and waits, a reset or a stop counted against the lane limit. Nothing can take it, so a close
+  while one waits is `Unsupported` and drops the link (the ending table). A machine for a plain reply ends
+  no lane.
 
 At the edge, `End::Finish` is a FIN after the frames taken, `End::Reset(c)` a RESET_STREAM now and `End::Stop(c)`
 a STOP_SENDING. Each is asked once for a half, and only for a half the session holds as open. A half whose stream
@@ -197,12 +210,13 @@ What the edge owes without being asked:
 ### What is promised, and what is not
 
 A drop, `abort()` and a failed step start no new orderly end: none
-of them starts a FIN or a closing handshake, on any edge. The promise is about what they start, not about
-what had left before. An explicit `finish` that was handed over earlier has already sent its lane's FIN (on a
-folded link, `finish(MAIN)` has closed the sending side), and a later failure or abort does not take it
-back: the peer may have read that lane as ended in order, and then sees the abort for the rest. Once an
+of them starts a FIN or a closing handshake, on any edge whose transport can say "aborted" (the one
+exception is below). The promise is about what they start, not about
+what had left before. An explicit `finish` that was handed over earlier has given the edge its lane's FIN, which the edge may
+have sent (on a folded link, `finish(MAIN)` began to close the sending side at the flush after it), and a
+later failure or abort does not take it back: the peer may have read that lane as ended in order, and then sees the abort for the rest. Once an
 orderly close has begun, the promise ends as well. A
-FIN or a close status that left cannot be taken back, so a close that passes its bound returns `CloseTimedOut`
+FIN or a close status that left cannot be taken back, so a close that a check finds past its bound returns `CloseTimedOut`
 to the caller and drops what remains, and to the peer it may already look orderly. A successful close is
 not the peer's acknowledgement of anything, and a peer's reply still in flight on an owned connection may be
 cut by the close. An abort asks for resets and stops; it does not promise the peer saw them. What a close
@@ -239,37 +253,45 @@ machine, and neither hands anything over or checks a bound. Its link is in one o
 
 | Link | It is there when | A later `Session::close` |
 |---|---|---|
-| opening | the dial is pending | waits for the dial inside the bound, then closes; the machine is not stepped with `Opened` |
+| opening | the dial is pending | waits for the dial, under the close's bound when there is one, then closes; the machine is not stepped with `Opened` |
 | open | the dial gave a link | closes it |
 | close begun | a step called `Tx::close`, or `Session::close` was called, on a link that is opening or open | goes on with the same close, the same status and the same bound |
 | ended by the peer | the link's `Closed` was stepped and that step returned `Ok`. The link is kept: this side's shutdown is still owed. A step that returned an error dropped it | closes it, with what the session still holds. Where the peer's close ended the whole connection (QUIC, WebTransport: it is draining) nothing more can be sent, and the edge's shutdown is local: `Ok` with nothing owed, the edge's error with a reliable frame or a status still to send. A folded link's sending side stays writable after the peer's end |
 | settled in order | the shutdown of a close settled | `Ok` |
 | never opened | the dial failed, or the link was let go of (an abort, an error, a bound) while the dial was pending | `Ok` when nothing is owed: no reliable frame is queued and no close status was asked for. `Unsupported` otherwise |
-| dropped | the link opened and was let go of with no close that settled: a read error, an error of the edge, a refused close status, a failed step, `Stuck`, `CloseTimedOut`, `abort()`, a drop. A link the session was given open (`Session::from_opened`, `Opening::ready`) had opened, before its first turn too | `Unsupported` |
+| dropped | the link opened and was let go of with no close that settled: a read error, an error of the edge, a refused close status, a close refused on a plain reply for a lane end, a failed step, `Stuck`, `CloseTimedOut`, `abort()`, a drop. A link the session was given open (`Session::from_opened`, `Opening::ready`) had opened, before its first turn too | `Unsupported` |
 
 So success of a close means one of two things: an orderly settlement, in which every queued reliable frame
 was taken, every lane end handed over and the edge's shutdown settled with the status asked for; or a dial
-that never opened with nothing owed. No other state gives `Ok`.
+that never opened with nothing owed. No other state gives `Ok`. On a plain reply the settlement is empty:
+the session holds no frame and no lane end, and there is nothing to shut down.
 
 A **hand-over** does these steps, in this order, and stops at the first that ends the link:
 
 1. **The close's bound.** With a close asked for, the bound begins at the first hand-over that sees it, by a
-   turn or by `Session::close`, and there is one bound for the one close. Once `Limits::stuck` has passed
-   since, the result is `CloseTimedOut`: nothing more is handed over, the dial is not polled and no shutdown
-   is accepted, also when it would have been ready. `Some(ZERO)` is spent as the close begins. `None` is no
-   bound. The bound is asked again with the time of each later step: before each frame, datagram and lane
-   end, before the flush and before the shutdown. A hand-over that began inside the bound stops at the first
-   of them the clock has passed it by, as `CloseTimedOut`, and what the edge took before stays taken.
+   turn or by `Session::close`, and there is one bound for the one close. A check made once `Limits::stuck`
+   has passed since ends the close as `CloseTimedOut`: nothing more is handed over, the dial is not polled
+   and no shutdown is polled, also when it would have been ready. `Some(ZERO)` is spent as the close
+   begins. `None` is no bound: no check ends the close, and it waits as long as the edge does. The bound is
+   asked again with the time of each later step: before each frame, datagram and lane end, before the flush
+   and before the shutdown. A hand-over that began inside the bound stops at the first of them the clock
+   has passed it by, as `CloseTimedOut`, and what the edge took before stays taken. The bound is asked
+   before an act and not after it: the answer of a shutdown that was polled inside the bound is taken as it
+   comes, and its `Ok` settles the close though the clock reads the bound or later by then. A shutdown that
+   is pending is polled again only by a later hand-over, after that hand-over's checks.
 2. **Expiry and the stuck bound.** A close drops every expirable frame and stops the stuck bound; otherwise
-   frames past `until` are dropped, and a lane stuck for `Limits::stuck` is `Stuck`.
+   frames past `until` are dropped, and a lane stuck for `Limits::stuck`, when that is set, is `Stuck`.
 3. **The dial**, in `Session::close` only: a link that opened is taken without stepping the machine, and a
    dial that failed ends the close with its error.
-4. **Frames, lane ends, a flush**, as turn steps 2 to 4 say. A plain reply has none.
+4. **Frames, lane ends, a flush**, as turn steps 2 to 4 say, on an open link with lanes. A plain reply and
+   a link that is still opening are handed nothing: what the session holds for them waits.
 5. **The shutdown**, with a close asked for, the link open, nothing left queued and the flush of step 4
    returned: the edge's `poll_close` with the status. A flush that is pending keeps the close waiting, under
-   the bound of step 1, so one that never returns ends the close as `CloseTimedOut` and the edge is never
-   asked to shut down. A plain reply has nothing to flush or shut down: its close settles here, and a status
-   asked for it is `Unsupported`.
+   the bound of step 1. So, with a bound, one that never returns ends the close as `CloseTimedOut`; with
+   `Limits::stuck` `None` the close stays pending. Either way the edge is not asked to shut down. A plain
+   reply has nothing to flush or shut down: its close settles here, unless it cannot carry what was asked
+   of it. A status asked for it is `Unsupported`, and so is a close while the session holds a lane end: nothing can take one. It holds no frame for a
+   plain reply, whose `Up` is `Infallible`.
 
 A close status the link cannot carry is `Unsupported` before that status is sent or the transport's shutdown
 begins, and the link is dropped. Frames, lane ends, datagrams and the flush of that hand-over come before the
@@ -293,15 +315,15 @@ before each thing it asks of the edge.
 | What happens | Handed over in that call | The caller gets | The link after | The peer can have seen |
 |---|---|---|---|---|
 | A turn on a session that is over, or whose link is gone | nothing, and no bound is checked | `Break` | as it was | nothing new |
-| A turn, before it reads | a hand-over | the turn goes on to read; `Break` if the close settled there; the error that ended the link | open; settled; dropped | the frames and ends taken; a close in order if it settled |
+| A turn, before it reads | a hand-over: always on an open link with lanes, and on a plain reply or a pending dial when a frame, a datagram, a lane end or a close waits | the turn goes on to its input, and reads the link unless a close was asked for or the events cap is met; `Break` if the close settled there; the error that ended the link | open; settled; dropped | the frames and ends taken; a close in order if it settled |
 | A step returns `Continue`, on any input but `Closed` or `Failed` | a hand-over of what it queued, with the clock read again, inside the poll's budget | `Continue`; `Break` if a close settled there; the error | open or close begun; settled; dropped | the same |
 | A step returns `Break`, on any input but `Closed` or `Failed` | the same hand-over | `Break`; the error | kept, and the session is over; settled; dropped | the same |
 | A step returns an error | nothing | the error | dropped (never opened, if the dial was pending) | an abort, after what was taken before |
 | `command`, however its step returns | nothing: a command hands nothing over | the step's result; `Break`, unstepped, on a session that is over | `Continue`: as it was. `Break`: kept, and the session is over. An error: dropped | nothing new; an abort for an error |
 | A step calls `Tx::close`, with or without a status | from the hand-over after that step, when it has one (a turn's step that returned `Ok` on an input other than `Closed` or `Failed`): the reliable frames, the lane ends, the flush, then the shutdown with the status. A command's step that returned `Continue`: from the next turn's hand-over. A step that left the session over with its link kept (a command's `Break`, a step given `Closed`): only from `Session::close`'s. A step that failed, or was given `Failed`: never, the link is dropped | the turn in which it settles is `Break`; one that ends it otherwise is `CloseTimedOut`, `Unsupported` or the edge's error | close begun, then settled or dropped | frames, FINs, the status; an abort after them if it did not settle |
-| A close whose frames the edge took, with its flush pending | the frames and lane ends; the flush is polled, and no shutdown is asked for | pending; `CloseTimedOut` once the bound passes | close begun; dropped | what the edge pushed on, then an abort if the bound passed |
+| A close whose frames the edge took, with its flush pending | the frames and lane ends; the flush is polled, and no shutdown is asked for | pending; `CloseTimedOut` once a check finds the bound spent, which with `stuck: None` none does | close begun; dropped | what the edge pushed on, then an abort if the bound passed |
 | A frame is queued after a folded link's close status went, or after its sink began to shut | nothing | `Unsupported`, at the next hand-over | dropped | the status if it went, then an abort |
-| `Session::close` on a link that is opening or open | a hand-over in every poll | `Ok` with the machine once it settled; `CloseTimedOut`; `Unsupported` for a status; the dial's or the edge's error; pending otherwise | settled; dropped; never opened | the same |
+| `Session::close` on a link that is opening or open | a hand-over in every poll | `Ok` with the machine once it settled; `CloseTimedOut`; `Unsupported` for a status the link cannot carry, or for a lane end on a plain reply; the dial's or the edge's error; pending otherwise | settled; dropped; never opened | the same |
 | `Session::close` on a link that is gone | nothing, and no bound is checked | as the state table says | as it was | nothing new |
 | `abort()`, a drop, a `close` future dropped | nothing | nothing | never opened if the dial was pending; dropped if open, or given open and not turned yet; as it was if gone | an abort; what a close or a `finish` had sent stays sent |
 | The dial fails | nothing | what the step given `Failed` returns; from `Session::close`, the dial's error | never opened | nothing |
@@ -309,21 +331,21 @@ before each thing it asks of the edge.
 | A read fails | the hand-over before the read; nothing after the step | what the step given `Failed` returns, and the session is over | dropped, before the step | an abort, after what was taken before |
 | The edge fails in a hand-over: readiness, a send, a lane end, a datagram, a flush, the shutdown, a status it refuses | what went before the error | the error | dropped | what was taken, then an abort |
 | A lane is stuck, with no close begun | nothing in that hand-over | `Stuck` | dropped (never opened, if the dial was pending) | an abort |
-| The close's bound passes | nothing more: a hand-over in progress stops before its next step, and the next hand-over, of a turn or of `Session::close`, ends at once | `CloseTimedOut` | dropped (never opened, if the dial was pending) | what the close had sent, then an abort |
+| A check of the close's bound finds it spent | nothing more: a hand-over in progress stops before its next act, and the next hand-over, of a turn or of `Session::close`, ends at once. An act asked inside the bound keeps its answer: a shutdown's `Ok` settles the close | `CloseTimedOut` | dropped (never opened, if the dial was pending) | what the close had sent, then an abort |
 
 What follows from the table:
 
-- Nothing is handed over once a close's bound is spent, on any path: a turn before it reads, a turn after a
+- No act of a hand-over begins once a check has found a close's bound spent, on any path: a turn before it reads, a turn after a
   step that returned `Continue` or `Break`, and `Session::close` all run the one hand-over, and a session that
   is over hands nothing over at all.
 - A turn's step that ends a session with `Break`, on an input other than `Closed` or `Failed`, still has what
-  it queued handed over in that turn, and a close it asked for driven there, under the bound. If the close
-  does not settle in that turn, no later turn drives it: `Session::close` does, under the bound that began in
-  that turn.
+  it queued offered to the edge in that turn's hand-over, as readiness and the poll's budget allow, and a
+  close it asked for driven there, under the bound. What the edge did not take then, and a close that did
+  not settle, no later turn drives: `Session::close` does, under the bound that began in that turn.
 - A step given the link's `Closed` or `Failed`, a step that fails and a command's step have nothing handed
   over after them, whatever they return and whatever they asked for: the hand-over before a turn's read is
-  the only one in that call, and a command has none. What a command's step queued with `Continue` leaves at
-  the next turn. After a command's `Break`, and after a step given `Closed` that returned `Ok`, the link is
+  the only one in that call, and a command has none. What a command's step queued with `Continue` is offered
+  at the next turn's hand-over, as readiness and budget allow. After a command's `Break`, and after a step given `Closed` that returned `Ok`, the link is
   kept, so what was queued is handed over by `Session::close`. After `Failed`, a failed step (one given
   `Closed` too) or an abort the link is dropped, and it is abandoned.
 - A completed dial and a stream that ended or failed are not polled again, by a later close either.
@@ -331,8 +353,8 @@ What follows from the table:
 Once a step called `Tx::close` the link is not read (turn rule 5). Two things follow:
 
 1. Nothing the peer does is seen during the close. A peer's `Stopped` cannot clear a lane that is blocked,
-   and a peer's `Closed` or `Reset` is not stepped. The close ends only by settling, by an error of the edge,
-   or as `CloseTimedOut`.
+   and a peer's `Closed` or `Reset` is not stepped. Nothing the peer sends ends the close: it ends by
+   settling, by an error (the edge's, or `Unsupported`), as `CloseTimedOut`, or by an abort or a drop.
 2. The machine is never stepped with `Input::Closed` for a close it began.
 
 The table is checked against a model over generated sequences, not by examples alone: the crate's own test
@@ -344,17 +366,19 @@ could begin. The model is not part of the kit: its operations script the memory 
 
 One `poll_turn`, the same for every kind of call:
 
-1. Drop expirable frames past `until`. Fail with `Stuck` if a lane that holds reliable frames has had none of
-   its frames taken for `Limits::stuck`. Both run while the link is still opening.
+1. Drop expirable frames past `until`. With `Limits::stuck` set, fail with `Stuck` if a lane that holds
+   reliable frames has had none of its frames taken for that long, counted from when the edge accepted
+   the last one. Both run while the link is still opening.
 2. Hand over, up to `budget` lane frames in this poll: pick the first lane (MAIN, then first use) whose head
    frame is reliable and whose `poll_ready` is `Ready`; if there is none, the first lane whose head is expirable
    and ready. Read the clock again at that moment: an expirable head past `until` is dropped and counted, not
    handed over. Repeat.
 3. Hand datagrams to `DatagramLink::datagram`; count `Dropped`. A datagram is never retried and never holds a lane.
-4. Hand over lane ends, then `poll_flush` once without waiting. On a link that is not a plain reply this runs
-   **every turn, queue or no queue**: an edge may hold a frame its lane could not take.
-5. Read: unless `Limits::events` untaken events are waiting, or a step has called `Tx::close`, poll
-   `poll_recv` for the next input. An input
+4. Hand over lane ends, then `poll_flush` once without waiting. On an open link that is not a plain reply
+   this runs in **every turn of a running session, queue or no queue**, unless the hand-over ended the
+   link before it: an edge may hold a frame its lane could not take.
+5. Read: unless `Limits::events` or more untaken events are waiting (so never at 0), or a step has called
+   `Tx::close`, poll `poll_recv` for the next input. An input
    the lane table lets through is stepped, and it is the only one stepped in this poll. An input the table
    drops (a lane that is not open, a half that is over) is not stepped, and the next is read in the same
    poll after 1 to 4 ran again. **One poll reads at most `Limits::budget` inputs** (0 is taken as 1), the
@@ -369,10 +393,13 @@ One `poll_turn`, the same for every kind of call:
    session that is over has no turn that hands anything over. At the
    events cap the link is not read and nothing wakes the turn when the owner takes an event: that is the owner's
    backpressure, and the owner drains events between turns.
-6. If nothing was ready, arm one timer for the earliest of `deadline()`, the next expiry and the stuck bound.
+6. If nothing was ready, arm one timer for the earliest of `deadline()`, the next expiry and the stuck bound,
+   and none when there is no such time.
    Once a close has begun, the close's bound stands in place of the stuck bound: the stuck deadline of a lane
-   blocked since before the close is not armed, so the timer is never one already past.
-7. No lock, no task, no channel. `Up = Infallible` makes 1–4 dead code; a plain reply's link is not a `Link`.
+   blocked since before the close is not armed, so the timer is never that deadline, which may be past.
+7. No lock, no task, no channel. With `Up = Infallible` no frame and no datagram can be made, so 1 to 3 have
+   nothing to do. A plain reply's link is not a `Link`: nothing is handed to it and it is not flushed, and a
+   lane end called for it waits until a close refuses it.
 
 ## A folded link: one socket
 
@@ -382,8 +409,8 @@ control frame waits behind frames that may expire.
 1. **One frame at a time.** The folded link reports a lane ready only after the flush of the previous
    hand-over returned and the sink is ready. So at most one frame sits between the session and the socket,
    and every other frame is still in the session, where expiry, `clear` and order apply.
-2. **Reliable before expirable.** Turn step 2: an expirable frame is offered only when no lane has a reliable
-   frame at its head. It is "at its head", not "anywhere in a queue": a commit queued behind its own appends
+2. **Reliable before expirable.** Turn step 2: an expirable frame is handed over only when no lane has a reliable
+   frame at its head that the link is ready for, and a folded link is ready for every lane or for none. It is "at its head", not "anywhere in a queue": a commit queued behind its own appends
    waits for them (ordering rule 5), so holding every expirable frame back while any reliable frame is queued
    would deadlock that lane. Expiry removes the appends ahead of a commit; it does not remove the commit's own
    wait for the socket, which `Limits::stuck` bounds. Neither rule passes bytes already handed over, and a
@@ -431,4 +458,5 @@ scripted to block a lane, fail its sending side, fail a read, hold a flush, refu
 late. It records a read after its end, and, as a folded link's sink, anything but its close asked of it
 after its close status or after its shutdown began. A machine with more than one lane is tested under
 `permute`, on what it reads and on the order its frames are handed over. A session on any edge agrees with
-the lane model after every operation.
+the lane model after every operation of a run inside the model's preconditions, which
+`Model::with_limits` lists: no stuck bound, events taken, a budget the run does not spend.

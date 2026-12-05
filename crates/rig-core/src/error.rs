@@ -359,7 +359,9 @@ pub enum LinkError {
         frames: usize,
         bytes: usize,
     },
-    /// A send on a lane the session holds as over, and what ended it.
+    /// A send was refused on a lane whose sending half this side finished
+    /// or reset, or the peer stopped: `by` says which. A finish counts from
+    /// its call, before the edge is handed it.
     #[non_exhaustive]
     Ended { lane: String, by: EndedBy },
     /// A call on a half the lane does not have at this endpoint: a send, a
@@ -381,7 +383,10 @@ pub enum LinkError {
     /// `close` did not settle in this long. The link was aborted. The peer
     /// may already have received a close status or a finish.
     CloseTimedOut(std::time::Duration),
-    /// The edge cannot do what was asked: `what` names it.
+    /// The link cannot do what was asked: `what` names it. An edge says so,
+    /// and the session itself for what no edge of that link could take: a
+    /// close status, a frame or a lane end on a plain reply, or a close of
+    /// a link that is gone with something owed.
     #[non_exhaustive]
     Unsupported {
         lane: Option<String>,
@@ -389,7 +394,7 @@ pub enum LinkError {
     },
 }
 
-/// What ended a lane that a send was refused on.
+/// What ended the sending half of a lane that a send was refused on.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndedBy {
@@ -431,13 +436,13 @@ impl fmt::Display for LinkError {
                     EndedBy::Reset => "this side reset it",
                     EndedBy::PeerStopped => "the peer stopped it",
                 };
-                write!(f, "a frame was sent on the lane {lane} after {by}")
+                write!(f, "a send on the lane {lane} was refused: {by}")
             }
             Self::WrongWay { lane } => {
                 write!(f, "the lane {lane} has no half that goes that way here")
             }
             Self::NotOpen { lane } => {
-                write!(f, "the lane {lane} has no open half to end")
+                write!(f, "the half of the lane {lane} to end is not open")
             }
             Self::Stuck { lane, idle } => write!(
                 f,
