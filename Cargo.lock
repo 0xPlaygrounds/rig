@@ -11583,6 +11583,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "openai_responses_websocket"
+version = "0.47.2"
+dependencies = [
+ "anyhow",
+ "rig",
+ "tokio",
+]
+
+[[package]]
 name = "openai_streaming_per_call_usage"
 version = "0.47.2"
 dependencies = [
