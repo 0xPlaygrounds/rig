@@ -3,7 +3,7 @@ use rig_ecs::agent::TurnOf;
 use rig_harness::prelude::*;
 use unicode_width::UnicodeWidthStr;
 
-use super::{fit_keys, keys};
+use super::{AppKeyHintsExt, HintWhen, KeyHint, fit_keys, keys, row};
 use crate::tests::{Delivered, press, type_text, typed, view_app_with};
 use crate::{KeyFocus, Placement, PromptHistory, TuiPanel, TuiPlugins, TuiTestScreen};
 
@@ -21,12 +21,15 @@ fn key_row(app: &App) -> String {
     input(app).first().cloned().unwrap_or_default()
 }
 
-/// The view, with the key hints when `hints`, on a 100 by 24 screen,
-/// drawn once.
-fn screen(hints: bool) -> (App, Entity) {
+/// The view, with the key hints when `hints` and the `added` hints, on a
+/// 100 by 24 screen, drawn once.
+fn screen(hints: bool, added: &[KeyHint]) -> (App, Entity) {
     let (mut app, agent) = view_app_with(|app| {
         if hints {
             app.add_plugins(TuiPlugins);
+        }
+        for hint in added {
+            app.add_key_hint(hint.clone());
         }
     });
     app.insert_resource(TuiTestScreen::new(100, 24));
@@ -36,7 +39,7 @@ fn screen(hints: bool) -> (App, Entity) {
 
 #[test]
 fn without_key_hints_the_input_keeps_its_band_and_the_keys_that_lead_out() {
-    let (mut app, agent) = screen(false);
+    let (mut app, agent) = screen(false, &[]);
     // The band keeps its rows, with nothing over an empty input, idle or
     // with a turn running.
     assert_eq!(input(&app).len(), 3);
@@ -92,7 +95,7 @@ fn without_key_hints_the_input_keeps_its_band_and_the_keys_that_lead_out() {
 
 #[test]
 fn with_key_hints_an_empty_input_lists_its_keys() {
-    let (mut app, agent) = screen(true);
+    let (mut app, agent) = screen(true, &[]);
     assert!(key_row(&app).contains("Enter sends"), "{:?}", input(&app));
     assert!(key_row(&app).contains("/ commands"), "{:?}", input(&app));
     app.world_mut().spawn(TurnOf(agent));
@@ -103,7 +106,13 @@ fn with_key_hints_an_empty_input_lists_its_keys() {
 
 #[test]
 fn a_narrow_key_row_keeps_what_matters_most_and_says_it_dropped_some() {
-    for keys in [keys(true), keys(false)] {
+    // Added hints that matter most and least, among the default keys.
+    let added = [
+        KeyHint::new("Alt+X most", 11),
+        KeyHint::new("Alt+Y least", 0),
+    ];
+    let rows = [row(true, true, &added), row(true, false, &added)];
+    for keys in rows.iter().map(Vec::as_slice) {
         let all = fit_keys(keys, 500);
         let names: Vec<&str> = keys.iter().map(|(name, _)| *name).collect();
         assert_eq!(all, format!(" {} ", names.join(" · ")));
@@ -142,6 +151,31 @@ fn a_narrow_key_row_keeps_what_matters_most_and_says_it_dropped_some() {
         }
     }
     assert!(fit_keys(keys(true), 15).contains("Esc stops"));
+}
+
+#[test]
+fn an_added_hint_shows_after_the_default_keys() {
+    let (app, _) = screen(true, &[KeyHint::new("Ctrl+G desktop", 10)]);
+    let row = key_row(&app);
+    let quits = row.find("Ctrl+D quits");
+    let desktop = row.find("Ctrl+G desktop");
+    assert!(quits.is_some() && desktop > quits, "{row:?}");
+}
+
+#[test]
+fn without_key_hints_only_the_added_hints_show() {
+    let (app, _) = screen(false, &[KeyHint::new("Ctrl+G desktop", 5)]);
+    assert_eq!(key_row(&app).trim(), "Ctrl+G desktop", "{:?}", input(&app));
+}
+
+#[test]
+fn a_hint_for_a_running_turn_shows_only_while_one_runs() {
+    let running = KeyHint::new("Ctrl+G desktop", 5).when(HintWhen::Running);
+    let (mut app, agent) = screen(false, &[running]);
+    assert_eq!(key_row(&app).trim(), "", "{:?}", input(&app));
+    app.world_mut().spawn(TurnOf(agent));
+    app.update();
+    assert_eq!(key_row(&app).trim(), "Ctrl+G desktop", "{:?}", input(&app));
 }
 
 #[test]

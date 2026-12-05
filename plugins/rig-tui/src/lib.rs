@@ -28,9 +28,9 @@
 //!   blocks, asides, message text and decorations; [`BuildFailedLooks`].
 //! - **Status line:** [`StatusItems`], [`AppStatus`] ([`status`]); the
 //!   [`StatusLinePlugin`](status::StatusLinePlugin) draws it under the input.
-//! - **Keys:** [`KeyBinding`], [`KeyFocus`] ([`keys`]); [`PendingInput`]
-//!   in [`InputSystems::Filter`] for keys before any binding, with the
-//!   [`InputContext`].
+//! - **Keys:** [`KeyBinding`], [`KeyFocus`] ([`keys`]); [`KeyHint`] over
+//!   the input ([`hints`]); [`PendingInput`] in [`InputSystems::Filter`]
+//!   for keys before any binding, with the [`InputContext`].
 //! - **Input:** [`Editor`], [`MainInput`], [`PromptHistory`],
 //!   [`CompletionSource`].
 //! - **The terminal:** [`RunInTerminal`], [`TerminalWrite`],
@@ -78,6 +78,7 @@ use rig_harness::prelude::{Answerer, AppCliExt, AppKeepsExt, Front, RigHome, Sho
 pub use complete::{Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger};
 pub use crossterm;
 pub use editor::{Editor, MainEditor, MainInput};
+pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
 pub use input::{InputContext, InputSystems, KeyInput, PendingInput, TuiKeys};
 pub use keys::{

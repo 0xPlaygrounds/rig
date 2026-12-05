@@ -24,10 +24,10 @@ use rig_tui::ratatui::layout::Constraint;
 use rig_tui::ratatui::style::{Style, Stylize};
 use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::{
-    AppKeyBindingsExt, DrawnLine, DrawnTranscript, Highlight, InputSystems, ItemRow, KeyBinding,
-    KeyFocus, KeyInput, KeyPress, KeyPressed, KeyScope, LineSpan, MainPane, PanelCanvas,
-    PendingInput, Placement, RequestRedraw, ScrollTo, ShowAgent, TranscriptItem, TranscriptLayout,
-    TranscriptView, TuiPanel, TuiPlugin, TuiSystems,
+    AppKeyBindingsExt, AppKeyHintsExt, DrawnLine, DrawnTranscript, Highlight, InputSystems,
+    ItemRow, KeyBinding, KeyFocus, KeyHint, KeyInput, KeyPress, KeyPressed, KeyScope, LineSpan,
+    MainPane, PanelCanvas, PendingInput, Placement, RequestRedraw, ScrollTo, ShowAgent,
+    TranscriptItem, TranscriptLayout, TranscriptView, TuiPanel, TuiPlugin, TuiSystems,
 };
 
 /// Whose transcript is searched.
@@ -357,6 +357,7 @@ impl Plugin for TranscriptSearchPlugin {
                 .in_scope(KeyScope::Transcript),
             open,
         );
+        app.add_key_hint(KeyHint::new("Ctrl+F search", 3));
         app.add_systems(rig_tui::TuiKeys, type_in_bar.in_set(InputSystems::Filter))
             .add_systems(Update, follow)
             .add_systems(
