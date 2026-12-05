@@ -261,7 +261,8 @@ Without a terminal:
 
 - `/plugins` prints each plugin's name, type path and state.
 - `/plugins defaults` asks nothing and prints the `rig plugin enable` and
-  `rig plugin disable` commands that do it from a shell.
+  `rig plugin disable` commands that do it from a shell. Under `rig -p` it
+  counts as a refused command and exits 2.
 
 When `settings.toml` does not read, `/plugins` names the file, the error
 and its fix instead of opening.

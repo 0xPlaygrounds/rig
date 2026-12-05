@@ -27,13 +27,17 @@ failures go to stderr.
 | Code | When |
 | --- | --- |
 | 0 | The turn ended with an answer. |
-| 1 | The turn failed, or a plugin such as the budget stopped its work, answer or not. |
+| 1 | The turn failed or ended with no answer, or a plugin such as the budget stopped its work, answer or not. |
 | 1 | The agent did not start because `RIG_HOME/settings.toml` cannot be read, is not TOML or has a `[plugins]` table that does not read. stderr says why. |
 | 2 | A slash command was refused. |
 | 2 | A plugin's settings table does not read. |
 | 2 | Piped input is over 64 MiB, fails to read or is not UTF-8. |
-| 2 | `-m` named a model that does not connect ([Models](models.md#picking-a-model)). |
+| 2 | `-m` named a model the catalog lacks or that does not connect ([Models](models.md#picking-a-model)). |
+| 2 | `--tools` named a tool that does not exist. |
 | 2 | `rig -r <id or name> -p` with no prompt found no turn to carry on ([Resuming](#resuming-a-session)). |
+| 130 | The run was cut off, as by a signal or a reader of stdout that went away. |
+
+A run of several turns exits with the worst of their codes.
 
 ### Slash commands
 
@@ -51,11 +55,11 @@ A prompt may be a slash command, such as `rig -p "/login chatgpt"`.
 | Stream | On a terminal | Piped or redirected |
 | --- | --- | --- |
 | stdout | The answer's markdown, drawn and word-wrapped to the terminal's width (`COLUMNS`, else its size), with code lines kept whole | The answer's raw markdown, unchanged |
-| stderr | Each tool call, dim, after the narration before it, fit to the width of the terminal stderr is | Failures, and no tool calls |
+| stderr | Each tool call, dim, after the narration before it, fit to the width of the terminal stderr is | Failures, notices and each tool's progress lines, but no row per tool call |
 
-The tool calls show on stderr whatever stdout is. A shell call shows its
-command, one line per command line, wrapped. `read`, `write` and `edit`
-show their path. Any other tool shows its name. Each is on one row.
+The rows for tool calls show on a terminal stderr whatever stdout is. A
+shell call shows its command, one line per command line, wrapped. `read`,
+`write` and `edit` show their path. Any other tool shows its name. Each is on one row.
 
 `NO_COLOR` leaves out the colors.
 

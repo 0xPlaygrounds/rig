@@ -59,8 +59,9 @@ export RIG_HOME="$HOME/.rig-homes/myproject"
 - A file that cannot be read or is not TOML refuses the start.
 - A table that does not read, such as one with a misspelled key, refuses
   the start and names the key.
-- A table no enabled plugin reads gets a notice at startup. It is an error
-  when it looks like a misspelling of one, such as `[trafic]`.
+- A table no enabled plugin reads gets a notice at startup, and the agent
+  still starts. The notice is an error, with a "did you mean" hint, when the
+  name looks like a misspelling of a table, such as `[trafic]`.
 
 The settings tables this guide describes:
 
