@@ -40,6 +40,7 @@ use rig::bedrock::client::BedrockRuntime;
 use rig::bedrock::completion::Converse;
 use rig::completion::{CompletionRequest, Usage};
 use rig::driver::Model;
+use rig::message::{AssistantContent, CallId, LocalCallId, ToolCall, ToolFunction, ToolName};
 use rig::operation::Completion;
 use rig::providers::anthropic::wire::AnthropicConfig;
 use rig::providers::copilot;
@@ -49,6 +50,7 @@ use rig::providers::openai::wire::{
     COHERE, DEEPSEEK, DOUBLEWORD, Dialect, GROQ, LLAMACPP, MISTRAL, OLLAMA, OPENAI, OPENROUTER,
     OpenAIConfig, PERPLEXITY, VENICE,
 };
+use rig::streaming::{Item, StreamEvent};
 use rig::test_utils::{MockHttpResponse, SequencedHttpClient};
 use rig::wire::{Framing, WireFrame};
 
@@ -499,18 +501,23 @@ fn replaying_model(
 }
 
 /// Decode one recorded reply the way rig read it: its usage, and everything
-/// the reply gave (each streamed item, then the response), as text.
+/// the reply gave (each streamed item, then the response), as text in which
+/// the call ids rig issued are named by position.
 async fn decode(model: DynModel<Completion>, streamed: bool) -> (Result<Usage, String>, String) {
     let mut request = CompletionRequest::from("census");
     // A wire that cannot default `max_tokens` for an unknown model still encodes.
     request.max_tokens = Some(1024);
     let mut gave = String::new();
+    let mut issued = Vec::new();
     let response = if streamed {
         match model.stream(request) {
             Ok(mut stream) => {
                 let mut failed = None;
                 while let Some(item) = stream.next().await {
                     gave.push_str(&format!("{item:?}\n"));
+                    if let Ok(Item::Event(StreamEvent::End { content, .. })) = &item {
+                        note_issued(&mut issued, [content]);
+                    }
                     failed = failed.or(item.err());
                 }
                 match failed {
@@ -524,38 +531,37 @@ async fn decode(model: DynModel<Completion>, streamed: bool) -> (Result<Usage, S
         model.call(request).await
     };
     gave.push_str(&format!("{response:?}"));
+    if let Ok(response) = &response {
+        note_issued(&mut issued, &response.choice);
+    }
     let usage = response
         .map(|response| response.usage)
         .map_err(|error| error.to_string());
-    (usage, gave)
+    (usage, without_issued_ids(&gave, &issued))
 }
 
-/// `text`, the debug form of what a decode gave, with each id rig issued
-/// replaced by its order of first appearance, where it names a call and
-/// where a later part refers to it. The ids rig issues for calls a provider
-/// did not name come from a seed drawn per reply, so two decodes agree on
-/// everything but their values. A UUID that is not a rig-issued call id
-/// stays as it is: a decode that gave a fresh one differs from the next.
-fn without_issued_ids(text: &str) -> String {
-    const TYPED: &str = "LocalCallId(";
-    let is_uuid = |id: &[u8]| {
-        id.len() == 36
-            && id.iter().enumerate().all(|(index, byte)| match index {
-                8 | 13 | 18 | 23 => *byte == b'-',
-                _ => byte.is_ascii_hexdigit(),
-            })
-    };
-    let issued: Vec<&str> = text
-        .match_indices(TYPED)
-        .filter_map(|(at, _)| text.get(at + TYPED.len()..)?.split_once(')'))
-        .map(|(id, _)| id)
-        .filter(|id| is_uuid(id.as_bytes()))
-        .fold(Vec::new(), |mut seen, id| {
-            if !seen.contains(&id) {
-                seen.push(id);
-            }
-            seen
-        });
+/// Add to `issued` the ids rig issued for the calls among `parts`, read
+/// from each call's typed id, in order and once each.
+fn note_issued<'a>(
+    issued: &mut Vec<String>,
+    parts: impl IntoIterator<Item = &'a AssistantContent>,
+) {
+    let calls = parts.into_iter().filter_map(AssistantContent::as_tool_call);
+    for call in calls.filter(|call| call.id.is_local()) {
+        let id = call.id.wire().into_owned();
+        if !issued.contains(&id) {
+            issued.push(id);
+        }
+    }
+}
+
+/// `text`, the debug form of what a decode gave, with each id of `issued`
+/// replaced by its position there, where it names a call and where a later
+/// part refers to it. The ids rig issues for calls a provider did not name
+/// come from a seed drawn per reply, so two decodes agree on everything but
+/// their values. Nothing else is replaced, whatever it looks like: a decode
+/// that gave a fresh value anywhere else differs from the next.
+fn without_issued_ids(text: &str, issued: &[String]) -> String {
     let mut out = text.to_owned();
     for (order, id) in issued.iter().enumerate() {
         out = out.replace(id, &format!("<issued {order}>"));
@@ -565,25 +571,37 @@ fn without_issued_ids(text: &str) -> String {
 
 #[test]
 fn only_the_call_ids_rig_issued_are_compared_by_position() {
-    let gave = |issued: &str, written: &str| {
-        format!("Local(LocalCallId({issued})) Text(\"see {written}\") answers \"{issued}\"")
+    /// What a reply of `parts` gave, as the replay check compares it.
+    fn gave(parts: &[AssistantContent]) -> String {
+        let mut issued = Vec::new();
+        note_issued(&mut issued, parts);
+        without_issued_ids(&format!("{parts:?}"), &issued)
+    }
+    let call = || {
+        let id = CallId::from_wire("");
+        let refers = AssistantContent::text(format!("answers {id}"));
+        let name = ToolName::new("lookup").expect("a tool name");
+        let function = ToolFunction::new(name, json!({}));
+        [
+            AssistantContent::ToolCall(ToolCall::new(id, function)),
+            refers,
+        ]
     };
-    let [a, b, c, d] = [
-        "0b0f4e9e-6f0c-4b55-9d0e-0d6b8f6f0a01",
-        "7c1d2a3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
-        "3e2d1c0b-9a8f-4e7d-a6c5-b4a39281706f",
-        "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-    ];
     // Another seed names the same call otherwise: the two decodes agree.
-    assert_eq!(
-        without_issued_ids(&gave(a, c)),
-        without_issued_ids(&gave(b, c))
-    );
-    // A fresh UUID anywhere else is a decode that differs.
-    assert_ne!(
-        without_issued_ids(&gave(a, c)),
-        without_issued_ids(&gave(a, d))
-    );
+    assert_eq!(gave(&call()), gave(&call()));
+    // A fresh UUID that no call is named by is a decode that differs, as plain text
+    // and written the way a rig-issued id prints.
+    let fresh = |written: fn(&LocalCallId) -> String| {
+        let said = AssistantContent::text(written(&LocalCallId::new()));
+        gave(&[said])
+    };
+    for written in [
+        (|id| format!("see {id}")) as fn(&LocalCallId) -> String,
+        |id| format!("see {id:?}"),
+        |id| format!("Local({id:?})"),
+    ] {
+        assert_ne!(fresh(written), fresh(written));
+    }
 }
 
 /// The payloads of a recorded reply, one JSON document per frame.
@@ -712,7 +730,7 @@ async fn take_census() -> Census {
                 };
                 let (decoded, gave) = decode(replaying(body.clone()), streamed).await;
                 let (_, again) = decode(replaying(body), streamed).await;
-                let replay_differs = without_issued_ids(&gave) != without_issued_ids(&again);
+                let replay_differs = gave != again;
                 calls.push(Call {
                     key,
                     provider: provider.clone(),
