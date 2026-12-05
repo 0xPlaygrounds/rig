@@ -114,6 +114,33 @@ Integrations such as vector stores, local models and saved conversations are
 Cargo features, for example `cargo add rig --features memory,fastembed`.
 [docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
 
+## Agent skills
+
+This repo ships an agent-agnostic skills marketplace for coding agents that
+read [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
+It lists one plugin, `rig`, with skills for library usage (agents, providers,
+tools, RAG, extractors), MCP client wiring, and writing Bevy plugins for the
+`rig` coding agent.
+
+```sh
+# Point your agent at this checkout or clone, add the marketplace, then install
+# rig@rig-agent-marketplace
+```
+
+Codex and Claude Code manifests are included for those agents
+(`.codex-plugin/`, `.claude-plugin/`) if you use them:
+
+```sh
+codex plugin marketplace add GamerDubz/rig
+codex plugin add rig@rig-agent-marketplace
+
+claude plugin marketplace add GamerDubz/rig
+claude plugin install rig@rig-agent-marketplace
+```
+
+Manual: copy the folders under [`skills/`](skills/) into your agent's skills
+directory.
+
 ## Community
 
 Ask questions on [Discord](https://discord.gg/playgrounds).
