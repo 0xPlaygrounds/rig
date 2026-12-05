@@ -1187,17 +1187,20 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
             Reasoning::Effort(Effort::Minimal) => {
                 Mapping::unsupported("MiniMax has no `minimal` effort level")
             }
-            Reasoning::Effort(effort) if family == MiniMaxFamily::M31Flash => {
-                Mapping::Send(json!({
-                    "thinking": {"type": "adaptive"},
-                    "reasoning_effort": effort.as_str(),
-                }))
-            }
+            Reasoning::Effort(effort) if family.takes_effort() => Mapping::Send(json!({
+                "thinking": {"type": "adaptive"},
+                "reasoning_effort": effort.as_str(),
+            })),
             Reasoning::Effort(_) => Mapping::unsupported("this model takes no effort level"),
             Reasoning::Budget { .. } => Mapping::unsupported(UNSUPPORTED),
         }),
         cache: Mapping::of(fields.cache, minimax_cache),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
+        service_tier: Mapping::of(fields.service_tier, |tier| match tier {
+            ServiceTier::Default if family == MiniMaxFamily::M4 => {
+                Mapping::Omit("the standard tier is the only one")
+            }
+            _ => Mapping::unsupported(UNSUPPORTED),
+        }),
         verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
         parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
             Mapping::unsupported("unverified for minimax")
@@ -1391,18 +1394,19 @@ fn minimax_responses(model: &str, fields: OptionFields<'_>) -> OptionMap {
             Reasoning::Effort(Effort::Minimal) => {
                 Mapping::unsupported("MiniMax has no `minimal` effort level")
             }
-            Reasoning::Effort(effort) if family == MiniMaxFamily::M31Flash => {
-                reasoning_object(effort.as_str())
-            }
+            Reasoning::Effort(effort) if family.takes_effort() => reasoning_object(effort.as_str()),
             Reasoning::Effort(_) => Mapping::unsupported("this model takes no effort level"),
             Reasoning::Budget { .. } => Mapping::unsupported(UNSUPPORTED),
         }),
         cache: Mapping::of(fields.cache, minimax_cache),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
-            ServiceTier::Default if family == MiniMaxFamily::M31Flash => {
+            ServiceTier::Default if family.takes_effort() => {
                 Mapping::Omit("the standard tier is the only one")
             }
             ServiceTier::Default => send("service_tier", "standard"),
+            _ if family == MiniMaxFamily::M4 => {
+                Mapping::unsupported("MiniMax-M4 does not offer a service tier")
+            }
             ServiceTier::Priority if family != MiniMaxFamily::M31Flash => {
                 send("service_tier", "priority")
             }
