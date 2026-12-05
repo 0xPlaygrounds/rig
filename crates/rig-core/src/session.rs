@@ -443,11 +443,12 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     }
 }
 
-/// The state of one session, stepped with or without a link. A machine and
-/// its session do no I/O, read no clock and take no lock, so the same
-/// inputs at the same times give the same outputs. What a machine has to
-/// say for a log it emits or keeps, and its owner logs it; what it needs
-/// that is random is seeded before its first step.
+/// The state of one session, stepped with or without a link. A machine's
+/// step does no I/O, reads no clock and takes no lock: its session gives it
+/// the time and does the I/O, so the same inputs at the same times give the
+/// same outputs. What a machine has to say for a log it emits or keeps, and
+/// its owner logs it; what it needs that is random is seeded before its
+/// first step.
 pub trait Machine {
     /// The wire this machine speaks.
     type Link: Protocol;
