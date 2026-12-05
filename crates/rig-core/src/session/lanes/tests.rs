@@ -441,7 +441,7 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
         unreachable!("the reliable head is not taken")
     };
     assert_eq!(frame.taken(), 0);
-    lanes.sent(receipt);
+    lanes.sent(receipt, now);
     assert!(matches!(lanes.take(L::Both(1), now), super::Taken::Expired));
     assert_eq!((lanes.stats.expired, lanes.expirable()), (3, 0));
 }

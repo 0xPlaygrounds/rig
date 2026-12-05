@@ -352,7 +352,7 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
             },
             Resume::Sent(Handing(hand, receipt), sent) => match sent {
                 Ok(()) => {
-                    self.tx.lanes.sent(receipt);
+                    self.tx.lanes.sent(receipt, now);
                     let Hand { run, why, within } = hand;
                     let budget = run.budget.less(Count::ONE);
                     let run = Run { budget, ..run };

@@ -212,8 +212,6 @@ impl Scan {
 #[derive(Debug)]
 pub(crate) struct Receipt<L> {
     lane: L,
-    /// The time the edge was ready for it.
-    at: At,
     expirable: bool,
 }
 
@@ -551,25 +549,15 @@ impl<P: Protocol> Lanes<P> {
             }
         }
         let expirable = queued.until.is_some();
-        Taken::Frame(
-            Owed::new(queued.frame),
-            Receipt {
-                lane,
-                at: now,
-                expirable,
-            },
-        )
+        Taken::Frame(Owed::new(queued.frame), Receipt { lane, expirable })
     }
 
-    /// The edge took the frame `receipt` is for.
-    pub(super) fn sent(&mut self, receipt: Receipt<P::Lane>) {
-        let Receipt {
-            lane,
-            at,
-            expirable,
-        } = receipt;
+    /// The edge took the frame `receipt` is for, at `now`: the stuck bound
+    /// of its lane runs from the time the edge had the frame.
+    pub(super) fn sent(&mut self, receipt: Receipt<P::Lane>, now: At) {
+        let Receipt { lane, expirable } = receipt;
         if let Some(out) = self.held(lane) {
-            out.moved = at;
+            out.moved = now;
         }
         tally(&mut self.stats.taken, 1);
         tally(&mut self.stats.taken_expirable, u64::from(expirable));

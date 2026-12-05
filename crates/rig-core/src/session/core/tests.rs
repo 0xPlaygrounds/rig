@@ -176,6 +176,8 @@ struct World {
     blocked: bool,
     /// How long a readiness poll takes.
     slow: u64,
+    /// How long a send or a shutdown takes.
+    takes: u64,
     flushes: bool,
     settles: Settles,
     trace: Vec<(u64, Did)>,
@@ -204,6 +206,7 @@ impl World {
             cut: false,
             blocked: false,
             slow: 0,
+            takes: 0,
             flushes: true,
             settles: Settles::Now,
             trace: Vec::new(),
@@ -330,6 +333,7 @@ fn drive(s: &mut Sess, w: &mut World, mut resume: Resume<Plan, Fake>) -> Out {
             }
             Act::Send(_, _, frame, then) => {
                 w.trace.push((w.now, Did::Send));
+                w.now += w.takes;
                 let _frame: u8 = frame.taken();
                 (w.sent, w.unflushed) = (w.sent + 1, true);
                 Resume::Sent(then, Ok(()))
@@ -355,6 +359,7 @@ fn drive(s: &mut Sess, w: &mut World, mut resume: Resume<Plan, Fake>) -> Out {
             }
             Act::Shut(_, _, then) => {
                 w.trace.push((w.now, Did::Shut));
+                w.now += w.takes;
                 w.dirty_shut |= w.unflushed;
                 let shut = match w.settles {
                     Settles::Never => Poll::Pending,
@@ -713,6 +718,25 @@ fn a_plain_reply_refuses_a_close_while_it_holds_a_lane_end_it_cannot_hand_over()
             assert_eq!(w.trace, [], "{what}");
         }
     }
+}
+
+#[test]
+fn the_stuck_bound_runs_from_when_the_edge_took_a_lanes_frame_not_from_its_readiness() {
+    let (mut s, mut w) = open(Wire::Full(()), Some(10), 1);
+    let queued = s.tx.send(L::Main, 7).and_then(|()| s.tx.send(L::Main, 7));
+    assert!(queued.is_ok());
+    // The lane is ready at 9 and the send takes a second: the edge has the frame at 10.
+    (w.now, w.takes) = (9, 1);
+    assert!(is(&turn(&mut s, &mut w), &Poll::Pending));
+    assert_eq!((w.sent, w.now, s.timer()), (1, 10, Some(20)));
+    (w.now, w.blocked) = (19, true);
+    assert!(is(&turn(&mut s, &mut w), &Poll::Pending));
+    w.now = 20;
+    let stuck = matches!(
+        turn(&mut s, &mut w),
+        Poll::Ready(Err(ProviderError::Link(LinkError::Stuck { .. })))
+    );
+    assert!(stuck && w.broke().is_none());
 }
 
 /// What a sequence does to a session and its edge.
