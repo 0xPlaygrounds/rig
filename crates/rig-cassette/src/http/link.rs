@@ -543,7 +543,7 @@ impl Deck {
         };
         let entry = self.players.iter().enumerate().filter_map(due).min();
         let timers = self.timers.iter_mut().filter(|timer| !timer.fired);
-        let timer = timers.min_by_key(|timer| (timer.at.max(now), timer.id));
+        let timer = timers.min_by_key(|timer| (timer.at, timer.id));
         let timer_at = timer.as_ref().map(|timer| timer.at.max(now));
         let entry = entry.filter(|(at, _)| timer_at.is_none_or(|timer| *at <= timer));
         let waiter = if let Some((at, slot)) = entry {
@@ -580,7 +580,7 @@ impl Deck {
             ),
             None => (
                 None,
-                "no entry is left to deliver and no timer is registered".to_owned(),
+                "no entry is left to deliver and no timer is left to fire".to_owned(),
             ),
         };
         CassetteError::LinkStalled {
@@ -644,7 +644,7 @@ impl rig_core::session::Clock for LinkClock {
         let timer: BoxFuture<'static, ()> = match &self.0.0.mode {
             Mode::Record { .. } => Box::pin(tokio::time::sleep(at.saturating_sub(self.now()))),
             Mode::Replay { deck, .. } => {
-                let at = u64::try_from(at.as_micros()).unwrap_or(u64::MAX);
+                let at = u64::try_from(at.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
                 let mut held = lock(deck);
                 held.registered += 1;
                 let id = held.registered;
@@ -832,13 +832,8 @@ impl Sink<Frame> for Taped {
     fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<()> {
         let sent = match frame {
             Frame::Text(text) => Sent::Text(text),
-            Frame::Close(close) => Sent::Close(Closed {
-                code: close.as_ref().map(|close| close.code),
-                reason: close.map(|close| close.reason),
-            }),
-            Frame::Binary(_) | Frame::Ping(_) | Frame::Pong(_) => {
-                Sent::Text("<a message that is not text>".to_owned())
-            }
+            Frame::Close(close) => Sent::Close(close.map(|close| (close.code, close.reason))),
+            other => Sent::Other(kind(&other)),
         };
         self.with(|deck, slot| {
             let played = match deck.players.get_mut(slot) {

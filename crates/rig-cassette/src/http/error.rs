@@ -255,7 +255,7 @@ pub enum CassetteError {
         path: PathBuf,
         /// The interaction that holds the link.
         interaction: usize,
-        /// The kind of message sent: `text` or `close`.
+        /// The kind of frame sent: `text`, `close`, or one no tape holds.
         sent: &'static str,
         /// The next recorded send, when one is left.
         next: Option<LinkEntry>,
@@ -277,7 +277,7 @@ pub enum CassetteError {
         gap_us: u64,
     },
     /// Replay: the driven body is pending, nothing woke it, no entry can be
-    /// delivered and no timer is registered.
+    /// delivered and no timer is left to fire.
     #[error(
         "replay of {} stalled waiting for {}: {why}",
         .path.display(),
@@ -291,8 +291,8 @@ pub enum CassetteError {
         /// Why nothing can run.
         why: String,
     },
-    /// Replay: a taped socket or a timer of the link clock was polled
-    /// outside [`Links::drive`](super::link::Links::drive).
+    /// Replay: a taped socket's reader or a timer of the link clock was
+    /// polled outside [`Links::drive`](super::link::Links::drive).
     #[error(
         "{what} of {} was polled outside `Links::drive`: keep the session and its waits in the driven body",
         .path.display()

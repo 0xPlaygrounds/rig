@@ -5,14 +5,16 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::{Closed, Dir, Entry, LinkRules};
+use super::{Dir, Entry, LinkRules, Message};
 use crate::http::{CassetteError, LinkEntry, body_preview};
 use crate::scrub::{Scrubber, canonical_json};
 
 /// What the session handed to the taped socket.
 pub(crate) enum Sent {
     Text(String),
-    Close(Closed),
+    Close(Option<(u16, String)>),
+    /// A frame of a kind no tape holds, by that kind.
+    Other(&'static str),
 }
 
 /// What the tape can deliver next.
@@ -101,6 +103,7 @@ impl Player {
         let kind = match &sent {
             Sent::Text(_) => "text",
             Sent::Close(_) => "close",
+            Sent::Other(kind) => kind,
         };
         let next = self.next(Dir::Up, self.sent);
         let recorded = next.and_then(|next| self.tape.get(next));
@@ -142,25 +145,35 @@ impl Player {
             });
         }
         let differs = match sent {
-            Sent::Close(close) => (Some(&close) != recorded.close.as_ref()).then(|| {
-                (
-                    String::new(),
-                    format!("{:?}", recorded.close),
-                    format!("{close:?}"),
-                )
-            }),
+            Sent::Other(_) => None,
+            Sent::Close(close) => {
+                // Held as the recorder held it, by the same rule, then compared.
+                let status = close
+                    .as_ref()
+                    .map(|(code, reason)| (*code, reason.as_str()));
+                let held = (self.rules.classify)(Dir::Up, &Message::Close(status))
+                    .map(|layout| super::held_close(layout, &mut self.scrubber, status));
+                let recorded = recorded.close.as_ref();
+                (held.as_ref().ok() != recorded)
+                    .then(|| (String::new(), format!("{recorded:?}"), format!("{held:?}")))
+            }
             Sent::Text(text) => {
                 // Scrubbed as the recording was when written, then compared.
                 let sent = super::scrubbed(&mut self.scrubber, &text);
                 let recorded = recorded.text.clone().unwrap_or_default();
                 // A duplicate key has no canonical form, and is never compared as text.
+                // Text that is not JSON is `None`, and equals only the same text.
                 let json = |text: &str| match crate::scrub::decode_json(text) {
-                    Ok(value) => Ok(rig_core::json_utils::canonical(value)),
+                    Ok(value) => Ok(Some(rig_core::json_utils::canonical(value))),
                     Err(crate::scrub::JsonFailure::DuplicateKey) => Err(()),
-                    Err(crate::scrub::JsonFailure::Invalid) => Ok(Value::String(text.to_owned())),
+                    Err(crate::scrub::JsonFailure::Invalid) => Ok(None),
                 };
                 match (json(&recorded), json(&sent)) {
-                    (Ok(recorded), Ok(sent)) => difference(&recorded, &sent, String::new()),
+                    (Ok(Some(recorded)), Ok(Some(sent))) => {
+                        difference(&recorded, &sent, String::new())
+                    }
+                    (Ok(None), Ok(None)) if recorded == sent => None,
+                    (Ok(_), Ok(_)) => Some((String::new(), recorded, sent)),
                     _ => Some((
                         String::new(),
                         recorded,
