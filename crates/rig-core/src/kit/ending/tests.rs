@@ -880,8 +880,7 @@ fn a_datagram_the_ending_step_queued_alone_is_handed_over() {
     };
     let ops = [to(0), Op::Turn, Op::Turn, to(1), to(0), Op::Turn];
     let (real, ..) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
-    let ticks = real.seen.iter().filter(|saw| **saw == Saw::Tick);
-    assert_eq!(ticks.count(), 2);
+    assert_eq!(real.seen.iter().filter(|saw| **saw == Saw::Tick).count(), 2);
 }
 
 #[test]
