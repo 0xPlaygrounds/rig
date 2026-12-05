@@ -51,6 +51,16 @@ plugin, so any of them can be turned off, replaced or added to. The
 describe `main`; each release's guide is on its tag, such as
 [0.47.0's](https://github.com/0xPlaygrounds/rig/blob/v0.47.0/docs/agent.md).
 
+Already paying for another coding agent? The optional
+[`rig-bridge`](plugins/rig-bridge) plugin uses Claude Code, Codex, Grok
+Build, Antigravity, Muse or Copilot CLI as a model provider, with that
+program's own sign-in and no API key. Rig keeps the conversation and tools.
+
+```bash
+rig plugin enable rig_bridge::BridgePlugin
+rig --model claude-code/claude-opus-5-5
+```
+
 ## The library
 
 ```bash
