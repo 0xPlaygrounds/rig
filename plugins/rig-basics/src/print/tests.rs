@@ -762,13 +762,14 @@ fn json_conversation(
     (app, lines, input)
 }
 
-/// Ends the run's input, and runs frames until the run has seen it, and
-/// one more, in which an exit it asked for shows.
+/// Ends the run's input, and runs frames until the run has started
+/// reading it and seen its end, and one more, in which an exit it asked
+/// for shows.
 fn end_input(app: &mut App, input: Sender<RequestLine>) {
     drop(input);
     run_until(app, |world| {
         let mut reading = world.query_filtered::<(), (With<Requests>, With<Running>)>();
-        reading.iter(world).next().is_none()
+        !world.contains_resource::<JsonIn>() && reading.iter(world).next().is_none()
     });
     if app.should_exit().is_none() {
         app.update();
@@ -829,7 +830,17 @@ fn a_json_run_whose_input_ended_as_its_model_connected_still_refuses_the_model()
     app.update();
     let step = app.world().resource::<Run>().step;
     assert!(matches!(step, Step::Connecting { .. }), "not connecting");
-    end_input(&mut app, input);
+    // The input ends in this very step, whatever the reader's thread does.
+    let world = app.world_mut();
+    let requests = world
+        .query_filtered::<Entity, With<Requests>>()
+        .single(world);
+    assert!(requests.is_ok());
+    if let Ok(requests) = requests {
+        world.entity_mut(requests).remove::<Running>();
+    }
+    world.flush();
+    drop(input);
     run_until(&mut app, |_| false);
     assert_eq!(app.should_exit(), Some(AppExit::from_code(2)));
     let exit = exit_line(&lines);
