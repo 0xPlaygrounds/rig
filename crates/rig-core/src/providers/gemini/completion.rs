@@ -166,7 +166,7 @@ impl Wire for GenerateContent {
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = super::streaming::GenerateContentChunk;
-    type Decoder<'id> = super::streaming::GenerateContentDecoder;
+    type Decoder = super::streaming::GenerateContentDecoder;
     type Reassembler = super::streaming::document::GenerateContentResponse;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -213,7 +213,7 @@ impl Wire for GenerateContent {
         Ok(Encoded::new(request, framing))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         super::streaming::GenerateContentDecoder::default()
     }
 }

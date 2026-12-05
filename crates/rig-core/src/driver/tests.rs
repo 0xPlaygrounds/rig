@@ -144,12 +144,9 @@ struct Usage {
     output_tokens: u64,
 }
 
-#[derive(Default)]
-struct EchoDecoder<'id> {
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
-}
+struct EchoDecoder;
 
-impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
+impl Decoder<Completion> for EchoDecoder {
     type Event = Frame;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
@@ -161,7 +158,7 @@ impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
     fn decode(
         &mut self,
         event: Frame,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event {
             // A whole message is the stream's text and end in one frame.
@@ -201,8 +198,8 @@ impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
     }
 }
 
-impl<'id> EchoDecoder<'id> {
-    fn end(&mut self, mut out: Out<'id, Completion>, usage: Usage) -> Result<Flow, ProviderError> {
+impl EchoDecoder {
+    fn end(&mut self, mut out: Out<'_, Completion>, usage: Usage) -> Result<Flow, ProviderError> {
         out.end_run()?;
         Ok(out.end(Finish {
             usage: crate::completion::Usage {
@@ -299,7 +296,7 @@ impl Wire for Echo {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = Frame;
-    type Decoder<'id> = EchoDecoder<'id>;
+    type Decoder = EchoDecoder;
     type Reassembler = EchoDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -321,8 +318,8 @@ impl Wire for Echo {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        EchoDecoder::default()
+    fn decoder(&self) -> Self::Decoder {
+        EchoDecoder
     }
 }
 
@@ -884,7 +881,7 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
         type Payload = Encoded;
         type Frame = WireFrame;
         type Event = Frame;
-        type Decoder<'id> = EchoDecoder<'id>;
+        type Decoder = EchoDecoder;
         type Reassembler = EchoDocument;
         fn describe(&self) -> Descriptor<'_> {
             Descriptor::new("echo").replay(self)
@@ -894,8 +891,8 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
                 .body(Body::Multipart(crate::http_client::MultipartForm::new()))?;
             Ok(Encoded::new(request, Framing::Sse))
         }
-        fn decoder<'id>(&self) -> Self::Decoder<'id> {
-            EchoDecoder::default()
+        fn decoder(&self) -> Self::Decoder {
+            EchoDecoder
         }
     }
 

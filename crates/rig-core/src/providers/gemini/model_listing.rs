@@ -120,7 +120,7 @@ impl Wire for Models {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = String;
-    type Decoder<'id> = DocumentDecoder<ModelListing, String>;
+    type Decoder = DocumentDecoder<ModelListing, String>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -135,7 +135,7 @@ impl Wire for Models {
         ))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         models_decoder()
     }
 }
@@ -173,7 +173,7 @@ impl Wire for VerifyKey {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ();
-    type Decoder<'id> = VerifyDecoder;
+    type Decoder = VerifyDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -188,7 +188,7 @@ impl Wire for VerifyKey {
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         VerifyDecoder
     }
 }

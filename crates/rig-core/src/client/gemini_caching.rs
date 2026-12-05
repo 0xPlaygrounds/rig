@@ -430,9 +430,7 @@ where
                     opened = this.inner.send(inline, exchange).await?;
                 } else {
                     this.book.touched(&lease);
-                    let rest =
-                        std::mem::replace(&mut opened.frames, Box::pin(futures::stream::empty()));
-                    opened.frames = Box::pin(futures::stream::iter(first).chain(rest));
+                    opened = opened.map_frames(|rest| futures::stream::iter(first).chain(rest));
                 }
             }
 

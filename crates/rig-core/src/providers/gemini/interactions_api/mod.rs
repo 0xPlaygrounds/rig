@@ -151,7 +151,7 @@ impl crate::wire::Wire for Interactions {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = streaming::InteractionsEvent;
-    type Decoder<'id> = streaming::InteractionsDecoder;
+    type Decoder = streaming::InteractionsDecoder;
     type Reassembler = streaming::document::Interaction;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -194,7 +194,7 @@ impl crate::wire::Wire for Interactions {
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         streaming::InteractionsDecoder::default()
     }
 }
@@ -342,7 +342,7 @@ impl crate::wire::Wire for InteractionResume {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = streaming::InteractionsEvent;
-    type Decoder<'id> = streaming::InteractionsDecoder;
+    type Decoder = streaming::InteractionsDecoder;
     type Reassembler = streaming::document::Interaction;
 
     /// The interaction names its own model; this wire addresses no model id.
@@ -418,7 +418,7 @@ impl crate::wire::Wire for InteractionResume {
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         streaming::InteractionsDecoder::resuming(self.interaction_id.as_str())
     }
 }

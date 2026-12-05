@@ -65,7 +65,7 @@ impl Wire for Models {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ModelsPage;
-    type Decoder<'id> = DocumentDecoder<ModelListing, ModelsPage>;
+    type Decoder = DocumentDecoder<ModelListing, ModelsPage>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -79,7 +79,7 @@ impl Wire for Models {
         ))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["data"]),
             |page| {
@@ -131,7 +131,7 @@ impl Wire for Verify {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ();
-    type Decoder<'id> = VerifyDecoder;
+    type Decoder = VerifyDecoder;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -145,7 +145,7 @@ impl Wire for Verify {
         ))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         VerifyDecoder
     }
 }

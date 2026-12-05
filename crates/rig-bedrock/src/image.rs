@@ -61,7 +61,7 @@ impl Wire for Images {
     type Payload = InvokeModel;
     type Frame = Vec<u8>;
     type Event = Vec<u8>;
-    type Decoder<'id> = ImagesDecoder;
+    type Decoder = ImagesDecoder;
     type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -87,7 +87,7 @@ impl Wire for Images {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         ImagesDecoder
     }
 }
@@ -123,7 +123,7 @@ impl Transport<Images> for BedrockRuntime {
 /// Decodes the one `TextToImageResponse` an image request returns.
 pub struct ImagesDecoder;
 
-impl<'id> Decoder<'id, ImageGeneration, Vec<u8>> for ImagesDecoder {
+impl Decoder<ImageGeneration, Vec<u8>> for ImagesDecoder {
     type Event = Vec<u8>;
 
     fn classify(&self, body: Vec<u8>) -> WireEvent<Vec<u8>> {
@@ -133,7 +133,7 @@ impl<'id> Decoder<'id, ImageGeneration, Vec<u8>> for ImagesDecoder {
     fn decode(
         &mut self,
         body: Vec<u8>,
-        mut out: Out<'id, ImageGeneration>,
+        mut out: Out<'_, ImageGeneration>,
     ) -> Result<Flow, ProviderError> {
         let body =
             String::from_utf8(body).map_err(|error| ProviderError::Response(error.to_string()))?;

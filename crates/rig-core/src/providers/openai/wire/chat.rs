@@ -748,7 +748,7 @@ impl Wire for Chat {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = ChatEvent;
-    type Decoder<'id> = ChatDecoder;
+    type Decoder = ChatDecoder;
     type Reassembler = document::ChatCompletion;
 
     /// Format deferral permits tool composition; dialects without schema
@@ -832,7 +832,7 @@ impl Wire for Chat {
             .with_request_id_header(self.provider.dialect.request_id_header))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         ChatDecoder::new(self.provider.dialect.quirks)
     }
 }
@@ -1810,7 +1810,7 @@ fn merge_details(block: &mut Map<String, Value>, key: &str, details: Vec<Value>)
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-impl<'id> Decoder<'id, Completion> for ChatDecoder {
+impl Decoder<Completion> for ChatDecoder {
     type Event = ChatEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatEvent> {
@@ -1853,7 +1853,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
     fn decode(
         &mut self,
         event: ChatEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event {
             ChatEvent::Chunk(frame) => {
@@ -1877,7 +1877,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
 
     /// A stream that stops after a finish reason without `[DONE]` still
     /// ended: some dialects (Perplexity) never send the sentinel.
-    fn eof(&mut self, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
         self.finish(out)
     }
 }

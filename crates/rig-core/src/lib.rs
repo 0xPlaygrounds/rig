@@ -66,6 +66,7 @@ pub mod providers;
 pub mod redact;
 pub mod rerank;
 pub mod serve;
+pub mod session;
 
 pub mod streaming;
 pub mod structured_output;

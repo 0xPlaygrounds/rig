@@ -7,8 +7,9 @@ use crate::completion::{CompletionRequest, CompletionResponse};
 use crate::message::AssistantContent;
 use crate::operation::Completion;
 use crate::providers::ollama::OllamaConfig;
+use crate::session::{Input, Machine};
 use crate::streaming::{Item, PartKind, StreamEvent};
-use crate::wire::{Call, Mode, Operation, Shared, Wire};
+use crate::wire::{Call, Mode, Operation, Wire};
 use serde_json::json;
 
 const MODEL: &str = "llama3.2";
@@ -74,21 +75,14 @@ fn events_after_each(model: &str, records: &[Value]) -> Vec<Vec<StreamEvent>> {
         &CompletionRequest::new("hi"),
         &mut Call::new(&describe, Mode::Streaming),
     );
-    let shared = std::sync::Mutex::new(Shared::new(fold));
-    let mut decoder = wire.decoder();
+    let mut reply = crate::driver::Reply::new(fold, wire.decoder(), Some(wire.reassembler()));
+    let mut out = crate::driver::Emitted::<Completion>::default();
     let mut seen = Vec::new();
     let mut taken = Vec::new();
     for frame in frames(records) {
-        crate::driver::step(
-            &mut decoder,
-            None::<&mut crate::wire::document::Unreassembled>,
-            &shared,
-            frame,
-        )
-        .map(drop)
-        .expect("the record decodes");
-        let mut shared = shared.lock().expect("the reply is not poisoned");
-        while let Some(item) = shared.take() {
+        let turn = reply.step(std::time::Duration::ZERO, Input::Frame(frame), &mut out);
+        assert!(turn.is_ok(), "the record decodes: {turn:?}");
+        while let Some(item) = reply.state.take(&mut out.events) {
             if let Ok(Item::Event(event)) = item {
                 taken.push(event);
             }

@@ -94,7 +94,7 @@ fn partial_suffix(text: &str, tag: &str) -> usize {
         .unwrap_or(0)
 }
 
-impl<'id> Decoder<'id, Completion> for ChatDecoder {
+impl Decoder<Completion> for ChatDecoder {
     type Event = ChatRecord;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatRecord> {
@@ -106,7 +106,7 @@ impl<'id> Decoder<'id, Completion> for ChatDecoder {
     fn decode(
         &mut self,
         ChatRecord(fields): ChatRecord,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let record = Value::Object(fields);
         if let Some(error) = record.get("error").filter(|error| !error.is_null()) {
