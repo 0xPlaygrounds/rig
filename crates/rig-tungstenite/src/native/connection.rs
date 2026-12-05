@@ -1,11 +1,14 @@
-//! The websocket connection: a socket the caller polls itself, each operation
-//! in the runtime context of [`rig_http::runtime`].
+//! The two halves of an accepted socket. The caller polls both itself, each
+//! poll in the runtime context of [`rig_http::runtime`].
 
-use futures::{SinkExt, StreamExt};
-use rig_http::http_client::Result;
-use rig_http::wasm_compat::WasmBoxedFuture;
-use rig_http::ws_client::{CloseFrame, Frame, WebSocketConnection};
+use futures::{Sink, Stream};
+use rig_http::http_client::{Error, Result};
+use rig_http::ws_client::{CloseFrame, Frame};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
 use tokio::net::TcpStream;
+use tokio::runtime::Handle;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungsteniteCloseFrame;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
@@ -14,47 +17,93 @@ use tokio_tungstenite::{
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// A socket the caller owns and polls. Dropping it closes the transport;
-/// a cancelled receive leaves unread frames in the socket.
-pub(crate) struct Connection(pub(crate) Socket);
+/// One socket behind both halves. Dropping the last half drops the
+/// transport; a poll that was cancelled leaves unread frames in the socket.
+struct Shared {
+    socket: Mutex<Socket>,
+    handle: Handle,
+}
 
-impl WebSocketConnection for Connection {
-    fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
-        let send = async move {
-            self.0
-                .send(into_message(frame))
-                .await
-                .map_err(super::from_tungstenite)
-        };
-        Box::pin(async move { rig_http::runtime::bind(send)?.await })
+impl Shared {
+    /// One poll of the socket, in the runtime's context. The lock is held
+    /// for that poll only, so a poisoned one guards nothing half-done.
+    fn poll<T>(&self, poll: impl FnOnce(Pin<&mut Socket>) -> T) -> T {
+        let _entered = self.handle.enter();
+        let mut socket = self.socket.lock().unwrap_or_else(PoisonError::into_inner);
+        poll(Pin::new(&mut socket))
+    }
+}
+
+/// The sending half. Its close flushes and sends no frame.
+pub(crate) struct Up(Arc<Shared>);
+
+/// The reading half, with the peer's close while the reply to it is flushed.
+pub(crate) struct Down {
+    shared: Arc<Shared>,
+    closed: Option<Frame>,
+}
+
+/// `socket` as its two halves, polled in the context of `handle`.
+pub(crate) fn split(socket: Socket, handle: Handle) -> (Up, Down) {
+    let socket = Mutex::new(socket);
+    let shared = Arc::new(Shared { socket, handle });
+    let closed = None;
+    (Up(shared.clone()), Down { shared, closed })
+}
+
+impl Sink<Frame> for Up {
+    type Error = Error;
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let ready = self.0.poll(|socket| socket.poll_ready(cx));
+        ready.map_err(super::from_tungstenite)
     }
 
-    fn recv(&mut self) -> WasmBoxedFuture<'_, Result<Option<Frame>>> {
-        let recv = async move {
+    fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<()> {
+        let sent = self.0.poll(|socket| socket.start_send(into_message(frame)));
+        sent.map_err(super::from_tungstenite)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let flushed = self.0.poll(|socket| socket.poll_flush(cx));
+        flushed.map_err(super::from_tungstenite)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
+impl Stream for Down {
+    type Item = Result<Frame>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
+        let this = self.get_mut();
+        this.shared.poll(|mut socket| {
             loop {
-                match self.0.next().await {
-                    // A raw frame carries no protocol payload; skip it rather
-                    // than hand a session bytes it will try to parse as JSON.
+                if this.closed.is_some() {
+                    // tungstenite queued the reply when it read the close.
+                    let flushed = ready!(socket.as_mut().poll_flush(cx));
+                    let closed = this.closed.take().map(Ok);
+                    return Poll::Ready(match flushed {
+                        Ok(()) | Err(tungstenite::Error::ConnectionClosed) => closed,
+                        Err(error) => Some(Err(super::from_tungstenite(error))),
+                    });
+                }
+                match ready!(socket.as_mut().poll_next(cx)) {
                     Some(Ok(message)) => match from_message(message) {
-                        Some(frame) => return Ok(Some(frame)),
-                        None => continue,
+                        Some(closed @ Frame::Close(_)) => this.closed = Some(closed),
+                        Some(frame) => return Poll::Ready(Some(Ok(frame))),
+                        // A raw frame carries no protocol payload.
+                        None => {}
                     },
-                    Some(Err(error)) => return Err(super::from_tungstenite(error)),
-                    None => return Ok(None),
+                    Some(Err(error)) => {
+                        return Poll::Ready(Some(Err(super::from_tungstenite(error))));
+                    }
+                    None => return Poll::Ready(None),
                 }
             }
-        };
-        Box::pin(async move { rig_http::runtime::bind(recv)?.await })
-    }
-
-    fn close(&mut self, frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, Result<()>> {
-        let close = async move {
-            self.0
-                .close(frame.map(into_close_frame))
-                .await
-                .map_err(super::from_tungstenite)
-        };
-        Box::pin(async move { rig_http::runtime::bind(close)?.await })
+        })
     }
 }
 

@@ -4,9 +4,8 @@ pub use tokio_tungstenite;
 
 mod connection;
 
-use connection::Connection;
 use rig_http::http_client::{Error, NoBody, Request, Result};
-use rig_http::ws_client::{BoxedWebSocketConnection, ConnectOptions, WebSocketClientExt};
+use rig_http::ws_client::{ConnectOptions, WebSocket, WebSocketClientExt};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
@@ -28,11 +27,19 @@ impl WebSocketClientExt for TungsteniteClient {
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> Result<BoxedWebSocketConnection> {
+    ) -> Result<WebSocket> {
         let request = client_request(request)?;
-        let socket =
+        let handle = rig_http::runtime::handle()?;
+        let (socket, response) =
             rig_http::runtime::bind(Box::pin(handshake(request, options.timeout)))?.await?;
-        Ok(Box::new(Connection(socket)))
+        let (parts, _) = response.into_parts();
+        let (up, down) = connection::split(socket, handle);
+        Ok(WebSocket {
+            status: parts.status,
+            headers: parts.headers,
+            sink: Box::pin(up),
+            stream: Box::pin(down),
+        })
     }
 }
 
@@ -59,11 +66,10 @@ struct ConnectTimeout(Duration);
 async fn handshake(
     request: tungstenite::handshake::client::Request,
     timeout: Option<Duration>,
-) -> Result<connection::Socket> {
+) -> Result<(connection::Socket, tungstenite::handshake::client::Response)> {
     let connect = async {
         tokio_tungstenite::connect_async(request)
             .await
-            .map(|(socket, _)| socket)
             .map_err(from_tungstenite)
     };
 

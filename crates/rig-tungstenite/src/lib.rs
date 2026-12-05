@@ -10,7 +10,7 @@
 )]
 //! The bundled native websocket backend for Rig: a
 //! [`rig_http::ws_client::WebSocketClientExt`] implementation over tokio-tungstenite. rig-core's `tungstenite` feature
-//! opens Responses WebSocket sessions over it with no backend named.
+//! opens websocket sessions over it with no backend named.
 //!
 //! The caller owns and polls every socket, in the current Tokio runtime's
 //! context or the lazy fallback's ([`rig_http::runtime`]), from any executor.

@@ -1,4 +1,4 @@
-//! Transport-independent websocket handshakes, connections, and frames.
+//! Transport-independent websocket handshakes, sockets, and frames.
 //! Backends preserve rejected upgrades as HTTP errors with status, headers, and body.
 //!
 //! ```
@@ -10,8 +10,10 @@
 //! ```
 
 use crate::http_client::{Error, NoBody, Request, Result};
-use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
+use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use bytes::Bytes;
+use futures::Sink;
+use std::pin::Pin;
 use std::time::Duration;
 
 /// One websocket data or control frame, in either direction.
@@ -65,46 +67,41 @@ impl ConnectOptions {
 /// headers. Backends supply websocket handshake headers such as
 /// `Sec-WebSocket-Key`; callers must not supply those headers.
 pub trait WebSocketClientExt: Clone + WasmCompatSend + WasmCompatSync + 'static {
-    /// Opens a connection, preserving rejected upgrades with their HTTP status,
-    /// headers, and response body.
+    /// Opens a connection and returns the accepted socket. A rejected upgrade
+    /// is the error, with its HTTP status, headers, and response body.
     fn connect(
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> impl Future<Output = Result<BoxedWebSocketConnection>> + WasmCompatSend;
+    ) -> impl Future<Output = Result<WebSocket>> + WasmCompatSend;
 }
 
-/// One open websocket connection, usable as a trait object.
-/// Calls are sequential: sessions must not poll send and receive concurrently.
-/// WASM-compatible bounds preserve the containing session's thread-safety contract.
-pub trait WebSocketConnection: WasmCompatSend + WasmCompatSync {
-    /// Write one frame.
-    fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, Result<()>>;
-
-    /// Read the next frame; `Ok(None)` means the peer ended the stream.
-    fn recv(&mut self) -> WasmBoxedFuture<'_, Result<Option<Frame>>>;
-
-    /// Completes a close handshake. Callers must avoid repeated closes;
-    /// backends may return an error for an already closed socket.
-    fn close(&mut self, frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, Result<()>>;
+/// One accepted websocket: what the handshake answered, and the socket as a
+/// sink and a stream of frames that are polled independently.
+///
+/// A close is a [`Frame::Close`] sent like any frame. Closing the sink only
+/// flushes it and sends no frame. The backend answers a ping itself, and has
+/// written and flushed its reply to the peer's close before the stream yields
+/// that close. The stream ends after the peer's close, and a transport that
+/// ends without one is an error. Dropping both halves drops the transport
+/// with no closing handshake.
+pub struct WebSocket {
+    /// The status of the handshake's reply.
+    pub status: http::StatusCode,
+    /// Its headers.
+    pub headers: http::HeaderMap,
+    /// The sending half.
+    pub sink: FrameSink,
+    /// The reading half.
+    pub stream: WasmBoxedStream<'static, Result<Frame>>,
 }
 
-/// A type-erased [`WebSocketConnection`].
-pub type BoxedWebSocketConnection = Box<dyn WebSocketConnection>;
-
-impl WebSocketConnection for BoxedWebSocketConnection {
-    fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
-        (**self).send(frame)
-    }
-
-    fn recv(&mut self) -> WasmBoxedFuture<'_, Result<Option<Frame>>> {
-        (**self).recv()
-    }
-
-    fn close(&mut self, frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, Result<()>> {
-        (**self).close(frame)
-    }
-}
+/// The sending half of a [`WebSocket`].
+#[cfg(not(target_family = "wasm"))]
+pub type FrameSink = Pin<Box<dyn Sink<Frame, Error = Error> + Send>>;
+/// The sending half of a [`WebSocket`].
+#[cfg(target_family = "wasm")]
+pub type FrameSink = Pin<Box<dyn Sink<Frame, Error = Error>>>;
 
 /// A base URL that cannot be turned into a websocket URL.
 #[derive(Debug, thiserror::Error)]
