@@ -434,6 +434,27 @@ pub(crate) fn located<T>(what: impl FnOnce() -> String, run: impl FnOnce() -> T)
     })
 }
 
+/// How many generated sequences a model test runs: the count in `var`, or `default`.
+#[cfg(test)]
+pub(crate) fn sequences(var: &str, default: u64) -> u64 {
+    let asked = std::env::var(var).ok();
+    asked
+        .and_then(|asked| asked.parse().ok())
+        .unwrap_or(default)
+}
+
+/// The draws of `seed`: each call gives a number below its argument.
+#[cfg(test)]
+pub(crate) fn draws(seed: u64) -> impl FnMut(u64) -> u64 {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    move |below| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) % below.max(1)
+    }
+}
+
 /// One order of every item of `lanes` that keeps each lane's own order, chosen by `seed`.
 pub fn interleave<T>(seed: u64, lanes: Vec<Vec<T>>) -> Vec<T> {
     let mut lanes: Vec<VecDeque<T>> = lanes.into_iter().map(VecDeque::from).collect();

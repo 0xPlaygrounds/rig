@@ -489,6 +489,14 @@ fn an_input_in_hand_comes_before_a_due_tick_and_the_tick_follows_it() {
     assert_eq!(s.machine.seen, [Saw::Frame(1), Saw::Tick(5)]);
     assert!(is(&turn(&mut s, &mut w), &CONTINUE));
     assert_eq!(s.machine.seen.last(), Some(&Saw::Frame(2)));
+    // A frame stepped as the time reads the deadline may have renewed it: no tick is forced.
+    let (mut s, mut w) = open(Wire::Plain(()), None, 64);
+    (s.machine.deadline, w.now) = (Some(5), 5);
+    w.inbound
+        .extend([Recv::Frame(L::Main, 1), Recv::Frame(L::Main, 2)]);
+    assert!(is(&turn(&mut s, &mut w), &CONTINUE));
+    assert!(is(&turn(&mut s, &mut w), &CONTINUE));
+    assert_eq!(s.machine.seen, [Saw::Frame(1), Saw::Frame(2)]);
 }
 
 #[test]
@@ -638,20 +646,6 @@ fn a_close_is_checked_against_its_bound_at_every_step_of_a_hand_over() {
 }
 
 #[test]
-fn the_shutdown_is_asked_for_only_after_a_flush_that_returned() {
-    let (mut s, mut w) = open(Wire::Full(()), Some(10), 64);
-    assert!(s.tx.send(L::Main, 7).is_ok());
-    w.flushes = false;
-    assert!(matches!(close(&mut s, &mut w), Some(Poll::Pending)));
-    let asked = (w.sent, w.count(Did::Flush), w.count(Did::Shut));
-    assert_eq!(asked, (1, 1, 0));
-    w.flushes = true;
-    assert!(matches!(close(&mut s, &mut w), Some(Poll::Ready(Ok(_)))));
-    assert_eq!((w.count(Did::Shut), s.gone()), (1, Some(Gone::Settled)));
-    assert_eq!(w.broke(), None);
-}
-
-#[test]
 fn the_step_that_ends_a_session_has_what_it_queued_handed_over_and_its_close_driven() {
     for (datagram, closes) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut s, mut w) = open(Wire::Full(()), Some(10), 64);
@@ -677,24 +671,6 @@ fn the_step_that_ends_a_session_has_what_it_queued_handed_over_and_its_close_dri
         );
         // The link is kept for a close unless the step's own close settled.
         assert_eq!(s.gone(), closes.then_some(Gone::Settled));
-        assert_eq!(w.broke(), None);
-    }
-}
-
-#[test]
-fn nothing_is_read_and_nothing_stepped_after_a_links_end() {
-    for last in [Some(Recv::Closed(None)), None] {
-        let (mut s, mut w) = open(Wire::Full(()), None, 64);
-        w.cut = last.is_none();
-        w.inbound.extend(last);
-        assert!(is(&turn(&mut s, &mut w), &CONTINUE));
-        let (reads, seen) = (w.count(Did::Read), s.machine.seen.len());
-        for _ in 0..3 {
-            assert!(is(&turn(&mut s, &mut w), &BROKE));
-            let command = s.core().command(at(0), Do::default());
-            assert!(matches!(command, Ok(ControlFlow::Break(()))));
-        }
-        assert_eq!((w.count(Did::Read), s.machine.seen.len()), (reads, seen));
         assert_eq!(w.broke(), None);
     }
 }

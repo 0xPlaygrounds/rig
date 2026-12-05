@@ -907,13 +907,7 @@ impl<P: Protocol<Down = Do>> Machine for Probe<P> {
 /// a reply that is one frame; and a clock that passes the bound and the
 /// deadline or does not.
 pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = |below: u64| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 16) % below.max(1)
-    };
+    let mut next = super::draws(seed);
     let kind = match (seed % 3, seed / 3 % 2) {
         (0, _) => Kind::Plain,
         (1, _) => Kind::Folded,

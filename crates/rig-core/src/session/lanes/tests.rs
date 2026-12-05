@@ -189,13 +189,6 @@ impl Real {
     }
 }
 
-fn sequences(default: u64) -> u64 {
-    let asked = std::env::var("LANE_SEQUENCES").ok();
-    asked
-        .and_then(|asked| asked.parse().ok())
-        .unwrap_or(default)
-}
-
 /// What the generated runs refused, to show they reached it.
 #[derive(Default, Debug)]
 struct Refused {
@@ -246,7 +239,7 @@ impl Refused {
 #[test]
 fn a_session_agrees_with_the_model_of_the_lane_table_on_generated_sequences() {
     let mut refused = Refused::default();
-    for seed in 0..sequences(4000) {
+    for seed in 0..crate::kit::sequences("LANE_SEQUENCES", 4000) {
         let ops = sequence(seed, &LANES, 40, true);
         let limits = limits(seed);
         let mut model = Model::with_limits(&limits, 1);
@@ -276,7 +269,7 @@ fn a_session_agrees_with_the_model_of_the_lane_table_on_generated_sequences() {
 #[test]
 fn a_folded_link_refuses_every_end_the_table_hands_it_but_the_finish_of_its_main_lane() {
     let (mut unsupported, mut whole, mut refused) = (0, 0, Refused::default());
-    for seed in 0..sequences(4000) / 4 {
+    for seed in 0..crate::kit::sequences("LANE_SEQUENCES", 4000) / 4 {
         let ops = sequence(seed, &LANES, 40, true);
         let limits = limits(seed);
         let mut model = Model::with_limits(&limits, 1);
@@ -434,13 +427,13 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     assert!(lanes.send(L::Both(1), 0, far).is_ok());
     assert_eq!((lanes.reliable_bytes, lanes.expirable()), (usize::MAX, 1));
     // An expirable frame found past its time at the hand-over is counted the same way.
-    let (clock, link) = (Manual::capped(100_000), Memory::<Huge>::default());
-    clock.set(std::time::Duration::from_secs(3600));
-    let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-    let mut edge: std::pin::Pin<Box<dyn crate::link::Link<u8, u8, L>>> = Box::pin(link.clone());
-    let handed = lanes.hand_frames(edge.as_mut(), cx, &clock, &mut 8);
-    assert!(handed.is_ok());
-    assert_eq!(link.script().sent, [(L::Both(1), 0)]);
+    let now = super::At::of(std::time::Duration::from_secs(3600));
+    let super::Taken::Frame(frame, receipt) = lanes.take(L::Both(1), now) else {
+        unreachable!("the reliable head is not taken")
+    };
+    assert_eq!(frame.taken(), 0);
+    lanes.sent(receipt);
+    assert!(matches!(lanes.take(L::Both(1), now), super::Taken::Expired));
     assert_eq!((lanes.stats.expired, lanes.expirable()), (3, 0));
 }
 

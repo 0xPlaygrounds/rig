@@ -303,13 +303,7 @@ fn drive(
 /// Calls chosen by `seed` on one sending side, with a sink that is ready,
 /// pending or failing by the seed too. The first rule broken, if any.
 fn run(seed: u64, len: usize) -> Result<(), String> {
-    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut next = move |below: u64| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state >> 16) % below
-    };
+    let mut next = crate::kit::draws(seed);
     // A close keeps the status of its first call, as a session's does.
     let status = next(2) == 0;
     let (mut up, mut sink) = (Up::Open { unflushed: false }, Sink::default());

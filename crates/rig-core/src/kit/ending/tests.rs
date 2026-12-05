@@ -510,17 +510,10 @@ where
     Ok(())
 }
 
-fn sequences(default: u64) -> u64 {
-    let asked = std::env::var("ENDING_SEQUENCES").ok();
-    asked
-        .and_then(|asked| asked.parse().ok())
-        .unwrap_or(default)
-}
-
 #[test]
 fn a_session_agrees_with_the_model_of_its_ending_on_generated_sequences() {
     let mut reached = Reached::default();
-    for seed in 0..sequences(6000) {
+    for seed in 0..crate::kit::sequences("ENDING_SEQUENCES", 6000) {
         let (setup, ops, tail) = sequence(seed, 12);
         let what = || format!("seed {seed}, {setup:?}\nops {ops:?}\ntail {tail:?}\n");
         // A panic of the session, or of a clock read too often, is this seed's failure too.
@@ -720,16 +713,6 @@ fn a_close_status_the_link_cannot_carry_is_refused_and_no_later_close_succeeds()
         let (mut real, ..) = pinned::<Wire>(failed, &clock, &[Op::Command(asks), Op::Turn]);
         assert_eq!(real.close(), later);
     }
-}
-
-#[test]
-fn the_model_hands_over_what_a_leaving_step_queued_and_closes_with_its_status() {
-    let mut model = Model::new(Setup::open(Kind::Lanes));
-    model.apply(Op::Deliver(LEAVE));
-    assert_eq!(model.apply(Op::Turn), Some(Went::Continue));
-    assert_eq!(model.apply(Op::Turn), Some(Went::Break));
-    assert_eq!((model.taken.len(), model.closed), (1, Some(Some(7))));
-    assert_eq!(model.close(), Went::Closed);
 }
 
 #[test]

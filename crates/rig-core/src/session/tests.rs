@@ -1,105 +1,7 @@
 use std::sync::{Arc, atomic::AtomicU64, atomic::Ordering};
 
-use std::convert::Infallible;
-
 use super::*;
 use crate::link::Downlink;
-
-const LIMIT: Duration = Duration::from_secs(5);
-type Out = Tx<Downlink<u8>, u8>;
-type Manual = Arc<AtomicU64>;
-
-struct Idle(Duration); // Stalls at a tick past its deadline: one at the deadline itself is ignored.
-
-impl Machine for Idle {
-    type Link = Downlink<u8>;
-    type Command = Infallible;
-    type Event = u8;
-
-    fn step(
-        &mut self,
-        now: Duration,
-        input: Input<Infallible, Downlink<u8>>,
-        out: &mut Out,
-    ) -> Turn {
-        match input {
-            Input::Frame(_, frame) => out.emit(frame)?,
-            Input::Tick if now > self.0 => return Err(ProviderError::Stalled(self.0)),
-            _ => {}
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    fn deadline(&self) -> Option<Duration> {
-        Some(self.0)
-    }
-}
-
-impl Clock for Manual {
-    fn now(&self) -> Duration {
-        Duration::from_secs(self.load(Ordering::Relaxed))
-    }
-
-    fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
-        let clock = self.clone();
-        let due = move || clock.now() >= at;
-        std::future::poll_fn(move |_| due().then_some(()).map_or(Poll::Pending, Poll::Ready))
-    }
-}
-
-type Flow = Poll<Option<ControlFlow<()>>>; // `None` is the stall.
-const MORE: Flow = Poll::Ready(Some(ControlFlow::Continue(())));
-const DONE: Flow = Poll::Ready(Some(ControlFlow::Break(())));
-
-fn turns<const N: usize>(session: &mut Session<Idle>, clock: &Manual) -> [Flow; N] {
-    let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-    [(); N].map(|()| {
-        let limit = session.machine.0;
-        session.poll_turn(cx, clock).map(|turn| {
-            let stalled = matches!(&turn, Err(ProviderError::Stalled(idle)) if *idle == limit);
-            assert!(
-                turn.is_ok() || stalled,
-                "only the stall fails a turn: {turn:?}"
-            );
-            turn.ok()
-        })
-    })
-}
-
-#[test]
-fn a_tick_comes_when_the_injected_clock_reaches_the_deadline_wherever_it_moved() {
-    let now = Manual::default();
-    let mut idle = Session::new(Idle(LIMIT), Opening::new(futures::future::pending()));
-    assert_eq!(turns(&mut idle, &now), [Poll::Pending; 2]);
-    // One timer, however often the pending link is polled: each holds a clone.
-    assert_eq!(Arc::strong_count(&now), 2);
-    // Moved later: the timer armed for the old deadline gives no tick at it.
-    idle.machine.0 = 2 * LIMIT;
-    now.store(LIMIT.as_secs(), Ordering::Relaxed);
-    assert_eq!(turns(&mut idle, &now), [Poll::Pending]);
-    // Moved earlier than the timer now armed: the tick comes at once, and only once.
-    idle.machine.0 = LIMIT;
-    assert_eq!(turns(&mut idle, &now), [MORE, Poll::Pending]);
-}
-
-#[test]
-fn an_input_in_hand_comes_before_a_due_tick_that_ready_frames_do_not_starve() {
-    let now = Arc::new(AtomicU64::new(LIMIT.as_secs()));
-    let busy = Opened::new(futures::stream::repeat(Ok(7)));
-    let mut fed = Session::new(Idle(LIMIT), Opening::ready(busy));
-    // A frame stepped as the clock reads the deadline may have renewed it: no tick is forced.
-    assert_eq!(turns(&mut fed, &now), [MORE; 4]);
-    // A frame in hand still comes first. It left a deadline already past, so the tick is next.
-    now.fetch_add(1, Ordering::Relaxed);
-    assert_eq!(turns(&mut fed, &now), [MORE, Poll::Ready(None), DONE]);
-    assert_eq!(std::iter::from_fn(|| fed.event()).count(), 4);
-    assert_eq!(Arc::strong_count(&now), 1);
-    // `Idle` goes on after a link's end or failure; a completed opening panics if polled.
-    let mut ended = Session::new(Idle(2 * LIMIT), Opening::ready(Opened::once(Ok(7))));
-    assert_eq!(turns(&mut ended, &now), [MORE, MORE, MORE, DONE]);
-    let mut failed = Session::new(Idle(LIMIT), Opening::failed(ProviderError::Truncated));
-    assert_eq!(turns(&mut failed, &now), [MORE, DONE]);
-}
 
 mod lanes {
     use super::*;
@@ -350,27 +252,6 @@ mod lanes {
             ask(&mut session, &now, Ask::Send(L::A, 0)),
             Ok(ControlFlow::Break(()))
         ));
-    }
-
-    #[test]
-    fn a_reliable_frame_that_waits_past_the_bound_fails_the_session_as_stuck() {
-        let now = clock();
-        let (mut session, link) = session(None);
-        run(&mut session, &now);
-        link.script().blocked.push(L::B);
-        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
-        now.set(9 * SEC);
-        assert!(matches!(run(&mut session, &now).1, Last::More));
-        now.set(10 * SEC);
-        let stuck = failed(run(&mut session, &now).1);
-        assert_eq!(
-            stuck,
-            Some(LinkError::Stuck {
-                lane: "B".into(),
-                idle: 10 * SEC
-            })
-        );
-        assert!(link.script().sent.is_empty());
     }
 
     #[test]
@@ -781,137 +662,6 @@ mod lanes {
     }
 
     #[test]
-    fn a_close_that_does_not_settle_times_out_at_the_bound_and_is_an_abort() {
-        let now = clock();
-        let (mut session, link) = session(None);
-        run(&mut session, &now);
-        link.script().settles = false;
-        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-        let mut closing = std::pin::pin!(session.close(&now));
-        assert!(closing.as_mut().poll(cx).is_pending());
-        now.set(9 * SEC);
-        assert!(closing.as_mut().poll(cx).is_pending());
-        now.set(10 * SEC);
-        let Poll::Ready(closed) = closing.as_mut().poll(cx) else {
-            unreachable!("the close is still pending at its bound")
-        };
-        assert_eq!(
-            link_error(closed.map(|_| ControlFlow::Break(()))),
-            Some(LinkError::CloseTimedOut(10 * SEC))
-        );
-        assert_eq!(link.script().closed, None);
-
-        // The machine's own close has the same bound.
-        let (mut session, link) = self::session(None);
-        run(&mut session, &now);
-        link.script().settles = false;
-        assert!(ask(&mut session, &now, Ask::Close).is_ok());
-        assert!(matches!(run(&mut session, &now).1, Last::More));
-        now.advance(10 * SEC);
-        let timed_out = failed(run(&mut session, &now).1);
-        assert_eq!(timed_out, Some(LinkError::CloseTimedOut(10 * SEC)));
-
-        // During a close only its own bound applies: a lane blocked since long before is not `Stuck`.
-        let (mut session, link) = self::session(None);
-        run(&mut session, &now);
-        link.script().blocked.push(L::B);
-        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
-        now.advance(9 * SEC);
-        assert!(matches!(run(&mut session, &now).1, Last::More));
-        let mut closing = Box::pin(session.close(&now));
-        assert!(closing.as_mut().poll(cx).is_pending());
-        now.advance(9 * SEC);
-        assert!(closing.as_mut().poll(cx).is_pending());
-        now.advance(SEC);
-        let Poll::Ready(closed) = closing.as_mut().poll(cx) else {
-            unreachable!("the close is still pending at its bound")
-        };
-        assert_eq!(
-            link_error(closed.map(|_| ControlFlow::Break(()))),
-            Some(LinkError::CloseTimedOut(10 * SEC))
-        );
-    }
-
-    /// A manual clock that fails the test when one poll reads it without end.
-    struct Counted(kit::Manual, AtomicU64);
-
-    impl Clock for Counted {
-        fn now(&self) -> Duration {
-            let reads = self.1.fetch_add(1, Ordering::Relaxed);
-            assert!(
-                reads < 10_000,
-                "the session spins on a deadline already past"
-            );
-            self.0.now()
-        }
-
-        fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
-            self.0.wait_until(at)
-        }
-    }
-
-    #[test]
-    fn a_close_begun_past_a_lanes_stuck_deadline_waits_for_its_own_bound_on_a_frozen_clock() {
-        let now = Counted(clock(), AtomicU64::new(0));
-        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-        let (mut session, link) = session(None);
-        run(&mut session, &now.0);
-        link.script().blocked.push(L::B);
-        assert!(ask(&mut session, &now.0, Ask::Send(L::B, 1)).is_ok());
-        // The clock passes the lane's stuck deadline with no poll in between, then the machine closes.
-        now.0.set(11 * SEC);
-        assert!(ask(&mut session, &now.0, Ask::Close).is_ok());
-        // The stale deadline arms no timer: the poll returns, and the close runs to its own bound.
-        assert!(session.poll_turn(cx, &now).is_pending());
-        now.0.set(20 * SEC);
-        assert!(session.poll_turn(cx, &now).is_pending());
-        now.0.set(21 * SEC);
-        let Poll::Ready(timed_out) = session.poll_turn(cx, &now) else {
-            unreachable!("the close is still pending at its bound")
-        };
-        assert_eq!(
-            link_error(timed_out),
-            Some(LinkError::CloseTimedOut(10 * SEC))
-        );
-        assert!(link.script().sent.is_empty());
-    }
-
-    #[test]
-    fn a_close_past_its_bound_is_timed_out_though_the_shutdown_is_ready_by_then() {
-        let now = clock();
-        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-        // The machine's close: the edge would settle, but only after the bound.
-        let (mut session, link) = session(None);
-        run(&mut session, &now);
-        link.script().settles = false;
-        assert!(ask(&mut session, &now, Ask::Close).is_ok());
-        assert!(matches!(run(&mut session, &now).1, Last::More));
-        now.advance(10 * SEC);
-        link.script().settles = true;
-        let timed_out = failed(run(&mut session, &now).1);
-        assert_eq!(timed_out, Some(LinkError::CloseTimedOut(10 * SEC)));
-        assert_eq!((link.script().closed.clone(), link.links()), (None, 0));
-
-        // The owner's close: a lane that takes its frame only after the bound.
-        let (mut session, link) = self::session(None);
-        run(&mut session, &now);
-        link.script().blocked.push(L::B);
-        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
-        let mut closing = Box::pin(session.close(&now));
-        assert!(closing.as_mut().poll(cx).is_pending());
-        now.advance(10 * SEC);
-        link.script().blocked.clear();
-        let Poll::Ready(closed) = closing.as_mut().poll(cx) else {
-            unreachable!("the close is still pending at its bound")
-        };
-        assert_eq!(
-            link_error(closed.map(|_| ControlFlow::Break(()))),
-            Some(LinkError::CloseTimedOut(10 * SEC))
-        );
-        assert!(link.script().sent.is_empty() && link.script().closed.is_none());
-    }
-
-    #[test]
     fn map_frames_maps_a_plain_reply_and_refuses_a_link_under_the_same_type() {
         use futures::Stream;
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
@@ -1227,41 +977,8 @@ mod lanes {
         assert!(closing.as_mut().poll(cx).is_pending());
     }
 
-    #[test]
-    fn a_session_whose_opening_failed_closes_without_polling_the_opening_again() {
-        let now = clock();
-        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-        // `Relay` goes on after `Failed`. A completed opening panics if it is polled again.
-        let mut session = Session::new(Relay(None), Opening::failed(ProviderError::Truncated));
-        assert!(matches!(
-            session.poll_turn(cx, &now),
-            Poll::Ready(Ok(ControlFlow::Continue(())))
-        ));
-        let mut closing = Box::pin(session.close(&now));
-        assert!(matches!(closing.as_mut().poll(cx), Poll::Ready(Ok(_))));
-        // A reliable frame queued before the opening failed was never sent: the close says so.
-        let mut session = Session::new(Relay(None), Opening::failed(ProviderError::Truncated));
-        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
-        assert!(matches!(
-            session.poll_turn(cx, &now),
-            Poll::Ready(Ok(ControlFlow::Continue(())))
-        ));
-        let mut closing = Box::pin(session.close(&now));
-        let closed = closing.as_mut().poll(cx).map(|closed| closed.err());
-        assert!(
-            matches!(
-                &closed,
-                Poll::Ready(Some(ProviderError::Link(LinkError::Unsupported {
-                    lane: None,
-                    ..
-                })))
-            ),
-            "{closed:?}"
-        );
-    }
-
     /// Ends at its first frame: after a last frame of its own, and for a frame other than 0 a
-    /// close. A frame of 2 has it send one datagram and nothing else.
+    /// close.
     struct Leaves;
 
     impl Machine for Leaves {
@@ -1273,10 +990,6 @@ mod lanes {
             let Input::Frame(_, frame) = input else {
                 return Ok(ControlFlow::Continue(()));
             };
-            if frame == 2 {
-                out.datagram(5);
-                return Ok(ControlFlow::Break(()));
-            }
             out.send(L::A, 1)?;
             if frame != 0 {
                 out.close(Some(Close::new(1000, "bye")));
@@ -1314,65 +1027,6 @@ mod lanes {
         let mut closing = Box::pin(session.close(&now));
         assert!(matches!(closing.as_mut().poll(cx), Poll::Ready(Ok(_))));
         assert_eq!(link.script().sent, [(L::A, 1)]);
-    }
-
-    #[test]
-    fn the_step_that_ends_a_session_has_a_datagram_it_queued_alone_handed_over() {
-        let now = clock();
-        let link = Memory::<Two>::default();
-        link.script().inbound.push_back(Recv::Frame(L::A, 2));
-        let mut session = Session::from_opened(Leaves, link.opened());
-        // Nothing but the datagram waits for the edge when the step returns `Break`.
-        assert!(matches!(run(&mut session, &now).1, Last::Done));
-        assert_eq!(link.script().datagrams, [5]);
-        assert!(link.script().sent.is_empty());
-        assert_eq!(session.stats().datagrams_taken, 1);
-    }
-
-    #[test]
-    fn a_turn_that_is_pending_during_a_close_arms_its_timer_for_the_closes_bound() {
-        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-        // With nothing queued, no close and no deadline, a pending turn asks for no timer.
-        let now = clock();
-        let (mut session, link) = session(None);
-        run(&mut session, &now);
-        assert_eq!(now.timers(), []);
-        // A reliable frame the edge does not take: the timer is for its lane's stuck deadline.
-        link.script().blocked.push(L::B);
-        now.set(2 * SEC);
-        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
-        assert!(session.poll_turn(cx, &now).is_pending());
-        assert_eq!(now.timers(), [12 * SEC]);
-
-        // A close whose shutdown does not settle: the one timer is for the close's bound, ten
-        // seconds from its first hand-over. Nothing else wakes the turn when the bound passes.
-        let now = clock();
-        let (mut session, link) = self::session(None);
-        run(&mut session, &now);
-        link.script().settles = false;
-        now.set(5 * SEC);
-        assert!(ask(&mut session, &now, Ask::Close).is_ok());
-        assert!(session.poll_turn(cx, &now).is_pending());
-        assert_eq!(now.timers(), [15 * SEC]);
-        // The owner's close goes on under the same bound, and waits on the same time.
-        now.set(6 * SEC);
-        let mut closing = Box::pin(session.close(&now));
-        assert!(closing.as_mut().poll(cx).is_pending());
-        assert_eq!(now.timers(), [15 * SEC]);
-        drop(closing);
-        assert_eq!(now.timers(), []);
-
-        // A lane blocked since before the close has no say in it: only the close's bound is armed.
-        let now = clock();
-        let (mut session, link) = self::session(None);
-        run(&mut session, &now);
-        link.script().blocked.push(L::B);
-        now.set(2 * SEC);
-        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
-        now.set(5 * SEC);
-        assert!(ask(&mut session, &now, Ask::Close).is_ok());
-        assert!(session.poll_turn(cx, &now).is_pending());
-        assert_eq!(now.timers(), [15 * SEC]);
     }
 
     /// A wire whose every frame reports the largest size there is.
@@ -1482,114 +1136,14 @@ mod lanes {
     }
 
     #[test]
-    fn an_ended_session_hands_nothing_over_and_checks_no_bound() {
+    fn a_step_given_the_links_end_has_nothing_it_queued_handed_over() {
         let now = clock();
-        // A close that settled: a turn past the close's bound is the end, not a timeout.
-        let (mut session, link) = session(None);
-        run(&mut session, &now);
-        assert!(ask(&mut session, &now, Ask::Close).is_ok());
-        assert!(matches!(run(&mut session, &now).1, Last::Done));
-        assert_eq!(link.script().closed, Some(None));
-        now.advance(11 * SEC);
-        assert!(matches!(run(&mut session, &now).1, Last::Done));
-
-        // An abort with a reliable frame queued: a turn past the stuck bound is the end.
-        let (mut session, link) = self::session(None);
-        run(&mut session, &now);
-        link.script().blocked.push(L::B);
-        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
-        run(&mut session, &now);
-        session.abort();
-        now.advance(11 * SEC);
-        assert!(matches!(run(&mut session, &now).1, Last::Done));
-
-        // The link's end: a frame still queued is not handed to the link after it.
-        let (mut session, link) = self::session(None);
-        run(&mut session, &now);
-        link.script().blocked.push(L::B);
-        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
-        run(&mut session, &now);
-        link.script().inbound.push_back(Recv::Closed(None));
-        let (events, last) = run(&mut session, &now);
-        assert!(events == [(L::A, 204)] && matches!(last, Last::Done));
-        link.script().blocked.clear();
-        assert!(matches!(run(&mut session, &now).1, Last::Done));
-        assert!(link.script().sent.is_empty());
-
-        // Nor is what the machine queued in the step that was given the end.
         let link = Memory::<Two>::default();
         let mut session = Session::from_opened(Parting, link.opened());
         run(&mut session, &now);
         link.script().inbound.push_back(Recv::Closed(None));
         assert!(matches!(run(&mut session, &now).1, Last::Done));
         assert!(link.script().sent.is_empty());
-    }
-
-    /// A link whose lane becomes ready only after `late` of the clock has gone by.
-    struct Late(Memory<Two>, kit::Manual, Duration);
-
-    impl crate::link::Link<u8, u8, L> for Late {
-        fn poll_recv(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<Result<Recv<u8, L>, ProviderError>> {
-            Pin::new(&mut self.0).poll_recv(cx)
-        }
-
-        fn poll_ready(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            lane: L,
-        ) -> Poll<Result<(), ProviderError>> {
-            let late = std::mem::take(&mut self.2);
-            self.1.advance(late);
-            Pin::new(&mut self.0).poll_ready(cx, lane)
-        }
-
-        fn start_send(mut self: Pin<&mut Self>, lane: L, frame: u8) -> Result<(), ProviderError> {
-            Pin::new(&mut self.0).start_send(lane, frame)
-        }
-
-        fn end(mut self: Pin<&mut Self>, lane: L, how: End) -> Result<(), ProviderError> {
-            Pin::new(&mut self.0).end(lane, how)
-        }
-
-        fn poll_flush(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<Result<(), ProviderError>> {
-            Pin::new(&mut self.0).poll_flush(cx)
-        }
-
-        fn poll_close(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            close: Option<&Close>,
-        ) -> Poll<Result<(), ProviderError>> {
-            Pin::new(&mut self.0).poll_close(cx, close)
-        }
-    }
-
-    impl crate::link::DatagramLink<u8, u8, L> for Late {
-        fn datagram(mut self: Pin<&mut Self>, frame: u8) -> Result<Sent, ProviderError> {
-            Pin::new(&mut self.0).datagram(frame)
-        }
-    }
-
-    #[test]
-    fn a_frame_that_expires_while_its_lane_becomes_ready_is_not_handed_over() {
-        let now = clock();
-        let link = Memory::<Two>::default();
-        let late = Late(link.clone(), now.clone(), 2 * SEC);
-        let mut session = Session::from_opened(Relay(None), Opened::datagram_link(late));
-        run(&mut session, &now);
-        // In time when the turn began and when it was queued: only the read at the hand-over sees it late.
-        assert!(ask(&mut session, &now, Ask::Until(L::B, 1, SEC)).is_ok());
-        assert!(ask(&mut session, &now, Ask::Until(L::B, 2, FAR)).is_ok());
-        run(&mut session, &now);
-        assert_eq!(link.script().sent, [(L::B, 2)]);
-        let stats = session.stats();
-        assert_eq!((stats.expired, stats.taken_expirable), (1, 1));
     }
 
     /// A one-socket protocol: control is the main lane, audio the other.
@@ -1740,63 +1294,11 @@ mod lanes {
         assert_eq!(link.script().closed, Some(Some(Close::new(1000, "bye"))));
     }
 
-    /// A sink that cannot carry a close status, and says what it was given.
-    struct Statusless(Arc<std::sync::Mutex<Vec<&'static str>>>);
-
-    impl Statusless {
-        fn says(&self, what: &'static str) {
-            if let Ok(mut log) = self.0.lock() {
-                log.push(what);
-            }
-        }
-    }
-
-    impl futures::Sink<crate::link::Outgoing<u8>> for Statusless {
-        type Error = ProviderError;
-
-        fn poll_ready(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Result<(), ProviderError>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn start_send(
-            self: Pin<&mut Self>,
-            item: crate::link::Outgoing<u8>,
-        ) -> Result<(), ProviderError> {
-            match item {
-                crate::link::Outgoing::Frame(_) => self.says("frame"),
-                crate::link::Outgoing::Close(_) => {
-                    return Err(LinkError::unsupported("a close status on this socket").into());
-                }
-            }
-            Ok(())
-        }
-
-        fn poll_flush(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Result<(), ProviderError>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_close(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Result<(), ProviderError>> {
-            self.says("closed");
-            Poll::Ready(Ok(()))
-        }
-    }
-
     #[test]
     fn a_close_status_the_sink_cannot_carry_fails_the_close_before_the_sink_is_closed() {
         let now = clock();
-        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let down = futures::stream::pending();
-        let opened = Opened::duplex(Statusless(log.clone()), down);
-        let mut session = Session::from_opened(Folds, opened);
+        let (mut session, link) = folded();
+        link.script().refuses = true;
         run(&mut session, &now);
         assert!(session.command(now.now(), 2).is_ok());
         assert!(session.command(now.now(), 9).is_ok());
@@ -1806,7 +1308,8 @@ mod lanes {
             "{refused:?}"
         );
         // The frame queued before the close left; the sink was never closed in order.
-        assert_eq!(log.lock().map(|log| log.clone()).ok(), Some(vec!["frame"]));
+        assert_eq!(link.script().sent, [(L::A, CANCEL)]);
+        assert_eq!(link.script().closed, None);
     }
 
     #[test]

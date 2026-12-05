@@ -44,13 +44,6 @@ use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use lanes::Lanes;
 use units::At;
 
-// What the tests of this module name through `super::*`.
-#[cfg(test)]
-use crate::link::{Link, Sent};
-
-#[cfg(test)]
-use lanes::{Scan, Taken};
-
 /// How a step or a turn went: `Break` ends the session, as an error does.
 pub type Turn = Result<ControlFlow<()>, ProviderError>;
 
@@ -910,42 +903,6 @@ impl<M: Machine> Session<M> {
     /// Abort and give the machine back.
     pub fn into_machine(self) -> M {
         self.machine
-    }
-}
-
-#[cfg(test)]
-impl<P: Protocol> Lanes<P> {
-    /// The frames of a hand-over as one call on a link, for the lane
-    /// table's own test: the steps the core asks its driver for, in its
-    /// order. The clock is read at each admission.
-    fn hand_frames(
-        &mut self,
-        mut link: Pin<&mut dyn Link<P::Down, P::Up, P::Lane>>,
-        cx: &mut Context<'_>,
-        clock: &impl Clock,
-        budget: &mut usize,
-    ) -> Result<(), ProviderError> {
-        let mut scan = Scan::START;
-        while *budget > 0 {
-            let Some((lane, next)) = self.offer(scan) else {
-                break;
-            };
-            scan = next;
-            if link.as_mut().poll_ready(cx, lane)?.is_pending() {
-                continue;
-            }
-            if let Taken::Frame(frame, receipt) = self.take(lane, At::of(clock.now())) {
-                link.as_mut().start_send(lane, frame.taken())?;
-                self.sent(receipt);
-                *budget = budget.saturating_sub(1);
-            }
-            scan = Scan::START;
-        }
-        // No readiness was polled for what the spent budget left queued.
-        if *budget == 0 && self.holds() {
-            cx.waker().wake_by_ref();
-        }
-        Ok(())
     }
 }
 
