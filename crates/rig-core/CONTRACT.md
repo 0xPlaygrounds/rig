@@ -11,6 +11,10 @@ frame whether it may expire, and may rely on order only inside one lane. The ses
 drop counts, the stuck-write bound, admission on a one-socket link, and a close bounded by the clock. An edge
 reports facts only.
 
+A step does not log. The reply's machine steps a wire's decoder, and rig-core's own decoders queue what they
+have to say: it is logged when the step's items are taken. A companion crate's decoder may still log inside
+a step until it has a way to report.
+
 ## Loss classes
 
  Chosen per frame by the call, never by the frame's type.

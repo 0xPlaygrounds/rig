@@ -413,6 +413,8 @@ fn media_type(format: Option<&str>) -> Option<ImageMediaType> {
     }
 }
 
+/// Warns from inside the reply's step: rig-core gives a decoder outside it
+/// no way to report for the log.
 fn skip(item: &str) {
     tracing::warn!(item, "a Converse item this crate does not model");
 }
