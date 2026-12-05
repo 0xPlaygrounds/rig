@@ -236,12 +236,18 @@ fn the_lane_tables_of_the_contract_say_what_the_model_does_in_every_cell() {
         lanes: 3,
         ..Limits::default()
     };
-    let mut model = Model::<L>::with_limits(&limits, 1);
-    model.apply(Op::Send(X));
-    let waits = [model.ended(X, End::Stop(9)), model.send(L::Y, false)];
-    model.apply(Op::Unblock(X));
-    let after = model.send(L::Y, false);
-    assert_eq!((waits, after), ([Went::Ok, Went::Full], Went::Ok));
+    for end in [End::Stop(9), End::Reset(9)] {
+        let mut model = Model::<L>::with_limits(&limits, 1);
+        model.apply(Op::Send(X));
+        let waits = [model.ended(X, end), model.send(L::Y, false)];
+        model.apply(Op::Unblock(X));
+        let after = model.send(L::Y, false);
+        assert_eq!(
+            (waits, after),
+            ([Went::Ok, Went::Full], Went::Ok),
+            "{end:?}"
+        );
+    }
 }
 
 #[test]
