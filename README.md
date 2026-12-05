@@ -38,12 +38,14 @@ rig
 The first `rig` builds the agent, which takes several minutes, and opens it.
 It needs Rust 1.97.1 or newer and runs on Linux and macOS.
 
+- `/plugins` lists the plugins and turns each one on or off.
 - `/login` signs in or saves an API key. An exported key such as
   `OPENAI_API_KEY` works too.
-- `/model` picks a model and `/help` lists the commands.
-- `/plugins` lists the plugins and turns each one on or off.
-- `rig -p "fix the failing test"` answers one prompt and exits.
+- `/help` lists every command.
 - `/reload` rebuilds the agent with your changes and keeps the session.
+- `/update` updates rig and restarts it on the same session.
+- `rig -p "fix the failing test"` answers one prompt and exits. Add `--json`
+  to get the run as JSON lines.
 
 Its tools, commands, sessions, sign-in and terminal view are each a Bevy
 plugin, so any of them can be turned off, replaced or added to. The
