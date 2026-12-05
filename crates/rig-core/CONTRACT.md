@@ -407,7 +407,8 @@ session.
 Three steps cannot be reached without the check before them, because the step takes a value only that check
 makes: every act of a hand-over needs the close's bound to have been asked at the time of the event before
 it; the edge's shutdown needs a flush that returned in that hand-over; and a close reports success only with
-the value of the one function that says a link ended in order.
+the value of the one function that says a link ended in order. Each of the three values is alone in a private
+module with the check that makes it (`src/session/close.rs`), so code outside that module cannot make one.
 
 ## The test kit
 
