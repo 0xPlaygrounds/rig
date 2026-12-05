@@ -256,8 +256,8 @@ impl<P: Protocol, E> Tx<P, E> {
     /// [`LinkError::WrongWay`] (a lane only the peer sends on),
     /// [`LinkError::Ended`] with the cause (the session holds the lane and
     /// its sending half is finished, reset, or stopped by the peer),
-    /// [`LinkError::Full`] (the reliable limit is spent, or the send would
-    /// open a lane at the lane limit, [`Limits::lanes`]). Nothing is queued
+    /// [`LinkError::Full`] (the frame would exceed a reliable limit, or the send
+    /// would open a lane at the lane limit, [`Limits::lanes`]). Nothing is queued
     /// and no lane is opened on an error: every check comes before the
     /// lane's entry is made. One passed on with `?` ends the session; one
     /// the machine handles does not.

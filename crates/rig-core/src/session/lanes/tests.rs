@@ -446,6 +446,38 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     assert_eq!((lanes.stats.expired, lanes.expirable()), (3, 0));
 }
 
+#[test]
+fn the_message_of_a_full_send_is_true_whichever_limit_refused_it() {
+    let said =
+        |lanes: &mut super::Lanes<Huge>, lane, frame, until| match lanes.send(lane, frame, until) {
+            Err(ProviderError::Link(full @ LinkError::Full { .. })) => full.to_string(),
+            other => format!("{other:?}"),
+        };
+    let (room, over) = ("no room for a new lane", "would exceed the reliable");
+    // The lane limit alone, which is all that refuses a `send_until`: nothing is held.
+    let mut lanes = super::Lanes::<Huge>::default();
+    lanes.limits.lanes = 1;
+    let far = Some(std::time::Duration::from_secs(3600));
+    let full = said(&mut lanes, L::Both(1), 1, far);
+    assert!(
+        full.contains(room) && full.contains("holds 0 unsent"),
+        "{full}"
+    );
+    // The backlog: the figures are what is held, not what the frame would make them.
+    lanes.limits.reliable_frames = 1;
+    assert!(lanes.send(L::Main, 1, None).is_ok());
+    let full = said(&mut lanes, L::Main, 1, None);
+    let held = "holds 1 unsent reliable frames (1 bytes)";
+    assert!(full.contains(over) && full.contains(held), "{full}");
+    // One frame over the byte limit, with room for its lane and nothing held: no limit is
+    // said to be reached.
+    let mut lanes = super::Lanes::<Huge>::default();
+    let full = said(&mut lanes, L::Both(1), 0, None);
+    let held = "holds 0 unsent reliable frames (0 bytes)";
+    assert!(full.contains(over) && full.contains(held), "{full}");
+    assert!(!full.contains("at their limit"), "{full}");
+}
+
 fn opened(lane: L) -> Op<L> {
     Op::Event(lane, LaneEvent::Opened)
 }

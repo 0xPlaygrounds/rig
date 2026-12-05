@@ -113,10 +113,13 @@ lanes at once, and a number is not measured until one does. 0 is taken as 1:
 `MAIN`'s entry is always held. At the lane limit a send that would open a lane is `Err(Full)`, as for the
 reliable limit. The lane limit refuses nothing else: a `send` on a lane the session holds is refused by the
 reliable limit alone, a `send_until` by the lane limit alone, and a `send` that would open a lane by either
-or by both. `frames` and `bytes` of the error are the unsent reliable frames the session held, whichever
-limit refused. A peer's `Opened` at the lane limit is dropped like any delivery for a lane that is not open,
-and so is everything that follows for that lane; an `Opened` is not delivered twice, so the lane does not
-open later when there is room. The lane limit bounds the session's table, not the edge's streams: the edge
+or by both. A `send` is over the reliable limit when its frame would take the unsent reliable frames past
+`Limits::reliable_frames` or their bytes past `Limits::reliable_bytes`, so one frame larger than the byte
+limit is over it with nothing held. `frames` and `bytes` of the error are the unsent reliable frames the
+session held before the send, whichever limit refused: both are 0 for that one frame, and for a
+`send_until` at the lane limit with none queued. A peer's `Opened` at the lane limit is dropped like any
+delivery for a lane that is not open, and so is everything that follows for that lane; an `Opened` is not
+delivered twice, so the lane does not open later when there is room. The lane limit bounds the session's table, not the edge's streams: the edge
 is not told of the drop, the session asks for no reset or stop of that stream, and an edge bounds the
 streams it accepts with its transport's own limit (QUIC's stream credit), set no higher than the session's.
 A `reset` or a `stop` that is not handed over yet counts whether its entry has left or not, so the ends that
