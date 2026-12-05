@@ -16,7 +16,8 @@ One task:
   no answer text, and one a plugin stopped, such as at a budget, even
   after an answer, and a RIG_HOME/settings.toml that cannot be read, is
   not TOML or has a [plugins] table that does not read: the agent does
-  not start, stderr says why and no JSON line is written), 2 no task, a
+  not start, stderr says why and no JSON line is written), 2 no task
+  (1 when no model can be reached either, which is said first), a
   refused /command, an unknown --tools name, a --model the catalog
   lacks or that does not connect, a plugin's settings table that does
   not read, or piped input

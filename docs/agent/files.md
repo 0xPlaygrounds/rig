@@ -138,7 +138,8 @@ Rig cleans up after itself in these places only.
 
 - A `rig` removes its `run/<pid>/` when it exits. The next start removes
   those of a `rig` that was killed.
-- A failed run's `run/<pid>/agent.log` is kept until you delete it, unless
+- The `run/<pid>/agent.log` of a run that failed, or that a signal ended
+  before its session was saved, is kept until you delete it, unless
   the `rig` went back to another session and said why there.
 - The next start after a session's `rig` is gone removes its
   `staged-<session>`.

@@ -30,7 +30,7 @@ failures go to stderr.
 | 1 | The turn failed or ended with no answer, or a plugin such as the budget stopped its work, answer or not. |
 | 1 | No model can be reached and none was named. |
 | 1 | The agent did not start because `RIG_HOME/settings.toml` cannot be read, is not TOML or has a `[plugins]` table that does not read. stderr says why. |
-| 2 | `rig -p` got no prompt and nothing was piped in. |
+| 2 | `rig -p` got no prompt and nothing was piped in. With no model to reach either, that is said first, with 1. |
 | 2 | A slash command was refused. |
 | 2 | A plugin's settings table does not read. |
 | 2 | Piped input is over 64 MiB, fails to read or is not UTF-8. |
