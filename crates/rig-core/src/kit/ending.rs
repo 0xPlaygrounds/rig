@@ -519,8 +519,10 @@ impl Model {
         if let Some(after) = plan.tick {
             self.deadline = Some(at.saturating_add(after));
         }
-        // A deadline that left the time it ticked at has moved: set there again, it ticks again.
+        // A deadline that left the time it ticked at, or a frame was stepped past, has moved:
+        // set there again, it ticks again, and after the next input.
         self.ticked = self.ticked.filter(|at| self.deadline == Some(*at));
+        self.late = self.late.filter(|at| self.deadline == Some(*at));
         if let Some(close) = plan.close {
             self.close.get_or_insert(close);
         }

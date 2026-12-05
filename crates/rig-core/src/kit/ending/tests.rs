@@ -577,6 +577,22 @@ fn a_session_agrees_with_the_model_of_its_ending_on_generated_sequences() {
     let clock = Manual::capped(READS);
     let (real, ..) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
     assert_eq!(real.seen.iter().filter(|saw| **saw == Saw::Tick).count(), 2);
+    // A probe sets no deadline back to a time already past, so it is set here: one a frame was
+    // stepped past, that the step moved and that came back, ticks after the next frame.
+    let [moves, stays] = [tick(4), Do::default()].map(Op::Deliver);
+    let late = Op::Advance(std::time::Duration::from_secs(5));
+    let clock = Manual::capped(READS);
+    // The first turn opens the link.
+    let ops = [now, late, moves, stays, Op::Turn, Op::Turn];
+    let (mut real, mut model, _) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
+    model.deadline = Some(std::time::Duration::ZERO);
+    if let Some(session) = &mut real.session {
+        session.machine.deadline = model.deadline;
+    }
+    for saw in [Saw::Frame, Saw::Tick] {
+        assert_eq!(real.apply(Op::Turn), model.apply(Op::Turn));
+        assert_eq!((real.differs(&model), real.seen.last()), (None, Some(&saw)));
+    }
 }
 
 /// The step that leaves: a reliable frame, a close with a status, `Break`.

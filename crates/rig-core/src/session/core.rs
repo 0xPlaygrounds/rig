@@ -117,12 +117,16 @@ impl<E: Edge> Phase<E> {
     }
 }
 
-/// What the tick rule remembers: the deadline already past when the last
-/// turn stepped a frame, and the last one ticked.
+/// What the tick rule remembers of one deadline, and that deadline. It is
+/// dropped whole when the deadline seen is another.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Ticks {
-    late: Option<At>,
-    ticked: Option<At>,
+pub(crate) struct Ticks(Option<(At, Mark)>);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    /// The last turn stepped a frame with it already past.
+    Late,
+    Ticked,
 }
 
 /// The machine's deadline as one turn saw it: the one not ticked yet, and
@@ -645,14 +649,15 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     /// whose owner has left too many events untaken.
     fn input(mut self, now: At, run: Run) -> Act<'a, M, E> {
         let due = self.deadline();
-        let due = due.filter(|at| self.ticks.ticked != Some(*at));
+        let mark = self.ticks.0.map(|(_, mark)| mark);
+        let due = due.filter(|_| mark != Some(Mark::Ticked));
         let past = due.filter(|at| *at < now);
         let due = Due { due, past };
         let kind = self.phase.kind();
         if kind == Kind::Gone {
             return Act::Return(Poll::Ready(BREAK));
         }
-        if past.is_some() && past == self.ticks.late {
+        if past.is_some() && mark == Some(Mark::Late) {
             return self.given(now, run, due, Input::Tick);
         }
         // What still comes after a close was asked for is the edge's while it settles.
@@ -728,8 +733,9 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
                 false => self.top(now, Run { reads, ..run }),
             };
         }
-        self.ticks.late = due.past.filter(|_| frame);
-        self.ticks.ticked = due.due.filter(|_| tick).or(self.ticks.ticked);
+        let late = due.past.filter(|_| frame).map(|at| (at, Mark::Late));
+        let kept = late.or(self.ticks.0.filter(|(_, mark)| *mark == Mark::Ticked));
+        self.ticks.0 = (due.due.filter(|_| tick).map(|at| (at, Mark::Ticked))).or(kept);
         // A link that failed is dropped before its machine hears of it.
         if failed {
             self.abort();
@@ -753,11 +759,11 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
         flow
     }
 
-    /// The machine's deadline. One that is not where the last tick was has
-    /// moved: that tick is forgotten, so a deadline set there again ticks.
+    /// The machine's deadline. One that is not the one remembered has
+    /// moved: what was remembered goes, so a deadline set there again is new.
     fn deadline(&mut self) -> Option<At> {
         let due = self.machine.deadline().map(At::of);
-        self.ticks.ticked.take_if(|at| due != Some(*at));
+        self.ticks.0.take_if(|(at, _)| due != Some(*at));
         due
     }
 

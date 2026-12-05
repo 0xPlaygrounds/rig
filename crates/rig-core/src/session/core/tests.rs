@@ -549,6 +549,23 @@ fn an_input_in_hand_comes_before_a_due_tick_and_the_tick_follows_it() {
     assert!(is(&turn(&mut s, &mut w), &CONTINUE));
     assert!(is(&turn(&mut s, &mut w), &CONTINUE));
     assert_eq!(s.machine.seen, [Saw::Frame(1), Saw::Frame(2)]);
+    // A frame whose step moved the deadline did not leave it where it was: set back there by a
+    // command, it is a deadline no frame was stepped past, and the next input comes first.
+    let (mut s, mut w) = open(Wire::Plain(()), None, 64);
+    (s.machine.deadline, w.now) = (Some(2), 5);
+    w.inbound
+        .extend([Recv::Frame(L::Main, 1), Recv::Frame(L::Main, 2)]);
+    let to = |deadline| Do {
+        deadline: Some(Some(deadline)),
+        ..Do::default()
+    };
+    s.machine.todo.push_back(to(9));
+    assert!(is(&turn(&mut s, &mut w), &CONTINUE));
+    assert!(s.core().command(at(5), to(2)).is_ok());
+    assert!(is(&turn(&mut s, &mut w), &CONTINUE));
+    assert!(is(&turn(&mut s, &mut w), &CONTINUE));
+    let seen = [Saw::Frame(1), Saw::Command, Saw::Frame(2), Saw::Tick(5)];
+    assert_eq!((s.machine.seen.as_slice(), w.broke()), (&seen[..], None));
 }
 
 #[test]
@@ -888,7 +905,7 @@ fn apply(s: &mut Sess, w: &mut World, known: &mut Known, op: Op) -> Result<(), S
             if turn.is_pending() && w.woken == woken {
                 let due = s.machine.deadline.map(at);
                 let wake = [
-                    due.filter(|due| s.ticks.ticked != Some(*due)),
+                    due.filter(|due| s.ticks.0 != Some((*due, super::Mark::Ticked))),
                     s.tx.lanes.wake_at(s.tx.close.asked()),
                     s.tx.close.bound(s.tx.lanes.limits.stuck),
                 ];
