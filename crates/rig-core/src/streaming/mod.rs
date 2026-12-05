@@ -100,7 +100,7 @@ pub struct Streamed<Op: Operation> {
     reading: Box<dyn Reading<Op>>,
     /// Started at the first poll, when the request is sent; `None` before.
     clock: Option<Instant>,
-    /// Whether the link's first turn ran, and whether its last did.
+    /// Whether the reply's request id was recorded, and whether its last turn ran.
     opened: bool,
     ended: bool,
     span: tracing::Span,
@@ -223,7 +223,9 @@ impl<Op: Operation> Streamed<Op> {
             let clock = self.clock.get_or_insert_with(Instant::now);
             let turn = ready!(self.reading.poll_turn(cx, clock));
             let (state, items) = self.reading.reply();
-            if !std::mem::replace(&mut self.opened, true) {
+            // A turn before the link opened, a tick say, has no id to record yet.
+            if !self.opened && state.request_id.is_some() {
+                self.opened = true;
                 record_request_id(&self.span, state.request_id.as_deref());
             }
             self.ended = !matches!(turn, Ok(ControlFlow::Continue(())));

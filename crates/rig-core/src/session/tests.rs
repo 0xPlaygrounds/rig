@@ -53,7 +53,17 @@ const DONE: Flow = Poll::Ready(Some(ControlFlow::Break(())));
 
 fn turns<const N: usize>(session: &mut Session<Idle>, clock: &Manual) -> [Flow; N] {
     let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-    [(); N].map(|()| session.poll_turn(cx, clock).map(Result::ok))
+    [(); N].map(|()| {
+        let limit = session.machine.0;
+        session.poll_turn(cx, clock).map(|turn| {
+            let stalled = matches!(&turn, Err(ProviderError::Stalled(idle)) if *idle == limit);
+            assert!(
+                turn.is_ok() || stalled,
+                "only the stall fails a turn: {turn:?}"
+            );
+            turn.ok()
+        })
+    })
 }
 
 #[test]

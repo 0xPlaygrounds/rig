@@ -355,8 +355,9 @@ pub struct Opened<F, U = Infallible, L: Lane = Sole, M: LinkMode = Ordered> {
 pub struct LinkMeta {
     /// The provider's transport request id.
     pub request_id: Option<String>,
-    /// The reply's HTTP status and headers, when it came over HTTP.
+    /// The reply's HTTP status, when it came over HTTP.
     pub status: Option<http::StatusCode>,
+    /// Its HTTP headers.
     pub headers: Option<http::HeaderMap>,
     /// The concrete request path.
     pub route: Option<String>,
@@ -796,7 +797,9 @@ where
                 ended => ended,
             },
             Input::Tick => match self.idle {
-                Some(idle) if now >= self.last_frame + idle => Err(ProviderError::Stalled(idle)),
+                Some(idle) if now >= self.last_frame.saturating_add(idle) => {
+                    Err(ProviderError::Stalled(idle))
+                }
                 _ => return Ok(ControlFlow::Continue(())),
             },
             Input::Failed(error) => {
@@ -823,7 +826,7 @@ where
     }
 
     fn deadline(&self) -> Option<Duration> {
-        Some(self.last_frame + self.idle?)
+        Some(self.last_frame.saturating_add(self.idle?))
     }
 }
 
