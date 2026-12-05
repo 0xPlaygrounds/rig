@@ -205,8 +205,7 @@ fn anthropic(wire: &Messages, request: &CompletionRequest, fields: OptionFields<
     }
 }
 
-/// MiniMax's Messages endpoint: block-level cache markers, and reasoning
-/// only on the M3 models.
+/// MiniMax Messages uses model-specific thinking, prompt caching and service tiers.
 fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
     let family = minimax_family(model);
     OptionMap {
@@ -218,13 +217,14 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
             Reasoning::Effort(Effort::Minimal) => {
                 Mapping::unsupported("MiniMax has no `minimal` effort level")
             }
-            Reasoning::Effort(effort) if family == MiniMaxFamily::M31Flash => {
+            Reasoning::Effort(effort) if family.takes_effort() => {
                 Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}))
             }
             Reasoning::Effort(_) => Mapping::unsupported("this model takes no effort level"),
             Reasoning::Budget { .. } => Mapping::unsupported("unverified for minimax"),
         }),
         cache: Mapping::of(fields.cache, |cache| match cache {
+            _ if family == MiniMaxFamily::M4 => implicit_cache(cache),
             CacheRetention::None => {
                 Mapping::Omit("passive caching cannot be turned off; no marker is sent")
             }
@@ -232,6 +232,12 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
             CacheRetention::Long => Mapping::unsupported("MiniMax caches for five minutes only"),
         }),
         service_tier: Mapping::of(fields.service_tier, |tier| match tier {
+            ServiceTier::Default if family == MiniMaxFamily::M4 => {
+                Mapping::Omit("the standard tier is the only one")
+            }
+            _ if family == MiniMaxFamily::M4 => {
+                Mapping::unsupported("MiniMax-M4 does not offer a service tier")
+            }
             ServiceTier::Default => Mapping::Send(json!({"service_tier": "standard"})),
             ServiceTier::Priority => Mapping::Send(json!({"service_tier": "priority"})),
             ServiceTier::Auto | ServiceTier::Flex => {

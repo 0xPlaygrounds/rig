@@ -12,7 +12,7 @@
 //! use rig_core::providers::minimax;
 //!
 //! # fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let model = minimax::from_env()?.chat(minimax::MINIMAX_M3);
+//! let model = minimax::from_env()?.chat("MiniMax-M4");
 //! # let _ = model;
 //! # Ok(())
 //! # }
@@ -41,15 +41,23 @@ pub const MINIMAX_M2_5_HIGHSPEED: &str = "MiniMax-M2.5-highspeed";
 /// The MiniMax model families whose options differ on every wire.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Family {
+    M4,
     M31Flash,
     M3,
     Other,
+}
+
+impl Family {
+    pub(crate) fn takes_effort(self) -> bool {
+        matches!(self, Self::M4 | Self::M31Flash)
+    }
 }
 
 /// `model`'s family, matched in any case; `minimax-m3.1` wins over `minimax-m3`.
 pub(crate) fn family(model: &str) -> Family {
     let model = model.to_ascii_lowercase();
     match model.as_str() {
+        "minimax-m4" => Family::M4,
         id if id.starts_with("minimax-m3.1") => Family::M31Flash,
         id if id.starts_with("minimax-m3") => Family::M3,
         _ => Family::Other,

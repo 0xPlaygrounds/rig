@@ -37,6 +37,44 @@ fn refused(result: Result<Value, ProviderError>) -> Option<&'static str> {
 }
 
 #[test]
+fn minimax_m4_chat_efforts_and_tier() {
+    let model = chat(&crate::providers::openai::wire::MINIMAX, "MiniMax-M4");
+    for effort in [
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::XHigh,
+        Effort::Max,
+    ] {
+        let body = sent(
+            &model,
+            GenerationOptions::default()
+                .reasoning(effort)
+                .service_tier(ServiceTier::Default),
+        )
+        .expect("M4 takes this effort");
+        assert_eq!(body["reasoning_effort"], effort.as_str());
+        assert!(body.get("service_tier").is_none());
+    }
+    assert_eq!(
+        refused(sent(
+            &model,
+            GenerationOptions::default().service_tier(ServiceTier::Priority)
+        )),
+        Some("service_tier")
+    );
+    for reasoning in [Reasoning::Off, Reasoning::Effort(Effort::Minimal)] {
+        assert_eq!(
+            refused(sent(
+                &model,
+                GenerationOptions::default().reasoning(reasoning)
+            )),
+            Some("reasoning")
+        );
+    }
+}
+
+#[test]
 fn openai_model_facts_come_from_the_catalog() {
     assert_eq!(
         reasons(crate::catalog::ModelFacts::builtin(), "o3-mini"),
@@ -1037,6 +1075,37 @@ mod responses {
                 with(GenerationOptions::default().reasoning(Reasoning::Off))
             )),
             Some("reasoning")
+        );
+    }
+
+    #[test]
+    fn minimax_m4_responses_efforts_and_tier() {
+        let model = responses(&crate::providers::openai::wire::MINIMAX, "minimax-m4");
+        for effort in [
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+            Effort::XHigh,
+            Effort::Max,
+        ] {
+            let body = sent(
+                &model,
+                with(
+                    GenerationOptions::default()
+                        .reasoning(effort)
+                        .service_tier(ServiceTier::Default),
+                ),
+            )
+            .expect("M4 takes this effort");
+            assert_eq!(body["reasoning"], json!({"effort": effort.as_str()}));
+            assert!(body.get("service_tier").is_none());
+        }
+        assert_eq!(
+            refused(sent(
+                &model,
+                with(GenerationOptions::default().service_tier(ServiceTier::Priority))
+            )),
+            Some("service_tier")
         );
     }
 

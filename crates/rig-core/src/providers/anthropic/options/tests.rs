@@ -608,6 +608,47 @@ fn a_dialect_answers_options_by_its_policy_not_its_name() {
 }
 
 #[test]
+fn minimax_m4_messages_efforts_and_implicit_cache() {
+    let model = gateway(&crate::providers::anthropic::wire::MINIMAX, "MiniMax-M4");
+    for effort in [
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::XHigh,
+        Effort::Max,
+    ] {
+        let body = sent(
+            &model,
+            request(
+                GenerationOptions::default()
+                    .reasoning(effort)
+                    .cache(CacheRetention::Short)
+                    .service_tier(ServiceTier::Default),
+            )
+            .preamble("Be brief."),
+            Mode::Unary,
+        )
+        .expect("M4 takes this effort");
+        assert_eq!(body["output_config"], json!({"effort": effort.as_str()}));
+        assert!(body.get("service_tier").is_none());
+        assert!(body["system"][0].get("cache_control").is_none());
+        assert!(
+            body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+    }
+    assert_eq!(
+        refused(sent(
+            &model,
+            request(GenerationOptions::default().service_tier(ServiceTier::Priority)),
+            Mode::Unary
+        )),
+        "service_tier"
+    );
+}
+
+#[test]
 fn minimax_places_block_markers_for_a_short_cache() {
     use crate::providers::anthropic::wire::MINIMAX;
     let minimax = gateway(&MINIMAX, "MiniMax-M2.7");
