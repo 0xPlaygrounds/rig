@@ -19,8 +19,9 @@ as the cache key where the provider takes one.
 The project is the working directory, or the nearest directory above it
 that holds `.git` or a `.rig` directory, below your home directory.
 
-- Rig started anywhere inside a project reads the same `.rig/mcp.json`,
-  `AGENTS.md` files, skills and per-project data.
+- Rig started anywhere inside a project reads the same `.rig/mcp.json` and
+  per-project data. It reads `AGENTS.md` files and skills from the working
+  directory up to the project's root, so a subdirectory can add its own.
 - A project has no settings. Rig never reads a `.rig/settings.toml`.
 - Your home directory is not a project. Started there, rig reads only
   `RIG_HOME`'s MCP servers.
@@ -199,8 +200,9 @@ dropped connection is retried up to four times.
 - Without a retry delay, it waits 2, 4, 8, then 16 seconds, and 30 seconds
   for any retry after that, each shortened at random by up to a quarter.
 
-`[retry]` in `RIG_HOME/settings.toml` changes both, with no upper bound:
-`max_retries` and `max_wait_secs`.
+`[retry]` in `RIG_HOME/settings.toml` changes two of these, with no upper
+bound: `max_retries`, the number of retries, and `max_wait_secs`, the longest
+wait a provider may ask for (60 seconds by default). The 30-second cap stays.
 
 A model that calls a tool it does not have three times in a turn fails the
 turn. `[tools] max_unavailable_calls` changes that.

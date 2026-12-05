@@ -98,7 +98,8 @@ can still put your key in a file or a command without seeing it.
 - What a session saved while redaction was off stays as it was.
 - A session saved while it was on keeps its placeholders after you turn it
   off, where a tool call writes them as they are.
-- Resuming such a session with redaction off notes that no plugin saves
+- Resuming such a session with redaction off writes to `agent.log`, with no
+  notice on screen, that no plugin saves
   `rig_basics::redact::Issued`, the count of placeholders handed out. The
   count is kept for when you turn redaction on again.
 

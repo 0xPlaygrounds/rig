@@ -16,9 +16,11 @@ One task:
   no answer text, and one a plugin stopped, such as at a budget, even
   after an answer, and a RIG_HOME/settings.toml that cannot be read, is
   not TOML or has a [plugins] table that does not read: the agent does
-  not start, stderr says why and no JSON line is written), 2 no task, a
+  not start, stderr says why and no JSON line is written), 2 no task
+  (1 when no model can be reached either, which is said first), a
   refused /command, an unknown --tools name, a --model the catalog
-  lacks, a plugin's settings table that does not read, or piped input
+  lacks or that does not connect, a plugin's settings table that does
+  not read, or piped input
   refused, 130 interrupted: by a signal, the launcher's death, or nobody
   reading stdout any more (`| head -1`), which plain -p says on stderr. A
   reader that leaves while the final answer is written read what it
@@ -53,7 +55,8 @@ waits for its servers, each at most [mcp] connect_timeout_secs; with
 --json, notice lines say which connected or failed, and plain -p prints
 the failures, or every notice for a /command) and -r <session id or
 name> (go on with a session; the id is in the `ready` line). rig works
-in its current directory. RIG_HOME (default ~/.rig) holds its builds,
+in its current directory; with -r, in the session's saved directory
+while it exists. RIG_HOME (default ~/.rig) holds its builds,
 settings and sessions; RIG_HOME/settings.toml says which plugins run
 ([plugins]), and the agent is built with exactly those. The first start
 builds the agent, which takes minutes, and a start waits for another
@@ -75,8 +78,9 @@ Every line, both ways, is a JSON object with "v":3. A line of another
 version is refused with a reply saying whether rig or the driver needs
 updating. Every event has "ms", when it was written (Unix milliseconds).
 
-Requests, each with an optional "id" its reply repeats, and "agent" (an
-agent's id; the main agent without one):
+Requests, each with an optional "id" its reply repeats; send and stop
+also take "agent" (an agent's id; the main agent without one), and
+answer and state refuse it:
   {"v":3,"type":"send","text":"Fix the tests."}   a message: it starts a
         turn, or joins the running one at its next model call
   {"v":3,"type":"stop"}                           stop the turn
@@ -132,16 +136,21 @@ Events, each with "agent" when it is an agent's:
         usage is the session's total: its usage lines, and those of runs
         before when it went on with a session; usage_complete is false
         when a helper's spend in the session (earlier runs included) was
-        not all reported, so usage is a lower bound, or when no usage is
-        kept; a model call a stop cancelled counts at an estimate of
-        what it was sent and streamed once anything of its reply came,
-        else not at all: its bill the provider alone knows
+        not all reported, when a model call was stopped once sent with
+        nothing of its reply come, or when no usage is kept, so usage is
+        a lower bound; a model call a stop cancelled counts what its provider
+        reported, else an estimate of what it was sent and streamed
+        once anything of its reply came, else nothing: its bill the
+        provider alone knows
 
 With rig_basics::budget::BudgetPlugin enabled, RIG_BUDGET_USD and
 RIG_BUDGET_TOKENS hold a run's session to them as a budget does, besides
 its own budget, its earlier runs' spend included: once they are spent it
 refuses its model calls and stops its turns; a model call in flight then is
-cancelled, and what its provider bills for it is not counted. They are read
+cancelled, and counts what its provider reported, else an estimate, so
+the spend can pass the budget by about that call. Once a call stopped
+before anything of its reply came, or a helper, spent what is not known,
+the next model call is refused until /budget is set again. They are read
 as rig starts; an empty or garbled value allows nothing, so unset one to
 lift it (env -u RIG_BUDGET_USD). A helper child gets what its parent has
 left in them.
@@ -159,14 +168,15 @@ turn_end ("stopped") for each turn, and with -p the exit line (code
 than 1 MiB behind, the agent's work waits for it (requests, a stop and
 the exit go on); once a signal ends the run, the lines get half a second
 more, and those the reader did not take by then are dropped, so a reader
-that stopped reading never holds rig. A driver that keeps sending
+that stopped reading never holds a run a signal ended; a run that ends
+by itself waits for its reader. A driver that keeps sending
 requests while more than 64 MiB of replies waits unread ends the run the
 same way (code 130). The session keeps those results and turns as
 stopped: `rig -r <id>` runs nothing of them and goes on with the next
 message. A plugin may carry a turn across the exit instead, such as one
 waiting on a batch API: its turn_end and its running calls' lines are
-written the same, and `rig -r <id>` goes on with it. SIGTERM always does
-this. SIGINT and SIGHUP do unless rig started with them ignored, as a
+written the same, and `rig -r <id>` goes on with it. SIGTERM, SIGINT
+and SIGHUP do this unless rig started with them ignored, as a
 script's `&` job ignores SIGINT and `nohup` SIGHUP: rig keeps them
 ignored. Not covered: SIGKILL and a repeat signal two or more seconds
 after the first (which exits at once) write no closing lines, though the

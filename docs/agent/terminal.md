@@ -9,7 +9,7 @@ The input takes several lines.
 | Key | What it does |
 | --- | --- |
 | Enter | Sends the message |
-| Shift+Enter, Ctrl+J, or `\` before Enter | Starts a new line |
+| Shift+Enter, Alt+Enter, Ctrl+J, or `\` before Enter | Starts a new line |
 | Up, Down | Move between lines, then through earlier prompts |
 | Ctrl+P, Ctrl+N | Move the same way, even with a completion list open. Ctrl+P goes to the history from anywhere on the first line |
 | Ctrl+A/E/K/U/W, Alt+B/F/D | The usual emacs editing keys |
@@ -73,7 +73,8 @@ row shows the status line:
 - the model and the reasoning setting,
 - what the agent is doing, and for how long
   ([If rig seems stuck](context.md#if-rig-seems-stuck)),
-- the session's tokens: uncached input, output, cache reads and writes,
+- the shown agent's tokens, its helpers' included: uncached input, output
+  and cache reads (`/usage` shows cache writes and reasoning),
 - its cost: the provider's figure, else the catalog's list price, with `+`
   when some calls had no price,
 - the context in use against the model's window. After a compaction it shows
@@ -149,8 +150,11 @@ sessions.
 
 - At the limit the running turns stop and new model calls are refused,
   naming `/budget`.
-- A model call in flight then is cancelled, and what its provider bills for
-  it is not counted, so the bill can pass the limit.
+- A model call in flight then is cancelled. It counts what its provider
+  reported, else an estimate, so the bill can pass the limit by about that
+  call.
+- After a stopped call or a helper whose spend is not known, the next model
+  call is refused until you set `/budget` again.
 - `RIG_BUDGET_USD` and `RIG_BUDGET_TOKENS`, which a helper gets from its
   parent, hold a run the same way, and their refusal names them.
 - Dollars count only priced calls. A subscription model's call, such as a
@@ -224,8 +228,9 @@ instead, as one whose diff passes 256 KiB always does.
 ### Folded output
 
 The optional [`rig_fold::FoldPlugin`](../../plugins/rig-fold) folds each
-finished call to its header, its first and last lines, and a line counting
-those left out. It is off by default:
+finished call to its header, its first lines (`[fold] head`, 4), a line
+counting those left out, and its last lines (`[fold] tail`, 8). It is off by
+default:
 
 ```bash
 rig plugin enable rig_fold::FoldPlugin
