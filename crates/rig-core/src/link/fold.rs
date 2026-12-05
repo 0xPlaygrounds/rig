@@ -1,9 +1,15 @@
-//! The sending side of a folded link, with no sink: one state, [`Up`], and
-//! one function, [`Up::on`], that says what every call of the link does in
-//! it. The link asks here before it touches its sink and says here what the
-//! sink did.
+//! The two sides of a folded link, with no sink and no stream. The sending
+//! side is one state, [`Up`], and one function, [`Up::on`], that says what
+//! every call of the link does in it. The reading side is [`Down`]: whether
+//! the stream may still be polled, and how much one poll of a close may
+//! read and discard. The link asks here before it touches its sink or its
+//! stream and says here what they did.
 
-#![deny(clippy::arithmetic_side_effects, clippy::wildcard_enum_match_arm)]
+#![deny(
+    clippy::arithmetic_side_effects,
+    clippy::wildcard_enum_match_arm,
+    unused_must_use
+)]
 
 use super::End;
 
@@ -196,6 +202,74 @@ impl Up {
                 | Self::Dropped => (self, Do::Refuse(UNASKED)),
             },
             Ask::Failed => (Self::Dropped, Do::Done),
+        }
+    }
+}
+
+/// The frames one poll of a folded close reads and discards before it wakes
+/// itself and is pending.
+pub(crate) const DISCARDS: u8 = 64;
+
+/// The reading side of a folded link.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Down {
+    /// The stream may have more. `discards`: the frames the close's poll in
+    /// progress read and dropped.
+    Open { discards: u8 },
+    /// The stream gave its end, the peer's close or an error: it is not polled again.
+    Ended,
+}
+
+/// What a close's drain of the stream does next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Drain {
+    /// Poll the stream.
+    Poll,
+    /// The peer's side ended: the close settled.
+    Settled,
+    /// This poll discarded its share: wake the task and be pending.
+    Yield,
+}
+
+impl Down {
+    /// A stream nothing was read from.
+    pub(crate) const OPEN: Self = Self::Open { discards: 0 };
+
+    /// Whether a read may poll the stream. One that ended is never polled.
+    pub(crate) fn reads(self) -> Result<(), &'static str> {
+        match self {
+            Self::Open { .. } => Ok(()),
+            Self::Ended => Err("a read on a folded link after its close"),
+        }
+    }
+
+    /// A poll of a close reached its drain: it counts from nothing.
+    pub(crate) fn drain(self) -> (Self, Drain) {
+        match self {
+            Self::Open { .. } => (Self::OPEN, Drain::Poll),
+            Self::Ended => (self, Drain::Settled),
+        }
+    }
+
+    /// The drain read a frame and dropped it.
+    pub(crate) fn discarded(self) -> (Self, Drain) {
+        match self {
+            Self::Open { discards } => {
+                let discards = discards.saturating_add(1);
+                let next = match discards >= DISCARDS {
+                    true => Drain::Yield,
+                    false => Drain::Poll,
+                };
+                (Self::Open { discards }, next)
+            }
+            Self::Ended => (self, Drain::Settled),
+        }
+    }
+
+    /// The stream gave its end.
+    pub(crate) fn ended(self) -> Self {
+        match self {
+            Self::Open { .. } | Self::Ended => Self::Ended,
         }
     }
 }

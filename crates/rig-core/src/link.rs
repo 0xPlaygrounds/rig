@@ -12,6 +12,12 @@
 //! assert_eq!(Sole::MAIN.dir(), Dir::Both);
 //! ```
 
+#![deny(
+    clippy::arithmetic_side_effects,
+    clippy::wildcard_enum_match_arm,
+    unused_must_use
+)]
+
 use std::convert::Infallible;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -314,17 +320,14 @@ impl<D: 'static, U: 'static, L: Lane> Boxed<D, U, L> {
 /// onto the sink, one frame at a time, and every frame read arrives as the
 /// stream delivers it. Its only lane end is `Finish` of the main lane, which
 /// closes the sink at the next flush and goes on reading. What each call
-/// does with the sink is decided by [`fold::Up::on`]; this type does it.
+/// does with the sink is decided by [`fold::Up::on`], and whether the
+/// stream is polled by [`fold::Down`]; this type does it.
 pub(crate) struct Folded<Up, Down> {
     up: Pin<Box<Up>>,
-    /// The stream, until it ended.
-    down: Option<Pin<Box<Down>>>,
+    down: Pin<Box<Down>>,
     side: fold::Up,
+    read: fold::Down,
 }
-
-/// The frames one poll of a folded close reads and discards before it
-/// wakes itself and is pending.
-const DISCARDS: usize = 64;
 
 fn unsupported<L: Lane>(lane: L, what: &'static str) -> ProviderError {
     LinkError::unsupported_on(lane, what).into()
@@ -334,9 +337,24 @@ impl<Up, Down> Folded<Up, Down> {
     pub(crate) fn new(up: Up, down: Down) -> Self {
         Self {
             up: Box::pin(up),
-            down: Some(Box::pin(down)),
+            down: Box::pin(down),
             side: fold::Up::Open { unflushed: false },
+            read: fold::Down::OPEN,
         }
+    }
+
+    /// Poll the stream, the one place that does, and record its end: its
+    /// own, the peer's close, or an error.
+    fn next<D, L: Lane>(&mut self, cx: &mut Context<'_>) -> Poll<Result<Recv<D, L>, ProviderError>>
+    where
+        Down: futures::Stream<Item = Result<Recv<D, L>, ProviderError>>,
+    {
+        let next = ready!(self.down.as_mut().poll_next(cx)).unwrap_or(Ok(Recv::Closed(None)));
+        match &next {
+            Ok(Recv::Closed(_)) | Err(_) => self.read = self.read.ended(),
+            Ok(Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..)) => {}
+        }
+        Poll::Ready(next)
     }
 
     /// Ask the sending side what to do, and keep the state it gives.
@@ -413,24 +431,22 @@ impl<Up, Down> Folded<Up, Down> {
         // end. Frames read meanwhile are discarded; a read error is the close's.
         // A peer that never stops sending must not keep this poll: the caller's bound is
         // checked between polls.
-        for _ in 0..DISCARDS {
-            let Some(down) = &mut self.down else {
-                return Poll::Ready(Ok(()));
-            };
-            match ready!(down.as_mut().poll_next(cx)) {
-                Some(Ok(Recv::Closed(_))) | None => self.down = None,
-                Some(Err(error)) => {
-                    self.down = None;
-                    return Poll::Ready(Err(error));
+        let (read, mut drain) = self.read.drain();
+        self.read = read;
+        loop {
+            match drain {
+                fold::Drain::Settled => return Poll::Ready(Ok(())),
+                fold::Drain::Yield => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
-                Some(Ok(_)) => {}
+                fold::Drain::Poll => {}
             }
+            (self.read, drain) = match ready!(self.next::<D, L>(cx))? {
+                Recv::Closed(_) => self.read.drain(),
+                Recv::Frame(..) | Recv::Datagram(_) | Recv::Lane(..) => self.read.discarded(),
+            };
         }
-        if self.down.is_none() {
-            return Poll::Ready(Ok(()));
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 
@@ -445,16 +461,11 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<Recv<D, L>, ProviderError>> {
         let this = self.get_mut();
-        let Some(down) = &mut this.down else {
-            let what = "a read on a folded link after its close";
-            return Poll::Ready(Err(unsupported(L::MAIN, what)));
-        };
-        let next = ready!(down.as_mut().poll_next(cx)).unwrap_or(Ok(Recv::Closed(None)));
         // A stream that ended is not polled again, by a later close either.
-        if matches!(next, Ok(Recv::Closed(_)) | Err(_)) {
-            this.down = None;
+        if let Err(what) = this.read.reads() {
+            return Poll::Ready(Err(unsupported(L::MAIN, what)));
         }
-        Poll::Ready(next)
+        this.next(cx)
     }
 
     fn poll_ready(
