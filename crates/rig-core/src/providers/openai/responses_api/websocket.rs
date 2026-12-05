@@ -234,7 +234,8 @@ impl ResponsesWebSocketSessionBuilder {
 
     /// Sets how long the turn in flight may send no event before it fails
     /// as [`ProviderError::Stalled`], counted from when its create was queued
-    /// or its last event was read. A ping does not restart it.
+    /// or its last event was read. A ping does not restart it, and neither
+    /// does a trailing `response.done` of the turn before.
     #[must_use]
     pub fn event_timeout(mut self, timeout: Duration) -> Self {
         self.event_timeout = Some(timeout);
@@ -407,9 +408,13 @@ impl Flight {
 /// The state of a Responses WebSocket session: at most one turn in flight,
 /// and the response id the next turn chains from. A completed or incomplete
 /// response sets it, and a failed one, an error event or
-/// [`ResponsesAsk::Forget`] clears it. A turn in flight that reads no event
-/// for the event timeout fails the session as [`ProviderError::Stalled`]. A
-/// link that closes or fails under a turn fails the session with that end.
+/// [`ResponsesAsk::Forget`] clears it. A `response.done` that ends a turn
+/// with status `completed` or `incomplete`, or with none, sets it to its own
+/// id and clears it when it has none; with `in_progress` or `queued` it
+/// leaves it, and with any other status clears it. A turn in flight that
+/// reads no event for the event timeout fails the session as
+/// [`ProviderError::Stalled`]. A link that closes or fails under a turn
+/// fails the session with that end.
 pub struct ResponsesTurns {
     wire: Responses,
     previous_response_id: Option<String>,
@@ -809,6 +814,9 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
 
     /// Sends a completion turn and collects the final OpenAI response,
     /// normalized; its `raw` is the `Response` the turn's events rebuild.
+    /// A frame the reply's decoder refuses fails the turn, not the session:
+    /// the error is returned when the turn's terminal event arrives, and
+    /// the session then accepts a send.
     pub async fn completion(
         &mut self,
         completion_request: crate::completion::CompletionRequest,
