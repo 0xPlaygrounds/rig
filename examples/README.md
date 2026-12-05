@@ -64,7 +64,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `multi_extract` | Demonstrates fan-out structured extraction with `try_parallel!`. |
 | `multi_turn_agent` | See source. |
 | `openai_agent_completions_api_otel` | This example shows how you can use OpenAI's Completions API. |
-| `openai_responses_websocket` | Holds a two-turn conversation with OpenAI's Responses API over one WebSocket and closes it in order. |
+| `openai_responses_websocket` | Holds a two-turn conversation with OpenAI's Responses API over one WebSocket and closes it. |
 | `openai_streaming_per_call_usage` | Shows how to inspect per-completion-call usage in an agent stream. |
 | `pdf_agent` | See source. |
 | `rag_dynamic_tools` | Retrieves the tools each prompt needs from a vector index, then answers a one-tool and a multi-turn prompt. |

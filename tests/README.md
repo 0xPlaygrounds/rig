@@ -205,13 +205,14 @@ Record one like any fixture:
 cargo xtask cassette record openai/responses_websocket/two_turns_and_an_orderly_close.yaml
 ```
 
-A fixture that holds a link is accepted only after it replayed itself once
-with every `*_API_KEY` removed. The recorder refuses a message its rules do
-not keep, so a provider's new event kind costs a refused recording and a new
-line in the rules. A refused link recording keeps no payload under the
-attempt root, only which entry was refused and by which rule. A wrapper's
-name contains `cassette` and is listed in `PROVIDER_CASSETTE_SUITES`, or its
-fixture is an orphan.
+A recording that changed a fixture holding a link is accepted only after its
+test replayed once with every `*_API_KEY` removed. The recorder refuses a
+message its rules do not keep, so a provider's new event kind costs a refused
+recording and a new line in the rules. A refused link keeps none of its
+payload under the attempt root, only which entry was refused, its kind and
+the rule. A wrapper is listed in `PROVIDER_CASSETTE_SUITES`, or its fixture is
+an orphan, and its name contains `cassette`, or `cargo xtask cassette record`
+does not find the fixture's test.
 
 Fixtures older than the stored-state rule are listed in
 `crates/rig-cassette/tests/common/stored_state_grandfathered.txt`. When you

@@ -1,10 +1,10 @@
 //! Holds a two-turn conversation with OpenAI's Responses API over one
-//! WebSocket, then closes it in order.
+//! WebSocket, then closes it.
 //!
 //! The session chains the second turn to the first by the first's response
 //! id, so the second prompt can refer to the first answer. Every turn is
-//! sent with `store: false`: the chain lives on the socket, not in stored
-//! responses.
+//! sent with `store: false`, and the second continues the first on the same
+//! socket.
 //!
 //! Requires `OPENAI_API_KEY`. `OPENAI_MODEL` names another model.
 //!
@@ -40,6 +40,6 @@ async fn main() -> Result<()> {
         println!("{prompt}\n  {} ({id})", text(response.choice));
     }
     session.close().await?;
-    println!("closed in order");
+    println!("closed");
     Ok(())
 }
