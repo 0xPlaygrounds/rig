@@ -721,6 +721,31 @@ fn a_plain_reply_refuses_a_close_while_it_holds_a_lane_end_it_cannot_hand_over()
 }
 
 #[test]
+fn a_shutdown_polled_inside_the_bound_is_taken_and_none_is_polled_at_the_bound() {
+    for begun in [4, 5] {
+        let (mut s, mut w) = open(Wire::Full(()), Some(5), 64);
+        w.settles = Settles::Never;
+        assert!(matches!(close(&mut s, &mut w), Some(Poll::Pending)));
+        // The shutdown takes a second: polled at 4, it answers as the clock reads the bound.
+        (w.now, w.settles, w.takes) = (begun, Settles::Now, 1);
+        let closed = close(&mut s, &mut w);
+        let asked = (w.count(Did::Shut), s.gone());
+        match begun < 5 {
+            true => {
+                assert!(matches!(closed, Some(Poll::Ready(Ok(_)))), "{closed:?}");
+                assert_eq!((asked, w.now), ((2, Some(Gone::Settled)), 5));
+            }
+            false => {
+                let closed = closed.map(|closed| closed.map_ok(|_| ControlFlow::Break(())));
+                assert!(closed.is_some_and(|closed| timed_out(&closed)));
+                assert_eq!(asked, (1, Some(Gone::Dropped)));
+            }
+        }
+        assert_eq!(w.broke(), None);
+    }
+}
+
+#[test]
 fn the_stuck_bound_runs_from_when_the_edge_took_a_lanes_frame_not_from_its_readiness() {
     let (mut s, mut w) = open(Wire::Full(()), Some(10), 1);
     let queued = s.tx.send(L::Main, 7).and_then(|()| s.tx.send(L::Main, 7));
