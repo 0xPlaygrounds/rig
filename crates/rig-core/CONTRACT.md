@@ -158,10 +158,11 @@ reset explicitly in the edge's `Drop`.
 
 ## How a session ends: one state table
 
-One private function of `src/session.rs` (`Session::ending`) owns every rule here: the close's bound, expiry
-and the stuck bound, the hand-over, the shutdown, and the record of how the link ended. The hand-over before
-a turn reads, the hand-over after a step and every poll of `Session::close` call it, and none of them repeats
-a part of it.
+The session's private core (`src/session/core.rs`, with the close in `src/session/close.rs`) owns every rule
+here: the close's bound, expiry and the stuck bound, the hand-over, the shutdown, and the record of how the
+link ended. The hand-over before a turn reads, the hand-over after a step and every poll of `Session::close`
+are its one hand-over, and none of them repeats a part of it. "How the shell is built" below says what the
+core is.
 
 A session is **over** after a turn or a command that returned `Break` or an error, and after a step given the
 link's `Closed` or `Failed`. Every later turn is `Break`, a later command is `Break` and does not step the
@@ -187,7 +188,9 @@ A **hand-over** does these steps, in this order, and stops at the first that end
    turn or by `Session::close`, and there is one bound for the one close. Once `Limits::stuck` has passed
    since, the result is `CloseTimedOut`: nothing more is handed over, the dial is not polled and no shutdown
    is accepted, also when it would have been ready. `Some(ZERO)` is spent as the close begins. `None` is no
-   bound.
+   bound. The bound is asked again with the time of each later step: before each frame, datagram and lane
+   end, before the flush and before the shutdown. A hand-over that began inside the bound stops at the first
+   of them the clock has passed it by, as `CloseTimedOut`, and what the edge took before stays taken.
 2. **Expiry and the stuck bound.** A close drops every expirable frame and stops the stuck bound; otherwise
    frames past `until` are dropped, and a lane stuck for `Limits::stuck` is `Stuck`.
 3. **The dial**, in `Session::close` only: a link that opened is taken without stepping the machine, and a
@@ -210,10 +213,12 @@ status went to it, or its close was first polled (by a close, or by the flush af
 asked for nothing but that close: no frame, no flush, no second status. A frame the session hands over from
 then on is `Unsupported`, as after `finish(MAIN)`, and that drops the link. A flush does not wait for the
 sink's close after `finish(MAIN)`: it polls it, and a close status asked for meanwhile is refused at once.
-The folded link holds its sending side as one state value, and one function of it answers every call.
+The folded link holds its sending side as one state value, and one function of it answers every call; its
+reading side is a second value, which says whether the stream is polled again.
 
 Every way a session's ending moves, with what that call hands over, what the caller gets and what the peer
-can have seen. "Hand-over" is the five steps above, so the bound is checked before anything in it.
+can have seen. "Hand-over" is the five steps above, so the bound is checked before anything in it, and again
+before each thing it asks of the edge.
 
 | What happens | Handed over in that call | The caller gets | The link after | The peer can have seen |
 |---|---|---|---|---|
@@ -234,7 +239,7 @@ can have seen. "Hand-over" is the five steps above, so the bound is checked befo
 | A read fails | the hand-over before the read; nothing after the step | what the step given `Failed` returns, and the session is over | dropped, before the step | an abort, after what was taken before |
 | The edge fails in a hand-over: readiness, a send, a lane end, a datagram, a flush, the shutdown, a status it refuses | what went before the error | the error | dropped | what was taken, then an abort |
 | A lane is stuck, with no close begun | nothing in that hand-over | `Stuck` | dropped (never opened, if the dial was pending) | an abort |
-| The close's bound passes | nothing: the next hand-over, of a turn or of `Session::close`, ends there | `CloseTimedOut` | dropped (never opened, if the dial was pending) | what the close had sent, then an abort |
+| The close's bound passes | nothing more: a hand-over in progress stops before its next step, and the next hand-over, of a turn or of `Session::close`, ends at once | `CloseTimedOut` | dropped (never opened, if the dial was pending) | what the close had sent, then an abort |
 
 What follows from the table:
 
@@ -330,6 +335,23 @@ any one-socket design can fix.
 The same table runs a folded link: the session does not know its link is folded. A two-way lane both sides
 open under one name at once is held as one lane. Since a folded link can end only its main lane, a protocol
 for one names a fixed set of lanes and does not number them at run time.
+
+## How the shell is built
+
+Nothing in this section is public: it says where the rules above are kept. Every decision a session makes is
+in one private core, `src/session/core.rs`. It is a function of the session's state, one event and the time:
+`advance(now, what happened)` returns the one thing to do next (poll the dial, ask a lane's readiness, hand
+over a frame, flush, shut down, make or poll the timer, wake the task, or return) and does no I/O itself.
+`Session::poll_turn` and `Session::close` are a driver: a loop that reads the clock, performs the act the
+core returned on the link, the timer or the waker, and gives the answer back. The driver holds no state of
+its own and chooses nothing. The lane table (`src/session/lanes.rs`) and the two sides of a folded link
+(`src/link/fold.rs`) are pure in the same way, so each rule is tested by plain calls as well as through a
+session.
+
+Three steps cannot be reached without the check before them, because the step takes a value only that check
+makes: every act of a hand-over needs the close's bound to have been asked at the time of the event before
+it; the edge's shutdown needs a flush that returned in that hand-over; and a close reports success only with
+the value of the one function that says a link ended in order.
 
 ## The test kit
 
