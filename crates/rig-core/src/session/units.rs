@@ -99,9 +99,9 @@ pub(crate) fn tally(total: &mut u64, by: u64) {
 }
 
 /// Something the session owes its peer: a frame on its way to the edge, a
-/// close status that was asked for. It ends in one of three ways, each by
+/// close status that was asked for. It ends in one of two ways, each by
 /// value, and a test build counts one that was dropped instead.
-#[must_use = "an obligation ends as taken, refused or abandoned"]
+#[must_use = "an obligation ends as taken or abandoned"]
 #[derive(Debug)]
 pub(crate) struct Owed<T> {
     what: T,
@@ -132,11 +132,6 @@ impl<T> Owed<T> {
     /// The edge takes it.
     pub(crate) fn taken(self) -> T {
         self.end()
-    }
-
-    /// It is not served, and the owner is told so with an error.
-    pub(crate) fn refused(self) {
-        self.end();
     }
 
     /// It goes with the link, as the contract says.

@@ -16,24 +16,40 @@
 //! assert_eq!(out.take(), Some("first"));
 //! ```
 
+#![deny(
+    clippy::arithmetic_side_effects,
+    clippy::wildcard_enum_match_arm,
+    unused_must_use
+)]
+
 use std::collections::VecDeque;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::driver::{Exchange, Frames, LinkMeta, Opened, Opening, Transport};
 use crate::error::{LinkError, ProviderError};
-#[cfg(test)]
-use crate::link::Sent;
-use crate::link::{Close, Datagrams, End, Lane, LaneEvent, Link, Protocol, Recv};
+use crate::link::{Boxed, Close, Datagrams, End, LaneEvent, Protocol};
 
+mod close;
+mod core;
 mod lanes;
 mod units;
+use self::close::{Closing, Settled};
+use self::core::{Act, Core, Dialed, Edge, Open, Phase, Reader, Resume, Ticks, Timer, Wire};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
-use lanes::{Lanes, Scan, Taken};
+use lanes::Lanes;
 use units::At;
+
+// What the tests of this module name through `super::*`.
+#[cfg(test)]
+use crate::link::{Link, Sent};
+
+#[cfg(test)]
+use lanes::{Scan, Taken};
 
 /// How a step or a turn went: `Break` ends the session, as an error does.
 pub type Turn = Result<ControlFlow<()>, ProviderError>;
@@ -176,7 +192,7 @@ pub struct Tx<P: Protocol, E> {
     pub(crate) events: VecDeque<E>,
     lanes: Lanes<P>,
     datagrams: VecDeque<P::Up>,
-    close: Option<Option<Close>>,
+    close: Closing,
 }
 
 impl<P: Protocol, E> Default for Tx<P, E> {
@@ -185,7 +201,7 @@ impl<P: Protocol, E> Default for Tx<P, E> {
             events: VecDeque::new(),
             lanes: Lanes::default(),
             datagrams: VecDeque::new(),
-            close: None,
+            close: Closing::No,
         }
     }
 }
@@ -331,12 +347,12 @@ impl<P: Protocol, E> Tx<P, E> {
     /// [`LinkError::CloseTimedOut`]. And the machine is never stepped with
     /// [`Input::Closed`] for a close it began.
     pub fn close(&mut self, close: Option<Close>) {
-        self.close.get_or_insert(close);
+        self.close.ask(close);
     }
 
     /// Whether anything waits for the edge.
     fn pending(&self) -> bool {
-        self.lanes.waits() || !self.datagrams.is_empty() || self.close.is_some()
+        self.lanes.waits() || !self.datagrams.is_empty() || self.close.asked()
     }
 }
 
@@ -461,7 +477,7 @@ impl Clock for web_time::Instant {
 /// has not handed to the edge yet. It is the only place a frame is read or
 /// sent, or a timer armed.
 ///
-/// How a session ends is one table, kept by one private function, and the
+/// How a session ends is one table, kept by the session's private core, and the
 /// crate's `CONTRACT.md` has it in full. A session is over after a turn or
 /// a command that returned `Break` or an error, and after a step given the
 /// link's `Closed` or `Failed`: every later turn is `Break`, a later
@@ -485,38 +501,37 @@ impl Clock for web_time::Instant {
 /// [`LinkError::CloseTimedOut`] and nothing more is handed over or shut
 /// down); expiry and the stuck bound; frames, lane ends and a flush; then,
 /// with a close asked for, nothing left queued and that flush returned,
-/// the edge's shutdown with the status. A command hands nothing over.
+/// the edge's shutdown with the status. The close's bound is asked again
+/// with the time of each of those steps: before each frame, lane end and
+/// datagram, before the flush and before the shutdown. A command hands
+/// nothing over.
 pub struct Session<M: Machine> {
     pub(crate) machine: M,
-    link: State<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>,
     pub(crate) tx: Tx<M::Link, M::Event>,
-    /// Armed when the link is pending under a deadline, with the time it
-    /// was armed for: one that moved later costs no new timer.
-    timer: Option<(Duration, WasmBoxedFuture<'static, ()>)>,
-    /// The deadline already past when the last turn stepped a frame, and the last one ticked.
-    late: Option<Duration>,
-    ticked: Option<Duration>,
-    /// When the close began: its first hand-over, by a turn or by [`Session::close`].
-    closing: Option<Duration>,
-    /// Whether a turn or a command ended the session. A link that is open is kept until aborted.
-    over: bool,
+    phase: Phase<Real<M>>,
+    /// Made when the link is pending under a deadline: one that moved later costs no new timer.
+    timer: Timer<Real<M>>,
+    ticks: Ticks,
 }
 
-enum State<D, U, L: Lane, Mode: crate::link::LinkMode> {
-    Opening(Opening<D, U, L, Mode>),
-    Open(Frames<D, U, L>),
-    Gone(Gone),
+/// The handles of a real session: what a transport opens, and a clock's timer.
+struct Real<M>(PhantomData<fn(M)>);
+
+impl<M: Machine> Edge for Real<M> {
+    type Dial = Opening<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>;
+    type Plain = Frames<DownOf<M>, UpOf<M>, LaneOf<M>>;
+    type Full = Boxed<DownOf<M>, UpOf<M>, LaneOf<M>>;
+    type Sleep = WasmBoxedFuture<'static, ()>;
+
+    fn accepted(dial: &Self::Dial) -> bool {
+        dial.accepted
+    }
 }
 
-/// How a link that is gone ended.
-#[derive(Clone, Copy)]
-enum Gone {
-    /// Its close settled in order.
-    Settled,
-    /// It never opened: the dial failed, or the session let go of it first.
-    Unopened,
-    /// It opened, and was dropped with no close that settled.
-    Dropped,
+/// What a drive of the core came to.
+enum Done {
+    Turn(Poll<Turn>),
+    Closed(Poll<Result<Settled, ProviderError>>),
 }
 
 impl<M: Machine> Session<M> {
@@ -525,13 +540,10 @@ impl<M: Machine> Session<M> {
     pub fn new(machine: M, opening: Opening<DownOf<M>, UpOf<M>, LaneOf<M>, ModeOf<M>>) -> Self {
         Self {
             machine,
-            link: State::Opening(opening),
             tx: Tx::default(),
+            phase: Phase::Running(Wire::Opening(opening)),
             timer: None,
-            late: None,
-            ticked: None,
-            closing: None,
-            over: false,
+            ticks: Ticks::default(),
         }
     }
 
@@ -660,133 +672,73 @@ impl<M: Machine> Session<M> {
         self
     }
 
-    /// Hand the edge what it can take now, up to `budget` lane frames, then
-    /// datagrams, lane ends and one flush. Whether the flush returned: the
-    /// edge then holds nothing it took and has not pushed on.
-    fn pump(
-        &mut self,
-        cx: &mut Context<'_>,
-        clock: &impl Clock,
-        budget: &mut usize,
-    ) -> Result<bool, ProviderError> {
-        let State::Open(Frames::Link(link)) = &mut self.link else {
-            return Ok(true);
-        };
-        let tx = &mut self.tx;
-        tx.lanes.hand_frames(link.link(), cx, clock, budget)?;
-        for frame in tx.datagrams.drain(..) {
-            let size = units::Bytes::of(<M::Link as Protocol>::size(&frame));
-            tx.lanes.posted(link.datagram(frame)?, size);
+    /// The session's state, lent to its core for one decision.
+    fn core(&mut self) -> Core<'_, M, Real<M>> {
+        Core {
+            machine: &mut self.machine,
+            tx: &mut self.tx,
+            phase: &mut self.phase,
+            timer: &mut self.timer,
+            ticks: &mut self.ticks,
         }
-        while let Some((lane, how)) = tx.lanes.next_end() {
-            link.link().end(lane, how)?;
-        }
-        // Pushed without waiting: only a close waits for a flush.
-        let flushed = link.link().poll_flush(cx)?;
-        Ok(flushed.is_ready())
     }
 
-    /// One hand-over, and the one owner of how a link ends: every rule of
-    /// the ending table is here and in [`Self::drive`]. `Some` once the
-    /// link is gone, `Ok` when its close settled in order or it never
-    /// opened with nothing owed. `owner` is [`Self::close`]: it opens a
-    /// link that is still opening without stepping the machine, and is
-    /// told how a link that is already gone ended.
-    fn ending(
-        &mut self,
-        cx: &mut Context<'_>,
-        clock: &impl Clock,
-        now: Duration,
-        budget: &mut usize,
-        owner: bool,
-    ) -> Option<Result<(), ProviderError>> {
-        let Poll::Ready(ended) = self.drive(cx, clock, now, budget, owner) else {
-            return None;
-        };
-        if ended.is_ok() && !matches!(self.link, State::Gone(_)) {
-            self.link = State::Gone(Gone::Settled);
-        }
-        // An error drops the link; one that is gone keeps how it ended.
-        self.abort();
-        Some(ended)
-    }
-
-    /// The steps of [`Self::ending`], in the table's order. Ready when the link ended.
+    /// Perform what the core says until it has a result. Every act is one
+    /// call of the edge, of the clock's timer or of the waker, answered at
+    /// once; the clock is read before each decision.
     fn drive(
         &mut self,
         cx: &mut Context<'_>,
         clock: &impl Clock,
-        now: Duration,
-        budget: &mut usize,
-        owner: bool,
-    ) -> Poll<Result<(), ProviderError>> {
-        let status = self.tx.close.as_ref();
-        if let State::Gone(gone) = self.link {
-            // Nothing can take what a link that is gone was owed.
-            let owed = self.tx.lanes.reliable > 0 || status.is_some_and(Option::is_some);
-            let what = match gone {
-                Gone::Settled => return Poll::Ready(Ok(())),
-                Gone::Unopened if !owed => return Poll::Ready(Ok(())),
-                Gone::Unopened => {
-                    "a close with a reliable frame or a status on a link that never opened"
+        mut resume: Resume<M, Real<M>>,
+    ) -> Done {
+        loop {
+            let now = At::of(clock.now());
+            resume = match self.core().advance(now, resume) {
+                Act::Return(turn) => return Done::Turn(turn),
+                Act::Closed(closed) => return Done::Closed(closed),
+                Act::Dial(mut dial, then) => {
+                    let dialed = match Pin::new(&mut dial).poll(cx) {
+                        Poll::Pending => Dialed::Pending(dial),
+                        Poll::Ready(Err(error)) => Dialed::Failed(error),
+                        Poll::Ready(Ok(Opened { frames, meta, .. })) => {
+                            let open = match frames {
+                                Frames::Link(link) => Open::Full(link),
+                                plain @ (Frames::Once(_) | Frames::Stream(_)) => Open::Plain(plain),
+                            };
+                            Dialed::Opened(open, meta)
+                        }
+                    };
+                    Resume::Dialed(then, dialed)
                 }
-                Gone::Dropped => "a close of a link that was dropped without settling",
+                Act::Read(Reader::Plain(frames), then) => Resume::Read(then, frames.poll_recv(cx)),
+                Act::Read(Reader::Full(link), then) => {
+                    Resume::Read(then, link.link().poll_recv(cx))
+                }
+                Act::Ready(link, lane, then) => {
+                    Resume::Ready(then, link.link().poll_ready(cx, lane))
+                }
+                Act::Send(link, lane, frame, then) => {
+                    Resume::Sent(then, link.link().start_send(lane, frame.taken()))
+                }
+                Act::Datagram(link, frame, then) => Resume::Posted(then, link.datagram(frame)),
+                Act::End(link, lane, how, then) => Resume::Ended(then, link.link().end(lane, how)),
+                Act::Flush(link, then) => Resume::Flushed(then, link.link().poll_flush(cx)),
+                Act::Shut(link, status, then) => {
+                    Resume::Shut(then, link.link().poll_close(cx, status))
+                }
+                Act::Arm(at, then) => {
+                    let sleep: WasmBoxedFuture<'static, ()> = Box::pin(clock.wait_until(at.get()));
+                    Resume::Armed(then, sleep)
+                }
+                Act::Sleep(sleep, then) => Resume::Slept(then, sleep.as_mut().poll(cx)),
+                Act::Now(then) => Resume::Now(then),
+                Act::Wake(then) => {
+                    cx.waker().wake_by_ref();
+                    Resume::Woken(then)
+                }
             };
-            return Poll::Ready(Err(LinkError::unsupported(what).into()));
         }
-        // A close past its bound is over before anything more is handed over, opened or shut down.
-        if status.is_some() {
-            let began = *self.closing.get_or_insert(now);
-            let stuck = self.tx.lanes.limits.stuck;
-            if let Some(bound) = stuck.filter(|bound| now.saturating_sub(began) >= *bound) {
-                return Poll::Ready(Err(LinkError::CloseTimedOut(bound).into()));
-            }
-        }
-        self.tx.lanes.keep(now, status.is_some())?;
-        if owner
-            && let State::Opening(opening) = &mut self.link
-            && let Poll::Ready(opened) = Pin::new(opening).poll(cx)
-        {
-            self.link = State::Open(opened?.frames);
-        }
-        let flushed = self.pump(cx, clock, budget)?;
-        let Some(status) = &self.tx.close else {
-            return Poll::Pending;
-        };
-        match &mut self.link {
-            // The shutdown is asked for once the edge took everything and flushed it.
-            State::Open(Frames::Link(_)) if self.tx.lanes.waits() || !flushed => Poll::Pending,
-            State::Open(Frames::Link(link)) => link.link().poll_close(cx, status.as_ref()),
-            // A plain reply has nothing to shut down, and nowhere to put a status.
-            State::Open(_) if status.is_some() => Poll::Ready(Err(LinkError::unsupported(
-                "a close status on a plain reply",
-            )
-            .into())),
-            State::Open(_) => Poll::Ready(Ok(())),
-            _ => Poll::Pending,
-        }
-    }
-
-    /// Whether the session ended: nothing more is stepped or handed over by a turn.
-    fn ended(&self) -> bool {
-        self.over || matches!(self.link, State::Gone(_))
-    }
-
-    /// When the close's bound passes. A bound past what a `Duration` holds has no time.
-    fn bound(&self) -> Option<Duration> {
-        let bound = self.closing.zip(self.tx.lanes.limits.stuck);
-        bound.and_then(|(began, stuck)| began.checked_add(stuck))
-    }
-
-    /// Poll the one timer, armed for `at`: an earlier time replaces it, a
-    /// later one waits it out. Whether the timer that fired was armed for `at`.
-    fn wait(&mut self, cx: &mut Context<'_>, clock: &impl Clock, at: Duration) -> Poll<bool> {
-        self.timer.take_if(|(armed, _)| *armed > at);
-        let (_, timer) = self
-            .timer
-            .get_or_insert_with(|| (at, Box::pin(clock.wait_until(at))));
-        ready!(timer.as_mut().poll(cx));
-        Poll::Ready(self.timer.take().is_some_and(|(armed, _)| armed == at))
     }
 
     /// Run one turn: drop what expired, hand the edge the frames it can
@@ -816,112 +768,11 @@ impl<M: Machine> Session<M> {
     /// same poll, up to [`Limits::budget`] inputs read in one poll: after
     /// that many, all dropped, the turn wakes itself and is pending.
     pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Turn> {
-        // An ended session hands nothing over and checks no bound.
-        if self.ended() {
-            return Poll::Ready(Ok(ControlFlow::Break(())));
+        match self.drive(cx, clock, Resume::Turn) {
+            Done::Turn(turn) => turn,
+            // The turn in which the link ends is `Break`.
+            Done::Closed(ended) => ended.map_ok(|_settled| ControlFlow::Break(())),
         }
-        let mut budget = self.tx.lanes.limits.budget.max(1);
-        let mut reads = budget;
-        loop {
-            let now = clock.now();
-            // A full link is flushed every turn: the edge may hold a frame its lane could not take.
-            let full = matches!(self.link, State::Open(Frames::Link(_)));
-            if (full || self.tx.pending())
-                && let Some(ended) = self.ending(cx, clock, now, &mut budget, false)
-            {
-                return Poll::Ready(ended.map(|()| ControlFlow::Break(())));
-            }
-            let due = self.machine.deadline().filter(|t| self.ticked != Some(*t));
-            let past = due.filter(|at| *at < now);
-            // A close reads nothing more: what still comes is the edge's while it settles.
-            let reading =
-                self.tx.close.is_none() && self.tx.events.len() < self.tx.lanes.limits.events;
-            let polled = match &mut self.link {
-                State::Gone(_) => return Poll::Ready(Ok(ControlFlow::Break(()))),
-                _ if past.is_some() && past == self.late => Poll::Ready(Input::Tick),
-                State::Opening(opening) => Pin::new(opening).poll(cx).map(|opened| match opened {
-                    Ok(Opened { frames, meta, .. }) => {
-                        self.link = State::Open(frames);
-                        Input::Opened(meta)
-                    }
-                    Err(error) => Input::Failed(error),
-                }),
-                State::Open(frames) if reading => frames.poll_recv(cx).map(|next| match next {
-                    Ok(Recv::Frame(lane, frame)) => Input::Frame(lane, frame),
-                    Ok(Recv::Datagram(frame)) => Input::Datagram(frame),
-                    Ok(Recv::Lane(lane, event)) => Input::Lane(lane, event),
-                    Ok(Recv::Closed(close)) => Input::Closed(close),
-                    Err(error) => Input::Failed(error),
-                }),
-                State::Open(_) => Poll::Pending,
-            };
-            let input = match polled {
-                Poll::Ready(input) => input,
-                Poll::Pending => {
-                    // One timer, for the earliest of the deadline, the next expiry and the bounds.
-                    let queues = self.tx.lanes.wake_at(self.tx.close.is_some());
-                    let queues = queues.map(At::get);
-                    let wake = [due, queues, self.bound()].into_iter().flatten().min();
-                    let Some(at) = wake else {
-                        self.timer = None;
-                        return Poll::Pending;
-                    };
-                    // A timer that fired before the clock read its time is armed again.
-                    let fired = ready!(self.wait(cx, clock, at));
-                    if fired && due == Some(at) && clock.now() >= at {
-                        Input::Tick
-                    } else {
-                        continue;
-                    }
-                }
-            };
-            // The lane table says whether a frame or a lane event is the machine's to see.
-            let heard = match &input {
-                Input::Frame(lane, _) => self.tx.lanes.heard(*lane, None),
-                Input::Lane(lane, event) => self.tx.lanes.heard(*lane, Some(*event)),
-                _ => true,
-            };
-            if !heard {
-                reads -= 1;
-                if reads == 0 {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                continue;
-            }
-            self.late = past.filter(|_| matches!(input, Input::Frame(..)));
-            self.ticked = due.filter(|_| matches!(input, Input::Tick)).or(self.ticked);
-            let last = matches!(input, Input::Closed(_) | Input::Failed(_));
-            // A link that failed is dropped before its machine hears of it: neither a
-            // completed opening nor a read that failed is polled again, by a later close either.
-            if matches!(input, Input::Failed(_)) {
-                self.abort();
-            }
-            let pump = Some((cx, clock, &mut budget));
-            return Poll::Ready(self.step(clock.now(), input, last, pump));
-        }
-    }
-
-    /// Step the machine, then hand the edge what the step queued, unless the
-    /// step failed or `last` says its input was the link's end.
-    fn step<C: Clock>(
-        &mut self,
-        now: Duration,
-        input: Input<M::Command, M::Link>,
-        last: bool,
-        pump: Option<(&mut Context<'_>, &C, &mut usize)>,
-    ) -> Turn {
-        self.tx.lanes.now = At::of(now);
-        let mut flow = self.machine.step(now, input, &mut self.tx);
-        let live = flow.is_ok() && !last && self.tx.pending();
-        // The step took time: the clock is read again before its frames are handed over.
-        if let Some((cx, clock, budget)) = pump.filter(|_| live)
-            && let Some(ended) = self.ending(cx, clock, clock.now(), budget, false)
-        {
-            flow = ended.map(|()| ControlFlow::Break(()));
-        }
-        self.over = last || !matches!(flow, Ok(ControlFlow::Continue(())));
-        flow.inspect_err(|_| self.abort())
     }
 
     /// [`Self::poll_turn`] as a future. Dropping it loses nothing.
@@ -938,10 +789,7 @@ impl<M: Machine> Session<M> {
     /// abandoned with the link. A step that fails drops the link. On a
     /// session that ended the machine is not stepped, and the result is `Break`.
     pub fn command(&mut self, now: Duration, command: M::Command) -> Turn {
-        if self.ended() {
-            return Ok(ControlFlow::Break(()));
-        }
-        self.step::<web_time::Instant>(now, Input::Command(command), false, None)
+        self.core().command(At::of(now), command)
     }
 
     /// Abort: nothing more is read or sent. Dropping the session does the
@@ -949,13 +797,7 @@ impl<M: Machine> Session<M> {
     /// unsettled, and a later [`Self::close`] says so; one that is already
     /// gone stays as it ended.
     pub fn abort(&mut self) {
-        self.link = State::Gone(match &self.link {
-            // A link that was given open is one before its first turn too.
-            State::Opening(opening) if !opening.accepted => Gone::Unopened,
-            State::Opening(_) | State::Open(_) => Gone::Dropped,
-            State::Gone(gone) => *gone,
-        });
-        self.timer = None;
+        self.core().abort();
     }
 
     /// The oldest event the machine emitted that was not taken yet.
@@ -1044,22 +886,25 @@ impl<M: Machine> Session<M> {
     /// let _ = session.command(Duration::ZERO, ());
     /// ```
     pub async fn close(mut self, clock: &impl Clock) -> Result<M, ProviderError> {
-        self.tx.close.get_or_insert(None);
-        std::future::poll_fn(|cx| {
-            loop {
-                let mut budget = self.tx.lanes.limits.budget.max(1);
-                if let Some(closed) = self.ending(cx, clock, clock.now(), &mut budget, true) {
-                    return Poll::Ready(closed);
-                }
-                // A bound that has no time arms no timer: each poll still checks it.
-                let Some(at) = self.bound() else {
-                    return Poll::Pending;
-                };
-                ready!(self.wait(cx, clock, at));
+        let settled = std::future::poll_fn(|cx| match self.drive(cx, clock, Resume::Close) {
+            Done::Closed(closed) => closed,
+            // A close's poll is given a close's answer: the core returns a turn's
+            // result only to a turn. `Why` is a value, so the act's type does not say it.
+            Done::Turn(_) => {
+                self.abort();
+                Poll::Ready(Err(LinkError::unsupported(
+                    "a close that was answered as a turn",
+                )
+                .into()))
             }
         })
         .await?;
-        Ok(self.machine)
+        Ok(self.give(settled))
+    }
+
+    /// The machine of a session whose link ended in order.
+    fn give(self, _settled: Settled) -> M {
+        self.machine
     }
 
     /// Abort and give the machine back.
@@ -1068,10 +913,11 @@ impl<M: Machine> Session<M> {
     }
 }
 
+#[cfg(test)]
 impl<P: Protocol> Lanes<P> {
-    /// Hand the edge the frames it can take now, up to `budget`: the steps
-    /// of the lane table's hand-over, done on a link. The clock is read at
-    /// each admission.
+    /// The frames of a hand-over as one call on a link, for the lane
+    /// table's own test: the steps the core asks its driver for, in its
+    /// order. The clock is read at each admission.
     fn hand_frames(
         &mut self,
         mut link: Pin<&mut dyn Link<P::Down, P::Up, P::Lane>>,
@@ -1091,7 +937,7 @@ impl<P: Protocol> Lanes<P> {
             if let Taken::Frame(frame, receipt) = self.take(lane, At::of(clock.now())) {
                 link.as_mut().start_send(lane, frame.taken())?;
                 self.sent(receipt);
-                *budget -= 1;
+                *budget = budget.saturating_sub(1);
             }
             scan = Scan::START;
         }
@@ -1104,4 +950,5 @@ impl<P: Protocol> Lanes<P> {
 }
 
 #[cfg(test)]
+#[allow(clippy::arithmetic_side_effects, clippy::wildcard_enum_match_arm)]
 mod tests;
