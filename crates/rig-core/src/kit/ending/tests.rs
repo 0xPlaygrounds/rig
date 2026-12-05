@@ -567,6 +567,16 @@ fn a_session_agrees_with_the_model_of_its_ending_on_generated_sequences() {
         reached.once,
     ];
     assert!(more.iter().all(|count| *count > 0), "{reached:?}");
+    // The sequences seldom set a deadline back to the time it ticked at: it moved, and ticks again.
+    let tick = |secs| Do {
+        tick: Some(std::time::Duration::from_secs(secs)),
+        ..Do::default()
+    };
+    let [now, later, back] = [0, 1, 0].map(|secs| Op::Command(tick(secs)));
+    let ops = [now, Op::Turn, Op::Turn, later, back, Op::Turn];
+    let clock = Manual::capped(READS);
+    let (real, ..) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
+    assert_eq!(real.seen.iter().filter(|saw| **saw == Saw::Tick).count(), 2);
 }
 
 /// The step that leaves: a reliable frame, a close with a status, `Break`.
@@ -870,17 +880,6 @@ fn a_datagram_the_ending_step_queued_alone_is_handed_over() {
     let taken = real.memory.script().datagrams.len();
     assert_eq!((taken, model.sent_datagrams), (1, 1));
     assert_eq!(real.edge(), (Vec::new(), 0, None));
-    // A deadline that moved and was set back to the time it ticked at ticks again.
-    let to = |secs| {
-        let tick = Some(std::time::Duration::from_secs(secs));
-        Op::Command(Do {
-            tick,
-            ..Do::default()
-        })
-    };
-    let ops = [to(0), Op::Turn, Op::Turn, to(1), to(0), Op::Turn];
-    let (real, ..) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
-    assert_eq!(real.seen.iter().filter(|saw| **saw == Saw::Tick).count(), 2);
 }
 
 #[test]
