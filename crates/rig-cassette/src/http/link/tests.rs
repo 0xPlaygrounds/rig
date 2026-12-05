@@ -259,7 +259,7 @@ impl WebSocketClientExt for Live {
     }
 }
 
-const CANARY: &str = "sk-proj-canarycanarycanarycanarycanarycanarycanary";
+const CANARY: &str = "canary-of-no-known-key-shape-0123456789";
 
 async fn dial(links: &Links) -> Result<WebSocket> {
     let request = Request::get("ws://replay.invalid/v1/socket")
