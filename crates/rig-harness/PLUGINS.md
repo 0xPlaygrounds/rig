@@ -23,8 +23,8 @@ named here has its own docs, which hold the details this guide leaves out.
 | A question for the user | [Asking the user](#asking-the-user) |
 | A setting, or state kept with the session | [Settings and saved state](#settings-and-saved-state) |
 | A status line item, a panel, a key or a look for a tool's calls | [The terminal view](#the-terminal-view) |
-| A `rig <name>` command or another way to drive the agent | [Fronts and commands of your own](#fronts-and-commands-of-your-own) |
 | A replacement for something rig does | [Turning off or replacing what another plugin added](#turning-off-or-replacing-what-another-plugin-added) |
+| A `rig <name>` command or another way to drive the agent | [Fronts and commands of your own](#fronts-and-commands-of-your-own) |
 
 # Making one
 
@@ -308,14 +308,17 @@ agent loads none of its plugins, whatever their own choice in `enable` and
 - A name in `off` that is no crate or area refuses the start, as an unknown
   plugin does.
 
-`/plugins` shows the same tree, folded. The agent guide's [plugins page] says
-what each key does there.
+`/plugins` shows the same tree, folded. The agent guide says
+[what Enter does] on each row.
 
 # When it does not build
 
 - `rig plugin check --build` builds the agent with the plugins that are on,
-  without starting it.
-- Every build writes its whole output to `RIG_HOME/build.log`. In a running
+  without starting a session or staging the build, and checks how their
+  systems are ordered.
+- Every build of your plugins writes its whole output to
+  `RIG_HOME/build.log`; the build of `rig --safe` writes
+  `RIG_HOME/safe-build.log`, so the failed build's log stays. In a running
   agent a failed `/reload` keeps the build that runs and tells the agent why,
   so it can read the log and fix the cause.
 - When a plugin keeps rig from building or starting, `rig --safe` starts rig's
@@ -346,6 +349,7 @@ something happens; copy what you need from it.
 [`rig-basics`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics
 [`rig-inspect`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-inspect
 [plugins page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md
+[what Enter does]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md#what-enter-does
 [builds page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/builds.md
 [`ModelRequest`]: crate::prelude::ModelRequest
 [`SystemPrompt`]: rig_core::completion::SystemPrompt
