@@ -441,31 +441,31 @@ mod lanes {
         let count = |wakes: &Wakes| wakes.0.load(Ordering::Relaxed);
         let (mut session, link) = session(None);
         run(&mut session, &now);
-        // Nothing to do, a send that is blocked, a flush that does not return: the session sleeps.
+        // Nothing to do, a send blocked, a frame taken, a flush that does not return: asleep, folded too.
         let idle = asleep(&mut session, &now);
         assert_eq!(count(&idle), 0);
         link.script().blocked.push(L::B);
         assert_eq!(count(&idle), 1);
         assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
         let blocked = asleep(&mut session, &now);
-        assert_eq!(count(&blocked), 0);
-        link.script().flushes = false;
-        assert_eq!(count(&blocked), 1);
         assert!(ask(&mut session, &now, Ask::Send(L::A, 2)).is_ok());
-        let unflushed = asleep(&mut session, &now);
-        assert_eq!((count(&unflushed), link.script().sent.len()), (0, 1));
-        assert_eq!(count(&unflushed), 1);
+        let sent = asleep(&mut session, &now);
+        link.script().flushes = false;
+        assert!(ask(&mut session, &now, Ask::Send(L::A, 3)).is_ok());
+        let held = asleep(&mut session, &now);
+        assert_eq!((count(&blocked), count(&sent), count(&held)), (0, 1, 0));
 
-        // The same on a folded link, whose sink and stream are this one memory.
         let (mut session, link) = folded();
         run(&mut session, &now);
         let idle = asleep(&mut session, &now);
         link.script().blocked.push(L::A);
         assert!(session.command(now.now(), 2).is_ok());
         let blocked = asleep(&mut session, &now);
-        assert_eq!((count(&idle), count(&blocked)), (1, 0));
         link.script().blocked.clear();
-        assert_eq!(count(&blocked), 1);
+        let sent = asleep(&mut session, &now);
+        assert!(session.command(now.now(), 2).is_ok());
+        asleep(&mut session, &now);
+        assert_eq!((count(&idle), count(&blocked), count(&sent)), (1, 1, 0));
     }
 
     /// Queues one expirable frame for half a second on, then takes a second of the clock in its step.
