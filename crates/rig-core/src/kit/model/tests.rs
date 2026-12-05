@@ -157,19 +157,26 @@ fn check(header: &str, states: &[(&str, Vec<Op<L>>)], columns: &[Op<L>]) {
                 reach.iter().for_each(|op| was.apply(*op));
                 let mut now = was.clone();
                 now.apply(op);
-                // The reliable limit is `send`'s, and the lane limit is for what would make the entry.
-                let opens = matches!(op, Op::Send(_) | Op::SendUntil(_)) || op == OPENED;
-                let tight =
-                    (reliable && matches!(op, Op::Send(_))) || (lanes && opens && reach.is_empty());
+                // The cell says when a limit refuses, in two fixed phrases joined by "or" or by
+                // "and": it is read, and what follows it is held to exactly when it is true.
+                let met = |phrase: &str| match phrase {
+                    "at the lane limit (`Limits::lanes`)" => lanes,
+                    "`send` over the reliable limit" => reliable && matches!(op, Op::Send(_)),
+                    _ => panic!("{header}: the row {name}: {phrase:?} is no limit"),
+                };
+                let tight = limit.is_some_and(|limit| {
+                    let when = limit.split_once(": ").map_or(limit, |(when, _)| when);
+                    let when = when.trim_start_matches("dropped ");
+                    match when.split_once(", and ") {
+                        Some((one, other)) => met(one) && met(other),
+                        None => when.split(", or ").any(met),
+                    }
+                });
                 let text = limit.filter(|_| tight).unwrap_or(room);
                 let wrong = wrong(text, op, &was, &now, sends);
                 let what =
                     format!("{header}: the row {name}, {op:?}, at the limits: {reliable} {lanes}");
                 assert!(wrong.is_none(), "{what}: {text:?} {wrong:?}");
-                // What refuses a lane that is not open is the lane limit.
-                let named = !(lanes && reach.is_empty())
-                    || limit.is_none_or(|limit| limit.contains("`Limits::lanes`"));
-                assert!(named, "{what}: {text:?} names no lane limit");
             }
         }
     }
@@ -224,7 +231,7 @@ fn the_lane_tables_of_the_contract_say_what_the_model_does_in_every_cell() {
     let finished = Op::Event(X, LaneEvent::Finished);
     let columns = [Op::Frame(X), OPENED, finished, Op::Stop(X)];
     check("| State | The edge delivers a frame", &states, &columns);
-    // A lane end that waits for the edge holds a place among the lanes until the hand-over.
+    // A lane end that waits for the edge counts against the lane limit until the hand-over.
     let limits = Limits {
         lanes: 3,
         ..Limits::default()

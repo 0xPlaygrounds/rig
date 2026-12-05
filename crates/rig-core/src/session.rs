@@ -102,17 +102,18 @@ pub struct Limits {
     pub expirable_bytes: usize,
     /// Datagrams queued between a step and the next hand-over. Over it, the oldest is dropped.
     pub datagrams: usize,
-    /// Lanes the session holds at once, the main lane among them, as
-    /// [`LinkStats::lanes`] counts them: a lane with nothing queued is one.
+    /// The lane limit. The session is at it while the lanes it holds, the
+    /// main lane among them, and the lane ends not handed to the edge yet
+    /// are together this many or more. Lanes are counted as
+    /// [`LinkStats::lanes`] counts them: one with nothing queued is one.
     /// At it, a `send` or `send_until` that would open a lane fails with
     /// [`LinkError::Full`], and a peer's `Opened` is dropped: the machine is
-    /// stepped with nothing of that lane. A reset or a stop not handed to
-    /// the edge yet holds a place as a lane does, until the next hand-over,
-    /// so a lane opened and ended in one step frees its place after it.
-    /// 0 is taken as 1: the main lane is always held.
-    /// The edge is not told of a dropped `Opened`, and no reset
-    /// or stop is sent for it: the cap bounds what the session holds, and an
-    /// edge bounds the streams it accepts by its transport's own limit.
+    /// stepped with nothing of that lane. A reset or a stop counts until the
+    /// next hand-over, so a lane opened and ended in one step counts until
+    /// after it. 0 is taken as 1: the main lane is always held.
+    /// The edge is not told of a dropped `Opened`, and no reset or stop is
+    /// sent for it: the limit bounds what the session holds, and an edge
+    /// bounds the streams it accepts by its transport's own limit.
     pub lanes: usize,
     /// Events not taken at which the session stops reading its link. The
     /// owner takes events between turns: a turn that waits at this cap is
@@ -190,8 +191,10 @@ pub struct LinkStats {
     /// turn or command. It is not read from a clock when asked for, and it
     /// is not the no-progress time [`Limits::stuck`] bounds.
     pub oldest_wait: Option<Duration>,
-    /// Lanes the session holds state for, the main lane among them: at
-    /// most [`Limits::lanes`]. Returns to its floor when lanes end.
+    /// Lanes the session holds state for, the main lane among them: 1 or
+    /// more, and no more than [`Limits::lanes`] with 0 taken as 1. Lane ends
+    /// not handed over yet count against that limit and are not counted
+    /// here. Returns to 1 when lanes end.
     pub lanes: usize,
 }
 
@@ -254,7 +257,7 @@ impl<P: Protocol, E> Tx<P, E> {
     /// [`LinkError::Ended`] with the cause (the session holds the lane and
     /// its sending half is finished, reset, or stopped by the peer),
     /// [`LinkError::Full`] (the reliable limit is spent, or the send would
-    /// open a lane past [`Limits::lanes`]). Nothing is queued
+    /// open a lane at the lane limit, [`Limits::lanes`]). Nothing is queued
     /// and no lane is opened on an error: every check comes before the
     /// lane's entry is made. One passed on with `?` ends the session; one
     /// the machine handles does not.
@@ -272,8 +275,8 @@ impl<P: Protocol, E> Tx<P, E> {
     /// frame the edge took is never recalled. An expirable frame larger
     /// than [`Limits::expirable_bytes`] is dropped and counted at once: the
     /// call is still `Ok` and has still opened the lane. The one limit that
-    /// refuses the call is [`Limits::lanes`], for a frame that would open a
-    /// lane. A frame the peer cannot do without is sent with `send`.
+    /// refuses the call is the lane limit, [`Limits::lanes`], for a frame
+    /// that would open a lane. A frame the peer cannot do without is sent with `send`.
     pub fn send_until(
         &mut self,
         lane: P::Lane,

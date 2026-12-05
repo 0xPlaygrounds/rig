@@ -58,10 +58,10 @@ machine, every frame and lane event the edge delivers and every hand-over goes t
 decides what a lane may do. A lane with no entry is **not open**. `MAIN` always has an entry, open from the dial.
 
 - **An entry is made** by this side's first `send` or `send_until` on the lane that returns `Ok`, or by the
-  peer's `Opened` for it, and by nothing else. Neither makes one while the entries the session holds,
-  `MAIN`'s among them, and the lane ends it has not handed over yet are `Limits::lanes` together: the call
-  is `Err(Full)` and the `Opened` is dropped. Whoever makes it, it starts with every half the lane's
-  direction has, open.
+  peer's `Opened` for it, and by nothing else. Neither makes one at the lane limit: while the entries the
+  session holds, `MAIN`'s among them, and the lane ends it has not handed over yet are together
+  `Limits::lanes` or more (0 is taken as 1). There the call is `Err(Full)` and the `Opened` is dropped.
+  Whoever makes it, it starts with every half the lane's direction has, open.
 - **An entry leaves** at the moment neither half is live: SEND is live while `Open`, `Finishing` or `Stopped`,
   RECEIVE while open. `MAIN`'s entry never leaves.
 - **An id is never reused.** That rule is the machine's, and the peer's. The session keeps no record of an entry
@@ -79,7 +79,7 @@ start of the next poll after a `command`.
 
 | State | `send`, `send_until` | `finish` | `reset(c)` | The edge delivers `Stopped(c)` | Hand-over |
 |---|---|---|---|---|---|
-| not open (no entry) | at `Limits::lanes` entries and ends not handed over, or `send` over the reliable limit: `Err(Full)`, and no entry is made. Otherwise makes the entry, → `Open`, queues the frame | `Err(NotOpen)` | `Err(NotOpen)` | dropped: the machine is not stepped | nothing |
+| not open (no entry) | at the lane limit (`Limits::lanes`), or `send` over the reliable limit: `Err(Full)`, and no entry is made. Otherwise makes the entry, → `Open`, queues the frame | `Err(NotOpen)` | `Err(NotOpen)` | dropped: the machine is not stepped | nothing |
 | `Open` | `send` over the reliable limit: `Err(Full)`. Otherwise queues the frame | → `Finishing` | drops the queue (`cleared`), hands `End::Reset(c)`, → `Over(Reset)` | drops the queue (`cleared`), → `Stopped`; the machine sees `Lane(l, Stopped(c))` | frames, in order, as the edge takes them |
 | `Finishing` | `Err(Ended { by: Finished })` | `Ok`, nothing changes | as `Open` | as `Open`; the finish not handed over yet is dropped with the queue | frames; when the queue is empty hands `End::Finish`, → `Over(Finished)` |
 | `Stopped` | `Err(Ended { by: PeerStopped })` | lets go: → `Over(PeerStopped)`, hands nothing | the same | dropped | nothing |
@@ -89,7 +89,7 @@ RECEIVE half (`Both` and `Down` lanes).
 
 | State | The edge delivers a frame | `Opened` | `Finished` or `Reset(c)` | `stop(c)` |
 |---|---|---|---|---|
-| not open (no entry) | dropped | dropped at `Limits::lanes` entries. Otherwise makes the entry; the machine sees `Lane(l, Opened)` | dropped | `Err(NotOpen)` |
+| not open (no entry) | dropped | dropped at the lane limit (`Limits::lanes`). Otherwise makes the entry; the machine sees `Lane(l, Opened)` | dropped | `Err(NotOpen)` |
 | open | the machine sees `Frame(l, _)` | dropped: the lane is held | the machine sees it; → over | hands `End::Stop(c)`, → over; from this call nothing of the half is stepped |
 | over (the entry is still held for SEND, or is `MAIN`'s) | dropped | dropped | dropped | `Err(NotOpen)` |
 
@@ -105,22 +105,24 @@ cases the call is `Ok` and has opened the lane, also when nothing was queued. "D
 state changes. `clear` drops what is queued and expirable and returns the count, 0 in every state but `Open`
 and `Finishing`.
 
-`Limits::lanes` bounds the entries the session holds, counted as `LinkStats::lanes` counts them, so an entry
-with nothing queued is one and `MAIN` is one. It is 64 unless the owner says otherwise: no protocol of the
-design holds more than a few lanes at once, and a number is not measured until one does. 0 is taken as 1:
-`MAIN`'s entry is always held. At the cap a send that would open a lane is `Err(Full)`, as for the reliable
-limit. The lane limit refuses nothing else: a `send` on a lane the session holds is refused by the reliable
-limit alone, a `send_until` by the lane limit alone, and a `send` that would open a lane by either, where
-`frames` and `bytes` of the error with room under the reliable limit say it was the lane limit. A peer's
-`Opened` at the cap is dropped like any delivery for a lane
-that is not open, and so is everything that follows for that lane; an `Opened` is not delivered twice, so the
-lane does not open later when there is room. The cap bounds the session's table, not the edge's streams: the
-edge is not told of the drop, the session asks for no reset or stop of that stream, and an edge bounds the
+`Limits::lanes` is the lane limit. The session is at it while its entries and the lane ends it has not handed
+over yet are together that many or more, and makes no entry then. Entries are counted as `LinkStats::lanes`
+counts them, so an entry with nothing queued is one and `MAIN` is one; `LinkStats::lanes` does not count the
+ends that wait. It is 64 unless the owner says otherwise: no protocol of the design holds more than a few
+lanes at once, and a number is not measured until one does. 0 is taken as 1:
+`MAIN`'s entry is always held. At the lane limit a send that would open a lane is `Err(Full)`, as for the
+reliable limit. The lane limit refuses nothing else: a `send` on a lane the session holds is refused by the
+reliable limit alone, a `send_until` by the lane limit alone, and a `send` that would open a lane by either
+or by both. `frames` and `bytes` of the error are the unsent reliable frames the session held, whichever
+limit refused. A peer's `Opened` at the lane limit is dropped like any delivery for a lane that is not open,
+and so is everything that follows for that lane; an `Opened` is not delivered twice, so the lane does not
+open later when there is room. The lane limit bounds the session's table, not the edge's streams: the edge
+is not told of the drop, the session asks for no reset or stop of that stream, and an edge bounds the
 streams it accepts with its transport's own limit (QUIC's stream credit), set no higher than the session's.
-A `reset` or a `stop` that is not handed over yet holds a place as an entry does, whether its entry has left
-or not, so the ends that wait for the edge are bounded as the entries are: a lane that is opened and ended
-between two hand-overs keeps its place until the second. Room comes back when an entry has left and the
-edge has its ends. A peer's `Opened` is read after a hand-over, so only a send meets an end that waits.
+A `reset` or a `stop` that is not handed over yet counts whether its entry has left or not, so the ends that
+wait for the edge are bounded as the entries are: a lane that is opened and ended between two hand-overs
+still counts until the second. Room comes back when an entry leaves and when the edge is handed the ends
+that wait. A peer's `Opened` is read after a hand-over, so only a send meets an end that waits.
 
 What the tables answer, case by case:
 

@@ -342,13 +342,13 @@ pub enum ProviderError {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkError {
-    /// A send was refused by a limit of the session: its reliable limit is
-    /// spent, or the send would open a lane with
-    /// [`Limits::lanes`](crate::session::Limits::lanes) held. `frames` and
-    /// `bytes` are the unsent reliable frames the session held, under either
-    /// limit. The lane limit refuses only a send that would open a lane, and
-    /// it alone refuses a `send_until`; a `send` it refused is one the
-    /// reliable limit had room for, by `frames` and `bytes`.
+    /// A send was refused by a limit of the session. A send that would open
+    /// a lane met the lane limit: the lanes held and the lane ends not
+    /// handed over yet were together
+    /// [`Limits::lanes`](crate::session::Limits::lanes) or more. Or a `send`
+    /// met the reliable limit. Both may hold, and only the lane limit
+    /// refuses a `send_until`. `frames` and `bytes` are the unsent reliable
+    /// frames the session held, whichever limit refused.
     #[non_exhaustive]
     Full {
         lane: String,
@@ -419,7 +419,7 @@ impl fmt::Display for LinkError {
                 bytes,
             } => write!(
                 f,
-                "a send on the lane {lane} was refused by a limit of the session: it holds as many lanes as it may, or too many unsent reliable frames ({frames}, {bytes} bytes)"
+                "a send on the lane {lane} was refused by a limit of the session: the lanes it holds and the lane ends not handed over yet leave no room for a new lane, or its unsent reliable frames ({frames}, {bytes} bytes) are at their limit"
             ),
             Self::Ended { lane, by } => {
                 let by = match by {
