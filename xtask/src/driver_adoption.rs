@@ -455,7 +455,7 @@ const SINGLE_FILE_STREAMING_MODULES: &[&str] =
     &["providers/copilot/mod.rs", "providers/chatgpt/mod.rs"];
 
 /// Identifiers a file cannot mention without taking part in wire handling.
-const WIRE_MACHINERY_MARKERS: &[&str] = &["WireEvent", "WireFrame", "triage("];
+const WIRE_MACHINERY_MARKERS: &[&str] = &["WireEvent", "WireFrame"];
 
 /// Whether the serde wall scans `path`: its basename says streaming or
 /// websocket, it is in [`SINGLE_FILE_STREAMING_MODULES`], or its shipped
@@ -724,7 +724,7 @@ fn body_debug_captures(body: &str) -> bool {
 
 /// Shipped streaming code never Debug-prints a wire payload into a WARN log.
 /// Unmodeled frames can carry model output, and the one redaction policy
-/// (kind and byte size only) lives in `driver::warn_unmodeled`. The scan
+/// (kind and byte size only) is the reply's `Note::Unmodeled`. The scan
 /// matters for payload types rig does not own (SDK frames, protos), whose
 /// derived `Debug` prints wire content.
 fn streaming_modules_never_debug_print_wire_payloads_in_warn_logs(
@@ -794,8 +794,8 @@ fn streaming_modules_never_debug_print_wire_payloads_in_warn_logs(
     }
     if !violations.is_empty() {
         return Err(format!(
-            "a WARN log Debug-captures a wire payload — route it through \
-             `driver::warn_unmodeled` (kind + byte size only):\n{}",
+            "a WARN log Debug-captures a wire payload — queue a \
+             `Note::Unmodeled` instead (kind + byte size only):\n{}",
             violations.join("\n")
         ));
     }

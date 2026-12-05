@@ -1,24 +1,68 @@
-//! The OpenAI Responses websocket session, driven over a scripted in-memory
-//! connection.
+//! The OpenAI Responses websocket session, driven over the kit's memory link
+//! on a clock the test moves.
 //!
 //! These are protocol tests: turn lifecycle, `previous_response_id` chaining,
 //! the late `response.done` filter, accumulator replay, and what a session does
 //! after a fatal event. None of that involves a socket, so none of it is tested
-//! through one — the session takes a
-//! [`WebSocketConnection`](rig_core::ws_client::WebSocketConnection) and the
-//! script supplies the frames. The real backend is exercised end-to-end in
+//! through one. The socket's own rules are the adapter's tests in
+//! `rig_core::link::socket`, and the real backend is exercised end-to-end in
 //! `rig-tungstenite`'s own suite.
 
 #![allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
-#[path = "../common/websocket_script.rs"]
-mod websocket_script;
-
 use rig_core::completion::CompletionRequest;
 use rig_core::completion::{AssistantContent, FinishReason};
+use rig_core::kit::{Manual, Memory};
+use rig_core::link::{Recv, Sole};
+use rig_core::providers::openai::OpenAIConfig;
+use rig_core::providers::openai::responses_api::websocket::{
+    ResponsesSocket, ResponsesWebSocketSession,
+};
+use rig_core::session::Clock as _;
+use rig_core::test_utils::RecordingHttpClient;
 use serde_json::json;
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-use websocket_script::{Script, session, session_with_timeout, test_client};
+
+type Link = Memory<ResponsesSocket>;
+type TestSession = ResponsesWebSocketSession<Manual>;
+
+/// A session over a memory link with an explicit event timeout, with the
+/// link and the clock the test moves.
+fn session_with_timeout(event_timeout: Option<Duration>) -> (TestSession, Link, Manual) {
+    let (link, clock) = (Link::default(), Manual::default());
+    // The HTTP transport is never used: a session borrows the wire only.
+    let model = OpenAIConfig::new("test-key")
+        .connect(RecordingHttpClient::new("{}"))
+        .responses("gpt-4o");
+    let (wire, opened) = (model.wire.clone(), link.folded());
+    let session = TestSession::from_opened(wire, opened, event_timeout, clock.clone());
+    (session, link, clock)
+}
+
+/// A session over a memory link, with no event timeout.
+fn session() -> (TestSession, Link) {
+    let (session, link, _) = session_with_timeout(None);
+    (session, link)
+}
+
+/// Queue the server's events for the turn the test sends next.
+fn serve(link: &Link, turn: impl IntoIterator<Item = String>) {
+    let frames = turn.into_iter().map(|event| Recv::Frame(Sole, event));
+    link.script().inbound.extend(frames);
+}
+
+/// Every text payload the session has handed to the link, in order.
+fn sent(link: &Link) -> Vec<String> {
+    let sent = link.script().sent.clone();
+    sent.into_iter().map(|(Sole, frame)| frame).collect()
+}
+
+/// One poll of `future`: a wait on a clock that has not moved is pending.
+fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
 
 /// The terminal body every turn ends on unless a test needs another shape.
 /// The provider's own terminal response object, read back off `raw`: the
@@ -78,9 +122,7 @@ async fn websocket_serializes_input_and_output_cap_last() -> anyhow::Result<()> 
 
     for generate in [None, Some(false)] {
         for cap in [None, Some(73)] {
-            let script = Script::turn([]);
-            let client = test_client();
-            let mut session = session(&client, &script);
+            let (mut session, link) = session();
             let mut request = CompletionRequest::new("turn")
                 .options(GenerationOptions::default().on_unsupported(OnUnsupported::Ignore));
             let mut raw = serde_json::Map::from_iter([
@@ -97,7 +139,7 @@ async fn websocket_serializes_input_and_output_cap_last() -> anyhow::Result<()> 
             session
                 .send_with_options(request, ResponsesWebSocketCreateOptions { generate })
                 .await?;
-            let sent = script.sent();
+            let sent = sent(&link);
             let text = sent.first().context("response.create frame")?;
             let (stable, tail) = text.split_once("\"input\":").context("input field")?;
             anyhow::ensure!(stable.contains("\"type\":\"response.create\""), "{text}");
@@ -134,15 +176,13 @@ async fn explicit_warmup_handles_empty_and_conflicting_raw_parameters() -> anyho
     use rig_core::providers::openai::responses_api::websocket::ResponsesWebSocketCreateOptions;
 
     for raw in [None, Some(json!(null)), Some(json!({"generate": true}))] {
-        let script = Script::turn([]);
-        let client = test_client();
-        let mut session = session(&client, &script);
+        let (mut session, link) = session();
         let mut request = CompletionRequest::new("warmup");
         request.additional_params = raw;
         session
             .send_with_options(request, ResponsesWebSocketCreateOptions::warmup())
             .await?;
-        let sent = script.sent();
+        let sent = sent(&link);
         let text = sent.first().context("warmup frame")?;
         let parsed: serde_json::Value = serde_json::from_str(text)?;
         anyhow::ensure!(parsed.get("generate") == Some(&json!(false)), "{text}");
@@ -155,24 +195,29 @@ async fn explicit_warmup_handles_empty_and_conflicting_raw_parameters() -> anyho
 async fn event_timeout_rejects_reuse_and_allows_close() {
     // A turn that is accepted and then goes quiet: only the event timeout ends
     // the wait.
-    let script = Script::turn([]).stalling();
-
-    let client = test_client();
-    let mut session = session_with_timeout(&client, &script, Some(Duration::from_millis(20)));
+    let timeout = Duration::from_millis(20);
+    let (mut session, link, clock) = session_with_timeout(Some(timeout));
 
     session
         .send(CompletionRequest::new("hello"))
         .await
         .expect("request should send");
+    assert_eq!(sent(&link).len(), 1, "the create left with the send");
 
-    let error = session
-        .next_event()
-        .await
-        .expect_err("next_event should time out");
-    assert!(
-        matches!(error, rig_core::error::ProviderError::Stalled(_)) && error.is_retryable(),
-        "expected a retryable stall, got {error}"
-    );
+    {
+        let mut next = std::pin::pin!(session.next_event());
+        clock.set(timeout - Duration::from_micros(1));
+        assert!(poll(next.as_mut()).is_pending(), "inside the timeout");
+        clock.set(timeout);
+        let Poll::Ready(Err(error)) = poll(next.as_mut()) else {
+            panic!("next_event should time out")
+        };
+        assert!(
+            matches!(error, rig_core::error::ProviderError::Stalled(after) if after == timeout)
+                && error.is_retryable(),
+            "expected a retryable stall, got {error}"
+        );
+    }
 
     let closed = session
         .send(CompletionRequest::new("retry"))
@@ -183,35 +228,13 @@ async fn event_timeout_rejects_reuse_and_allows_close() {
         "expected closed-session error, got {closed}"
     );
 
+    // The failed session dropped its link: there is no handshake left to make.
     session
         .close()
         .await
         .expect("explicit close after timeout should succeed");
-    assert!(script.closed(), "the close handshake should reach the peer");
-}
-
-#[tokio::test]
-async fn pings_do_not_hold_off_the_event_timeout() {
-    // A turn that is accepted and then only pinged: the event timeout still
-    // ends the wait, counted from when the turn was sent, not the last ping.
-    let timeout = Duration::from_millis(100);
-    let script = Script::turn([]).pinging(timeout / 5);
-
-    let client = test_client();
-    let mut session = session_with_timeout(&client, &script, Some(timeout));
-    session
-        .send(CompletionRequest::new("hello"))
-        .await
-        .expect("request should send");
-
-    let error = tokio::time::timeout(timeout * 10, session.next_event())
-        .await
-        .expect("pings must not hold the wait open")
-        .expect_err("next_event should time out");
-    assert!(
-        matches!(error, rig_core::error::ProviderError::Stalled(after) if after == timeout),
-        "expected a stall, got {error}"
-    );
+    assert_eq!(link.links(), 0, "the link is dropped");
+    assert!(link.script().closed.is_none(), "an abort is no close");
 }
 
 #[tokio::test]
@@ -236,15 +259,25 @@ async fn events_within_the_event_timeout_never_stall_a_turn() {
         response_with("resp_1", "completed"),
         5,
     ));
-    let script = Script::turn(turn).paced(timeout / 2);
 
-    let client = test_client();
-    let mut session = session_with_timeout(&client, &script, Some(timeout));
-    let response = session
-        .completion(CompletionRequest::new("hello"))
-        .await
-        .expect("a turn whose events keep coming completes");
+    let (mut session, link, clock) = session_with_timeout(Some(timeout));
+    let mut completion = std::pin::pin!(session.completion(CompletionRequest::new("hello")));
+    let mut response = Poll::Pending;
+    for event in turn {
+        assert!(
+            poll(completion.as_mut()).is_pending(),
+            "the turn is not over"
+        );
+        clock.advance(timeout / 2);
+        serve(&link, [event]);
+        response = poll(completion.as_mut());
+    }
+    let Poll::Ready(response) = response else {
+        panic!("a turn whose events keep coming completes")
+    };
+    let response = response.expect("a turn whose events keep coming completes");
     assert_eq!(raw_response(response)["id"], "resp_1");
+    assert_eq!(clock.now(), timeout / 2 * 5, "longer than the timeout");
 }
 
 /// One completed turn: the terminal `response.completed`, then the trailing
@@ -263,14 +296,15 @@ fn completed_turn_with_late_done(response_id: &str, sequence: u64) -> Vec<String
 
 #[tokio::test]
 async fn late_response_done_is_ignored_on_next_turn() {
-    let script = Script::turns([
+    let mut turns = [
         completed_turn_with_late_done("resp_1", 1),
         completed_turn_with_late_done("resp_2", 3),
-    ]);
+    ]
+    .into_iter();
 
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, link) = session();
 
+    serve(&link, turns.next().expect("a scripted turn"));
     let first = raw_response(
         session
             .completion(CompletionRequest::new("first"))
@@ -280,6 +314,7 @@ async fn late_response_done_is_ignored_on_next_turn() {
     assert_eq!(first["id"], "resp_1");
     assert_eq!(session.previous_response_id(), Some("resp_1"));
 
+    serve(&link, turns.next().expect("a scripted turn"));
     let second = raw_response(
         session
             .completion(CompletionRequest::new("second"))
@@ -292,14 +327,15 @@ async fn late_response_done_is_ignored_on_next_turn() {
 
 #[tokio::test]
 async fn clearing_previous_response_id_does_not_disable_late_done_filter() {
-    let script = Script::turns([
+    let mut turns = [
         completed_turn_with_late_done("resp_1", 1),
         completed_turn_with_late_done("resp_2", 1),
-    ]);
+    ]
+    .into_iter();
 
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, link) = session();
 
+    serve(&link, turns.next().expect("a scripted turn"));
     let first = raw_response(
         session
             .completion(CompletionRequest::new("first"))
@@ -311,6 +347,7 @@ async fn clearing_previous_response_id_does_not_disable_late_done_filter() {
     session.clear_previous_response_id();
     assert_eq!(session.previous_response_id(), None);
 
+    serve(&link, turns.next().expect("a scripted turn"));
     let second = raw_response(
         session
             .completion(CompletionRequest::new("second"))
@@ -323,7 +360,7 @@ async fn clearing_previous_response_id_does_not_disable_late_done_filter() {
 #[tokio::test]
 async fn failed_turn_keeps_late_done_out_of_next_request() {
     let failed = response_with("resp_failed", "failed");
-    let script = Script::turns([
+    let mut turns = [
         vec![
             response_event("response.failed", failed, 1),
             json!({
@@ -333,11 +370,12 @@ async fn failed_turn_keeps_late_done_out_of_next_request() {
             .to_string(),
         ],
         completed_turn_with_late_done("resp_2", 2),
-    ]);
+    ]
+    .into_iter();
 
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, link) = session();
 
+    serve(&link, turns.next().expect("a scripted turn"));
     let error = session
         .completion(CompletionRequest::new("first"))
         .await
@@ -345,6 +383,7 @@ async fn failed_turn_keeps_late_done_out_of_next_request() {
     assert!(error.to_string().contains("failed response"));
     assert_eq!(session.previous_response_id(), None);
 
+    serve(&link, turns.next().expect("a scripted turn"));
     let second = raw_response(
         session
             .completion(CompletionRequest::new("second"))
@@ -357,7 +396,7 @@ async fn failed_turn_keeps_late_done_out_of_next_request() {
 #[tokio::test]
 async fn done_first_failed_turn_does_not_chain_next_request() {
     let failed = response_with("resp_failed", "failed");
-    let script = Script::turns([
+    let mut turns = [
         vec![
             json!({
                 "type": "response.done",
@@ -372,11 +411,12 @@ async fn done_first_failed_turn_does_not_chain_next_request() {
             })
             .to_string(),
         ],
-    ]);
+    ]
+    .into_iter();
 
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, link) = session();
 
+    serve(&link, turns.next().expect("a scripted turn"));
     let error = session
         .completion(CompletionRequest::new("first"))
         .await
@@ -384,6 +424,7 @@ async fn done_first_failed_turn_does_not_chain_next_request() {
     assert!(error.to_string().contains("failed response"));
     assert_eq!(session.previous_response_id(), None);
 
+    serve(&link, turns.next().expect("a scripted turn"));
     let second = raw_response(
         session
             .completion(CompletionRequest::new("second"))
@@ -394,7 +435,7 @@ async fn done_first_failed_turn_does_not_chain_next_request() {
     assert_eq!(session.previous_response_id(), Some("resp_2"));
 
     // A failed turn must not chain: the retry starts a fresh conversation.
-    let sent = script.sent();
+    let sent = sent(&link);
     assert!(
         !sent[1].contains("previous_response_id"),
         "a failed turn must not chain, got {}",
@@ -410,15 +451,12 @@ async fn an_id_less_done_ends_the_turn() {
     if let Some(id) = response.get_mut("id") {
         *id = serde_json::Value::Null;
     }
-    let script = Script::turn([json!({
+    let (mut session, link, _) = session_with_timeout(Some(Duration::from_millis(200)));
+    let done = json!({
         "type": "response.done",
         "response": response,
-    })
-    .to_string()])
-    .stalling();
-
-    let client = test_client();
-    let mut session = session_with_timeout(&client, &script, Some(Duration::from_millis(200)));
+    });
+    serve(&link, [done.to_string()]);
 
     let completed = session
         .completion(CompletionRequest::new("hello"))
@@ -436,7 +474,7 @@ async fn an_id_less_late_done_is_ignored_on_next_turn() {
     if let Some(id) = first.get_mut("id") {
         *id = serde_json::Value::Null;
     }
-    let script = Script::turns([
+    let mut turns = [
         vec![
             response_event("response.completed", first, 1),
             json!({
@@ -450,15 +488,17 @@ async fn an_id_less_late_done_is_ignored_on_next_turn() {
             response_with("resp_2", "completed"),
             3,
         )],
-    ]);
+    ]
+    .into_iter();
 
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, link) = session();
 
+    serve(&link, turns.next().expect("a scripted turn"));
     session
         .completion(CompletionRequest::new("first"))
         .await
         .expect("first response should complete");
+    serve(&link, turns.next().expect("a scripted turn"));
     let second = raw_response(
         session
             .completion(CompletionRequest::new("second"))
@@ -470,22 +510,24 @@ async fn an_id_less_late_done_is_ignored_on_next_turn() {
 
 #[tokio::test]
 async fn close_is_idempotent() {
-    let script = Script::turn([]);
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, link) = session();
+    // The peer answers the close.
+    link.script().inbound.push_back(Recv::Closed(None));
 
     session.close().await.expect("first close should succeed");
     session.close().await.expect("second close should succeed");
-    assert!(script.closed());
+    assert_eq!(
+        link.script().closed,
+        Some(None),
+        "one close, with no status"
+    );
 }
 
 #[tokio::test]
 async fn send_while_in_flight_returns_error() {
     // The turn is accepted and stays open: the session must refuse a second
     // `response.create` rather than interleaving turns.
-    let script = Script::turn([]).stalling();
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, _link) = session();
 
     session
         .send(CompletionRequest::new("first"))
@@ -504,9 +546,8 @@ async fn send_while_in_flight_returns_error() {
 
 #[tokio::test]
 async fn send_after_close_returns_error() {
-    let script = Script::turn([]);
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, link) = session();
+    link.script().inbound.push_back(Recv::Closed(None));
 
     session.close().await.expect("close should succeed");
 
@@ -522,9 +563,7 @@ async fn send_after_close_returns_error() {
 
 #[tokio::test]
 async fn next_event_without_send_returns_error() {
-    let script = Script::turn([]);
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, _link) = session();
 
     let error = session
         .next_event()
@@ -580,16 +619,15 @@ async fn websocket_conformance_replays_sse_fixture_frames() {
     frames.extend(fixture.unknown_event_frame.iter().map(byte_frame));
     frames.extend(fixture.terminal_frames.iter().map(byte_frame));
 
-    let script = Script::turn(ws_messages_from_sse_frames(frames.iter()));
-    let client = test_client();
-    let mut session = session(&client, &script);
+    let (mut session, link) = session();
+    serve(&link, ws_messages_from_sse_frames(frames.iter()));
 
     let normalized = session
         .completion(CompletionRequest::new("hello"))
         .await
         .expect("fixture turn should normalize");
 
-    assert_response_create(&script.sent()[0]);
+    assert_response_create(&sent(&link)[0]);
     let texts: Vec<&str> = normalized
         .choice
         .iter()
@@ -621,12 +659,13 @@ async fn websocket_conformance_replays_sse_fixture_frames() {
 #[tokio::test]
 async fn null_additional_params_still_chain_the_session() {
     for raw in [None, Some(json!({})), Some(json!(null))] {
-        let script = Script::turns([
+        let mut turns = [
             completed_turn_with_late_done("resp_1", 1),
             completed_turn_with_late_done("resp_2", 3),
-        ]);
-        let client = test_client();
-        let mut session = session(&client, &script);
+        ]
+        .into_iter();
+        let (mut session, link) = session();
+        serve(&link, turns.next().expect("a scripted turn"));
         session
             .completion(CompletionRequest::new("first"))
             .await
@@ -634,11 +673,12 @@ async fn null_additional_params_still_chain_the_session() {
         assert_eq!(session.previous_response_id(), Some("resp_1"));
         let mut second = CompletionRequest::new("second");
         second.additional_params = raw.clone();
+        serve(&link, turns.next().expect("a scripted turn"));
         session
             .completion(second)
             .await
             .expect("second response should complete");
-        let sent = script.sent();
+        let sent = sent(&link);
         let frame: serde_json::Value =
             serde_json::from_str(sent.get(1).expect("second frame")).expect("json");
         assert_eq!(

@@ -1,7 +1,9 @@
 use super::*;
 use crate::http_client::{HeaderMap, StatusCode};
+use crate::kit::{Manual, Memory};
+use crate::link::{Close, Recv};
 use crate::providers::openai::OpenAIConfig;
-use crate::ws_client::CloseFrame;
+use crate::ws_client::WebSocket;
 use serde_json::json;
 
 /// The wire a session is opened over.
@@ -186,11 +188,9 @@ fn a_terminal_without_its_response_object_still_ends_the_turn() {
 
 #[test]
 fn terminal_response_requires_completed_status() {
-    let completed = terminal_response_result(sample_response("completed"))
-        .expect("completed response should succeed");
-    assert_eq!(completed["id"], "resp_123");
+    assert!(terminal_response_result(&sample_response("completed")).is_ok());
 
-    let failed = terminal_response_result(sample_response("failed"))
+    let failed = terminal_response_result(&sample_response("failed"))
         .expect_err("failed response should error");
     assert!(failed.to_string().contains("failed response"));
 }
@@ -201,7 +201,7 @@ fn terminal_failed_response_with_error_preserves_raw_payload() {
     response["error"] =
         json!({ "code": "server_error", "message": "the model failed to generate a response" });
 
-    let Err(err) = terminal_response_result(response) else {
+    let Err(err) = terminal_response_result(&response) else {
         panic!("failed response with an error object should fail")
     };
 
@@ -224,7 +224,7 @@ fn terminal_failed_response_with_error_preserves_raw_payload() {
 
 #[test]
 fn terminal_failed_response_without_error_is_rig_diagnostic() {
-    let Err(err) = terminal_response_result(sample_response("failed")) else {
+    let Err(err) = terminal_response_result(&sample_response("failed")) else {
         panic!("failed response should fail")
     };
 
@@ -234,42 +234,259 @@ fn terminal_failed_response_without_error_is_rig_diagnostic() {
     assert!(err.to_string().contains("failed response"));
 }
 
-/// A close frame mid-turn is an error naming the peer's reason; a keepalive
-/// is skipped without ending the turn.
+/// A machine on a memory link that opened, with the link.
+fn turns(event_timeout: Option<Duration>) -> (Session<ResponsesTurns>, Memory<ResponsesSocket>) {
+    let link = Memory::default();
+    let machine = ResponsesTurns::new(test_wire("wss://api.openai.com/v1"), event_timeout);
+    let mut session = Session::from_opened(machine, link.folded());
+    // The first input of a link is its opening.
+    assert!(poll(&mut session, &Manual::default()).is_ready());
+    (session, link)
+}
+
+/// One poll of a turn: it never waits.
+fn poll(session: &mut Session<ResponsesTurns>, clock: &Manual) -> Poll<Turn> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    session.poll_turn(&mut cx, clock)
+}
+
+/// Ask for a turn at `now`, as the session's owner does.
+fn ask(session: &mut Session<ResponsesTurns>, now: Duration, prompt: &str) -> Turn {
+    let request = crate::completion::CompletionRequest::new(prompt);
+    let create = session.machine().create(request, Default::default())?;
+    session.command(now, ResponsesAsk::Create(create))
+}
+
+/// Deliver `events` and turn the session once for each: every one is stepped, and the session goes on.
+fn read(
+    session: &mut Session<ResponsesTurns>,
+    link: &Memory<ResponsesSocket>,
+    clock: &Manual,
+    events: impl IntoIterator<Item = Value>,
+) {
+    for event in events {
+        let frame = Recv::Frame(Sole, event.to_string());
+        link.script().inbound.push_back(frame);
+        let turn = poll(session, clock);
+        assert!(
+            matches!(turn, Poll::Ready(Ok(ControlFlow::Continue(())))),
+            "{event}: {turn:?}"
+        );
+    }
+}
+
+fn lifecycle(kind: &str, id: &str, status: &str) -> Value {
+    let mut response = sample_response(status);
+    response["id"] = json!(id);
+    json!({"type": kind, "response": response})
+}
+
+fn sent(link: &Memory<ResponsesSocket>) -> Vec<Value> {
+    let sent = link.script().sent.clone();
+    let parse = |(_, frame): (Sole, String)| serde_json::from_str(&frame).expect("json");
+    sent.into_iter().map(parse).collect()
+}
+
+/// One turn is in flight from its create to its terminal event: no second
+/// create leaves before that event, whatever else the turn reads, and the
+/// next one leaves after it.
 #[test]
-fn websocket_frame_to_text_maps_control_frames() {
-    assert_eq!(
-        websocket_frame_to_text(Frame::Text("{}".to_string())).expect("text frame"),
-        Some("{}".to_string())
+fn no_second_create_leaves_before_the_first_turns_terminal_event() {
+    let (mut session, link) = turns(None);
+    let clock = Manual::default();
+    let second = session
+        .machine()
+        .create(
+            crate::completion::CompletionRequest::new("early"),
+            Default::default(),
+        )
+        .expect("a create made while no turn is in flight");
+    assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+    let midway = [
+        lifecycle("response.created", "resp_1", "in_progress"),
+        lifecycle("response.in_progress", "resp_1", "in_progress"),
+        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": "msg_1", "delta": "po"}),
+        json!({"type": "response.some_future_event"}),
+    ];
+    read(&mut session, &link, &clock, midway);
+    assert!(session.machine().in_flight());
+    let refused = session.machine().create(
+        crate::completion::CompletionRequest::new("x"),
+        Default::default(),
     );
-    assert_eq!(
-        websocket_frame_to_text(Frame::Ping(bytes::Bytes::new())).expect("ping is skipped"),
-        None
-    );
+    assert!(refused.is_err_and(|error| error.to_string().contains("already in flight")));
+    assert_eq!(sent(&link).len(), 1);
+    // A create made earlier and commanded now is refused too, and ends the session.
+    let turn = session.command(clock.now(), ResponsesAsk::Create(second));
+    assert!(turn.is_err_and(|error| error.to_string().contains("already in flight")));
+    assert!(poll(&mut session, &clock).is_ready());
+    assert_eq!(sent(&link).len(), 1, "nothing of the second create left");
 
-    let error = websocket_frame_to_text(Frame::Close(Some(CloseFrame {
-        code: 1011,
-        reason: "server restarting".to_string(),
-    })))
-    .expect_err("a close frame ends the turn");
+    let (mut session, link) = turns(None);
+    assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+    read(
+        &mut session,
+        &link,
+        &clock,
+        [lifecycle("response.completed", "resp_1", "completed")],
+    );
+    assert!(!session.machine().in_flight());
+    assert!(ask(&mut session, Duration::ZERO, "second").is_ok());
+    read(
+        &mut session,
+        &link,
+        &clock,
+        [lifecycle("response.created", "resp_2", "in_progress")],
+    );
+    let sent = sent(&link);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent.get(1)
+            .and_then(|create| create.get("previous_response_id")),
+        Some(&json!("resp_1"))
+    );
+}
+
+/// Every terminal kind ends the turn, and sets what the next turn chains from.
+#[test]
+fn each_terminal_event_ends_the_turn_and_decides_the_chain() {
+    let done = |status: &str| json!({"type": "response.done", "response": {"id": "resp_2", "status": status}});
+    let cases = [
+        (
+            lifecycle("response.completed", "resp_2", "completed"),
+            Some("resp_2"),
+        ),
+        (
+            lifecycle("response.incomplete", "resp_2", "incomplete"),
+            Some("resp_2"),
+        ),
+        (lifecycle("response.failed", "resp_2", "failed"), None),
+        (
+            json!({"type": "error", "error": {"code": "server_error"}}),
+            None,
+        ),
+        (done("completed"), Some("resp_2")),
+        (done("in_progress"), Some("resp_1")),
+        (done("cancelled"), None),
+    ];
+    for (terminal, chained) in cases {
+        let (mut session, link) = turns(None);
+        let clock = Manual::default();
+        assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+        read(
+            &mut session,
+            &link,
+            &clock,
+            [lifecycle("response.completed", "resp_1", "completed")],
+        );
+        assert!(ask(&mut session, Duration::ZERO, "second").is_ok());
+        // The first turn's trailing done is not the second turn's end.
+        let late =
+            json!({"type": "response.done", "response": {"id": "resp_1", "status": "completed"}});
+        read(&mut session, &link, &clock, [late]);
+        assert!(session.machine().in_flight(), "{terminal}");
+        read(&mut session, &link, &clock, [terminal.clone()]);
+        assert!(!session.machine().in_flight(), "{terminal}");
+        assert_eq!(
+            session.machine().previous_response_id(),
+            chained,
+            "{terminal}"
+        );
+        let told: Vec<_> = std::iter::from_fn(|| session.event()).collect();
+        let replies = told.iter().filter(|told| told.reply.is_some()).count();
+        assert_eq!(
+            (told.len(), replies),
+            (2, 2),
+            "one event and one reply a turn: {terminal}"
+        );
+    }
+}
+
+/// The event timeout is the machine's deadline: it runs from the create or
+/// the last event read, only while a turn is in flight, and its tick fails
+/// the session and drops the link.
+#[test]
+fn a_turn_that_reads_no_event_for_the_event_timeout_stalls() {
+    let idle = Duration::from_secs(5);
+    let (mut session, link) = turns(Some(idle));
+    let clock = Manual::default();
+    assert_eq!(session.machine().deadline(), None);
+    clock.set(Duration::from_secs(1));
+    assert!(ask(&mut session, clock.now(), "first").is_ok());
+    assert_eq!(session.machine().deadline(), Some(Duration::from_secs(6)));
+    clock.set(Duration::from_secs(4));
+    read(
+        &mut session,
+        &link,
+        &clock,
+        [lifecycle("response.created", "resp_1", "in_progress")],
+    );
+    assert_eq!(session.machine().deadline(), Some(Duration::from_secs(9)));
+    clock.set(Duration::from_secs(8));
     assert!(
-        error.to_string().contains("server restarting"),
-        "the peer's reason should surface, got {error}"
+        poll(&mut session, &clock).is_pending(),
+        "inside the timeout"
     );
+    clock.set(Duration::from_secs(9));
+    let stalled = poll(&mut session, &clock);
+    assert!(
+        matches!(stalled, Poll::Ready(Err(ProviderError::Stalled(after))) if after == idle),
+        "{stalled:?}"
+    );
+    assert_eq!(link.links(), 0, "a failed session drops its link");
 
-    let error = websocket_frame_to_text(Frame::Close(None))
-        .expect_err("a reasonless close still ends the turn");
-    assert!(error.to_string().contains("without a close reason"));
+    let (mut session, link) = turns(Some(idle));
+    assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+    read(
+        &mut session,
+        &link,
+        &clock,
+        [lifecycle("response.completed", "resp_1", "completed")],
+    );
+    assert_eq!(
+        session.machine().deadline(),
+        None,
+        "no turn in flight, no deadline"
+    );
+}
+
+/// The link's end fails a turn in flight, naming the peer's reason, and
+/// only ends a session that has none.
+#[test]
+fn a_link_that_ends_fails_the_turn_in_flight_and_ends_an_idle_session() {
+    let closes = [
+        (
+            Some(Close::new(1011, "server restarting")),
+            "server restarting",
+        ),
+        (None, "without a close reason"),
+    ];
+    for (close, reason) in closes {
+        let clock = Manual::default();
+        let (mut session, link) = turns(None);
+        assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+        link.script().inbound.push_back(Recv::Closed(close.clone()));
+        let ended = poll(&mut session, &clock);
+        assert!(
+            matches!(&ended, Poll::Ready(Err(error)) if error.to_string().contains(reason)),
+            "{ended:?}"
+        );
+
+        let (mut session, link) = turns(None);
+        link.script().inbound.push_back(Recv::Closed(close));
+        assert!(matches!(
+            poll(&mut session, &clock),
+            Poll::Ready(Ok(ControlFlow::Break(())))
+        ));
+    }
 }
 
 /// A turn's `raw` is the `Response` its events rebuild, as a stream's is: a
 /// terminal that states no output takes the items the turn finished.
 #[test]
 fn a_turn_records_the_response_its_events_rebuild() {
-    let wire = test_wire("wss://api.openai.com/v1");
-    let fold = ReplyFold::relayed("openai");
-    let turn = Turn::new(fold, wire.decoder(), Some(wire.reassembler()));
-    let mut reply = (turn, Default::default());
+    let (mut session, link) = turns(None);
+    let clock = Manual::default();
     let item = json!({
         "type": "message",
         "id": "msg_1",
@@ -284,16 +501,46 @@ fn a_turn_records_the_response_its_events_rebuild() {
         json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
         json!({"type": "response.completed", "response": sample_response("completed")}),
     ];
-    let mut ended = false;
-    for event in events {
-        ended = feed(&mut reply, event.to_string()).expect("the turn's events decode");
-    }
-    assert!(ended, "the terminal event ends the turn");
-
-    let response = fold_reply(reply, ended, "openai").expect("the turn folds");
+    assert!(ask(&mut session, Duration::ZERO, "ping").is_ok());
+    read(&mut session, &link, &clock, events);
+    let told: Vec<_> = std::iter::from_fn(|| session.event()).collect();
+    assert_eq!(told.len(), 5, "every event is told");
+    let reply = told.into_iter().find_map(|told| told.reply);
+    let response = reply
+        .expect("the terminal event carries the reply")
+        .response();
     let mut expected = sample_response("completed");
     expected["output"] = json!([item]);
-    assert_eq!(response.raw, expected);
+    assert_eq!(response.expect("the turn folds").raw, expected);
+}
+
+/// An error event and a failed response fail that turn's reply with the
+/// provider's envelope, and the session takes the next turn.
+#[test]
+fn a_turn_the_provider_fails_gives_its_error_as_the_reply_and_the_session_goes_on() {
+    let mut failed = lifecycle("response.failed", "resp_1", "failed");
+    failed["response"]["error"] = json!({"code": "rate_limit_exceeded", "message": "slow down"});
+    let failures = [
+        (
+            json!({"type": "error", "error": {"code": "server_error"}}),
+            "server_error",
+        ),
+        (failed, "rate_limit_exceeded"),
+    ];
+    for (failure, code) in failures {
+        let (mut session, link) = turns(None);
+        let clock = Manual::default();
+        assert!(ask(&mut session, Duration::ZERO, "ping").is_ok());
+        let created = lifecycle("response.created", "resp_1", "in_progress");
+        read(&mut session, &link, &clock, [created, failure]);
+        let reply = std::iter::from_fn(|| session.event()).find_map(|told| told.reply);
+        let error = reply
+            .expect("the turn ended")
+            .response()
+            .expect_err("it failed");
+        assert_eq!(error.report().code.as_deref(), Some(code));
+        assert!(ask(&mut session, Duration::ZERO, "again").is_ok());
+    }
 }
 
 /// A websocket error event and a `response.failed` lifecycle event are
@@ -322,7 +569,7 @@ fn websocket_failures_with_a_transient_code_are_retryable() {
         panic!("a lifecycle event parses as one")
     };
     assert_eq!(kind, "response.failed");
-    let Err(err) = terminal_response_result(response) else {
+    let Err(err) = terminal_response_result(&response) else {
         panic!("a failed response fails")
     };
     assert!(err.is_retryable(), "{err}");
@@ -350,7 +597,7 @@ impl WebSocketClientExt for RecordingBackend {
         &self,
         request: http_client::Request<NoBody>,
         _options: ConnectOptions,
-    ) -> Result<BoxedWebSocketConnection, http_client::Error> {
+    ) -> Result<WebSocket, http_client::Error> {
         *self.0.lock().expect("not poisoned") = Some(request.headers().clone());
         Err(rejection(401, None, None, &[]))
     }
