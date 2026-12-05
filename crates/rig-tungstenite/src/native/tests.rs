@@ -226,14 +226,14 @@ where
         .await
         .expect("bind");
     let url = format!("ws://{}/socket", listener.local_addr().expect("address"));
-    let served = tokio::spawn(async move {
+    let accepted = async move {
         let (stream, _) = listener.accept().await.expect("accept");
         let socket = tokio_tungstenite::accept_async(stream)
             .await
             .expect("upgrade");
         serve(socket).await
-    });
-    (url, served)
+    };
+    (url, tokio::spawn(accepted))
 }
 
 async fn connect(url: &str) -> rig_http::ws_client::WebSocket {

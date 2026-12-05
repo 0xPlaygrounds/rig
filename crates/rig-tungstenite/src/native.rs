@@ -68,9 +68,8 @@ async fn handshake(
     timeout: Option<Duration>,
 ) -> Result<(connection::Socket, tungstenite::handshake::client::Response)> {
     let connect = async {
-        tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(from_tungstenite)
+        let connected = tokio_tungstenite::connect_async(request).await;
+        connected.map_err(from_tungstenite)
     };
 
     let Some(timeout) = timeout else {

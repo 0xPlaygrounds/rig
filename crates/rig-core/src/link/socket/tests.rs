@@ -196,7 +196,7 @@ fn a_close_after_the_peers_close_sends_no_close_frame_and_refuses_a_status() {
 }
 
 #[test]
-fn a_stream_that_ends_with_no_close_is_truncated_before_this_sides_close_and_its_end_after() {
+fn an_end_with_no_close_frame_is_truncated_before_this_sides_close_and_the_links_end_after() {
     let (mut session, _) = socket(vec![Ok(Frame::Text("one".to_owned()))], true);
     let (events, last) = turns(&mut session, 3);
     assert_eq!(events, ["Some(101)", "one"]);
