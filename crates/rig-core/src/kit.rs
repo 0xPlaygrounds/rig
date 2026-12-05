@@ -335,17 +335,23 @@ struct Dial {
     reads: AtomicU64,
     /// The reads allowed; 0 for no cap.
     cap: u64,
-    timers: Mutex<Vec<Duration>>,
+    /// Each timer held, by its own allocation: two for one time are two.
+    timers: Mutex<Vec<Arc<Duration>>>,
+}
+
+/// `at` in the clock's microseconds, which stop at `u64::MAX`.
+fn micros(at: Duration) -> u64 {
+    u64::try_from(at.as_micros()).unwrap_or(u64::MAX)
 }
 
 impl Manual {
     /// A clock that fails the test once it was read more than `reads`
     /// times: a poll that spins on the clock ends the test and does not
-    /// hang it.
+    /// hang it. 0 is no cap.
     ///
     /// # Panics
     ///
-    /// [`Clock::now`] panics at read `reads + 1`.
+    /// [`Clock::now`] panics at read `reads + 1`, unless `reads` is 0.
     pub fn capped(reads: u64) -> Self {
         Self(Arc::new(Dial {
             cap: reads,
@@ -353,26 +359,25 @@ impl Manual {
         }))
     }
 
-    /// Move the clock to `at`.
+    /// Move the clock to `at`. The clock stops at `u64::MAX` microseconds.
     pub fn set(&self, at: Duration) {
-        self.0
-            .micros
-            .store(at.as_micros() as u64, Ordering::Relaxed);
+        self.0.micros.store(micros(at), Ordering::Relaxed);
     }
 
-    /// Move the clock on by `by`.
+    /// Move the clock on by `by`, and no further than `u64::MAX` microseconds.
     pub fn advance(&self, by: Duration) {
-        let by = by.as_micros() as u64;
-        self.0.micros.fetch_add(by, Ordering::Relaxed);
+        let (by, order) = (micros(by), Ordering::Relaxed);
+        let on = |at: u64| Some(at.saturating_add(by));
+        let _ = self.0.micros.fetch_update(order, order, on);
     }
 
     /// The times of the timers asked of this clock that were not dropped
     /// yet, in the order they were asked for. A session holds at most one.
     pub fn timers(&self) -> Vec<Duration> {
-        self.held().clone()
+        self.held().iter().map(|at| **at).collect()
     }
 
-    fn held(&self) -> MutexGuard<'_, Vec<Duration>> {
+    fn held(&self) -> MutexGuard<'_, Vec<Arc<Duration>>> {
         let timers = self.0.timers.lock();
         timers.unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -394,19 +399,20 @@ impl Clock for Manual {
 
     /// Ready when polled at or after `at`: a test polls again after it moved the clock.
     fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + WasmCompatSend + 'static {
-        self.held().push(at);
+        let at = Arc::new(at);
+        self.held().push(at.clone());
         Timer(self.clone(), at)
     }
 }
 
 /// A timer of a [`Manual`] clock, on the clock's record until it is dropped.
-struct Timer(Manual, Duration);
+struct Timer(Manual, Arc<Duration>);
 
 impl Future for Timer {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-        match self.0.read() >= self.1 {
+        match self.0.read() >= *self.1 {
             true => Poll::Ready(()),
             false => Poll::Pending,
         }
@@ -416,7 +422,7 @@ impl Future for Timer {
 impl Drop for Timer {
     fn drop(&mut self) {
         let mut held = self.0.held();
-        if let Some(at) = held.iter().position(|at| *at == self.1) {
+        if let Some(at) = held.iter().position(|at| Arc::ptr_eq(at, &self.1)) {
             held.remove(at);
         }
     }
@@ -492,3 +498,6 @@ pub fn permute<T: PartialEq + Debug>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

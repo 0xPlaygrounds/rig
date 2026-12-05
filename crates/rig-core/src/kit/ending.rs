@@ -254,7 +254,9 @@ struct Sends {
     blocked: bool,
 }
 
-/// The ending table, and everything it let out.
+/// The ending table, and everything it let out. It applies no queue limit: a
+/// run keeps what it queues under the reliable, expirable and datagram limits
+/// of [`Limits::default`], which its session runs with.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Model {
     setup: Setup,
@@ -398,7 +400,13 @@ impl Model {
             Op::Settles(settles) => self.settles = settles,
             Op::Flushes(flushes) => self.flushes = flushes,
             Op::Opens(opens) => self.setup.opens = self.setup.opens.or(Some(opens)),
-            Op::Advance(by) => self.now += by,
+            Op::Advance(by) => {
+                self.now = self.now.saturating_add(by);
+                assert!(
+                    self.now < HOUR,
+                    "a run reached the time its frames expire at"
+                );
+            }
         }
         None
     }
@@ -499,21 +507,22 @@ impl Model {
                     if !expirable && !lane.queue.contains(&None) {
                         lane.moved = at;
                     }
-                    lane.queue.push_back(expirable.then_some(at + HOUR));
+                    lane.queue
+                        .push_back(expirable.then(|| at.saturating_add(HOUR)));
                 }
             }
         }
         if kind == Kind::Datagrams {
-            self.datagrams += usize::from(plan.datagrams);
+            self.datagrams = self.datagrams.saturating_add(plan.datagrams.into());
         }
         self.finish.0 |= sends && plan.finish;
         if let Some(after) = plan.tick {
-            self.deadline = Some(at + after);
+            self.deadline = Some(at.saturating_add(after));
         }
         if let Some(close) = plan.close {
             self.close.get_or_insert(close);
         }
-        self.now += plan.slow;
+        self.now = self.now.saturating_add(plan.slow);
         match plan.flow {
             Flow::Continue => Went::Continue,
             Flow::Break => Went::Break,
@@ -671,7 +680,8 @@ impl Model {
                 Sink::Open if self.broken => {
                     // A frame offered is refused first; with none the datagrams go before the flush fails.
                     if !offered {
-                        self.sent_datagrams += std::mem::take(&mut self.datagrams);
+                        let sent = std::mem::take(&mut self.datagrams);
+                        self.sent_datagrams = self.sent_datagrams.saturating_add(sent);
                     }
                     return Some(Went::Failed);
                 }
@@ -699,11 +709,12 @@ impl Model {
                 *budget -= 1;
             }
             // Datagrams are not counted in the budget: every one queued goes.
-            self.sent_datagrams += std::mem::take(&mut self.datagrams);
+            let sent = std::mem::take(&mut self.datagrams);
+            self.sent_datagrams = self.sent_datagrams.saturating_add(sent);
             let [main, _] = &self.lanes;
             if self.finish == (true, false) && main.queue.is_empty() {
                 self.finish.1 = true;
-                self.ends += usize::from(kind.lanes());
+                self.ends = self.ends.saturating_add(kind.lanes().into());
             }
             // The flush. A folded link's also closes its sink for a finished main lane.
             let closes = match self.sink {
@@ -863,12 +874,12 @@ impl<P: Protocol<Down = Do>> Machine for Probe<P> {
             for _ in 0..plan.reliable {
                 if let Some(frame) = (self.frame)(false) {
                     out.send(lane, frame)?;
-                    self.reliable += 1;
+                    self.reliable = self.reliable.saturating_add(1);
                 }
             }
             for _ in 0..plan.expirable {
                 if let Some(frame) = (self.frame)(true) {
-                    out.send_until(lane, frame, now + HOUR)?;
+                    out.send_until(lane, frame, now.saturating_add(HOUR))?;
                 }
             }
         }
@@ -878,7 +889,7 @@ impl<P: Protocol<Down = Do>> Machine for Probe<P> {
             self.finished = true;
         }
         if let Some(after) = plan.tick {
-            self.deadline = Some(now + after);
+            self.deadline = Some(now.saturating_add(after));
         }
         if let Some(close) = plan.close {
             out.close(close.map(|code| Close::new(code, "")));

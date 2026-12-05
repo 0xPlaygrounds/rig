@@ -177,6 +177,11 @@ impl<L: Lane> Default for Model<L> {
 
 impl<L: Lane> Model<L> {
     /// The table under `limits`, for a probe whose every frame has `size` by [`Protocol::size`].
+    ///
+    /// It is the lane table and no more, so it agrees with a session only on a run
+    /// that keeps three things out of play: `limits.stuck` is `None`,
+    /// `limits.events` is 1 or more and the owner takes the events after every
+    /// operation, and `limits.budget` is more than the frames queued at once.
     pub fn with_limits(limits: &Limits, size: usize) -> Self {
         let caps = Caps {
             reliable_frames: limits.reliable_frames,
@@ -225,7 +230,8 @@ impl<L: Lane> Model<L> {
                 if let Some(held) = self.find(lane) {
                     let before = held.queue.len();
                     held.queue.retain(|expirable| !expirable);
-                    self.cleared += (before - held.queue.len()) as u64;
+                    let cleared = (before - held.queue.len()) as u64;
+                    self.cleared = self.cleared.saturating_add(cleared);
                 }
             }
             Op::Finish(lane) => self.end(lane, End::Finish),
@@ -289,8 +295,9 @@ impl<L: Lane> Model<L> {
         if self.find(lane).is_none() && !self.room() {
             return Went::Full;
         }
+        // One more frame is over the byte limit when `frames` of them already fill it.
         let over = |frames: usize, most: usize, bytes: usize| {
-            frames >= most || (caps.size > 0 && (frames + 1) * caps.size > bytes)
+            frames >= most || (caps.size > 0 && frames >= bytes / caps.size)
         };
         if !expirable && over(reliable, caps.reliable_frames, caps.reliable_bytes) {
             return Went::Full;
@@ -324,7 +331,7 @@ impl<L: Lane> Model<L> {
             }
             held.queue.push_back(true);
         }
-        self.evicted += evicted;
+        self.evicted = self.evicted.saturating_add(evicted);
         Went::Ok
     }
 
@@ -353,7 +360,7 @@ impl<L: Lane> Model<L> {
             (End::Finish, Sending::Open) => held.send = Sending::Finishing,
             (End::Finish, Sending::Finishing) => {}
             (End::Reset(_), Sending::Open | Sending::Finishing) => {
-                self.cleared += held.shed();
+                self.cleared = self.cleared.saturating_add(held.shed());
                 held.send = Sending::Over(EndedBy::Reset);
                 self.waiting += 1;
                 self.ends.push((lane, how));
@@ -381,7 +388,7 @@ impl<L: Lane> Model<L> {
             (Some(held), Some(LaneEvent::Stopped(_))) => {
                 let open = matches!(held.send, Sending::Open | Sending::Finishing);
                 if open {
-                    self.cleared += held.shed();
+                    self.cleared = self.cleared.saturating_add(held.shed());
                     held.send = Sending::Stopped;
                 }
                 open
@@ -434,7 +441,9 @@ where
             Input::Command(op) => {
                 let went = match op {
                     Op::Send(lane) => out.send(lane, P::Up::default()),
-                    Op::SendUntil(lane) => out.send_until(lane, P::Up::default(), now + HOUR),
+                    Op::SendUntil(lane) => {
+                        out.send_until(lane, P::Up::default(), now.saturating_add(HOUR))
+                    }
                     Op::Clear(lane) => {
                         out.clear(lane);
                         return Ok(ControlFlow::Continue(()));
@@ -466,7 +475,7 @@ pub fn sequence<L: Lane>(seed: u64, lanes: &[L], len: usize, pressure: bool) -> 
         state ^= state << 17;
         (state >> 16) as usize % below.max(1)
     };
-    let mut ops = Vec::with_capacity(len);
+    let mut ops = Vec::new();
     while ops.len() < len {
         let Some(lane) = lanes.get(next(lanes.len())).copied() else {
             break;

@@ -251,6 +251,23 @@ fn the_lane_tables_of_the_contract_say_what_the_model_does_in_every_cell() {
 }
 
 #[test]
+fn the_byte_limits_of_the_model_multiply_nothing_so_no_frame_size_overflows_them() {
+    let limits = Limits {
+        reliable_frames: 2,
+        reliable_bytes: usize::MAX,
+        expirable_bytes: usize::MAX,
+        ..Limits::default()
+    };
+    let mut model = Model::<L>::with_limits(&limits, usize::MAX);
+    let ops = [Op::Block(X), Op::Send(X), Op::Send(X), Op::SendUntil(X)];
+    ops.iter().for_each(|op| model.apply(*op));
+    // One frame is the whole byte limit: a second is over it, and a second expirable one evicts the first.
+    model.apply(Op::SendUntil(X));
+    assert_eq!(model.calls, [Went::Ok, Went::Full, Went::Ok, Went::Ok]);
+    assert_eq!((model.queued(true), model.evicted), (1, 1));
+}
+
+#[test]
 fn the_ends_the_model_lets_out_are_a_log_and_clearing_it_changes_nothing_the_lane_limit_counts() {
     let mut model = Model::<L>::default();
     for op in [Op::Send(X), Op::Reset(X), Op::Stop(X)] {
