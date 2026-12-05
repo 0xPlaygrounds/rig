@@ -663,25 +663,24 @@ mod lanes {
 
     #[test]
     fn map_frames_maps_a_plain_reply_and_refuses_a_link_under_the_same_type() {
-        use futures::Stream;
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
-        let mut first = |mut opened: Opened<u8>| Pin::new(&mut opened.frames).poll_next(cx);
+        let mut first = |mut opened: Opened<u8>| opened.frames.poll_recv(cx);
         let doubled = |opened: Opened<u8>| {
             opened
                 .map_frames(|frames| futures::StreamExt::map(frames, |frame| frame.map(|n| 2 * n)))
         };
         // The three constructors of a plain reply are mapped.
         let stream = Opened::new(futures::stream::iter([Ok(4)]));
-        assert!(matches!(first(doubled(stream)), Poll::Ready(Some(Ok(8)))));
+        assert!(matches!(
+            first(doubled(stream)),
+            Poll::Ready(Ok(Recv::Frame(crate::link::Sole, 8)))
+        ));
         assert!(matches!(
             first(doubled(Opened::once(Ok(4)))),
-            Poll::Ready(Some(Ok(8)))
+            Poll::Ready(Ok(Recv::Frame(crate::link::Sole, 8)))
         ));
         let failed = first(doubled(Opened::failed(ProviderError::Truncated)));
-        assert!(matches!(
-            failed,
-            Poll::Ready(Some(Err(ProviderError::Truncated)))
-        ));
+        assert!(matches!(failed, Poll::Ready(Err(ProviderError::Truncated))));
         // The three constructors of a link are refused: the link is dropped, and the reply is one failure.
         let link = Memory::<Downlink<u8>>::default();
         link.script()
@@ -695,7 +694,7 @@ mod lanes {
         ];
         for make in makes {
             let refused = first(doubled(make(&link)));
-            let Poll::Ready(Some(Err(ProviderError::Link(refused)))) = refused else {
+            let Poll::Ready(Err(ProviderError::Link(refused))) = refused else {
                 unreachable!("a link was mapped into a stream of frames")
             };
             assert!(matches!(refused, LinkError::Unsupported { .. }));

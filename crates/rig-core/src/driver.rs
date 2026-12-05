@@ -401,19 +401,17 @@ impl<F: 'static, U: 'static, L: Lane> Frames<F, U, L> {
     }
 }
 
-impl<F: 'static, U: 'static, L: Lane> futures::Stream for Frames<F, U, L> {
-    type Item = Result<F, ProviderError>;
-
-    /// The frames of every lane, as one stream that ends with the link.
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let frames = self.get_mut();
+impl<F: 'static> Frames<F> {
+    /// The next frame of a reply, or `None` at its end. Only a link with
+    /// the one lane and nothing to send has it.
+    pub(crate) async fn next_frame(&mut self) -> Option<Result<F, ProviderError>> {
         loop {
-            return Poll::Ready(match std::task::ready!(frames.poll_recv(cx)) {
-                Ok(Recv::Frame(_, frame) | Recv::Datagram(frame)) => Some(Ok(frame)),
+            match std::future::poll_fn(|cx| self.poll_recv(cx)).await {
+                Ok(Recv::Frame(_, frame) | Recv::Datagram(frame)) => return Some(Ok(frame)),
                 Ok(Recv::Lane(..)) => continue,
-                Ok(Recv::Closed(_)) => None,
-                Err(error) => Some(Err(error)),
-            });
+                Ok(Recv::Closed(_)) => return None,
+                Err(error) => return Some(Err(error)),
+            }
         }
     }
 }
@@ -478,7 +476,7 @@ impl<F: WasmCompatSend + 'static> Opened<F> {
                 self.frames = Frames::Once(Some(Err(refused.into())));
                 return self;
             }
-            once => Box::pin(once),
+            Frames::Once(frame) => Box::pin(futures::stream::iter(frame)),
         };
         self.frames = Frames::Stream(Box::pin(frames(boxed)));
         self
