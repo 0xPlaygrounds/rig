@@ -73,6 +73,8 @@ use shape::BodyMatching;
 
 const MODE_ENV: &str = "RIG_PROVIDER_TEST_MODE";
 const ATTEMPT_DIR_ENV: &str = "RIG_CASSETTE_ATTEMPT_DIR";
+/// Set by a runner that replays a recorded link fixture with no key before it accepts it.
+const LINK_REPLAY_ENV: &str = "RIG_CASSETTE_LINK_REPLAY";
 const DUMMY_API_KEY: &str = REDACTED;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -657,6 +659,8 @@ pub struct ProviderCassette {
     expected_failures: Arc<AtomicU8>,
     attempt_root: PathBuf,
     clock: CassetteClock,
+    /// Whether a recording that holds a link may be written to the fixture.
+    replays_links: bool,
 }
 
 enum CassetteServer {
@@ -936,6 +940,7 @@ impl ProviderCassette {
             expected_failures: Arc::new(AtomicU8::new(spec.expected_failures)),
             attempt_root,
             clock,
+            replays_links: std::env::var_os(LINK_REPLAY_ENV).is_some(),
         })
     }
 
@@ -1058,6 +1063,7 @@ impl ProviderCassette {
             scenario,
             attempt_root,
             clock,
+            replays_links,
             ..
         } = self;
 
@@ -1098,6 +1104,14 @@ impl ProviderCassette {
                     });
                 };
                 refusals.extend(recording_refusals(provider, &yaml, expected));
+                let recorded = crate::lock(&recorder.interactions);
+                if !replays_links && recorded.iter().any(|(_, held)| held.then.link.is_some()) {
+                    refusals.push(format!(
+                        "a link is accepted only after a replay of it with no key: record it \
+                         with `cargo xtask cassette record`, which sets {LINK_REPLAY_ENV}"
+                    ));
+                }
+                drop(recorded);
                 (yaml, refusals)
             }
         };

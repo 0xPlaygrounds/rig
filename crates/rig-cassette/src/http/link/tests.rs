@@ -137,6 +137,10 @@ impl Cell {
             attempts,
         )
         .await?;
+        let cassette = ProviderCassette {
+            replays_links: true,
+            ..cassette
+        };
         let links = cassette.links(RULES, live);
         Ok(Self {
             dir,
@@ -262,17 +266,17 @@ impl WebSocketClientExt for Live {
 const CANARY: &str = "canary-of-no-known-key-shape-0123456789";
 
 async fn dial(links: &Links) -> Result<WebSocket> {
-    let request = Request::get("ws://replay.invalid/v1/socket")
-        .header("authorization", format!("Bearer {CANARY}"));
-    links
-        .sockets()
     dial_within(links, None).await
 }
 
 async fn dial_within(links: &Links, timeout: Option<Duration>) -> Result<WebSocket> {
+    let request = Request::get("ws://replay.invalid/v1/socket")
+        .header("authorization", format!("Bearer {CANARY}"));
+    links
+        .sockets()
         .connect(
             request.body(NoBody).expect("request"),
-            ConnectOptions::new(),
+            ConnectOptions::new().with_timeout(timeout),
         )
         .await
 }
@@ -781,6 +785,40 @@ async fn a_body_that_stalls_or_panics_is_the_failure_reported_after_the_test() {
     }
 }
 
+#[tokio::test]
+async fn a_dial_matches_only_a_link_and_an_http_request_never_does() {
+    let plain = dialled(None, 200, Some("plain"));
+    let rejected = dialled(
+        Some(Link {
+            v: FORMAT,
+            tape: Vec::new(),
+            rejected: true,
+        }),
+        401,
+        Some("no"),
+    );
+    let cell = Cell::replaying(&[rejected.clone(), plain.clone()]).await;
+    let get = || async {
+        let url = format!("{}/socket", cell.cassette.base_url());
+        rig_reqwest::reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .get(url)
+            .send()
+            .await
+            .expect("reply")
+            .status()
+            .as_u16()
+    };
+    // The link is next, and the request line is the same: the GET is a miss and consumes nothing.
+    assert_eq!(get().await, 404);
+    let links = cell.links.clone();
+    let refused = cell
+        .links
+        .drive(async move { dial(&links).await.err().expect("the dial is rejected") })
+        .await;
+    let Error::InvalidStatusCodeWithDetails {
         status,
         body,
         headers,
@@ -1038,6 +1076,24 @@ async fn a_whole_recording_becomes_a_tape_that_replays_itself() {
     let (sent, read, _) = cell.links.drive(talk(links, sends())).await;
     assert_eq!((sent, read.len()), (vec![true; 4], 3));
     assert!(cell.cassette.try_finish().await.is_ok());
+}
+
+/// A recording that holds a link is published only under a gate that replays it.
+#[tokio::test]
+async fn a_recorded_link_is_not_published_outside_the_replay_gate() {
+    let (mut cell, _) = Cell::recording(peer()).await;
+    cell.cassette.replays_links = false;
+    let links = cell.links.clone();
+    let sends = vec![text(ask(1)), Frame::Close(None)];
+    cell.links.drive(talk(links, sends)).await;
+    let Cell { dir, cassette, .. } = cell;
+    let refused = cassette.try_finish().await.expect_err("no replay gate");
+    assert!(
+        matches!(&refused, CassetteError::RecordingRefused { refusals, .. }
+            if matches!(refusals.as_slice(), [one] if one.contains("cargo xtask cassette record"))),
+        "{refused}"
+    );
+    assert!(!dir.path().join("links.yaml").exists());
 }
 
 #[tokio::test]

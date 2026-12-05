@@ -205,8 +205,11 @@ Record one like any fixture:
 cargo xtask cassette record openai/responses_websocket/two_turns_and_an_orderly_close.yaml
 ```
 
-A recording that changed a fixture holding a link is accepted only after its
-test replayed once with every `*_API_KEY` removed. The recorder refuses a
+A recording that changed or names a fixture holding a link is accepted only
+after its test replayed once with every `*_API_KEY` removed, whether or not
+the fixture's bytes changed. The engine writes a link fixture for that runner
+only: `RIG_PROVIDER_TEST_MODE=record` by hand refuses it and keeps the
+attempt. The recorder refuses a
 message its rules do not keep, so a provider's new event kind costs a refused
 recording and a new line in the rules. A refused link keeps none of its
 payload under the attempt root, only which entry was refused, its kind and

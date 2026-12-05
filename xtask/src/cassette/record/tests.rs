@@ -140,6 +140,27 @@ fn a_failed_run_restores_the_snapshot_taken_just_before_it() {
 }
 
 #[test]
+fn a_link_fixture_a_run_names_is_replayed_though_the_run_left_it_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("xtask-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("openai")).expect("dir");
+    let link = "- when: {}\n  then:\n    status: 101\n  link:\n    v: 1\n";
+    std::fs::write(dir.join("openai/socket.yaml"), link).expect("fixture");
+    std::fs::write(dir.join("openai/plain.yaml"), "- when: {}\n").expect("fixture");
+    let named = |name: &str| vec![format!("openai/{name}.yaml")];
+    let (socket, plain) = (named("socket"), named("plain"));
+    assert_eq!(
+        touched(&dir, "openai", &[], &socket),
+        (socket.clone(), true)
+    );
+    assert_eq!(touched(&dir, "openai", &[], &plain), (plain.clone(), false));
+    let changed = [PathBuf::from("socket.yaml")];
+    let both = vec![socket[0].clone(), plain[0].clone()];
+    assert_eq!(touched(&dir, "openai", &changed, &plain), (both, true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_run_that_ran_no_test_is_not_a_recording() {
     assert!(ran_nothing(
         "    Starting 0 tests across 1 binary (5000 skipped)"

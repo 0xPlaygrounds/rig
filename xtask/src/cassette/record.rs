@@ -140,6 +140,30 @@ pub(crate) fn restore_snapshot(
     }
 }
 
+/// The fixtures a run changed or was named for, as `<provider>/<path>` under
+/// `root`, and whether any of them holds a link.
+pub(crate) fn touched(
+    root: &Path,
+    provider: &str,
+    changed: &[PathBuf],
+    fixtures: &[String],
+) -> (Vec<String>, bool) {
+    let mut touched: Vec<String> = changed
+        .iter()
+        .map(|relative| format!("{provider}/{}", relative.display()))
+        .collect();
+    for fixture in fixtures {
+        if !touched.contains(fixture) {
+            touched.push(fixture.clone());
+        }
+    }
+    let holds_link = touched.iter().any(|fixture| {
+        let text = std::fs::read_to_string(root.join(fixture)).unwrap_or_default();
+        text.lines().any(|line| line == "  link:")
+    });
+    (touched, holds_link)
+}
+
 /// Whether a passing nextest log ran no test at all.
 pub(crate) fn ran_nothing(log: &str) -> bool {
     log.contains("Starting 0 tests") || log.contains(" 0 tests run")
@@ -328,26 +352,14 @@ impl Session<'_> {
         }
         // Price and report every fixture the run touched, named or not.
         let changed = changed_since(&provider_dir, &before).unwrap_or_default();
+        let (touched, holds_link) = touched(self.fixture_root, provider, &changed, fixtures);
         // A fixture that holds a link is accepted only once it replayed itself, with no key.
-        let holds_link = |fixture: &PathBuf| {
-            let text = std::fs::read_to_string(provider_dir.join(fixture)).unwrap_or_default();
-            text.lines().any(|line| line == "  link:")
-        };
-        if passed && changed.iter().any(holds_link) {
+        if passed && holds_link {
             let replay = log.with_extension("replay.log");
             passed = run_test(self.root, self.attempts, test, &replay, false).unwrap_or(false)
                 && !ran_nothing(&std::fs::read_to_string(&replay).unwrap_or_default());
             if !passed {
                 note.push_str(&format!("; its replay failed, log {}", replay.display()));
-            }
-        }
-        let mut touched: Vec<String> = changed
-            .iter()
-            .map(|relative| format!("{provider}/{}", relative.display()))
-            .collect();
-        for fixture in fixtures {
-            if !touched.contains(fixture) {
-                touched.push(fixture.clone());
             }
         }
         let mut restore_error = None;
@@ -466,6 +478,8 @@ fn run_test(
             if record { "record" } else { "replay" },
         )
         .env("RIG_CASSETTE_ATTEMPT_DIR", attempts)
+        // The engine writes a link fixture only for a runner that replays it.
+        .env("RIG_CASSETTE_LINK_REPLAY", "1")
         .env_remove("RIG_REGENERATE_GOLDEN")
         .stdout(output)
         .stderr(errors)

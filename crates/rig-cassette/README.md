@@ -277,6 +277,11 @@ numbers, directions and kinds and the rule that refused, and none of its
 payload; other interactions of the attempt are kept as HTTP attempts are. A
 link still open leaves nothing.
 
+A recording that holds a link is written to its fixture only when
+`RIG_CASSETTE_LINK_REPLAY` is set, and is refused and kept as an attempt
+otherwise. `cargo xtask cassette record` sets it, then replays the test with
+no key and restores the fixture if that replay fails.
+
 Replay returns taped sockets. A dial matches only an interaction with
 `then.link`, by the request line, and an HTTP request never matches one. A
 dial whose `open` is due after its connect timeout on the link clock fails as
