@@ -61,6 +61,7 @@ mod cassette {
     mod responses_input_item;
     mod responses_tool_args;
     mod responses_tool_choice;
+    mod responses_websocket;
     mod stateful_chain_matrix;
     mod stateless_replay_matrix;
     mod stream_faults;

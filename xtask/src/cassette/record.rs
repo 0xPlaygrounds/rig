@@ -314,7 +314,7 @@ impl Session<'_> {
             .join(format!("{}.attempt{attempt}.log", test.replace("::", "__")));
         // A run that could not even start is a failed run: it still restores
         // and writes its result row, with the reason.
-        let (mut passed, spawn_error) = match run_test(self.root, self.attempts, test, &log) {
+        let (mut passed, spawn_error) = match run_test(self.root, self.attempts, test, &log, true) {
             Ok(passed) => (passed, None),
             Err(error) => (false, Some(error)),
         };
@@ -328,6 +328,18 @@ impl Session<'_> {
         }
         // Price and report every fixture the run touched, named or not.
         let changed = changed_since(&provider_dir, &before).unwrap_or_default();
+        // A fixture that holds a link is accepted only once it replayed itself, with no key.
+        let holds_link = |fixture: &PathBuf| {
+            let text = std::fs::read_to_string(provider_dir.join(fixture)).unwrap_or_default();
+            text.lines().any(|line| line == "  link:")
+        };
+        if passed && changed.iter().any(holds_link) {
+            let replay = log.with_extension("replay.log");
+            passed = run_test(self.root, self.attempts, test, &replay, false).unwrap_or(false);
+            if !passed {
+                note.push_str(&format!("; its replay failed, log {}", replay.display()));
+            }
+        }
         let mut touched: Vec<String> = changed
             .iter()
             .map(|relative| format!("{provider}/{}", relative.display()))
@@ -411,32 +423,47 @@ fn build_tests(root: &Path) -> Result<(), String> {
     }
 }
 
-fn run_test(root: &Path, attempts: &Path, test: &str, log: &Path) -> Result<bool, String> {
+/// Run `test` once: recording, or replaying with every `*_API_KEY` taken from its environment.
+fn run_test(
+    root: &Path,
+    attempts: &Path,
+    test: &str,
+    log: &Path,
+    record: bool,
+) -> Result<bool, String> {
     if let Some(parent) = log.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let output = std::fs::File::create(log).map_err(|error| error.to_string())?;
     let errors = output.try_clone().map_err(|error| error.to_string())?;
-    let status = Command::new("cargo")
-        .args([
-            "nextest",
-            "run",
-            "--locked",
-            "-p",
-            "rig-cassette",
-            "--features",
-            "http,agent,bedrock",
-            "--test",
-            "integration",
-            "--run-ignored",
-            "all",
-            "--retries",
-            "0",
-            "-E",
-            &format!("test(={test})"),
-        ])
+    let mut command = Command::new("cargo");
+    command.args([
+        "nextest",
+        "run",
+        "--locked",
+        "-p",
+        "rig-cassette",
+        "--features",
+        "http,agent,bedrock",
+        "--test",
+        "integration",
+        "--run-ignored",
+        "all",
+        "--retries",
+        "0",
+        "-E",
+        &format!("test(={test})"),
+    ]);
+    let keys = std::env::vars().map(|(name, _)| name);
+    for key in keys.filter(|name| !record && name.ends_with("_API_KEY")) {
+        command.env_remove(key);
+    }
+    let status = command
         .current_dir(root)
-        .env("RIG_PROVIDER_TEST_MODE", "record")
+        .env(
+            "RIG_PROVIDER_TEST_MODE",
+            if record { "record" } else { "replay" },
+        )
         .env("RIG_CASSETTE_ATTEMPT_DIR", attempts)
         .env_remove("RIG_REGENERATE_GOLDEN")
         .stdout(output)
