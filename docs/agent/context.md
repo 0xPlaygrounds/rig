@@ -201,8 +201,8 @@ dropped connection is retried up to four times.
   for any retry after that, each shortened at random by up to a quarter.
 
 `[retry]` in `RIG_HOME/settings.toml` changes two of these, with no upper
-bound: `max_retries`, the number of retries, and `max_wait_secs`, the 60
-seconds a provider may ask for. The 30-second cap stays.
+bound: `max_retries`, the number of retries, and `max_wait_secs`, the longest
+wait a provider may ask for (60 seconds by default). The 30-second cap stays.
 
 A model that calls a tool it does not have three times in a turn fails the
 turn. `[tools] max_unavailable_calls` changes that.

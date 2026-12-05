@@ -20,7 +20,8 @@ The agent is built with exactly the plugins that are on, which it adds as
 one Bevy `PluginGroup`. So turning a plugin on or off, or changing an
 `extra` crate, rebuilds the agent at the next start or `/reload`. Only the
 generated crate compiles again, and a plugin's own crate the first time it
-is on.
+is on. Turning the terminal view on or off also rebuilds `rig-basics` and
+what depends on it.
 
 Only your `settings.toml` says which plugins run. A helper, `/reload` and
 anything else a session starts run the same home's build, as the settings

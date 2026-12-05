@@ -60,8 +60,10 @@ A headless run does not pick up a new launcher
   [Install and run](../agent.md#install-and-run).
 - **0.46.0 settings.** It kept the plugin list in `RIG_HOME/plugins.toml`
   and the saved model in `RIG_HOME/defaults.json`. This version reads
-  neither. Each start warns, until `settings.toml` has the table, and prints the `rig plugin` commands and
-  `[model]` lines that move them into `settings.toml`
+  neither. Each start warns, for the plugin list until `settings.toml` has
+  `[plugins]` and for the model until it has `[model]`, and prints the
+  `rig plugin` commands and `[model]` lines that move them into
+  `settings.toml`
   ([Plugins](plugins.md#settingstoml)). The
   [0.46 → 0.47 migration guide](../../MIGRATING.md#046--047) lists every
   step.
@@ -74,7 +76,8 @@ plugin crate changed, and restarts it on the same session.
 The agent holds only the plugins that are on, so turning one on or off
 rebuilds it. Only the generated crate compiles again, and a plugin's own
 crate the first time it is on. Turning the terminal view on or off also
-rebuilds the plugin crates, since it changes their `tui` feature.
+rebuilds `rig-basics` and what depends on it, since it changes that crate's
+`tui` feature.
 
 - Typed while a turn runs, it waits until no turn runs. `/reload cancel`
   drops it.

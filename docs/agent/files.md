@@ -2,8 +2,8 @@
 
 Part of the [agent guide](../agent.md).
 
-Every file rig keeps for itself lives under `RIG_HOME`, the home, which defaults to
-`~/.rig`. Several `rig` processes can share one home. Set `RIG_HOME` to put
+Every file rig keeps for itself lives under `RIG_HOME`, the home, which
+defaults to `~/.rig`. Several `rig` processes can share one home. Set `RIG_HOME` to put
 everything elsewhere, for example under a cache directory.
 
 ## Home and project

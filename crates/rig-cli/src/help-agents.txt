@@ -76,8 +76,8 @@ version is refused with a reply saying whether rig or the driver needs
 updating. Every event has "ms", when it was written (Unix milliseconds).
 
 Requests, each with an optional "id" its reply repeats; send and stop
-also take "agent" (an agent's id; the main agent without one), which
-answer and state refuse:
+also take "agent" (an agent's id; the main agent without one), and
+answer and state refuse it:
   {"v":3,"type":"send","text":"Fix the tests."}   a message: it starts a
         turn, or joins the running one at its next model call
   {"v":3,"type":"stop"}                           stop the turn
@@ -133,9 +133,9 @@ Events, each with "agent" when it is an agent's:
         usage is the session's total: its usage lines, and those of runs
         before when it went on with a session; usage_complete is false
         when a helper's spend in the session (earlier runs included) was
-        not all reported, when a model call was stopped with nothing of
-        its reply come, or when no usage is kept, so usage is a lower
-        bound; a model call a stop cancelled counts what its provider
+        not all reported, when a model call was stopped once sent with
+        nothing of its reply come, or when no usage is kept, so usage is
+        a lower bound; a model call a stop cancelled counts what its provider
         reported, else an estimate of what it was sent and streamed
         once anything of its reply came, else nothing: its bill the
         provider alone knows
