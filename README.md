@@ -30,32 +30,28 @@
 
 ## The coding agent
 
+A terminal coding agent you can take apart. Its tools, commands, sessions,
+sign-in and terminal view are each a Bevy plugin, so any of them can be
+turned off, replaced or added to. Change one, and `/reload` rebuilds the
+agent around you while the session carries on.
+
 ```bash
 cargo install rig
 rig
 ```
 
-The first `rig` builds the agent, which takes several minutes, and opens it.
-It needs Rust 1.97.1 or newer and runs on Linux and macOS.
+It runs on Linux and macOS with Rust 1.97.1 or newer.
 
 - `/plugins` lists the plugins and turns each one on or off.
-- `/login` signs in or saves an API key. An exported key such as
-  `OPENAI_API_KEY` works too.
 - `/help` lists every command.
-- `/reload` rebuilds the agent with your changes and keeps the session.
-- `/update` updates rig and restarts it on the same session.
 - `rig -p "fix the failing test"` answers one prompt and exits. Add `--json`
   to get the run as JSON lines.
 - `rig --json` stays running for a script or another agent to drive: one
   request per line on stdin, one event per line on stdout, until stdin
   closes. `rig help-agents` prints the whole protocol.
 
-Its tools, commands, sessions, sign-in and terminal view are each a Bevy
-plugin, so any of them can be turned off, replaced or added to. The
-[agent guide](docs/agent.md) covers the rest, and the
-[plugin guide](crates/rig-harness/PLUGINS.md) shows how to write one. Both
-describe `main`; each release's guide is on its tag, such as
-[0.47.0's](https://github.com/0xPlaygrounds/rig/blob/v0.47.0/docs/agent.md).
+The [agent guide](docs/agent.md) covers the rest, and the
+[plugin guide](crates/rig-harness/PLUGINS.md) shows how to write a plugin.
 
 Already paying for another coding agent? The optional
 [`rig-bridge`](plugins/rig-bridge) plugin uses Claude Code, Codex, Grok
@@ -69,6 +65,9 @@ rig --model claude-code/claude-opus-5-5
 
 ## The library
 
+One interface over more than 20 model providers. Give an agent a plain Rust
+function as a tool, and switch providers by changing the model line.
+
 ```bash
 cargo add rig
 cargo add tokio --features macros,rt-multi-thread
@@ -77,22 +76,35 @@ cargo add tokio --features macros,rt-multi-thread
 ```rust
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
+use rig::tool::ToolExecutionError;
+
+/// Add two numbers.
+#[rig::rig_tool]
+fn add(x: i64, y: i64) -> Result<i64, ToolExecutionError> {
+    Ok(x + y)
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Reads OPENAI_API_KEY.
     let model = OpenAI::from_env()?.completion(openai::GPT_6_2_SOL);
     let agent = AgentBuilder::new(model)
-        .preamble("You are a comedian.")
+        .preamble("Use your tools to answer.")
+        .tool(Add)
         .build();
 
-    let response = agent.prompt("Entertain me!").await?;
+    let response = agent.prompt("What is 1234 + 4321?").await?;
     println!("{}", response.output());
     Ok(())
 }
 ```
 
-- Over 20 model providers and a dozen vector stores behind one interface.
+For Claude, import `rig::providers::anthropic::{self, Anthropic}` and the
+model line becomes
+`Anthropic::from_env()?.completion(anthropic::CLAUDE_SONNET_5_5)`. The agent
+and the tool stay as they are.
+
+- A dozen vector stores behind one interface.
 - Agents with tools, streaming and typed hooks.
 - Completion, embedding, transcription, audio and image models.
 - OpenTelemetry GenAI conventions.
