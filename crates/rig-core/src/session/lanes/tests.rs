@@ -577,3 +577,38 @@ fn a_reset_after_the_finish_was_handed_over_is_not_open_on_a_lane_that_is_still_
     let ends = [(lane, End::Finish), (L::Both(2), End::Reset(RESET))];
     assert_eq!(real.link.script().ends, ends);
 }
+
+#[test]
+fn a_lane_end_not_handed_over_holds_a_place_among_the_lanes_until_the_edge_has_it() {
+    let two = Limits {
+        lanes: 2,
+        ..limits(0)
+    };
+    let mut real = Real::new(false, two);
+    // Commands with no turn between them: nothing is handed over, and each lane leaves at once.
+    for id in 0..50 {
+        let lane = L::Both(id);
+        for op in [Op::Send(lane), Op::Reset(lane), Op::Stop(lane)] {
+            assert!(real.session.command(real.clock.now(), op).is_ok());
+        }
+        assert_eq!(real.session.stats().lanes, 1);
+    }
+    assert!(real.link.script().ends.is_empty());
+    real.turn();
+    // The first lane's two ends held the one place: no other lane opened, and no end was lost.
+    let ends = [
+        (L::Both(0), End::Reset(RESET)),
+        (L::Both(0), End::Stop(STOP)),
+    ];
+    assert_eq!(real.link.script().ends, ends);
+    let later = [Went::Full, Went::NotOpen, Went::NotOpen];
+    assert_eq!(real.calls.get(..3), Some(&[Went::Ok; 3][..]));
+    assert!(real.calls.chunks(3).skip(1).all(|calls| calls == later));
+    // Handed over, they hold nothing: a fresh lane opens.
+    real.apply(Op::Send(L::Both(50)));
+    assert_eq!(
+        (real.calls.len(), real.calls.last()),
+        (151, Some(&Went::Ok))
+    );
+    assert!(real.failed.is_none());
+}

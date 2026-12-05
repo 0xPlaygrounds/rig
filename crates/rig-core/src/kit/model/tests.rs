@@ -10,6 +10,7 @@ const CONTRACT: &str = include_str!("../../../CONTRACT.md");
 enum L {
     Main,
     X,
+    Y,
 }
 
 impl Lane for L {
@@ -204,4 +205,13 @@ fn the_lane_tables_of_the_contract_say_what_the_model_does_in_every_cell() {
     let finished = Op::Event(X, LaneEvent::Finished);
     let columns = [Op::Frame(X), OPENED, finished, Op::Stop(X)];
     check("| State | The edge delivers a frame", &states, &columns);
+    // A lane end that waits for the edge holds a place among the lanes until the hand-over.
+    let mut limits = Limits::default();
+    limits.lanes = 3;
+    let mut model = Model::<L>::with_limits(&limits, 1);
+    model.apply(Op::Send(X));
+    let waits = [model.ended(X, End::Stop(9)), model.send(L::Y, false)];
+    model.apply(Op::Unblock(X));
+    let after = model.send(L::Y, false);
+    assert_eq!((waits, after), ([Went::Ok, Went::Full], Went::Ok));
 }

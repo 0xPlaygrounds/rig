@@ -153,6 +153,8 @@ pub struct Model<L> {
     held: Vec<Held<L>>,
     blocked: Vec<L>,
     caps: Caps,
+    /// How many of `ends` the edge had at the last hand-over.
+    handed: usize,
     /// What each call returned, in call order.
     pub calls: Vec<Went>,
     /// The frames (`None`) and lane events the machine was stepped with.
@@ -188,6 +190,7 @@ impl<L: Lane> Model<L> {
             held: vec![Held::new(L::MAIN)],
             blocked: Vec::new(),
             caps,
+            handed: 0,
             calls: Vec::new(),
             seen: Vec::new(),
             ends: Vec::new(),
@@ -259,6 +262,12 @@ impl<L: Lane> Model<L> {
         let live =
             |held: &Held<L>| held.hears || !matches!(held.send, Sending::None | Sending::Over(_));
         self.held.retain(|held| held.lane == L::MAIN || live(held));
+        self.handed = self.ends.len();
+    }
+
+    /// Whether one more lane may be held: an end not handed over holds a place.
+    fn room(&self) -> bool {
+        self.held.len() + self.ends.len() - self.handed < self.caps.lanes
     }
 
     fn find(&mut self, lane: L) -> Option<&mut Held<L>> {
@@ -277,7 +286,7 @@ impl<L: Lane> Model<L> {
             Some(Sending::None) => return Went::WrongWay,
         }
         let (caps, reliable) = (self.caps, self.queued(false));
-        if self.find(lane).is_none() && self.held.len() >= caps.lanes {
+        if self.find(lane).is_none() && !self.room() {
             return Went::Full;
         }
         let over = |frames: usize, most: usize, bytes: usize| {
@@ -356,7 +365,7 @@ impl<L: Lane> Model<L> {
     }
 
     fn heard(&mut self, lane: L, event: Option<LaneEvent>) {
-        let room = self.held.len() < self.caps.lanes;
+        let room = self.room();
         let stepped = match (self.held.iter_mut().find(|held| held.lane == lane), event) {
             (None, Some(LaneEvent::Opened)) if room && lane.dir() != Dir::Up => {
                 self.held.push(Held::new(lane));

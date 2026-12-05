@@ -106,7 +106,10 @@ pub struct Limits {
     /// [`LinkStats::lanes`] counts them: a lane with nothing queued is one.
     /// At it, a `send` or `send_until` that would open a lane fails with
     /// [`LinkError::Full`], and a peer's `Opened` is dropped: the machine is
-    /// stepped with nothing of that lane. The edge is not told, and no reset
+    /// stepped with nothing of that lane. A reset or a stop not handed to
+    /// the edge yet holds a place as a lane does, until the next hand-over,
+    /// so a lane opened and ended in one step frees its place after it.
+    /// The edge is not told of a dropped `Opened`, and no reset
     /// or stop is sent for it: the cap bounds what the session holds, and an
     /// edge bounds the streams it accepts by its transport's own limit.
     pub lanes: usize,
@@ -127,7 +130,7 @@ pub struct Limits {
     pub stuck: Option<Duration>,
     /// Lane frames handed to the edge in one poll. When it is spent and
     /// frames remain, the session wakes itself and returns. Datagrams and
-    /// lane ends are not counted: [`Self::datagrams`] and the lanes in use
+    /// lane ends are not counted: [`Self::datagrams`] and [`Self::lanes`]
     /// bound them. The same number, counted on its own, bounds the inputs
     /// one poll reads from the link: at most one of them is stepped, and
     /// one the lane table drops counts like any other. When the reads are
