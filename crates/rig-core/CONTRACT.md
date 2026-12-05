@@ -145,11 +145,20 @@ FIN or a close status that left cannot be taken back, so a close that passes its
 to the caller and drops what remains, and to the peer it may already look orderly. A successful close means the queued reliable frames were handed over and the edge's shutdown settled; it
 is not the peer's acknowledgement of anything, and a peer's reply still in flight on an owned connection may be
 cut by the close. An abort asks for resets and stops; it does not promise the peer saw them. A close status the
-transport cannot carry fails with `Unsupported` before anything is sent. A close begun while the link is still
+transport cannot carry fails with `Unsupported` before anything is sent. On a folded link that includes a
+status asked for after `finish(MAIN)`: the sink is closed, or closing, and the close fails instead of
+settling without it. A close begun while the link is still
 opening waits for the opening, inside the same bound; it never reports success by dropping the opening. The
 close budget is checked first in every poll of a close, by either way of closing: once it is spent the result
 is `CloseTimedOut`, also when the edge's shutdown would have been ready in that poll, and nothing more is
 handed over. So a close never reports success past its bound.
+
+Once a step called `Tx::close` the link is not read (turn rule 5). Two things follow:
+
+1. Nothing the peer does is seen during the close. A peer's `Stopped` cannot clear a lane that is blocked,
+   and a peer's `Closed` or `Reset` is not stepped. The close ends only by settling, by an error of the edge,
+   or as `CloseTimedOut`.
+2. The machine is never stepped with `Input::Closed` for a close it began.
 
 An edge must not spawn a task or sleep in `Drop` to get per-stream resets out before a connection close:
 that fails without the runtime it was written for, and on wasm. A stream type that finishes when dropped is

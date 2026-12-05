@@ -337,6 +337,10 @@ impl<Up, Down> Folded<Up, Down> {
     }
 }
 
+/// The frames one poll of a folded close reads and discards before it
+/// wakes itself and is pending.
+const DISCARDS: usize = 64;
+
 fn unsupported<L: Lane>(lane: L, what: &'static str) -> ProviderError {
     LinkError::unsupported_on(lane, what).into()
 }
@@ -430,6 +434,11 @@ where
         let Some(up) = &mut this.up else {
             return Poll::Ready(Ok(()));
         };
+        // A sink that is closed, or closing, for a finished main lane takes no status.
+        if close.is_some() && this.finishing && !this.status_sent {
+            let what = "a close status after the main lane finished";
+            return Poll::Ready(Err(unsupported(L::MAIN, what)));
+        }
         if !this.sink_closed {
             if let Some(close) = close.filter(|_| !this.status_sent) {
                 ready!(up.as_mut().poll_ready(cx))?;
@@ -441,7 +450,12 @@ where
         }
         // Settled when the peer's side ended too: its close, or the stream's
         // end. Frames read meanwhile are discarded; a read error is the close's.
-        while let Some(down) = &mut this.down {
+        // A peer that never stops sending must not keep this poll: the caller's bound is
+        // checked between polls.
+        for _ in 0..DISCARDS {
+            let Some(down) = &mut this.down else {
+                return Poll::Ready(Ok(()));
+            };
             match ready!(down.as_mut().poll_next(cx)) {
                 Some(Ok(Recv::Closed(_))) | None => this.down = None,
                 Some(Err(error)) => {
@@ -451,6 +465,10 @@ where
                 Some(Ok(_)) => {}
             }
         }
-        Poll::Ready(Ok(()))
+        if this.down.is_none() {
+            return Poll::Ready(Ok(()));
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }

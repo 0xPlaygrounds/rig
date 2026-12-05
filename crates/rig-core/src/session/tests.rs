@@ -1138,7 +1138,11 @@ mod lanes {
             .extend((0..5).map(|frame| Recv::Frame(L::A, frame)));
         while session.poll_turn(cx, &now).is_ready() {}
         assert_eq!(link.script().inbound.len(), 3);
-        assert_eq!(run(&mut session, &now).0.len(), 2);
+        let taken: Vec<_> = std::iter::from_fn(|| session.event()).collect();
+        assert_eq!(taken, [(L::A, 0), (L::A, 1)]);
+        assert_eq!(run(&mut session, &now).0, [(L::A, 2), (L::A, 3)]);
+        assert_eq!(run(&mut session, &now).0, [(L::A, 4)]);
+        assert!(link.script().inbound.is_empty());
     }
 
     #[test]
@@ -1181,6 +1185,114 @@ mod lanes {
         let (events, last) = run(&mut session, &now);
         assert!(events.is_empty() && matches!(last, Last::Done));
         assert_eq!(link.script().closed, Some(None));
+    }
+
+    #[test]
+    fn a_bound_too_long_for_the_clock_to_reach_arms_no_timer_and_ends_nothing() {
+        let now = kit::Manual::default();
+        now.set(SEC);
+        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+        let unbounded = || {
+            let (session, link) = session(None);
+            let stuck = Some(Duration::MAX);
+            let limits = Limits {
+                stuck,
+                ..Limits::default()
+            };
+            (session.with_limits(limits), link)
+        };
+        // A blocked send, then the machine's close behind it.
+        let (mut session, link) = unbounded();
+        run(&mut session, &now);
+        link.script().blocked.push(L::B);
+        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
+        assert!(matches!(run(&mut session, &now).1, Last::More));
+        assert!(ask(&mut session, &now, Ask::Close).is_ok());
+        assert!(matches!(run(&mut session, &now).1, Last::More));
+        now.advance(FAR);
+        assert!(matches!(run(&mut session, &now).1, Last::More));
+        // The owner's close.
+        let (mut session, link) = unbounded();
+        run(&mut session, &now);
+        link.script().settles = false;
+        let mut closing = Box::pin(session.close(&now));
+        assert!(closing.as_mut().poll(cx).is_pending());
+        now.advance(FAR);
+        assert!(closing.as_mut().poll(cx).is_pending());
+    }
+
+    #[test]
+    fn a_session_whose_opening_failed_closes_without_polling_the_opening_again() {
+        let now = kit::Manual::default();
+        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+        // `Relay` goes on after `Failed`. A completed opening panics if it is polled again.
+        let mut session = Session::new(Relay(None), Opening::failed(ProviderError::Truncated));
+        assert!(matches!(
+            session.poll_turn(cx, &now),
+            Poll::Ready(Ok(ControlFlow::Continue(())))
+        ));
+        let mut closing = Box::pin(session.close(&now));
+        assert!(matches!(closing.as_mut().poll(cx), Poll::Ready(Ok(_))));
+    }
+
+    /// Sends a frame when its link ends, and goes on.
+    struct Parting;
+
+    impl Machine for Parting {
+        type Link = Two;
+        type Command = ();
+        type Event = ();
+
+        fn step(&mut self, _now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Turn {
+            if let Input::Closed(_) = input {
+                out.send(L::A, 1)?;
+            }
+            Ok(ControlFlow::Continue(()))
+        }
+    }
+
+    #[test]
+    fn an_ended_session_hands_nothing_over_and_checks_no_bound() {
+        let now = kit::Manual::default();
+        // A close that settled: a turn past the close's bound is the end, not a timeout.
+        let (mut session, link) = session(None);
+        run(&mut session, &now);
+        assert!(ask(&mut session, &now, Ask::Close).is_ok());
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+        assert_eq!(link.script().closed, Some(None));
+        now.advance(11 * SEC);
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+
+        // An abort with a reliable frame queued: a turn past the stuck bound is the end.
+        let (mut session, link) = self::session(None);
+        run(&mut session, &now);
+        link.script().blocked.push(L::B);
+        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
+        run(&mut session, &now);
+        session.abort();
+        now.advance(11 * SEC);
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+
+        // The link's end: a frame still queued is not handed to the link after it.
+        let (mut session, link) = self::session(None);
+        run(&mut session, &now);
+        link.script().blocked.push(L::B);
+        assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
+        run(&mut session, &now);
+        link.script().inbound.push_back(Recv::Closed(None));
+        let (events, last) = run(&mut session, &now);
+        assert!(events == [(L::A, 204)] && matches!(last, Last::Done));
+        link.script().blocked.clear();
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+        assert!(link.script().sent.is_empty());
+
+        // Nor is what the machine queued in the step that was given the end.
+        let link = Memory::<Two>::default();
+        let mut session = Session::from_opened(Parting, link.opened());
+        run(&mut session, &now);
+        link.script().inbound.push_back(Recv::Closed(None));
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+        assert!(link.script().sent.is_empty());
     }
 
     /// A link whose lane becomes ready only after `late` of the clock has gone by.
@@ -1465,6 +1577,76 @@ mod lanes {
         );
         // The frame queued before the close left; the sink was never closed in order.
         assert_eq!(log.lock().map(|log| log.clone()).ok(), Some(vec!["frame"]));
+    }
+
+    #[test]
+    fn a_folded_link_refuses_a_close_status_once_its_main_lane_finished() {
+        let now = kit::Manual::default();
+        let what = "a close status after the main lane finished";
+        // The sink closed for the finish, or is still closing: neither takes the status.
+        for settles in [true, false] {
+            let (mut session, link) = folded();
+            run(&mut session, &now);
+            link.script().settles = settles;
+            assert!(session.command(now.now(), 8).is_ok());
+            assert!(matches!(run(&mut session, &now).1, Last::More));
+            assert_eq!(link.script().closed, settles.then_some(None));
+            assert!(session.command(now.now(), 9).is_ok());
+            // The peer's end would settle a close that had dropped the status in silence.
+            link.script().inbound.push_back(Recv::Closed(None));
+            let refused = failed(run(&mut session, &now).1);
+            assert!(
+                matches!(&refused, Some(LinkError::Unsupported { what: got, .. }) if *got == what),
+                "{refused:?}"
+            );
+            assert_eq!(link.script().closed, settles.then_some(None));
+            assert_eq!(link.links(), 0);
+        }
+    }
+
+    #[test]
+    fn a_folded_close_gives_the_poll_back_while_the_peer_never_stops_sending() {
+        use futures::SinkExt;
+        let now = kit::Manual::default();
+        for by_machine in [true, false] {
+            // Always ready with an ordinary frame; a close that reads it without end fails here.
+            let reads = AtomicU64::new(0);
+            let down = futures::stream::poll_fn(move |_| {
+                let read = reads.fetch_add(1, Ordering::Relaxed);
+                assert!(
+                    read < 100_000,
+                    "one poll of a folded close reads without end"
+                );
+                Poll::Ready(Some(Ok(Recv::Frame(L::A, 0))))
+            });
+            let up = futures::sink::drain().sink_map_err(|never| match never {});
+            let mut session = Session::from_opened(Folds, Opened::duplex(up, down));
+            let wakes = Arc::new(Wakes(AtomicU64::new(0)));
+            let waker = std::task::Waker::from(wakes.clone());
+            let cx = &mut Context::from_waker(&waker);
+            let timed_out = |closed: Poll<Turn>| match closed {
+                Poll::Ready(turn) => link_error(turn) == Some(LinkError::CloseTimedOut(10 * SEC)),
+                Poll::Pending => false,
+            };
+            if by_machine {
+                assert!(session.command(now.now(), 9).is_ok());
+                // The link opens, then the close is driven: it returns, and asks to be polled again.
+                assert!(session.poll_turn(cx, &now).is_ready());
+                assert!(session.poll_turn(cx, &now).is_pending());
+                assert!(wakes.0.load(Ordering::Relaxed) > 0);
+                now.advance(10 * SEC);
+                assert!(timed_out(session.poll_turn(cx, &now)));
+            } else {
+                let mut closing = Box::pin(session.close(&now));
+                assert!(closing.as_mut().poll(cx).is_pending());
+                assert!(wakes.0.load(Ordering::Relaxed) > 0);
+                now.advance(10 * SEC);
+                let closed = closing.as_mut().poll(cx);
+                assert!(timed_out(
+                    closed.map(|closed| closed.map(|_| ControlFlow::Break(())))
+                ));
+            }
+        }
     }
 
     /// Ends a reply when its lane finishes (right), or when a control frame says so (wrong).

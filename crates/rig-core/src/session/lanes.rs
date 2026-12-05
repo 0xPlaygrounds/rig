@@ -190,7 +190,7 @@ impl<P: Protocol> Lanes<P> {
         }
         if until.is_none()
             && (reliable >= limits.reliable_frames
-                || (size > 0 && reliable_bytes.saturating_add(size) > limits.reliable_bytes))
+                || size > limits.reliable_bytes.saturating_sub(reliable_bytes))
         {
             let (lane, frames, bytes) = (name(lane), reliable, reliable_bytes);
             return Err(LinkError::Full {
@@ -219,8 +219,7 @@ impl<P: Protocol> Lanes<P> {
                 while fits
                     && out.expirable > 0
                     && (out.expirable >= limits.expirable_frames
-                        || (size > 0
-                            && out.expirable_bytes.saturating_add(size) > limits.expirable_bytes))
+                        || size > limits.expirable_bytes.saturating_sub(out.expirable_bytes))
                 {
                     let mut first = true;
                     let shed = out.shed(|q| q.until.is_some() && std::mem::take(&mut first));
@@ -460,7 +459,8 @@ impl<P: Protocol> Lanes<P> {
             .min();
         let moved = self.all().filter(|out| out.holds()).map(|out| out.moved);
         let stuck = self.limits.stuck.filter(|_| !closing).zip(moved.min());
-        let stuck = stuck.map(|(stuck, moved)| moved + stuck);
+        // A bound past what a `Duration` holds arms no timer.
+        let stuck = stuck.and_then(|(stuck, moved)| moved.checked_add(stuck));
         [expiry, stuck].into_iter().flatten().min()
     }
 

@@ -367,6 +367,47 @@ fn a_first_send_the_reliable_limit_refuses_opens_no_lane() {
     assert!(real.link.script().ends.is_empty() && real.failed.is_none());
 }
 
+/// A wire whose frame 0 reports the largest size there is, and any other 1.
+struct Huge;
+
+impl Protocol for Huge {
+    type Dial = ();
+    type Up = u8;
+    type Down = u8;
+    type Lane = L;
+    type Mode = Ordered;
+
+    fn size(frame: &u8) -> usize {
+        match frame {
+            0 => usize::MAX,
+            _ => 1,
+        }
+    }
+}
+
+#[test]
+fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
+    let far = Some(std::time::Duration::from_secs(3600));
+    let mut lanes = super::Lanes::<Huge>::default();
+    lanes.limits.reliable_bytes = usize::MAX;
+    lanes.limits.expirable_bytes = usize::MAX;
+    // Reliable: the cap is spent, so the next frame is refused.
+    assert!(lanes.send(L::Main, 0, None).is_ok());
+    let full = lanes.send(L::Main, 1, None);
+    assert!(
+        matches!(
+            &full,
+            Err(ProviderError::Link(LinkError::Full { frames: 1, bytes, .. })) if *bytes == usize::MAX
+        ),
+        "{full:?}"
+    );
+    // Expirable: the next frame makes its room from the one that fills the cap.
+    assert!(lanes.send(L::Both(1), 0, far).is_ok());
+    assert!(lanes.send(L::Both(1), 1, far).is_ok());
+    assert_eq!((lanes.stats.evicted, lanes.expirable()), (1, 1));
+    assert_eq!(lanes.queued(L::Both(1)), 1);
+}
+
 fn opened(lane: L) -> Op<L> {
     Op::Event(lane, LaneEvent::Opened)
 }

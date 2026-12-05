@@ -314,6 +314,12 @@ impl<P: Protocol, E> Tx<P, E> {
     /// is stepped with no more of its frames or lane events, and what the
     /// peer still sends is the edge's to discard while its shutdown
     /// settles. The turn that settles it is `Break`.
+    ///
+    /// Two things follow from not reading. A peer's `Stopped` cannot clear
+    /// a lane that is blocked and a peer's `Closed` or `Reset` is not seen,
+    /// so the close ends only by settling, by an error of the edge, or as
+    /// [`LinkError::CloseTimedOut`]. And the machine is never stepped with
+    /// [`Input::Closed`] for a close it began.
     pub fn close(&mut self, close: Option<Close>) {
         self.close = Some(close);
     }
@@ -675,6 +681,10 @@ impl<M: Machine> Session<M> {
     /// same poll, up to [`Limits::budget`] inputs read in one poll: after
     /// that many, all dropped, the turn wakes itself and is pending.
     pub fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &impl Clock) -> Poll<Turn> {
+        // An ended session hands nothing over and checks no bound.
+        if self.over || matches!(self.link, State::Closed) {
+            return Poll::Ready(Ok(ControlFlow::Break(())));
+        }
         let mut budget = self.tx.lanes.limits.budget.max(1);
         let mut reads = budget;
         loop {
@@ -693,14 +703,17 @@ impl<M: Machine> Session<M> {
                 self.tx.close.is_none() && self.tx.events.len() < self.tx.lanes.limits.events;
             let polled = match &mut self.link {
                 State::Closed => return Poll::Ready(Ok(ControlFlow::Break(()))),
-                _ if self.over => return Poll::Ready(Ok(ControlFlow::Break(()))),
                 _ if past.is_some() && past == self.late => Poll::Ready(Input::Tick),
                 State::Opening(opening) => Pin::new(opening).poll(cx).map(|opened| match opened {
                     Ok(Opened { frames, meta, .. }) => {
                         self.link = State::Open(frames);
                         Input::Opened(meta)
                     }
-                    Err(error) => Input::Failed(error),
+                    Err(error) => {
+                        // A completed opening is not polled again, by a later close either.
+                        self.link = State::Closed;
+                        Input::Failed(error)
+                    }
                 }),
                 State::Open(frames) if reading => frames.poll_recv(cx).map(|next| match next {
                     Ok(Recv::Frame(lane, frame)) => Input::Frame(lane, frame),
@@ -715,10 +728,11 @@ impl<M: Machine> Session<M> {
                 Poll::Ready(input) => input,
                 Poll::Pending => {
                     // One timer, for the earliest of the deadline, the next expiry and the bounds.
+                    // A bound past what a `Duration` holds arms none.
                     let bound = self
                         .closing
                         .zip(self.tx.lanes.limits.stuck)
-                        .map(|(at, stuck)| at + stuck);
+                        .and_then(|(at, stuck)| at.checked_add(stuck));
                     let queues = self.tx.lanes.wake_at(self.tx.close.is_some());
                     let wake = [due, queues, bound].into_iter().flatten().min();
                     let Some(at) = wake else {
@@ -807,7 +821,7 @@ impl<M: Machine> Session<M> {
         let mut flow = self.machine.step(now, input, &mut self.tx);
         self.over = last || !matches!(flow, Ok(ControlFlow::Continue(())));
         // The step took time: the clock is read again before its frames are handed over.
-        if let Some((cx, clock, budget)) = pump.filter(|_| flow.is_ok() && self.tx.pending())
+        if let Some((cx, clock, budget)) = pump.filter(|_| !self.over && self.tx.pending())
             && let Err(error) = self
                 .tx
                 .lanes
@@ -918,7 +932,9 @@ impl<M: Machine> Session<M> {
     pub async fn close(mut self, clock: &impl Clock) -> Result<M, ProviderError> {
         self.tx.close.get_or_insert(None);
         let (bound, began) = (self.tx.lanes.limits.stuck, clock.now());
-        let mut timer = bound.map(|bound| Box::pin(clock.wait_until(began + bound)));
+        // A bound past what a `Duration` holds arms no timer: each poll still checks it.
+        let at = bound.and_then(|bound| began.checked_add(bound));
+        let mut timer = at.map(|at| Box::pin(clock.wait_until(at)));
         let closed = std::future::poll_fn(|cx| {
             // Past the bound nothing more is handed over, and no shutdown is accepted.
             let now = clock.now();
