@@ -478,3 +478,6 @@ impl<P: Protocol> Lanes<P> {
         self.all().map(|out| out.expirable).sum()
     }
 }
+
+#[cfg(test)]
+mod tests;

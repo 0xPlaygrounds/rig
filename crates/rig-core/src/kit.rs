@@ -1,7 +1,8 @@
 //! The test kit of the link contract: a memory link with real lanes and
 //! scripted per-lane readiness, the same as a folded link, a manual clock,
 //! and seeded interleavings to show a machine does not depend on order
-//! between lanes.
+//! between lanes. [`model`] holds the lane lifecycle as a model, to compare
+//! a session on any edge with.
 //!
 //! ```
 //! use rig_core::kit::interleave;
@@ -9,6 +10,8 @@
 //! let merged = interleave(7, vec![vec![1, 2], vec![10, 20]]);
 //! assert_eq!(merged.len(), 4);
 //! ```
+
+pub mod model;
 
 use std::collections::VecDeque;
 use std::fmt::Debug;
