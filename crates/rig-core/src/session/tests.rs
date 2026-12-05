@@ -1028,6 +1028,35 @@ mod lanes {
         assert_eq!(link.script().sent, [(L::A, 1)]);
     }
 
+    /// Stops the first lane its peer opens, and ends.
+    struct Declines;
+
+    impl Machine for Declines {
+        type Link = Two;
+        type Command = ();
+        type Event = ();
+
+        fn step(&mut self, _now: Duration, input: Input<(), Two>, out: &mut Tx<Two, ()>) -> Turn {
+            let Input::Lane(lane, LaneEvent::Opened) = input else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            out.stop(lane, 9)?;
+            Ok(ControlFlow::Break(()))
+        }
+    }
+
+    #[test]
+    fn a_lane_end_alone_is_handed_over_in_the_turn_of_the_step_that_made_it() {
+        let now = clock();
+        let link = Memory::<Two>::default();
+        let opened = Recv::Lane(L::Peer, LaneEvent::Opened);
+        link.script().inbound.push_back(opened);
+        let mut session = Session::from_opened(Declines, link.opened());
+        // Nothing is queued and no lane is finishing: the stop is all that waits for the edge.
+        assert!(matches!(run(&mut session, &now).1, Last::Done));
+        assert_eq!(link.script().ends, [(L::Peer, End::Stop(9))]);
+    }
+
     /// A wire whose every frame reports the largest size there is.
     struct Vast;
 
