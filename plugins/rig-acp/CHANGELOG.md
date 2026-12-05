@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/rig-acp-v0.47.2...rig-acp-v0.48.0) - 2026-12-05
+
+### Other
+
+- [**breaking**] delete the unread Serve::Family, Served and family::Dynamic ([#3512](https://github.com/0xPlaygrounds/rig/pull/3512)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3512
+- wait for conditions, not timeouts, in the slowest timing tests ([#3504](https://github.com/0xPlaygrounds/rig/pull/3504)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3504
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-acp-v0.47.0...rig-acp-v0.47.1) - 2026-11-25
 
 ### Other

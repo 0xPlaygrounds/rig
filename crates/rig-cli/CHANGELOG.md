@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/rig-cli-v0.47.2...rig-cli-v0.48.0) - 2026-12-05
+
+### Fixed
+
+- *(rig-basics)* a --json run whose stdin ended at once still says why it cannot start ([#3571](https://github.com/0xPlaygrounds/rig/pull/3571)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- corrections to the agent guide and help-agents from an audit against the code ([#3576](https://github.com/0xPlaygrounds/rig/pull/3576)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3576
+- *(rig-cli)* correct help-agents on stop, recalled messages and stopped-call usage ([#3568](https://github.com/0xPlaygrounds/rig/pull/3568)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.2](https://github.com/0xPlaygrounds/rig/compare/rig-cli-v0.47.1...rig-cli-v0.47.2) - 2026-12-02
 
 ### Fixed

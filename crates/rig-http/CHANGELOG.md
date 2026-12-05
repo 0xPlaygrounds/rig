@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/rig-http-v0.47.2...rig-http-v0.48.0) - 2026-12-05
+
+### Fixed
+
+- *(rig-http)* SSE recording mode is chosen per push, so later pushes keep the size limit ([#3543](https://github.com/0xPlaygrounds/rig/pull/3543)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- *(rig-http)* [**breaking**] inline RecordedSseEvent into SseBatch ([#3529](https://github.com/0xPlaygrounds/rig/pull/3529)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.47.0](https://github.com/0xPlaygrounds/rig/compare/rig-http-v0.46.0...rig-http-v0.47.0) - 2026-11-20
 
 ### Fixed
