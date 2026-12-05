@@ -30,10 +30,12 @@ pub(crate) enum Closing {
     /// Nobody asked.
     #[default]
     No,
-    /// Asked for, with this status. No hand-over has seen it yet.
-    Asked(Option<Owed<Close>>),
-    /// A hand-over began it at this time: its bound runs.
-    Begun(Option<Owed<Close>>, At),
+    /// Asked for, with this status. `began`: when its first hand-over saw
+    /// it, from which its bound runs; `None` until then.
+    Asked {
+        status: Option<Owed<Close>>,
+        began: Option<At>,
+    },
     /// The link is gone. `status`: one was asked for, and was taken by the
     /// edge or went with the link.
     Ended { status: bool },
@@ -52,22 +54,25 @@ impl Closing {
     /// Ask for a close. The first call decides the status.
     pub(crate) fn ask(&mut self, status: Option<Close>) {
         match self {
-            Self::No => *self = Self::Asked(status.map(Owed::new)),
-            Self::Asked(_) | Self::Begun(..) | Self::Ended { .. } => {}
+            Self::No => {
+                let (status, began) = (status.map(Owed::new), None);
+                *self = Self::Asked { status, began };
+            }
+            Self::Asked { .. } | Self::Ended { .. } => {}
         }
     }
 
     pub(crate) fn asked(&self) -> bool {
         match self {
             Self::No => false,
-            Self::Asked(_) | Self::Begun(..) | Self::Ended { .. } => true,
+            Self::Asked { .. } | Self::Ended { .. } => true,
         }
     }
 
     /// The status to shut the edge down with.
     pub(crate) fn status(&self) -> Option<&Close> {
         match self {
-            Self::Asked(status) | Self::Begun(status, _) => status.as_ref().map(Owed::peek),
+            Self::Asked { status, .. } => status.as_ref().map(Owed::peek),
             Self::No | Self::Ended { .. } => None,
         }
     }
@@ -75,7 +80,7 @@ impl Closing {
     /// Whether a status was asked for.
     pub(crate) fn owes_status(&self) -> bool {
         match self {
-            Self::Asked(status) | Self::Begun(status, _) => status.is_some(),
+            Self::Asked { status, .. } => status.is_some(),
             Self::Ended { status } => *status,
             Self::No => false,
         }
@@ -85,20 +90,9 @@ impl Closing {
     /// begins at the first check that sees it, and is over once `stuck` has
     /// passed since. The permit is for one act.
     pub(crate) fn check(&mut self, now: At, stuck: Option<Duration>) -> Result<Within, LinkError> {
-        let began = match std::mem::take(self) {
-            Self::No => return Ok(Within(())),
-            Self::Asked(status) => {
-                *self = Self::Begun(status, now);
-                now
-            }
-            Self::Begun(status, began) => {
-                *self = Self::Begun(status, began);
-                began
-            }
-            Self::Ended { status } => {
-                *self = Self::Ended { status };
-                return Ok(Within(()));
-            }
+        let began = match self {
+            Self::No | Self::Ended { .. } => return Ok(Within(())),
+            Self::Asked { began, .. } => *began.get_or_insert(now),
         };
         match stuck.filter(|bound| now.since(began) >= *bound) {
             Some(bound) => Err(LinkError::CloseTimedOut(bound)),
@@ -110,8 +104,10 @@ impl Closing {
     /// `Duration` holds has no time.
     pub(crate) fn bound(&self, stuck: Option<Duration>) -> Option<At> {
         match self {
-            Self::Begun(_, began) => stuck.and_then(|stuck| began.after(stuck)),
-            Self::No | Self::Asked(_) | Self::Ended { .. } => None,
+            Self::Asked { began, .. } => began
+                .zip(stuck)
+                .and_then(|(began, stuck)| began.after(stuck)),
+            Self::No | Self::Ended { .. } => None,
         }
     }
 
@@ -119,7 +115,7 @@ impl Closing {
     pub(crate) fn end(&mut self, fate: Fate) {
         let status = match std::mem::take(self) {
             Self::No => return,
-            Self::Asked(status) | Self::Begun(status, _) => status,
+            Self::Asked { status, .. } => status,
             Self::Ended { status } => {
                 *self = Self::Ended { status };
                 return;

@@ -210,7 +210,7 @@ pub(super) struct Lanes<P: Protocol> {
     /// The other held lanes, by first use.
     rest: Vec<Held<P::Lane, P::Up>>,
     /// Lane ends due at the next hand-over, in the order they became due.
-    ends: VecDeque<(P::Lane, End)>,
+    ends: Vec<(P::Lane, End)>,
     pub(super) limits: Limits,
     pub(super) stats: LinkStats,
     pub(super) reliable: usize,
@@ -224,7 +224,7 @@ impl<P: Protocol> Default for Lanes<P> {
         Self {
             main: Held::new(P::Lane::MAIN, At::default()),
             rest: Vec::new(),
-            ends: VecDeque::new(),
+            ends: Vec::new(),
             limits: Limits::default(),
             stats: LinkStats::default(),
             reliable: 0,
@@ -558,11 +558,15 @@ impl<P: Protocol> Lanes<P> {
         for out in std::iter::once(&mut self.main).chain(&mut self.rest) {
             if out.send == Sending::Finishing && out.queue.is_empty() {
                 out.send = Sending::Over(EndedBy::Finished);
-                self.ends.push_back((out.lane, End::Finish));
+                self.ends.push((out.lane, End::Finish));
             }
         }
         self.rest.retain(Held::live);
-        self.ends.pop_front()
+        // The few ends there are leave in the order they became due.
+        match self.ends.is_empty() {
+            true => None,
+            false => Some(self.ends.remove(0)),
+        }
     }
 
     /// Whether any lane holds a frame.

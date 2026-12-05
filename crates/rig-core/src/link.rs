@@ -507,3 +507,7 @@ where
             .drive::<D, U, L>(cx, fold::Call::Close { status }, close)
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects, clippy::wildcard_enum_match_arm)]
+mod tests;
