@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://crates.io/crates/rig"><img src="https://img.shields.io/crates/v/rig.svg" alt="crates.io"></a>
-  <a href="https://crates.io/crates/rig-core"><img src="https://img.shields.io/crates/d/rig-core.svg?label=downloads" alt="rig-core downloads"></a>
+  <a href="https://crates.io/crates/rig"><img src="https://img.shields.io/crates/d/rig-core.svg?label=downloads" alt="rig-core downloads"></a>
   <a href="https://docs.rs/rig"><img src="https://img.shields.io/docsrs/rig" alt="docs.rs"></a>
   <a href="https://discord.gg/playgrounds"><img src="https://img.shields.io/discord/511303648119226382?label=Discord" alt="Discord"></a>
   <a href="https://ryzome.ai"><img src="img/ryzome-badge.svg" alt="Ryzome"></a>
@@ -27,6 +27,29 @@
   <a href="docs/agent.md">Agent guide</a> ·
   <a href="crates/rig-harness/PLUGINS.md">Plugin guide</a>
 </p>
+
+## The coding agent
+
+```bash
+cargo install rig
+rig
+```
+
+The first `rig` builds the agent, which takes several minutes, and opens it.
+It needs Rust 1.97.1 or newer and runs on Linux and macOS.
+
+- `/login` signs in or saves an API key. An exported key such as
+  `OPENAI_API_KEY` works too.
+- `/model` picks a model and `/help` lists the commands.
+- `rig -p "fix the failing test"` answers one prompt and exits.
+- `/reload` rebuilds the agent with your changes and keeps the session.
+
+Its tools, commands, sessions, sign-in and terminal view are each a Bevy
+plugin, so any of them can be turned off, replaced or added to. The
+[agent guide](docs/agent.md) covers the rest, and the
+[plugin guide](crates/rig-harness/PLUGINS.md) shows how to write one. Both
+describe `main`; each release's guide is on its tag, such as
+[0.47.0's](https://github.com/0xPlaygrounds/rig/blob/v0.47.0/docs/agent.md).
 
 ## The library
 
@@ -62,29 +85,6 @@ async fn main() -> anyhow::Result<()> {
 Integrations such as vector stores, local models and saved conversations are
 Cargo features, for example `cargo add rig --features memory,fastembed`.
 [docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
-
-## The coding agent
-
-```bash
-cargo install rig
-rig
-```
-
-The first `rig` builds the agent, which takes several minutes, and opens it.
-It needs Rust 1.97.1 or newer and runs on Linux and macOS.
-
-- `/login` signs in or saves an API key. An exported key such as
-  `OPENAI_API_KEY` works too.
-- `/model` picks a model and `/help` lists the commands.
-- `rig -p "fix the failing test"` answers one prompt and exits.
-- `/reload` rebuilds the agent with your changes and keeps the session.
-
-Its tools, commands, sessions, sign-in and terminal view are each a Bevy
-plugin, so any of them can be turned off, replaced or added to. The
-[agent guide](docs/agent.md) covers the rest, and the
-[plugin guide](crates/rig-harness/PLUGINS.md) shows how to write one. Both
-describe `main`; each release's guide is on its tag, such as
-[0.47.0's](https://github.com/0xPlaygrounds/rig/blob/v0.47.0/docs/agent.md).
 
 ## Community
 
