@@ -103,7 +103,7 @@ fn show(
         let model = match (label, model) {
             (Some(label), _) => &label.0,
             (None, Some(model)) => &model.0,
-            (None, None) => "no model: /model picks one",
+            (None, None) => super::NO_MODEL,
         };
         items.show(MODEL.says(model, Tone::Bold));
         let effort = effort_name(connection, effort);

@@ -189,7 +189,7 @@ fn the_mark_pulses_while_the_agent_works_and_rests_when_idle() {
 #[cfg(feature = "tui")]
 #[test]
 fn the_whole_mark_pulses_when_the_line_beside_it_wraps() {
-    // Too narrow for "no model: /model picks one" beside the mark.
+    // Too narrow for the line that says there is no model, beside the mark.
     pulses_while_working(40);
 }
 

@@ -32,6 +32,10 @@ use rig_harness::run::{RunStart, RunStartSystems};
 
 pub mod defaults;
 mod pick;
+
+/// What the terminal view says in place of the model of an agent with none.
+#[cfg(feature = "tui")]
+pub(crate) const NO_MODEL: &str = "no model: /login signs in, /model picks one";
 #[cfg(feature = "tui")]
 mod tui;
 

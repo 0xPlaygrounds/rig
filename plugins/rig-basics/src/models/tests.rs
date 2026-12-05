@@ -218,7 +218,7 @@ fn the_picker_lists_contributed_choices_first_and_the_status_line_their_label() 
     app.update();
     let shown = app.world().get::<rig_tui::StatusItems>(agent);
     let says = |text: &str| shown.is_some_and(|items| items.iter().any(|item| item.text == text));
-    assert!(says("no model: /model picks one"), "{shown:?}");
+    assert!(says(NO_MODEL), "{shown:?}");
 }
 
 /// What `[model]` of `settings.toml` holds before each test, with a

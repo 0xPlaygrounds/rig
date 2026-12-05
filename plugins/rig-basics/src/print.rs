@@ -778,8 +778,8 @@ fn drive(
                     FirstPick::Nothing(refused) => {
                         let why = match refused {
                             Some(refused) => format!("no model can be reached: {refused}"),
-                            None => "no model can be reached: set a provider's API key, or \
-                                     name one with --model"
+                            None => "no model can be reached: set a provider's API key, sign \
+                                     in with /login, or name one with --model"
                                 .to_owned(),
                         };
                         let ended = ended(Some(agent), 1);

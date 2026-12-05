@@ -272,8 +272,9 @@ fn a_refused_command_comes_back_whole_and_enter_sends_it_as_a_message() {
             .map(|(_, notice)| notice.text.as_str())
             .collect();
         assert_eq!(input.text(), typed);
+        // The agent has no model, so nothing promises to send it to one.
         assert!(
-            matches!(shown.as_slice(), [.., last] if last.starts_with(why)),
+            matches!(shown.as_slice(), [.., last] if last == &why),
             "{shown:?}"
         );
     }
@@ -309,6 +310,27 @@ fn a_refused_command_typed_again_after_ctrl_c_is_refused_again() {
     assert!(delivered(&app).is_empty(), "{:?}", delivered(&app));
     press(&mut app, "enter");
     assert_eq!(delivered(&app), ["/zzzfoo"]);
+}
+
+/// A refused command says Enter sends it to the model once the agent has
+/// one.
+#[test]
+fn a_refused_command_names_the_model_for_an_agent_that_has_one() {
+    let (mut app, agent) = view_app();
+    let world = app.world_mut();
+    world
+        .entity_mut(agent)
+        .insert(ModelChoice("vendor/model".to_owned()));
+    world.write_message(rig_ecs::inbox::Recalled {
+        agent,
+        text: "/zzzfoo".to_owned(),
+        why: Some("Unknown command /zzzfoo.".to_owned()),
+    });
+    assert!(world.run_system_once(view::recall_messages).is_ok());
+    let notices = world.resource::<view::Notices>();
+    let last = notices.numbered().last().map(|(_, notice)| &notice.text);
+    let said = "Unknown command /zzzfoo. Enter sends it to the model as it is.";
+    assert_eq!(last.map(String::as_str), Some(said));
 }
 
 #[test]

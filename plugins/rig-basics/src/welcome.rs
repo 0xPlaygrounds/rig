@@ -250,7 +250,7 @@ mod tui {
                 Span::from(model).bold(),
                 Span::from(format!(" · reasoning {}", says.reasoning)).dim(),
             ],
-            None => vec![Span::from("no model: /model picks one").dim()],
+            None => vec![Span::from(crate::models::NO_MODEL).dim()],
         };
         let beside = [
             vec![Span::from(format!("rig v{}", says.version)).bold()],

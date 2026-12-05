@@ -27,6 +27,7 @@ use super::pick::PickerInput;
 use super::selection::Selection;
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, NoticeLevel};
 use rig_ecs::inbox::Recalled;
+use rig_ecs::model::ModelChoice;
 use rig_ecs::prelude::{Aside, AsideId, MessageId};
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::prelude::{ExitReason, PluginData};
@@ -812,7 +813,7 @@ const BACK: &str = "Your message is back in the input: press Enter to send it ag
 pub(crate) fn recall_messages(
     mut recalled: MessageReader<Recalled>,
     mut waiting: Local<Vec<Recalled>>,
-    agents: Query<(&AgentId, &Conversation)>,
+    agents: Query<(&AgentId, &Conversation, Has<ModelChoice>)>,
     shown: Res<ShownAgent>,
     (mut view, mut notices): (ResMut<TuiView>, ResMut<Notices>),
     (mut input, showing): (Query<&mut Editor, With<MainEditor>>, Query<&PickerInput>),
@@ -830,18 +831,23 @@ pub(crate) fn recall_messages(
     for recalled in now {
         if let Some(why) = &recalled.why {
             let agent = agents.get(recalled.agent).ok();
+            // Only an agent with a model has one to send it to.
+            let text = match agent {
+                Some((.., true)) => format!("{why} Enter sends it to the model as it is."),
+                _ => why.clone(),
+            };
             notices.keep(ShownNotice {
-                agent: agent.map(|(id, _)| id.clone()),
-                at: agent.and_then(|(id, conversation)| anchor(id, conversation)),
+                agent: agent.map(|(id, ..)| id.clone()),
+                at: agent.and_then(|(id, conversation, _)| anchor(id, conversation)),
                 level: NoticeLevel::Error,
-                text: format!("{why} Enter sends it to the model as it is."),
+                text,
             });
             view.refused = Some(recalled.text.clone());
         } else {
             let agent = agents.get(recalled.agent).ok();
             notices.keep(ShownNotice {
-                agent: agent.map(|(id, _)| id.clone()),
-                at: agent.and_then(|(id, conversation)| anchor(id, conversation)),
+                agent: agent.map(|(id, ..)| id.clone()),
+                at: agent.and_then(|(id, conversation, _)| anchor(id, conversation)),
                 level: NoticeLevel::Info,
                 text: BACK.to_owned(),
             });
