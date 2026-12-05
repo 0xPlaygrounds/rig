@@ -86,6 +86,9 @@ pub trait Lane: Copy + Eq + Hash + Debug + WasmCompatSend + WasmCompatSync + 'st
     /// sender names it with a value that is `Up`, the reader with one that
     /// is `Down`, and the edge maps both to one wire id. `WrongWay` checks
     /// the direction only, not who may speak in the application.
+    ///
+    /// A `Both` name made at run time has one opener on an edge with real
+    /// streams: the protocol says which side opens it.
     fn dir(self) -> Dir {
         Dir::Both
     }
@@ -132,8 +135,8 @@ impl LinkMode for Datagrams {}
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LaneEvent {
-    /// The peer opened it. It comes before any frame of the lane, and opens
-    /// both halves a two-way lane has here.
+    /// The peer opened it. It comes before any frame and any other event
+    /// of the lane, and opens both halves a two-way lane has here.
     Opened,
     /// The peer finished it: every frame it sent on the lane was delivered.
     /// (QUIC FIN.)
@@ -146,7 +149,8 @@ pub enum LaneEvent {
     /// reliable ones too, and a finish not handed over yet. The sending
     /// half stays held, and every send on it is [`LinkError::Ended`], until
     /// the machine calls `finish` or `reset` on it. That lets it go and
-    /// hands nothing to the edge. Do so in the step that gets this event: a
+    /// hands nothing to the edge, which answers the transport's stop
+    /// itself. Do so in the step that gets this event: a
     /// machine that does not keeps one entry per stopped lane, and a
     /// `send(..)?` on the lane ends the session. A stop of a sending half
     /// that is not open, or is over already, is not stepped.
@@ -190,7 +194,8 @@ pub enum Outgoing<U> {
     Frame(U),
     /// The close status to send, last, before the sink is closed. Sent only
     /// when the machine or the owner gave one. A sink that cannot carry it
-    /// returns [`LinkError::Unsupported`] before anything is written.
+    /// returns [`LinkError::Unsupported`] before it writes that status or
+    /// begins its close.
     Close(Close),
 }
 
@@ -209,13 +214,20 @@ pub enum Recv<D, L: Lane = Sole> {
 
 /// The edge-facing side of a link with real lanes. Poll-based and
 /// object-safe. Dropping it aborts: an edge that owns a connection closes
-/// it with its abort code, and one that shares a connection resets every
-/// sending side and stops every reading side of this link. It spawns no
-/// task and does not sleep to do so.
+/// it with its abort code if a native close can still begin, and releases
+/// one whose close already began as it is. One that shares a connection
+/// resets every sending side and stops every reading side of this link. An
+/// edge whose transport has no abort signal may write its transport's only
+/// close, and documents that its peer cannot tell a drop from a close. It
+/// spawns no task and does not sleep to do so.
 pub trait Link<D, U, L: Lane = Sole>: WasmCompatSend + 'static {
     /// The next thing the link has. Never held back by any send. After
     /// `Closed` or an error it is not polled again. A lane the peer opened
-    /// is announced with `Opened` before its first frame. The session steps
+    /// is announced with `Opened` before its first frame and before any
+    /// other event of it; a stream that ended before its name was known is
+    /// the edge's to discard. On an edge with real streams, the peer's
+    /// stream for a two-way name this side's stream holds is an error,
+    /// never a second stream under that name. The session steps
     /// its machine only with what a lane's state allows, so an edge filters
     /// nothing: what it still delivers for a lane after `end(lane, Stop(_))`
     /// is dropped by the session.
@@ -250,6 +262,10 @@ pub trait Link<D, U, L: Lane = Sole>: WasmCompatSend + 'static {
     /// before any was taken, or it is still opening) is ended when it has
     /// it, or by doing nothing. What the transport cannot do (a code too
     /// large for it) is [`LinkError::Unsupported`], never `Ok`.
+    ///
+    /// No call here answers a peer's stop: the edge does that itself, as
+    /// the crate's `CONTRACT.md` says, during a close too. It does not
+    /// reset a stream for this side after `Finish`.
     fn end(self: Pin<&mut Self>, lane: L, how: End) -> Result<(), ProviderError>;
 
     /// Push taken frames towards the wire. The session polls it every turn
@@ -259,7 +275,11 @@ pub trait Link<D, U, L: Lane = Sole>: WasmCompatSend + 'static {
     /// Finish every lane, send `close`, and resolve when the transport's
     /// orderly shutdown has settled (FIN acknowledged, close capsule sent,
     /// closing handshake done). A status the transport cannot carry is
-    /// [`LinkError::Unsupported`] before anything is sent. The session
+    /// [`LinkError::Unsupported`] before that status is sent or the
+    /// shutdown begins, never truncated; frames and lane ends handed over
+    /// before may have gone. On a connection the peer's close has ended
+    /// nothing more can be sent: the shutdown is local, `Ok` with `None`
+    /// and nothing owed, an error otherwise. The session
     /// bounds the wait with its clock and drops the link past the bound;
     /// what was already sent cannot be taken back.
     fn poll_close(
@@ -275,8 +295,9 @@ pub trait DatagramLink<D, U, L: Lane = Sole>: Link<D, U, L> {
     /// and will not evict it to make room for a later one. `Dropped`: the
     /// edge refused it (no room, too large), which is ordinary loss. An edge
     /// refuses rather than letting its stack evict something it already
-    /// took: it checks room and sends as one step, or uses a call of its
-    /// stack that does. An error is a failure of the link, never a way to
+    /// took: it makes one admission attempt that cannot evict. A room query
+    /// followed by a send that may evict is not one. An error is a failure
+    /// of the link, never a way to
     /// say "lost".
     fn datagram(self: Pin<&mut Self>, frame: U) -> Result<Sent, ProviderError>;
 }

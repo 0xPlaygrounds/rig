@@ -153,7 +153,8 @@ impl Default for Limits {
 
 /// What the session did so far. "Taken" is counted once the edge accepted
 /// the hand-over, and means committed to the edge. Nothing here says
-/// "delivered", and an abort is not counted. Byte counts are
+/// "delivered", and an abort is not counted. What an edge read and
+/// dropped itself is the edge's to count. Byte counts are
 /// [`Protocol::size`], not bytes on the wire.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,9 +236,11 @@ impl<P: Protocol, E> Tx<P, E> {
     /// before the step that is given the event ending its last half, so a
     /// send under that name in that same step already opens the second
     /// lane. A protocol with lanes made at run time numbers them, and both
-    /// ends agree who names which: a two-way lane that both sides open
-    /// under one name at once is held as one lane, and the peer's `Opened`
-    /// for it is not stepped. On a folded link only the main lane can be
+    /// ends agree who opens which: on a link with real streams a two-way
+    /// name has one opener, and the edge fails the link when both sides
+    /// open it. Only on a folded link is a two-way lane that both sides
+    /// open under one name held as one lane, with the peer's `Opened` for
+    /// it not stepped. On a folded link only the main lane can be
     /// ended, so a protocol for one names a fixed set of lanes.
     ///
     /// # Errors
@@ -305,7 +308,10 @@ impl<P: Protocol, E> Tx<P, E> {
 
     /// Abort the sending half of `lane` now: its queued frames are dropped,
     /// reliable ones too, and the peer sees `Reset(code)`. It may follow a
-    /// finish whose end has not left. A folded link has no reset, of the
+    /// finish whose end has not left. Once the finish was handed to the
+    /// edge the half is over and a reset is [`LinkError::NotOpen`]: that
+    /// hand-over is the last point at which a send can be cancelled, and
+    /// says nothing of delivery. A folded link has no reset, of the
     /// main lane either: the session fails with [`LinkError::Unsupported`]
     /// at the next hand-over, and its socket is dropped.
     ///

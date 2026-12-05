@@ -550,3 +550,30 @@ fn the_lanes_held_at_once_are_capped_whoever_opens_them_and_a_lane_that_leaves_m
     assert_eq!(real.calls.get(4..), Some(&[Went::Ok; 3][..]));
     assert!(real.failed.is_none());
 }
+
+#[test]
+fn a_reset_after_the_finish_was_handed_over_is_not_open_on_a_lane_that_is_still_read() {
+    let lane = L::Both(1);
+    let mut real = Real::new(false, limits(0));
+    for op in [Op::Send(lane), Op::Finish(lane), Op::Reset(lane)] {
+        real.apply(op);
+    }
+    // The edge took the frame and the finish; nothing says the peer has either.
+    assert_eq!(real.calls, [Went::Ok, Went::Ok, Went::NotOpen]);
+    assert_eq!(real.link.script().ends, [(lane, End::Finish)]);
+    // The entry is held for its receiving half, which is still stepped.
+    real.apply(Op::Frame(lane));
+    assert_eq!((real.session.stats().lanes, real.seen.len()), (2, 1));
+    // A finish not handed over yet is still cancelled.
+    real.apply(Op::Block(L::Both(2)));
+    for op in [
+        Op::Send(L::Both(2)),
+        Op::Finish(L::Both(2)),
+        Op::Reset(L::Both(2)),
+    ] {
+        real.apply(op);
+    }
+    assert_eq!(real.calls.get(3..), Some(&[Went::Ok; 3][..]));
+    let ends = [(lane, End::Finish), (L::Both(2), End::Reset(RESET))];
+    assert_eq!(real.link.script().ends, ends);
+}

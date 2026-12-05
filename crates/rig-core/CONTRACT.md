@@ -27,15 +27,21 @@ a step until it has a way to report.
 
 `taken` counts a lane frame only after `start_send` returned `Ok`. `Sent::Dropped` is ordinary loss; an `Err`
 from `datagram` is a failed link. `Taken` promises that the edge will not evict the datagram for a later one; it
-promises nothing about the network, a connection that fails, or an abort. `clear` drops only expirable frames
-that were not handed over. `dropped_bytes` is `Protocol::size`, not wire length.
+promises nothing about the network, a connection that fails, or an abort. An edge keeps it with one admission
+attempt that cannot evict, never a room query followed by a send that may evict: the two can disagree on the
+room, and another send can come between them. `clear` drops only expirable frames
+that were not handed over. `dropped_bytes` is `Protocol::size`, not wire length. `LinkStats` counts what the
+session held, which is the sending side: a frame an edge read and dropped before the session asked for it (a
+media buffer its owner does not drain) is the edge's to count.
 
 ## Ordering
 
 1. `Opened` is the first input that comes from the link. A `Command` can be stepped before it, and an opening
    that fails gives `Failed` instead. After `Closed` or `Failed` nothing comes.
-2. Frames of one lane arrive in the order the peer sent them, none missing, until `Lane(l, Finished)` (complete)
-   or `Lane(l, Reset(_))` (may be cut short).
+2. Frames of one reliable lane arrive in the order the peer sent them, none missing, until `Lane(l, Finished)`
+   (complete) or `Lane(l, Reset(_))` (may be cut short). An edge whose transport carries an ordered lane that
+   can lose frames and go on (an RTP track) says so in its documentation and marks the gap in the frames it
+   delivers: a missing frame does not end the lane, and no lane event says "frames missing".
 3. Frames sent on one lane leave in the order of the `send` / `send_until` calls, minus the dropped expirable ones.
 4. Between two lanes, and between a lane and datagrams: no order, on any edge. A folded link happens to deliver
    in one order; a machine must not use it. The test kit permutes both directions to catch one that does.
@@ -59,6 +65,12 @@ decides what a lane may do. A lane with no entry is **not open**. `MAIN` always 
 - **An id is never reused.** That rule is the machine's, and the peer's. The session keeps no record of an entry
   that left, so a later `send` under that name opens a second lane of that name, and a later `Opened` for it
   is stepped as a new lane. Remembering every id ever used is the unbounded table that G15 forbids.
+- **A two-way name made at run time has one opener.** On a link with real streams each side's open is its own
+  stream, so a protocol that names two-way lanes at run time says which side opens each name (each numbers
+  from its own range). The session cannot see the fault: it holds one entry and drops the second `Opened`. So
+  an edge that holds this side's stream for a name and gets the peer's stream for it fails the link, with an
+  error from `poll_recv`, and never keeps two streams under one name. A folded link has no streams to
+  collide and a fixed set of names: there a two-way lane both sides send on is one lane.
 
 SEND half (`Both` and `Up` lanes). "Hands" means at the next hand-over: in the same poll as the step, or at the
 start of the next poll after a `command`.
@@ -117,6 +129,13 @@ What the tables answer, case by case:
   `finish` is idempotent while pending, because nothing has happened yet that a repeat could contradict, and
   an error afterwards, because the half is over like any other. A machine that may finish a lane twice
   writes `.ok()`; one that passes the result on with `?` finishes a lane once.
+- **A reset after the finish was handed over** is `Err(NotOpen)`: the half is over, also on a two-way lane
+  whose RECEIVE half is still open. Handing the edge the finish is the last point at which a machine can
+  cancel a lane's sending, as taking a frame is for that frame. It says nothing of delivery or of the peer's
+  acknowledgement: what the edge took, the FIN included, is the transport's to deliver, and a QUIC edge may
+  still be retransmitting it. An edge does not reset a stream for this side once it holds the finish. The one
+  reset after it is the edge's own answer to a peer's stop, below. A protocol that must be able to cancel
+  later does not finish the lane until it knows it will not.
 - **After a stop,** whatever the edge still delivers for the lane's RECEIVE half is dropped by the session: by the
   entry while it is held, and by "no entry" after. An edge filters nothing. The peer's `Stopped` for the lane
   is about the other half and is still stepped.
@@ -141,13 +160,26 @@ ended when the edge has it, or by doing nothing. An edge learns of a peer's stop
 which may be only at its next write on the lane. Lane ends are handed over after the frames of that hand-over,
 resets and stops in the order of their calls.
 
+What the edge owes without being asked:
+
+- **A peer's `Opened` comes before anything else of its lane:** before its first frame and before any other
+  lane event (`Finished`, `Reset`, `Stopped`), which the table would drop for a lane with no entry. A stream
+  that ended before the edge learned its name (reset before its header) is the edge's to discard, and nothing
+  of it is delivered.
+- **The edge answers a peer's stop itself.** The machine's answer to `Stopped` hands the edge nothing, and a
+  close does not read, so the edge services the transport's STOP_SENDING whether or not the session steps the
+  event. While the stream can still send (QUIC's Ready and Send states) it resets it, normally with the peer's
+  code. After the finish (Data Sent) it may let the stream complete, and resets rather than retransmit data
+  that was lost. A write the stop made impossible ends under the edge's rule for a close or an error. It does
+  not wait for the machine, and a reliable frame that cannot be delivered is never reported as taken.
+
 ## Close and drop, as the peer sees them
 
 | This side does | Folded socket edge | Edge that owns a QUIC or WebTransport connection | Edge that shares a connection between sessions |
 |---|---|---|---|
 | `session.close(clock)` or `out.close(c)` | `Outgoing::Close(c)` if a status was given, then the sink's close (the closing handshake) | FIN on every lane, then connection close with `c`, settled | FIN on every lane of this session; the connection stays |
-| drop, `abort()`, a failed step | the socket is dropped with no closing handshake | the connection is closed with the edge's abort code. The peer's streams see "connection lost", not per-stream resets | RESET_STREAM on every sending side and STOP_SENDING on every reading side of this session |
-| a close past its bound, a close that failed, a `close` future dropped part-way | whatever the close had sent stays sent (the close status, the close frame); then the socket is dropped | FINs already sent stay; then the connection is closed with the abort code | FINs already sent stay; the halves still open are reset and stopped |
+| drop, `abort()`, a failed step | the socket is dropped with no closing handshake | the connection is closed with the edge's abort code, if a native close can still begin; one whose close already began is released as it is. The peer's streams see "connection lost", not per-stream resets | RESET_STREAM on every sending side and STOP_SENDING on every reading side of this session |
+| a close past its bound, a close that failed, a `close` future dropped part-way | whatever the close had sent stays sent (the close status, the close frame); then the socket is dropped | FINs already sent stay; then the connection is closed with the abort code, only if a native close can still begin: a status already sent is not replaced, and the handle is released | FINs already sent stay; the halves still open are reset and stopped |
 
 ### What is promised, and what is not
 
@@ -167,6 +199,19 @@ An edge must not spawn a task or sleep in `Drop` to get per-stream resets out be
 that fails without the runtime it was written for, and on wasm. A stream type that finishes when dropped is
 reset explicitly in the edge's `Drop`.
 
+An edge whose transport has no abort signal (a WebRTC peer connection has DTLS and SCTP closes, and nothing
+that says "aborted") cannot keep "a drop starts no orderly end". Dropped in silence it leaves the peer holding
+the session until the peer's timeout, so it may write its transport's only close on drop, without waiting,
+and says in its documentation that its peer cannot tell a drop from a close.
+
+On a QUIC or WebTransport connection the link's end maps as follows. The peer's application close is
+`Closed(Some(Close { code, reason }))`, with a reason that is not UTF-8 read lossily. A transport close with
+`NO_ERROR` is `Closed(None)`. Any other transport error, an idle timeout and a stateless reset are a failure,
+never `Closed`. This side's close with no status is the application close with code 0 and an empty reason,
+not the transport's `NO_ERROR`. A status the transport cannot carry whole (a code or a reason too large for
+its frame) is `Unsupported`, never truncated. A close sent in an Initial or Handshake packet cannot carry an
+application status.
+
 ## How a session ends: one state table
 
 The session's private core (`src/session/core.rs`, with the close in `src/session/close.rs`) owns every rule
@@ -184,7 +229,7 @@ machine, and neither hands anything over or checks a bound. Its link is in one o
 | opening | the dial is pending | waits for the dial inside the bound, then closes; the machine is not stepped with `Opened` |
 | open | the dial gave a link | closes it |
 | close begun | a step called `Tx::close`, or `Session::close` was called, on a link that is opening or open | goes on with the same close, the same status and the same bound |
-| ended by the peer | the link's `Closed` was stepped and that step returned `Ok`. The link is kept: this side's shutdown is still owed. A step that returned an error dropped it | closes it, with what the session still holds |
+| ended by the peer | the link's `Closed` was stepped and that step returned `Ok`. The link is kept: this side's shutdown is still owed. A step that returned an error dropped it | closes it, with what the session still holds. Where the peer's close ended the whole connection (QUIC, WebTransport: it is draining) nothing more can be sent, and the edge's shutdown is local: `Ok` with nothing owed, the edge's error with a reliable frame or a status still to send. A folded link's sending side stays writable after the peer's end |
 | settled in order | the shutdown of a close settled | `Ok` |
 | never opened | the dial failed, or the link was let go of (an abort, an error, a bound) while the dial was pending | `Ok` when nothing is owed: no reliable frame is queued and no close status was asked for. `Unsupported` otherwise |
 | dropped | the link opened and was let go of with no close that settled: a read error, an error of the edge, a refused close status, a failed step, `Stuck`, `CloseTimedOut`, `abort()`, a drop. A link the session was given open (`Session::from_opened`, `Opening::ready`) had opened, before its first turn too | `Unsupported` |
@@ -213,8 +258,9 @@ A **hand-over** does these steps, in this order, and stops at the first that end
    asked to shut down. A plain reply has nothing to flush or shut down: its close settles here, and a status
    asked for it is `Unsupported`.
 
-A close status the link cannot carry is `Unsupported` before any part of the close is sent, and the link is
-dropped: on a plain reply at step 5; on a folded link whose sink refuses it, or whose main lane was finished
+A close status the link cannot carry is `Unsupported` before that status is sent or the transport's shutdown
+begins, and the link is dropped. Frames, lane ends, datagrams and the flush of that hand-over come before the
+call that finds it, and may have gone. It is found on a plain reply at step 5; on a folded link whose sink refuses it, or whose main lane was finished
 so that the sink is closed or closing; on a link with real lanes from its `poll_close`. It is never a success
 without the status. The first `Tx::close` decides the status; a later one, and `Session::close`, change
 nothing.
@@ -341,7 +387,8 @@ the bytes already ahead of it: one frame with its framing, the unsent bytes the 
 flight, and what the peer has buffered and not read. A peer that reads slower than real time is outside what
 any one-socket design can fix.
 
-A two-way lane both sides open under one name at once is held as one lane. Since a folded link can end only
+On a folded link a two-way lane both sides open under one name at once is held as one lane; a link with
+real streams gives each such name one opener (the lane lifecycle). Since a folded link can end only
 its main lane, a protocol for one names a fixed set of lanes and does not number them at run time.
 
 ## How the shell is built
