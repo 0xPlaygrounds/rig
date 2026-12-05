@@ -128,8 +128,6 @@ ended when the edge has it, or by doing nothing. An edge learns of a peer's stop
 which may be only at its next write on the lane. Lane ends are handed over after the frames of that hand-over,
 resets and stops in the order of their calls.
 
-The table is checked against a model over generated sequences, not by examples alone.
-
 ## Close and drop, as the peer sees them
 
 | This side does | Folded socket edge | Edge that owns a QUIC or WebTransport connection | Edge that shares a connection between sessions |
@@ -293,10 +291,8 @@ One `poll_turn`, the same for every kind of call:
    turn, not a promise that other tasks run before the next poll; with `budget = 1` that is one read per poll. After a step, read the
    clock again, repeat 1 to 4 for what the step queued, inside what is left of this poll's hand-over
    `budget`, and return. When that budget is spent and lane frames remain, the session wakes itself
-   before it returns. Either budget being spent with work left triggers a self-wake, the read budget on
-   dropped inputs or the hand-over budget with lane frames remaining, and nothing else in a turn does; in both
-   cases the `Pending` gives the executor a turn, in which it may run other tasks, not a guarantee. Which
-   steps have this hand-over after them, and what it does to a close, is the ending table's: a step that
+   before it returns: here too the executor gets a turn, not a promise. Nothing else in a turn wakes the
+   session. Which steps have this hand-over after them, and what it does to a close, is the ending table's: a step that
    returned `Ok` on an input other than the link's `Closed` or `Failed` has it, `Break` included, and a
    session that is over has no turn that hands anything over. At the
    events cap the link is not read and nothing wakes the turn when the owner takes an event: that is the owner's
@@ -332,9 +328,8 @@ the bytes already ahead of it: one frame with its framing, the unsent bytes the 
 flight, and what the peer has buffered and not read. A peer that reads slower than real time is outside what
 any one-socket design can fix.
 
-The same table runs a folded link: the session does not know its link is folded. A two-way lane both sides
-open under one name at once is held as one lane. Since a folded link can end only its main lane, a protocol
-for one names a fixed set of lanes and does not number them at run time.
+A two-way lane both sides open under one name at once is held as one lane. Since a folded link can end only
+its main lane, a protocol for one names a fixed set of lanes and does not number them at run time.
 
 ## How the shell is built
 

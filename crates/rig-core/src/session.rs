@@ -832,14 +832,10 @@ impl<M: Machine> Session<M> {
     /// after it is not accepted. Dropping the future drops the link too.
     ///
     /// On a session that ended it closes the link the session kept, with
-    /// what it still holds and the status the machine asked for. The one
-    /// other success is a link that never opened with nothing owed. A link
-    /// that never opened with a reliable frame queued or a close status
-    /// asked for, and a link that opened and was dropped without settling
-    /// (an error, an [`abort`](Self::abort)), fail with
-    /// [`LinkError::Unsupported`]. A plain reply has no shutdown: its close
-    /// settles at once, and a status asked for it is
-    /// [`LinkError::Unsupported`]. The table on [`Session`] has every case.
+    /// what it still holds and the status the machine asked for. A plain
+    /// reply has no shutdown: its close settles at once, and a status asked
+    /// for it is [`LinkError::Unsupported`]. What a link that is gone gives
+    /// is in the table on [`Session`].
     ///
     /// A drop, an [`abort`](Self::abort) and a failed step start no new
     /// orderly end. What a `finish` had already handed to the edge stays
