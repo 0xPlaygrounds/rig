@@ -41,6 +41,7 @@ It needs Rust 1.97.1 or newer and runs on Linux and macOS.
 - `/login` signs in or saves an API key. An exported key such as
   `OPENAI_API_KEY` works too.
 - `/model` picks a model and `/help` lists the commands.
+- `/plugins` lists the plugins and turns each one on or off.
 - `rig -p "fix the failing test"` answers one prompt and exits.
 - `/reload` rebuilds the agent with your changes and keeps the session.
 
