@@ -82,6 +82,11 @@ fn wrong(text: &str, op: Op<L>, was: &Model<L>, now: &Model<L>, sends: bool) -> 
         says.push((format!("hands `End::{name}"), handed.iter().any(hands)));
     }
     says.push(("(`cleared`)".to_owned(), now.cleared > was.cleared));
+    let queued = |model: &Model<L>| {
+        let held = model.held.iter().find(|held| held.lane == X);
+        held.map_or(0, |held| held.queue.len())
+    };
+    says.push(("queues the frame".to_owned(), queued(now) > queued(was)));
     let ((sent, heard), (sends_now, hears_now)) = (halves(was), halves(now));
     match (sends, sends_now) {
         (false, _) => says.push(("→ over".to_owned(), heard && !hears_now)),
@@ -131,26 +136,40 @@ fn check(header: &str, states: &[(&str, Vec<Op<L>>)], columns: &[Op<L>]) {
                 Some((limit, room)) => (Some(limit), room),
                 None => (None, cell.as_str()),
             };
-            for tight in [false, true] {
+            // A `send_until` is read against the cell of `send`, and each limit is reached alone too.
+            let until = matches!(op, Op::Send(_)).then_some(Op::SendUntil(X));
+            let caps = [(false, false), (true, false), (false, true), (true, true)];
+            for (op, (reliable, lanes)) in [*op]
+                .into_iter()
+                .chain(until)
+                .flat_map(|op| caps.map(|at| (op, at)))
+            {
                 // At the limits no reliable frame is admitted and no lane beyond those the state holds.
                 let mut limits = Limits::default();
-                if tight {
+                if reliable {
                     limits.reliable_frames = 0;
+                }
+                if lanes {
                     limits.lanes = 1 + usize::from(!reach.is_empty());
                 }
                 let mut was = Model::with_limits(&limits, 1);
                 was.apply(Op::Block(X));
                 reach.iter().for_each(|op| was.apply(*op));
                 let mut now = was.clone();
-                now.apply(*op);
+                now.apply(op);
+                // The reliable limit is `send`'s, and the lane limit is for what would make the entry.
+                let opens = matches!(op, Op::Send(_) | Op::SendUntil(_)) || op == OPENED;
+                let tight =
+                    (reliable && matches!(op, Op::Send(_))) || (lanes && opens && reach.is_empty());
                 let text = limit.filter(|_| tight).unwrap_or(room);
-                let wrong = wrong(text, *op, &was, &now, sends);
-                let what = format!("{header}: the row {name}, {op:?}, at the limits: {tight}");
+                let wrong = wrong(text, op, &was, &now, sends);
+                let what =
+                    format!("{header}: the row {name}, {op:?}, at the limits: {reliable} {lanes}");
                 assert!(wrong.is_none(), "{what}: {text:?} {wrong:?}");
                 // What refuses a lane that is not open is the lane limit.
-                let lanes = !(tight && reach.is_empty())
+                let named = !(lanes && reach.is_empty())
                     || limit.is_none_or(|limit| limit.contains("`Limits::lanes`"));
-                assert!(lanes, "{what}: {text:?} names no lane limit");
+                assert!(named, "{what}: {text:?} names no lane limit");
             }
         }
     }

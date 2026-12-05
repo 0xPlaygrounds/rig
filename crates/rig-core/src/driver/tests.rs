@@ -810,6 +810,30 @@ async fn the_driver_records_the_folded_responses_metadata() {
     );
 }
 
+#[test]
+fn a_call_logs_an_unknown_finish_reason_once_with_whether_the_request_accepts_it() {
+    use crate::providers::openai::wire::{OPENAI, OpenAIConfig};
+
+    const REPLY: &str = r#"{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"weird"}]}"#;
+    for accept in [false, true] {
+        let capture = TraceCapture::default();
+        let wire = OpenAIConfig::with_key(&OPENAI, "key").chat("m");
+        let model = Model::new(wire, RecordingHttpClient::new(REPLY));
+        let request = prompt().accept_unknown_finish_reasons(accept);
+        let reply = tracing::subscriber::with_default(capture.subscriber(), || {
+            futures::executor::block_on(model.call(request))
+        });
+        let warnings = capture.warnings();
+        let unknown = "the provider ended the reply with an unknown finish reason";
+        let said = [unknown, "reason=weird", &format!("accepted={accept}")];
+        let told = |warning: &String| said.iter().all(|said| warning.contains(said));
+        assert!(
+            reply.is_ok() && warnings.len() == 1 && warnings.iter().all(told),
+            "{warnings:?}"
+        );
+    }
+}
+
 /// A streamed embedding records its response on the span when it
 /// finishes, as a call does.
 #[test]
