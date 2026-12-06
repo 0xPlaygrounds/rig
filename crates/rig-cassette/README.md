@@ -266,7 +266,10 @@ Recording dials the real upstream origin with `live_backend` and copies each
 message to the tape as the session hands it over or reads it: a message it
 sends is held once the live socket took it. The rules and the capture share
 one checked decode of each message, which reads its text twice; the session's
-last scrub decodes what is held again.
+last scrub decodes what is held again. Text that repeats a key is refused where
+the repeat is read, complete document or not. Text the parser cannot hold (a
+number out of range, nesting past its limit) is plain text to the rules, also
+when a key repeats after that.
 `LinkRules::before_send` may refuse a text message or a close by returning
 `false`. `LinkRules::classify` names the layout a message is held by:
 `Layout::Whole`, or `Layout::Fields` with the fields kept, by JSON pointer
