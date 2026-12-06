@@ -242,7 +242,8 @@ impl ResponsesWebSocketSessionBuilder {
         self
     }
 
-    /// Waits for each websocket event with no deadline.
+    /// Waits for each websocket event with no deadline. A create the socket
+    /// does not take is still bounded: see [`ResponsesWebSocketSession::send_with_options`].
     #[must_use]
     pub fn without_event_timeout(mut self) -> Self {
         self.event_timeout = None;
@@ -293,12 +294,11 @@ impl ResponsesWebSocketSessionBuilder {
     {
         let request = websocket_request(&self.wire, self.cache_key.as_deref())?;
         let options = ConnectOptions::new().with_timeout(self.connect_timeout);
-        let backend = backend.clone();
-        let opening = Opening::new(async move {
-            let socket = backend.connect(request, options).await;
-            let socket = socket.map_err(ProviderError::from_transport_error)?;
-            Ok(crate::link::socket::opened(socket))
-        });
+        // The dial is made on `backend` itself, not on a clone of it.
+        let socket = backend.connect(request, options).await;
+        let opened = socket.map(crate::link::socket::opened);
+        let opened = opened.map_err(ProviderError::from_transport_error);
+        let opening = Opening::new(std::future::ready(opened));
         let machine = ResponsesTurns::new(self.wire, self.event_timeout);
         let mut session = Session::new(machine, opening);
         // The first input of a link is its opening, or the failure to open.
@@ -674,7 +674,8 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     /// such as [`socket::opened`](crate::link::socket::opened) of an
     /// accepted socket, timed by `clock`.
     /// A turn in flight that sends no event for `event_timeout` fails as
-    /// [`ProviderError::Stalled`]; `None` waits indefinitely.
+    /// [`ProviderError::Stalled`]; `None` sets no deadline for an event, and
+    /// leaves the bounds of a send and of the close as they are.
     pub fn from_opened(
         wire: Responses,
         opened: Opened<String, String>,
@@ -735,9 +736,25 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     }
 
     /// Sends a `response.create` event with explicit websocket-mode options.
-    /// The message is handed to the socket here when the socket is ready
-    /// for it, and by a later read that polls the socket otherwise. Fails
-    /// while the caller has not read the last turn's terminal event.
+    /// Fails while the caller has not read the last turn's terminal event.
+    ///
+    /// The create is queued, and one poll of the session follows: it hands
+    /// the create to the socket when the socket is ready, and may read what
+    /// the socket holds. So this call can return a read's error, and a
+    /// terminal event it read has already moved
+    /// [`Self::previous_response_id`]. `Ok` does not mean the create was
+    /// written or flushed: a later [`Self::next_event`], [`Self::completion`]
+    /// or [`Self::warmup`] finishes that, and a session dropped first may
+    /// have sent nothing.
+    ///
+    /// A create over 4 MiB as JSON is refused with [`LinkError::Full`](crate::error::LinkError::Full)
+    /// before the socket sees it. One the socket does not take within 10
+    /// seconds fails the session with [`LinkError::Stuck`](crate::error::LinkError::Stuck),
+    /// with or without an event timeout. The event timeout counts from here,
+    /// so it can pass before the create was written. Both failures end the session.
+    ///
+    /// The call does not wait once polled, so dropping it then changes
+    /// nothing: the create stays queued and the turn in flight.
     pub async fn send_with_options(
         &mut self,
         completion_request: crate::completion::CompletionRequest,
@@ -763,6 +780,13 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     }
 
     /// Returns the next server event, waiting for one only while a turn is in flight.
+    ///
+    /// Each event of a turn is also fed to the turn's reply, as
+    /// [`Self::completion`] needs, so reading by hand costs the decoding and
+    /// keeps the reply's parts until the terminal event. An event of an
+    /// unknown kind is reported in the log by that reply, and not once a
+    /// frame has failed it. Dropping this call leaves the turn in flight
+    /// with its reply: read on with this method, or close.
     pub async fn next_event(&mut self) -> Result<ResponsesWebSocketEvent, ProviderError> {
         Ok(self.told().await?.event)
     }
@@ -816,7 +840,10 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     /// normalized; its `raw` is the `Response` the turn's events rebuild.
     /// A frame the reply's decoder refuses fails the turn, not the session:
     /// the error is returned when the turn's terminal event arrives, and
-    /// the session then accepts a send.
+    /// the session then accepts a send. Dropping this call, or
+    /// [`Self::warmup`], after its send leaves the turn in flight: no call
+    /// resumes it, so read to its terminal event with [`Self::next_event`]
+    /// before the next send, or close.
     pub async fn completion(
         &mut self,
         completion_request: crate::completion::CompletionRequest,
@@ -829,6 +856,13 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     /// unless the peer's was read first, then the peer's close or the
     /// socket's end, bounded by the session's close bound on its clock.
     /// A session that failed or was closed has nothing to close.
+    ///
+    /// A create still queued is written and flushed first. Frames read while
+    /// waiting for the peer are dropped, and a read that fails, such as a
+    /// binary message that is not UTF-8, fails the close. The bound, 10
+    /// seconds, covers all of it from this call. The call takes the session:
+    /// dropped before it ends, it drops the socket with no further
+    /// handshake, and a second `close` returns `Ok` having done nothing.
     pub async fn close(&mut self) -> Result<(), ProviderError> {
         match self.session.take() {
             Some(session) => (session.close(&self.clock).await)

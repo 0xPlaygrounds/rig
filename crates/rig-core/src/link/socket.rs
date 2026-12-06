@@ -113,7 +113,8 @@ impl Sink<Outgoing<String>> for Up {
 /// `socket` as a folded link of text frames on the main lane.
 ///
 /// A text message is a frame, and so is a binary one that is UTF-8. Pings
-/// and pongs are dropped: the backend answers them. The peer's close frame
+/// and pongs are dropped: the backend answers them, and a read yields after
+/// 64 of them in a row. The peer's close frame
 /// is the link's `Closed`, with its status.
 ///
 /// A close sends one close frame at most: with the status when the link was
@@ -126,8 +127,9 @@ impl Sink<Outgoing<String>> for Up {
 pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
     let closes = Arc::new(Closes::default());
     let (read, ended) = (closes.clone(), closes.clone());
+    let mut skipped = 0_u8;
     let frames = socket.stream.filter_map(move |frame| {
-        future::ready(match frame {
+        let mut read = Some(match frame {
             Ok(Frame::Text(text)) => Some(Ok(Recv::Frame(L::MAIN, text))),
             Ok(Frame::Binary(bytes)) => Some(match String::from_utf8(bytes.into()) {
                 Ok(text) => Ok(Recv::Frame(L::MAIN, text)),
@@ -140,6 +142,20 @@ pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
                 Some(Ok(Recv::Closed(status)))
             }
             Err(error) => Some(Err(ProviderError::from_transport_error(error))),
+        });
+        // A ping is no input, so no budget of the reader counts it: after 64
+        // in a row the read yields, and is woken to go on.
+        skipped = match read {
+            Some(None) => skipped.wrapping_add(1) % 64,
+            _ => 0,
+        };
+        let mut yields = matches!(read, Some(None)) && skipped == 0;
+        future::poll_fn(move |cx| {
+            if std::mem::take(&mut yields) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(read.take().flatten())
         })
     });
     let cut = stream::once(future::lazy(move |_| {
