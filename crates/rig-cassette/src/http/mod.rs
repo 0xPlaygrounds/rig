@@ -591,13 +591,17 @@ impl DirectRecorder {
     /// keeps its marks and no exchange at all: what one message taught the
     /// scrubber too late, or never, is in none of them.
     fn attempt(&self) -> Option<String> {
-        let marks = crate::lock(&self.marks).join("\n");
-        match marks.is_empty() {
-            true => self
-                .recorded_yaml()
-                .map(|yaml| scrub_cassette_contents(&yaml)),
-            false => Some(marks),
+        let exchanges = self.recorded_yaml();
+        match self.linked() {
+            true => Some(crate::lock(&self.marks).join("\n")),
+            false => exchanges.map(|yaml| scrub_cassette_contents(&yaml)),
         }
+    }
+
+    /// Whether the session dialled a link. A dial is marked before anything
+    /// of it is kept, so exchanges read before this said no hold no link.
+    fn linked(&self) -> bool {
+        !crate::lock(&self.marks).is_empty()
     }
 
     /// The kept interactions as YAML, scrubbed again with the session's
@@ -981,12 +985,17 @@ impl ProviderCassette {
     }
 
     /// Write completed, scrubbed exchanges to `path` without finalizing recording.
-    /// Return `false` for replay, empty recordings, export or parsing failures,
-    /// failed safety checks, or write errors. Empty snapshots never replace a file.
+    /// Return `false` for replay, a session that dialled a link, empty recordings,
+    /// export or parsing failures, failed safety checks, or write errors. Empty
+    /// snapshots never replace a file.
     pub async fn checkpoint_recording(&self, path: &Path) -> bool {
         let Some(yaml) = self.server.recorded_yaml() else {
             return false;
         };
+        // What a link's session may write is decided when it finishes, and not before.
+        if matches!(&self.server, CassetteServer::Recording { recorder, .. } if recorder.linked()) {
+            return false;
+        }
         let redacted = scrub_cassette_contents(&yaml);
         cassette_safety_failures(path, &redacted).is_empty()
             && write_cassette_atomically(path, redacted.as_bytes())
@@ -1113,9 +1122,9 @@ impl ProviderCassette {
                         IN_FLIGHT_WAIT.as_secs()
                     ));
                 }
-                let attempt = recorder.attempt();
-                let linked = !crate::lock(&recorder.marks).is_empty();
-                let Some(yaml) = recorder.recorded_yaml() else {
+                let yaml = recorder.recorded_yaml();
+                let (attempt, linked) = (recorder.attempt(), recorder.linked());
+                let Some(yaml) = yaml else {
                     return Err(if refusals.is_empty() {
                         CassetteError::EmptyRecording {
                             path: cassette_path,

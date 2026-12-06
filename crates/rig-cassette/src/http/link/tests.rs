@@ -1141,6 +1141,9 @@ async fn a_recorded_link_is_not_published_outside_the_replay_gate() {
     let sends = vec![text(ask(1)), Frame::Close(None)];
     cell.links.drive(talk(links, sends)).await;
     let Cell { dir, cassette, .. } = cell;
+    // A checkpoint has no gate for a link, and writes none.
+    let partial = dir.path().join("partial.yaml");
+    assert!(!cassette.checkpoint_recording(&partial).await && !partial.exists());
     let refused = cassette.try_finish().await.expect_err("no replay gate");
     assert!(
         matches!(&refused, CassetteError::RecordingRefused { refusals, .. }
@@ -1650,6 +1653,8 @@ async fn a_credential_learned_after_the_dial_may_not_be_its_querys_name() {
     });
     assert_eq!(talked.await, (true, 2));
     let Cell { dir, cassette, .. } = cell;
+    let partial = dir.path().join("partial.yaml");
+    assert!(!cassette.checkpoint_recording(&partial).await);
     let refused = cassette.try_finish().await.expect_err("a named credential");
     let all = format!("{refused} {refused:?}\n{}", written(dir.path()));
     assert!(
