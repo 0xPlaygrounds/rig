@@ -777,22 +777,32 @@ fn a_reply_the_provider_cleared_is_cut_whichever_of_its_two_ends_comes_first() {
 
 /// What can happen to one reply of a call after its `response.created`, a
 /// letter each: `S` the provider says it plays it, `P` it stopped, `X` it
-/// cleared it, `D` its generation completed, `K` it was cancelled, `c` this
-/// side cuts it. With each order, the step that ends the reply and whether
-/// it ends as cut.
+/// cleared it, `D` its generation completed, `K` it was cancelled, `F` it
+/// failed, `I` it was incomplete, `U` it ended in a word unknown here, `c`
+/// this side cuts it. With each order, the step that ends the reply and
+/// whether it ends as cut: one that was not ends in the provider's word.
 const ORDERS: &[(&str, usize, bool)] = &[
     ("D", 0, false),
     ("K", 0, true),
+    ("F", 0, false),
     ("DS", 0, false),
     ("XD", 1, true),
     ("cD", 1, true),
     ("cK", 1, true),
+    ("XF", 1, true),
+    ("XI", 1, true),
+    ("XU", 1, true),
+    ("cF", 1, true),
+    ("cI", 1, true),
+    ("cU", 1, true),
     ("SK", 1, true),
     ("SDP", 2, false),
     ("SPD", 2, false),
     ("SDX", 2, true),
     ("SXD", 2, true),
     ("SXK", 2, true),
+    ("SXF", 2, true),
+    ("SFP", 2, false),
     ("SDPX", 2, false),
     ("SDPc", 2, false),
     ("ScKX", 2, true),
@@ -802,7 +812,12 @@ const ORDERS: &[(&str, usize, bool)] = &[
     ("ScDX", 3, true),
     ("SDcX", 3, true),
     ("SDcP", 3, true),
+    ("ScFX", 3, true),
+    ("ScUX", 3, true),
 ];
+
+/// The provider's word for each of the letters `DKFIU`.
+const STATUSES: [&str; 5] = ["completed", "cancelled", "failed", "incomplete", "odd"];
 
 #[test]
 fn every_order_of_a_calls_events_ends_the_reply_at_one_step_and_a_cut_one_takes_no_result() {
@@ -833,33 +848,41 @@ fn every_order_of_a_calls_events_ends_the_reply_at_one_step_and_a_cut_one_takes_
         // Whether the reply is over for this side, and whether a frame is the reply's.
         let (mut over, mut plays) = (false, false);
         for (at, step) in order.chars().enumerate() {
-            if calls == 3 && matches!(step, 'D' | 'K') {
+            let status = "DKFIU".find(step).and_then(|at| STATUSES.get(at));
+            if calls == 3 && status.is_some() {
                 bench.read([called.clone()]);
                 let announced = |event: &LiveEvent| matches!(event, LiveEvent::ToolCall { .. });
                 assert_eq!(bench.told().iter().any(announced), !over, "{row}");
                 bench.ask(result());
             }
-            match step {
-                'S' => bench.read([buffer("started", "a")]),
-                'P' => bench.read([buffer("stopped", "a")]),
-                'X' => bench.read([buffer("cleared", "a")]),
-                'D' => bench.read([done("a", "completed")]),
-                'K' => bench.read([done("a", "cancelled")]),
+            match (step, status) {
+                (_, Some(status)) => bench.read([done("a", status)]),
+                ('S', _) => bench.read([buffer("started", "a")]),
+                ('P', _) => bench.read([buffer("stopped", "a")]),
+                ('X', _) => bench.read([buffer("cleared", "a")]),
                 _ => bench.ask(LiveRequest::Cut {
                     reply: 1,
                     played: Duration::ZERO,
                 }),
             }
             over |= matches!(step, 'c' | 'X' | 'K') || at == end;
-            plays = !over && (step == 'S' || (step == 'D' && plays));
+            plays = !over && (step == 'S' || (status.is_some() && plays));
             bench.ask(frame());
             let told = bench.told();
             assert_eq!(audio(&told).len(), usize::from(plays), "{row}, step {at}");
             let ended = told.iter().find_map(|event| match event {
-                LiveEvent::ReplyEnded { status, .. } => Some(status == &ReplyStatus::Cut),
+                LiveEvent::ReplyEnded { status, .. } => Some(status.clone()),
                 _ => None,
             });
-            assert_eq!(ended, (at == end).then_some(cut), "{row}, step {at}");
+            let word = order
+                .chars()
+                .find_map(|step| STATUSES.get("DKFIU".find(step)?));
+            let how = match word {
+                _ if cut => ReplyStatus::Cut,
+                Some(&"completed") => ReplyStatus::Completed,
+                word => ReplyStatus::Other(word.copied().unwrap_or_default().to_owned()),
+            };
+            assert_eq!(ended, (at == end).then_some(how), "{row}, step {at}");
             // A result goes when its reply ended, and never for a reply that was cut.
             let goes = matches!(calls, 1 | 3) && !cut && at >= end;
             assert_eq!(

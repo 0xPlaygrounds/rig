@@ -319,7 +319,7 @@ pub enum ReplyStatus {
     /// It ended and was not cut. Where the provider marks no end, the
     /// machine takes its silence for one.
     Completed,
-    /// It was cut: by a [`LiveRequest::Cut`], or by the provider when the person spoke.
+    /// It was cut: by a [`LiveRequest::Cut`], or by the provider, as when the person spoke.
     Cut,
     /// Any other end, in the provider's word.
     Other(String),
@@ -451,9 +451,9 @@ const CALLS: usize = 32;
 enum Stage {
     /// The provider is saying it.
     Open,
-    /// Cut on this side, while the provider may still send it.
+    /// Cut, by this side or the provider, while the provider may still send it.
     Cut(Duration),
-    /// Ended, and cut if this side cut it then or since.
+    /// Ended, and cut if it was cut before its end, or by this side since.
     Ended(Option<Duration>),
 }
 

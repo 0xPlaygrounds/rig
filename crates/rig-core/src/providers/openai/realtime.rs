@@ -288,8 +288,9 @@ impl<W: LiveWire> Realtime<W> {
         // A reply the provider cancelled takes no result for its calls.
         if let Some(cut) = self.replies.end(reply, status == "cancelled") {
             let status = match status {
-                "completed" if !cut => ReplyStatus::Completed,
-                "completed" | "cancelled" => ReplyStatus::Cut,
+                _ if cut => ReplyStatus::Cut,
+                "completed" => ReplyStatus::Completed,
+                "cancelled" => ReplyStatus::Cut,
                 other => ReplyStatus::Other(other.to_owned()),
             };
             out.emit(LiveEvent::ReplyEnded { reply, status })?;
