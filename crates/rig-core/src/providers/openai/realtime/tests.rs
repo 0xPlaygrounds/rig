@@ -506,6 +506,11 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
         "audio": {"input": input, "output": {"voice": "marin", "speed": 1.1}},
     });
     assert_eq!(session, offered);
+    // What the extra fields name is theirs, the model too.
+    let mut other = setup();
+    other.extra = Some(json!({"model": "another"}));
+    let (_, session) = Realtime::for_call(other, AudioFormat::pcm16(8_000));
+    assert_eq!(session.get("model"), Some(&json!("another")));
     // Until the provider describes the session a frame is nobody's and a request is refused.
     let mut bench = Bench::open(machine);
     bench.ask(frame());

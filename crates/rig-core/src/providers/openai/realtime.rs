@@ -166,8 +166,7 @@ impl Realtime {
     #[must_use]
     pub fn for_call(setup: LiveSetup, heard: AudioFormat) -> (Realtime<LiveChannel>, Value) {
         let mut machine = Realtime::on_wire(None, heard);
-        let model = json!({"model": setup.model});
-        let session = merged(machine.session(setup), Some(model));
+        let session = machine.session(setup);
         machine.detects(&session);
         (machine, session)
     }
@@ -238,7 +237,9 @@ impl<W: LiveWire> Realtime<W> {
             "audio": audio,
             "tools": tools,
         });
-        merged(session, setup.extra)
+        // A call's offer names the model: a socket's dial does.
+        let model = (W::AUDIO == AudioRoute::Track).then(|| json!({"model": setup.model}));
+        merged(merged(session, model), setup.extra)
     }
 
     /// Read from `session`, the setup as it is sent, who ends the turns
