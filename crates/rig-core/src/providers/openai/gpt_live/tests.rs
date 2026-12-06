@@ -364,3 +364,111 @@ fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
         "one close, with no status"
     );
 }
+
+/// `frames` frames of a session's track, 20 ms each, every sample at `level`.
+fn track(frames: usize, level: i16) -> Vec<LiveRequest> {
+    let frame: Vec<u8> = [level; 160]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    vec![LiveRequest::Track(frame.into()); frames]
+}
+
+#[test]
+fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_sound() {
+    let (machine, session) = GptLive::for_call(setup(true), AudioFormat::pcm16(8_000));
+    let expected = json!({
+        "model": "gpt-live-1",
+        "instructions": "Be brief.",
+        "audio": {"output": {"voice": "marin"}},
+        "delegation": {"type": "client"},
+    });
+    assert_eq!(session, expected, "the track's codec is the offer's");
+    // Until the provider started the session a frame is nobody's and a request is refused.
+    let mut bench = Bench::open(machine);
+    let hear = |bench: &mut Bench<_>, frames: Vec<LiveRequest>| {
+        frames.into_iter().for_each(|frame| bench.ask(frame));
+    };
+    hear(&mut bench, track(1, 900));
+    bench.ask(LiveRequest::Text("hello".into()));
+    assert_eq!(bench.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    bench.read([json!({"type": "session.started", "session": {"id": "live_1"}})]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
+
+    // The microphone is the track's, and audio in an event is not this wire's.
+    bench.ask(LiveRequest::Audio(vec![2; 480].into()));
+    bench.read(stream(1, true));
+    let refused = LiveEvent::Error(LiveError::Unsupported(
+        "this wire carries the microphone on its media track",
+    ));
+    assert_eq!(bench.told(), [refused]);
+    assert_eq!(
+        bench.sent(),
+        [] as [Value; 0],
+        "the offer started the session"
+    );
+
+    // A codec gives back near silence for silence: a second of it ends the reply.
+    hear(
+        &mut bench,
+        [track(3, 40), track(2, 900), track(49, -40)].concat(),
+    );
+    let told = bench.told();
+    assert_eq!(told.first(), Some(&LiveEvent::ReplyStarted { reply: 1 }));
+    assert_eq!(audio(&told).get(1), Some(&(1, 20, 320)));
+    assert_eq!((told.len(), audio(&told).len()), (52, 51));
+    hear(&mut bench, [track(1, 40), track(2, 900)].concat());
+    bench.ask(LiveRequest::Cut {
+        reply: 2,
+        played: Duration::from_millis(20),
+    });
+    // What the track still carries of the cut reply is held back until it falls silent.
+    hear(
+        &mut bench,
+        [track(5, 900), track(1, 0), track(1, 900)].concat(),
+    );
+    let told = bench.told();
+    let ended = |reply, status| LiveEvent::ReplyEnded { reply, status };
+    assert_eq!(told.get(1), Some(&ended(1, ReplyStatus::Completed)));
+    assert!(told.contains(&ended(2, ReplyStatus::Cut)));
+    let placed = audio(&told);
+    assert_eq!(
+        placed.get(1..),
+        Some(&[(2, 0, 320), (2, 20, 320), (3, 0, 320)][..])
+    );
+    // The frame before the session, and the cut reply's from its cut to the silence that ends it.
+    assert_eq!(bench.session.machine().held(), 1 + 6);
+}
+
+#[test]
+fn the_offer_is_posted_as_the_sessions_transport_and_a_reply_without_an_answer_is_an_error() {
+    use crate::live::tests::Replying;
+    let config = OpenAIConfig::new("key");
+    let offer = config.live_sessions().expect("a request");
+    assert_eq!(
+        (offer.method().as_str(), offer.uri().to_string().as_str()),
+        ("POST", "https://api.openai.com/v1/live/sessions")
+    );
+    let post = |status, body| {
+        let http = Replying(status, "", body);
+        futures::executor::block_on(config.live_call(&http, &json!({}), "v=0".into()))
+    };
+    let answered =
+        r#"{"session": {"id": "live_1"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}"#;
+    let answer = post(200, answered).expect("an answer");
+    assert_eq!(
+        (answer.sdp.as_str(), answer.id.as_deref()),
+        ("v=0 answer", Some("live_1"))
+    );
+    let empty = post(200, r#"{"session": {"id": "live_1"}}"#);
+    assert!(
+        matches!(empty, Err(ProviderError::Response(_))),
+        "{empty:?}"
+    );
+    let refused = post(400, r#"{"error": {"message": "no"}}"#);
+    let status = refused
+        .as_ref()
+        .err()
+        .and_then(ProviderError::provider_response_status);
+    assert_eq!(status, Some(http::StatusCode::BAD_REQUEST), "{refused:?}");
+}
