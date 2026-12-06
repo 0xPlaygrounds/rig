@@ -4,9 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use str0m::change::SdpOffer;
+use str0m::change::{SdpAnswer, SdpOffer};
+use str0m::channel::{ChannelConfig, Reliability};
 use str0m::media::{Direction, MediaKind};
-use str0m::{Candidate, Input, Output, RtcConfig, RtcError};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Input, Output, Rtc, RtcConfig, RtcError};
 
 use super::{Stack, State};
 use crate::{Error, Socket};
@@ -36,11 +38,18 @@ impl Socket for Kept {
 /// A stack that answered the offer of a second one, so it has a peer to
 /// check, with what its socket was given and the time it was made.
 pub(crate) fn answered() -> (Stack, Arc<Mutex<Vec<Vec<u8>>>>, Instant) {
+    let (stack, sent, now, _) = offered(None);
+    (stack, sent, now)
+}
+
+const HERE: &str = "10.0.0.1:4000";
+const THERE: &str = "10.0.0.2:4000";
+
+/// [`answered`], with the second stack: it offered a track and `channel`,
+/// if any, and took the answer.
+fn offered(channel: Option<ChannelConfig>) -> (Stack, Arc<Mutex<Vec<Vec<u8>>>>, Instant, Rtc) {
     let now = Instant::now();
-    let (here, there) = (
-        "10.0.0.1:4000".parse().unwrap(),
-        "10.0.0.2:4000".parse().unwrap(),
-    );
+    let (here, there) = (HERE.parse().unwrap(), THERE.parse().unwrap());
     let sent = Arc::new(Mutex::new(Vec::new()));
     let socket = Box::new(Kept(here, sent.clone()));
     let mut stack = Stack::new(RtcConfig::new().build(now), socket, State::new(1, 1), now);
@@ -49,14 +58,73 @@ pub(crate) fn answered() -> (Stack, Arc<Mutex<Vec<Vec<u8>>>>, Instant) {
     other.add_local_candidate(Candidate::host(there, "udp").unwrap());
     let mut changes = other.sdp_api();
     changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
-    let (offer, _pending) = changes.apply().unwrap();
+    channel.map(|channel| changes.add_channel_with_config(channel));
+    let (offer, pending) = changes.apply().unwrap();
     let offer = SdpOffer::from_sdp_string(&offer.to_sdp_string()).unwrap();
     let answered = stack.act(|rtc| {
         rtc.add_local_candidate(Candidate::host(here, "udp").unwrap());
         rtc.sdp_api().accept_offer(offer)
     });
-    answered.unwrap();
-    (stack, sent, now)
+    let answer = SdpAnswer::from_sdp_string(&answered.unwrap().to_sdp_string()).unwrap();
+    other.sdp_api().accept_answer(pending, answer).unwrap();
+    (stack, sent, now, other)
+}
+
+fn packet(source: SocketAddr, destination: SocketAddr, bytes: &[u8]) -> Receive<'_> {
+    let (proto, contents) = (Protocol::Udp, bytes.try_into().unwrap());
+    Receive {
+        proto,
+        source,
+        destination,
+        contents,
+    }
+}
+
+/// A link's frames are ordered and none is lost, so a channel the peer made
+/// otherwise is not the connection's: it fails it.
+#[test]
+fn a_channel_the_peer_opened_unordered_or_partially_reliable_fails_the_connection() {
+    let lossy = Reliability::MaxRetransmits { retransmits: 0 };
+    let timed = Reliability::MaxPacketLifetime { lifetime: 10 };
+    let (whole, plain) = (Reliability::Reliable, ChannelConfig::default());
+    for (ordered, reliability) in [(true, whole), (false, whole), (true, lossy), (true, timed)] {
+        let config = ChannelConfig {
+            ordered,
+            reliability,
+            ..plain.clone()
+        };
+        let taken = config == plain;
+        let (mut stack, sent, mut now, mut other) = offered(Some(config));
+        let (here, there) = (HERE.parse().unwrap(), THERE.parse().unwrap());
+        for _ in 0..500 {
+            if stack.state.open || stack.state.failed.is_some() {
+                break;
+            }
+            now += std::time::Duration::from_millis(10);
+            stack.tick(now).unwrap();
+            for bytes in std::mem::take(&mut *sent.lock().unwrap()) {
+                let received = Input::Receive(now, packet(here, there, &bytes));
+                other.handle_input(received).unwrap();
+            }
+            other.handle_input(Input::Timeout(now)).unwrap();
+            loop {
+                match other.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(sent) => {
+                        let received = Input::Receive(now, packet(there, here, &sent.contents));
+                        let _ = stack.act(|rtc| rtc.handle_input(received));
+                    }
+                    Output::Event(_) => {}
+                }
+            }
+        }
+        let refused = matches!(stack.state.failed, Some(Error::Unreliable));
+        assert_eq!(
+            (stack.state.open, refused),
+            (taken, !taken),
+            "{ordered} {reliability:?}"
+        );
+    }
 }
 
 /// The stack must be drained after every change before the next one. The

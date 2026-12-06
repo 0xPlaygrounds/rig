@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use str0m::channel::ChannelId;
+use str0m::channel::{ChannelConfig, ChannelId, Reliability::Reliable};
 use str0m::media::Mid;
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc, RtcError};
@@ -242,9 +242,21 @@ impl Stack {
                         self.state.counters.0.unsent.fetch_add(1, Relaxed);
                     }
                 }
+                Output::Event(Event::ChannelOpen(id, _)) if !self.carries(id) => {
+                    self.state.fail(Error::Unreliable);
+                }
                 Output::Event(event) => self.state.on(event),
             }
         }
+    }
+
+    /// Whether channel `id`, just opened, can be a link: it is not the
+    /// connection's, or the stack knows it as ordered and fully reliable.
+    fn carries(&mut self, id: ChannelId) -> bool {
+        let channel = self.rtc.channel(id);
+        let config = channel.as_ref().and_then(|channel| channel.config());
+        let whole = |config: &ChannelConfig| config.ordered && config.reliability == Reliable;
+        self.state.channel.is_some_and(|ours| ours != id) || config.is_some_and(whole)
     }
 
     /// Read one datagram, if the socket has one, and give it to the stack.

@@ -51,6 +51,10 @@ pub enum Error {
     /// ready. It fails its own session only.
     #[error("webrtc: a message of {0} bytes does not fit the data channel")]
     TooLarge(usize),
+    /// The peer opened the data channel unordered or partially reliable. A
+    /// link's frames are neither, so the connection takes no such channel.
+    #[error("webrtc: the peer's data channel is not ordered and reliable")]
+    Unreliable,
     /// The clock gave a time the platform cannot represent. The connection
     /// cannot keep time from there on.
     #[error("webrtc: the clock is past the last time the platform can represent")]

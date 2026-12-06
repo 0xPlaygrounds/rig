@@ -162,8 +162,8 @@ impl WebRtc {
 
     /// Answer `offer`, an SDP offer of an audio track and a data channel:
     /// the connection, and the SDP answer to send back. The first data
-    /// channel the offering side opens is the connection's, as that side
-    /// made it: this side does not check that it is ordered and reliable.
+    /// channel the offering side opens is the connection's, and one that
+    /// is not ordered and reliable fails it with [`Error::Unreliable`].
     ///
     /// # Errors
     ///
