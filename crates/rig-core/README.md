@@ -381,8 +381,8 @@ let session = Session::new(machine, connection.channel.opening());
   so the app hands each decoded frame to the machine as
   `LiveRequest::Track` and the machine places it by its own rule. Realtime
   places it in the reply the provider said it plays (from its
-  `output_audio_buffer.started` until its stop or its clearing), and holds
-  back and counts (`held()`) a frame handed over outside any. GPT Live
+  `output_audio_buffer.started` until its stop, its clearing or the reply's
+  end), and holds back and counts (`held()`) a frame handed over outside any. GPT Live
   places it in the reply whose sound it is: sound after silence begins a
   reply, as a transcript or a delegation does, and silence between replies
   is no reply's and is not counted. The events and the track are two

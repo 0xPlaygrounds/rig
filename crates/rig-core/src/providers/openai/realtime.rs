@@ -18,8 +18,9 @@
 //! A reply's calls take no result once it was cut before its end or the
 //! provider ended it as `cancelled`; after any other end they still do.
 //! A frame read from the call's track is of the reply the provider said it
-//! plays, from its `output_audio_buffer.started` to its stop or clearing,
-//! and one handed over outside any is held back and counted.
+//! plays, from its `output_audio_buffer.started` to its stop, its clearing
+//! or the reply's end, and one handed over outside any is held back and
+//! counted. A start that names a reply that was cut is not taken.
 //!
 //! On a call the setup travels with the offer, so the machine sends none,
 //! and a reply ends at the provider's `response.done`. Where the provider

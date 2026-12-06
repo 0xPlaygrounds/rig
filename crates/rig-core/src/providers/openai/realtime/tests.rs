@@ -521,6 +521,15 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
         json!({"type": "session.updated", "session": {"model": "gpt-realtime-mini"}}),
     ]);
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
+    // Before the session is ready a frame is nobody's, whatever the provider says it plays.
+    let (early, _) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
+    let mut early = Bench::open(early);
+    early.read([created("a"), buffer("started", "a")]);
+    early.ask(frame());
+    assert_eq!(
+        (audio(&early.told()), early.session.machine().held()),
+        (vec![], 1)
+    );
     // On a channel that never opens a frame is nobody's and a request is refused too, and nothing waits.
     let (unopened, _) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
     let never = crate::driver::Opening::new(std::future::pending());
