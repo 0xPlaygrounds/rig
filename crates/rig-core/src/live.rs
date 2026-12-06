@@ -290,8 +290,10 @@ pub enum LiveRequest {
     Text(String),
     /// Stop the reply: no more of its audio is emitted and no new tool call
     /// of it is announced. The calls it made wait for no result if it has
-    /// not ended; those of a reply that ended before the cut still wait. A
-    /// transcript that comes for it before its end is still told. Where the
+    /// not ended. A cut after the reply's end changes none of its calls: one
+    /// that end left waiting still waits, and one it retired takes no result.
+    /// Each machine says which ends retire a reply's calls. A transcript
+    /// that comes for it before its end is still told. Where the
     /// audio is in the events and the provider keeps what was said, that is
     /// cut at `played`, or at the end of the audio that came if that is
     /// sooner. Where the audio is on a track `played` is not sent: a
@@ -422,7 +424,8 @@ pub enum LiveError {
         reason: String,
     },
     /// A tool result for a call that is not waiting for one: it was never
-    /// announced, was answered or taken back, or its reply was cut before it ended.
+    /// announced, was answered or taken back, its reply was cut before it
+    /// ended, or its reply ended in a way that retires its calls on that machine.
     #[error("no tool call `{0}` is waiting for a result")]
     UnknownCall(String),
     /// A cut of a reply that never began or is no longer kept.

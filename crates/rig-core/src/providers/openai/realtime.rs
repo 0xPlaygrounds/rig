@@ -15,6 +15,8 @@
 //! played: the cut has it clear its buffer when that reply is the one it
 //! plays, and it truncates its own record, at its own position and not at
 //! the cut's. A cut of a reply it does not play is told as not truncated.
+//! A reply's calls take no result once it was cut before its end or the
+//! provider ended it as `cancelled`; after any other end they still do.
 //! A frame read from the call's track is of the reply the provider said it
 //! plays, from its `output_audio_buffer.started` to its stop or clearing,
 //! and one handed over outside any is held back and counted.

@@ -10,7 +10,8 @@
 //! counted as held back. On a track, silence is a frame with no sample
 //! louder than 64. A tool call is a delegation to the client, answered as
 //! commentary: it belongs to the reply in progress, or begins one, which
-//! says its answer if that comes before the silence ends it. Text is taken
+//! says its answer if that comes before the silence ends it. It takes a
+//! result after that end, unless the reply was cut before it. Text is taken
 //! only by a session with a Responses backend: any other answers it with an
 //! error event.
 //!

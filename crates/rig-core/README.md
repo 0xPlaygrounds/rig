@@ -339,8 +339,10 @@ reply, the app drops what its player has queued and sends `LiveRequest::Cut`
 with how much was heard: the machine emits no more audio of that reply and
 announces no new tool call of it, and where the provider keeps what was said
 (Realtime) it is truncated there, item by item. The calls the reply made take
-no result if it has not ended; a reply that ended before its cut keeps its
-calls, and their results are still owed. A transcript that comes for a cut
+no result if it has not ended. A cut after the reply's end changes none of
+its calls: those the end left waiting still wait, and those it retired take
+no result. Every end of a turn retires them on Gemini Live, the provider's
+cancelling on Realtime, no end on GPT Live. A transcript that comes for a cut
 reply before its end is still told as `Said`. GPT Live and Gemini Live
 interrupt their own reply and take no cut from the client; the event is
 `NotTruncated`. A reply owns its audio and its tool calls: audio and a tool
