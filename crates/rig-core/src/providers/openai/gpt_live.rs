@@ -17,7 +17,8 @@
 //! The provider takes no cut. A cut holds the reply's audio back until the
 //! provider falls silent, sounds or speaks again after it heard the person,
 //! or delegates, whichever comes first; the reply ends there and the next
-//! begins.
+//! begins. A close is the provider's to confirm with its last event: with
+//! none in ten seconds the session fails as a close that timed out.
 //!
 //! ```no_run
 //! use rig_core::link::socket::Sockets;
@@ -41,7 +42,7 @@ use serde_json::{Value, json};
 
 use super::OpenAIConfig;
 use super::realtime::refused;
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, LinkError, ProviderError};
 use crate::http_client::{NoBody, Request};
 use crate::live::{
     Answer, AudioFormat, AudioRoute, LiveChannel, LiveError, LiveEvent, LiveLane, LiveRequest,
@@ -56,6 +57,10 @@ const FORMAT: AudioFormat = AudioFormat::pcm16(24_000);
 /// The loudest sample of silence. A track's codec does not give back the
 /// zeros the provider sends between replies.
 const HUSH: u16 = 64;
+
+/// How long the provider's last event is waited for after a close was
+/// sent. Past it the session fails as a close that timed out.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 impl OpenAIConfig {
     /// The handshake request of a GPT Live WebSocket. The model is named in
@@ -108,6 +113,8 @@ pub struct GptLive<W = LiveSocket> {
     sounded: bool,
     /// The provider transcribed the person since the reply in progress was cut.
     heard: bool,
+    /// When the provider's last event is due, once a close was sent.
+    closing: Option<Duration>,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -139,6 +146,7 @@ impl<W: LiveWire> GptLive<W> {
             quiet: 0,
             sounded: false,
             heard: false,
+            closing: None,
             wire: PhantomData,
         }
     }
@@ -199,6 +207,9 @@ impl<W: LiveWire> Machine for GptLive<W> {
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => return closed(close, out),
             Input::Failed(error) => return Err(error),
+            Input::Tick if self.closing.is_some_and(|due| now >= due) => {
+                return Err(LinkError::CloseTimedOut(CLOSE_WAIT).into());
+            }
             Input::Lane(..) | Input::Datagram(_) | Input::Tick => {
                 return Ok(ControlFlow::Continue(()));
             }
@@ -249,12 +260,17 @@ impl<W: LiveWire> Machine for GptLive<W> {
             "session.closed" => {
                 // The provider sends no close frame: this side's close ends the link.
                 out.emit(LiveEvent::Ended(text(&event, "/reason").to_owned()))?;
+                self.closing = None;
                 out.close(None);
             }
             "error" => out.emit(refused(event.get("error")))?,
             _ => {}
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.closing
     }
 }
 
@@ -390,7 +406,10 @@ impl<W: LiveWire> GptLive<W> {
                     )?;
                 }
             }
-            LiveRequest::Close => send(out, json!({"type": "session.close"}))?,
+            LiveRequest::Close => {
+                send(out, json!({"type": "session.close"}))?;
+                self.closing.get_or_insert(now.saturating_add(CLOSE_WAIT));
+            }
         }
         Ok(ControlFlow::Continue(()))
     }

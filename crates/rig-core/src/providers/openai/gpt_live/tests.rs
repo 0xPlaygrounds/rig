@@ -367,6 +367,7 @@ fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
     };
     assert_eq!(bench.told(), [LiveEvent::Error(refused)]);
     let closed = json!({"type": "session.closed", "reason": "asked"});
+    bench.clock.advance(CLOSE_WAIT - Duration::from_secs(1));
     bench
         .link
         .script()
@@ -378,6 +379,9 @@ fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
     // The step that read the event asked for the close, which waits for the stream to end.
     let waits = format!("{:?}", [bench.turn(), bench.turn()]);
     assert_eq!(waits, "[Ready(Ok(Continue(()))), Pending]");
+    // The event came inside its bound: from here the link's close has its own.
+    bench.clock.advance(Duration::from_secs(2));
+    assert!(bench.turn().is_pending());
     let ends = crate::link::Recv::Closed(None);
     bench.link.script().inbound.push_back(ends);
     assert_eq!(format!("{:?}", bench.turn()), "Ready(Ok(Break(())))");
@@ -387,6 +391,21 @@ fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
         Some(None),
         "one close, with no status"
     );
+}
+
+#[test]
+fn a_close_the_provider_does_not_confirm_ends_the_session_as_timed_out() {
+    let mut bench = ready();
+    bench.ask(LiveRequest::Close);
+    assert_eq!(bench.sent().last(), Some(&json!({"type": "session.close"})));
+    // The peer took the frame, keeps the link open and says nothing.
+    bench.clock.advance(CLOSE_WAIT - Duration::from_millis(1));
+    assert!(bench.turn().is_pending());
+    bench.clock.advance(Duration::from_millis(1));
+    let ended = format!("{:?}", bench.turn());
+    assert_eq!(ended, "Ready(Err(Link(CloseTimedOut(10s))))");
+    assert_eq!(format!("{:?}", bench.turn()), "Ready(Ok(Break(())))");
+    assert!(bench.link.script().closed.is_none(), "dropped, not closed");
 }
 
 /// `frames` frames of a session's track, 20 ms each, every sample at `level`.
