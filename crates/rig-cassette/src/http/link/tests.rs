@@ -1929,6 +1929,62 @@ fn the_rules_and_the_capture_share_one_decode_of_a_message() {
     assert_eq!(crate::scrub::DECODES.get() - before, 1);
 }
 
+/// A whole JSON document the checked decode cannot hold is refused like a
+/// repeated key, in each direction and on replay. Text that is no document,
+/// a fragment that repeats a key included, is plain text.
+#[tokio::test]
+async fn a_document_the_decode_cannot_hold_is_refused_and_a_fragment_is_text() {
+    const ANY: LinkRules = LinkRules {
+        before_send: |_| true,
+        classify: |_, _| Some(Layout::Whole),
+        ..RULES
+    };
+    let deep = format!(r#"{}{{"a":1,"a":2}}{}"#, "[".repeat(200), "]".repeat(200));
+    let cases = [
+        (r#"{"n":1e400,"a":1,"a":2}"#, false),
+        (&*deep, false),
+        (r#"{"a":1,"a":2"#, true),
+        ("some words", true),
+        (r#"{"a":1}"#, true),
+    ];
+    let mut wrong = Vec::new();
+    for (case, kept) in cases {
+        for dir in [Up, Down] {
+            let (sends, peer) = match dir {
+                Up => (vec![text(case)], peer()),
+                Down => (vec![], vec![Ok(text(case)), Ok(Frame::Close(None))]),
+            };
+            let (mut cell, live) = Cell::recording(peer).await;
+            cell.links = cell.cassette.links(ANY, live.clone());
+            let (sent, read, _) = cell.links.drive(talk(cell.links.clone(), sends)).await;
+            let forwarded = lock(&live.forwarded).contains(&text(case));
+            let Cell {
+                dir: at, cassette, ..
+            } = cell;
+            let finished = cassette.try_finish().await;
+            let recorded = finished.is_ok() && written(at.path()).contains(case);
+            let limit = written(at.path()).contains("refused by json limit");
+            let passed = match dir {
+                Up => sent == [kept] && forwarded == kept,
+                Down => read.contains(&text(case)),
+            };
+            if !passed || recorded != kept || limit == kept {
+                wrong.push(format!("{dir:?} {case}: {sent:?} {forwarded} {finished:?}"));
+            }
+        }
+        let tape = [(Down, 0, "open"), (Up, 10, case), (Down, 20, "close")];
+        let mut cell = Cell::tape(&tape).await;
+        cell.links = cell.cassette.links(ANY, Live::default());
+        let talked = talk(cell.links.clone(), vec![text(case)]);
+        let sent = cell.links.try_drive(talked).await.map(|talked| talked.0);
+        let finished = cell.cassette.try_finish().await;
+        if (sent.as_ref().ok() == Some(&vec![true]) && finished.is_ok()) != kept {
+            wrong.push(format!("replay {case}: {sent:?} {finished:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A burst of `down` entries is replayed in work that grows with its length,
 /// counted in the entries the player looks at.
 #[test]
