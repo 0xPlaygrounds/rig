@@ -721,18 +721,11 @@ pub(crate) struct Deck {
     /// Whether the driver is polling the body.
     driving: bool,
     players: Vec<(Player, Option<Waker>)>,
-    timers: Vec<Registered>,
+    /// The timers of the link clock that have not fired, by their virtual
+    /// microseconds and then the order they were registered in.
+    timers: std::collections::BTreeMap<(u64, u64), Option<Waker>>,
     registered: u64,
     faults: Vec<CassetteError>,
-}
-
-/// A timer of the link clock, from when it was asked for until it is dropped.
-struct Registered {
-    id: u64,
-    /// Virtual microseconds.
-    at: u64,
-    fired: bool,
-    waiter: Option<Waker>,
 }
 
 impl Deck {
@@ -741,26 +734,22 @@ impl Deck {
     /// order they were registered.
     fn happen(&mut self, path: &std::path::Path) -> std::result::Result<(), CassetteError> {
         let now = self.now;
-        let due = |(slot, (player, _)): (usize, &(Player, Option<Waker>))| match player.due() {
-            Due::At(_, us) => Some((us.max(now), slot)),
+        let players = self.players.iter_mut().enumerate();
+        let entries = players.filter_map(|(slot, (player, waiter))| match player.due() {
+            Due::At(_, us) => Some(((us.max(now), slot), player, waiter)),
             Due::Blocked { .. } | Due::Done => None,
-        };
-        let entry = self.players.iter().enumerate().filter_map(due).min();
-        let timers = self.timers.iter_mut().filter(|timer| !timer.fired);
-        let timer = timers.min_by_key(|timer| (timer.at, timer.id));
-        let timer_at = timer.as_ref().map(|timer| timer.at.max(now));
-        let entry = entry.filter(|(at, _)| timer_at.is_none_or(|timer| *at <= timer));
-        let waiter = if let Some((at, slot)) = entry {
+        });
+        let entry = entries.min_by_key(|(at, ..)| *at);
+        let timer = self.timers.first_key_value().map(|(timer, _)| *timer);
+        let timer_at = timer.map(|(at, _)| at.max(now));
+        let entry = entry.filter(|((at, _), ..)| timer_at.is_none_or(|timer| *at <= timer));
+        let waiter = if let Some(((at, _), player, waiter)) = entry {
             self.now = at;
-            let (player, waiter) = self
-                .players
-                .get_mut(slot)
-                .ok_or_else(|| undriven(path, "a tape"))?;
             player.release();
             waiter.take()
         } else if let Some(timer) = timer {
-            (self.now, timer.fired) = (timer.at.max(now), true);
-            timer.waiter.take()
+            self.now = timer.0.max(now);
+            self.timers.remove(&timer).flatten()
         } else {
             return Err(self.stalled(path));
         };
@@ -846,18 +835,12 @@ impl rig_core::session::Clock for Links {
                 let at = u64::try_from(at.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
                 let mut held = lock(deck);
                 held.registered += 1;
-                let id = held.registered;
-                let (fired, waiter) = (false, None);
-                held.timers.push(Registered {
-                    id,
-                    at,
-                    fired,
-                    waiter,
-                });
+                let key = (at, held.registered);
+                held.timers.insert(key, None);
                 Box::pin(Timer {
                     links: self.clone(),
                     deck: deck.clone(),
-                    id,
+                    key,
                 })
             }
         };
@@ -869,7 +852,7 @@ impl rig_core::session::Clock for Links {
 struct Timer {
     links: Links,
     deck: Arc<Mutex<Deck>>,
-    id: u64,
+    key: (u64, u64),
 }
 
 impl Future for Timer {
@@ -884,19 +867,19 @@ impl Future for Timer {
             return Poll::Ready(());
         }
         // Ready once the driver fired it: one happening at a time.
-        match deck.timers.iter_mut().find(|timer| timer.id == self.id) {
-            Some(timer) if !timer.fired => {
-                timer.waiter = Some(cx.waker().clone());
+        match deck.timers.get_mut(&self.key) {
+            Some(waiter) => {
+                *waiter = Some(cx.waker().clone());
                 Poll::Pending
             }
-            _ => Poll::Ready(()),
+            None => Poll::Ready(()),
         }
     }
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        lock(&self.deck).timers.retain(|timer| timer.id != self.id);
+        lock(&self.deck).timers.remove(&self.key);
     }
 }
 
