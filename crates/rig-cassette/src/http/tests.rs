@@ -1188,6 +1188,29 @@ fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_char
 }
 
 #[test]
+fn a_fixture_is_judged_by_the_text_its_reader_yields_as_well_as_the_text_of_its_file() {
+    let described = |name: &str, body: &str| {
+        let yaml = format!(
+            "when:\n  path: /v1\n  method: POST\n  header:\n  - name: {name}\n    value: x\n\
+             then:\n  status: 200\n  body: {body}\n"
+        );
+        let failures = cassette_safety_failures(Path::new("f.yaml"), &yaml);
+        (failures.iter().filter(|why| why.contains(" contains "))).count()
+    };
+    assert_eq!(described("x-request-id", "'c=in ip5'"), 0);
+    for escape in ["\\x49", "\\u0049", "\\U00000049"] {
+        let body = format!("\"c={escape}N IP4 192.0.2.1\"");
+        assert_eq!(described("x-request-id", &body), 1, "{escape} in a body");
+        let name = format!("\"x-{escape}ce-ufrag\"");
+        assert_eq!(described(&name, "'{}'"), 1, "{escape} in a name");
+    }
+    // Outside double quotes the same characters are no escape, and the reader yields them as they are.
+    assert_eq!(described("x-request-id", "'c=\\x49N IP4 192.0.2.1'"), 0);
+    assert_eq!(described("x-request-id", "c=\\x49N IP4 192.0.2.1"), 0);
+    assert_eq!(described("x-\\x49ce-ufrag", "'{}'"), 0);
+}
+
+#[test]
 fn scrubber_removes_sensitive_query_params_embedded_in_body_text() {
     let cassette = r#"when:
   path: /v1beta/models

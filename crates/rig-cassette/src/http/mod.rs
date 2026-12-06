@@ -2759,7 +2759,10 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     }
 
     let lower = contents.to_ascii_lowercase();
-    let links = parse_cassette_interactions(cassette_path, contents)
+    let parsed = parse_cassette_interactions(cassette_path, contents);
+    // The text the reader yields, in which a YAML escape of the file is the character it names.
+    let read = serialize_cassette_interactions(&parsed);
+    let links = parsed
         .into_iter()
         .enumerate()
         .filter_map(|(index, interaction)| Some((index, interaction.then.link?)));
@@ -2787,7 +2790,7 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     }
 
     let decoded = decoded_base64_body_texts(contents);
-    let with_decoded = format!("{}\n{}", contents, decoded.join("\n"));
+    let with_decoded = format!("{contents}\n{read}\n{}", decoded.join("\n"));
     failures.extend(artifact_safety_failures(cassette_path, &with_decoded));
     failures
 }
