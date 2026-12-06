@@ -572,8 +572,10 @@ fn gpt_live_layout(dir: Dir, message: &Message<'_>) -> Option<Layout> {
 
 /// The rules of a Realtime call: its channel's messages are a socket's,
 /// its tracks' are runs, and a socket attached to it may end with no close
-/// frame after this side's close. No cause or need is declared: a send
-/// that is not made is an unplayed entry when the cassette is finished.
+/// frame after this side's close. On the channel and on an attached socket
+/// a setup, a clearing and a request to reply cause what follows them, and
+/// a tool result needs the reply that made the call to have ended. A
+/// track's run names no kind: no cause or need is its.
 pub(super) const REALTIME_CALL_RULES: LinkRules = LinkRules {
     before_send: |_| true,
     classify: |dir, message| {
@@ -581,18 +583,30 @@ pub(super) const REALTIME_CALL_RULES: LinkRules = LinkRules {
         let track = end.or_else(|| crate::peer::track_layout(message));
         track.or_else(|| realtime_layout(dir, message))
     },
-    causes: &[],
-    needs: &[],
+    causes: &[typed(&[
+        "session.update",
+        "output_audio_buffer.clear",
+        "response.create",
+    ])],
+    needs: &[(
+        typed(&["conversation.item.create"]),
+        typed(&["response.done"]),
+    )],
 };
 
-/// The rules of a GPT Live session on a peer connection, as [`REALTIME_CALL_RULES`].
+/// The rules of a GPT Live session on a peer connection: its tracks' are
+/// runs, and on the channel a tool's result and the close cause what
+/// follows them, and the result needs the delegation.
 pub(super) const GPT_LIVE_CALL_RULES: LinkRules = LinkRules {
     before_send: |_| true,
     classify: |dir, message| {
         crate::peer::track_layout(message).or_else(|| gpt_live_layout(dir, message))
     },
-    causes: &[],
-    needs: &[],
+    causes: &[typed(&["session.commentary.append", "session.close"])],
+    needs: &[(
+        typed(&["session.commentary.append"]),
+        typed(&["session.delegation.created"]),
+    )],
 };
 
 /// The rules of a GPT Live voice socket. The provider sends no close frame:

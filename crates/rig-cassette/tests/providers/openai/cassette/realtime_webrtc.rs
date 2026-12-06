@@ -10,14 +10,14 @@ use rig::providers::openai::OpenAIConfig;
 use rig::providers::openai::realtime::Realtime;
 use rig::ws_client::WebSocketClientExt;
 use rig_cassette::http::link::Links;
-use rig_cassette::http::{CassetteError, CassetteMode, CassetteSpec};
+use rig_cassette::http::{CassetteMode, CassetteSpec};
 
 use super::super::support::{
     Exchange, REALTIME_CALL_RULES, openai_call, with_openai_call_cassette,
 };
 use crate::voice::{
-    Fault, Told, assert_two_turns_a_cut_and_a_tool, setup_for_a_call,
-    two_turns_a_cut_and_a_tool_on_a_call, wrong,
+    Fault, Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, refused_on,
+    setup_for_a_call, two_turns_a_cut_and_a_tool_on_a_call, wrong,
 };
 
 const MODEL: &str = "gpt-realtime-mini";
@@ -65,13 +65,15 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
                 told.person_started >= 2,
                 "the provider heard both questions"
             );
-            assert!(
-                told.held > 0,
-                "the track's audio outside a reply was held back"
+            assert_eq!(
+                told.placed + told.held,
+                told.handed,
+                "every frame of the track was placed in a reply or held back, once"
             );
             // The provider cut its own record of the reply where it had played it to.
+            assert_eq!(told.truncated_of, Some(1), "the reply that was cut");
             assert!(
-                told.truncated.is_some(),
+                told.truncated.is_some_and(|played| !played.is_zero()),
                 "the provider said where it cut the reply"
             );
         },
@@ -88,16 +90,35 @@ async fn a_session_that_is_wrong_on_the_channel_fails_the_replay() {
         let (cassette, config, links) =
             openai_call(spec, REALTIME_CALL_RULES, mode, EXCHANGE).await;
         let session = |backend| session(config, links.clone(), backend);
-        let (_, failed) = wrong((cassette, links.clone()), fault, session).await;
-        assert!(
-            matches!(
-                (fault, &failed),
-                (
-                    Fault::Hasty(_),
-                    Some(CassetteError::LinkMismatch { .. } | CassetteError::LinkUnexpected { .. })
-                ) | (Fault::Mute(_), Some(CassetteError::LinkUnplayed { .. }))
-            ),
-            "{fault:?}: {failed:?}"
-        );
+        let failed = wrong((cassette, links.clone()), fault, session).await;
+        // The tracks are not made wrong: it is the channel's own tape that refuses it.
+        assert!(refused_on(0, fault, &failed), "{fault:?}: {failed:?}");
     }
+}
+
+/// The causes and needs of the call's rules, each by a session that is
+/// wrong for it on the link of that tape.
+#[tokio::test]
+async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() {
+    let pinned = pin_causes_and_needs(
+        ("openai", CELL, 0),
+        REALTIME_CALL_RULES,
+        |fault| async move {
+            let (spec, mode) = (CassetteSpec::new(CELL), CassetteMode::Replay);
+            let (cassette, config, links) =
+                openai_call(spec, REALTIME_CALL_RULES, mode, EXCHANGE).await;
+            let session = |backend| session(config, links.clone(), backend);
+            wrong((cassette, links.clone()), fault, session).await
+        },
+    )
+    .await;
+    assert_eq!(
+        pinned,
+        [
+            r#"unpinned cause /type["session.update"]"#,
+            r#"pinned cause /type["output_audio_buffer.clear"]"#,
+            r#"pinned cause /type["response.create"]"#,
+            r#"pinned need /type["conversation.item.create"]"#,
+        ]
+    );
 }

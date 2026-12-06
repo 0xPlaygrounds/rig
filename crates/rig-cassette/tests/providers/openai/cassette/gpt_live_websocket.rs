@@ -61,7 +61,7 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
 #[tokio::test]
 async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() {
     let unpinned = pin_causes_and_needs(
-        ("openai", CELL),
+        ("openai", CELL, 0),
         GPT_LIVE_SOCKET_RULES,
         |fault| async move {
             let (spec, mode) = (CassetteSpec::new(CELL), CassetteMode::Replay);

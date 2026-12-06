@@ -54,6 +54,15 @@ fn a_run_that_does_not_hold_the_frames_it_says_is_refused() {
         (5, 678),
         "every sample, in the frames said"
     );
+    // A loss is marked on the run, and on the first frame read from it.
+    let mut lost = Audio::new(Codec::Pcmu, 0, vec![0xff; 160]);
+    lost.after_loss = true;
+    let Some(Frame::Text(marked)) = super::run(&[lost.clone(), lost], 0) else {
+        panic!("a run");
+    };
+    let after = super::frames(&marked, &mut 0).expect("a run");
+    let marks: Vec<bool> = after.iter().map(|frame| frame.after_loss).collect();
+    assert_eq!(marks, [true, false]);
     let wrong = [
         run(json!(0), 320),
         run(json!(6), 1_920),

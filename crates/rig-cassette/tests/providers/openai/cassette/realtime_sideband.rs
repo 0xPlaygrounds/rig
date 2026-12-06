@@ -10,14 +10,14 @@ use rig::providers::openai::realtime::Realtime;
 use rig::session::Session;
 use rig::ws_client::WebSocketClientExt;
 use rig_cassette::http::link::Links;
-use rig_cassette::http::{CassetteError, CassetteMode, CassetteSpec};
+use rig_cassette::http::{CassetteMode, CassetteSpec};
 
 use super::super::support::{
     Exchange, REALTIME_CALL_RULES, openai_call, with_openai_call_cassette,
 };
 use crate::voice::{
-    Fault, Told, assert_two_turns_a_cut_and_a_tool, setup_for_a_call,
-    two_turns_a_cut_and_a_tool_on_a_call, wrong,
+    Fault, Told, assert_two_turns_a_cut_and_a_tool, pin_causes_and_needs, refused_on,
+    setup_for_a_call, two_turns_a_cut_and_a_tool_on_a_call, wrong, wrong_on,
 };
 
 const MODEL: &str = "gpt-realtime-mini";
@@ -75,6 +75,7 @@ async fn a_call_set_up_and_answered_from_an_attached_socket() {
                 told.person_started >= 2,
                 "the provider heard both questions"
             );
+            assert_eq!(told.placed + told.held, told.handed);
         },
     )
     .await;
@@ -89,16 +90,48 @@ async fn a_session_that_is_wrong_on_the_channel_fails_the_replay() {
         let (cassette, config, links) =
             openai_call(spec, REALTIME_CALL_RULES, mode, EXCHANGE).await;
         let session = |backend| session(config, links.clone(), backend);
-        let (_, failed) = wrong((cassette, links.clone()), fault, session).await;
-        assert!(
-            matches!(
-                (fault, &failed),
-                (
-                    Fault::Hasty(_),
-                    Some(CassetteError::LinkMismatch { .. } | CassetteError::LinkUnexpected { .. })
-                ) | (Fault::Mute(_), Some(CassetteError::LinkUnplayed { .. }))
-            ),
-            "{fault:?}: {failed:?}"
-        );
+        let failed = wrong((cassette, links.clone()), fault, session).await;
+        // The tracks are not made wrong: it is the channel's own tape that refuses it.
+        assert!(refused_on(0, fault, &failed), "{fault:?}: {failed:?}");
+    }
+}
+
+/// The causes and needs of the call's rules, each by a session that is
+/// wrong for it on the link of that tape.
+#[tokio::test]
+async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() {
+    // The channel's tape, and the attached socket's: the session's dials 0 and 1.
+    let tapes: [(usize, usize, &[&str]); 2] = [
+        (
+            0,
+            0,
+            &[
+                r#"unpinned cause /type["session.update"]"#,
+                r#"pinned cause /type["output_audio_buffer.clear"]"#,
+                r#"unpinned cause /type["response.create"]"#,
+                r#"unpinned need /type["conversation.item.create"]"#,
+            ],
+        ),
+        (
+            3,
+            1,
+            &[
+                r#"pinned cause /type["session.update"]"#,
+                r#"unpinned cause /type["output_audio_buffer.clear"]"#,
+                r#"pinned cause /type["response.create"]"#,
+                r#"pinned need /type["conversation.item.create"]"#,
+            ],
+        ),
+    ];
+    for (tape, dial, pins) in tapes {
+        let run = |fault| async move {
+            let (spec, mode) = (CassetteSpec::new(CELL), CassetteMode::Replay);
+            let (cassette, config, links) =
+                openai_call(spec, REALTIME_CALL_RULES, mode, EXCHANGE).await;
+            let session = |backend| session(config, links.clone(), backend);
+            wrong_on(dial, (cassette, links.clone()), fault, session).await
+        };
+        let pinned = pin_causes_and_needs(("openai", CELL, tape), REALTIME_CALL_RULES, run).await;
+        assert_eq!(pinned, pins, "the tape of interaction {tape}");
     }
 }

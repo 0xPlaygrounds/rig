@@ -23,6 +23,7 @@ use rig::session::{Clock, Session};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use rig_cassette::http::link::{Like, LinkRules, LinkSockets, Links};
 use rig_cassette::http::{CassetteError, ProviderCassette};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// The microphone's frame: 100 ms.
@@ -99,6 +100,15 @@ pub struct Told {
     /// The provider reported the person speaking.
     pub person_started: usize,
     pub truncated: Option<Duration>,
+    /// The reply the provider said it cut.
+    pub truncated_of: Option<u64>,
+    /// The replies that began and have not ended, and the chunks of audio
+    /// emitted for any other.
+    pub live: Vec<u64>,
+    pub astray: usize,
+    /// On a call: the frames handed to the machine, and the chunks it placed.
+    pub handed: u64,
+    pub placed: u64,
     /// Chunks of the cut reply that came after the cut and were held back.
     pub held: u64,
     /// Chunks of the first reply that were emitted after its cut was asked.
@@ -120,6 +130,19 @@ impl Told {
             .iter()
             .position(|(number, ..)| *number == reply);
         &mut self.replies[at.expect("just pushed")]
+    }
+
+    /// A chunk of `reply`'s audio was emitted.
+    fn audio(&mut self, reply: u64, bytes: usize) {
+        self.astray += usize::from(!self.live.contains(&reply));
+        self.placed += 1;
+        self.reply(reply).2 += bytes;
+    }
+
+    /// `reply` began.
+    fn began(&mut self, reply: u64) {
+        self.live.push(reply);
+        drop(self.reply(reply));
     }
 
     /// The reply that answered the tool's result: the last one said to its end.
@@ -223,7 +246,7 @@ where
                             placed.push((chunk.reply, end));
                         }
                     }
-                    told.reply(chunk.reply).2 += chunk.data.len();
+                    told.audio(chunk.reply, chunk.data.len());
                     if chunk.reply == 1 && end >= BARGE && !std::mem::replace(&mut barged, true) {
                         microphone = frames("paris_weather");
                         if cut_at_barge && !std::mem::replace(&mut cut, true) {
@@ -257,6 +280,7 @@ where
                 LiveEvent::ReplyEnded { reply, status } => {
                     let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
                     told.reply(reply).1 = Some(status);
+                    told.live.retain(|live| *live != reply);
                     if answered && said && !std::mem::replace(&mut closing, true) {
                         next_frame = None;
                         ask(LiveRequest::Close);
@@ -264,9 +288,11 @@ where
                 }
                 LiveEvent::Heard(text) => told.heard.push_str(&text),
                 LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
-                LiveEvent::Truncated { played, .. } => told.truncated = Some(played),
+                LiveEvent::Truncated { played, reply } => {
+                    (told.truncated, told.truncated_of) = (Some(played), Some(reply));
+                }
                 LiveEvent::Error(error) => told.errors.push(error.to_string()),
-                LiveEvent::ReplyStarted { reply } => drop(told.reply(reply)),
+                LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
                 LiveEvent::PersonStopped | LiveEvent::NotTruncated { .. } => {}
             }
@@ -291,6 +317,10 @@ pub fn assert_two_turns_a_cut_and_a_tool(told: &Told) {
     );
     assert!(first.2 > 0, "some of it was heard before the cut");
     assert_eq!(told.after_cut, 0, "none of it was emitted after the cut");
+    assert_eq!(
+        told.astray, 0,
+        "audio only of a reply that began and has not ended"
+    );
     assert_eq!(told.tool_calls.len(), 1, "one tool call");
     let answer = told.answer().expect("a reply said to its end");
     assert!(answer.0 > 1 && answer.2 > 0, "a later reply has audio");
@@ -337,6 +367,10 @@ pub struct Wrong {
     backend: LinkSockets,
     fault: Fault,
     reads: Arc<AtomicUsize>,
+    /// Which of the session's dials is made wrong, from 0, and how many it
+    /// made. A track's dial is not counted: a track is never made wrong.
+    link: usize,
+    dials: Arc<AtomicUsize>,
 }
 
 impl WebSocketClientExt for Wrong {
@@ -345,7 +379,12 @@ impl WebSocketClientExt for Wrong {
         request: Request<NoBody>,
         options: ConnectOptions,
     ) -> rig::http_client::Result<WebSocket> {
+        let query = request.uri().query().unwrap_or_default();
+        let track = query.starts_with("track=");
         let mut socket = self.backend.connect(request, options).await?;
+        if track || self.dials.fetch_add(1, Ordering::SeqCst) != self.link {
+            return Ok(socket);
+        }
         let (fault, reads, mut made) = (self.fault, self.reads.clone(), 0);
         let extra = || Frame::Text("{}".to_owned());
         if matches!(fault, Fault::Hasty(0)) {
@@ -375,6 +414,42 @@ impl WebSocketClientExt for Wrong {
 /// Run `session` on sockets made wrong by `fault` over a replayed fixture.
 /// Returns how many messages it read, and what the replay failed with.
 pub async fn wrong<S: Future>(
+    replay: (ProviderCassette, Links),
+    fault: Fault,
+    session: impl FnOnce(Wrong) -> S,
+) -> (usize, Option<CassetteError>) {
+    wrong_on(0, replay, fault, session).await
+}
+
+/// Whether a replay ended as it must for `fault` on the link that
+/// `interaction` holds, given what [`wrong`] returned: a hasty send is
+/// refused on that link's own tape, and a mute session fails the replay
+/// after the wrong link read something. No track is ever made wrong.
+pub fn refused_on(
+    interaction: usize,
+    fault: Fault,
+    (read, failed): &(usize, Option<CassetteError>),
+) -> bool {
+    use CassetteError::{LinkEarly, LinkMismatch, LinkUnexpected};
+    match (fault, failed) {
+        (Fault::Hasty(_), Some(LinkMismatch { at, .. } | LinkEarly { at, .. })) => {
+            at.interaction == interaction
+        }
+        (
+            Fault::Hasty(_),
+            Some(LinkUnexpected {
+                interaction: at, ..
+            }),
+        ) => *at == interaction,
+        (Fault::Mute(_), Some(_)) => *read > 0,
+        _ => false,
+    }
+}
+
+/// [`wrong`] for the session's dial number `link`, from 0, tracks not
+/// counted: the messages that link read.
+pub async fn wrong_on<S: Future>(
+    link: usize,
     (cassette, links): (ProviderCassette, Links),
     fault: Fault,
     session: impl FnOnce(Wrong) -> S,
@@ -384,6 +459,8 @@ pub async fn wrong<S: Future>(
         backend,
         fault,
         reads: Arc::clone(&reads),
+        link,
+        dials: Arc::default(),
     };
     // The wrong session fails or never ends: what the replay kept is what is asked.
     let _failed = AssertUnwindSafe(links.try_drive(session(wrong)))
@@ -395,8 +472,9 @@ pub async fn wrong<S: Future>(
     )
 }
 
-/// Pin the causes and needs of `rules` on the committed tape of `provider`'s
-/// `scenario`, each by a session made wrong for it, which `run` replays.
+/// Pin the causes and needs of `rules` on the committed tape of the link
+/// that interaction `tape` of `provider`'s `scenario` holds, each by a
+/// session made wrong for it on that link, which `run` replays.
 ///
 /// A send that is a cause is not made, nor any after it: the session reads
 /// nothing recorded after that send. A send that needs an event is made
@@ -406,13 +484,14 @@ pub async fn wrong<S: Future>(
 /// recorded right after it, and a need whose event was never recorded
 /// between two sends.
 pub async fn pin_causes_and_needs<R: Future<Output = (usize, Option<CassetteError>)>>(
-    (provider, scenario): (&str, &str),
+    (provider, scenario, tape): (&str, &str, usize),
     rules: LinkRules,
     run: impl Fn(Fault) -> R,
 ) -> Vec<String> {
     let path = rig_test_support::cassettes::cassette_path(provider, scenario);
     let fixture = std::fs::read_to_string(path).expect("the fixture");
-    let fixture: Value = serde_yaml::from_str(&fixture).expect("YAML");
+    let mut links = serde_yaml::Deserializer::from_str(&fixture).map(Value::deserialize);
+    let (link, fixture) = (tape, links.nth(tape).expect("the link").expect("YAML"));
     let tape = fixture.pointer("/then/link/tape").and_then(Value::as_array);
     let entry = |entry: &Value| {
         let text = entry.get("text").and_then(Value::as_str);
@@ -473,7 +552,7 @@ pub async fn pin_causes_and_needs<R: Future<Output = (usize, Option<CassetteErro
         let (_, fault) = run(Fault::Hasty(ups(at))).await;
         assert!(
             matches!(&fault, Some(CassetteError::LinkEarly { at: sent, needs: read, .. })
-                if (sent.entry, read.entry) == (at, needs)),
+                if (sent.interaction, sent.entry, read.entry) == (link, at, needs)),
             "{}{:?} at entry {at} needs entry {needs}: {fault:?}",
             send.pointer,
             send.values
@@ -619,6 +698,7 @@ where
                 .collect();
             let asked = control.command(now, LiveRequest::Track(pcm.into()));
             assert!(asked.is_ok(), "a track frame was refused");
+            told.handed += 1;
         }
         // The attached session ends first, where there is one.
         if closing && side.is_none() && !std::mem::replace(&mut closed, true) {
@@ -675,7 +755,7 @@ where
                             placed.push((chunk.reply, end));
                         }
                     }
-                    told.reply(chunk.reply).2 += chunk.data.len();
+                    told.audio(chunk.reply, chunk.data.len());
                     if chunk.reply == 1 && end >= BARGE && !std::mem::replace(&mut barged, true) {
                         microphone = frames("paris_weather");
                         if cut_at_barge && !std::mem::replace(&mut cut, true) {
@@ -698,6 +778,7 @@ where
                 LiveEvent::ReplyEnded { reply, status } => {
                     let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
                     told.reply(reply).1 = Some(status);
+                    told.live.retain(|live| *live != reply);
                     if answered && said && !std::mem::replace(&mut closing, true) {
                         next_frame = None;
                         if let Some(side) = &mut side {
@@ -708,8 +789,10 @@ where
                 }
                 LiveEvent::Heard(text) => told.heard.push_str(&text),
                 LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
-                LiveEvent::Truncated { played, .. } => told.truncated = Some(played),
-                LiveEvent::ReplyStarted { reply } => drop(told.reply(reply)),
+                LiveEvent::Truncated { played, reply } => {
+                    (told.truncated, told.truncated_of) = (Some(played), Some(reply));
+                }
+                LiveEvent::ReplyStarted { reply } => told.began(reply),
                 LiveEvent::Ended(reason) => told.ended = Some(reason),
                 LiveEvent::PersonStopped | LiveEvent::NotTruncated { .. } => {}
             }
