@@ -502,16 +502,19 @@ fn what_a_peer_connection_cannot_carry_is_unsupported() {
     w.a.talk.tell(w.clock.now(), Say::Text(String::new()));
     w.settle();
     assert!(unsupported(&w.a.talk.end));
+    assert!(w.a.mic.ended() && w.a.ear.ended());
     // A close status.
     let mut w = World::new().up();
     let status = Close::new(1000, "bye");
     w.a.talk.tell(w.clock.now(), Say::Close(Some(status)));
     w.settle();
     assert!(unsupported(&w.a.talk.end));
+    // The failed session was the channel's, so the connection closed: the tracks end in order.
+    assert!(w.a.mic.ended() && w.a.ear.ended());
 }
 
 #[test]
-fn a_message_over_the_peers_limit_fails_its_session_and_not_the_connection() {
+fn a_message_over_the_peers_limit_fails_the_channel_and_closes_the_tracks() {
     let mut w = World::new().up();
     // A peer of this crate takes 256 KiB a message, and the channel's buffer has room for more.
     w.a.talk
@@ -519,7 +522,8 @@ fn a_message_over_the_peers_limit_fails_its_session_and_not_the_connection() {
     w.settle();
     let failure = w.a.talk.failure();
     assert!(matches!(failure, Error::TooLarge(307_200)), "{failure}");
-    assert!(!matches!(w.a.mic.end, Some(Err(_))) && !matches!(w.a.ear.end, Some(Err(_))));
+    // No error is the connection's: the channel's link is dropped, and that closes it in order.
+    assert!(w.a.mic.ended() && w.a.ear.ended());
 }
 
 #[test]

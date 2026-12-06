@@ -48,7 +48,8 @@ pub enum Error {
     Unread(usize),
     /// A message of this many bytes, larger than the peer takes in one
     /// message or than the data channel's buffer has room for when it is
-    /// ready. It fails its own session only.
+    /// ready. It fails the data channel's session only; that session owns
+    /// the connection, so its end closes it and the tracks end in order.
     #[error("webrtc: a message of {0} bytes does not fit the data channel")]
     TooLarge(usize),
     /// The peer opened the data channel unordered or partially reliable. A
