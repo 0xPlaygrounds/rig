@@ -442,6 +442,21 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
     );
 }
 
+/// A send the gate refuses is held by no tape, so it matches no entry: not an empty one either.
+#[tokio::test]
+async fn a_send_the_gate_refuses_matches_no_entry() {
+    let tape = [(Down, 0, "open"), (Up, 10, ""), (Down, 20, "close")];
+    let refused = text(r#"{"type":"note","said":"Bearer marker"}"#);
+    let (sent, fault) = fault(&tape, vec![(0, refused)]).await;
+    assert_eq!(sent, [false]);
+    assert!(
+        matches!(&fault, CassetteError::LinkMismatch { at, pointer, .. }
+            if at.entry == 1 && pointer.is_empty())
+            && !fault.to_string().contains("marker"),
+        "{fault}"
+    );
+}
+
 #[tokio::test]
 async fn a_send_the_tape_does_not_hold_next_is_unexpected() {
     // A close where a message is recorded, a message where the close is, and one more send.
