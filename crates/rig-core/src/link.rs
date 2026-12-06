@@ -263,6 +263,10 @@ pub trait Link<D, U, L: Lane = Sole>: WasmCompatSend + 'static {
     /// before any was taken, or it is still opening) is ended when it has
     /// it, or by doing nothing. What the transport cannot do (a code too
     /// large for it) is [`LinkError::Unsupported`], never `Ok`.
+    /// On a transport that has no lane ends on the wire (a track or a data
+    /// channel of a peer connection), an end the edge can make on its own
+    /// side alone is `Ok` and local, and its documentation says the peer
+    /// is not told.
     ///
     /// No call here answers a peer's stop: the edge does that itself, as
     /// the crate's `CONTRACT.md` says, during a close too. It does not
