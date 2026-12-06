@@ -6,7 +6,7 @@
 //! provider heard and said, answers a weather tool call, and writes the
 //! replies' audio. It ends the session three seconds after a spoken reply
 //! ended with no other begun. [`call::call`] does the same over a peer
-//! connection. Built with the `devices` feature, either takes the name
+//! connection, a frame every 20 ms on its track. Built with the `devices` feature, either takes the name
 //! `device` for a file: the default microphone, or the default speaker.
 
 pub mod audio;

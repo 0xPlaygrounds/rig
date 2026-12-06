@@ -59,7 +59,8 @@ fn ask<M: Live>(session: &mut Session<M>, now: Duration, request: LiveRequest) -
 /// `exchange` posts the offer and returns the answer; `label` is the data
 /// channel's. `attach` is given the answer's id once the call is ready, and
 /// may return a session on a socket attached to it: that session then
-/// answers the tool call, and the call's own does not.
+/// answers the tool call, and the call's own does not. The person speaks
+/// once that session is ready, and it is closed before the call is.
 pub async fn call<M, S>(
     machine: M,
     label: &str,
@@ -100,6 +101,7 @@ where
     let (mut next_frame, mut sent) = (None::<Duration>, 0_u64);
     // Whether the reply in progress has sounded, and when a spoken reply last ended with none after it.
     let (mut spoke, mut quiet_since, mut closing) = (false, None::<Duration>, false);
+    let mut closed = false;
     let deadline = Duration::from_secs(90);
     loop {
         let mut tick = std::pin::pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
@@ -162,7 +164,9 @@ where
         if next_frame.is_some_and(|at| now >= at) {
             if quiet_since.is_some_and(|since| now >= since + crate::LINGER) && !closing {
                 (next_frame, closing) = (None, true);
-                ask(&mut control, now, LiveRequest::Close)?;
+                if let Some(side) = &mut sideband {
+                    ask(side, now, LiveRequest::Close)?;
+                }
             } else {
                 let frame = law.encode(&microphone.next()?);
                 // The track's clock counts samples: one a tick.
@@ -172,6 +176,10 @@ where
                 sent += FRAME as u64;
                 next_frame = next_frame.map(|at| at + Duration::from_millis(20));
             }
+        }
+        // The attached session ends first, where there is one.
+        if closing && sideband.is_none() && !std::mem::replace(&mut closed, true) {
+            ask(&mut control, now, LiveRequest::Close)?;
         }
         for frame in heard {
             let Some(law) = Law::of(frame.codec) else {
@@ -190,13 +198,15 @@ where
             match event {
                 LiveEvent::Ready { session, model } if attached => {
                     println!("sideband ready: {model} {}", session.unwrap_or_default());
+                    next_frame = Some(now);
                 }
                 LiveEvent::Ready { session, model } => {
                     println!("ready: {model} {}", session.unwrap_or_default());
-                    next_frame = Some(now);
                     if let Some(attach) = attach.take() {
                         sideband = attach(id.as_deref())?;
                     }
+                    // With a socket attached the person speaks once it set the call up.
+                    next_frame = sideband.is_none().then_some(now);
                 }
                 // The attached socket is told what the call is: say it once.
                 _ if attached
@@ -244,6 +254,12 @@ where
         if over {
             break;
         }
+    }
+    // The provider ended the call with its socket still attached: that session ends in order too.
+    if let Some(side) = sideband {
+        let left = deadline.saturating_sub(clock.now());
+        let ended = tokio::time::timeout(left, side.close(&clock)).await;
+        ended.map_err(|_| anyhow!("the attached session did not end within 90 seconds"))??;
     }
     sink.finish()?;
     Ok(control.into_machine())

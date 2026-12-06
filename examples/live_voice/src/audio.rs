@@ -105,7 +105,7 @@ impl Sink {
         held.transpose().map(drop)
     }
 
-    /// Write what was played, or wait until the speaker played it.
+    /// Write what was played, or wait until the speaker took it.
     pub fn finish(self) -> Result<()> {
         if let Some(speaker) = &self.speaker {
             return speaker.drain();
@@ -122,13 +122,14 @@ impl Sink {
 }
 
 /// The default input and output devices. Each runs on the audio thread of
-/// its host and shares a queue of mono samples with this side.
+/// its host and shares a queue of mono samples with this side. A stream is
+/// opened for `f32` samples: a device that cannot give them fails to open.
 #[cfg(feature = "devices")]
 mod devices {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, MutexGuard};
 
-    use anyhow::{Context, Result, anyhow};
+    use anyhow::{Context, Result, anyhow, bail};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     /// The samples between the device and this side, and the stream's error if it failed.
@@ -136,6 +137,8 @@ mod devices {
     struct Shared {
         samples: VecDeque<i16>,
         failed: Option<String>,
+        /// This side has read the queue: the microphone keeps what it takes.
+        reading: bool,
     }
 
     pub struct Device {
@@ -158,6 +161,7 @@ mod devices {
         /// Take up to `count` of the samples held, the oldest first.
         pub fn take(&self, count: usize) -> Result<Vec<i16>> {
             let mut shared = self.shared()?;
+            shared.reading = true;
             let count = count.min(shared.samples.len());
             Ok(shared.samples.drain(..count).collect())
         }
@@ -168,12 +172,20 @@ mod devices {
             Ok(())
         }
 
-        /// Wait until the speaker played what it was given.
+        /// Wait until the speaker took what it was given: the device may
+        /// still hold its last buffer. One that takes nothing for a second fails.
         pub fn drain(&self) -> Result<()> {
-            while !self.shared()?.samples.is_empty() {
+            let (mut left, mut stalled) = (usize::MAX, 0);
+            loop {
+                let held = self.shared()?.samples.len();
+                stalled = if held < left { 0 } else { stalled + 1 };
+                match (held, stalled) {
+                    (0, _) => return Ok(()),
+                    (_, 50..) => bail!("the speaker stopped with {held} samples unplayed"),
+                    _ => left = held,
+                }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Ok(())
         }
     }
 
@@ -186,8 +198,8 @@ mod devices {
         }
     }
 
-    /// The default microphone, its first channel. It keeps the last second
-    /// it took: older samples nobody read are dropped.
+    /// The default microphone, its first channel. It keeps nothing until it
+    /// is first read, and fails once it holds a second that nobody read.
     pub fn microphone() -> Result<Device> {
         let device = cpal::default_host().default_input_device();
         let device = device.context("no default microphone")?;
@@ -199,11 +211,15 @@ mod devices {
             let Ok(mut shared) = filled.lock() else {
                 return;
             };
+            if !shared.reading || shared.failed.is_some() {
+                return;
+            }
             let first = data.iter().step_by(channels.max(1));
             let samples = first.map(|sample| (sample.clamp(-1.0, 1.0) * 32_767.0) as i16);
             shared.samples.extend(samples);
-            let stale = shared.samples.len().saturating_sub(rate as usize);
-            shared.samples.drain(..stale);
+            if shared.samples.len() > rate as usize {
+                shared.failed = Some("a second of the microphone went unread".to_owned());
+            }
         };
         let stream = device.build_input_stream(&config.config(), take, failing(&shared), None)?;
         stream.play()?;

@@ -1,7 +1,9 @@
 //! Holds an OpenAI Realtime call over WebRTC and steers it from a second
 //! connection, as an application server would: a WebSocket attached to the
 //! call gives it its instructions and its tool, sees the tool call and
-//! answers it. The call's own data channel only listens.
+//! answers it. The call's own data channel sets nothing up and answers no
+//! tool call: it reads the call's events, and ends the call once the
+//! attached socket has ended.
 //!
 //! Requires `OPENAI_API_KEY`. `OPENAI_REALTIME_MODEL` names another model.
 //!
@@ -26,7 +28,7 @@ async fn main() -> Result<()> {
         OpenAIConfig::from_env()?,
         rig::rig_reqwest::ReqwestClient::default(),
     );
-    // The call starts with a model and nothing else: the server's socket sets it up.
+    // The call's offer names the model and gives no instructions or tools: the server's socket does.
     let bare = LiveSetup {
         model: model.clone(),
         ..LiveSetup::default()
