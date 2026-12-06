@@ -1838,7 +1838,11 @@ async fn a_dials_reply_teaches_the_scrubber_before_a_refusal_is_said() {
     for (rejects, cookie, said) in [
         (false, cookie.clone(), None),
         (true, cookie, None),
-        (true, http::HeaderValue::from_bytes(b"\xff").ok(), Some(body)),
+        (
+            true,
+            http::HeaderValue::from_bytes(b"\xff").ok(),
+            Some(body),
+        ),
     ] {
         let live = Live {
             rejects,
