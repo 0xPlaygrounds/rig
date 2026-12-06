@@ -236,7 +236,6 @@ fn a_close_the_sink_held_back_is_not_sent_once_the_peers_close_was_read() {
         sink: Box::pin(futures::SinkExt::sink_map_err(sender, failed)),
         closes: closes.clone(),
         owed: None,
-        shutting: false,
     };
     let (mut up, cx) = (Pin::new(&mut up), &mut Context::from_waker(Waker::noop()));
     assert!(up.as_mut().poll_ready(cx).is_ready());

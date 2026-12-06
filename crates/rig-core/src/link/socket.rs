@@ -65,9 +65,8 @@ impl Closes {
 struct Up {
     sink: FrameSink,
     closes: Arc<Closes>,
-    /// The close frame the sink's close found owed and has not sent yet.
-    owed: Option<Frame>,
-    shutting: bool,
+    /// Once the sink's close began: the close frame it found owed and has not sent yet.
+    owed: Option<Option<Frame>>,
 }
 
 impl Up {
@@ -99,13 +98,13 @@ impl Sink<Outgoing<String>> for Up {
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if !self.shutting {
-            (self.owed, self.shutting) = (self.closes.local(None)?, true);
+        if self.owed.is_none() {
+            self.owed = Some(self.closes.local(None)?);
         }
         // The peer's close, read while this one waited for room, settled it.
-        if self.owed.is_some() && !self.closes.peer.load(Relaxed) {
+        if matches!(self.owed, Some(Some(_))) && !self.closes.peer.load(Relaxed) {
             ready!(self.as_mut().poll_ready(cx))?;
-            if let Some(close) = self.owed.take() {
+            if let Some(close) = self.owed.replace(None).flatten() {
                 Self::sent(self.sink.as_mut().start_send(close))?;
             }
         }
@@ -169,7 +168,6 @@ pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
         sink: socket.sink,
         closes,
         owed: None,
-        shutting: false,
     };
     let down = frames.chain(cut.filter_map(future::ready));
     Opened::duplex(up, down).with_http(socket.status, socket.headers)
