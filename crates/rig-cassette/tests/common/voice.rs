@@ -77,6 +77,14 @@ pub fn setup(model: &str) -> LiveSetup {
     }
 }
 
+/// [`setup`] for a cell whose replies are played out in real time: the
+/// answer to the tool's result is the last thing said.
+pub fn setup_for_a_call(model: &str) -> LiveSetup {
+    let mut setup = setup(model);
+    setup.instructions += " Once you have said the weather, stop: never go back to the story.";
+    setup
+}
+
 /// What the scenario gave.
 #[derive(Debug, Default)]
 pub struct Told {
@@ -473,4 +481,220 @@ pub async fn pin_causes_and_needs<R: Future<Output = (usize, Option<CassetteErro
         pins.push(format!("pinned need {}{:?}", send.pointer, send.values));
     }
     pins
+}
+
+/// The scenario of [`two_turns_a_cut_and_a_tool`] on a peer connection:
+/// `machine` on the data channel of `call`, the microphone on the track
+/// this side sends on, five frames of 20 ms every 100 ms, and each frame
+/// read from the other track handed to the machine, which places it.
+///
+/// `attached` is a session on a socket attached to the call, opened once
+/// the call is ready with the id its answer came with. Where there is one
+/// it answers the tool call, and the call's own session does not; it is
+/// closed first, and the call once it ended. The reply is cut when the
+/// provider reports the person, or, with `cut_at_barge`, when the second
+/// clip starts. Every session is turned until all are over.
+pub async fn two_turns_a_cut_and_a_tool_on_a_call<M, S>(
+    machine: M,
+    call: crate::peer::Call,
+    links: &Links,
+    attach: impl FnOnce(Option<&str>) -> Option<Session<S>>,
+    cut_at_barge: bool,
+    held: fn(&M) -> u64,
+) -> Told
+where
+    M: rig::session::Machine<
+            Link = rig::live::LiveChannel,
+            Command = LiveRequest,
+            Event = LiveEvent,
+        >,
+    S: rig::session::Machine<Command = LiveRequest, Event = LiveEvent>,
+{
+    use rig::rig_webrtc::g711::Law;
+    use rig::rig_webrtc::{Audio, Codec, Microphone, Speaker};
+    use std::task::Poll;
+    const SAMPLES: usize = 160;
+    let clock = links.clock();
+    let frames = |name: &str| -> VecDeque<Vec<u8>> {
+        let frames = clip(name);
+        let frames = frames.chunks(SAMPLES).map(|frame| Law::Mu.encode(frame));
+        frames.collect()
+    };
+    let id = call.id;
+    let mut control = Session::new(machine, call.channel);
+    let mut mic = Session::new(Microphone, call.publish);
+    let mut speaker = Session::new(Speaker::default(), call.subscribe);
+    let (mut attach, mut side) = (Some(attach), None::<Session<S>>);
+    let mut told = Told {
+        contiguous: true,
+        ..Told::default()
+    };
+    let (mut microphone, mut next_frame, mut sent) = (VecDeque::new(), None::<Duration>, 0_u64);
+    let (mut barged, mut cut, mut answered, mut closing) = (false, false, false, false);
+    let mut closed = false;
+    let mut placed: Vec<(u64, Duration)> = Vec::new();
+    // Which sessions are over: the channel's, the two tracks'.
+    let mut over = [false; 3];
+    let deadline = Duration::from_secs(90);
+    while over != [true; 3] {
+        let mut tick = pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
+        // The frame that is due goes first, then every session is polled:
+        // while recording, whichever is polled drives the connection.
+        let (events, heard) = std::future::poll_fn(|cx| {
+            if tick.as_mut().poll(cx).is_ready() {
+                return Poll::Ready((Vec::new(), Vec::new()));
+            }
+            let mut events = Vec::new();
+            if !over[0]
+                && let Poll::Ready(turned) = control.poll_turn(cx, &clock)
+            {
+                over[0] = turned.expect("the channel's session failed").is_break();
+                events.extend(std::iter::from_fn(|| control.event()).map(|event| (false, event)));
+                return Poll::Ready((events, Vec::new()));
+            }
+            if let Some(Poll::Ready(turned)) = side.as_mut().map(|side| side.poll_turn(cx, &clock))
+            {
+                let ended = turned.expect("the attached session failed").is_break();
+                let attached = side.as_mut().expect("polled");
+                events.extend(std::iter::from_fn(|| attached.event()).map(|event| (true, event)));
+                if ended {
+                    side = None;
+                }
+                return Poll::Ready((events, Vec::new()));
+            }
+            if !over[2]
+                && let Poll::Ready(turned) = speaker.poll_turn(cx, &clock)
+            {
+                over[2] = turned.expect("the read track's session failed").is_break();
+                return Poll::Ready((events, std::iter::from_fn(|| speaker.event()).collect()));
+            }
+            if !over[1]
+                && let Poll::Ready(turned) = mic.poll_turn(cx, &clock)
+            {
+                over[1] = turned.expect("the sent track's session failed").is_break();
+                return Poll::Ready((events, Vec::new()));
+            }
+            Poll::Pending
+        })
+        .await;
+        let now = clock.now();
+        assert!(now < deadline, "the scenario did not end");
+        if next_frame.is_some_and(|at| now >= at) && !over[1] {
+            for _ in 0..crate::peer::RUN {
+                let frame = microphone
+                    .pop_front()
+                    .unwrap_or_else(|| Law::Mu.encode(&[0; SAMPLES]));
+                let asked = mic.command(now, Audio::new(Codec::Pcmu, sent, frame));
+                assert!(asked.is_ok(), "a microphone frame was refused");
+                sent += SAMPLES as u64;
+            }
+            next_frame = next_frame.map(|at| at + FRAME);
+        }
+        for frame in heard.into_iter().filter(|_| !over[0]) {
+            let law = Law::of(frame.codec).expect("G.711");
+            let pcm: Vec<u8> = law
+                .decode(&frame.data)
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect();
+            let asked = control.command(now, LiveRequest::Track(pcm.into()));
+            assert!(asked.is_ok(), "a track frame was refused");
+        }
+        // The attached session ends first, where there is one.
+        if closing && side.is_none() && !std::mem::replace(&mut closed, true) {
+            let asked = control.command(now, LiveRequest::Close);
+            assert!(asked.is_ok(), "the close was refused");
+        }
+        let placed_now: Vec<_> = std::iter::from_fn(|| control.event())
+            .map(|event| (false, event))
+            .collect();
+        for (attached, event) in events.into_iter().chain(placed_now) {
+            let mut ask = |request: LiveRequest| {
+                let asked = control.command(now, request);
+                assert!(asked.is_ok(), "a request was refused");
+            };
+            match event {
+                LiveEvent::Ready { .. } if attached => {}
+                LiveEvent::Ready { session, model } => {
+                    (told.session, told.model) = (session, model);
+                    microphone = frames("sea_story");
+                    next_frame = Some(now + FRAME);
+                    side = attach.take().and_then(|attach| attach(id.as_deref()));
+                }
+                LiveEvent::ToolCall {
+                    call,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                    let result = LiveRequest::ToolResult { call, output };
+                    // One owner answers: the attached session when there is one.
+                    match (&mut side, attached) {
+                        (Some(side), true) => {
+                            let asked = side.command(now, result);
+                            assert!(asked.is_ok(), "the attached session refused the result");
+                        }
+                        (None, false) => ask(result),
+                        _ => continue,
+                    }
+                    told.tool_calls.push((name, arguments));
+                    answered = true;
+                }
+                LiveEvent::Error(error) => told.errors.push(error.to_string()),
+                // The attached session is told what the call's is: it is counted once.
+                _ if attached => {}
+                LiveEvent::Audio(chunk) => {
+                    told.after_cut += usize::from(cut && chunk.reply == 1);
+                    let end = chunk.at + chunk.format.duration(chunk.data.len() as u64);
+                    let before = placed.iter_mut().find(|(reply, _)| *reply == chunk.reply);
+                    match before {
+                        Some((_, at)) => told.contiguous &= std::mem::replace(at, end) == chunk.at,
+                        None => {
+                            told.contiguous &= chunk.at.is_zero();
+                            placed.push((chunk.reply, end));
+                        }
+                    }
+                    told.reply(chunk.reply).2 += chunk.data.len();
+                    if chunk.reply == 1 && end >= BARGE && !std::mem::replace(&mut barged, true) {
+                        microphone = frames("paris_weather");
+                        if cut_at_barge && !std::mem::replace(&mut cut, true) {
+                            ask(LiveRequest::Cut {
+                                reply: 1,
+                                played: HEARD,
+                            });
+                        }
+                    }
+                }
+                LiveEvent::PersonStarted => {
+                    told.person_started += 1;
+                    if barged && !std::mem::replace(&mut cut, true) {
+                        ask(LiveRequest::Cut {
+                            reply: 1,
+                            played: HEARD,
+                        });
+                    }
+                }
+                LiveEvent::ReplyEnded { reply, status } => {
+                    let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
+                    told.reply(reply).1 = Some(status);
+                    if answered && said && !std::mem::replace(&mut closing, true) {
+                        next_frame = None;
+                        if let Some(side) = &mut side {
+                            let asked = side.command(now, LiveRequest::Close);
+                            assert!(asked.is_ok(), "the attached session refused its close");
+                        }
+                    }
+                }
+                LiveEvent::Heard(text) => told.heard.push_str(&text),
+                LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
+                LiveEvent::Truncated { played, .. } => told.truncated = Some(played),
+                LiveEvent::ReplyStarted { reply } => drop(told.reply(reply)),
+                LiveEvent::Ended(reason) => told.ended = Some(reason),
+                LiveEvent::PersonStopped | LiveEvent::NotTruncated { .. } => {}
+            }
+        }
+    }
+    told.held = held(control.machine());
+    told
 }

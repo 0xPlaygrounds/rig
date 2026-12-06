@@ -39,6 +39,9 @@ mod corpus_matrix;
 #[path = "common/image_inputs.rs"]
 mod image_inputs;
 #[cfg(all(feature = "http", feature = "agent"))]
+#[path = "common/peer.rs"]
+mod peer;
+#[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/permission_control.rs"]
 mod permission_control;
 #[cfg(all(feature = "http", feature = "agent"))]
@@ -47,7 +50,6 @@ mod request_identity;
 #[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/responses_route.rs"]
 mod responses_route;
-#[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/voice.rs"]
 mod voice;
 #[cfg(all(feature = "http", feature = "agent"))]

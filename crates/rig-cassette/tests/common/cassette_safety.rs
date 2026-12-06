@@ -33,6 +33,7 @@ const PROVIDER_CASSETTE_SUITES: &[ProviderCassetteSuite] = &[
             "with_openai_websocket_cassette",
             "with_openai_links_cassette",
             "with_openai_voice_cassette",
+            "with_openai_call_cassette",
             "with_openai_long_run_cassette",
             "with_openai_model_session_cassette",
         ],

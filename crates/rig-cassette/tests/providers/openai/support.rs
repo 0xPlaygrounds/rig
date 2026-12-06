@@ -433,8 +433,9 @@ const fn typed(values: &'static [&'static str]) -> Like {
 
 /// The kinds a voice session sends that are kept whole, and the kinds it reads that are.
 const REALTIME_KEPT: (&str, &str) = (
-    "session.update conversation.item.truncate response.create response.cancel",
+    "session.update conversation.item.truncate response.create response.cancel output_audio_buffer.clear",
     "session.created session.updated input_audio_buffer.speech_started input_audio_buffer.speech_stopped \
+     output_audio_buffer.started output_audio_buffer.stopped output_audio_buffer.cleared \
      input_audio_buffer.committed conversation.item.truncated \
      conversation.item.input_audio_transcription.delta conversation.item.input_audio_transcription.completed \
      response.created response.output_item.added response.output_item.done response.content_part.added \
@@ -476,6 +477,59 @@ fn voice_layout(
     (listed(whole) && crate::voice::kept_whole(json)).then_some(Layout::Whole)
 }
 
+/// The layout of a Realtime message, on a socket or on a call's channel.
+fn realtime_layout(dir: Dir, message: &Message<'_>) -> Option<Layout> {
+    let append = Layout::Fields(&[("/type", Kind::String), ("/audio", Kind::Media)]);
+    let delta = Layout::Fields(&[
+        ("/type", Kind::String),
+        ("/event_id", Kind::String),
+        ("/response_id", Kind::String),
+        ("/item_id", Kind::String),
+        ("/output_index", Kind::Number),
+        ("/content_index", Kind::Number),
+        ("/delta", Kind::Media),
+    ]);
+    // An item's content may hold audio: only its text and its transcript are kept.
+    let asked = Layout::Fields(&[
+        ("/type", Kind::String),
+        ("/item/type", Kind::String),
+        ("/item/role", Kind::String),
+        ("/item/call_id", Kind::String),
+        ("/item/output", Kind::String),
+        ("/item/content/*/type", Kind::String),
+        ("/item/content/*/text", Kind::String),
+    ]);
+    let item = Layout::Fields(&[
+        ("/type", Kind::String),
+        ("/event_id", Kind::String),
+        ("/previous_item_id", Kind::String),
+        ("/previous_item_id", Kind::Null),
+        ("/item/id", Kind::String),
+        ("/item/type", Kind::String),
+        ("/item/status", Kind::String),
+        ("/item/role", Kind::String),
+        ("/item/name", Kind::String),
+        ("/item/call_id", Kind::String),
+        ("/item/arguments", Kind::String),
+        ("/item/output", Kind::String),
+        ("/item/content/*/type", Kind::String),
+        ("/item/content/*/text", Kind::String),
+        ("/item/content/*/transcript", Kind::String),
+        ("/item/content/*/transcript", Kind::Null),
+    ]);
+    let fields = [
+        (Dir::Up, "input_audio_buffer.append", append),
+        (Dir::Down, "response.output_audio.delta", delta),
+        (Dir::Up, "conversation.item.create", asked),
+        (
+            Dir::Down,
+            "conversation.item.added conversation.item.done",
+            item,
+        ),
+    ];
+    voice_layout(dir, message, REALTIME_KEPT, &fields)
+}
+
 /// The rules of a Realtime voice socket. The setup, the microphone, a cut
 /// and a request to reply cause what follows them. The setup needs the
 /// session, the microphone needs the setup's answer, and a tool result needs
@@ -483,57 +537,7 @@ fn voice_layout(
 /// when a recording pins it.
 pub(super) const REALTIME_SOCKET_RULES: LinkRules = LinkRules {
     before_send: |_| true,
-    classify: |dir, message| {
-        let append = Layout::Fields(&[("/type", Kind::String), ("/audio", Kind::Media)]);
-        let delta = Layout::Fields(&[
-            ("/type", Kind::String),
-            ("/event_id", Kind::String),
-            ("/response_id", Kind::String),
-            ("/item_id", Kind::String),
-            ("/output_index", Kind::Number),
-            ("/content_index", Kind::Number),
-            ("/delta", Kind::Media),
-        ]);
-        // An item's content may hold audio: only its text and its transcript are kept.
-        let asked = Layout::Fields(&[
-            ("/type", Kind::String),
-            ("/item/type", Kind::String),
-            ("/item/role", Kind::String),
-            ("/item/call_id", Kind::String),
-            ("/item/output", Kind::String),
-            ("/item/content/*/type", Kind::String),
-            ("/item/content/*/text", Kind::String),
-        ]);
-        let item = Layout::Fields(&[
-            ("/type", Kind::String),
-            ("/event_id", Kind::String),
-            ("/previous_item_id", Kind::String),
-            ("/previous_item_id", Kind::Null),
-            ("/item/id", Kind::String),
-            ("/item/type", Kind::String),
-            ("/item/status", Kind::String),
-            ("/item/role", Kind::String),
-            ("/item/name", Kind::String),
-            ("/item/call_id", Kind::String),
-            ("/item/arguments", Kind::String),
-            ("/item/output", Kind::String),
-            ("/item/content/*/type", Kind::String),
-            ("/item/content/*/text", Kind::String),
-            ("/item/content/*/transcript", Kind::String),
-            ("/item/content/*/transcript", Kind::Null),
-        ]);
-        let fields = [
-            (Dir::Up, "input_audio_buffer.append", append),
-            (Dir::Down, "response.output_audio.delta", delta),
-            (Dir::Up, "conversation.item.create", asked),
-            (
-                Dir::Down,
-                "conversation.item.added conversation.item.done",
-                item,
-            ),
-        ];
-        voice_layout(dir, message, REALTIME_KEPT, &fields)
-    },
+    classify: realtime_layout,
     causes: &[typed(&[
         "session.update",
         "input_audio_buffer.append",
@@ -553,22 +557,49 @@ pub(super) const REALTIME_SOCKET_RULES: LinkRules = LinkRules {
     ],
 };
 
+fn gpt_live_layout(dir: Dir, message: &Message<'_>) -> Option<Layout> {
+    if matches!((dir, message), (Dir::Down, Message::End)) {
+        return Some(Layout::Whole);
+    }
+    let append = Layout::Fields(&[("/type", Kind::String), ("/audio", Kind::Media)]);
+    let delta = Layout::Fields(&[("/type", Kind::String), ("/delta", Kind::Media)]);
+    let fields = [
+        (Dir::Up, "session.input_audio.append", append),
+        (Dir::Down, "session.output_audio.delta", delta),
+    ];
+    voice_layout(dir, message, GPT_LIVE_KEPT, &fields)
+}
+
+/// The rules of a Realtime call: its channel's messages are a socket's,
+/// its tracks' are runs, and a socket attached to it may end with no close
+/// frame after this side's close. No cause or need is declared: a send
+/// that is not made is an unplayed entry when the cassette is finished.
+pub(super) const REALTIME_CALL_RULES: LinkRules = LinkRules {
+    before_send: |_| true,
+    classify: |dir, message| {
+        let end = matches!((dir, message), (Dir::Down, Message::End)).then_some(Layout::Whole);
+        let track = end.or_else(|| crate::peer::track_layout(message));
+        track.or_else(|| realtime_layout(dir, message))
+    },
+    causes: &[],
+    needs: &[],
+};
+
+/// The rules of a GPT Live session on a peer connection, as [`REALTIME_CALL_RULES`].
+pub(super) const GPT_LIVE_CALL_RULES: LinkRules = LinkRules {
+    before_send: |_| true,
+    classify: |dir, message| {
+        crate::peer::track_layout(message).or_else(|| gpt_live_layout(dir, message))
+    },
+    causes: &[],
+    needs: &[],
+};
+
 /// The rules of a GPT Live voice socket. The provider sends no close frame:
 /// the stream's end after this side's close is kept as the link's end.
 pub(super) const GPT_LIVE_SOCKET_RULES: LinkRules = LinkRules {
     before_send: |_| true,
-    classify: |dir, message| {
-        if matches!((dir, message), (Dir::Down, Message::End)) {
-            return Some(Layout::Whole);
-        }
-        let append = Layout::Fields(&[("/type", Kind::String), ("/audio", Kind::Media)]);
-        let delta = Layout::Fields(&[("/type", Kind::String), ("/delta", Kind::Media)]);
-        let fields = [
-            (Dir::Up, "session.input_audio.append", append),
-            (Dir::Down, "session.output_audio.delta", delta),
-        ];
-        voice_layout(dir, message, GPT_LIVE_KEPT, &fields)
-    },
+    classify: gpt_live_layout,
     causes: &[typed(&[
         "session.start",
         "session.input_audio.append",
@@ -623,4 +654,55 @@ pub(super) async fn openai_voice(
         OpenAIConfig::new(cassette.api_key("OPENAI_API_KEY")).with_base_url(cassette.base_url());
     let links = cassette.links(rules, rig::rig_tungstenite::TungsteniteClient::new());
     (cassette, config, links)
+}
+
+/// How a call's offer is exchanged while recording: with the real origin's
+/// configuration and a client of its own, outside the cassette.
+pub(super) type Exchange =
+    fn(
+        OpenAIConfig,
+        rig::rig_reqwest::ReqwestClient,
+        String,
+    ) -> futures::future::BoxFuture<'static, Result<rig::live::Answer, rig::ProviderError>>;
+
+/// [`openai_voice`] for a cell that holds a call on a peer connection. A
+/// recording makes the real connection and offers it through `exchange`.
+pub(super) async fn openai_call(
+    spec: CassetteSpec,
+    rules: LinkRules,
+    mode: rig_cassette::http::CassetteMode,
+    exchange: Exchange,
+) -> (ProviderCassette, OpenAIConfig, Links) {
+    let path = crate::cassettes::cassette_path("openai", spec.scenario());
+    let (via, origin) = (
+        rig_cassette::http::RecordVia::Proxy,
+        "https://api.openai.com/v1",
+    );
+    let cassette = ProviderCassette::start_at(via, "openai", spec, origin, mode, path).await;
+    let key = cassette.api_key("OPENAI_API_KEY");
+    let config = OpenAIConfig::new(key.clone()).with_base_url(cassette.base_url());
+    let sockets = rig::rig_tungstenite::TungsteniteClient::new();
+    let live = crate::peer::Peers::new(sockets, "oai-events", move |offer| {
+        let upstream = OpenAIConfig::new(key.clone()).with_base_url(origin);
+        exchange(upstream, rig::rig_reqwest::ReqwestClient::default(), offer)
+    });
+    let links = cassette.links(rules, live);
+    (cassette, config, links)
+}
+
+/// [`with_openai_voice_cassette`] for a call on a peer connection.
+pub(super) async fn with_openai_call_cassette<F, Fut>(
+    spec: impl Into<CassetteSpec>,
+    rules: LinkRules,
+    exchange: Exchange,
+    test_body: F,
+) where
+    F: FnOnce(OpenAIConfig, Links) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mode = rig_cassette::http::CassetteMode::current();
+    let (cassette, config, links) = openai_call(spec.into(), rules, mode, exchange).await;
+    let body = links.drive(test_body(config, links.clone()));
+    let result = AssertUnwindSafe(body).catch_unwind().await;
+    cassette.finish_after_test(result).await;
 }
