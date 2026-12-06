@@ -244,13 +244,8 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 }
                 // A reply that was cut delegates nothing: the next one does.
                 let reply = self.speaking(true, out)?;
-                if self.replies.call(reply, call, "")? {
-                    out.emit(LiveEvent::ToolCall {
-                        reply,
-                        call: call.to_owned(),
-                        name: String::new(),
-                        arguments: String::new(),
-                    })?;
+                if let Some(called) = self.replies.call(reply, (call, ""), String::new())? {
+                    out.emit(called)?;
                 }
             }
             "session.closed" => {
@@ -293,13 +288,8 @@ impl<W: LiveWire> GptLive<W> {
     fn end(&mut self, reply: u64, out: &mut Tx<W, LiveEvent>) -> Result<(), crate::ProviderError> {
         (self.quiet, self.sounded, self.heard) = (0, false, false);
         // A delegation outlives the sound of its reply: its answer is said later.
-        if let Some(cut) = self.replies.end(reply, false) {
-            let status = if cut {
-                ReplyStatus::Cut
-            } else {
-                ReplyStatus::Completed
-            };
-            out.emit(LiveEvent::ReplyEnded { reply, status })?;
+        if let Some(ended) = self.replies.end(reply, ReplyStatus::Completed, false) {
+            out.emit(ended)?;
         }
         Ok(())
     }

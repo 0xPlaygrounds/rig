@@ -733,20 +733,25 @@ impl Replies {
         })
     }
 
-    /// End `reply`, and with `retire` its calls. Whether this call ended
-    /// it, and whether it was cut.
-    pub(crate) fn end(&mut self, reply: u64, retire: bool) -> Option<bool> {
-        let reply = self.reply(reply)?;
-        let cut = match reply.stage {
-            Stage::Open => None,
-            Stage::Cut(heard) => Some(heard),
+    /// End `reply` with `status`, or as cut if it was cut, and with `retire`
+    /// its calls. The event of its end, unless it had ended.
+    pub(crate) fn end(
+        &mut self,
+        reply: u64,
+        status: ReplyStatus,
+        retire: bool,
+    ) -> Option<LiveEvent> {
+        let ended = self.reply(reply)?;
+        let (cut, status) = match ended.stage {
+            Stage::Open => (None, status),
+            Stage::Cut(heard) => (Some(heard), ReplyStatus::Cut),
             Stage::Ended(_) => return None,
         };
-        reply.stage = Stage::Ended(cut);
+        ended.stage = Stage::Ended(cut);
         if retire {
-            reply.retire();
+            ended.retire();
         }
-        Some(cut.is_some())
+        Some(LiveEvent::ReplyEnded { reply, status })
     }
 
     /// Whether `reply` was cut and has not ended.
@@ -755,23 +760,35 @@ impl Replies {
         self.kept.iter().any(cut)
     }
 
-    /// Note the call `id` of `reply`. Whether it is to be announced: an open
-    /// reply made it, and no kept reply made a call of that id before.
-    pub(crate) fn call(&mut self, reply: u64, id: &str, name: &str) -> Result<bool, ProviderError> {
+    /// Note the call `id` of `reply`. Its announcement, if it is to be
+    /// announced: an open reply made it, and no kept reply made a call of
+    /// that id before.
+    pub(crate) fn call(
+        &mut self,
+        reply: u64,
+        (id, name): (&str, &str),
+        arguments: String,
+    ) -> Result<Option<LiveEvent>, ProviderError> {
         let known = self.made(id);
         let open = |reply: &&mut Reply| !known && matches!(reply.stage, Stage::Open);
-        let Some(reply) = self.reply(reply).filter(open) else {
-            return Ok(false);
+        let Some(made) = self.reply(reply).filter(open) else {
+            return Ok(None);
         };
-        if reply.calls.len() == CALLS {
+        if made.calls.len() == CALLS {
             return Err(too_many("tool calls in one reply"));
         }
-        reply.calls.push(Call {
-            id: id.to_owned(),
-            name: name.to_owned(),
+        let (call, name) = (id.to_owned(), name.to_owned());
+        made.calls.push(Call {
+            id: call.clone(),
+            name: name.clone(),
             answer: Owed::Waiting,
         });
-        Ok(true)
+        Ok(Some(LiveEvent::ToolCall {
+            reply,
+            call,
+            name,
+            arguments,
+        }))
     }
 
     /// Whether a kept reply made a call of the id `id`.

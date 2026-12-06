@@ -289,15 +289,15 @@ impl<W: LiveWire> Realtime<W> {
         status: &str,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<(), ProviderError> {
+        let status = match status {
+            "completed" => ReplyStatus::Completed,
+            "cancelled" => ReplyStatus::Cut,
+            other => ReplyStatus::Other(other.to_owned()),
+        };
         // A reply the provider cancelled takes no result for its calls.
-        if let Some(cut) = self.replies.end(reply, status == "cancelled") {
-            let status = match status {
-                _ if cut => ReplyStatus::Cut,
-                "completed" => ReplyStatus::Completed,
-                "cancelled" => ReplyStatus::Cut,
-                other => ReplyStatus::Other(other.to_owned()),
-            };
-            out.emit(LiveEvent::ReplyEnded { reply, status })?;
+        let retire = status == ReplyStatus::Cut;
+        if let Some(ended) = self.replies.end(reply, status, retire) {
+            out.emit(ended)?;
         }
         self.answer(out)
     }
@@ -404,15 +404,12 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 }
             }
             "response.function_call_arguments.done" => {
-                let (call, name) = (text(&event, "/call_id"), text(&event, "/name"));
-                let reply = reply(&self.replies).unwrap_or_default();
-                if self.replies.call(reply, call, name)? {
-                    out.emit(LiveEvent::ToolCall {
-                        reply,
-                        call: call.to_owned(),
-                        name: name.to_owned(),
-                        arguments: text(&event, "/arguments").to_owned(),
-                    })?;
+                let call = (text(&event, "/call_id"), text(&event, "/name"));
+                let arguments = text(&event, "/arguments").to_owned();
+                if let Some(reply) = reply(&self.replies)
+                    && let Some(called) = self.replies.call(reply, call, arguments)?
+                {
+                    out.emit(called)?;
                 }
             }
             "response.done" => {

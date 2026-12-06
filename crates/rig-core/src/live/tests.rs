@@ -178,6 +178,27 @@ pub(crate) fn audio(events: &[LiveEvent]) -> Vec<(u64, u128, usize)> {
     chunks.collect()
 }
 
+/// How `reply` ended as it is ended now with no status of its own, if this ended it.
+fn end(replies: &mut Replies, reply: u64) -> Option<ReplyStatus> {
+    match replies.end(reply, ReplyStatus::Completed, false)? {
+        LiveEvent::ReplyEnded { status, .. } => Some(status),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Whether the call `id` of `reply` is announced, as that reply's, or `None` for too many.
+fn call(replies: &mut Replies, reply: u64, id: &str, name: &str) -> Option<bool> {
+    let announced = replies.call(reply, (id, name), "{}".into()).ok()?;
+    let call = LiveEvent::ToolCall {
+        reply,
+        call: id.into(),
+        name: name.into(),
+        arguments: "{}".into(),
+    };
+    assert!(announced.iter().all(|announced| *announced == call));
+    Some(announced.is_some())
+}
+
 #[test]
 fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
     let mut replies = Replies::new(AudioFormat::pcm16(24_000));
@@ -216,12 +237,15 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
     assert_eq!(place(&mut replies, 1, "j"), None);
     assert_eq!(place(&mut replies, 2, "k"), Some((2, 100)));
     assert_eq!(
-        (replies.open(), replies.end(2, false), replies.end(2, false)),
-        (Some(2), Some(false), None)
+        (replies.open(), end(&mut replies, 2), end(&mut replies, 2)),
+        (Some(2), Some(ReplyStatus::Completed), None)
     );
     assert_eq!((replies.open(), replies.saying("b")), (None, None));
     assert_eq!(place(&mut replies, 2, "k"), None, "it ended");
-    assert_eq!((replies.end(1, false), replies.held()), (Some(true), 2));
+    assert_eq!(
+        (end(&mut replies, 1), replies.held()),
+        (Some(ReplyStatus::Cut), 2)
+    );
     // A reply that ended can still be cut, where the person had not heard all of it.
     assert_eq!(replies.cut(2, Duration::from_secs(9)), Ok(Some(Vec::new())));
 
@@ -236,17 +260,17 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     let unknown = |id: &str| Err(LiveError::UnknownCall(id.to_owned()));
     let first = replies.start().expect("room");
     assert_eq!(answer(&mut replies, "x"), unknown("x"), "nobody made it");
-    assert_eq!(replies.call(first, "x", "weather").ok(), Some(true));
+    assert_eq!(call(&mut replies, first, "x", "weather"), Some(true));
     // A call is announced once, whichever reply names it again.
     let second = replies.start().expect("room");
-    assert_eq!(replies.call(first, "x", "weather").ok(), Some(false));
-    assert_eq!(replies.call(second, "x", "weather").ok(), Some(false));
+    assert_eq!(call(&mut replies, first, "x", "weather"), Some(false));
+    assert_eq!(call(&mut replies, second, "x", "weather"), Some(false));
     assert_eq!(answer(&mut replies, "x"), Ok(()));
     assert_eq!(answer(&mut replies, "x"), unknown("x"), "answered once");
     // Its result waits for its own reply's end, not another's.
-    assert_eq!(replies.end(second, false), Some(false));
+    assert_eq!(end(&mut replies, second), Some(ReplyStatus::Completed));
     assert!(replies.due(true).is_none());
-    assert_eq!(replies.end(first, false), Some(false));
+    assert_eq!(end(&mut replies, first), Some(ReplyStatus::Completed));
     let due = replies.due(true).expect("the result");
     assert_eq!(
         (due.call.as_str(), due.name.as_str(), due.last),
@@ -254,7 +278,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
     assert!(replies.due(false).is_none(), "sent once");
     assert_eq!(
-        replies.call(first, "late", "").ok(),
+        call(&mut replies, first, "late", ""),
         Some(false),
         "it ended"
     );
@@ -262,7 +286,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     // A cut, and an end that retires, leave no call waiting; so does taking one back.
     let third = replies.start().expect("room");
     for id in ["c1", "c2", "c3"] {
-        assert_eq!(replies.call(third, id, "").ok(), Some(true));
+        assert_eq!(call(&mut replies, third, id, ""), Some(true));
     }
     replies.cancel("c3");
     assert_eq!(answer(&mut replies, "c1"), Ok(()));
@@ -274,7 +298,7 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
         "a cut reply's result is not sent"
     );
     assert_eq!(
-        replies.call(third, "c4", "").ok(),
+        call(&mut replies, third, "c4", ""),
         Some(false),
         "it was cut"
     );
@@ -283,18 +307,18 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     let open: Vec<_> = (0..KEPT - 3).map(|_| replies.start().ok()).collect();
     assert_eq!(open.last(), Some(&Some(8)));
     let waiting = replies.start().expect("the first reply made room");
-    assert_eq!(replies.call(waiting, "w", "").ok(), Some(true));
-    assert_eq!(replies.end(waiting, false), Some(false));
+    assert_eq!(call(&mut replies, waiting, "w", ""), Some(true));
+    assert_eq!(end(&mut replies, waiting), Some(ReplyStatus::Completed));
     // A cut after a reply's end leaves its call waiting.
     assert_eq!(replies.cut(waiting, Duration::ZERO), Ok(Some(Vec::new())));
     assert_eq!(replies.start().ok(), Some(10), "the second made room");
-    assert_eq!(replies.end(third, false), Some(true));
+    assert_eq!(end(&mut replies, third), Some(ReplyStatus::Cut));
     assert_eq!(replies.start().ok(), Some(11), "the third did");
     assert!(replies.start().is_err(), "the rest are open or wait");
     assert_eq!(answer(&mut replies, "w"), Ok(()), "a waiting call was kept");
     // One reply makes at most 32 calls.
-    let made = (0..=CALLS).map(|call| replies.call(11, &format!("n{call}"), ""));
-    let made: Vec<_> = made.map(|made| made.ok()).collect();
+    let made = (0..=CALLS).map(|made| call(&mut replies, 11, &format!("n{made}"), ""));
+    let made: Vec<_> = made.collect();
     assert_eq!(
         made.iter().filter(|made| **made == Some(true)).count(),
         CALLS

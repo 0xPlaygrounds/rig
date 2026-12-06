@@ -105,17 +105,13 @@ impl GeminiLive {
         interrupted: bool,
         out: &mut Tx<LiveSocket, LiveEvent>,
     ) -> Result<(), crate::ProviderError> {
-        let ended = self
-            .replies
-            .open()
-            .and_then(|reply| Some((reply, self.replies.end(reply, true)?)));
-        if let Some((reply, cut)) = ended {
-            let status = if cut || interrupted {
-                ReplyStatus::Cut
-            } else {
-                ReplyStatus::Completed
-            };
-            out.emit(LiveEvent::ReplyEnded { reply, status })?;
+        let status = match interrupted {
+            true => ReplyStatus::Cut,
+            false => ReplyStatus::Completed,
+        };
+        let open = self.replies.open();
+        if let Some(ended) = open.and_then(|reply| self.replies.end(reply, status, true)) {
+            out.emit(ended)?;
         }
         Ok(())
     }
@@ -199,13 +195,8 @@ impl Machine for GeminiLive {
                 continue;
             }
             let reply = self.reply(out)?;
-            if self.replies.call(reply, id, name)? {
-                out.emit(LiveEvent::ToolCall {
-                    reply,
-                    call: id.to_owned(),
-                    name: name.to_owned(),
-                    arguments,
-                })?;
+            if let Some(called) = self.replies.call(reply, (id, name), arguments)? {
+                out.emit(called)?;
             }
         }
         // A call the provider took back waits for no result.
