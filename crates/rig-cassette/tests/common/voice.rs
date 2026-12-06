@@ -548,7 +548,9 @@ where
     let mut over = [false; 3];
     let deadline = Duration::from_secs(90);
     while over != [true; 3] {
-        let mut tick = pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
+        // A sent track that is over takes no frame: only the deadline is waited for then.
+        let due = next_frame.filter(|_| !over[1]);
+        let mut tick = pin!(clock.wait_until(due.unwrap_or(deadline)));
         // The frame that is due goes first, then every session is polled:
         // while recording, whichever is polled drives the connection.
         let (events, heard) = std::future::poll_fn(|cx| {

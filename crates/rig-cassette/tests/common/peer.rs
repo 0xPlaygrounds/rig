@@ -60,17 +60,23 @@ fn failed(what: impl std::fmt::Display) -> Error {
     Error::permanent(std::io::Error::other(what.to_string()))
 }
 
-/// A run of frames as one message.
-fn run(frames: &[Audio]) -> Option<Frame> {
+/// A run of frames as one message. A frame with no sample louder than
+/// `quiet` is written as digital silence, whatever its law's own silence
+/// decodes to.
+fn run(frames: &[Audio], quiet: u16) -> Option<Frame> {
     let first = frames.first()?;
     let (law, codec) = match first.codec {
         Codec::Pcmu => (Law::Mu, "pcmu"),
         Codec::Pcma => (Law::A, "pcma"),
         _ => return None,
     };
-    let data = frames.iter().flat_map(|frame| &frame.data).copied();
-    let pcm = law.decode(&data.collect::<Vec<u8>>());
-    let pcm: Vec<u8> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
+    let pcm = frames.iter().flat_map(|frame| {
+        let samples = law.decode(&frame.data);
+        let hushed = samples.iter().all(|at| at.unsigned_abs() <= quiet);
+        let heard = move |at: i16| if hushed { 0 } else { at };
+        samples.into_iter().map(heard)
+    });
+    let pcm: Vec<u8> = pcm.flat_map(i16::to_le_bytes).collect();
     let mut run = json!({"codec": codec, "frames": frames.len(), "audio": STANDARD.encode(pcm)});
     if frames.iter().any(|frame| frame.after_loss) {
         run["gap"] = Value::Bool(true);
@@ -83,20 +89,34 @@ fn run(frames: &[Audio]) -> Option<Frame> {
 /// what it heard live: replay's sound is louder.
 const QUIET: u16 = 64;
 
-/// Whether a frame decodes to digital silence. A frame of no G.711 codec does not.
+/// Whether a frame is recorded as silence: it is of a G.711 codec and no
+/// sample of it is louder than [`QUIET`].
 fn silent(frame: &Audio) -> bool {
-    Law::of(frame.codec).is_some_and(|law| law.decode(&frame.data).iter().all(|at| *at == 0))
+    let quiet = |at: &i16| at.unsigned_abs() <= QUIET;
+    Law::of(frame.codec).is_some_and(|law| law.decode(&frame.data).iter().all(quiet))
 }
 
-/// `frame`, as digital silence if no sample of it is louder than [`QUIET`].
-fn squelched(mut frame: Audio) -> Audio {
-    if let Some(law) = Law::of(frame.codec) {
-        let samples = law.decode(&frame.data);
-        if samples.iter().all(|at| at.unsigned_abs() <= QUIET) {
-            frame.data = law.encode(&vec![0; samples.len()]);
-        }
+/// The frames read from a track as runs: each call takes the next frame,
+/// or `None` at the track's end, and gives a run that ended. A run is all
+/// silence or holds none, so that a tape says of each frame whether it
+/// sounded: a frame of the other kind ends the run before it.
+fn heard() -> impl FnMut(Option<Audio>) -> Option<Frame> + Send {
+    let mut held = Vec::<Audio>::new();
+    move |frame: Option<Audio>| {
+        let turns = match (&frame, held.last()) {
+            (Some(frame), Some(last)) => silent(frame) != silent(last),
+            _ => false,
+        };
+        let whole = frame.is_none() || turns || held.len() + 1 >= RUN;
+        let before = turns.then(|| std::mem::take(&mut held));
+        held.extend(frame);
+        let ended = match before {
+            Some(before) => before,
+            None if whole => std::mem::take(&mut held),
+            None => return None,
+        };
+        run(&ended, QUIET)
     }
-    frame
 }
 
 /// The frames of a run, numbered in time from `time`.
@@ -109,18 +129,23 @@ fn frames(text: &str, time: &mut u64) -> Result<Vec<Audio>> {
     };
     let audio = run.get("audio").and_then(Value::as_str).unwrap_or_default();
     let pcm = STANDARD.decode(audio).map_err(failed)?;
+    let count = run.get("frames").and_then(Value::as_u64);
+    let count = count.filter(|count| (1..=RUN as u64).contains(count));
+    let count = count.ok_or_else(|| failed("a run of no frame, or of too many"))? as usize;
+    if pcm.len() % 2 != 0 || pcm.len() / 2 < count {
+        return Err(failed("a run that does not hold the frames it says"));
+    }
     let pcm: Vec<i16> = pcm
         .chunks_exact(2)
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
         .collect();
-    let count = run
-        .get("frames")
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .max(1);
-    let size = pcm.len().div_ceil(count as usize).max(1);
+    let end = time.checked_add(pcm.len() as u64);
+    end.ok_or_else(|| failed("a track's time ran out"))?;
     let gap = run.get("gap") == Some(&Value::Bool(true));
-    let frames = pcm.chunks(size).enumerate().map(|(at, samples)| {
+    // Every sample, in as many frames as the run says.
+    let frames = (0..count).map(|at| {
+        let cut = |at: usize| at * pcm.len() / count;
+        let samples = pcm.get(cut(at)..cut(at + 1)).unwrap_or_default();
         let mut frame = Audio::new(codec, *time, law.encode(samples));
         frame.after_loss = gap && at == 0;
         *time += samples.len() as u64;
@@ -204,6 +229,10 @@ pub async fn dial(backend: &impl WebSocketClientExt, offer: Request<NoBody>) -> 
     })
 }
 
+#[cfg(test)]
+#[path = "peer/tests.rs"]
+mod tests;
+
 type Handed = std::result::Result<(), ProviderError>;
 
 /// A published track's sink: frames go out as whole runs.
@@ -227,7 +256,8 @@ impl Sink<Outgoing<Audio>> for Runs {
         if self.run.len() < RUN {
             return Ok(());
         }
-        let whole = run(&std::mem::take(&mut self.run));
+        // What this side sends is recorded as it is.
+        let whole = run(&std::mem::take(&mut self.run), 0);
         let whole =
             whole.ok_or_else(|| ProviderError::Response("a frame of no G.711 codec".into()))?;
         let sent = self.sink.as_mut().start_send(whole);
@@ -405,28 +435,8 @@ impl<W: WebSocketClientExt> WebSocketClientExt for Peers<W> {
                     .take()
                     .ok_or_else(twice)?;
                 let session = Session::new(Speaker::default(), subscribe.opening());
-                let mut held = Vec::<Audio>::new();
-                // A run is all silence or holds none, so that a tape says of
-                // each frame whether it sounded: a frame of the other kind
-                // ends the run before it.
-                let down = move |frame: Option<Audio>| {
-                    let frame = frame.map(squelched);
-                    let turns = match (&frame, held.last()) {
-                        (Some(frame), Some(last)) => silent(frame) != silent(last),
-                        _ => false,
-                    };
-                    let whole = frame.is_none() || turns || held.len() + 1 >= RUN;
-                    let before = turns.then(|| std::mem::take(&mut held));
-                    held.extend(frame);
-                    let ended = match before {
-                        Some(before) => before,
-                        None if whole => std::mem::take(&mut held),
-                        None => return None,
-                    };
-                    run(&ended)
-                };
                 let up = |_| Ok(Vec::<Hush>::new());
-                Ok(socket(session, down, up, http::HeaderMap::new()))
+                Ok(socket(session, heard(), up, http::HeaderMap::new()))
             }
             (None, true) => {
                 let edge =
