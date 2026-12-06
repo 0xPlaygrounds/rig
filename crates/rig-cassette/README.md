@@ -286,7 +286,10 @@ When a session that dialled a link finishes, every value its scrubber learned
 as a secret is searched for in the fixture it would write: in every key, name,
 string and number, as written, percent-decoded, and inside the JSON a string
 holds. One that survives refuses the recording, and only the marks are kept.
-The marks and each refusal's text pass the same search.
+The marks and each refusal's text pass the same search. The search finds a
+value by the scrubber's own matching rules, which match a secret shorter than
+eight characters at word boundaries only and read `+` in a percent-encoded
+string as a space.
 
 Text of a message or of a close reason is held only after the scrubber read
 the whole of it, so a credential one field names is removed from every
