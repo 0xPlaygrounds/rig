@@ -11,11 +11,12 @@
 //! [`LiveSideband`] a second socket attached to a session whose audio is on
 //! another connection. On a channel the app reads the track itself and
 //! hands each decoded frame to the machine as [`LiveRequest::Track`]. A
-//! track names no reply, so the machine places a frame by what the events
-//! said before it was handed over, and holds back and counts one it can
-//! place in no reply. Nothing orders the events and the track: a frame
-//! still on its way when the next reply begins is placed in that one, so
-//! stop the lane the track is read on when a reply is cut.
+//! track names no reply, so a machine places a frame by a rule of its own,
+//! which its documentation states: by what the events said before the
+//! frame was handed over, or by the frame's sound. A frame it places in no
+//! reply is held back. Nothing orders the events and the track: a frame
+//! still on its way when the next reply begins may be placed in that one,
+//! so stop the lane the track is read on when a reply is cut.
 //!
 //! A request made before [`LiveEvent::Ready`] is refused with
 //! [`LiveError::NotReady`], so that the setup is the first frame a machine
@@ -276,9 +277,8 @@ pub enum LiveRequest {
     /// be dropped if they wait longer than [`MIC_STALE`].
     Audio(Bytes),
     /// A frame read from the wire's media track, decoded to the format the
-    /// machine was built with. The machine places it in the reply the
-    /// provider is playing, or holds it back. Only a wire whose audio is on
-    /// a track takes it.
+    /// machine was built with. The machine places it in a reply by its own
+    /// rule, or holds it back. Only a wire whose audio is on a track takes it.
     Track(Bytes),
     /// The microphone's audio ended for now. A machine whose provider
     /// decides the turns alone sends nothing for it.
@@ -287,9 +287,11 @@ pub enum LiveRequest {
     /// [`LiveEvent::Error`].
     Text(String),
     /// Stop the reply: no more of its audio is emitted, its tool calls wait
-    /// for no result if it has not ended, and where the provider keeps what
-    /// was said, it is cut at `played`, or at the end of the audio that came
-    /// if that is sooner. A second cut of a reply does nothing.
+    /// for no result if it has not ended. Where the audio is in the events
+    /// and the provider keeps what was said, that is cut at `played`, or at
+    /// the end of the audio that came if that is sooner. Where the audio is
+    /// on a track `played` is not sent: a provider that paces the track cuts
+    /// its own record. A second cut of a reply does nothing.
     Cut {
         /// The reply.
         reply: u64,
@@ -372,7 +374,9 @@ pub enum LiveEvent {
         /// How.
         status: ReplyStatus,
     },
-    /// The provider cut what it keeps of the reply at `played`.
+    /// The provider cut what it keeps of the reply at `played`: where this
+    /// side asked on a wire with audio in its events, where the provider
+    /// had played to on a track.
     Truncated {
         /// The reply.
         reply: u64,

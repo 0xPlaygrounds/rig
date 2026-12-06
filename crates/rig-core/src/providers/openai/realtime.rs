@@ -13,15 +13,21 @@
 //! events it then truncates what the provider keeps of the reply to what
 //! was heard. On a call the provider paces the track and knows what it
 //! played: the cut has it clear its buffer when that reply is the one it
-//! plays, and it truncates its own record.
+//! plays, and it truncates its own record, at its own position and not at
+//! the cut's. A cut of a reply it does not play is told as not truncated.
+//! A frame read from the call's track is of the reply the provider said it
+//! plays, from its `output_audio_buffer.started` to its stop or clearing,
+//! and one handed over outside any is held back and counted.
 //!
 //! On a call the setup travels with the offer, so the machine sends none,
 //! and a reply ends when the provider stopped playing it, or at the
 //! provider's `response.done` when it plays none of it or cancelled it. One
-//! whose audio the provider cleared ends as cut. A tool result goes then. A sideband sends the fields its setup holds when it opens, hears
-//! nothing and plays nothing: it takes text, tool results and a close, and
-//! refuses audio, the end of speech and a cut. A tool result any connection
-//! gave settles the call on every other.
+//! that completed with its audio cleared by the provider ends as cut. A
+//! tool result goes then. A sideband sends the fields its setup holds when it opens, hears
+//! nothing and plays nothing: once it is ready it takes text, tool results
+//! and a close, and refuses audio, the end of speech and a cut as
+//! unsupported. A tool result any connection gave settles the call on
+//! every other.
 //!
 //! ```no_run
 //! use rig_core::link::socket::Sockets;
@@ -145,8 +151,9 @@ impl Realtime {
     }
 
     /// The app ends the person's turns with [`LiveRequest::EndOfSpeech`]:
-    /// the setup asks for no turn detection. On a call or a sideband the
-    /// setup's extra fields say so.
+    /// the setup asks for no turn detection. On a call the setup's extra
+    /// fields say so. A sideband may set the call's turn detection through
+    /// them, and can end no turn itself.
     #[must_use]
     pub fn manual_turns(mut self) -> Self {
         self.manual = true;
@@ -169,7 +176,8 @@ impl Realtime {
     /// A machine for a socket attached to a call. When it opens it sends
     /// the instructions, the voice, the tools and the extra fields `setup`
     /// holds, and leaves what `setup` leaves empty as the call has it. The
-    /// model is the call's: the setup's is not sent.
+    /// model is the call's: the setup's is not sent, and one named in the
+    /// extra fields is.
     #[must_use]
     pub fn sideband(setup: LiveSetup) -> Realtime<LiveSideband> {
         Realtime::on_wire(Some(setup), FORMAT)

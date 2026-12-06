@@ -6,7 +6,8 @@
 //! with no reply ids, in its events or on its track, so the machine starts
 //! a reply at the first sound, transcript or delegation after silence and
 //! ends it after one second of silence. Silence before a reply first sounds is no
-//! reply's. A tool call is a delegation to the client, answered as
+//! reply's and is not counted as held back. On a track, silence is a frame
+//! with no sample louder than 64. A tool call is a delegation to the client, answered as
 //! commentary: it belongs to the reply in progress, or begins the reply
 //! that will say its answer. Text is taken only by a session with a
 //! Responses backend: any other answers it with an error event.

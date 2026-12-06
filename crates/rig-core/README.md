@@ -373,27 +373,31 @@ let session = Session::new(machine, connection.channel.opening());
   refused on this wire.
 - **A reply's audio** is the track the app reads. A track names no reply,
   so the app hands each decoded frame to the machine as
-  `LiveRequest::Track` and the machine places it: Realtime in the reply the
-  provider said it plays (from its `output_audio_buffer.started` until its
-  stop or its clearing), GPT Live in the reply whose sound it is, between
-  silences. A frame it can place in no reply is held back and counted
-  (`held()`), never given to the next reply. The events and the track are
-  two orderings with nothing between them: a frame still on its way when
-  the provider says it plays the next reply is placed in that one, so stop
-  the lane the track is read on when a reply is cut.
+  `LiveRequest::Track` and the machine places it by its own rule. Realtime
+  places it in the reply the provider said it plays (from its
+  `output_audio_buffer.started` until its stop or its clearing), and holds
+  back and counts (`held()`) a frame handed over outside any. GPT Live
+  places it in the reply whose sound it is: sound after silence begins a
+  reply, as a transcript or a delegation does, and silence between replies
+  is no reply's and is not counted. The events and the track are two
+  orderings with nothing between them: a frame still on its way when the
+  next reply begins may be placed in that one, so stop the lane the track
+  is read on when a reply is cut.
 
 On a Realtime call a reply ends when the provider stopped playing it, and a
 tool result goes then. A cut has the provider drop what it has not played
-(`output_audio_buffer.clear`); the provider knows what it played, so it
-truncates its own record, and where it did is told as `Truncated` for a reply
-the app cut.
+(`output_audio_buffer.clear`), and the cut's `played` is not sent: the
+provider knows what it played, so it truncates its own record, and where it
+did is told as `Truncated` for a reply the app cut. A reply that completed
+with its audio cleared by the provider ends as `Cut`.
 
 A server can attach a second connection to a Realtime call by the id of the
 offer's answer: `Session::open(Realtime::sideband(setup), &sockets,
 config.realtime_sideband(call_id)?)`. That machine sets the fields its setup
 holds and leaves the rest as the call has them, reads the call's events, and
-takes `Text`, `ToolResult` and `Close`. It hears and plays nothing: `Audio`,
-`Track`, `EndOfSpeech` and `Cut` are `LiveError::Unsupported` there. A tool
+takes `Text`, `ToolResult` and `Close`. It hears and plays nothing: once it
+is ready, `Audio`, `Track`, `EndOfSpeech` and `Cut` are
+`LiveError::Unsupported` there, and `NotReady` before. A tool
 result one connection gave settles the call on the other, where a second
 result is `LiveError::UnknownCall`. The `*_webrtc` and `*_sideband` binaries
 of `examples/live_voice` run each.

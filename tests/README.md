@@ -251,16 +251,17 @@ The channel's dial is the request line of the offer exchange; a track's is a
 `peer::Peers` makes the real connection and runs the exchange outside the
 cassette, so the offer, the answer and their ICE and DTLS credentials never
 reach the recorder: only the id the answer came with does, as a reply
-header. A fixture that holds an `a=ice-ufrag:`, `a=ice-pwd:` or
-`a=fingerprint:` line is refused. A track's frames cross as runs of up to
+header. A fixture that holds an ICE credential, a certificate fingerprint,
+a media key or an address of a session description is refused. A track's frames cross as runs of up to
 five, their audio a media field, and a run read from a track is all silence
 or holds none, so that a machine which tells replies apart by silence hears
 in replay what it heard live. Replay makes no connection.
 `voice::two_turns_a_cut_and_a_tool_on_a_call` is the scenario, and takes a
 session on a socket attached to the call. A replay does not reproduce when a
-frame arrived or which were lost: a cell asserts per reply that audio was
-placed, that none was after its cut, and the order of the three tapes as
-recorded.
+frame arrived or which were lost: a cell asserts that audio was placed only
+in a reply that had begun and not ended, and none after its cut. The rules
+of the channel and of an attached socket declare the wire's causes and
+needs, pinned per tape; nothing orders two tapes but the clock.
 
 ```bash
 cargo xtask cassette record openai/realtime_webrtc/two_voice_turns_a_cut_and_a_tool_call.yaml
