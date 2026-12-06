@@ -1269,8 +1269,9 @@ async fn a_rejected_dials_body_is_withheld_as_an_http_replys_is_and_then_refused
         (json, r#"{"error":"no"}"#, true),
         ("text/plain", "no", true),
         ("text/plain", "", true),
+        ("text/event-stream", "data: denied\n\n", true),
     ];
-    let mut recorded = Vec::new();
+    let (mut recorded, mut last) = (Vec::new(), None);
     for (media, said, _) in rows {
         let mut live = Live::default();
         (live.rejects, live.said, live.media) = (true, Some(said.to_owned()), Some(media));
@@ -1286,7 +1287,8 @@ async fn a_rejected_dials_body_is_withheld_as_an_http_replys_is_and_then_refused
         cassette.try_finish().await.expect("the refusal is written");
         let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
         let dials = try_parse_cassette_interactions(dir.path(), &yaml).expect("it parses");
-        let then = dials.first().map(|dial| dial.then.clone()).expect("a dial");
+        last = dials.first().cloned();
+        let then = last.clone().expect("a dial").then;
         recorded.push([
             then.withheld.is_none(),
             then.body.unwrap_or_default() == said,
@@ -1294,8 +1296,7 @@ async fn a_rejected_dials_body_is_withheld_as_an_http_replys_is_and_then_refused
     }
     assert_eq!(recorded, rows.map(|(_, _, kept)| [kept; 2]));
     for withheld in [false, true] {
-        let link = serde_json::from_value(json!({"v": FORMAT, "rejected_us": 700})).ok();
-        let mut rejected = dialled(link, 401, Some("no"));
+        let mut rejected = last.clone().expect("the event stream's dial");
         let summary = crate::scrub::OpaqueBody::new(12, Some("application/gzip"));
         rejected.then.withheld = withheld.then_some(summary);
         let cell = Cell::replaying(&[rejected]).await;
@@ -1304,7 +1305,7 @@ async fn a_rejected_dials_body_is_withheld_as_an_http_replys_is_and_then_refused
         let refused = refused.await.expect("no socket").to_string();
         let finished = cell.cassette.try_finish().await;
         let missed = matches!(&finished, Err(CassetteError::ReplayMismatch { .. }));
-        let seen = (refused.ends_with("with message: no"), missed);
+        let seen = (refused.ends_with("message: data: denied\n\n"), missed);
         assert_eq!(seen, (!withheld, withheld), "{refused} {finished:?}");
     }
 }
