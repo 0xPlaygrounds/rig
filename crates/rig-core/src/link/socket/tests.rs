@@ -112,6 +112,15 @@ fn turns(session: &mut Session<Relay>, turns: usize) -> (Vec<String>, Turn) {
     (std::iter::from_fn(|| session.event()).collect(), last)
 }
 
+/// `session.close`, on a thread the test can leave behind: a close that
+/// never settles fails here, and hangs nothing.
+fn close(session: Session<Relay>) -> Result<Relay, ProviderError> {
+    let (done, closed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(block_on(session.close(&Manual::default()))));
+    let closed = closed.recv_timeout(Duration::from_secs(10));
+    closed.expect("the close settles: the link recorded its stream's end")
+}
+
 #[test]
 fn any_sequence_of_closes_makes_at_most_one_close_frame_and_none_after_the_peers() {
     let asks = [None, Some(Close::new(1000, "done"))];
@@ -188,7 +197,7 @@ fn text_reaches_the_machine_and_control_frames_do_not() {
 fn a_close_with_no_status_sends_one_close_frame_after_the_frames() {
     let (mut session, sent) = socket(vec![Ok(Frame::Close(None))], false);
     assert!(session.command(Duration::ZERO, Ask::Say("last")).is_ok());
-    assert!(block_on(session.close(&Manual::default())).is_ok());
+    assert!(close(session).is_ok());
     let sent = sent.lock().expect("lock").clone();
     assert_eq!(sent, [Frame::Text("last".to_owned()), Frame::Close(None)]);
 }
@@ -198,7 +207,7 @@ fn a_close_with_a_status_sends_that_one_close_frame() {
     let (mut session, sent) = socket(vec![Ok(Frame::Close(None))], false);
     let asked = Ask::Close(Some(Close::new(1000, "done")));
     assert!(session.command(Duration::ZERO, asked).is_ok());
-    assert!(block_on(session.close(&Manual::default())).is_ok());
+    assert!(close(session).is_ok());
     assert_eq!(closes(&sent), [Frame::Close(Some(status(1000, "done")))]);
 }
 
@@ -212,7 +221,7 @@ fn a_close_after_the_peers_close_sends_no_close_frame_and_refuses_a_status() {
         if let Some(status) = asked {
             session.tx.close(Some(status));
         }
-        let closed = block_on(session.close(&Manual::default()));
+        let closed = close(session);
         assert_eq!(closed.is_err(), refused);
         assert_eq!(closes(&sent), []);
     }
@@ -252,7 +261,7 @@ fn an_end_with_no_close_frame_is_truncated_before_this_sides_close_and_the_links
     assert!(matches!(last, Err(ProviderError::Truncated)), "{last:?}");
 
     let (session, sent) = socket(Vec::new(), true);
-    assert!(block_on(session.close(&Manual::default())).is_ok());
+    assert!(close(session).is_ok());
     assert_eq!(closes(&sent), [Frame::Close(None)]);
 }
 
@@ -273,7 +282,7 @@ fn a_read_error_and_a_binary_message_that_is_not_text_fail_the_link() {
             "{last:?}"
         );
         // A failed link is dropped: no close frame follows.
-        assert!(block_on(session.close(&Manual::default())).is_err());
+        assert!(close(session).is_err());
         assert_eq!(closes(&sent), []);
     }
 }
