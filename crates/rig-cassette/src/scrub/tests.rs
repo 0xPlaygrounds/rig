@@ -3569,7 +3569,9 @@ fn the_last_check_finds_a_secret_under_any_four_layers() {
         match kind {
             0 => escaped(true),
             1 => escaped(false),
-            2 => url::form_urlencoded::byte_serialize(text.as_bytes()).collect(),
+            2 => url::form_urlencoded::Serializer::new(String::new())
+                .append_key_only(&text)
+                .finish(),
             _ => json!(text).to_string(),
         }
     };
