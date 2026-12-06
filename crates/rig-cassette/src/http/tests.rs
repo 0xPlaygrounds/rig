@@ -1198,6 +1198,8 @@ fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_char
         "\\u002a%3dcandidate:",
         "\\U002a\\u003dcandidate:",
         "\\u002a%253dcandidate:",
+        "c=%49n+ip4+192.0.2.1",
+        "x \\\"%49n ip6\\u0020::1\\\"/",
     ] {
         assert_eq!(failures(text).len(), 1, "{text}");
     }
@@ -1214,6 +1216,25 @@ fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_char
             .any(|why| why.contains("too deep"))
     );
     assert!(failures("x 100%25 a\\\\\\\\n b+c %3D\\u0041 y").is_empty());
+}
+
+#[test]
+fn the_description_rules_decode_only_the_parts_of_a_text_that_a_decoder_acts_on() {
+    let read = |text: &str| {
+        READ.set(0);
+        let failures = artifact_safety_failures(Path::new("f.yaml"), text);
+        (READ.get(), failures.len())
+    };
+    let plain = "\"Name\": \"A value, of 1+1.\"\n".repeat(4096);
+    assert_eq!(read(&plain), (plain.len(), 0));
+    // A part is decoded alone, and once however often the text holds it: as it is, folded, decoded.
+    let part = "a%3Dcandidate%3A";
+    let coded = format!("{plain},{part},{plain}{part}.");
+    assert_eq!(read(&coded), (coded.len() + 16 + 16 + 12, 1));
+    // A text that is one part is read at most 64 times beside the once.
+    let branching = format!("A%{}41{}u0041", "25".repeat(6), "\\".repeat(16));
+    let (bytes, _) = read(&branching);
+    assert!(bytes <= 65 * branching.len(), "{bytes}");
 }
 
 #[test]

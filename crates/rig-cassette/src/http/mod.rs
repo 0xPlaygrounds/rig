@@ -606,7 +606,7 @@ impl DirectRecorder {
     fn learned_in(&self, written: &str) -> bool {
         let mut all = json!([written]);
         if let Ok(fixture) = try_parse_cassette_interactions(Path::new(""), written) {
-            all = json!([written, fixture, decoded_base64_body_texts(written)]);
+            all = json!([written, fixture, decoded_base64_body_texts(&fixture)]);
         }
         crate::lock(&self.scrubber).finds(&all)
     }
@@ -2749,23 +2749,25 @@ pub fn scrub_cassette_contents(yaml: &str) -> String {
 /// Panics if the cassette cannot be parsed.
 pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<String> {
     let mut failures = Vec::new();
-    let scrubbed = scrub_cassette_contents(contents);
+    let parsed = parse_cassette_interactions(cassette_path, contents);
+    let mut scrubbed = parsed.clone();
+    Scrubber::default().scrub_interactions(&mut scrubbed);
 
-    if scrubbed != contents {
+    if serialize_cassette_interactions(&scrubbed) != contents {
         failures.push(format!(
             "{} is not in scrubbed cassette form",
             cassette_path.display()
         ));
     }
 
-    let parsed = parse_cassette_interactions(cassette_path, contents);
     // The text the reader yields, in which a YAML escape of the file is the character it names.
+    // It is the file's own text for a fixture this crate wrote, and is then judged once.
     let read = serialize_cassette_interactions(&parsed);
+    let read = Some(read.as_str()).filter(|read| *read != contents);
+    let read = read.unwrap_or_default();
     let lower = format!("{contents}\n{read}").to_ascii_lowercase();
-    let links = parsed
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, interaction)| Some((index, interaction.then.link?)));
+    let links = (parsed.iter().enumerate())
+        .filter_map(|(index, interaction)| Some((index, interaction.then.link.as_ref()?)));
     for (index, link) in links {
         if lower.contains("sec-websocket-key") || lower.contains("sec-websocket-accept") {
             failures.push(format!(
@@ -2789,7 +2791,7 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
         }
     }
 
-    let decoded = decoded_base64_body_texts(contents);
+    let decoded = decoded_base64_body_texts(&parsed);
     let with_decoded = format!("{contents}\n{read}\n{}", decoded.join("\n"));
     failures.extend(artifact_safety_failures(cassette_path, &with_decoded));
     failures
@@ -2802,7 +2804,15 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
 
     let lower = contents.to_ascii_lowercase();
     let found = (FORBIDDEN_CASSETTE_PATTERNS.iter()).filter(|pattern| lower.contains(**pattern));
-    let (views, whole) = plain_views(contents);
+    // Every decoder leaves a character this splits at where it is, and no pattern holds one,
+    // so only the parts with a `\` or a `%` are decoded: the rest is read once, folded.
+    let coded = |c: char| c.is_ascii_alphanumeric() || r"\%+-_=: ".contains(c);
+    let parts = contents.split(|c| !coded(c));
+    let parts: BTreeSet<&str> = parts.filter(|part| part.contains(['\\', '%'])).collect();
+    let (mut views, whole) = plain_views(&Vec::from_iter(parts).join("\n"));
+    views.push(lower.replace('+', " "));
+    #[cfg(test)]
+    READ.set(READ.get() + views.iter().map(String::len).sum::<usize>());
     if !whole {
         failures.push(format!("{} is encoded too deep", cassette_path.display()));
     }
@@ -2833,6 +2843,10 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
 
     failures
 }
+
+// The bytes of the texts the session-description patterns were matched in.
+#[cfg(test)]
+thread_local!(static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 /// Every text the session-description patterns read: `text` with a form's
 /// `+` decoded, and what undoing the JSON escapes, decoding the percent form
@@ -3100,17 +3114,16 @@ async fn write_scrubbed_cassette(cassette_path: &Path, yaml: &str) -> Result<(),
         })
 }
 
-fn decoded_base64_body_texts(contents: &str) -> Vec<String> {
-    parse_cassette_interactions(Path::new("<cassette>"), contents)
-        .into_iter()
+fn decoded_base64_body_texts(interactions: &[CassetteInteraction]) -> Vec<String> {
+    (interactions.iter())
         .flat_map(|interaction| {
             [
-                (interaction.when.body, interaction.when.body_encoding),
-                (interaction.then.body, interaction.then.body_encoding),
+                (&interaction.when.body, interaction.when.body_encoding),
+                (&interaction.then.body, interaction.then.body_encoding),
             ]
         })
         .filter(|(_, encoding)| *encoding == BodyEncoding::Base64)
-        .filter_map(|(body, _)| decode_body(&body?, BodyEncoding::Base64).ok())
+        .filter_map(|(body, _)| decode_body(body.as_ref()?, BodyEncoding::Base64).ok())
         .map(|body| String::from_utf8_lossy(&body).into_owned())
         .collect()
 }
