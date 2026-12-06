@@ -142,7 +142,7 @@ impl Told {
     /// `reply` began.
     fn began(&mut self, reply: u64) {
         self.live.push(reply);
-        drop(self.reply(reply));
+        let _row = self.reply(reply);
     }
 
     /// The reply that answered the tool's result: the last one said to its end.
