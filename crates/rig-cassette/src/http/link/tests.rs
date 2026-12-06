@@ -2161,6 +2161,26 @@ async fn a_dials_reply_teaches_the_scrubber_before_a_refusal_is_said() {
 }
 
 /// The last check reads a secret where it is escaped in JSON a string holds, or percent-encoded.
+#[tokio::test]
+async fn the_last_check_reads_a_fixtures_base64_bodies_decoded() {
+    use base64::Engine;
+    let (cell, _) = Cell::recording(vec![]).await;
+    let recorder = cell.cassette.direct_recorder().expect("a direct recording");
+    lock(&recorder.scrubber).learn_header("authorization", &format!("Bearer {OPAQUE}"));
+    let fixture = |said: &str| {
+        let mut reply = dialled(None, 200, None);
+        reply.then.body = Some(base64::engine::general_purpose::STANDARD.encode(said));
+        reply.then.body_encoding = crate::http::BodyEncoding::Base64;
+        serialize_cassette_interactions(&[reply])
+    };
+    assert!(recorder.learned_in(&fixture(&format!("it said {OPAQUE}"))));
+    assert!(!recorder.learned_in(&fixture("it said nothing")));
+    assert!(
+        cell.cassette.try_finish().await.is_err(),
+        "nothing was recorded"
+    );
+}
+
 #[test]
 fn the_last_check_finds_a_secret_escaped_or_percent_encoded() {
     let mut scrubber = Scrubber::default();
