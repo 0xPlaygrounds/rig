@@ -2802,12 +2802,12 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
 
     let lower = contents.to_ascii_lowercase();
     let found = (FORBIDDEN_CASSETTE_PATTERNS.iter()).filter(|pattern| lower.contains(**pattern));
-    let view = plain_view(lower.clone());
-    if view.is_none() {
+    let views = plain_views(contents);
+    if views.is_none() {
         failures.push(format!("{} is encoded too deep", cassette_path.display()));
     }
     let described = (SESSION_DESCRIPTION_PATTERNS.iter())
-        .filter(|pattern| view.as_deref().is_some_and(|view| view.contains(**pattern)));
+        .filter(|pattern| views.iter().flatten().any(|view| view.contains(**pattern)));
     for pattern in found.chain(described) {
         failures.push(format!("{} contains {pattern:?}", cassette_path.display()));
     }
@@ -2834,26 +2834,41 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     failures
 }
 
-/// `text` as the session-description patterns read it: JSON escapes undone, the
-/// percent form of every ASCII byte and a form's `+` decoded, ASCII case
-/// folded, each repeated until a round changes nothing. `None` past 16 such rounds.
-fn plain_view(mut view: String) -> Option<String> {
-    for _ in 0..16 {
-        let text = crate::scrub::unescaped(&view).replace('+', " ");
-        let mut parts = text.split('%');
-        let mut next = parts.next().unwrap_or_default().to_owned();
-        for part in parts {
-            let byte = part.get(..2).map(|hex| u8::from_str_radix(hex, 16));
-            let byte = byte.and_then(|byte| byte.ok().filter(u8::is_ascii));
-            let decoded = byte.map(char::from).zip(part.get(2..));
-            let (decoded, rest) = decoded.unwrap_or(('%', part));
-            next.push_str(&format!("{decoded}{rest}"));
+/// Every text the session-description patterns read: `text` with a form's
+/// `+` decoded, and what undoing the JSON escapes, decoding the percent form
+/// of every ASCII byte or folding ASCII case makes of any text here, so each
+/// order of those. `None` past 16 rounds of them or 64 texts.
+fn plain_views(text: &str) -> Option<Vec<String>> {
+    let (mut views, mut read) = (vec![text.replace('+', " ")], 0);
+    for _ in 0..=16 {
+        let found = views.len();
+        for at in read..found {
+            let view = views.get(at).map(String::as_str).unwrap_or_default();
+            let mut parts = view.split('%');
+            let mut coded = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                let byte = part.get(..2).map(|hex| u8::from_str_radix(hex, 16));
+                let byte = byte.and_then(|byte| byte.ok().filter(u8::is_ascii));
+                let decoded = byte.map(char::from).zip(part.get(2..));
+                let (decoded, rest) = decoded.unwrap_or(('%', part));
+                coded.push_str(&format!("{decoded}{rest}"));
+            }
+            for next in [
+                crate::scrub::unescaped(view),
+                coded,
+                view.to_ascii_lowercase(),
+            ] {
+                let next = next.replace('+', " ");
+                if !views.contains(&next) {
+                    views.push(next);
+                }
+            }
         }
-        let next = next.to_ascii_lowercase();
-        if next == view {
-            return Some(view);
+        match views.len() {
+            len if len == found => return Some(views),
+            65.. => return None,
+            _ => read = found,
         }
-        view = next;
     }
     None
 }

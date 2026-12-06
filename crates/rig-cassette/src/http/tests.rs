@@ -1181,6 +1181,26 @@ fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_char
             }
         }
     }
+    // A pattern is refused whatever stands before it, as written and in each spelling.
+    for pattern in SESSION_DESCRIPTION_PATTERNS {
+        for before in ["", "%2", "%", "\\u002", "\\u00", "\\u0", "\\u", "\\\\"] {
+            let written = format!("x {before}{pattern} y");
+            assert_eq!(failures(&written).len(), 1, "{written}");
+            for (name, spelling) in spellings {
+                let all = (pattern.chars()).map(|c| spelling(c).unwrap_or(c.into()));
+                let text = format!("x {before}{} y", all.collect::<String>());
+                assert_eq!(failures(&text).len(), 1, "{name} after {before}: {text}");
+            }
+        }
+    }
+    // Nor does the order two readers decode in hide one.
+    for text in [
+        "\\u002a%3dcandidate:",
+        "\\U002a\\u003dcandidate:",
+        "\\u002a%253dcandidate:",
+    ] {
+        assert_eq!(failures(text).len(), 1, "{text}");
+    }
     // Text encoded deeper than the view reads is refused for that, and plain text is not.
     let deep = format!("c%{}3dx", "25".repeat(40));
     assert!(failures(&deep).iter().any(|why| why.contains("too deep")));
