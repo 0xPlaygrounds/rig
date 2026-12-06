@@ -438,10 +438,8 @@ impl<P: Protocol<Mode = Datagrams>, E> Tx<P, E> {
     /// ```
     pub fn datagram(&mut self, frame: P::Up) {
         self.datagrams.push_back(frame);
-        while self.datagrams.len() > self.lanes.limits.datagrams {
-            let Some(oldest) = self.datagrams.pop_front() else {
-                break;
-            };
+        let over = (self.datagrams.len()).saturating_sub(self.lanes.limits.datagrams);
+        for oldest in self.datagrams.drain(..over) {
             self.lanes.evicted(P::size(&oldest));
         }
     }
