@@ -225,92 +225,13 @@ pub enum CassetteError {
         /// The write failure.
         source: std::io::Error,
     },
-    /// Replay: a message the session sent on a link differs from the one
-    /// recorded in its place.
-    #[error(
-        "{at} of {} differs from what the session sent, at {pointer:?} of the recording",
-        .path.display()
-    )]
-    LinkMismatch {
+    /// Replay of a link failed.
+    #[error("replay of a link of {} failed: {fault}", .path.display())]
+    Link {
         /// The fixture path.
         path: PathBuf,
-        /// The recorded entry the message was compared with.
-        at: LinkEntry,
-        /// The JSON pointer of the first difference, by the recording's keys;
-        /// empty for the whole message. No value of either side is given.
-        pointer: String,
-    },
-    /// Replay: the session sent a message where the tape holds no send, or
-    /// a send of another kind.
-    #[error(
-        "the session sent a {sent} on the link of interaction {interaction} of {} where the tape holds {}",
-        .path.display(),
-        .next.as_ref().map_or_else(|| "no further send".to_owned(), ToString::to_string)
-    )]
-    LinkUnexpected {
-        /// The fixture path.
-        path: PathBuf,
-        /// The interaction that holds the link.
-        interaction: usize,
-        /// The kind of frame sent: `text`, `close`, or one no tape holds.
-        sent: &'static str,
-        /// The next recorded send, when one is left.
-        next: Option<LinkEntry>,
-    },
-    /// Replay: the session made a send before it read the event the wire's
-    /// rules say that send needs.
-    #[error(
-        "{at} of {} was sent before the session read {needs}, which it needs ({gap_us} us apart when recorded)",
-        .path.display()
-    )]
-    LinkEarly {
-        /// The fixture path.
-        path: PathBuf,
-        /// The recorded send.
-        at: LinkEntry,
-        /// The recorded event it needs.
-        needs: LinkEntry,
-        /// The recorded time between the two, as context only.
-        gap_us: u64,
-    },
-    /// Replay: the driven body is pending, nothing woke it, no entry can be
-    /// delivered and no timer is left to fire.
-    #[error(
-        "replay of {} stalled waiting for {}: {why}",
-        .path.display(),
-        .waits.as_ref().map_or_else(|| "nothing".to_owned(), ToString::to_string)
-    )]
-    LinkStalled {
-        /// The fixture path.
-        path: PathBuf,
-        /// The entry the tape waits to deliver, when a send holds one back.
-        waits: Option<LinkEntry>,
-        /// Why nothing can run.
-        why: String,
-    },
-    /// Replay: a taped socket's reader or a timer of the link clock was
-    /// polled outside [`Links::drive`](super::link::Links::drive).
-    #[error(
-        "{what} of {} was polled outside `Links::drive`: keep the session and its waits in the driven body",
-        .path.display()
-    )]
-    LinkUndriven {
-        /// The fixture path.
-        path: PathBuf,
-        /// What was polled.
-        what: &'static str,
-    },
-    /// Replay ended with entries of a link's tape not played.
-    #[error(
-        "replay of {} left link entries unplayed:\n{}",
-        .path.display(),
-        .unplayed.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
-    )]
-    LinkUnplayed {
-        /// The fixture path.
-        path: PathBuf,
-        /// Each entry no session sent or read.
-        unplayed: Vec<LinkEntry>,
+        /// How it failed.
+        fault: LinkFault,
     },
     /// The recorded clock readings could not be written beside the fixture.
     #[error("clock readings {} should be writable: {source}", .sidecar.display())]
@@ -347,14 +268,70 @@ impl CassetteError {
             | Self::InvalidSnapshot { path, .. }
             | Self::SnapshotMismatch { path, .. }
             | Self::WriteSnapshot { path, .. }
-            | Self::LinkMismatch { path, .. }
-            | Self::LinkUnexpected { path, .. }
-            | Self::LinkEarly { path, .. }
-            | Self::LinkStalled { path, .. }
-            | Self::LinkUndriven { path, .. }
-            | Self::LinkUnplayed { path, .. } => path,
+            | Self::Link { path, .. } => path,
         }
     }
+}
+
+/// How replay of a link failed.
+#[derive(Debug, thiserror::Error)]
+pub enum LinkFault {
+    /// A message the session sent differs from the one recorded in its place.
+    #[error("{at} differs from what the session sent, at {pointer:?} of the recording")]
+    Mismatch {
+        /// The recorded entry the message was compared with.
+        at: LinkEntry,
+        /// The JSON pointer of the first difference, by the recording's keys;
+        /// empty for the whole message. No value of either side is given.
+        pointer: String,
+    },
+    /// The session sent a message where the tape holds no send, or a send of
+    /// another kind.
+    #[error(
+        "the session sent a {sent} on the link of interaction {interaction} where the tape holds {}",
+        .next.as_ref().map_or_else(|| "no further send".to_owned(), ToString::to_string)
+    )]
+    Unexpected {
+        /// The interaction that holds the link.
+        interaction: usize,
+        /// The kind of frame sent: `text`, `close`, or one no tape holds.
+        sent: &'static str,
+        /// The next recorded send, when one is left.
+        next: Option<LinkEntry>,
+    },
+    /// The session made a send before it read the event the wire's rules say
+    /// that send needs.
+    #[error(
+        "{at} was sent before the session read {needs}, which it needs ({gap_us} us apart when recorded)"
+    )]
+    Early {
+        /// The recorded send.
+        at: LinkEntry,
+        /// The recorded event it needs.
+        needs: LinkEntry,
+        /// The recorded time between the two, as context only.
+        gap_us: u64,
+    },
+    /// The driven body is pending, nothing woke it, no entry can be delivered
+    /// and no timer is left to fire. It holds the entry the tape waits to
+    /// deliver and the recorded send that holds it back, when one does.
+    #[error("it stalled waiting for {}", match .0 {
+        Some((waits, by)) => format!("{waits}: the send recorded as entry {} was not made", by.entry),
+        None => "nothing: no entry is left to deliver and no timer is left to fire".to_owned(),
+    })]
+    Stalled(Option<(LinkEntry, LinkEntry)>),
+    /// A taped socket's reader or a timer of the link clock, named here, was
+    /// polled outside [`Links::drive`](super::link::Links::drive).
+    #[error(
+        "{0} was polled outside `Links::drive`: keep the session and its waits in the driven body"
+    )]
+    Undriven(&'static str),
+    /// Replay ended with these entries of a tape not sent or read.
+    #[error(
+        "link entries were left unplayed:\n{}",
+        .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+    )]
+    Unplayed(Vec<LinkEntry>),
 }
 
 /// One entry of a link's tape, as a replay failure names it.

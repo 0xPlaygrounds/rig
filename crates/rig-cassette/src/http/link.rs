@@ -37,8 +37,8 @@ use serde_json::Value;
 
 use super::{
     CassetteError, CassetteInteraction, CassetteResponse, DirectRecorder, IncomingRequest,
-    ReplayBody, ReplayMiss, ReplayState, recorded_request, recorded_response, request_line_matches,
-    unplayed_matching_index,
+    LinkFault, ReplayBody, ReplayMiss, ReplayState, recorded_request, recorded_response,
+    request_line_matches, unplayed_matching_index,
 };
 use crate::lock;
 use crate::scrub::{RequestBodyRef, Scrubber, decode_json, header_pairs};
@@ -424,7 +424,7 @@ pub struct LinkRules {
     /// is delivered only once that send was made. A close always is one.
     pub causes: &'static [Like],
     /// Pairs of a send and an event: such a send needs the nearest earlier
-    /// such event, if there is one, to have been read, or is [`CassetteError::LinkEarly`].
+    /// such event, if there is one, to have been read, or is [`LinkFault::Early`].
     pub needs: &'static [(Like, Like)],
 }
 
@@ -639,7 +639,7 @@ impl Links {
     /// awaits it. Replay polls it, and whenever it is pending and nothing
     /// woke it, makes the earliest thing happen: the next entry a tape may
     /// deliver, or the earliest timer of the clock. Panics with
-    /// [`CassetteError::LinkStalled`] when nothing can.
+    /// [`LinkFault::Stalled`] when nothing can.
     pub async fn drive<F: Future>(&self, body: F) -> F::Output {
         self.try_drive(body)
             .await
@@ -672,7 +672,12 @@ impl Links {
             // A body that woke itself is polled again. Otherwise nothing
             // can run until something happens.
             if !woken.0.load(Ordering::SeqCst) {
-                lock(deck).happen(&self.0.path)?;
+                let path = || self.0.path.clone();
+                let happened = lock(deck).happen();
+                happened.map_err(|fault| CassetteError::Link {
+                    path: path(),
+                    fault,
+                })?;
             }
         }
     }
@@ -700,14 +705,14 @@ pub(crate) struct Deck {
     /// microseconds and then the order they were registered in.
     timers: std::collections::BTreeMap<(u64, u64), Option<Waker>>,
     registered: u64,
-    faults: Vec<CassetteError>,
+    faults: Vec<LinkFault>,
 }
 
 impl Deck {
     /// Make the earliest happening happen, one at a time: a tape's next
     /// entry before a timer at the same instant, and two timers in the
     /// order they were registered.
-    fn happen(&mut self, path: &std::path::Path) -> std::result::Result<(), CassetteError> {
+    fn happen(&mut self) -> std::result::Result<(), LinkFault> {
         let now = self.now;
         let players = self.players.iter_mut().enumerate();
         let entries = players.filter_map(|(slot, (player, waiter))| match player.due() {
@@ -726,40 +731,23 @@ impl Deck {
             self.now = timer.0.max(now);
             self.timers.remove(&timer).flatten()
         } else {
-            return Err(self.stalled(path));
+            return Err(self.stalled());
         };
         waiter.into_iter().for_each(Waker::wake);
         Ok(())
     }
 
-    /// Nothing can run: which entry the tapes wait for, and why.
-    fn stalled(&self, path: &std::path::Path) -> CassetteError {
-        let blocked = self
-            .players
-            .iter()
-            .find_map(|(player, _)| match player.due() {
-                Due::Blocked { waits, by } => Some((player.place(waits), player.place(by))),
-                Due::At(..) | Due::Done => None,
-            });
-        let (waits, why) = match blocked {
-            Some((waits, by)) => (
-                Some(waits),
-                format!("the send recorded as entry {} was not made", by.entry),
-            ),
-            None => (
-                None,
-                "no entry is left to deliver and no timer is left to fire".to_owned(),
-            ),
-        };
-        CassetteError::LinkStalled {
-            path: path.to_path_buf(),
-            waits,
-            why,
-        }
+    /// Nothing can run: the entry the tapes wait for and the send that holds it back.
+    fn stalled(&self) -> LinkFault {
+        let mut players = self.players.iter();
+        LinkFault::Stalled(players.find_map(|(player, _)| match player.due() {
+            Due::Blocked { waits, by } => Some((player.place(waits), player.place(by))),
+            Due::At(..) | Due::Done => None,
+        }))
     }
 
     /// Keep `fault` for `finish` and the drop guard, and fail the call with its text.
-    fn fault(&mut self, fault: CassetteError) -> Error {
+    fn fault(&mut self, fault: LinkFault) -> Error {
         let failed = Error::permanent(std::io::Error::other(fault.to_string()));
         self.faults.push(fault);
         failed
@@ -770,28 +758,18 @@ impl Deck {
         &mut self,
         path: &std::path::Path,
     ) -> std::result::Result<(), CassetteError> {
-        if !self.faults.is_empty() {
-            return Err(self.faults.remove(0));
-        }
         let unplayed: Vec<_> = self
             .players
             .iter()
             .flat_map(|(player, _)| player.unplayed())
             .collect();
-        match unplayed.is_empty() {
-            true => Ok(()),
-            false => Err(CassetteError::LinkUnplayed {
-                path: path.to_path_buf(),
-                unplayed,
-            }),
-        }
-    }
-}
-
-fn undriven(path: &std::path::Path, what: &'static str) -> CassetteError {
-    CassetteError::LinkUndriven {
-        path: path.to_path_buf(),
-        what,
+        let fault = match self.faults.is_empty() {
+            false => self.faults.remove(0),
+            true if unplayed.is_empty() => return Ok(()),
+            true => LinkFault::Unplayed(unplayed),
+        };
+        let path = path.to_path_buf();
+        Err(CassetteError::Link { path, fault })
     }
 }
 
@@ -812,11 +790,8 @@ impl rig_core::session::Clock for Links {
                 held.registered += 1;
                 let key = (at, held.registered);
                 held.timers.insert(key, None);
-                Box::pin(Timer {
-                    links: self.clone(),
-                    deck: deck.clone(),
-                    key,
-                })
+                let deck = deck.clone();
+                Box::pin(Timer { deck, key })
             }
         };
         timer
@@ -825,7 +800,6 @@ impl rig_core::session::Clock for Links {
 
 /// A timer of replay's virtual clock, registered until it is dropped.
 struct Timer {
-    links: Links,
     deck: Arc<Mutex<Deck>>,
     key: (u64, u64),
 }
@@ -837,7 +811,7 @@ impl Future for Timer {
         let mut deck = lock(&self.deck);
         if !deck.driving {
             // A timer cannot fail: the fault is kept, and it completes at once.
-            let fault = undriven(&self.links.0.path, "a timer of the link clock");
+            let fault = LinkFault::Undriven("a timer of the link clock");
             deck.faults.push(fault);
             return Poll::Ready(());
         }
@@ -946,16 +920,12 @@ async fn replay(
         }
         let slot = {
             let mut deck = lock(deck);
-            let place = (links.0.path.clone(), index);
-            let player = Player::new(place, tape, links.0.rules, scrubber);
+            let player = Player::new(index, tape, links.0.rules, scrubber);
             deck.players.push((player, None));
             deck.players.len() - 1
         };
-        let taped = Taped {
-            links: links.clone(),
-            deck: deck.clone(),
-            slot,
-        };
+        let deck = deck.clone();
+        let taped = Taped { deck, slot };
         let mut opening = taped.clone();
         let opened = std::future::poll_fn(|cx| Pin::new(&mut opening).poll_next(cx));
         if let Some(Err(error)) = opened.await {
@@ -992,7 +962,6 @@ fn missed(state: &mut ReplayState, diagnostic: String) -> Error {
 /// Both halves of a taped socket.
 #[derive(Clone)]
 struct Taped {
-    links: Links,
     deck: Arc<Mutex<Deck>>,
     slot: usize,
 }
@@ -1015,7 +984,7 @@ impl Sink<Frame> for Taped {
         self.with(|deck, slot| {
             let played = match deck.players.get_mut(slot) {
                 Some((player, _)) => player.send(&frame),
-                None => Err(undriven(&self.links.0.path, "a tape")),
+                None => Err(LinkFault::Undriven("a tape")),
             };
             played.map_err(|fault| deck.fault(fault))
         })
@@ -1035,10 +1004,9 @@ impl Stream for Taped {
     type Item = Result<Frame>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
-        let path = &self.links.0.path;
         self.with(|deck, slot| {
             if !deck.driving {
-                let fault = deck.fault(undriven(path, "a taped socket"));
+                let fault = deck.fault(LinkFault::Undriven("a taped socket"));
                 return Poll::Ready(Some(Err(fault)));
             }
             let Some((player, waiter)) = deck.players.get_mut(slot) else {

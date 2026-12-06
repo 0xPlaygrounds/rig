@@ -401,7 +401,7 @@ async fn a_voice_link_records_no_audio_and_replays_its_lengths_its_binary_and_it
         };
         assert_eq!(links.drive(said).await, same, "{} bytes", audio.len());
         let fault = cell.cassette.try_finish().await;
-        let differs = matches!(&fault, Err(CassetteError::LinkMismatch { pointer, .. }) if pointer == "/media");
+        let differs = matches!(&fault, Err(CassetteError::Link { fault: LinkFault::Mismatch { pointer, .. }, .. }) if pointer == "/media");
         assert_eq!(differs, !same, "{fault:?}");
     }
 }

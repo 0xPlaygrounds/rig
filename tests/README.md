@@ -238,9 +238,9 @@ Then review the fixture as "Cassette Safety" asks. The microphone is paced by th
 own, so a send the session makes because of an event can fall on the other
 side of a microphone frame on replay than it did while recording. Such a
 fixture fails its replay every time, and is recorded again: with
-`LinkMismatch` or `LinkUnexpected` where the send met another entry, with
-`LinkEarly` where it met its own entry before the event that entry needs was
-read, and with the driver's deadline or `LinkStalled` where an event waits
+`LinkFault::Mismatch` or `LinkFault::Unexpected` where the send met another entry, with
+`LinkFault::Early` where it met its own entry before the event that entry needs was
+read, and with the driver's deadline or `LinkFault::Stalled` where an event waits
 for a send the session never makes. The same failures on a fixture that
 replayed before mean the session changed, not the tape: each wrapper's cell
 has a test that makes a session wrong on purpose and expects them.

@@ -375,8 +375,8 @@ entry's media is rebuilt to its length, as zeros when `zero` and as the byte
 samples. A message the session sends is described the same way and compared
 with its entry by length and silence, never by its samples: where the texts
 agree, audio of another length at a media field, or silence where there was
-sound, is a `LinkMismatch` at `/media`. A send the recorder would refuse, audio
-at another field among them, matches no entry: a `LinkMismatch` with an empty
+sound, is a `LinkFault::Mismatch` at `/media`. A send the recorder would refuse, audio
+at another field among them, matches no entry: a `LinkFault::Mismatch` with an empty
 pointer. A cell's microphone is a committed synthetic clip
 from `fixtures/clips`, admitted by the text it was made from in `clips.toml`;
 the safety suite checks the folder against that list in every feature set.
@@ -384,22 +384,23 @@ the safety suite checks the folder against that list in every feature set.
 Replay returns taped sockets. A dial matches only an interaction with
 `then.link`, by the request line, and an HTTP request never matches one. A
 dial whose `open` is due after its connect timeout on the link clock fails as
-timed out, and leaves its tape unplayed. On a tape:
+timed out, and leaves its tape unplayed. A failure is `CassetteError::Link`,
+with the fixture's path and a `LinkFault`. On a tape:
 
 - the k-th message the session sends is held as the recorder holds a send, by
   the same rules, and compared with the k-th `up` entry: JSON as canonical JSON, text that is not JSON as the same
   text, and a close by its code and the reason its layout keeps
-  (`LinkMismatch` names the JSON pointer of the first difference, or `/media`
+  (`LinkFault::Mismatch` names the JSON pointer of the first difference, or `/media`
   for audio that differs in a message whose text agrees;
-  `LinkUnexpected` is a send the tape does not hold next, a binary message,
+  `LinkFault::Unexpected` is a send the tape does not hold next, a binary message,
   ping or pong among them);
 - `down` entries are delivered in tape order, each only after every earlier
   send that `LinkRules::causes` marks, and every earlier close, was made; an
   `end` ends the stream;
-- a send like the first of a pair in `LinkRules::needs` is `LinkEarly` unless
+- a send like the first of a pair in `LinkRules::needs` is `LinkFault::Early` unless
   the nearest earlier event like the second, if there is one, was read;
 - `finish` fails with the first failure a link kept, and otherwise with
-  `LinkUnplayed` while an entry was not played.
+  `LinkFault::Unplayed` while an entry was not played.
 
 A number in JSON is compared as decoded, not as written. The rest of this
 paragraph holds in a build without serde_json's `arbitrary_precision` feature.
@@ -415,10 +416,10 @@ No rule reads a recorded time. Replay time is virtual: `Links` is a
 the body, and when it is pending and nothing woke it, makes the earliest
 thing happen: a tape's next deliverable entry, or the clock's earliest timer,
 an entry first at the same instant. When no entry can be delivered and no
-timer is left to fire it fails with `LinkStalled`, naming the entry a missing
+timer is left to fire it fails with `LinkFault::Stalled`, naming the entry a missing
 send holds back, if there is one. So the body holds every session and its
 waits in the one future the driver polls, and makes no HTTP call: a taped
-socket's reader or a timer polled outside it is `LinkUndriven`. A body that
+socket's reader or a timer polled outside it is `LinkFault::Undriven`. A body that
 wakes itself for ever is not a stall: only a runner's own time limit, such as
 nextest's, ends it.
 

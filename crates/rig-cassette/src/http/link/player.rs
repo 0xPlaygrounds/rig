@@ -1,14 +1,13 @@
 //! One link's tape on replay, with no socket and no clock: what the session
 //! may send next, which entry may be delivered next, and what was played.
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use rig_core::ws_client::Frame;
 use serde_json::Value;
 
 use super::{Dir, Entry, LinkRules, What, capture};
-use crate::http::{CassetteError, LinkEntry};
+use crate::http::{LinkEntry, LinkFault};
 use crate::scrub::{Scrubber, canonical_json};
 
 #[cfg(test)]
@@ -27,8 +26,7 @@ pub(crate) enum Due {
 
 /// The replay of one tape.
 pub(crate) struct Player {
-    pub(crate) path: PathBuf,
-    pub(crate) interaction: usize,
+    interaction: usize,
     tape: Vec<Entry>,
     /// Each `text` entry as canonical JSON, when it is JSON.
     json: Vec<Option<Value>>,
@@ -48,7 +46,7 @@ pub(crate) struct Player {
 
 impl Player {
     pub(crate) fn new(
-        (path, interaction): (PathBuf, usize),
+        interaction: usize,
         tape: Vec<Entry>,
         rules: LinkRules,
         scrubber: Scrubber,
@@ -70,7 +68,6 @@ impl Player {
         Self {
             json,
             cause,
-            path,
             interaction,
             tape,
             rules,
@@ -103,16 +100,14 @@ impl Player {
     /// R1 and R6: the session hands over its next message. It is the next
     /// `up` entry, every earlier `down` entry that entry needs was read, and
     /// its content is the recorded one, or the send fails.
-    pub(crate) fn send(&mut self, frame: &Frame) -> Result<(), CassetteError> {
-        let path = self.path.clone();
+    pub(crate) fn send(&mut self, frame: &Frame) -> Result<(), LinkFault> {
         let kind = super::kind(frame);
         let next = self.next(Dir::Up, self.sent);
         let recorded = next.and_then(|next| self.tape.get(next));
         let Some((at, recorded)) = next.zip(recorded).filter(|(_, entry)| entry.kind() == kind)
         else {
             let (interaction, next) = (self.interaction, next.map(|next| self.place(next)));
-            return Err(CassetteError::LinkUnexpected {
-                path,
+            return Err(LinkFault::Unexpected {
                 interaction,
                 sent: kind,
                 next,
@@ -138,12 +133,7 @@ impl Player {
                 .us
                 .saturating_sub(self.tape.get(needed).map_or(0, |e| e.us));
             let (at, needs) = (self.place(at), self.place(needed));
-            return Err(CassetteError::LinkEarly {
-                path,
-                at,
-                needs,
-                gap_us,
-            });
+            return Err(LinkFault::Early { at, needs, gap_us });
         }
         // Held by the recorder's own function, then compared. A send it refuses
         // is held by no tape, and differs from any entry.
@@ -177,7 +167,7 @@ impl Player {
         };
         if let Some(pointer) = differs {
             let at = self.place(at);
-            return Err(CassetteError::LinkMismatch { path, at, pointer });
+            return Err(LinkFault::Mismatch { at, pointer });
         }
         self.sent = at.saturating_add(1);
         Ok(())

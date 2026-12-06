@@ -421,7 +421,11 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
         let (sent, fault) = fault(WHOLE, vec![(0, text(changed))]).await;
         assert_eq!(sent, [false]);
         assert!(!fault.to_string().contains(CANARY), "{fault}");
-        let CassetteError::LinkMismatch { at, pointer, .. } = fault else {
+        let CassetteError::Link {
+            fault: LinkFault::Mismatch { at, pointer, .. },
+            ..
+        } = fault
+        else {
             panic!("{fault}")
         };
         assert_eq!((at.entry, at.dir, at.kind), (1, "up", "text"));
@@ -432,7 +436,13 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
     let twice = text(r#"{"type":"ask","n":1,"keep":true,"keep":false}"#);
     let (_, fault) = super::tests::fault(WHOLE, vec![(0, twice)]).await;
     assert!(
-        matches!(fault, CassetteError::LinkMismatch { .. }),
+        matches!(
+            fault,
+            CassetteError::Link {
+                fault: LinkFault::Mismatch { .. },
+                ..
+            }
+        ),
         "{fault}"
     );
 
@@ -443,7 +453,7 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
     let (sent, fault) = super::tests::fault(WHOLE, vec![(0, text(ask(1))), (2, status)]).await;
     assert_eq!(sent, [true, false]);
     assert!(
-        matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 4)
+        matches!(&fault, CassetteError::Link { fault: LinkFault::Mismatch { at, .. }, .. } if at.entry == 4)
             && !fault.to_string().contains(CANARY),
         "{fault}"
     );
@@ -471,7 +481,7 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
     let (sent, fault) = super::tests::fault(&tape, vec![(0, text("plain other"))]).await;
     assert!(
         sent == [false]
-            && matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 1),
+            && matches!(&fault, CassetteError::Link { fault: LinkFault::Mismatch { at, .. }, .. } if at.entry == 1),
         "{fault}"
     );
     // Text under serde_json's private marker key is not the JSON its string holds, in a string
@@ -494,7 +504,7 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
         let (sent, fault) = super::tests::fault(&tape, vec![(0, sent)]).await;
         assert_eq!(sent, [false]);
         assert!(
-            matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 1),
+            matches!(&fault, CassetteError::Link { fault: LinkFault::Mismatch { at, .. }, .. } if at.entry == 1),
             "{fault}"
         );
     }
@@ -511,7 +521,13 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
     let (sent, fault) = super::tests::fault(&tape, vec![(0, text(r#""plain""#))]).await;
     assert_eq!(sent, [false]);
     assert!(
-        matches!(fault, CassetteError::LinkMismatch { .. }),
+        matches!(
+            fault,
+            CassetteError::Link {
+                fault: LinkFault::Mismatch { .. },
+                ..
+            }
+        ),
         "{fault}"
     );
 }
@@ -526,7 +542,7 @@ async fn a_send_the_gate_refuses_matches_no_entry() {
     let (sent, fault) = fault(&tape, vec![(0, text(refused))]).await;
     assert_eq!(sent, [false]);
     assert!(
-        matches!(&fault, CassetteError::LinkMismatch { at, pointer, .. }
+        matches!(&fault, CassetteError::Link { fault: LinkFault::Mismatch { at, pointer, .. }, .. }
             if at.entry == 1 && pointer.is_empty())
             && !fault.to_string().contains("marker"),
         "{fault}"
@@ -554,7 +570,11 @@ async fn a_send_the_tape_does_not_hold_next_is_unexpected() {
     for (sends, entry) in cases {
         let (sent, fault) = fault(WHOLE, sends).await;
         assert_eq!(sent.last(), Some(&false), "{fault}");
-        let CassetteError::LinkUnexpected { next, .. } = fault else {
+        let CassetteError::Link {
+            fault: LinkFault::Unexpected { next, .. },
+            ..
+        } = fault
+        else {
             panic!("{fault}")
         };
         assert_eq!(next.map(|next| next.entry), entry);
@@ -565,14 +585,15 @@ async fn a_send_the_tape_does_not_hold_next_is_unexpected() {
 async fn an_event_is_delivered_only_after_the_sends_that_cause_it() {
     // The session reads before it asks: nothing can run, and the driver says which entry waits.
     let (_, fault) = fault(WHOLE, vec![(1, text(ask(1)))]).await;
-    let CassetteError::LinkStalled { waits, why, .. } = &fault else {
+    let CassetteError::Link {
+        fault: LinkFault::Stalled(Some((waits, by))),
+        ..
+    } = &fault
+    else {
         panic!("{fault}")
     };
-    assert_eq!(
-        waits.as_ref().map(|waits| (waits.entry, waits.kind)),
-        Some((2, "text"))
-    );
-    assert!(why.contains("entry 1"), "{why}");
+    assert_eq!((waits.entry, waits.kind, by.entry), (2, "text", 1));
+    assert!(fault.to_string().contains("entry 1"), "{fault}");
 
     // A send the rules do not mark gates nothing, and is still compared and required.
     let note = message("note");
@@ -600,7 +621,13 @@ async fn an_event_is_delivered_only_after_the_sends_that_cause_it() {
 
     let (_, fault) = super::tests::fault(&tape, vec![(1, Frame::Close(None))]).await;
     assert!(
-        matches!(fault, CassetteError::LinkUnexpected { .. }),
+        matches!(
+            fault,
+            CassetteError::Link {
+                fault: LinkFault::Unexpected { .. },
+                ..
+            }
+        ),
         "{fault}"
     );
 }
@@ -621,8 +648,11 @@ async fn a_send_made_before_the_event_it_needs_was_read_is_early() {
     // The second ask goes out on `told`, one event before the first turn's end.
     let (sent, fault) = fault(TWO, vec![(0, text(ask(1))), (1, text(ask(2)))]).await;
     assert_eq!(sent, [true, false]);
-    let CassetteError::LinkEarly {
-        at, needs, gap_us, ..
+    let CassetteError::Link {
+        fault: LinkFault::Early {
+            at, needs, gap_us, ..
+        },
+        ..
     } = fault
     else {
         panic!("{fault}")
@@ -652,7 +682,7 @@ async fn a_send_made_before_the_event_it_needs_was_read_is_early() {
     let (sent, fault) = super::tests::fault(&three, sends).await;
     assert_eq!(sent, [true, true, false]);
     assert!(
-        matches!(&fault, CassetteError::LinkEarly { needs, .. } if needs.entry == 5),
+        matches!(&fault, CassetteError::Link { fault: LinkFault::Early { needs, .. }, .. } if needs.entry == 5),
         "{fault}"
     );
 }
@@ -667,7 +697,7 @@ async fn finish_fails_while_an_entry_is_unplayed() {
         "the driver stalls on the close that was not sent"
     );
     assert!(
-        matches!(&fault, CassetteError::LinkStalled { waits: Some(waits), .. } if waits.entry == 5),
+        matches!(&fault, CassetteError::Link { fault: LinkFault::Stalled(Some((waits, _))), .. } if waits.entry == 5),
         "{fault}"
     );
 
@@ -678,7 +708,10 @@ async fn finish_fails_while_an_entry_is_unplayed() {
         socket.sink.send(text(ask(1))).await.is_ok()
     });
     assert!(sent.await);
-    let CassetteError::LinkUnplayed { unplayed, .. } = cell
+    let CassetteError::Link {
+        fault: LinkFault::Unplayed(unplayed),
+        ..
+    } = cell
         .cassette
         .try_finish()
         .await
@@ -764,7 +797,10 @@ async fn a_body_with_nothing_left_to_happen_stalls_and_a_poll_outside_the_driver
     assert!(
         matches!(
             &stalled,
-            Err(CassetteError::LinkStalled { waits: None, .. })
+            Err(CassetteError::Link {
+                fault: LinkFault::Stalled(None),
+                ..
+            })
         ),
         "{stalled:?}"
     );
@@ -797,7 +833,13 @@ async fn a_body_with_nothing_left_to_happen_stalls_and_a_poll_outside_the_driver
         .await
         .expect_err("the fault was kept");
     assert!(
-        matches!(fault, CassetteError::LinkUndriven { .. }),
+        matches!(
+            fault,
+            CassetteError::Link {
+                fault: LinkFault::Undriven(_),
+                ..
+            }
+        ),
         "{fault}"
     );
 
@@ -814,7 +856,13 @@ async fn a_body_with_nothing_left_to_happen_stalls_and_a_poll_outside_the_driver
         .await
         .expect_err("the fault was kept");
     assert!(
-        matches!(fault, CassetteError::LinkUndriven { .. }),
+        matches!(
+            fault,
+            CassetteError::Link {
+                fault: LinkFault::Undriven(_),
+                ..
+            }
+        ),
         "{fault}"
     );
 }
@@ -838,7 +886,7 @@ async fn a_dial_the_tape_opens_after_the_connect_timeout_times_out() {
         // A dial that timed out played nothing of its tape.
         let left = cell.cassette.try_finish().await;
         assert!(
-            matches!(&left, Err(CassetteError::LinkUnplayed { unplayed, .. })
+            matches!(&left, Err(CassetteError::Link { fault: LinkFault::Unplayed(unplayed), .. })
                 if unplayed.len() == WHOLE.len() - usize::from(opens)),
             "{left:?}"
         );
@@ -2322,8 +2370,7 @@ fn the_player_reads_a_burst_in_linear_work() {
         tape.extend((0..burst).map(|_| (Down, 1, message("told"))));
         tape.push((Up, 2, "close".to_owned()));
         let tape = tape.iter().map(|(dir, us, what)| entry(&(*dir, *us, what)));
-        let place = (std::path::PathBuf::new(), 0);
-        let mut player = Player::new(place, tape.collect(), RULES, Scrubber::default());
+        let mut player = Player::new(0, tape.collect(), RULES, Scrubber::default());
         player::STEPS.set(0);
         let asked = player.send(&text(ask(1))).is_ok();
         let read = |_: &usize| {

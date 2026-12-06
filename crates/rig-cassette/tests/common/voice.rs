@@ -22,7 +22,7 @@ use rig::live::{LiveEvent, LiveLane, LiveRequest, LiveSetup, ReplyStatus, Voice}
 use rig::session::{Clock, Session};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 use rig_cassette::http::link::{Like, LinkRules, Links};
-use rig_cassette::http::{CassetteError, ProviderCassette};
+use rig_cassette::http::{CassetteError, LinkFault, ProviderCassette};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -434,16 +434,20 @@ pub fn refused_on(
     fault: Fault,
     (read, failed): &(usize, Option<CassetteError>),
 ) -> bool {
-    use CassetteError::{LinkEarly, LinkMismatch, LinkUnexpected};
+    use LinkFault::{Early, Mismatch, Unexpected};
+    let failed = failed.as_ref().map(|failed| match failed {
+        CassetteError::Link { fault, .. } => Some(fault),
+        _ => None,
+    });
     match (fault, failed) {
-        (Fault::Hasty(_), Some(LinkMismatch { at, .. } | LinkEarly { at, .. })) => {
+        (Fault::Hasty(_), Some(Some(Mismatch { at, .. } | Early { at, .. }))) => {
             at.interaction == interaction
         }
         (
             Fault::Hasty(_),
-            Some(LinkUnexpected {
+            Some(Some(Unexpected {
                 interaction: at, ..
-            }),
+            })),
         ) => *at == interaction,
         (Fault::Mute(_), Some(_)) => *read > 0,
         _ => false,
@@ -482,7 +486,7 @@ pub async fn wrong_on<S: Future>(
 ///
 /// A send that is a cause is not made, nor any after it: the session reads
 /// nothing recorded after that send. A send that needs an event is made
-/// before that event was read: the replay fails with `LinkEarly`, at that
+/// before that event was read: the replay fails with `LinkFault::Early`, at that
 /// send and naming that event. Returns each cause and need as `pinned`, or
 /// as `unpinned` where the tape cannot pin it: a cause with no event
 /// recorded right after it, and a need whose event was never recorded
@@ -555,7 +559,7 @@ pub async fn pin_causes_and_needs<R: Future<Output = (usize, Option<CassetteErro
         };
         let (_, fault) = run(Fault::Hasty(ups(at))).await;
         assert!(
-            matches!(&fault, Some(CassetteError::LinkEarly { at: sent, needs: read, .. })
+            matches!(&fault, Some(CassetteError::Link { fault: LinkFault::Early { at: sent, needs: read, .. }, .. })
                 if (sent.interaction, sent.entry, read.entry) == (link, at, needs)),
             "{}{:?} at entry {at} needs entry {needs}: {fault:?}",
             send.pointer,

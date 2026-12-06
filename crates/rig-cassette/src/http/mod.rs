@@ -62,7 +62,7 @@ pub use clock::{CassetteClock, MAX_PAUSE, clock_sidecar};
 pub use snapshot::request_snapshot;
 use snapshot::{RequestSnapshots, SnapshotMode};
 mod error;
-pub use error::{CassetteError, LinkEntry};
+pub use error::{CassetteError, LinkEntry, LinkFault};
 pub mod ledger;
 pub mod link;
 mod proxy;
