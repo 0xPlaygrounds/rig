@@ -1073,6 +1073,7 @@ async fn record(
                     if withheld.is_some() {
                         (kept.then.body, kept.then.withheld) = (None, withheld);
                     }
+                    drop(scrubber);
                     recorder.keep(number, kept);
                 }
                 Err(Error::InvalidStatusCodeWithDetails { .. }) | Ok(_) => {
