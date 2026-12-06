@@ -252,6 +252,31 @@ fn a_close_the_sink_held_back_is_not_sent_once_the_peers_close_was_read() {
     assert_eq!(block_on(sent.next()), None, "no close frame followed");
 }
 
+/// A close frame the sink had no room for is sent once it has, and once
+/// only, however often the close is polled.
+#[test]
+fn a_close_the_sink_held_back_is_sent_once_when_there_is_room() {
+    let (sender, mut sent) = futures::channel::mpsc::channel(0);
+    let failed = |error| Error::transient(std::io::Error::other(error));
+    let mut up = Up {
+        sink: Box::pin(futures::SinkExt::sink_map_err(sender, failed)),
+        closes: Arc::new(Closes::default()),
+        owed: None,
+    };
+    let (mut up, cx) = (Pin::new(&mut up), &mut Context::from_waker(Waker::noop()));
+    assert!(up.as_mut().poll_ready(cx).is_ready());
+    let held = Outgoing::Frame("held".into());
+    assert!(up.as_mut().start_send(held).is_ok());
+    assert!(up.as_mut().poll_close(cx).is_pending(), "no room yet");
+    assert_eq!(block_on(sent.next()), Some(Frame::Text("held".into())));
+    for _ in 0..2 {
+        let closed = up.as_mut().poll_close(cx);
+        assert!(matches!(closed, Poll::Ready(Ok(()))), "{closed:?}");
+    }
+    assert_eq!(block_on(sent.next()), Some(Frame::Close(None)));
+    assert_eq!(block_on(sent.next()), None, "one close frame");
+}
+
 #[test]
 fn an_end_with_no_close_frame_is_truncated_before_this_sides_close_and_the_links_end_after() {
     let (mut session, _) = socket(vec![Ok(Frame::Text("one".to_owned()))], true);

@@ -447,6 +447,14 @@ fn a_create_adds_the_warmup_flag_and_the_chain_a_request_does_not_name() {
         sent.get("generate").or(sent.get("previous_response_id")),
         None
     );
+    // An empty object of params and no params are one request.
+    let (session, _link) = turns(None);
+    let payload = |request| {
+        let create = session.machine().create(request, Default::default());
+        create.map(|create| create.payload).ok()
+    };
+    let empty = prompt("x").additional_params(json!({}));
+    assert_eq!(payload(empty), payload(prompt("x")));
 }
 
 /// A `response.done` that names no response is the trailing one of a turn
@@ -479,6 +487,15 @@ fn a_done_that_names_no_response_ends_the_turn_that_read_an_event_before_it() {
     read(&mut session, &link, &clock, [completed]);
     assert!(ask(&mut session, Duration::ZERO, "second").is_ok());
     read(&mut session, &link, &clock, [done]);
+    assert!(session.machine().in_flight());
+    // One that names the last turn's response is that turn's whenever it comes.
+    let (mut session, link) = turns(None);
+    assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+    let first = lifecycle("response.completed", "resp_1", "completed");
+    read(&mut session, &link, &clock, [first]);
+    assert!(ask(&mut session, Duration::ZERO, "second").is_ok());
+    let late = json!({"type": "response.done", "response": {"id": "resp_1"}});
+    read(&mut session, &link, &clock, [created, late]);
     assert!(session.machine().in_flight());
 }
 

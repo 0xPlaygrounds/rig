@@ -393,6 +393,20 @@ impl Protocol for Huge {
     }
 }
 
+/// The queues are looked at again at the earliest expiry of any lane, and
+/// at no time when nothing can expire or be stuck.
+#[test]
+fn the_wake_time_is_the_earliest_expiry_of_every_lane() {
+    let secs = std::time::Duration::from_secs;
+    let mut lanes = super::Lanes::<Huge>::default();
+    lanes.limits.stuck = None;
+    assert_eq!(lanes.wake_at(false), None);
+    assert!(lanes.send(L::Main, 1, Some(secs(9))).is_ok());
+    assert!(lanes.send(L::Both(1), 1, Some(secs(5))).is_ok());
+    assert!(lanes.send(L::Both(1), 1, Some(secs(7))).is_ok());
+    assert_eq!(lanes.wake_at(false), Some(super::At::of(secs(5))));
+}
+
 #[test]
 fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     let far = Some(std::time::Duration::from_secs(3600));
