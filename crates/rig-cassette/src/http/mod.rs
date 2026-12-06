@@ -3158,8 +3158,9 @@ const FORBIDDEN_CASSETTE_PATTERNS: &[&str] = &[
 
 /// What a session description holds of one connection: an ICE user fragment
 /// and password, as its line or as a field of any spelling, a certificate's
-/// fingerprint, a media key, a candidate, and an address on any line, which
-/// its grammar writes after the network type and the address family.
+/// fingerprint, a media key, a candidate of either side, and an address on
+/// any other line, which its grammar writes after the network type and the
+/// address family.
 const SESSION_DESCRIPTION_PATTERNS: &[&str] = &[
     "ice-ufrag",
     "ice_ufrag",
@@ -3170,6 +3171,7 @@ const SESSION_DESCRIPTION_PATTERNS: &[&str] = &[
     "a=fingerprint:",
     "a=crypto:",
     "a=candidate:",
+    "a=remote-candidates:",
     "in ip4 ",
     "in ip6 ",
 ];

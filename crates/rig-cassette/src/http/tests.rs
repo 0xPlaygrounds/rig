@@ -1111,6 +1111,8 @@ fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them(
         "a=rtcp:49170 IN IP4 192.0.2.17",
         "a=source-filter: incl IN IP6 * 2001:db8::1",
         "x=later in ip6 2001:db8::2",
+        // The one address line that names no family.
+        "a=remote-candidates:1 192.0.2.3 45664",
         // Also behind a JSON escape, of a string inside a string too, and a form's `+`.
         "c\\u003dIN IP4 192.0.2.1",
         "a=rtcp:9 IN\\\\u0020IP6\\\\u0020::1",
