@@ -31,7 +31,7 @@ Through the facade: `rig = { features = ["webrtc"] }`, then `rig::rig_webrtc`.
 
 The closure given to `dial` is the whole of signalling. It gets the offer as SDP text and returns an `Answer`: the SDP answer, and the id the service gave the connection if it gave one, which becomes the data channel link's request id. The HTTP request, its headers and body, and whatever session setup the service wants beside the offer are the caller's. This crate has no HTTP client, because the services it was written for put the offer in different bodies and read the answer from different places, and a helper that knew neither would be the client trait again.
 
-The offer names one audio track that goes both ways and one data channel. An answer that refuses the channel, has the track go one way only or agrees on no codec is no connection (`Error::NoTrack`), and so is an offer like that to `accept`. No packet is sent until a link is polled.
+The offer names one audio track that goes both ways and one data channel. An answer that refuses the channel, has the track go one way only or agrees on no codec is no connection (`Error::NoTrack`), and so is an offer like that to `accept`. The track goes both ways only when its own section says `a=sendrecv`: a section with no direction line, or with the direction written once for the whole description, is `NoTrack` too. No packet is sent until a link is polled.
 
 ## The edge's rules
 

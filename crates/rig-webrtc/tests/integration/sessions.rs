@@ -639,4 +639,21 @@ fn a_description_without_the_track_both_ways_or_the_channel_is_no_connection() {
         };
         assert!(matches!(cause(&refused), Some(Error::NoTrack)), "{refused}");
     }
+    // A direction counts only on the audio section's own lines: none there, or one for the whole
+    // description, is no track both ways, as it is to the stack, which refuses to parse it.
+    for session in ["", "a=sendrecv\r\n", "a=recvonly\r\n"] {
+        let moved = |sdp: String| {
+            assert_eq!(sdp.matches("a=sendrecv\r\n").count(), 1, "{sdp}");
+            let sdp = sdp.replace("a=sendrecv\r\n", "");
+            sdp.replacen("m=", &format!("{session}m="), 1)
+        };
+        let (_, _, dialing, answering) = edges();
+        let refused = connect_through(dialing, answering, same, moved);
+        assert!(matches!(refused, Err(Error::NoTrack)), "{session}");
+        let (_, _, dialing, answering) = edges();
+        let Err(Error::Exchange(refused)) = connect_through(dialing, answering, moved, same) else {
+            panic!("a connection with {session:?} for the whole description");
+        };
+        assert!(matches!(cause(&refused), Some(Error::NoTrack)), "{refused}");
+    }
 }
