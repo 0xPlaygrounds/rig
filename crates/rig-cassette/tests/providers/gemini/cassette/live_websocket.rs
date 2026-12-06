@@ -60,11 +60,10 @@ async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() 
         },
     )
     .await;
-    // The tool's answer is followed by a microphone frame, a cause too.
+    // Every cause and need the wrapper declares is pinned.
     let pins = [
         "pinned cause /setup[]",
         "pinned cause /realtimeInput[]",
-        "unpinned cause /toolResponse[]",
         "pinned need /realtimeInput[]",
         "pinned need /toolResponse[]",
     ];

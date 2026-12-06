@@ -476,10 +476,11 @@ fn voice_layout(
     (listed(whole) && crate::voice::kept_whole(json)).then_some(Layout::Whole)
 }
 
-/// The rules of a Realtime voice socket. Every send causes what follows it.
-/// The setup needs the session, the microphone needs the setup's answer, a
-/// cut needs its reply to have begun, and a tool result needs the reply
-/// that made the call to have ended.
+/// The rules of a Realtime voice socket. The setup, the microphone, a cut
+/// and a request to reply cause what follows them. The setup needs the
+/// session, the microphone needs the setup's answer, and a tool result needs
+/// the reply that made the call to have ended. A cause or a need is declared
+/// when a recording pins it.
 pub(super) const REALTIME_SOCKET_RULES: LinkRules = LinkRules {
     before_send: |_| true,
     classify: |dir, message| {
@@ -537,19 +538,13 @@ pub(super) const REALTIME_SOCKET_RULES: LinkRules = LinkRules {
         "session.update",
         "input_audio_buffer.append",
         "conversation.item.truncate",
-        "conversation.item.create",
         "response.create",
-        "response.cancel",
     ])],
     needs: &[
         (typed(&["session.update"]), typed(&["session.created"])),
         (
             typed(&["input_audio_buffer.append"]),
             typed(&["session.updated"]),
-        ),
-        (
-            typed(&["conversation.item.truncate", "response.cancel"]),
-            typed(&["response.created"]),
         ),
         (
             typed(&["conversation.item.create"]),

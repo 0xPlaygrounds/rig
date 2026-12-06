@@ -72,18 +72,14 @@ async fn a_session_that_skips_a_cause_or_is_early_for_a_need_fails_the_replay() 
         },
     )
     .await;
-    // The result is followed by the request to go on, a cause too; the tape holds no
-    // cancel, and its truncate comes long after its reply began.
+    // Every cause and need the wrapper declares is pinned.
     let pins = [
         r#"pinned cause /type["session.update"]"#,
         r#"pinned cause /type["input_audio_buffer.append"]"#,
         r#"pinned cause /type["conversation.item.truncate"]"#,
-        r#"unpinned cause /type["conversation.item.create"]"#,
         r#"pinned cause /type["response.create"]"#,
-        r#"unpinned cause /type["response.cancel"]"#,
         r#"pinned need /type["session.update"]"#,
         r#"pinned need /type["input_audio_buffer.append"]"#,
-        r#"unpinned need /type["conversation.item.truncate", "response.cancel"]"#,
         r#"pinned need /type["conversation.item.create"]"#,
     ];
     assert_eq!(unpinned, pins);

@@ -406,8 +406,9 @@ const fn holds(pointer: &'static str) -> rig_cassette::http::link::Like {
 /// payload. The setup, a tool call and its answer, and server content with
 /// no audio are whole, unless one holds what `kept_whole` refuses, as a
 /// setup with a handle to resume a session does. Any other message refuses
-/// the recording. Every send causes what follows it, the microphone needs the
-/// setup to be complete, and a tool's answer needs its call.
+/// the recording. The setup and the microphone cause what follows them, the
+/// microphone needs the setup to be complete, and a tool's answer needs its
+/// call. A cause or a need is declared when a recording pins it.
 pub(super) const GEMINI_LIVE_SOCKET_RULES: rig_cassette::http::link::LinkRules = {
     use rig_cassette::http::link::{Dir, Kind, Layout, LinkRules, Message};
     LinkRules {
@@ -458,11 +459,7 @@ pub(super) const GEMINI_LIVE_SOCKET_RULES: rig_cassette::http::link::LinkRules =
                 _ => None,
             }
         },
-        causes: &[
-            holds("/setup"),
-            holds("/realtimeInput"),
-            holds("/toolResponse"),
-        ],
+        causes: &[holds("/setup"), holds("/realtimeInput")],
         needs: &[
             (holds("/realtimeInput"), holds("/setupComplete")),
             (holds("/toolResponse"), holds("/toolCall")),
