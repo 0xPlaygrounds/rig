@@ -48,7 +48,7 @@ pub(crate) struct Player {
     /// The `down` entries before it are readable.
     released: usize,
     /// The `down` entries before it were read.
-    taken: usize,
+    pub(crate) taken: usize,
 }
 
 impl Player {

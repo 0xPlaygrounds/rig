@@ -1117,6 +1117,7 @@ impl Stream for Taped {
                     Ok(text) if entry.binary => Frame::Binary(text.into()),
                     Ok(text) => Frame::Text(text),
                     Err(why) => {
+                        let why = format!("entry {}: {why}", player.taken.saturating_sub(1));
                         let failed = Error::permanent(std::io::Error::other(why));
                         return Poll::Ready(Some(Err(failed)));
                     }
