@@ -98,6 +98,19 @@ pub(crate) struct Replying(
 
 type Replied = crate::http_client::Result<http::Response<crate::http_client::LazyBody>>;
 
+thread_local! {
+    /// The last request a [`Replying`] was sent on this thread: its method
+    /// and URI, its content type, and its JSON body or its form's text parts.
+    pub(crate) static ASKED: std::cell::RefCell<(String, String, Value)> = Default::default();
+}
+
+fn asked<T>(request: &Request<T>, body: Value) {
+    let line = format!("{} {}", request.method(), request.uri());
+    let kind = request.headers().get(http::header::CONTENT_TYPE);
+    let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
+    ASKED.set((line, kind.to_owned(), body));
+}
+
 impl Replying {
     fn reply(self) -> std::future::Ready<Replied> {
         let body = bytes::Bytes::from_static(self.2.as_bytes());
@@ -110,14 +123,25 @@ impl Replying {
 }
 
 impl crate::http_client::HttpClientExt for Replying {
-    fn send(&self, _: Request<bytes::Bytes>) -> impl Future<Output = Replied> + Send + 'static {
+    fn send(&self, sent: Request<bytes::Bytes>) -> impl Future<Output = Replied> + Send + 'static {
+        asked(
+            &sent,
+            serde_json::from_slice(sent.body()).unwrap_or_default(),
+        );
         self.reply()
     }
 
     fn send_multipart(
         &self,
-        _: Request<crate::http_client::MultipartForm>,
+        sent: Request<crate::http_client::MultipartForm>,
     ) -> impl Future<Output = Replied> + Send + 'static {
+        let text = |part: &crate::http_client::multipart::Part| match part.content() {
+            crate::http_client::multipart::PartContent::Text(text) => text.clone().into(),
+            crate::http_client::multipart::PartContent::Binary(_) => Value::Null,
+        };
+        let parts = sent.body().parts().iter();
+        let parts = parts.map(|part| (part.name().to_owned(), text(part)));
+        asked(&sent, Value::Object(parts.collect()));
         self.reply()
     }
 

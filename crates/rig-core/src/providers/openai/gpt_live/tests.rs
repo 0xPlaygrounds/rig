@@ -457,6 +457,10 @@ fn the_offer_is_posted_as_the_sessions_transport_and_a_reply_without_an_answer_i
     let answered =
         r#"{"session": {"id": "live_1"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}"#;
     let answer = post(200, answered).expect("an answer");
+    let body = json!({"session": {}, "transport": {"type": "webrtc", "sdp": "v=0"}});
+    let line = "POST https://api.openai.com/v1/live/sessions".to_owned();
+    let asked = (line, "application/json".to_owned(), body);
+    assert_eq!(crate::live::tests::ASKED.take(), asked);
     assert_eq!(
         (answer.sdp.as_str(), answer.id.as_deref()),
         ("v=0 answer", Some("live_1"))

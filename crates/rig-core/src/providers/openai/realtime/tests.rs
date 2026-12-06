@@ -497,16 +497,15 @@ fn unsupported(told: &[LiveEvent]) -> usize {
 #[test]
 fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
     let (machine, session) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
-    let at = |pointer: &str| session.pointer(pointer).cloned().unwrap_or_default();
-    assert_eq!(at("/model"), json!("gpt-realtime-mini"));
-    assert_eq!(at("/instructions"), json!("Be brief."));
-    assert_eq!(at("/tools/0/name"), json!("get_weather"));
-    assert_eq!(at("/audio/output/voice"), json!("marin"));
-    assert_eq!(at("/audio/input/turn_detection/type"), json!("server_vad"));
-    assert!(
-        at("/audio/input/format").is_null() && at("/audio/output/format").is_null(),
-        "the track's codec is the offer's"
-    );
+    // The whole of it: the track's codec is the offer's, so no format is named.
+    let input = json!({"turn_detection": {"type": "server_vad"}, "transcription": {"model": "gpt-4o-mini-transcribe"}});
+    let tool = json!({"type": "function", "name": "get_weather", "description": "The weather.", "parameters": {"type": "object"}});
+    let offered = json!({
+        "type": "realtime", "model": "gpt-realtime-mini", "output_modalities": ["audio"],
+        "instructions": "Be brief.", "tools": [tool],
+        "audio": {"input": input, "output": {"voice": "marin", "speed": 1.1}},
+    });
+    assert_eq!(session, offered);
     // Until the provider describes the session a frame is nobody's and a request is refused.
     let mut bench = Bench::open(machine);
     bench.ask(frame());
@@ -561,10 +560,17 @@ fn the_offer_is_posted_to_the_calls_endpoint_and_a_refusal_is_the_providers_erro
         "wss://api.openai.com/v1/realtime?call_id=rtc_1"
     );
     let post = |http: Replying| {
-        let offer = config.realtime_offer(&json!({}), "v=0".into());
+        let offer = config.realtime_offer(&json!({"model": "m"}), "v=0".into());
         futures::executor::block_on(offer.expect("an offer").post(&http))
     };
     let answer = post(Replying(201, "/v1/realtime/calls/rtc_1", "v=0 answer")).expect("an answer");
+    // The offer and the session are the two parts of a form posted to the calls endpoint.
+    let form = json!({"sdp": "v=0", "session": r#"{"model":"m"}"#});
+    let line = "POST https://api.openai.com/v1/realtime/calls".to_owned();
+    assert_eq!(
+        crate::live::tests::ASKED.take(),
+        (line, String::new(), form)
+    );
     assert_eq!(
         (answer.sdp.as_str(), answer.id.as_deref()),
         ("v=0 answer", Some("rtc_1"))
