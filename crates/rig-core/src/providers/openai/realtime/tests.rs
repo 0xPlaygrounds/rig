@@ -467,3 +467,356 @@ fn what_the_provider_says_is_a_typed_error_and_a_frame_that_is_not_json_fails_th
         ));
     assert!(matches!(broken.turn(), Poll::Ready(Err(_))));
 }
+
+/// 20 ms of a call's track, decoded.
+fn frame() -> LiveRequest {
+    LiveRequest::Track(vec![1; 320].into())
+}
+
+fn buffer(kind: &str, id: &str) -> Value {
+    json!({"type": format!("output_audio_buffer.{kind}"), "response_id": id})
+}
+
+/// A call whose channel opened and whose session the provider described.
+fn call() -> Bench<Realtime<LiveChannel>> {
+    let (machine, _) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
+    let mut bench = Bench::open(machine);
+    bench.read([
+        json!({"type": "session.created", "session": {"id": "sess_1"}}),
+        json!({"type": "session.updated", "session": {"id": "sess_1", "model": "gpt-realtime-mini"}}),
+    ]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
+    bench
+}
+
+fn unsupported(told: &[LiveEvent]) -> usize {
+    let refused = |event: &&LiveEvent| matches!(event, LiveEvent::Error(LiveError::Unsupported(_)));
+    told.iter().filter(refused).count()
+}
+
+#[test]
+fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
+    let (machine, session) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
+    let at = |pointer: &str| session.pointer(pointer).cloned().unwrap_or_default();
+    assert_eq!(at("/model"), json!("gpt-realtime-mini"));
+    assert_eq!(at("/instructions"), json!("Be brief."));
+    assert_eq!(at("/tools/0/name"), json!("get_weather"));
+    assert_eq!(at("/audio/output/voice"), json!("marin"));
+    assert_eq!(at("/audio/input/turn_detection/type"), json!("server_vad"));
+    assert!(
+        at("/audio/input/format").is_null() && at("/audio/output/format").is_null(),
+        "the track's codec is the offer's"
+    );
+    // Until the provider describes the session a frame is nobody's and a request is refused.
+    let mut bench = Bench::open(machine);
+    bench.ask(frame());
+    bench.ask(LiveRequest::Text("hello".into()));
+    assert_eq!(bench.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    bench.read([
+        json!({"type": "session.created", "session": {}}),
+        json!({"type": "session.updated", "session": {"model": "gpt-realtime-mini"}}),
+    ]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
+    // The microphone is the track's, and a socket has no track.
+    bench.ask(LiveRequest::Audio(vec![2; 480].into()));
+    let mut socket = ready(false);
+    socket.ask(frame());
+    assert_eq!(
+        (unsupported(&bench.told()), unsupported(&socket.told())),
+        (1, 1)
+    );
+    assert_eq!(
+        bench.sent(),
+        [] as [Value; 0],
+        "the offer carried the setup"
+    );
+    assert_eq!(
+        (bench.session.machine().held(), socket.sent().len()),
+        (1, 1)
+    );
+}
+
+#[test]
+fn the_offer_is_posted_to_the_calls_endpoint_and_a_refusal_is_the_providers_error() {
+    use crate::live::tests::Replying;
+    let config = OpenAIConfig::new("key");
+    let offer = config.realtime_calls().expect("a request");
+    assert_eq!(
+        (offer.method().as_str(), offer.uri().to_string().as_str()),
+        ("POST", "https://api.openai.com/v1/realtime/calls")
+    );
+    let attached = config.realtime_sideband("rtc_1").expect("a request");
+    assert_eq!(
+        attached.uri().to_string(),
+        "wss://api.openai.com/v1/realtime?call_id=rtc_1"
+    );
+    let post = |http: Replying| {
+        futures::executor::block_on(config.realtime_call(&http, &json!({}), "v=0".into()))
+    };
+    let answer = post(Replying(201, "/v1/realtime/calls/rtc_1", "v=0 answer")).expect("an answer");
+    assert_eq!(
+        (answer.sdp.as_str(), answer.id.as_deref()),
+        ("v=0 answer", Some("rtc_1"))
+    );
+    let unnamed = post(Replying(201, "", "v=0 answer")).expect("an answer");
+    assert_eq!(unnamed.id, None);
+    let refused = post(Replying(401, "", "{\"error\":{\"message\":\"no\"}}"));
+    assert!(
+        matches!(&refused, Err(error) if error.provider_response_status() == Some(http::StatusCode::UNAUTHORIZED)),
+        "{refused:?}"
+    );
+}
+
+/// What a call's channel and its track give, in one order of the two.
+#[derive(Clone)]
+enum Came {
+    Event(Value),
+    Frame,
+}
+
+#[test]
+fn a_track_frame_is_of_the_reply_the_provider_plays_when_it_is_handed_over_in_every_order() {
+    let said = json!({"type": "response.output_audio_transcript.delta", "response_id": "a", "delta": "late"});
+    let events = [
+        created("a"),
+        buffer("started", "a"),
+        done("a", "completed"),
+        buffer("stopped", "a"),
+        created("b"),
+        // The first reply is over: what names it now changes nothing.
+        said,
+        buffer("started", "b"),
+        buffer("stopped", "a"),
+        done("b", "completed"),
+        buffer("stopped", "b"),
+    ];
+    for seed in 0..64 {
+        let lanes = vec![
+            events.iter().cloned().map(Came::Event).collect(),
+            vec![Came::Frame; 16],
+        ];
+        let mut bench = call();
+        // The reply the provider said it plays, and the frames placed in each reply.
+        let (mut playing, mut placed, mut held) = (None::<u64>, [0_u128; 3], 0);
+        let mut told = Vec::new();
+        for came in interleave(seed, lanes) {
+            let event = match came {
+                Came::Event(event) => event,
+                Came::Frame => {
+                    bench.ask(frame());
+                    let reply = playing.unwrap_or_default();
+                    let at = placed.get_mut(reply as usize).expect("a reply");
+                    let expected: &[_] = if playing.is_some() {
+                        &[(reply, *at * 20, 320)]
+                    } else {
+                        &[]
+                    };
+                    let from = told.len();
+                    told.extend(bench.told());
+                    let placed = audio(told.get(from..).unwrap_or_default());
+                    assert_eq!(placed, expected, "seed {seed}");
+                    (*at, held) = (*at + 1, held + u64::from(playing.is_none()));
+                    continue;
+                }
+            };
+            playing = match (text(&event, "/type"), text(&event, "/response_id")) {
+                ("output_audio_buffer.started", "a") => Some(1),
+                ("output_audio_buffer.started", _) => Some(2),
+                ("output_audio_buffer.stopped", "a") => playing.filter(|reply| *reply != 1),
+                ("output_audio_buffer.stopped", _) => None,
+                _ => playing,
+            };
+            bench.read([event]);
+        }
+        told.extend(bench.told());
+        let ended = |reply| LiveEvent::ReplyEnded {
+            reply,
+            status: ReplyStatus::Completed,
+        };
+        let ends = |event: &&LiveEvent| matches!(event, LiveEvent::ReplyEnded { .. });
+        assert_eq!(
+            told.iter().filter(ends).collect::<Vec<_>>(),
+            [&ended(1), &ended(2)]
+        );
+        assert_eq!(bench.session.machine().held(), held, "seed {seed}");
+    }
+}
+
+#[test]
+fn a_cut_on_a_call_clears_what_the_provider_plays_and_what_is_in_flight_is_held_back() {
+    let cut = |reply| LiveRequest::Cut {
+        reply,
+        played: Duration::from_millis(40),
+    };
+    let part = json!({"type": "response.content_part.added", "response_id": "a", "item_id": "item_a", "content_index": 0, "part": {"type": "audio"}});
+    let mut bench = call();
+    bench.read([created("a"), part, buffer("started", "a")]);
+    (0..4).for_each(|_| bench.ask(frame()));
+    bench.ask(cut(1));
+    // Frames the provider sent before it read the cut are still on their way.
+    (0..3).for_each(|_| bench.ask(frame()));
+    let truncated = json!({"type": "conversation.item.truncated", "item_id": "item_a", "content_index": 0, "audio_end_ms": 60});
+    bench.read([buffer("cleared", "a"), done("a", "cancelled"), truncated]);
+    bench.ask(frame());
+    let told = bench.told();
+    assert_eq!(
+        audio(&told).len(),
+        4,
+        "nothing of the reply is emitted after its cut"
+    );
+    assert!(told.contains(&LiveEvent::ReplyEnded {
+        reply: 1,
+        status: ReplyStatus::Cut
+    }));
+    // The provider knows what it played: it says where it cut, and the app's guess is not sent.
+    let played = Duration::from_millis(60);
+    assert!(
+        told.contains(&LiveEvent::Truncated { reply: 1, played }),
+        "{told:?}"
+    );
+    assert_eq!(
+        kinds(&bench.sent()),
+        ["response.cancel", "output_audio_buffer.clear"]
+    );
+    assert_eq!(bench.session.machine().held(), 4);
+
+    // A reply the provider finished generating and still plays takes no cancel, and one
+    // it cancels itself none either. One it no longer plays has nothing to clear.
+    bench.read([created("b"), buffer("started", "b"), done("b", "completed")]);
+    bench.ask(cut(2));
+    bench.read([buffer("cleared", "b"), created("c"), buffer("started", "c")]);
+    bench.read([json!({"type": "input_audio_buffer.speech_started"})]);
+    bench.ask(cut(3));
+    bench.read([
+        buffer("cleared", "c"),
+        done("c", "cancelled"),
+        created("d"),
+        done("d", "completed"),
+    ]);
+    bench.ask(cut(4));
+    let told = bench.told();
+    assert!(told.contains(&LiveEvent::ReplyEnded {
+        reply: 2,
+        status: ReplyStatus::Cut
+    }));
+    assert!(
+        told.contains(&LiveEvent::NotTruncated { reply: 4 }),
+        "{told:?}"
+    );
+    let sent = bench.sent();
+    assert_eq!(
+        kinds(sent.get(2..).unwrap_or_default()),
+        ["output_audio_buffer.clear"; 2]
+    );
+}
+
+#[test]
+fn on_a_call_a_reply_ends_when_the_provider_stopped_playing_it_and_its_tool_result_goes_then() {
+    let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
+    let result = || LiveRequest::ToolResult {
+        call: "c1".into(),
+        output: "sunny".into(),
+    };
+    let mut bench = call();
+    bench.read([
+        created("a"),
+        buffer("started", "a"),
+        called.clone(),
+        done("a", "completed"),
+    ]);
+    bench.ask(result());
+    bench.ask(frame());
+    let told = bench.told();
+    assert_eq!(audio(&told), [(1, 0, 320)], "the reply is still played");
+    assert!(
+        !told
+            .iter()
+            .any(|event| matches!(event, LiveEvent::ReplyEnded { .. }))
+    );
+    assert_eq!(bench.sent(), [] as [Value; 0]);
+    bench.read([buffer("stopped", "a")]);
+    assert_eq!(
+        kinds(&bench.sent()),
+        ["conversation.item.create", "response.create"]
+    );
+    // A reply the provider plays nothing of ends at its own end.
+    bench.read([created("b"), done("b", "completed")]);
+    let ended = |reply| LiveEvent::ReplyEnded {
+        reply,
+        status: ReplyStatus::Completed,
+    };
+    assert_eq!(
+        bench.told(),
+        [ended(1), LiveEvent::ReplyStarted { reply: 2 }, ended(2)]
+    );
+
+    // A result another connection gave settles the call here.
+    let given = json!({"type": "conversation.item.added", "item": {"type": "function_call_output", "call_id": "c1"}});
+    let mut bench = call();
+    bench.read([created("a"), called, done("a", "completed"), given]);
+    bench.ask(result());
+    assert!(
+        bench
+            .told()
+            .contains(&LiveEvent::Error(LiveError::UnknownCall("c1".into())))
+    );
+    assert_eq!(bench.sent(), [] as [Value; 0]);
+}
+
+#[test]
+fn a_sideband_sets_what_its_setup_holds_steers_the_call_and_refuses_what_is_the_calls() {
+    let bare = LiveSetup {
+        model: "gpt-realtime-mini".into(),
+        ..LiveSetup::default()
+    };
+    let bench = Bench::open(Realtime::sideband(bare));
+    assert_eq!(
+        bench.sent(),
+        [json!({"type": "session.update", "session": {"type": "realtime"}})]
+    );
+
+    let mut bench = Bench::open(Realtime::sideband(setup()));
+    let sent = bench.sent();
+    let update = sent.first().expect("the setup");
+    let at = |pointer: &str| update.pointer(pointer).cloned().unwrap_or_default();
+    assert_eq!(at("/session/instructions"), json!("Be brief."));
+    assert_eq!(at("/session/tools/0/name"), json!("get_weather"));
+    assert_eq!(at("/session/audio/output/voice"), json!("marin"));
+    assert!(
+        at("/session/audio/input").is_null() && at("/session/output_modalities").is_null(),
+        "what the setup leaves empty stays the call's: {update}"
+    );
+    bench.ask(LiveRequest::Text("early".into()));
+    assert_eq!(bench.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    bench.read([json!({"type": "session.updated", "session": {"id": "sess_1", "model": "gpt-realtime-mini"}})]);
+    assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
+
+    // It hears and plays nothing: the call's audio, turns and cuts are not its to send.
+    bench.read([created("a"), buffer("started", "a")]);
+    let cut = LiveRequest::Cut {
+        reply: 1,
+        played: Duration::ZERO,
+    };
+    let audio = LiveRequest::Audio(vec![2; 480].into());
+    [audio, LiveRequest::EndOfSpeech, cut, frame()]
+        .into_iter()
+        .for_each(|request| bench.ask(request));
+    assert_eq!(unsupported(&bench.told()), 4);
+    assert_eq!(bench.sent().len(), 1, "none of them was sent");
+
+    // It sees the call's tool call and answers it, and it says what the model is to do.
+    let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
+    bench.read([called, done("a", "completed")]);
+    bench.ask(LiveRequest::ToolResult {
+        call: "c1".into(),
+        output: "sunny".into(),
+    });
+    bench.ask(LiveRequest::Text("Say goodbye.".into()));
+    let sent = bench.sent();
+    let steered = ["conversation.item.create", "response.create"].repeat(2);
+    assert_eq!(kinds(sent.get(1..).unwrap_or_default()), steered);
+    assert_eq!(
+        sent.get(1).and_then(|item| item.pointer("/item/call_id")),
+        Some(&json!("c1"))
+    );
+}

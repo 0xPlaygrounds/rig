@@ -87,6 +87,49 @@ where
     }
 }
 
+/// An HTTP client that gives every request one reply: its status, its
+/// `location` and its body.
+#[derive(Clone, Copy)]
+pub(crate) struct Replying(
+    pub(crate) u16,
+    pub(crate) &'static str,
+    pub(crate) &'static str,
+);
+
+type Replied = crate::http_client::Result<http::Response<crate::http_client::LazyBody>>;
+
+impl Replying {
+    fn reply(self) -> std::future::Ready<Replied> {
+        let body = bytes::Bytes::from_static(self.2.as_bytes());
+        let reply = http::Response::builder()
+            .status(self.0)
+            .header(http::header::LOCATION, self.1);
+        let body: crate::http_client::LazyBody = Box::pin(std::future::ready(Ok(body)));
+        std::future::ready(reply.body(body).map_err(Into::into))
+    }
+}
+
+impl crate::http_client::HttpClientExt for Replying {
+    fn send(&self, _: Request<bytes::Bytes>) -> impl Future<Output = Replied> + Send + 'static {
+        self.reply()
+    }
+
+    fn send_multipart(
+        &self,
+        _: Request<crate::http_client::MultipartForm>,
+    ) -> impl Future<Output = Replied> + Send + 'static {
+        self.reply()
+    }
+
+    fn send_streaming(
+        &self,
+        _: Request<bytes::Bytes>,
+    ) -> impl Future<Output = crate::http_client::Result<crate::http_client::StreamingResponse>> + Send
+    {
+        std::future::ready(Err(crate::http_client::Error::StreamEnded))
+    }
+}
+
 /// The audio chunks among `events`: reply, position in milliseconds, bytes.
 pub(crate) fn audio(events: &[LiveEvent]) -> Vec<(u64, u128, usize)> {
     let chunks = events.iter().filter_map(|event| match event {
