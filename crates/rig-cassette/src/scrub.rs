@@ -510,6 +510,27 @@ impl<'de> serde::de::Visitor<'de> for UniqueJson<'_> {
 
 #[cfg(test)]
 thread_local!(pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[cfg(test)]
+thread_local!(static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// The bytes `Scrubber::finds` may read for each byte it is given.
+#[cfg(any(feature = "http", test))]
+const SEARCH: usize = 64;
+
+/// Every key, string and number in `value`, as text.
+#[cfg(any(feature = "http", test))]
+fn collect_texts(value: &Value, texts: &mut Vec<String>) {
+    match value {
+        Value::String(text) => texts.push(text.clone()),
+        Value::Number(number) => texts.push(number.to_string()),
+        Value::Object(map) => map.iter().for_each(|(key, field)| {
+            texts.push(key.clone());
+            collect_texts(field, texts);
+        }),
+        Value::Array(items) => items.iter().for_each(|item| collect_texts(item, texts)),
+        Value::Bool(_) | Value::Null => {}
+    }
+}
 
 pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
     use serde::de::DeserializeSeed;
@@ -1663,34 +1684,42 @@ impl Scrubber {
     }
 
     /// Whether a value this scrubber learned as a secret is anywhere in
-    /// `value`: in a key, a string or a number at any depth, as it is or
-    /// percent-decoded, or in the JSON either holds. A string is decoded
-    /// whole, a `+` kept or read as a space, up to four times over.
+    /// `value`: in a key, a string or a number at any depth, in any text one
+    /// percent-decodes to whole, a `+` kept or read as a space, however many
+    /// times over, or in the JSON any of those holds. Each distinct text is
+    /// read once, and at most `SEARCH` bytes are read for each byte given, so
+    /// a search costs O(bytes given × secrets). It answers found past that,
+    /// and for JSON that repeats a key.
     #[cfg(any(feature = "http", test))]
     pub(crate) fn finds(&self, value: &Value) -> bool {
-        let known = |text: &str| {
+        let mut texts = Vec::new();
+        collect_texts(value, &mut texts);
+        let mut left = SEARCH * texts.iter().map(|text| text.len() + 1).sum::<usize>();
+        let mut read = std::collections::HashSet::new();
+        while let Some(text) = texts.pop() {
+            if read.contains(&text) {
+                continue;
+            }
             let mut learned = self.learned.iter();
-            learned.any(|secret| secret_occurs(text.as_bytes(), &secret.value))
-        };
-        // An escaped `&` keeps the form decoder from splitting the string.
-        let form = |text: &str| decode_form_component(&text.replace('&', "%26"));
-        let has = |text: &str| {
-            let mut text = text.to_owned();
-            (0..4).any(|_| {
-                let json = |view: &str| decode_json(view).is_ok_and(|json| self.finds(&json));
-                let has = |view: &String| known(view) || json(view);
-                let found = has(&text) || has(&form(&text));
-                text = form(&text.replace('+', "%2B"));
-                found
-            })
-        };
-        match value {
-            Value::String(text) => has(text),
-            Value::Object(map) => map.iter().any(|(key, field)| has(key) || self.finds(field)),
-            Value::Array(items) => items.iter().any(|item| self.finds(item)),
-            Value::Number(number) => known(&number.to_string()),
-            Value::Bool(_) | Value::Null => false,
+            let known = |secret: &LearnedSecret| secret_occurs(text.as_bytes(), &secret.value);
+            if text.len() >= left || learned.any(known) {
+                return true;
+            }
+            left -= text.len() + 1;
+            #[cfg(test)]
+            READ.set(READ.get() + text.len() + 1);
+            // An escaped `&` keeps the form decoder from splitting the string.
+            let form = text.replace('&', "%26");
+            texts.push(decode_form_component(&form.replace('+', "%2B")));
+            texts.push(decode_form_component(&form));
+            match decode_json(&text) {
+                Ok(json) => collect_texts(&json, &mut texts),
+                Err(JsonFailure::DuplicateKey) => return true,
+                Err(JsonFailure::Invalid) => {}
+            }
+            read.insert(text);
         }
+        false
     }
 
     fn scrub_json_in(&mut self, key: Option<&str>, value: &mut Value, context: JsonContext) {

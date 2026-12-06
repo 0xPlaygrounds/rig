@@ -1888,7 +1888,8 @@ fn the_last_check_reads_a_whole_string_percent_decoded() {
     for learned in ["canary-7731=", "left+right-secret", "a b+c=d"] {
         scrubber.learn_header("authorization", &format!("Bearer {learned}"));
     }
-    let spelled = "canary%2D7731=|left+right%2Dsecret|left%252Bright%252dsecret|a+b%2Bc=d";
+    let spelled = "canary%2D7731=|left+right%2Dsecret|left%252Bright%252dsecret|a+b%2Bc=d\
+                   |left+right%2525252Dsecret";
     let missed = spelled.split('|');
     let missed = missed.filter(|key| !scrubber.finds(&json!({*key: 1})));
     assert_eq!(missed.collect::<Vec<_>>(), [""; 0]);
