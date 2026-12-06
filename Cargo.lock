@@ -10215,6 +10215,7 @@ name = "live_voice"
 version = "0.47.2"
 dependencies = [
  "anyhow",
+ "cpal",
  "futures",
  "rig",
  "serde_json",

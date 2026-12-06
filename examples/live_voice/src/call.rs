@@ -164,7 +164,7 @@ where
                 (next_frame, closing) = (None, true);
                 ask(&mut control, now, LiveRequest::Close)?;
             } else {
-                let frame = law.encode(&microphone.next());
+                let frame = law.encode(&microphone.next()?);
                 // The track's clock counts samples: one a tick.
                 if mic.command(now, Audio::new(codec, sent, frame))?.is_break() {
                     bail!("the track this side sends on is over");
@@ -206,10 +206,11 @@ where
                 LiveEvent::ReplyStarted { .. } => (spoke, quiet_since) = (false, None),
                 LiveEvent::Audio(chunk) => {
                     spoke = true;
-                    sink.play(&chunk.data);
+                    sink.play(&chunk.data)?;
                 }
                 LiveEvent::PersonStarted => {
-                    // The person speaks over a reply: what the edge holds of it is not played.
+                    // The person speaks over a reply: what the edge and the speaker hold of it is not played.
+                    sink.hush()?;
                     if speaker.command(now, Hush)?.is_break() {
                         bail!("the track this side reads is over");
                     }

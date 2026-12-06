@@ -1,17 +1,18 @@
 //! One spoken question to a live voice model and its spoken answer, from a
 //! file to a file, on any provider's machine.
 //!
-//! [`converse`] plays a clip into the session as a microphone would, a
-//! frame every 100 ms with silence after it, prints what the provider heard
-//! and said, answers a weather tool call, and writes the replies' audio. It
-//! ends the session three seconds after a spoken reply ended with no other
-//! begun.
+//! [`converse`] plays a clip into a session on a WebSocket as a microphone
+//! would, a frame every 100 ms with silence after it, prints what the
+//! provider heard and said, answers a weather tool call, and writes the
+//! replies' audio. It ends the session three seconds after a spoken reply
+//! ended with no other begun. [`call::call`] does the same over a peer
+//! connection. Built with the `devices` feature, either takes the name
+//! `device` for a file: the default microphone, or the default speaker.
 
 pub mod audio;
 pub mod call;
 pub mod wav;
 
-use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -94,19 +95,12 @@ where
             Mode = Ordered,
         >,
 {
-    let speech = wav::Wav::read(clip)?.at_rate(M::INPUT.rate);
-    let speech: Vec<u8> = speech.into_iter().flat_map(i16::to_le_bytes).collect();
-    let frame = (M::INPUT.rate as usize / 10) * 2;
-    let mut microphone: VecDeque<Vec<u8>> = speech.chunks(frame).map(<[u8]>::to_vec).collect();
-    println!(
-        "speaking {} ({:.1} s)",
-        clip.display(),
-        speech.len() as f64 / f64::from(M::INPUT.rate * 2)
-    );
+    let mut microphone = audio::Source::open(clip, M::INPUT.rate, M::INPUT.rate as usize / 10)?;
+    let mut speaker = audio::Sink::open(out, M::OUTPUT.rate)?;
 
     let clock = Instant::now();
     let mut session = Session::open(machine, &Sockets::new(TungsteniteClient::new()), dial);
-    let (mut next_frame, mut answer) = (None::<Duration>, Vec::new());
+    let mut next_frame = None::<Duration>;
     // Whether the reply in progress has sounded, and when a spoken reply last ended with none after it.
     let (mut spoke, mut quiet_since) = (false, None::<Duration>);
     let deadline = Duration::from_secs(90);
@@ -129,7 +123,8 @@ where
         match turned {
             Some(_) => {}
             None => {
-                let audio = microphone.pop_front().unwrap_or_else(|| vec![0; frame]);
+                let audio = microphone.next()?.into_iter().flat_map(i16::to_le_bytes);
+                let audio: Vec<u8> = audio.collect();
                 let now = clock.now();
                 // Nothing more was said for a while after a spoken reply: end the session.
                 if quiet_since.is_some_and(|since| now >= since + LINGER) {
@@ -149,11 +144,13 @@ where
                     next_frame = Some(now);
                 }
                 LiveEvent::Heard(text) => println!("heard: {text}"),
+                // The person speaks over a reply: what the speaker holds of it is not played.
+                LiveEvent::PersonStarted => speaker.hush()?,
                 LiveEvent::Said { reply, text } => println!("reply {reply}: {text}"),
                 LiveEvent::ReplyStarted { .. } => (spoke, quiet_since) = (false, None),
                 LiveEvent::Audio(chunk) => {
                     spoke = true;
-                    answer.extend_from_slice(&chunk.data);
+                    speaker.play(&chunk.data)?;
                 }
                 LiveEvent::ToolCall {
                     call,
@@ -180,12 +177,5 @@ where
             break;
         }
     }
-    wav::Wav::write(out, M::OUTPUT.rate, &answer)?;
-    let seconds = answer.len() as f64 / f64::from(M::OUTPUT.rate * 2);
-    println!(
-        "wrote {} ({} bytes, {seconds:.1} s)",
-        out.display(),
-        answer.len()
-    );
-    Ok(())
+    speaker.finish()
 }

@@ -7,7 +7,12 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# The default microphone and speaker in a file's place, through `cpal`.
+devices = ["dep:cpal"]
+
 [dependencies]
+cpal = { version = "0.17", optional = true }
 rig = { workspace = true, features = ["websocket", "webrtc", "reqwest", "rustls"] }
 anyhow = { workspace = true }
 futures = { workspace = true }
