@@ -242,7 +242,7 @@ then:
 An entry has `dir` (`up` from this side, `down` from the peer), `us` (whole
 microseconds since the session's one `Links::drive` began, never decreasing) and exactly one of
 `open`, `text`, `close` and `end`. Entry 0 is the connection's `open`. A tape holds
-at most one `up` close and exactly one `down` close, after which the peer
+at most one `up` close and exactly one `down` close, after which that side
 sent nothing, or in its place one `end` as the last entry: the stream ended
 with no close frame after this side's close. Replay refuses the dial of a
 tape that ends with `end` unless the wire's `classify` keeps `Message::End`. A `text` may also hold
