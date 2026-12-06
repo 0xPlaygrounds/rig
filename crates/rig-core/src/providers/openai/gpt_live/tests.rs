@@ -516,11 +516,14 @@ fn the_offer_is_posted_as_the_sessions_transport_and_a_reply_without_an_answer_i
         (answer.sdp.as_str(), answer.id.as_deref()),
         ("v=0 answer", Some("live_1"))
     );
-    let empty = post(200, r#"{"session": {"id": "live_1"}}"#);
-    assert!(
-        matches!(empty, Err(ProviderError::Response(_))),
-        "{empty:?}"
-    );
+    let blank = r#"{"session": {"id": "live_1"}, "transport": {"sdp": " \r\n"}}"#;
+    for empty in [r#"{"session": {"id": "live_1"}}"#, blank] {
+        let empty = post(200, empty);
+        assert!(
+            matches!(empty, Err(ProviderError::Response(_))),
+            "{empty:?}"
+        );
+    }
     let refused = post(400, r#"{"error": {"message": "no"}}"#);
     let status = refused
         .as_ref()

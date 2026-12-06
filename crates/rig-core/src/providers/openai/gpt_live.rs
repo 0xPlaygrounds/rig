@@ -92,10 +92,6 @@ impl OpenAIConfig {
         Ok(Offer::json(request, |_, body| {
             let reply: Value = serde_json::from_slice(body)?;
             let sdp = text(&reply, "/transport/sdp").to_owned();
-            if sdp.is_empty() {
-                let why = "a live session's reply holds no answer";
-                return Err(ProviderError::Response(why.into()));
-            }
             let id = Some(text(&reply, "/session/id").to_owned()).filter(|id| !id.is_empty());
             Ok(Answer { sdp, id })
         }))
@@ -268,11 +264,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
 impl<W: LiveWire> GptLive<W> {
     /// The reply the provider speaks in now. With `next`, a reply that was
     /// cut is not it: that one ends here.
-    fn speaking(
-        &mut self,
-        next: bool,
-        out: &mut Tx<W, LiveEvent>,
-    ) -> Result<u64, crate::ProviderError> {
+    fn speaking(&mut self, next: bool, out: &mut Tx<W, LiveEvent>) -> Result<u64, ProviderError> {
         let cut = |reply: &u64| next && self.replies.is_cut(*reply);
         if let Some(cut) = self.replies.open().filter(cut) {
             self.end(cut, out)?;
@@ -285,7 +277,7 @@ impl<W: LiveWire> GptLive<W> {
         Ok(reply)
     }
 
-    fn end(&mut self, reply: u64, out: &mut Tx<W, LiveEvent>) -> Result<(), crate::ProviderError> {
+    fn end(&mut self, reply: u64, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         (self.quiet, self.sounded, self.heard) = (0, false, false);
         // A delegation outlives the sound of its reply: its answer is said later.
         if let Some(ended) = self.replies.end(reply, ReplyStatus::Completed, false) {
@@ -300,7 +292,7 @@ impl<W: LiveWire> GptLive<W> {
         &mut self,
         data: bytes::Bytes,
         out: &mut Tx<W, LiveEvent>,
-    ) -> Result<(), crate::ProviderError> {
+    ) -> Result<(), ProviderError> {
         // In its events the provider's silence is zeros.
         let hush = if W::AUDIO == AudioRoute::Track {
             HUSH

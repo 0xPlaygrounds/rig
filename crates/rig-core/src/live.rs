@@ -189,7 +189,12 @@ impl Offer {
             let body = String::from_utf8_lossy(&body).into_owned();
             return Err(ProviderError::from_http_response(reply.status, body));
         }
-        (self.read)(&reply.headers, &body)
+        let answer = (self.read)(&reply.headers, &body)?;
+        let blank = "an offer's reply holds no answer";
+        if answer.sdp.trim().is_empty() {
+            return Err(ProviderError::Response(blank.into()));
+        }
+        Ok(answer)
     }
 }
 

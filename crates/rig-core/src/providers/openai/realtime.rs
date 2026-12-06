@@ -115,10 +115,6 @@ impl OpenAIConfig {
                 let path = location.and_then(|value| value.to_str().ok()?.split(['?', '#']).next());
                 let id = path.and_then(|path| path.rsplit('/').next());
                 let id = id.filter(|id| !id.is_empty()).map(str::to_owned);
-                if sdp.trim().is_empty() {
-                    let why = "a call's reply holds no answer";
-                    return Err(ProviderError::Response(why.into()));
-                }
                 Ok(Answer { sdp, id })
             },
         ))
