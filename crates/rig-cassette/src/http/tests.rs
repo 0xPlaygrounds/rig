@@ -1136,6 +1136,51 @@ fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them(
 }
 
 #[test]
+fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_characters() {
+    /// The escape of the capital of `c` in capital hex, its backslash as `slash`.
+    fn escape(c: char, slash: &str) -> Option<String> {
+        Some(format!("{slash}u{:04X}", u32::from(c.to_ascii_uppercase())))
+    }
+    /// A separator's percent form in capital hex, its `%` spelled as `percent`.
+    fn coded(c: char, percent: &str) -> Option<String> {
+        let coded = format!("{percent}{:02X}", u32::from(c));
+        matches!(c, '=' | ':' | ' ').then_some(coded)
+    }
+    let spellings: &[(&str, fn(char) -> Option<String>)] = &[
+        ("an escape", |c| Some(format!("\\u{:04x}", u32::from(c)))),
+        ("the capital's", |c| escape(c, "\\")),
+        ("a percent", |c| coded(c, "%")),
+        ("one in small hex", |c| Some(coded(c, "%")?.to_lowercase())),
+        ("a form's plus", |c| (c == ' ').then(|| "+".to_owned())),
+        ("an escape that yields the percent", |c| coded(c, "\\u0025")),
+        ("an escape of an escape", |c| escape(c, "\\\\")),
+        ("an escaped backslash's", |c| escape(c, "\\u005C")),
+        ("a percent of a percent", |c| coded(c, "%25")),
+        ("all of them", |c| coded(c, "%25\\\\u0032\\u0035")),
+        ("an escape of each character of a percent", |c| {
+            coded(c, "%")?.chars().map(|c| escape(c, "\\")).collect()
+        }),
+    ];
+    let failures = |text: &str| artifact_safety_failures(Path::new("f.yaml"), text);
+    for pattern in SESSION_DESCRIPTION_PATTERNS {
+        for (name, spelling) in spellings {
+            let all = (pattern.chars()).map(|c| spelling(c).unwrap_or(c.into()));
+            let one = pattern.char_indices().filter_map(|(at, c)| {
+                let (before, after) = (pattern.get(..at)?, pattern.get(at + 1..)?);
+                Some(format!("x {before}{}{after} y", spelling(c)?))
+            });
+            for text in one.chain([all.collect()]) {
+                assert_eq!(failures(&text).len(), 1, "{name} in {pattern:?}: {text}");
+            }
+        }
+    }
+    // Text encoded deeper than the view reads is refused for that, and plain text is not.
+    let deep = format!("c%{}3dx", "25".repeat(40));
+    assert!(failures(&deep).iter().any(|why| why.contains("too deep")));
+    assert!(failures("x 100%25 a\\\\\\\\n b+c %3D\\u0041 y").is_empty());
+}
+
+#[test]
 fn scrubber_removes_sensitive_query_params_embedded_in_body_text() {
     let cassette = r#"when:
   path: /v1beta/models

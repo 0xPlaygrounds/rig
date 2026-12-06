@@ -2798,18 +2798,13 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     let mut failures = Vec::new();
 
     let lower = contents.to_ascii_lowercase();
-    // A string may hold a description behind JSON escapes, one string inside another.
-    let (mut decoded, mut escaped) = (lower.clone(), lower.contains('\\'));
-    while escaped {
-        let plainer = crate::scrub::unescaped(&decoded);
-        (escaped, decoded) = (plainer != decoded, plainer);
-    }
-    // A header, a query or a form may hold its `=`, `:` and space encoded.
-    let decoded = decoded.replace("%3d", "=").replace("%3a", ":");
-    let decoded = decoded.replace("%20", " ").replace('+', " ");
     let found = (FORBIDDEN_CASSETTE_PATTERNS.iter()).filter(|pattern| lower.contains(**pattern));
-    let described =
-        (SESSION_DESCRIPTION_PATTERNS.iter()).filter(|pattern| decoded.contains(**pattern));
+    let view = plain_view(lower.clone());
+    if view.is_none() {
+        failures.push(format!("{} is encoded too deep", cassette_path.display()));
+    }
+    let described = (SESSION_DESCRIPTION_PATTERNS.iter())
+        .filter(|pattern| view.as_deref().is_some_and(|view| view.contains(**pattern)));
     for pattern in found.chain(described) {
         failures.push(format!("{} contains {pattern:?}", cassette_path.display()));
     }
@@ -2834,6 +2829,23 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     }
 
     failures
+}
+
+/// `text` as the session-description patterns read it: JSON escapes undone, the
+/// percent forms of `=`, `:`, a space and `%` and a form's `+` decoded, ASCII case
+/// folded, each repeated until a round changes nothing. `None` past 16 such rounds.
+fn plain_view(mut view: String) -> Option<String> {
+    for _ in 0..16 {
+        let next = crate::scrub::unescaped(&view).to_ascii_lowercase();
+        let next = next.replace("%3d", "=").replace("%3a", ":");
+        let next = next.replace("%20", " ").replace('+', " ");
+        let next = next.replace("%25", "%");
+        if next == view {
+            return Some(view);
+        }
+        view = next;
+    }
+    None
 }
 
 /// Scrub live diagnostics with the same credential rules as provider
