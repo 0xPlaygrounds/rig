@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::{Dir, Entry, LinkRules, Message};
+use super::{Dir, Entry, LinkRules, Message, held};
 use crate::http::{CassetteError, LinkEntry};
-use crate::scrub::{Scrubber, canonical_json};
+use crate::scrub::{Scrubber, canonical_json, decode_json};
 
 /// What the session handed to the taped socket.
 pub(crate) enum Sent {
@@ -157,7 +157,7 @@ impl Player {
             }
             // Held as the recording was when written, then compared. Text the
             // gate refuses is held by no tape, and differs from any entry.
-            Sent::Text(text) => match super::held(&mut self.scrubber, &text) {
+            Sent::Text(text) => match held(&mut self.scrubber, &text, decode_json(&text).ok()) {
                 Err(_) => Some(String::new()),
                 Ok(sent) => {
                     let recorded = recorded.text.as_deref().unwrap_or_default();

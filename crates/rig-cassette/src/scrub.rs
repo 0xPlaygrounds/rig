@@ -508,8 +508,13 @@ impl<'de> serde::de::Visitor<'de> for UniqueJson<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local!(pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
     use serde::de::DeserializeSeed;
+    #[cfg(test)]
+    DECODES.set(DECODES.get() + 1);
     let mut duplicate = false;
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let checked = UniqueJson(&mut duplicate).deserialize(&mut deserializer);

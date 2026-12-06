@@ -207,24 +207,25 @@ impl Link {
     pub(crate) fn scrub(&mut self, scrubber: &mut Scrubber) {
         for entry in &mut self.tape {
             if let Some(text) = &mut entry.text {
-                *text = scrubbed(scrubber, text);
+                *text = scrubbed(scrubber, text, decode_json(text).ok());
             }
             if let Some(reason) = entry.close.as_mut().and_then(|close| close.reason.as_mut()) {
-                *reason = scrubbed(scrubber, reason);
+                *reason = scrubbed(scrubber, reason, decode_json(reason).ok());
             }
         }
     }
 }
 
-/// `text` scrubbed: the scrubber learns every credential in the whole of it
-/// before it redacts any part, field by field when it is JSON.
-fn scrubbed(scrubber: &mut Scrubber, text: &str) -> String {
-    match decode_json(text) {
-        Ok(mut value) => {
+/// `text` scrubbed, `json` being what it decodes to, if anything: the
+/// scrubber learns every credential in the whole of it before it redacts
+/// any part, field by field when it is JSON.
+fn scrubbed(scrubber: &mut Scrubber, text: &str, json: Option<Value>) -> String {
+    match json {
+        Some(mut value) => {
             scrubber.scrub_json_value(None, &mut value);
             value.to_string()
         }
-        Err(_) => {
+        None => {
             scrubber.learn_body(text);
             scrubber.scrub_text(text)
         }
@@ -234,8 +235,12 @@ fn scrubbed(scrubber: &mut Scrubber, text: &str) -> String {
 /// The gate: the only way text of a message or of a close reason is held, on
 /// a tape or to be compared with one. It is [`scrubbed`], and text the
 /// committed-fixture check refuses even then is not held at all.
-fn held(scrubber: &mut Scrubber, text: &str) -> std::result::Result<String, &'static str> {
-    let held = scrubbed(scrubber, text);
+fn held(
+    scrubber: &mut Scrubber,
+    text: &str,
+    json: Option<Value>,
+) -> std::result::Result<String, &'static str> {
+    let held = scrubbed(scrubber, text, json);
     let unsafe_ = super::artifact_safety_failures(std::path::Path::new(""), &held);
     unsafe_.is_empty().then_some(held).ok_or("unsafe")
 }
@@ -249,7 +254,7 @@ fn held_close(
     close: Option<(u16, &str)>,
 ) -> std::result::Result<Closed, &'static str> {
     let reason = close
-        .map(|(_, reason)| held(scrubber, reason))
+        .map(|(_, reason)| held(scrubber, reason, decode_json(reason).ok()))
         .transpose()?;
     let reason = reason.map(|reason| match layout {
         Layout::Whole => reason,
@@ -387,7 +392,8 @@ fn capture(
         (Layout::Fields(kept), Some(json)) => fields(json, &mut String::new(), kept)?,
         (Layout::Fields(_), None) => return Err("layout"),
     }
-    Ok(Some(entry(Some(held(&mut lock(scrubber), text)?), None)))
+    let held = held(&mut lock(scrubber), text, json)?;
+    Ok(Some(entry(Some(held), None)))
 }
 
 /// Refuse what `kept` does not list at `at`: a field with its type, or a list or object over none.

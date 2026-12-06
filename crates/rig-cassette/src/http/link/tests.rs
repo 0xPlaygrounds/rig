@@ -1682,6 +1682,19 @@ async fn a_credential_learned_after_the_dial_may_not_be_its_querys_name() {
     );
 }
 
+/// The rules and the gate are given the one value a message was decoded to.
+#[test]
+fn a_captured_message_is_decoded_once() {
+    let whole = LinkRules {
+        classify: |_, _| Some(Layout::Whole),
+        ..RULES
+    };
+    let before = crate::scrub::DECODES.get();
+    let held = capture(&whole, &Mutex::default(), Down, &text(r#"{"n":1}"#));
+    assert!(matches!(held, Ok(Some(_))), "{held:?}");
+    assert_eq!(crate::scrub::DECODES.get() - before, 1);
+}
+
 /// The handshake's header names are refused in a fixture that holds a link,
 /// and are text like any other in one that holds none.
 #[test]
