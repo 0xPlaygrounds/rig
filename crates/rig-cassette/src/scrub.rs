@@ -1664,24 +1664,31 @@ impl Scrubber {
 
     /// Whether a value this scrubber learned as a secret is anywhere in
     /// `value`: in a key, a string or a number at any depth, as it is or
-    /// percent-decoded, or in the JSON a string holds.
+    /// percent-decoded, or in the JSON either holds. A string is decoded
+    /// whole, a `+` kept or read as a space, up to four times over.
     #[cfg(any(feature = "http", test))]
     pub(crate) fn finds(&self, value: &Value) -> bool {
         let known = |text: &str| {
             let mut learned = self.learned.iter();
             learned.any(|secret| secret_occurs(text.as_bytes(), &secret.value))
         };
+        // An escaped `&` keeps the form decoder from splitting the string.
+        let form = |text: &str| decode_form_component(&text.replace('&', "%26"));
         let has = |text: &str| {
-            let mut decoded = url::form_urlencoded::parse(text.as_bytes());
-            known(text) || decoded.any(|(name, value)| known(&name) || known(&value))
+            let mut text = text.to_owned();
+            (0..4).any(|_| {
+                let json = |view: &str| decode_json(view).is_ok_and(|json| self.finds(&json));
+                let has = |view: &String| known(view) || json(view);
+                let found = has(&text) || has(&form(&text));
+                text = form(&text.replace('+', "%2B"));
+                found
+            })
         };
         match value {
-            Value::String(text) => {
-                has(text) || decode_json(text).is_ok_and(|json| self.finds(&json))
-            }
+            Value::String(text) => has(text),
             Value::Object(map) => map.iter().any(|(key, field)| has(key) || self.finds(field)),
             Value::Array(items) => items.iter().any(|item| self.finds(item)),
-            Value::Number(number) => has(&number.to_string()),
+            Value::Number(number) => known(&number.to_string()),
             Value::Bool(_) | Value::Null => false,
         }
     }

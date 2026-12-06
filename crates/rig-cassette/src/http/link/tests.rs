@@ -1876,6 +1876,21 @@ fn the_last_check_finds_a_secret_escaped_or_percent_encoded() {
     assert!(!scrubber.finds(&json!({"text": "back slash", "n": 7731})));
 }
 
+/// The last check reads a whole string percent-decoded, a `+` kept or read as a
+/// space, with no split at `=` or `&`, and again while a decoding changes it.
+#[test]
+fn the_last_check_reads_a_whole_string_percent_decoded() {
+    let mut scrubber = Scrubber::default();
+    for learned in ["canary-7731=", "left+right-secret", "a b+c=d"] {
+        scrubber.learn_header("authorization", &format!("Bearer {learned}"));
+    }
+    let spelled = "canary%2D7731=|left+right%2Dsecret|left%252Bright%252dsecret|a+b%2Bc=d";
+    let missed = spelled.split('|');
+    let missed = missed.filter(|key| !scrubber.finds(&json!({*key: 1})));
+    assert_eq!(missed.collect::<Vec<_>>(), [""; 0]);
+    assert!(!scrubber.finds(&json!(["left right-secret", "canary+7731=", "a%2Bb+c=d"])));
+}
+
 /// The sentence said in place of a withheld refusal passes the last check
 /// itself: one that spells a learned secret is said as a mark too short to.
 #[tokio::test]

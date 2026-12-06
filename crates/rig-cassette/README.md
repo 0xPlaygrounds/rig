@@ -285,11 +285,15 @@ by its kind and without its text.
 When a session that dialled a link finishes, every value its scrubber learned
 as a secret is searched for in the fixture it would write: in every key, name,
 string and number, as written, percent-decoded, and inside the JSON a string
-holds. One that survives refuses the recording, and only the marks are kept.
-The marks and each refusal's text pass the same search. The search finds a
-value by the scrubber's own matching rules, which match a secret shorter than
-eight characters at word boundaries only and read `+` in a percent-encoded
-string as a space.
+holds. A string is decoded whole, with `+` kept and with `+` read as a space,
+up to four times over. One that survives refuses the recording, and only the
+marks are kept. The marks and each refusal's text pass the same search, and so
+does the sentence said for a withheld refusal, which becomes `??` when it
+spells one. The search finds a value by the scrubber's own matching rules,
+which match a secret shorter than eight characters at word boundaries only.
+It does not find a value spelled another way: in base64 outside a fixture
+body, in hex, in another case, cut short, or escaped as JSON escapes it inside
+text that is not JSON as a whole.
 
 Text of a message or of a close reason is held only after the scrubber read
 the whole of it, so a credential one field names is removed from every
