@@ -92,7 +92,7 @@ fn the_welcome_is_the_mark_beside_the_version_model_and_directory() {
         return;
     };
     let theme = rig_tui::Theme::on((0x1c, 0x1c, 0x1c), true);
-    let lines = tui::lines(&rig_tui::AsideRender { id, aside, theme });
+    let lines = tui::lines(&rig_tui::AsideRender { id, aside, theme }, true);
     let rows: Vec<String> = lines.iter().map(ToString::to_string).collect();
     let row = |at: usize| rows.get(at).map(String::as_str).unwrap_or_default();
     assert!(
@@ -189,7 +189,7 @@ fn the_mark_pulses_while_the_agent_works_and_rests_when_idle() {
 #[cfg(feature = "tui")]
 #[test]
 fn the_whole_mark_pulses_when_the_line_beside_it_wraps() {
-    // Too narrow for "no model: /model picks one" beside the mark.
+    // Too narrow for the line that says there is no model, beside the mark.
     pulses_while_working(40);
 }
 

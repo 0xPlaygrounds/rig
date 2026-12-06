@@ -5,13 +5,7 @@ A plugin is a Bevy plugin: a type implementing `Plugin + Default` in a crate
 that depends on `rig-harness`. The agent itself is made of plugins of the same
 kind. Its tools, commands, subagents, compaction, sessions and terminal view
 are plugins built on the same public API, and `[plugins]` in
-`RIG_HOME/settings.toml` turns each on or off. A plugin that needs another
-loads it in its `build` with `rig_harness::load::<P>`, which adds it unless
-the app has it and records which plugin added it; a plugin added any other
-way runs, but `/plugins` cannot see it. A plugin useless without
-another checks `app.is_plugin_added::<Other>()` in its `finish`, once every
-plugin is built, and adds nothing there without it; its settings are still
-read in `build`, the only place a plugin may read them.
+`RIG_HOME/settings.toml` turns each on or off.
 
 The kernel, `rig-ecs`, runs agents and their work; this crate, the harness,
 adds sessions, settings, commands and fronts (how a user drives the agent).
@@ -20,6 +14,17 @@ components and stages, and the harness's services. The default plugins live
 in `rig-basics`, the terminal view in `rig-tui`, and `rig_core`,
 `rig_memory` and `rig_tools` are re-exported from this crate. Every item
 named here has its own docs, which hold the details this guide leaves out.
+
+| To add | Read |
+|---|---|
+| A slash command | [A slash command](#a-slash-command) |
+| A tool the model can call | [A tool](#a-tool) |
+| A rule about what the agent may do, or a change to a request or a result | [Effects and stages](#effects-and-stages) |
+| A question for the user | [Asking the user](#asking-the-user) |
+| A setting, or state kept with the session | [Settings and saved state](#settings-and-saved-state) |
+| A status line item, a panel, a key or a look for a tool's calls | [The terminal view](#the-terminal-view) |
+| A replacement for something rig does | [Turning off or replacing what another plugin added](#turning-off-or-replacing-what-another-plugin-added) |
+| A `rig <name>` command or another way to drive the agent | [Fronts and commands of your own](#fronts-and-commands-of-your-own) |
 
 # Making one
 
@@ -36,24 +41,8 @@ already depends on `rig-harness`, Bevy's ECS and the serde and schemars crates
 a tool needs, at the versions the agent builds with, and its comments say how
 to add `rig-basics` or `rig-tui` when you use their types. `/reload` in a
 running agent rebuilds it with the plugins that are on and restarts in the
-same session; a failed build keeps the running agent.
-
-# Where a plugin sits
-
-Plugins form a tree of crates, areas and plugins. A plugin's area is the first
-module under its crate in its type path:
-`rig_basics::sessions::forks::ForksPlugin` is in `rig-basics/sessions`, and
-`rig_basics::BasicCommandsPlugin`, directly under the crate root, is in none.
-Nothing declares an area, so plugins that belong together go in one module.
-
-`[plugins] off = ["rig-basics/sessions"]` turns a crate or an area off: the
-agent loads none of its plugins, whatever their own choice in `enable` and
-`disable`. A plugin that another one adds in its own `build` still runs. Each
-keeps that choice, so turning the branch back on brings it back, and a plugin
-added to an off branch later stays off. A name in `off` that is no crate or
-area refuses the start, as an unknown plugin does. `/plugins` shows the same
-tree, folded. Enter on a branch puts it into `off` or takes it out; on a
-branch whose plugins are all off by their own choice, it turns each one on.
+same session; a failed build keeps the running agent. The agent guide's
+[plugins page] covers `settings.toml`, `rig plugin` and `/plugins` in full.
 
 # Where the examples are
 
@@ -62,8 +51,54 @@ branch whose plugins are all off by their own choice, it turns each one on.
   lints and tests every one, so they stay current.
 - [`rig-basics`] holds the default plugins: the coding tools, approval,
   compaction, subagents, sessions, models, `--print`.
-- The optional `rig-inspect` plugin adds an `inspect` tool that lists the
+- The optional [`rig-inspect`] plugin adds an `inspect` tool that lists the
   reflected types of the running agent and what each plugin added.
+
+# A slash command
+
+A command is a one-shot system, `app.add_command(name, help, system)`, taking
+`In<CommandArgs>` (the agent it was typed for and the text after its name) or
+`In<NoArgs>` when it takes no text.
+
+```rust,no_run
+use rig_harness::prelude::*;
+
+fn build(app: &mut App) {
+    app.add_command("remind", "Remind the agent of something after its turn", remind);
+}
+
+/// `/remind <text>`: a message the agent reads once its turn would end.
+fn remind(In(args): In<CommandArgs>, mut commands: Commands, mut notices: MessageWriter<Notice>) {
+    if args.args.is_empty() {
+        notices.write(Notice::error(args.agent, "/remind needs a text"));
+        return;
+    }
+    let reminder = Deliver::new(args.agent, format!("Reminder: {}", args.args), DeliveryMode::Queue);
+    commands.trigger(reminder.with_author(Author::plugin("remind")));
+}
+```
+
+Examples: the scaffold `rig plugin new` writes, [session_goal].
+
+# A tool
+
+A tool is any `rig_core::tool::Tool`. Register it in `build`:
+
+- `app.add_tool(tool)` for a tool that runs on its own;
+- `app.add_tool_per_call(tool, options)` for one built for each call's place,
+  its workspace and working directory ([`PerCallTool`]), as a tool that reads
+  the project's files is;
+- `app.add_open_tool(name, description, options, observer)` for a tool the
+  plugin answers itself, later, from an observer of `ToolCalled`.
+
+Its description tells the model what it does and when to pick it. Its
+footprint says what each call reads and writes, so calls on different things
+run side by side; a tool whose annotations say it only reads needs nothing
+more. Blocking work goes in [`blocking`].
+
+Examples: [word_count] (a small per-call tool, with a test that runs a scripted
+model's call), [git_history_tools] and [sql_query_tool] (larger per-call tools),
+[ask_user] (an open tool), [web_fetch] (a tool with a gate of its own).
 
 # Effects and stages
 
@@ -126,26 +161,6 @@ Examples: [src_only_writes] (the plugin above, with its test),
 [confirm_destructive] (a gate that asks first), [loop_breaker] (a gate that
 counts), [output_truncate] (a reviewer), [few_shot_examples] (a `Prepare` edit).
 
-# A tool
-
-A tool is any `rig_core::tool::Tool`. Register it in `build`:
-
-- `app.add_tool(tool)` for a tool that runs on its own;
-- `app.add_tool_per_call(tool, options)` for one built for each call's place,
-  its workspace and working directory ([`PerCallTool`]), as a tool that reads
-  the project's files is;
-- `app.add_open_tool(name, description, options, observer)` for a tool the
-  plugin answers itself, later, from an observer of `ToolCalled`.
-
-Its description tells the model what it does and when to pick it. Its
-footprint says what each call reads and writes, so calls on different things
-run side by side; a tool whose annotations say it only reads needs nothing
-more. Blocking work goes in [`blocking`].
-
-Examples: [word_count] (a small per-call tool, with a test that runs a scripted
-model's call), [git_history_tools] and [sql_query_tool] (larger per-call tools),
-[ask_user] (an open tool), [web_fetch] (a tool with a gate of its own).
-
 # Asking the user
 
 A question is an `Ask` effect: a title, a body, choices and whether text
@@ -158,32 +173,6 @@ unticked branch switches its items off, and none of their commands runs; an
 item picked by itself runs its command.
 
 Examples: [ask_user], [confirm_destructive], [approval_batching].
-
-# A slash command
-
-A command is a one-shot system, `app.add_command(name, help, system)`, taking
-`In<CommandArgs>` (the agent it was typed for and the text after its name) or
-`In<NoArgs>` when it takes no text.
-
-```rust,no_run
-use rig_harness::prelude::*;
-
-fn build(app: &mut App) {
-    app.add_command("remind", "Remind the agent of something after its turn", remind);
-}
-
-/// `/remind <text>`: a message the agent reads once its turn would end.
-fn remind(In(args): In<CommandArgs>, mut commands: Commands, mut notices: MessageWriter<Notice>) {
-    if args.args.is_empty() {
-        notices.write(Notice::error(args.agent, "/remind needs a text"));
-        return;
-    }
-    let reminder = Deliver::new(args.agent, format!("Reminder: {}", args.args), DeliveryMode::Queue);
-    commands.trigger(reminder.with_author(Author::plugin("remind")));
-}
-```
-
-Examples: the scaffold `rig plugin new` writes, [session_goal].
 
 # Messages, model requests and turns
 
@@ -233,19 +222,22 @@ documentation says what the view does with it. A plugin that takes a drag
 itself removes those events in an `InputSystems::Filter` system.
 
 The line under the input is a plugin of its own,
-`rig_tui::status::StatusLinePlugin`. Its `[status] hide` setting hides items
-by name when the line is drawn; the items stay in `StatusItems` for other
-readers. A plugin declares each part it draws, with a short label, in its
-`build`, so `/plugins` can show and hide it before it is first drawn:
-`app.add_status_part(&PINNED, "Pinned notes")` (`rig_tui::AppStatusPartsExt`),
-`PINNED` being the part's `StatusItem`. A part drawn without one shows in
-`/plugins` by its name once it is drawn. The key list over an empty input is
-a plugin of its own too, `rig_tui::hints::KeyHintsPlugin`, and so is the
-sticky prompt bar that pins the most recent off-screen user message over the
-top row of a transcript pane, `rig_tui::sticky::StickyPromptPlugin`. Code
-that adds `rig_tui::TuiPlugin` itself gets the view without them;
-`rig_tui::TuiPlugins` adds the view with its optional parts, each unless the
-app already has it.
+`rig_tui::status::StatusLinePlugin`:
+
+- Its `[status] hide` setting hides items by name when the line is drawn; the
+  items stay in `StatusItems` for other readers.
+- A plugin declares each part it draws, with a short label, in its `build`,
+  so `/plugins` can show and hide it before it is first drawn:
+  `app.add_status_part(&PINNED, "Pinned notes")` (`rig_tui::AppStatusPartsExt`),
+  `PINNED` being the part's `StatusItem`.
+- A part drawn without one shows in `/plugins` by its name once it is drawn.
+
+Two more parts of the view are plugins of their own: the key list over an
+empty input, `rig_tui::hints::KeyHintsPlugin`, and the sticky prompt bar that
+pins the most recent off-screen user message over the top row of a transcript
+pane, `rig_tui::sticky::StickyPromptPlugin`. Code that adds
+`rig_tui::TuiPlugin` itself gets the view without them; `rig_tui::TuiPlugins`
+adds the view with its optional parts, each unless the app already has it.
 
 The window title and the OSC 133 prompt marks around each turn come from
 `rig_tui::title::TerminalTitlePlugin`, which works only with `TuiPlugin`;
@@ -286,6 +278,55 @@ window. A plugin offers one with `app.add_front(..)`, and
 
 Examples: [usage_report_cli], [export], [window_gui].
 
+# Depending on another plugin
+
+A plugin that needs another loads it in its `build` with
+`rig_harness::load::<P>`, which adds it unless the app has it and records
+which plugin added it. A plugin added any other way runs, but `/plugins`
+cannot see it.
+
+A plugin useless without another checks `app.is_plugin_added::<Other>()` in
+its `finish`, once every plugin is built, and adds nothing there without it.
+Its settings are still read in `build`, the only place a plugin may read
+them.
+
+# Where a plugin sits
+
+Plugins form a tree of crates, areas and plugins. A plugin's area is the first
+module under its crate in its type path:
+`rig_basics::sessions::forks::ForksPlugin` is in `rig-basics/sessions`, and
+`rig_basics::BasicCommandsPlugin`, directly under the crate root, is in none.
+Nothing declares an area, so plugins that belong together go in one module.
+
+`[plugins] off = ["rig-basics/sessions"]` turns a crate or an area off: the
+agent loads none of its plugins, whatever their own choice in `enable` and
+`disable`. What an author needs to know of it:
+
+- A plugin that another one adds in its own `build` still runs.
+- Each plugin keeps its own choice, so turning the branch back on brings it
+  back, and a plugin added to an off branch later stays off.
+- A name in `off` that is no crate or area refuses the start, as an unknown
+  plugin does.
+
+`/plugins` shows the same tree, folded. The agent guide says
+[what Enter does] on each row.
+
+# When it does not build
+
+- `rig plugin check --build` builds the agent with the plugins that are on,
+  without starting a session or staging the build, and checks how their
+  systems are ordered.
+- Every build of your plugins writes its whole output to
+  `RIG_HOME/build.log`; the build of `rig --safe` writes
+  `RIG_HOME/safe-build.log`, so the failed build's log stays. In a running
+  agent a failed `/reload` keeps the build that runs and tells the agent why,
+  so it can read the log and fix the cause.
+- When a plugin keeps rig from building or starting, `rig --safe` starts rig's
+  default plugins alone, ignoring `[plugins]`. Fix the plugin there, then
+  `/reload`.
+
+The agent guide's [builds page] has the details.
+
 # Testing a plugin
 
 A plugin's test builds a small app with the kernel (`AgentPlugin` and
@@ -306,6 +347,10 @@ something happens; copy what you need from it.
 
 [plugin corpus]: https://github.com/0xPlaygrounds/rig/tree/main/corpus
 [`rig-basics`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics
+[`rig-inspect`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-inspect
+[plugins page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md
+[what Enter does]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md#what-enter-does
+[builds page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/builds.md
 [`ModelRequest`]: crate::prelude::ModelRequest
 [`SystemPrompt`]: rig_core::completion::SystemPrompt
 [`Section`]: rig_core::completion::Section
