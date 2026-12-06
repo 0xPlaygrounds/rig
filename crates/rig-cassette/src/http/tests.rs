@@ -1204,6 +1204,15 @@ fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_char
     // Text encoded deeper than the view reads is refused for that, and plain text is not.
     let deep = format!("c%{}3dx", "25".repeat(40));
     assert!(failures(&deep).iter().any(|why| why.contains("too deep")));
+    // Text built to branch is refused before a 65th text is kept.
+    let branching = format!("A%{}41{}u0041", "25".repeat(6), "\\".repeat(16));
+    let (views, whole) = plain_views(&branching);
+    assert!(!whole && views.len() == 64, "{} texts", views.len());
+    assert!(
+        failures(&branching)
+            .iter()
+            .any(|why| why.contains("too deep"))
+    );
     assert!(failures("x 100%25 a\\\\\\\\n b+c %3D\\u0041 y").is_empty());
 }
 

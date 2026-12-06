@@ -2802,12 +2802,12 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
 
     let lower = contents.to_ascii_lowercase();
     let found = (FORBIDDEN_CASSETTE_PATTERNS.iter()).filter(|pattern| lower.contains(**pattern));
-    let views = plain_views(contents);
-    if views.is_none() {
+    let (views, whole) = plain_views(contents);
+    if !whole {
         failures.push(format!("{} is encoded too deep", cassette_path.display()));
     }
     let described = (SESSION_DESCRIPTION_PATTERNS.iter())
-        .filter(|pattern| views.iter().flatten().any(|view| view.contains(**pattern)));
+        .filter(|pattern| views.iter().any(|view| view.contains(**pattern)));
     for pattern in found.chain(described) {
         failures.push(format!("{} contains {pattern:?}", cassette_path.display()));
     }
@@ -2837,8 +2837,9 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
 /// Every text the session-description patterns read: `text` with a form's
 /// `+` decoded, and what undoing the JSON escapes, decoding the percent form
 /// of every ASCII byte or folding ASCII case makes of any text here, so each
-/// order of those. `None` past 16 rounds of them or 64 texts.
-fn plain_views(text: &str) -> Option<Vec<String>> {
+/// order of those, and whether that is all of them: past 16 rounds or 64
+/// texts no more is read or kept.
+fn plain_views(text: &str) -> (Vec<String>, bool) {
     let (mut views, mut read) = (vec![text.replace('+', " ")], 0);
     for _ in 0..=16 {
         let found = views.len();
@@ -2860,17 +2861,19 @@ fn plain_views(text: &str) -> Option<Vec<String>> {
             ] {
                 let next = next.replace('+', " ");
                 if !views.contains(&next) {
+                    if views.len() == 64 {
+                        return (views, false);
+                    }
                     views.push(next);
                 }
             }
         }
-        match views.len() {
-            len if len == found => return Some(views),
-            65.. => return None,
-            _ => read = found,
+        if views.len() == found {
+            return (views, true);
         }
+        read = found;
     }
-    None
+    (views, false)
 }
 
 /// Scrub live diagnostics with the same credential rules as provider
