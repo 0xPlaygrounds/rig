@@ -583,7 +583,7 @@ impl ProviderError {
                         .http_status
                         .or_else(|| response.status.map(|status| status.as_u16()));
                     report.code = report.code.or_else(|| response.machine_code());
-                    report.refusal |= response.refusal;
+                    report.refusal |= response.is_refusal();
                     report.provider_response = Some(response);
                 }
                 Self::Relayed(report)
@@ -686,7 +686,7 @@ impl From<&ProviderError> for ErrorReport {
             http_status: response
                 .and_then(|response| response.status)
                 .map(|status| status.as_u16()),
-            refusal: response.is_some_and(|response| response.refusal),
+            refusal: response.is_some_and(ProviderResponseError::is_refusal),
             source_chain: source_chain(error),
             request_id: response.and_then(|response| response.provider_request_id.clone()),
             provider_response: response.cloned(),
@@ -835,7 +835,9 @@ impl From<&VectorStoreError> for ErrorReport {
             message: error.to_string(),
             code,
             http_status,
-            refusal: provider_response.as_ref().is_some_and(|r| r.refusal),
+            refusal: provider_response
+                .as_ref()
+                .is_some_and(ProviderResponseError::is_refusal),
             source_chain: source_chain(error),
             request_id: None,
             provider_response,

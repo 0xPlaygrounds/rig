@@ -712,3 +712,106 @@ fn a_bare_error_object_or_an_array_body_is_still_classified() {
     .with_transient(Some(false));
     assert!(hinted.report().retryable);
 }
+
+/// Each provider's verdict on the content, as it sends one, is a refusal:
+/// reported as one and never retried. A reply that only resembles one stays
+/// what it was.
+#[test]
+fn a_providers_verdict_on_the_content_is_a_refusal() {
+    type E = crate::error::ProviderError;
+    let refusals = [
+        // OpenAI: a filtered request, a cybersecurity flag, a reasoning model's flag.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Your request was rejected as a result of our safety system.","type":"invalid_request_error","param":null,"code":"content_policy_violation"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"This content was flagged for possible cybersecurity risk.","type":"invalid_request_error","param":null,"code":"cyber_policy"}}"#,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt.","type":"invalid_request_error","param":null,"code":"invalid_prompt"}}"#,
+        ),
+        // Azure OpenAI.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"The response was filtered due to the prompt triggering Azure OpenAI's content management policy.","type":null,"param":"prompt","code":"content_filter","status":400,"innererror":{"code":"ResponsibleAIPolicyViolation"}}}"#,
+        ),
+        // Moonshot.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"content_filter","message":"The request was rejected because it was considered high risk"}}"#,
+        ),
+        // Alibaba Model Studio.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"data_inspection_failed","param":null,"message":"Input data may contain inappropriate content.","type":"data_inspection_failed"}}"#,
+        ),
+        // OpenRouter, on Chat Completions and on Messages.
+        (
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"code":403,"message":"Input was flagged.","metadata":{"error_type":"content_policy_violation","provider_name":"Google"}}}"#,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            r#"{"type":"error","error":{"type":"permission_error","error_type":"refusal","message":"The model refused to respond."}}"#,
+        ),
+        // Z.AI.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"contentFilter":[{"level":2,"role":"user"}],"error":{"code":"1301","message":"系统检测到输入或生成内容可能包含不安全或敏感内容，请您避免输入易产生敏感内容的提示语，感谢您的配合。"}}"#,
+        ),
+        // DeepSeek.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Content Exists Risk","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}"#,
+        ),
+        // Anthropic.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}"#,
+        ),
+    ];
+    for (status, body) in refusals {
+        let reply = ProviderResponseError::new(status, body);
+        assert!(reply.is_refusal(), "{body}");
+        assert!(!reply.is_retryable(), "{body}");
+        let report = E::from_http_response(status, body).report();
+        assert!(report.refusal && !report.retryable, "{body}");
+    }
+
+    // A verdict that arrives inside a stream is one too.
+    let streamed = ProviderResponseError::from_body(
+        r#"{"id":"gen-1","object":"chat.completion.chunk","error":{"code":403,"message":"Output was flagged.","metadata":{"error_type":"content_policy_violation"}},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}"#,
+    );
+    assert!(streamed.is_refusal());
+
+    let others = [
+        // OpenRouter gives a malformed message OpenAI's code.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":400,"message":"Invalid prompt: a message has no content.","metadata":{"error_type":"invalid_prompt"}}}"#,
+        ),
+        // A 1301 without Z.AI's verdict is another provider's code.
+        (
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"1301","message":"bad request"}}"#,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+        ),
+    ];
+    for (status, body) in others {
+        assert!(
+            !ProviderResponseError::new(status, body).is_refusal(),
+            "{body}"
+        );
+        assert!(
+            !E::from_http_response(status, body).report().refusal,
+            "{body}"
+        );
+    }
+    assert!(ProviderResponseError::new(StatusCode::TOO_MANY_REQUESTS, "slow down").is_retryable());
+}

@@ -30,8 +30,9 @@ pub struct ProviderResponseError {
     /// Transport retry hint, used when neither a non-success status nor a
     /// known provider code decides; refusals are never retryable.
     pub transient: Option<bool>,
-    /// Whether this error represents a content refusal. Refusals are never
-    /// retryable; refusal content in a successful model answer is separate.
+    /// Whether the decoder marked this error a content refusal.
+    /// [`Self::is_refusal`] also reads the body's own verdict. Refusal
+    /// content in a successful model answer is separate.
     pub refusal: bool,
     /// The provider and request path the reply answered, when the operation
     /// records them for diagnostics (model listing does). Omitted during
@@ -117,7 +118,7 @@ impl ProviderResponseError {
     /// The body is read on every call, so the same envelope gets the same
     /// verdict from every decoder and transport, streamed or unary.
     pub fn is_retryable(&self) -> bool {
-        if self.refusal {
+        if self.is_refusal() {
             return false;
         }
         let read = |envelope: Envelope<'_>| Some((envelope.is_final(), envelope.verdict()));
@@ -133,6 +134,15 @@ impl ProviderResponseError {
             return crate::error::retryable_status(Some(status.as_u16()));
         }
         known.or(self.transient).unwrap_or(false)
+    }
+
+    /// Whether the provider declined the content, so the same request is
+    /// declined again: the decoder marked it ([`Self::with_refusal`]), or
+    /// the body's error says so by its code, by the `error_type` OpenRouter
+    /// adds, or in the words of a provider that sends no such code.
+    pub fn is_refusal(&self) -> bool {
+        self.refusal
+            || serde_json::from_str::<serde_json::Value>(&self.body).is_ok_and(|doc| refused(&doc))
     }
 
     /// Returns the explicit code, else the code the body's error envelope
@@ -292,6 +302,39 @@ const FINAL: &[&str] = &[
     "invalid_prompt",
 ];
 
+/// Codes naming the provider's verdict on the content: OpenAI's, Azure
+/// OpenAI's and Moonshot's filters, Alibaba Model Studio's inspection, and
+/// OpenRouter's two policy `error_type`s.
+const REFUSAL: &[&str] = &[
+    "content_filter",
+    "content_policy_violation",
+    "cyber_policy",
+    "data_inspection_failed",
+    "refusal",
+];
+
+/// How DeepSeek, Anthropic and OpenAI's reasoning models say they declined
+/// the content, lower case. OpenAI's code there is `invalid_prompt`, which
+/// OpenRouter also gives a malformed message.
+// The forms LiteLLM (`litellm_core_utils/exception_mapping_utils.py`),
+// LobeHub (`packages/model-runtime/src/errors/patterns.ts`) and Hermes Agent
+// (`agent/error_classifier.py`) know.
+const REFUSAL_WORDS: &[&str] = &[
+    "content exists risk",
+    "output blocked by content filtering policy",
+    "flagged as potentially violating our usage policy",
+];
+
+/// Whether the error `doc` carries declines the content.
+fn refused(doc: &serde_json::Value) -> bool {
+    // Z.AI numbers its codes, so its filter's 1301 counts only beside the
+    // filter's own verdict.
+    let zai = doc.get("contentFilter").is_some();
+    delivered(doc).is_some_and(|envelope| {
+        envelope.is_refusal() || (zai && envelope.code().as_deref() == Some("1301"))
+    })
+}
+
 /// The one reader of where a provider puts its error. In order: the
 /// Responses `response.failed` nesting (`response.error`); a top-level
 /// `error` object, or a nonempty `error` string (a message, no code); a
@@ -372,6 +415,23 @@ impl<'a> Envelope<'a> {
     /// Whether the name is one of [`FINAL`].
     fn is_final(&self) -> bool {
         self.named_in(FINAL)
+    }
+
+    /// Whether the name, or OpenRouter's `error_type` beside its numeric
+    /// code, is one of [`REFUSAL`], or the message has [`REFUSAL_WORDS`].
+    fn is_refusal(&self) -> bool {
+        let error = self.error;
+        let kind = ["/error_type", "/metadata/error_type"]
+            .iter()
+            .find_map(|path| error?.pointer(path)?.as_str());
+        let message = error
+            .and_then(|error| error.as_str().or_else(|| error.get("message")?.as_str()))
+            .map(str::to_ascii_lowercase);
+        let listed = |name: &str| REFUSAL.iter().any(|code| code.eq_ignore_ascii_case(name));
+        self.name.is_some_and(listed)
+            || kind.is_some_and(listed)
+            || message
+                .is_some_and(|message| REFUSAL_WORDS.iter().any(|words| message.contains(words)))
     }
 
     fn named_in(&self, codes: &[&str]) -> bool {
