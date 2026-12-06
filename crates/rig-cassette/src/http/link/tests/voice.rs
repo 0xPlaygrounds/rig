@@ -252,7 +252,11 @@ fn a_reader_refuses_media_that_does_not_fit_and_an_end_out_of_place() {
     // A document the decode refuses is no plain text, whatever its escapes hide.
     let escaped = format!(r#"{{"a":"x","a":"{}"}}"#, r"\u0041".repeat(512));
     refused(
-        &[entry(Down, "open"), entry(Down, &escaped), entry(Down, "close")],
+        &[
+            entry(Down, "open"),
+            entry(Down, &escaped),
+            entry(Down, "close"),
+        ],
         "duplicate key",
     );
     // A close reason holds no payload either, as text or inside a document.
