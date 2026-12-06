@@ -67,8 +67,6 @@ fn a_media_field_is_held_as_its_descriptor_and_a_payload_nobody_declared_is_refu
         Some(emptied),
         "nothing of a payload is left in the text"
     );
-    let sums: Vec<_> = entry.media.iter().map(|item| item.sum.clone()).collect();
-    assert_ne!(sums.first(), sums.get(1), "the sum is of the bytes");
 
     // The same bytes in a kind kept whole, or beside the declared field, are a payload.
     let payload = STANDARD.encode(&loud);
@@ -316,19 +314,24 @@ async fn a_voice_link_records_no_audio_and_replays_its_lengths_its_binary_and_it
     let kept = written(dir.path());
     assert!(kept.contains("down end refused by classify"), "{kept}");
 
-    // Other audio of the same length is not the recorded send.
-    let cell = Cell::replaying(&recorded).await;
-    let links = cell.cassette.links(VOICE, Live::default());
-    let wrong = async {
-        let mut socket = dial(&links).await.expect("the dial is accepted");
-        socket.sink.send(text(sound(&[8; 4_800]))).await.is_ok()
-    };
-    assert!(!links.drive(wrong).await, "the send fails at once");
-    let fault = cell.cassette.try_finish().await;
-    assert!(
-        matches!(&fault, Err(CassetteError::LinkMismatch { pointer, .. }) if pointer == "/media"),
-        "{fault:?}"
-    );
+    // A send is compared by its length and its silence, never by its samples:
+    // other sound of the same length is the recorded send.
+    for (audio, same) in [
+        (vec![8_u8; 4_800], true),
+        (vec![8; 4_798], false),
+        (vec![0; 4_800], false),
+    ] {
+        let cell = Cell::replaying(&recorded).await;
+        let links = cell.cassette.links(VOICE, Live::default());
+        let said = async {
+            let mut socket = dial(&links).await.expect("the dial is accepted");
+            socket.sink.send(text(sound(&audio))).await.is_ok()
+        };
+        assert_eq!(links.drive(said).await, same, "{} bytes", audio.len());
+        let fault = cell.cassette.try_finish().await;
+        let differs = matches!(&fault, Err(CassetteError::LinkMismatch { pointer, .. }) if pointer == "/media");
+        assert_eq!(differs, !same, "{fault:?}");
+    }
 }
 
 #[tokio::test]

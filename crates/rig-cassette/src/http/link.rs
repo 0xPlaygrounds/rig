@@ -383,7 +383,7 @@ pub enum Kind {
     /// Null.
     Null,
     /// A string that is standard base64 of audio. It is never held: the
-    /// entry keeps its length, its checksum and whether it is all zeros.
+    /// entry keeps its length and whether it is all zeros.
     Media,
 }
 

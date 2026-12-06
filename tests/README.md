@@ -221,7 +221,7 @@ does not find the fixture's test.
 
 A voice cell is a link cell whose messages hold audio. Its rules list each
 audio field as `Kind::Media` in a `Layout::Fields`, so the tape holds the
-field's length, checksum and whether it is silence, and no audio; a long
+field's length and whether it is silence, and no audio; a long
 base64 string no layout declared refuses the recording. Its microphone is a
 clip from `crates/rig-cassette/fixtures/clips`, made from text by the recipe
 in that folder's `README.md` and listed in `clips.toml`; never record a

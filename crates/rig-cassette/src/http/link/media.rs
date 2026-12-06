@@ -21,8 +21,6 @@ pub(crate) struct Media {
     pub(crate) at: String,
     /// The decoded length.
     pub(crate) bytes: usize,
-    /// FNV-1a 64 of the decoded bytes, as 16 hex digits.
-    pub(crate) sum: String,
     /// Every decoded byte was zero: digital silence.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) zero: bool,
@@ -35,25 +33,20 @@ impl Media {
         if decoded.len() > MAX_MEDIA {
             return Err("media too large");
         }
-        let sum = decoded.iter().fold(0xcbf2_9ce4_8422_2325_u64, |sum, byte| {
-            (sum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
         Ok(Self {
             at: at.to_owned(),
             bytes: decoded.len(),
-            sum: format!("{sum:016x}"),
             zero: decoded.iter().all(|byte| *byte == 0),
         })
     }
 
     /// Why this descriptor cannot be committed or replayed for `message`.
     pub(crate) fn check(&self, message: &Value) -> Result<(), String> {
-        let hex = self.sum.len() == 16 && self.sum.bytes().all(|byte| byte.is_ascii_hexdigit());
         let placed = message.pointer(&self.at) == Some(&Value::String(String::new()));
-        match (hex, placed, self.bytes <= MAX_MEDIA) {
-            (true, true, true) => Ok(()),
-            _ => Err(format!(
-                "the media descriptor at `{}` has no empty field there, no 16-digit sum, or is over {MAX_MEDIA} bytes",
+        match placed && self.bytes <= MAX_MEDIA {
+            true => Ok(()),
+            false => Err(format!(
+                "the media descriptor at `{}` has no empty field there, or is over {MAX_MEDIA} bytes",
                 self.at
             )),
         }

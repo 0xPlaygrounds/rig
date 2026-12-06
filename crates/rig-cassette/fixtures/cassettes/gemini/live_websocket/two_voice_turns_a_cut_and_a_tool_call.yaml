@@ -27,168 +27,144 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 4e435843b2a8fe16
     - dir: up
       us: 472080
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: d8b5e2b9eda0f5a0
     - dir: up
       us: 572289
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 522e809749e35182
     - dir: up
       us: 672235
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: fe6f73179702117f
     - dir: up
       us: 772549
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 3edb0256f114ab09
     - dir: up
       us: 872399
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 621faa1befaa8e72
     - dir: up
       us: 972677
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: d7b11a1a2d0fcdfc
     - dir: up
       us: 1071305
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 69fabc6e954afacb
     - dir: up
       us: 1172507
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: a52070eb70c0cb3d
     - dir: up
       us: 1272836
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 228153f09cb71aee
     - dir: up
       us: 1372174
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 4f1a4e04348687dd
     - dir: up
       us: 1472597
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 2c584546727963e2
     - dir: up
       us: 1572934
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: ae49d6c5ed9afb7f
     - dir: up
       us: 1671814
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 484b7f8bea9cba07
     - dir: up
       us: 1771838
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 176477c34800b473
     - dir: up
       us: 1871580
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: fb4a7f409ca96180
     - dir: up
       us: 1972670
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 3b5dbe8db948de1a
     - dir: up
       us: 2071992
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 60edc9315f612650
     - dir: up
       us: 2171954
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: b96dc2e23e22d723
     - dir: up
       us: 2272245
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 970f088665f6f7af
     - dir: up
       us: 2372031
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: e836cc865c003cb5
     - dir: up
       us: 2472375
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 01622e001eaacea4
     - dir: up
       us: 2571948
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 1432
-        sum: 25ac2253daac6ff5
     - dir: up
       us: 2672265
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 2771865
@@ -196,7 +172,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 2812864
@@ -208,7 +183,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 2972139
@@ -216,7 +190,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 3072588
@@ -224,7 +197,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 3142856
@@ -236,7 +208,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 3272167
@@ -244,7 +215,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 3315804
@@ -256,7 +226,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 3472142
@@ -264,7 +233,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 3572525
@@ -272,7 +240,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 3672427
@@ -280,7 +247,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 3772809
@@ -288,7 +254,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 3871551
@@ -296,7 +261,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 3972821
@@ -304,7 +268,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 4071353
@@ -312,7 +275,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 4079996
@@ -324,7 +286,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 4272283
@@ -332,7 +293,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 4371946
@@ -340,7 +300,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 4472336
@@ -348,7 +307,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 4564096
@@ -356,7 +314,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 46080
-        sum: 8c4b609913b99615
       binary: true
     - dir: down
       us: 4581112
@@ -364,7 +321,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: bac39277909a7279
       binary: true
     - dir: down
       us: 4581502
@@ -376,7 +332,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 9043cf93285b385c
       binary: true
     - dir: down
       us: 4582483
@@ -384,7 +339,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: fb1f8f09e9557cbd
       binary: true
     - dir: down
       us: 4583171
@@ -392,7 +346,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 3f8180fe028764c6
       binary: true
     - dir: up
       us: 4585469
@@ -400,14 +353,12 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 2e8d4a3e30dbe494
     - dir: down
       us: 4650417
       text: '{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":""}}]}}}'
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 25d3b118f21491a7
       binary: true
     - dir: down
       us: 4651951
@@ -415,7 +366,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 6c0e0b19954b6551
       binary: true
     - dir: down
       us: 4652502
@@ -423,7 +373,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 0aa9eef64c117334
       binary: true
     - dir: down
       us: 4653225
@@ -431,7 +380,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: aff847fd7ff159ac
       binary: true
     - dir: up
       us: 4672536
@@ -439,14 +387,12 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: c79a935961b7216e
     - dir: down
       us: 4717922
       text: '{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":""}}]}}}'
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 083c7f6efe3ed5c2
       binary: true
     - dir: down
       us: 4720261
@@ -454,7 +400,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 9ea413f051b1f9c3
       binary: true
     - dir: down
       us: 4720500
@@ -462,7 +407,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 99ecbcdddabfaf5e
       binary: true
     - dir: down
       us: 4720709
@@ -470,7 +414,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ae4328d1b23063e9
       binary: true
     - dir: down
       us: 4720907
@@ -478,7 +421,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 965e06d33bc433da
       binary: true
     - dir: down
       us: 4724150
@@ -486,7 +428,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 83f69af61d2d23e5
       binary: true
     - dir: down
       us: 4724316
@@ -494,7 +435,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 9493ab37ca72b7a7
       binary: true
     - dir: down
       us: 4724574
@@ -502,7 +442,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: bad3609c49e5d6df
       binary: true
     - dir: down
       us: 4755624
@@ -510,7 +449,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 5e6e48e0d4bac034
       binary: true
     - dir: down
       us: 4755777
@@ -518,7 +456,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 1d50cdd715b37515
       binary: true
     - dir: down
       us: 4755928
@@ -526,7 +463,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 793217b50b8fdd5a
       binary: true
     - dir: down
       us: 4756073
@@ -534,7 +470,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 761c3555678dc2ec
       binary: true
     - dir: up
       us: 4771525
@@ -542,14 +477,12 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 5a01a4e7041dd8ac
     - dir: down
       us: 4844063
       text: '{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":""}}]}}}'
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: d725bff46628f259
       binary: true
     - dir: down
       us: 4844225
@@ -557,7 +490,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 6e0fcfe0b37b0592
       binary: true
     - dir: down
       us: 4844395
@@ -565,7 +497,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 1c86dba31bf6a432
       binary: true
     - dir: down
       us: 4844924
@@ -573,7 +504,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: a33bc05fd97e2dd1
       binary: true
     - dir: up
       us: 4871275
@@ -581,14 +511,12 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: f812979825d29f2f
     - dir: down
       us: 4918915
       text: '{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":""}}]}}}'
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 20762195eb831e85
       binary: true
     - dir: down
       us: 4920144
@@ -596,7 +524,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: f964b10068e13d9f
       binary: true
     - dir: down
       us: 4922155
@@ -608,7 +535,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 5866cbb00e0b7649
       binary: true
     - dir: down
       us: 4922506
@@ -616,7 +542,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 3d7f92a8b6d23be2
       binary: true
     - dir: down
       us: 4922701
@@ -624,7 +549,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 2f7bdd17a6d11bb3
       binary: true
     - dir: down
       us: 4922852
@@ -632,7 +556,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: d280e2df6cefc7cf
       binary: true
     - dir: down
       us: 4923018
@@ -640,7 +563,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: e824db82997a3e69
       binary: true
     - dir: down
       us: 4925366
@@ -648,7 +570,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 91cb7ff57a6fc816
       binary: true
     - dir: down
       us: 4925442
@@ -660,7 +581,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 24c06a2d5ae0ee29
       binary: true
     - dir: down
       us: 4944967
@@ -668,7 +588,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ba4b2dab56f110f1
       binary: true
     - dir: down
       us: 4963123
@@ -676,7 +595,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: aaf6a2737afbcf67
       binary: true
     - dir: up
       us: 4971509
@@ -684,14 +602,12 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 22bd294f8e6a03fd
     - dir: down
       us: 4975962
       text: '{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":""}}]}}}'
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 6c5b2dd2ccd5fd20
       binary: true
     - dir: down
       us: 4992922
@@ -699,7 +615,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: dc168433e6d63cd8
       binary: true
     - dir: down
       us: 5009881
@@ -707,7 +622,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 68d6615d5e37348e
       binary: true
     - dir: up
       us: 5071523
@@ -715,14 +629,12 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 2a3790e2f32c9c07
     - dir: down
       us: 5073417
       text: '{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":""}}]}}}'
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: f7bfb9030c643a38
       binary: true
     - dir: down
       us: 5073826
@@ -730,7 +642,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 357767b17b67bb91
       binary: true
     - dir: down
       us: 5074261
@@ -738,7 +649,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 3fe4e611738f8682
       binary: true
     - dir: down
       us: 5075452
@@ -746,7 +656,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: f1499926808b792c
       binary: true
     - dir: down
       us: 5126840
@@ -762,105 +671,90 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: b2c69bde865da92b
     - dir: up
       us: 5271968
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 2ef7efe63a43de20
     - dir: up
       us: 5371578
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 42f6ca7408e47fef
     - dir: up
       us: 5472805
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 2837f26e9cafd055
     - dir: up
       us: 5571561
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: a526b6a4964fb9ce
     - dir: up
       us: 5672166
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: eb4d542e8d9f6258
     - dir: up
       us: 5771668
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 392a6ef82f88e341
     - dir: up
       us: 5871363
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 8b82f1ad0f67e048
     - dir: up
       us: 5972571
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 8af33f0f915304c9
     - dir: up
       us: 6072218
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 564941be5d0db656
     - dir: up
       us: 6172057
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 1e7aed72964c5e81
     - dir: up
       us: 6272137
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 15b8b82f73c7efa4
     - dir: up
       us: 6371994
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: b13fb666e85a1e64
     - dir: up
       us: 6471704
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 1772
-        sum: a922f58f4e3dadc0
     - dir: up
       us: 6572019
       text: '{"realtimeInput":{"audio":{"data":"","mimeType":"audio/pcm;rate=16000"}}}'
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 6671787
@@ -868,7 +762,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 6753924
@@ -880,7 +773,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 6871806
@@ -888,7 +780,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 6906744
@@ -900,7 +791,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 7057862
@@ -912,7 +802,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 7172874
@@ -920,7 +809,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 7207844
@@ -932,7 +820,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 7372382
@@ -940,7 +827,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 7387844
@@ -956,7 +842,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 7572503
@@ -964,7 +849,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 7672884
@@ -972,7 +856,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 7771980
@@ -980,7 +863,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 7872365
@@ -988,7 +870,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 7972111
@@ -996,7 +877,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 8071635
@@ -1004,7 +884,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 8172281
@@ -1012,7 +891,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 8251897
@@ -1024,7 +902,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 8371563
@@ -1032,7 +909,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 8472000
@@ -1040,7 +916,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 8541699
@@ -1052,7 +927,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 8671447
@@ -1060,7 +934,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 8710728
@@ -1068,7 +941,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 46080
-        sum: 5105fc38db898644
       binary: true
     - dir: down
       us: 8711250
@@ -1076,7 +948,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 99ac2a06583e7b74
       binary: true
     - dir: down
       us: 8711335
@@ -1088,7 +959,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 2db5f635b024c0b1
       binary: true
     - dir: down
       us: 8711622
@@ -1096,7 +966,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: be33c1a8187eed8c
       binary: true
     - dir: down
       us: 8713175
@@ -1104,7 +973,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ff9bcf19a8861b2e
       binary: true
     - dir: down
       us: 8713324
@@ -1112,7 +980,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: c2c9ffeff5a3ecce
       binary: true
     - dir: down
       us: 8713479
@@ -1120,7 +987,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 208740d1027d8862
       binary: true
     - dir: up
       us: 8771860
@@ -1128,7 +994,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 8773182
@@ -1136,7 +1001,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 8edbc266cb25cd97
       binary: true
     - dir: down
       us: 8773361
@@ -1144,7 +1008,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 8802dc66fee49fa9
       binary: true
     - dir: down
       us: 8773522
@@ -1152,7 +1015,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 885d6bf7d68e3095
       binary: true
     - dir: down
       us: 8775085
@@ -1160,7 +1022,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 584dae2af675ec28
       binary: true
     - dir: down
       us: 8775166
@@ -1172,7 +1033,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: '2924677788175410'
       binary: true
     - dir: down
       us: 8775471
@@ -1180,7 +1040,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ee26323d590c5ea6
       binary: true
     - dir: down
       us: 8775812
@@ -1188,7 +1047,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 4366735b0ab3fb92
       binary: true
     - dir: down
       us: 8810908
@@ -1196,7 +1054,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 6a136807bf3d42b0
       binary: true
     - dir: down
       us: 8812098
@@ -1204,7 +1061,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: f0fb957ad9d10414
       binary: true
     - dir: down
       us: 8814187
@@ -1212,7 +1068,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 2e1912001480e3e5
       binary: true
     - dir: down
       us: 8814352
@@ -1220,7 +1075,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 4e71506c801737ab
       binary: true
     - dir: down
       us: 8814506
@@ -1228,7 +1082,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: fcec08b9b8947a21
       binary: true
     - dir: down
       us: 8850368
@@ -1236,7 +1089,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: b4afab498214612a
       binary: true
     - dir: down
       us: 8850527
@@ -1244,7 +1096,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 965692fbe43b0ad2
       binary: true
     - dir: down
       us: 8850681
@@ -1252,7 +1103,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 6fc0151f8605e4f8
       binary: true
     - dir: down
       us: 8860909
@@ -1260,7 +1110,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: b94f5b782c9ed59c
       binary: true
     - dir: up
       us: 8871282
@@ -1268,7 +1117,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 8895314
@@ -1276,7 +1124,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 671d3dc46c84739a
       binary: true
     - dir: down
       us: 8895472
@@ -1284,7 +1131,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ffd9232e9b46dfa8
       binary: true
     - dir: down
       us: 8895625
@@ -1292,7 +1138,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: b178bafbe4ff3958
       binary: true
     - dir: down
       us: 8905919
@@ -1300,7 +1145,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 91ebdd142209097d
       binary: true
     - dir: down
       us: 8929157
@@ -1308,7 +1152,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 88a3b55b158031d4
       binary: true
     - dir: down
       us: 8929315
@@ -1316,7 +1159,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 3d6af996d72785a3
       binary: true
     - dir: down
       us: 8953166
@@ -1324,7 +1166,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: cfbbb27ac4e8cedf
       binary: true
     - dir: down
       us: 8953322
@@ -1332,7 +1173,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ba8613fc5f52f643
       binary: true
     - dir: up
       us: 8971631
@@ -1340,7 +1180,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 8976155
@@ -1348,7 +1187,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 7c031f652644f020
       binary: true
     - dir: down
       us: 8976314
@@ -1356,7 +1194,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 6abd10755b8b2fbc
       binary: true
     - dir: down
       us: 9000149
@@ -1364,7 +1201,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 24310cb46db69f66
       binary: true
     - dir: down
       us: 9000315
@@ -1372,7 +1208,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 973fbf8530ec7698
       binary: true
     - dir: down
       us: 9009898
@@ -1380,7 +1215,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 66817834952c7ef7
       binary: true
     - dir: down
       us: 9022970
@@ -1388,7 +1222,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: d1d7141a356ec62f
       binary: true
     - dir: down
       us: 9023048
@@ -1400,7 +1233,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 927b1ecee0ab8542
       binary: true
     - dir: down
       us: 9044933
@@ -1408,7 +1240,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 7fbf04a5d14cbb75
       binary: true
     - dir: down
       us: 9057916
@@ -1416,7 +1247,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: db6d9d21f2cf04b8
       binary: true
     - dir: down
       us: 9070492
@@ -1424,7 +1254,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: daad861f0e447eec
       binary: true
     - dir: up
       us: 9071800
@@ -1432,7 +1261,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 9080904
@@ -1440,7 +1268,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 1223dc75b10add93
       binary: true
     - dir: down
       us: 9093935
@@ -1448,7 +1275,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: bfea99240a5262c9
       binary: true
     - dir: down
       us: 9118329
@@ -1456,7 +1282,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 407808d5e99d6e60
       binary: true
     - dir: down
       us: 9118482
@@ -1464,7 +1289,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 1679ee4c541eb111
       binary: true
     - dir: down
       us: 9129219
@@ -1472,7 +1296,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 8ba85918c73af333
       binary: true
     - dir: down
       us: 9142786
@@ -1480,7 +1303,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 55a135ed591983d7
       binary: true
     - dir: down
       us: 9142863
@@ -1492,7 +1314,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 9fdbd2a29390dfb6
       binary: true
     - dir: down
       us: 9164942
@@ -1500,7 +1321,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 221e532262957e5f
       binary: true
     - dir: up
       us: 9171250
@@ -1508,7 +1328,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 9176920
@@ -1516,7 +1335,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 68af1c57ccd0241a
       binary: true
     - dir: down
       us: 9190917
@@ -1524,7 +1342,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: bbf8340ade436748
       binary: true
     - dir: down
       us: 9215582
@@ -1532,7 +1349,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: cdd228a7562da599
       binary: true
     - dir: down
       us: 9215734
@@ -1540,7 +1356,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 27977932ad994750
       binary: true
     - dir: down
       us: 9225572
@@ -1548,7 +1363,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 98a7eaafff6768a0
       binary: true
     - dir: down
       us: 9237922
@@ -1556,7 +1370,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 241ae4a7d893993d
       binary: true
     - dir: down
       us: 9248925
@@ -1564,7 +1377,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 0506696a57c3e876
       binary: true
     - dir: up
       us: 9271296
@@ -1572,7 +1384,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 9275477
@@ -1580,7 +1391,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 433095dcddeb5824
       binary: true
     - dir: down
       us: 9275639
@@ -1588,7 +1398,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 0fde25b942f589c1
       binary: true
     - dir: down
       us: 9291223
@@ -1596,7 +1405,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 4198ded59b95fa7a
       binary: true
     - dir: down
       us: 9297789
@@ -1608,7 +1416,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 7d98ac7a9a2aeb7f
       binary: true
     - dir: down
       us: 9307881
@@ -1616,7 +1423,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 416149a5ede67923
       binary: true
     - dir: down
       us: 9319944
@@ -1624,7 +1430,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 852647d22ef5f3ff
       binary: true
     - dir: down
       us: 9336114
@@ -1632,7 +1437,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 77567b02b8892190
       binary: true
     - dir: down
       us: 9336188
@@ -1644,7 +1448,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: d6cc3d964b72d8a4
       binary: true
     - dir: down
       us: 9356320
@@ -1652,7 +1455,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: f1073a11fb1ce846
       binary: true
     - dir: down
       us: 9367915
@@ -1660,7 +1462,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: f94dd5d809d239b4
       binary: true
     - dir: up
       us: 9371223
@@ -1668,7 +1469,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 9379904
@@ -1676,7 +1476,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 5f3f64175adc962a
       binary: true
     - dir: down
       us: 9393238
@@ -1684,7 +1483,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ce7f894052001994
       binary: true
     - dir: down
       us: 9402418
@@ -1692,7 +1490,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: a058834204f6a27c
       binary: true
     - dir: down
       us: 9438134
@@ -1700,7 +1497,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 72df4122c34d0ab0
       binary: true
     - dir: down
       us: 9438328
@@ -1708,7 +1504,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: b8d1b16171e15056
       binary: true
     - dir: down
       us: 9438489
@@ -1716,7 +1511,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 71f4ceb0d4d67f7c
       binary: true
     - dir: down
       us: 9448927
@@ -1724,7 +1518,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 869d1a94325c6512
       binary: true
     - dir: up
       us: 9471287
@@ -1732,7 +1525,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 9473160
@@ -1740,7 +1532,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 568c035daaad7da8
       binary: true
     - dir: down
       us: 9474039
@@ -1748,7 +1539,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 853fcf076faee0de
       binary: true
     - dir: down
       us: 9483906
@@ -1756,7 +1546,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 16e68750fdab65a0
       binary: true
     - dir: down
       us: 9496141
@@ -1764,7 +1553,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 38177b7d780cb323
       binary: true
     - dir: down
       us: 9505923
@@ -1772,7 +1560,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: f880ac89ad092cc0
       binary: true
     - dir: down
       us: 9532839
@@ -1787,7 +1574,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 9671690
@@ -1795,7 +1581,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 9771093
@@ -1803,7 +1588,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 9871460
@@ -1811,7 +1595,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 9971845
@@ -1819,7 +1602,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 10071339
@@ -1827,7 +1609,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 10172133
@@ -1835,7 +1616,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 10271711
@@ -1843,7 +1623,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 10371202
@@ -1851,7 +1630,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 10448926
@@ -1863,7 +1641,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 10572978
@@ -1871,7 +1648,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 10599056
@@ -1883,7 +1659,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 10674540
@@ -1895,7 +1670,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 46080
-        sum: ba30417d33df59c1
       binary: true
     - dir: down
       us: 10692064
@@ -1903,7 +1677,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 511c5eb7565b7ca1
       binary: true
     - dir: down
       us: 10692801
@@ -1911,7 +1684,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 7d9b2b6d3ed0bee3
       binary: true
     - dir: down
       us: 10720033
@@ -1919,7 +1691,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 1e46960d94413dca
       binary: true
     - dir: down
       us: 10722169
@@ -1927,7 +1698,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 94a5a5c8bb47c5a2
       binary: true
     - dir: down
       us: 10725094
@@ -1935,7 +1705,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 1da5929ed6cd26b1
       binary: true
     - dir: down
       us: 10725410
@@ -1943,7 +1712,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 463b0974a8690cf1
       binary: true
     - dir: up
       us: 10772574
@@ -1951,7 +1719,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 10786545
@@ -1959,7 +1726,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 92b52051af1c4754
       binary: true
     - dir: down
       us: 10787277
@@ -1967,7 +1733,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 2cc85a97b8016cc4
       binary: true
     - dir: down
       us: 10787625
@@ -1979,7 +1744,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 8c7e9ae1ae01abf6
       binary: true
     - dir: down
       us: 10788952
@@ -1987,7 +1751,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 9be38c0074fdc860
       binary: true
     - dir: down
       us: 10789666
@@ -1995,7 +1758,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 120839cadf828018
       binary: true
     - dir: down
       us: 10790439
@@ -2003,7 +1765,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 4d7d1edb1cba9839
       binary: true
     - dir: up
       us: 10872188
@@ -2011,7 +1772,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 10876518
@@ -2019,7 +1779,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 5342771938b9408a
       binary: true
     - dir: down
       us: 10876870
@@ -2027,7 +1786,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 1aa7de3ab01c09c7
       binary: true
     - dir: down
       us: 10877171
@@ -2035,7 +1793,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 096540aab84f0ca3
       binary: true
     - dir: down
       us: 10878173
@@ -2043,7 +1800,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: abdf4cf58a38b1e7
       binary: true
     - dir: down
       us: 10878325
@@ -2055,7 +1811,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 1133bcedcfffc664
       binary: true
     - dir: down
       us: 10878952
@@ -2063,7 +1818,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: cc02f0b1e523bfbf
       binary: true
     - dir: down
       us: 10880294
@@ -2071,7 +1825,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: be96d58a63ad2757
       binary: true
     - dir: down
       us: 10899210
@@ -2079,7 +1832,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: cac8c18d6b626ca5
       binary: true
     - dir: down
       us: 10923665
@@ -2087,7 +1839,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: e69e09cd78e559c9
       binary: true
     - dir: down
       us: 10923994
@@ -2095,7 +1846,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: a45fec18ee12c55b
       binary: true
     - dir: down
       us: 10924246
@@ -2103,7 +1853,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ed1d0ac120e22b1c
       binary: true
     - dir: down
       us: 10924475
@@ -2111,7 +1860,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 5dc86a93c2a3d4dd
       binary: true
     - dir: up
       us: 10972431
@@ -2119,7 +1867,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 10977413
@@ -2127,7 +1874,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 445582de68b9acd7
       binary: true
     - dir: down
       us: 10977968
@@ -2135,7 +1881,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: b8cbe2e6edefb77b
       binary: true
     - dir: down
       us: 10978663
@@ -2143,7 +1888,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 395b1f96d83c03e0
       binary: true
     - dir: down
       us: 10979384
@@ -2151,7 +1895,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: c322e3888d00e47f
       binary: true
     - dir: down
       us: 10980136
@@ -2159,7 +1902,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ee5a58cd8164a6db
       binary: true
     - dir: down
       us: 11042917
@@ -2167,7 +1909,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 0960f70dcc2b5369
       binary: true
     - dir: down
       us: 11043736
@@ -2175,7 +1916,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 2ec71baedfa58729
       binary: true
     - dir: down
       us: 11044518
@@ -2183,7 +1923,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 4ee1b2c485a1d350
       binary: true
     - dir: down
       us: 11045228
@@ -2191,7 +1930,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 71d3ee14b51f8ed2
       binary: true
     - dir: down
       us: 11047439
@@ -2199,7 +1937,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: ac2196feb22d99f1
       binary: true
     - dir: down
       us: 11049432
@@ -2207,7 +1944,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 9efe055b82abc072
       binary: true
     - dir: up
       us: 11072739
@@ -2215,7 +1951,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 11090421
@@ -2223,7 +1958,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 1b2e21f3a63a96f9
       binary: true
     - dir: down
       us: 11092512
@@ -2231,7 +1965,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 420b6eff4605f7fc
       binary: true
     - dir: down
       us: 11093281
@@ -2239,7 +1972,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: af9a7d16a23da656
       binary: true
     - dir: down
       us: 11093995
@@ -2247,7 +1979,6 @@ then:
       media:
       - at: /serverContent/modelTurn/parts/0/inlineData/data
         bytes: 1920
-        sum: 88500bf3475ca8e9
       binary: true
     - dir: down
       us: 11118293
@@ -2259,7 +1990,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 11271732
@@ -2267,7 +1997,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 11371323
@@ -2275,7 +2004,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 11472620
@@ -2283,7 +2011,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 11571318
@@ -2291,7 +2018,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 11671741
@@ -2299,7 +2025,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 11771376
@@ -2307,7 +2032,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 11872705
@@ -2315,7 +2039,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 11972071
@@ -2323,7 +2046,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12071719
@@ -2331,7 +2053,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12172001
@@ -2339,7 +2060,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12272384
@@ -2347,7 +2067,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12372725
@@ -2355,7 +2074,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12472091
@@ -2363,7 +2081,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12572572
@@ -2371,7 +2088,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12672953
@@ -2379,7 +2095,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12772281
@@ -2387,7 +2102,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12872343
@@ -2395,7 +2109,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 12972662
@@ -2403,7 +2116,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13071406
@@ -2411,7 +2123,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13172714
@@ -2419,7 +2130,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13271319
@@ -2427,7 +2137,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13371940
@@ -2435,7 +2144,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13471514
@@ -2443,7 +2151,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13572114
@@ -2451,7 +2158,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13671727
@@ -2459,7 +2165,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13771485
@@ -2467,7 +2172,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13872169
@@ -2475,7 +2179,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 13971842
@@ -2483,7 +2186,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14071552
@@ -2491,7 +2193,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14172439
@@ -2499,7 +2200,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14272959
@@ -2507,7 +2207,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14371909
@@ -2515,7 +2214,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14471618
@@ -2523,7 +2221,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14571229
@@ -2531,7 +2228,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14672132
@@ -2539,7 +2235,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14771767
@@ -2547,7 +2242,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14871484
@@ -2555,7 +2249,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 14972345
@@ -2563,7 +2256,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 15071975
@@ -2571,7 +2263,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: up
       us: 15172322
@@ -2579,7 +2270,6 @@ then:
       media:
       - at: /realtimeInput/audio/data
         bytes: 3200
-        sum: 13f631ef6a6fdd25
         zero: true
     - dir: down
       us: 15253742

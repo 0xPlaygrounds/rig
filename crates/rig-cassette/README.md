@@ -321,7 +321,7 @@ message's root.
 Audio in a field a layout declares is never held. A field a layout lists as
 `Kind::Media` is base64: the recorder decodes it, leaves `""` in the text, and holds a
 descriptor in the entry's `media`: the field's JSON pointer (`at`), the
-decoded length (`bytes`), FNV-1a 64 of the decoded bytes (`sum`), and
+decoded length (`bytes`), and
 `zero: true` when every byte is zero. One payload decodes to at most
 1,048,576 bytes. Two descriptors never name one field. After the layout ran,
 the gate refuses a run of 512 or more characters of the base64 alphabet
@@ -334,8 +334,9 @@ keeps whole only kinds that cannot. On replay a `down`
 entry's media is rebuilt to its length, as zeros when `zero` and as the byte
 `0x01` otherwise, so a test asserts lengths, positions and silence, never
 samples. A message the session sends is described the same way and compared
-with its entry: where the texts agree, other audio at a media field is a
-`LinkMismatch` at `/media`; audio at another field is first a difference of
+with its entry by length and silence, never by its samples: where the texts
+agree, audio of another length at a media field, or silence where there was
+sound, is a `LinkMismatch` at `/media`; audio at another field is first a difference of
 the texts, at that field. A cell's microphone is a committed synthetic clip
 from `fixtures/clips`, admitted by the text it was made from in `clips.toml`;
 the safety suite checks the folder against that list in every feature set.

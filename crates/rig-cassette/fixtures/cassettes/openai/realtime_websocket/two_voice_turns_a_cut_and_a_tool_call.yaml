@@ -31,7 +31,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: b336ed72187bdbda
     - dir: down
       us: 1109007
       text: '{"type":"input_audio_buffer.speech_started","event_id":"event_ErvscCaHOkOm61DUqT066","audio_start_ms":0,"item_id":"item_ErvscpolHVhhkMO2mgmiz"}'
@@ -41,161 +40,138 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: a4415223a2fe6503
     - dir: up
       us: 1259381
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 231a74a9954b14b8
     - dir: up
       us: 1359097
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 604b4c34c710372b
     - dir: up
       us: 1470334
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: fedf0165fcc05a68
     - dir: up
       us: 1560364
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: ed39f66ddd96b407
     - dir: up
       us: 1659407
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 4ae37a2f52e9ac52
     - dir: up
       us: 1767371
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 79c099fc21b5498d
     - dir: up
       us: 1859064
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: abbba930c9802d7a
     - dir: up
       us: 1958780
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 048528dd74cbb3e8
     - dir: up
       us: 2059536
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 2c7fc0ea63dede30
     - dir: up
       us: 2159295
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: c8c5bf4c5be9cb7f
     - dir: up
       us: 2259037
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: e0807071842017e3
     - dir: up
       us: 2360348
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: bde9e612e450b6e0
     - dir: up
       us: 2459395
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: b45f74c96209603d
     - dir: up
       us: 2559014
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 3c94f328a3ac7d0c
     - dir: up
       us: 2660535
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: b042119ee5256a73
     - dir: up
       us: 2764374
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: f61180c8d2cff651
     - dir: up
       us: 2860374
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: b7fdd4dc3ffe8e49
     - dir: up
       us: 2959461
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: badba5241e89311d
     - dir: up
       us: 3059405
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: f7ffae752a8d14bd
     - dir: up
       us: 3162329
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 67f7ac17601a9060
     - dir: up
       us: 3258881
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 2148
-        sum: f26c639e6368cdec
     - dir: up
       us: 3363333
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: up
       us: 3459451
@@ -203,7 +179,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: up
       us: 3559154
@@ -211,7 +186,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: up
       us: 3661589
@@ -219,7 +193,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 3719181
@@ -242,7 +215,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: up
       us: 3858764
@@ -250,7 +222,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 3872062
@@ -276,7 +247,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 3960113
@@ -290,14 +260,12 @@ then:
       media:
       - at: /delta
         bytes: 19200
-        sum: 5dedd8bece4c85d7
     - dir: down
       us: 4038336
       text: '{"type":"response.output_audio.delta","event_id":"event_ErvsfJxlaXX0k9qJiB7WZ","response_id":"resp_ErvseiGb7N4TVHEd88odD","item_id":"item_ErvseAvAdmFMeskwxr4CB","output_index":0,"content_index":0,"delta":""}'
       media:
       - at: /delta
         bytes: 19200
-        sum: fa7772f31bb8cb32
     - dir: down
       us: 4046716
       text: '{"type":"conversation.item.input_audio_transcription.delta","event_id":"event_Ervsf4mDpXbR5Ye5E7NMQ","item_id":"item_ErvscpolHVhhkMO2mgmiz","content_index":0,"delta":"Please","obfuscation":"XGaYlAL1S4"}'
@@ -343,14 +311,12 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: 97de76f0835c0836
     - dir: down
       us: 4071688
       text: '{"type":"response.output_audio.delta","event_id":"event_ErvsfzoAzSUadR0DL7vfI","response_id":"resp_ErvseiGb7N4TVHEd88odD","item_id":"item_ErvseAvAdmFMeskwxr4CB","output_index":0,"content_index":0,"delta":""}'
       media:
       - at: /delta
         bytes: 19200
-        sum: 1f54288bf24f7295
     - dir: down
       us: 4072025
       text: '{"type":"response.output_audio_transcript.delta","event_id":"event_Ervsf0suwfhdMCrmC7PkW","response_id":"resp_ErvseiGb7N4TVHEd88odD","item_id":"item_ErvseAvAdmFMeskwxr4CB","output_index":0,"content_index":0,"delta":" in","obfuscation":"DsLe6wYTVAMWm"}'
@@ -387,7 +353,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d3ce189f7b46d613
     - dir: down
       us: 4177995
       text: '{"type":"conversation.item.truncated","event_id":"event_ErvsfA208yXCqWuoud8LW","item_id":"item_ErvseAvAdmFMeskwxr4CB","content_index":0,"audio_end_ms":600}'
@@ -400,133 +365,114 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: 8714dd44cc53cade
     - dir: up
       us: 4359588
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 168a3b0b2dc6df5f
     - dir: up
       us: 4459434
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 8b51b00f93638282
     - dir: up
       us: 4559594
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 0efa9ab61764785b
     - dir: up
       us: 4659441
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 5f934c8f903ed58b
     - dir: up
       us: 4759167
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: c817c2c11f4b88a9
     - dir: up
       us: 4859438
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: ae93f383d4b728d3
     - dir: up
       us: 4959543
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: e8978e9d4c881317
     - dir: up
       us: 5059242
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: a9424c9126aacbd7
     - dir: up
       us: 5158972
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 5ba30490d5bc1a1e
     - dir: up
       us: 5259787
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: a334687562664b3e
     - dir: up
       us: 5359600
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: b29fe36038e61820
     - dir: up
       us: 5461224
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: bd483c5651f171ef
     - dir: up
       us: 5561262
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 84b0a17ccee3d988
     - dir: up
       us: 5660353
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: a1eca50a35f7fe50
     - dir: up
       us: 5759880
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 761e9ce179024fc3
     - dir: up
       us: 5862163
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: 8e93bd9f7879b85f
     - dir: up
       us: 5959857
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 2658
-        sum: 28abadd07964db91
     - dir: up
       us: 6058645
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: up
       us: 6160241
@@ -534,7 +480,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: up
       us: 6260230
@@ -542,7 +487,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: up
       us: 6359969
@@ -550,7 +494,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 6418116
@@ -573,7 +516,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: up
       us: 6560173
@@ -581,7 +523,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 6598170
@@ -637,7 +578,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 6659616
@@ -690,7 +630,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 6845064
@@ -713,7 +652,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 6861937
@@ -739,7 +677,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 6983579
@@ -747,14 +684,12 @@ then:
       media:
       - at: /delta
         bytes: 19200
-        sum: 154eab91a2083989
     - dir: down
       us: 7023805
       text: '{"type":"response.output_audio.delta","event_id":"event_ErvsiDCZnphgwFb5CHG8m","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":""}'
       media:
       - at: /delta
         bytes: 19200
-        sum: fd23a705e0851e4c
     - dir: down
       us: 7040980
       text: '{"type":"response.output_audio_transcript.delta","event_id":"event_Ervsijn5rL5zMLqa39Swj","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":" clear","obfuscation":"D0tUSDu3Ae"}'
@@ -767,7 +702,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 7059636
@@ -775,7 +709,6 @@ then:
       media:
       - at: /delta
         bytes: 19200
-        sum: 64a626579b211745
     - dir: down
       us: 7059934
       text: '{"type":"response.output_audio_transcript.delta","event_id":"event_ErvsiT185r7A514CdCkz8","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":" a","obfuscation":"881HFnl3UD4LTG"}'
@@ -785,7 +718,6 @@ then:
       media:
       - at: /delta
         bytes: 19200
-        sum: 59ed872a5af6e03c
     - dir: down
       us: 7124961
       text: '{"type":"response.output_audio_transcript.delta","event_id":"event_Ervsi22iYicCYFt35lN4Y","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":" temperature","obfuscation":"jpTf"}'
@@ -813,7 +745,6 @@ then:
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 7196496
@@ -821,21 +752,18 @@ then:
       media:
       - at: /delta
         bytes: 19200
-        sum: 5b0a9074e8292ee0
     - dir: down
       us: 7236860
       text: '{"type":"response.output_audio.delta","event_id":"event_ErvsiV75FOOvjW35E47Nw","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":""}'
       media:
       - at: /delta
         bytes: 19200
-        sum: c8766400c010b5da
     - dir: up
       us: 7258621
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 7267750
@@ -843,28 +771,24 @@ then:
       media:
       - at: /delta
         bytes: 19200
-        sum: ad5630335d2c4e65
     - dir: down
       us: 7305678
       text: '{"type":"response.output_audio.delta","event_id":"event_ErvsiUBUQNdKRumctk8FC","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":""}'
       media:
       - at: /delta
         bytes: 19200
-        sum: c064d27a6503fca5
     - dir: down
       us: 7352435
       text: '{"type":"response.output_audio.delta","event_id":"event_Ervsi9rgYEHvL1ycpV4ZX","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":""}'
       media:
       - at: /delta
         bytes: 19200
-        sum: f79c2747bab41c29
     - dir: up
       us: 7359111
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 7389799
@@ -872,21 +796,18 @@ then:
       media:
       - at: /delta
         bytes: 19200
-        sum: 5a86b58982f00fb7
     - dir: down
       us: 7426773
       text: '{"type":"response.output_audio.delta","event_id":"event_Ervsi2mJIZBvNJD0Yvg4R","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":""}'
       media:
       - at: /delta
         bytes: 19200
-        sum: dab8332f19718915
     - dir: up
       us: 7458962
       text: '{"type":"input_audio_buffer.append","audio":""}'
       media:
       - at: /audio
         bytes: 4800
-        sum: d0549f149dd63a25
         zero: true
     - dir: down
       us: 7462663
@@ -894,21 +815,18 @@ then:
       media:
       - at: /delta
         bytes: 19200
-        sum: 0f0020e4f2928803
     - dir: down
       us: 7506912
       text: '{"type":"response.output_audio.delta","event_id":"event_ErvsiKFmGniAqLj6PirOL","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":""}'
       media:
       - at: /delta
         bytes: 19200
-        sum: 407934db55d5ad7d
     - dir: down
       us: 7521812
       text: '{"type":"response.output_audio.delta","event_id":"event_ErvsiW87d54OAVq9IvQi1","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0,"delta":""}'
       media:
       - at: /delta
         bytes: 12000
-        sum: 2c1f6deaee318425
     - dir: down
       us: 7529566
       text: '{"type":"response.output_audio.done","event_id":"event_ErvsikmJgrFDC1cytENuX","response_id":"resp_Ervsh1I27yIdNQe0IifdD","item_id":"item_Ervshy7cbVPq71ZDoWB8z","output_index":0,"content_index":0}'

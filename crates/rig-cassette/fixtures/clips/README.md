@@ -2,8 +2,8 @@
 
 Each `.wav` here is synthetic speech made from a text, and `clips.toml` admits it: its name, the text, its
 length and the FNV-1a 64 checksum of the file. A voice cell sends a clip as the microphone, upsampled by a
-whole factor, and the tape pins the bytes sent by their length and checksum. No recording of a person belongs
-here. All clips together stay under 262,144 bytes. `cassette_safety::every_clip_is_admitted_by_its_text`, which
+whole factor, and the tape pins what was sent by its length and whether it is silence. No recording of a person
+belongs here. All clips together stay under 262,144 bytes. `cassette_safety::every_clip_is_admitted_by_its_text`, which
 runs with every feature set, checks that the folder holds only admitted clips, each with a text, its listed
 length and sum, and this format. It cannot check that a clip was made by the recipe: a reviewer does.
 
@@ -22,5 +22,5 @@ clip paris_weather "What is the weather in Paris right now"
 ```
 
 Made with eSpeak NG 1.52.0 and FFmpeg 9.0.2. Another version gives other bytes: update `bytes` and `sum` in
-`clips.toml`, and record the cells that send the clip again. One phrase with no pause in it is one utterance to a
-provider's voice detection; a clip with a pause is heard as two.
+`clips.toml`, and record the cells that send the clip again if its length changed. One phrase with no pause in it
+is one utterance to a provider's voice detection; a clip with a pause is heard as two.

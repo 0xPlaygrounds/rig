@@ -1,6 +1,6 @@
 //! A Realtime voice session over one WebSocket, recorded as a link with no
-//! audio in it: each payload is held as its length, its checksum and whether
-//! it is silence.
+//! audio in it: each payload is held as its length and whether it is
+//! silence.
 //!
 //! The machine is the real one on the real socket adapter. The microphone
 //! is a committed synthetic clip, and the provider detects the turns.
