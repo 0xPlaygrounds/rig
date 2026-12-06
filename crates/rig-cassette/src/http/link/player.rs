@@ -155,28 +155,34 @@ impl Player {
                     .and_then(|layout| super::held_close(layout, &mut self.scrubber, status).ok());
                 (held.as_ref() != recorded.close.as_ref()).then(String::new)
             }
-            // Held as the recording was when written, then compared. Text the
-            // gate refuses is held by no tape, and differs from any entry.
-            Sent::Text(text) => match held(&mut self.scrubber, &text, decode_json(&text).ok()) {
-                Err(_) => Some(String::new()),
-                Ok(sent) => {
-                    let recorded = recorded.text.as_deref().unwrap_or_default();
-                    // A duplicate key has no canonical form, and is never compared as text.
-                    // Text that is not JSON is `None`, and equals only the same text.
-                    let json = |text: &str| match crate::scrub::decode_json(text) {
-                        Ok(value) => Ok(Some(rig_core::json_utils::canonical(value))),
-                        Err(crate::scrub::JsonFailure::DuplicateKey) => Err(()),
-                        Err(crate::scrub::JsonFailure::Invalid) => Ok(None),
-                    };
-                    match (json(recorded), json(&sent)) {
-                        (Ok(Some(recorded)), Ok(Some(sent))) => {
-                            difference(&recorded, &sent, String::new())
+            // Described and held as the recording was when written, then
+            // compared. Text the gate refuses is held by no tape, and differs
+            // from any entry.
+            Sent::Text(text) => {
+                let (json, media) = self.described(&text);
+                match held(&mut self.scrubber, &text, json) {
+                    Err(_) => Some(String::new()),
+                    Ok(sent) => {
+                        let held = &recorded.media;
+                        let recorded = recorded.text.as_deref().unwrap_or_default();
+                        // A duplicate key has no canonical form, and is never compared as text.
+                        // Text that is not JSON is `None`, and equals only the same text.
+                        let json = |text: &str| match crate::scrub::decode_json(text) {
+                            Ok(value) => Ok(Some(rig_core::json_utils::canonical(value))),
+                            Err(crate::scrub::JsonFailure::DuplicateKey) => Err(()),
+                            Err(crate::scrub::JsonFailure::Invalid) => Ok(None),
+                        };
+                        match (json(recorded), json(&sent)) {
+                            (Ok(Some(recorded)), Ok(Some(sent))) => {
+                                let text = difference(&recorded, &sent, String::new());
+                                text.or_else(|| (*held != media).then(|| "/media".to_owned()))
+                            }
+                            (Ok(None), Ok(None)) if recorded == sent => None,
+                            _ => Some(String::new()),
                         }
-                        (Ok(None), Ok(None)) if recorded == sent => None,
-                        _ => Some(String::new()),
                     }
                 }
-            },
+            }
         };
         if let Some(pointer) = differs {
             let at = self.place(at);
@@ -184,6 +190,24 @@ impl Player {
         }
         self.sent = at.saturating_add(1);
         Ok(())
+    }
+
+    /// A sent message decoded, as the recorder would hold it: each field its
+    /// layout names as media taken out and described. A message the rules
+    /// refuse is compared as it was sent.
+    fn described(&self, text: &str) -> (Option<Value>, Vec<super::Media>) {
+        let Ok(sent) = decode_json(text) else {
+            return (None, Vec::new());
+        };
+        let mut message = sent.clone();
+        let described = match (self.rules.classify)(Dir::Up, &Message::Json(&sent)) {
+            Some(super::Layout::Fields(kept)) => super::described(&mut message, kept).ok(),
+            _ => None,
+        };
+        match described {
+            Some(media) => (Some(message), media),
+            None => (Some(sent), Vec::new()),
+        }
     }
 
     /// R2 and R3: the next `down` entry in tape order, once every `up` entry

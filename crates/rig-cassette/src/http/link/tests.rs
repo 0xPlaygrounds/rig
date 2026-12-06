@@ -13,6 +13,8 @@ use serde_json::json;
 
 use Dir::{Down, Up};
 
+mod voice;
+
 const ASK: Like = Like {
     pointer: "/type",
     values: &["ask"],
@@ -46,6 +48,7 @@ const RULES: LinkRules = LinkRules {
         Message::Close(Some((1001, _))) => Some(Layout::Fields(&[])),
         Message::Close(_) if dir == Up => Some(Layout::Whole),
         Message::Close(_) => Some(Layout::Fields(&[])),
+        Message::End => None,
     },
     causes: &[ASK],
     needs: &[(ASK, DONE)],
@@ -61,13 +64,7 @@ fn message(kind: &str) -> String {
 
 /// A tape entry: `open`, `close`, `close:<code>:<reason>`, or a text message.
 fn entry((dir, us, what): &(Dir, u64, &str)) -> Entry {
-    let mut entry = Entry {
-        dir: *dir,
-        us: *us,
-        open: None,
-        text: None,
-        close: None,
-    };
+    let mut entry = Entry::at(*dir, *us);
     match what.split(':').collect::<Vec<_>>().as_slice() {
         ["open"] => entry.open = Some(Open {}),
         ["close"] => entry.close = Some(Closed::default()),
@@ -1327,7 +1324,10 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
         ),
         (
             vec![],
-            vec![Ok(Frame::Binary("marker".into())), Ok(Frame::Close(None))],
+            vec![
+                Ok(Frame::Binary(b"\xffmarker"[..].into())),
+                Ok(Frame::Close(None)),
+            ],
             down(2, "binary", "binary"),
         ),
         (

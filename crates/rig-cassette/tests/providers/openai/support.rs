@@ -6,7 +6,7 @@ use std::panic::AssertUnwindSafe;
 
 use crate::cassettes::{CassetteSpec, ProviderCassette};
 use futures::FutureExt;
-use rig_cassette::http::link::{Dir, Layout, Like, LinkRules, Links, Message};
+use rig_cassette::http::link::{Dir, Kind, Layout, Like, LinkRules, Links, Message};
 
 /// The one OpenAI configuration a recorded endpoint serves, bound — twice.
 ///
@@ -422,4 +422,210 @@ where
     let body = links.drive(test_body(openai, links.clone()));
     let result = AssertUnwindSafe(body).catch_unwind().await;
     cassette.finish_after_test(result).await;
+}
+
+const fn typed(values: &'static [&'static str]) -> Like {
+    Like {
+        pointer: "/type",
+        values,
+    }
+}
+
+/// The kinds a voice session sends that are kept whole, and the kinds it reads that are.
+const REALTIME_KEPT: (&str, &str) = (
+    "session.update conversation.item.truncate response.create response.cancel",
+    "session.created session.updated input_audio_buffer.speech_started input_audio_buffer.speech_stopped \
+     input_audio_buffer.committed conversation.item.truncated \
+     conversation.item.input_audio_transcription.delta conversation.item.input_audio_transcription.completed \
+     response.created response.output_item.added response.output_item.done response.content_part.added \
+     response.content_part.done response.output_audio.done response.output_audio_transcript.delta \
+     response.output_audio_transcript.done response.function_call_arguments.delta \
+     response.function_call_arguments.done response.done rate_limits.updated",
+);
+
+const GPT_LIVE_KEPT: (&str, &str) = (
+    "session.start session.commentary.append session.close",
+    "session.started session.input_transcript.delta session.output_transcript.delta session.delegation.created \
+     session.commentary.appended session.usage.updated session.closed",
+);
+
+/// The layout of a voice message. A kind of `fields`, which lists every
+/// kind that can hold audio, keeps its listed fields and no payload. A kind
+/// of `kept` is whole, unless it holds what [`kept_whole`] refuses. Any
+/// other refuses the recording. This side closes with no status, and the
+/// peer's close reason is not kept.
+fn voice_layout(
+    dir: Dir,
+    message: &Message<'_>,
+    kept: (&str, &str),
+    fields: &[(Dir, &str, Layout)],
+) -> Option<Layout> {
+    let json = match (dir, message) {
+        (_, Message::Json(json)) => json,
+        (Dir::Up, Message::Close(None)) => return Some(Layout::Whole),
+        (Dir::Down, Message::Close(_)) => return Some(Layout::Fields(&[])),
+        _ => return None,
+    };
+    let kind = json.get("type").and_then(serde_json::Value::as_str);
+    let listed = |kinds: &str| kinds.split_whitespace().any(|listed| Some(listed) == kind);
+    let mut fields = fields.iter();
+    if let Some((_, _, layout)) = fields.find(|(of, kinds, _)| *of == dir && listed(kinds)) {
+        return Some(*layout);
+    }
+    let whole = if dir == Dir::Up { kept.0 } else { kept.1 };
+    (listed(whole) && crate::voice::kept_whole(json)).then_some(Layout::Whole)
+}
+
+/// The rules of a Realtime voice socket. Every send causes what follows it.
+/// The setup needs the session, the microphone needs the setup's answer, a
+/// cut needs its reply to have begun, and a tool result needs the reply
+/// that made the call to have ended.
+pub(super) const REALTIME_SOCKET_RULES: LinkRules = LinkRules {
+    before_send: |_| true,
+    classify: |dir, message| {
+        let append = Layout::Fields(&[("/type", Kind::String), ("/audio", Kind::Media)]);
+        let delta = Layout::Fields(&[
+            ("/type", Kind::String),
+            ("/event_id", Kind::String),
+            ("/response_id", Kind::String),
+            ("/item_id", Kind::String),
+            ("/output_index", Kind::Number),
+            ("/content_index", Kind::Number),
+            ("/delta", Kind::Media),
+        ]);
+        // An item's content may hold audio: only its text and its transcript are kept.
+        let asked = Layout::Fields(&[
+            ("/type", Kind::String),
+            ("/item/type", Kind::String),
+            ("/item/role", Kind::String),
+            ("/item/call_id", Kind::String),
+            ("/item/output", Kind::String),
+            ("/item/content/*/type", Kind::String),
+            ("/item/content/*/text", Kind::String),
+        ]);
+        let item = Layout::Fields(&[
+            ("/type", Kind::String),
+            ("/event_id", Kind::String),
+            ("/previous_item_id", Kind::String),
+            ("/previous_item_id", Kind::Null),
+            ("/item/id", Kind::String),
+            ("/item/type", Kind::String),
+            ("/item/status", Kind::String),
+            ("/item/role", Kind::String),
+            ("/item/name", Kind::String),
+            ("/item/call_id", Kind::String),
+            ("/item/arguments", Kind::String),
+            ("/item/output", Kind::String),
+            ("/item/content/*/type", Kind::String),
+            ("/item/content/*/text", Kind::String),
+            ("/item/content/*/transcript", Kind::String),
+            ("/item/content/*/transcript", Kind::Null),
+        ]);
+        let fields = [
+            (Dir::Up, "input_audio_buffer.append", append),
+            (Dir::Down, "response.output_audio.delta", delta),
+            (Dir::Up, "conversation.item.create", asked),
+            (
+                Dir::Down,
+                "conversation.item.added conversation.item.done",
+                item,
+            ),
+        ];
+        voice_layout(dir, message, REALTIME_KEPT, &fields)
+    },
+    causes: &[typed(&[
+        "session.update",
+        "input_audio_buffer.append",
+        "conversation.item.truncate",
+        "conversation.item.create",
+        "response.create",
+        "response.cancel",
+    ])],
+    needs: &[
+        (typed(&["session.update"]), typed(&["session.created"])),
+        (
+            typed(&["input_audio_buffer.append"]),
+            typed(&["session.updated"]),
+        ),
+        (
+            typed(&["conversation.item.truncate", "response.cancel"]),
+            typed(&["response.created"]),
+        ),
+        (
+            typed(&["conversation.item.create"]),
+            typed(&["response.done"]),
+        ),
+    ],
+};
+
+/// The rules of a GPT Live voice socket. The provider sends no close frame:
+/// the stream's end after this side's close is kept as the link's end.
+pub(super) const GPT_LIVE_SOCKET_RULES: LinkRules = LinkRules {
+    before_send: |_| true,
+    classify: |dir, message| {
+        if matches!((dir, message), (Dir::Down, Message::End)) {
+            return Some(Layout::Whole);
+        }
+        let append = Layout::Fields(&[("/type", Kind::String), ("/audio", Kind::Media)]);
+        let delta = Layout::Fields(&[("/type", Kind::String), ("/delta", Kind::Media)]);
+        let fields = [
+            (Dir::Up, "session.input_audio.append", append),
+            (Dir::Down, "session.output_audio.delta", delta),
+        ];
+        voice_layout(dir, message, GPT_LIVE_KEPT, &fields)
+    },
+    causes: &[typed(&[
+        "session.start",
+        "session.input_audio.append",
+        "session.commentary.append",
+        "session.close",
+    ])],
+    needs: &[
+        (
+            typed(&["session.input_audio.append"]),
+            typed(&["session.started"]),
+        ),
+        (
+            typed(&["session.commentary.append"]),
+            typed(&["session.delegation.created"]),
+        ),
+    ],
+};
+
+/// A cell that holds a live voice session on the cassette's links, under a
+/// voice wire's `rules`. The body gets the configuration and the links: it
+/// opens its session on `links.sockets()`, times it by `links.clock()`, and
+/// makes no HTTP call.
+pub(super) async fn with_openai_voice_cassette<F, Fut>(
+    spec: impl Into<CassetteSpec>,
+    rules: LinkRules,
+    test_body: F,
+) where
+    F: FnOnce(OpenAIConfig, Links) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mode = rig_cassette::http::CassetteMode::current();
+    let (cassette, config, links) = openai_voice(spec.into(), rules, mode).await;
+    let body = links.drive(test_body(config, links.clone()));
+    let result = AssertUnwindSafe(body).catch_unwind().await;
+    cassette.finish_after_test(result).await;
+}
+
+/// The cassette, the configuration and the links of a voice cell in `mode`.
+/// A session that is wrong on purpose takes them in replay, whatever the run records.
+pub(super) async fn openai_voice(
+    spec: CassetteSpec,
+    rules: LinkRules,
+    mode: rig_cassette::http::CassetteMode,
+) -> (ProviderCassette, OpenAIConfig, Links) {
+    let path = crate::cassettes::cassette_path("openai", spec.scenario());
+    let (via, origin) = (
+        rig_cassette::http::RecordVia::Proxy,
+        "https://api.openai.com/v1",
+    );
+    let cassette = ProviderCassette::start_at(via, "openai", spec, origin, mode, path).await;
+    let config =
+        OpenAIConfig::new(cassette.api_key("OPENAI_API_KEY")).with_base_url(cassette.base_url());
+    let links = cassette.links(rules, rig::rig_tungstenite::TungsteniteClient::new());
+    (cassette, config, links)
 }

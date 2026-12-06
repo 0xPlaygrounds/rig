@@ -48,6 +48,9 @@ mod request_identity;
 #[path = "common/responses_route.rs"]
 mod responses_route;
 #[cfg(all(feature = "http", feature = "agent"))]
+#[path = "common/voice.rs"]
+mod voice;
+#[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/weather_tool.rs"]
 mod weather_tool;
 

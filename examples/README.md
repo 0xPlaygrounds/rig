@@ -59,6 +59,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `gemini_video_understanding` | Demonstrates Gemini video understanding with provider-specific request parameters. |
 | `http_middleware` | Adds an HTTP request header, logs request sizes, and reads response headers through `HttpMiddleware`. |
 | [`litellm`](litellm/README.md) | Runs an agent through a LiteLLM proxy using its OpenAI-compatible Chat Completions API. Includes local proxy setup. |
+| `live_voice` | Asks a live voice model a spoken question from a WAV file and writes its spoken answer to one, over a WebSocket: the binaries `openai_realtime`, `gpt_live` and `gemini_live`. |
 | `manual_tool_calls` | Demonstrates manual tool-call handling with an explicit raw `Model` request. |
 | `multi_agent` | See source. |
 | `multi_extract` | Demonstrates fan-out structured extraction with `try_parallel!`. |

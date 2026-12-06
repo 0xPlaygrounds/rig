@@ -26,6 +26,7 @@ More information about this crate can be found in the [crate documentation](http
 - 10+ vector store integrations, all under one singular unified interface
 - Full support for LLM completion and embedding workflows
 - Support for transcription, audio generation and image generation model capabilities
+- Live voice sessions over a WebSocket with OpenAI Realtime, GPT Live and Gemini Live: one request and event vocabulary (`live`), with audio in and out, a cut, and tool calls
 - Integrate LLMs in your app with minimal boilerplate
 - Builds for browser WASM (`wasm32-unknown-unknown`); WASI is not supported
 
@@ -290,3 +291,59 @@ retargeted by an invalid handle. A 403 or 404 on an existing handle maps to
 `ProviderError::CacheExpired`, preserving the provider's reply because 403 can
 also indicate credential or quota problems. Cache creation does not apply this
 mapping, so authorization failures do not become recreation loops.
+
+## Live voice
+
+`rig_core::live` is the vocabulary of a live voice session: an app sends
+`LiveRequest` (microphone audio, text, a cut, a tool result, a close) and reads
+`LiveEvent` (what was heard and said, a reply's audio as `AudioChunk`s placed in
+their reply, tool calls, how each reply ended, the provider's errors). Each
+provider is one machine that implements `Voice`:
+`providers::openai::realtime::Realtime`, `providers::openai::gpt_live::GptLive`
+and `providers::gemini::live::GeminiLive`. A `Session` runs a machine on a
+link; `link::socket::Sockets` opens one over a WebSocket backend, and the
+provider's configuration builds the handshake request.
+
+```rust,no_run
+use rig_core::link::socket::Sockets;
+use rig_core::live::{LiveEvent, LiveRequest, LiveSetup};
+use rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
+use rig_core::session::{Clock, Session};
+
+# async fn talk(backend: impl rig_core::ws_client::WebSocketClientExt) -> Result<(), Box<dyn std::error::Error>> {
+let (config, model) = (OpenAIConfig::from_env()?, "gpt-realtime-mini");
+let setup = LiveSetup { model: model.into(), instructions: "Be brief.".into(), ..LiveSetup::default() };
+let clock = web_time::Instant::now();
+let mut session = Session::open(Realtime::new(setup), &Sockets::new(backend), config.realtime_socket(model)?);
+while session.turn(&clock).await?.is_continue() {
+    while let Some(event) = session.event() {
+        match event {
+            // A request before `Ready` is refused: the setup is the first frame.
+            LiveEvent::Ready { .. } => {
+                drop(session.command(clock.now(), LiveRequest::Text("Say hello.".into()))?);
+            }
+            LiveEvent::Said { text, .. } => print!("{text}"),
+            LiveEvent::ReplyEnded { .. } => drop(session.command(clock.now(), LiveRequest::Close)?),
+            _ => {}
+        }
+    }
+}
+# Ok(())
+# }
+```
+
+A reply's audio can arrive faster than it plays: Realtime and Gemini Live
+send it ahead, GPT Live at the pace of speech. When the person speaks over a
+reply, the app drops what its player has queued and sends `LiveRequest::Cut`
+with how much was heard: the machine emits no more audio of that reply, its
+tool calls take no result, and where the provider keeps what was said
+(Realtime) it is truncated there, item by item. GPT Live and Gemini Live
+interrupt their own reply and take no cut from the client; the event is
+`NotTruncated`. A reply owns its audio and its tool calls: what comes for a
+reply that was cut or ended is dropped, a tool result for a call that does
+not wait is `LiveError::UnknownCall`, and a session that would have to forget
+a reply in progress or a waiting call fails instead. The same names differ
+in reach by provider: GPT Live takes text only with a Responses backend,
+names no tool in its call, and reports no start of speech; Gemini Live
+reports the person only when it interrupts a reply. The examples in
+`examples/live_voice` speak a WAV file and write the answer to one.

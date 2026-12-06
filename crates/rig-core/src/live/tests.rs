@@ -1,0 +1,213 @@
+use super::*;
+use crate::kit::{Manual, Memory};
+use crate::link::Recv;
+use crate::session::{Clock, Session};
+use std::task::Poll;
+
+/// A voice machine on a folded memory link that opened: one socket.
+pub(crate) struct Bench<M: Voice> {
+    pub(crate) session: Session<M>,
+    pub(crate) link: Memory<M::Link>,
+    pub(crate) clock: Manual,
+}
+
+impl<M: Voice> Bench<M>
+where
+    M::Link: Protocol<Up = String, Down = String, Lane = LiveLane, Mode = Ordered>,
+{
+    /// A session whose link opened, before its first turn.
+    pub(crate) fn unopened(machine: M) -> Self {
+        let (link, clock) = (Memory::default(), Manual::default());
+        let session = Session::from_opened(machine, link.folded());
+        Self {
+            session,
+            link,
+            clock,
+        }
+    }
+
+    pub(crate) fn open(machine: M) -> Self {
+        let mut bench = Self::unopened(machine);
+        assert!(matches!(
+            bench.turn(),
+            Poll::Ready(Ok(ControlFlow::Continue(())))
+        ));
+        bench
+    }
+
+    /// One poll of a turn: it never waits.
+    pub(crate) fn turn(&mut self) -> Poll<Turn> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        self.session.poll_turn(&mut cx, &self.clock)
+    }
+
+    /// Deliver each of `events` and turn the session once for it.
+    pub(crate) fn read(&mut self, events: impl IntoIterator<Item = Value>) {
+        for event in events {
+            let frame = Recv::Frame(LiveLane::Control, event.to_string());
+            self.link.script().inbound.push_back(frame);
+            let turn = self.turn();
+            assert!(
+                matches!(turn, Poll::Ready(Ok(ControlFlow::Continue(())))),
+                "{event}: {turn:?}"
+            );
+        }
+    }
+
+    /// Ask at the clock's time, then turn so that what was queued is handed over.
+    pub(crate) fn ask(&mut self, request: LiveRequest) {
+        let asked = self.session.command(self.clock.now(), request);
+        assert!(matches!(asked, Ok(ControlFlow::Continue(()))), "{asked:?}");
+        let _handed_over = self.turn();
+    }
+
+    /// Turn until nothing is queued for the link.
+    pub(crate) fn drain(&mut self) {
+        let queued =
+            |stats: crate::session::LinkStats| stats.pending_reliable + stats.pending_expirable;
+        while queued(self.session.stats()) > 0 {
+            let _pending = self.turn();
+        }
+    }
+
+    /// The events emitted since the last call.
+    pub(crate) fn told(&mut self) -> Vec<LiveEvent> {
+        std::iter::from_fn(|| self.session.event()).collect()
+    }
+
+    /// Every frame the link took, in hand-over order.
+    pub(crate) fn sent(&self) -> Vec<Value> {
+        let sent = self.link.script().sent.clone();
+        let parsed = sent
+            .into_iter()
+            .map(|(_, frame)| serde_json::from_str(&frame));
+        parsed
+            .collect::<Result<_, _>>()
+            .expect("every frame is JSON")
+    }
+}
+
+/// The audio chunks among `events`: reply, position in milliseconds, bytes.
+pub(crate) fn audio(events: &[LiveEvent]) -> Vec<(u64, u128, usize)> {
+    let chunks = events.iter().filter_map(|event| match event {
+        LiveEvent::Audio(chunk) => Some((chunk.reply, chunk.at.as_millis(), chunk.data.len())),
+        _ => None,
+    });
+    chunks.collect()
+}
+
+#[test]
+fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
+    let mut replies = Replies::new(AudioFormat::pcm16(24_000));
+    let first = replies.named("a").expect("room");
+    let second = replies.named("b").expect("room");
+    assert_eq!((first, second), (Some(1), Some(2)));
+    assert_eq!(replies.named("a").ok(), Some(None), "a reply begins once");
+    let place = |replies: &mut Replies, reply, item| {
+        let chunk = replies.audio(reply, (item, 0), vec![1; 4_800].into());
+        chunk.map(|chunk| (chunk.reply, chunk.at.as_millis()))
+    };
+    // A chunk of the first reply that comes after the second began is still the first's.
+    assert_eq!(place(&mut replies, 1, "i"), Some((1, 0)));
+    assert_eq!(place(&mut replies, 2, "k"), Some((2, 0)));
+    assert_eq!(place(&mut replies, 1, "j"), Some((1, 100)));
+    assert_eq!(
+        (replies.of("a"), replies.of("b"), replies.of("c")),
+        (Some(1), Some(2), None)
+    );
+
+    // Cut 150 ms in: the first part was heard whole, the second for 50 ms.
+    let heard = Duration::from_millis(150);
+    let unheard = vec![("j".to_owned(), 0, Duration::from_millis(50))];
+    assert_eq!(replies.cut(1, heard), Ok(Some(unheard)));
+    assert_eq!(replies.cut(1, heard), Ok(None), "a reply is cut once");
+    assert_eq!(replies.cut(9, heard), Err(LiveError::UnknownReply(9)));
+    let confirmed = |replies: &Replies, item| replies.truncated(item, 0, Duration::from_millis(50));
+    assert_eq!(confirmed(&replies, "j"), Some((1, heard)));
+    assert_eq!(confirmed(&replies, "k"), None, "that reply was not cut");
+    assert_eq!(place(&mut replies, 1, "j"), None);
+    assert_eq!(place(&mut replies, 2, "k"), Some((2, 100)));
+    assert_eq!(
+        (replies.open(), replies.end(2, false), replies.end(2, false)),
+        (Some(2), Some(false), None)
+    );
+    assert_eq!((replies.open(), replies.saying("b")), (None, None));
+    assert_eq!(place(&mut replies, 2, "k"), None, "it ended");
+    assert_eq!((replies.end(1, false), replies.held()), (Some(true), 2));
+    // A reply that ended can still be cut, where the person had not heard all of it.
+    assert_eq!(replies.cut(2, Duration::from_secs(9)), Ok(Some(Vec::new())));
+
+    let long = AudioFormat::pcm16(1).duration(u64::MAX);
+    assert_eq!(long.as_secs(), u64::MAX / 2, "no length plateaus");
+}
+
+#[test]
+fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
+    let mut replies = Replies::new(AudioFormat::pcm16(24_000));
+    let answer = |replies: &mut Replies, id: &str| replies.answer(id, "sunny".into());
+    let unknown = |id: &str| Err(LiveError::UnknownCall(id.to_owned()));
+    let first = replies.start().expect("room");
+    assert_eq!(answer(&mut replies, "x"), unknown("x"), "nobody made it");
+    assert_eq!(replies.call(first, "x", "weather").ok(), Some(true));
+    // A call is announced once, whichever reply names it again.
+    let second = replies.start().expect("room");
+    assert_eq!(replies.call(first, "x", "weather").ok(), Some(false));
+    assert_eq!(replies.call(second, "x", "weather").ok(), Some(false));
+    assert_eq!(answer(&mut replies, "x"), Ok(()));
+    assert_eq!(answer(&mut replies, "x"), unknown("x"), "answered once");
+    // Its result waits for its own reply's end, not another's.
+    assert_eq!(replies.end(second, false), Some(false));
+    assert!(replies.due(true).is_none());
+    assert_eq!(replies.end(first, false), Some(false));
+    let due = replies.due(true).expect("the result");
+    assert_eq!(
+        (due.call.as_str(), due.name.as_str(), due.last),
+        ("x", "weather", true)
+    );
+    assert!(replies.due(false).is_none(), "sent once");
+    assert_eq!(
+        replies.call(first, "late", "").ok(),
+        Some(false),
+        "it ended"
+    );
+
+    // A cut, and an end that retires, leave no call waiting; so does taking one back.
+    let third = replies.start().expect("room");
+    for id in ["c1", "c2", "c3"] {
+        assert_eq!(replies.call(third, id, "").ok(), Some(true));
+    }
+    replies.cancel("c3");
+    assert_eq!(answer(&mut replies, "c1"), Ok(()));
+    assert_eq!(replies.cut(third, Duration::ZERO), Ok(Some(Vec::new())));
+    assert_eq!(answer(&mut replies, "c2"), unknown("c2"));
+    assert_eq!(answer(&mut replies, "c3"), unknown("c3"));
+    assert!(
+        replies.due(false).is_none(),
+        "a cut reply's result is not sent"
+    );
+    assert_eq!(
+        replies.call(third, "c4", "").ok(),
+        Some(false),
+        "it was cut"
+    );
+
+    // Eight replies are kept: the oldest that ended with no call waiting makes room.
+    let open: Vec<_> = (0..KEPT - 3).map(|_| replies.start().ok()).collect();
+    assert_eq!(open.last(), Some(&Some(8)));
+    let waiting = replies.start().expect("the first reply made room");
+    assert_eq!(replies.call(waiting, "w", "").ok(), Some(true));
+    assert_eq!(replies.end(waiting, false), Some(false));
+    assert_eq!(replies.start().ok(), Some(10), "the second made room");
+    assert_eq!(replies.end(third, false), Some(true));
+    assert_eq!(replies.start().ok(), Some(11), "the third did");
+    assert!(replies.start().is_err(), "the rest are open or wait");
+    assert_eq!(answer(&mut replies, "w"), Ok(()), "a waiting call was kept");
+    // One reply makes at most 32 calls.
+    let made = (0..=CALLS).map(|call| replies.call(11, &format!("n{call}"), ""));
+    let made: Vec<_> = made.map(|made| made.ok()).collect();
+    assert_eq!(
+        made.iter().filter(|made| **made == Some(true)).count(),
+        CALLS
+    );
+    assert_eq!(made.last(), Some(&None));
+}

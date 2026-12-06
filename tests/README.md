@@ -219,6 +219,31 @@ answer. A wrapper is listed in `PROVIDER_CASSETTE_SUITES`, or its fixture is
 an orphan, and its name contains `cassette`, or `cargo xtask cassette record`
 does not find the fixture's test.
 
+A voice cell is a link cell whose messages hold audio. Its rules list each
+audio field as `Kind::Media` in a `Layout::Fields`, so the tape holds the
+field's length, checksum and whether it is silence, and no audio; a long
+base64 string no layout declared refuses the recording. Its microphone is a
+clip from `crates/rig-cassette/fixtures/clips`, made from text by the recipe
+in that folder's `README.md` and listed in `clips.toml`; never record a
+person. `voice::two_turns_a_cut_and_a_tool` (`tests/common/voice.rs`) is the
+shared scenario: one driver for any `rig::live::Voice` machine. Record one
+as any link cell, with the provider's key in the environment:
+
+```bash
+cargo xtask cassette record openai/realtime_websocket/two_voice_turns_a_cut_and_a_tool_call.yaml
+```
+
+Then review the fixture as "Cassette Safety" asks. The microphone is paced by the link clock while events arrive on their
+own, so a send the session makes because of an event can fall on the other
+side of a microphone frame on replay than it did while recording. Such a
+fixture fails its replay every time, and is recorded again: with
+`LinkMismatch` or `LinkUnexpected` where the send met another entry, with
+`LinkEarly` where it met its own entry before the event that entry needs was
+read, and with the driver's deadline or `LinkStalled` where an event waits
+for a send the session never makes. The same failures on a fixture that
+replayed before mean the session changed, not the tape: each wrapper's cell
+has a test that makes a session wrong on purpose and expects them.
+
 Fixtures older than the stored-state rule are listed in
 `crates/rig-cassette/tests/common/stored_state_grandfathered.txt`. When you
 re-record one with `store: false`, delete its line; the safety tests fail

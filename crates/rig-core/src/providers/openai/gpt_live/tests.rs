@@ -1,0 +1,366 @@
+use super::*;
+use crate::completion::ToolDefinition;
+use crate::live::tests::{Bench, audio};
+
+fn setup(tools: bool) -> LiveSetup {
+    let name = "lookup".try_into().expect("a name");
+    let tool = ToolDefinition::new(name, "Look something up.", json!({"type": "object"}));
+    LiveSetup {
+        model: "gpt-live-1".into(),
+        instructions: "Be brief.".into(),
+        voice: Some("marin".into()),
+        tools: if tools { vec![tool] } else { Vec::new() },
+        extra: None,
+    }
+}
+
+fn ready() -> Bench<GptLive> {
+    let mut bench = Bench::open(GptLive::new(setup(true)));
+    bench.read([
+        json!({"type": "session.started", "session": {"id": "live_1", "model": "gpt-live-1"}}),
+    ]);
+    let ready = LiveEvent::Ready {
+        session: Some("live_1".into()),
+        model: "gpt-live-1".into(),
+    };
+    assert_eq!(bench.told(), [ready]);
+    bench
+}
+
+/// `frames` frames of 100 ms, of sound or of silence.
+fn stream(frames: usize, sound: bool) -> Vec<Value> {
+    let delta = encode(&vec![u8::from(sound); 4_800]);
+    vec![json!({"type": "session.output_audio.delta", "delta": delta}); frames]
+}
+
+#[test]
+fn the_setup_is_the_first_frame_with_each_field_where_the_provider_reads_it() {
+    for tools in [true, false] {
+        let bench = Bench::open(GptLive::new(setup(tools)));
+        let sent = bench.sent();
+        let start = sent.first().expect("the setup");
+        let at = |pointer: &str| start.pointer(pointer).cloned().unwrap_or_default();
+        assert_eq!((sent.len(), at("/type")), (1, json!("session.start")));
+        assert_eq!(at("/session/model"), json!("gpt-live-1"));
+        assert_eq!(
+            at("/session/audio/format"),
+            json!({"type": "audio/pcm", "rate": 24_000})
+        );
+        assert_eq!(at("/session/audio/output/voice"), json!("marin"));
+        let delegation = if tools {
+            json!({"type": "client"})
+        } else {
+            Value::Null
+        };
+        assert_eq!(at("/session/delegation"), delegation);
+        // The format is the session's, not one direction's, and no tool list is sent.
+        assert!(
+            start.pointer("/session/audio/input").is_none()
+                && start.pointer("/session/tools").is_none()
+        );
+    }
+    // A request before the link opened is refused, and a close then is the link's.
+    let mut early = Bench::unopened(GptLive::new(setup(true)));
+    early.ask(LiveRequest::Text("too soon".into()));
+    assert_eq!(early.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    let sent = early.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent.first().map(|first| text(first, "/type")),
+        Some("session.start")
+    );
+    early.ask(LiveRequest::Close);
+    assert_eq!(
+        (early.sent().len(), early.link.script().closed.clone()),
+        (1, Some(None))
+    );
+    let request = OpenAIConfig::new("key").live_socket().expect("a request");
+    assert_eq!(
+        request.uri().to_string(),
+        "wss://api.openai.com/v1/live/sessions"
+    );
+}
+
+#[test]
+fn a_reply_is_the_sound_between_silences_and_its_audio_is_never_the_next_replys() {
+    let mut bench = ready();
+    bench.read(stream(3, false));
+    assert_eq!(
+        bench.told(),
+        [],
+        "silence before the first sound is nobody's"
+    );
+    // A pause shorter than a second is inside the reply.
+    bench.read([stream(2, true), stream(9, false), stream(1, true)].concat());
+    let told = bench.told();
+    assert_eq!(told.first(), Some(&LiveEvent::ReplyStarted { reply: 1 }));
+    assert_eq!(audio(&told).len(), 12);
+    assert_eq!(audio(&told).last(), Some(&(1, 1_100, 4_800)));
+    assert!(
+        !told
+            .iter()
+            .any(|event| matches!(event, LiveEvent::ReplyEnded { .. }))
+    );
+    // A second of silence ends it, and the next sound is the next reply from its start.
+    bench.read([stream(10, false), stream(4, false), stream(1, true)].concat());
+    let told = bench.told();
+    let ended = LiveEvent::ReplyEnded {
+        reply: 1,
+        status: ReplyStatus::Completed,
+    };
+    assert_eq!(
+        told.get(10..12),
+        Some(&[ended, LiveEvent::ReplyStarted { reply: 2 }][..])
+    );
+    assert_eq!(audio(&told).last(), Some(&(2, 0, 4_800)));
+    assert_eq!(
+        audio(&told).len(),
+        11,
+        "the silence between replies is not played"
+    );
+}
+
+#[test]
+fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
+    let mut bench = ready();
+    bench.read(stream(2, true));
+    let sent = bench.sent().len();
+    bench.ask(LiveRequest::Cut {
+        reply: 1,
+        played: Duration::from_millis(100),
+    });
+    bench.ask(LiveRequest::EndOfSpeech);
+    assert_eq!(
+        bench.sent().len(),
+        sent,
+        "the provider takes no cut and no end of speech"
+    );
+    // The provider talks on for a while after the person spoke over it.
+    bench.read([stream(15, true), stream(1, false), stream(2, true)].concat());
+    let told = bench.told();
+    assert_eq!(
+        audio(&told),
+        [
+            (1, 0, 4_800),
+            (1, 100, 4_800),
+            (2, 0, 4_800),
+            (2, 100, 4_800)
+        ]
+    );
+    assert!(told.contains(&LiveEvent::NotTruncated { reply: 1 }));
+    assert!(told.contains(&LiveEvent::ReplyEnded {
+        reply: 1,
+        status: ReplyStatus::Cut
+    }));
+    assert_eq!(bench.session.machine().held(), 16);
+}
+
+#[test]
+fn a_cut_reply_also_ends_when_the_provider_speaks_after_it_heard_the_person() {
+    let said = |words: &str| json!({"type": "session.output_transcript.delta", "delta": words});
+    let heard = json!({"type": "session.input_transcript.delta", "delta": " What"});
+    // The answer's words come before its sound, or its sound first.
+    for words_first in [true, false] {
+        let mut bench = ready();
+        bench.read([stream(2, true), vec![said(" Once")]].concat());
+        bench.ask(LiveRequest::Cut {
+            reply: 1,
+            played: Duration::ZERO,
+        });
+        // The provider talks on with no silence: its words before it heard the person are the cut reply's.
+        bench.read([stream(3, true), vec![said(" upon"), heard.clone()]].concat());
+        let answer = [vec![said(" In Paris")], stream(2, true)];
+        bench.read(if words_first {
+            answer.concat()
+        } else {
+            answer.into_iter().rev().flatten().collect()
+        });
+        let told = bench.told();
+        assert_eq!(
+            audio(&told),
+            [
+                (1, 0, 4_800),
+                (1, 100, 4_800),
+                (2, 0, 4_800),
+                (2, 100, 4_800)
+            ],
+            "{words_first}"
+        );
+        let words = |event: &LiveEvent| match event {
+            LiveEvent::Said { reply, text } => Some((*reply, text.clone())),
+            _ => None,
+        };
+        let words: Vec<_> = told.iter().filter_map(words).collect();
+        assert_eq!(
+            words,
+            [
+                (1, " Once".to_owned()),
+                (1, " upon".to_owned()),
+                (2, " In Paris".to_owned())
+            ]
+        );
+        assert!(told.contains(&LiveEvent::ReplyEnded {
+            reply: 1,
+            status: ReplyStatus::Cut
+        }));
+        assert_eq!(bench.session.machine().held(), 3);
+    }
+}
+
+#[test]
+fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
+    let created = |made: &str| json!({"type": "session.delegation.created", "delegation": {"id": made, "target": "client"}});
+    let call = |reply, id: &str| LiveEvent::ToolCall {
+        reply,
+        call: id.into(),
+        name: String::new(),
+        arguments: String::new(),
+    };
+    let result = |call: &str| LiveRequest::ToolResult {
+        call: call.into(),
+        output: "18 degrees".into(),
+    };
+    let mut bench = ready();
+    // The reply in progress delegates, and its end does not end the wait.
+    bench.read(
+        [
+            stream(1, true),
+            vec![created("d1"), created("d1")],
+            stream(10, false),
+        ]
+        .concat(),
+    );
+    let told = bench.told();
+    let ended = LiveEvent::ReplyEnded {
+        reply: 1,
+        status: ReplyStatus::Completed,
+    };
+    assert_eq!(told.get(2), Some(&call(1, "d1")));
+    assert_eq!(
+        (told.len(), told.last()),
+        (14, Some(&ended)),
+        "announced once"
+    );
+    // With no reply in progress the delegation begins the reply that says its answer.
+    bench.read([vec![created("d2")], stream(3, false), stream(2, true)].concat());
+    let told = bench.told();
+    assert_eq!(
+        told.get(..2),
+        Some(&[LiveEvent::ReplyStarted { reply: 2 }, call(2, "d2")][..])
+    );
+    assert_eq!(audio(&told), [(2, 0, 4_800), (2, 100, 4_800)]);
+    // A cut reply delegates nothing: it ends, and the next reply made the call.
+    bench.ask(LiveRequest::Cut {
+        reply: 2,
+        played: Duration::ZERO,
+    });
+    bench.read([created("d3")]);
+    let cut = LiveEvent::ReplyEnded {
+        reply: 2,
+        status: ReplyStatus::Cut,
+    };
+    let told = bench.told();
+    assert_eq!(
+        told.get(1..),
+        Some(&[cut, LiveEvent::ReplyStarted { reply: 3 }, call(3, "d3")][..])
+    );
+    let before = bench.sent().len();
+    for id in ["d1", "d2", "d3"] {
+        bench.ask(result(id));
+    }
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Error(LiveError::UnknownCall("d2".into()))]
+    );
+    assert_eq!(
+        bench.sent().len(),
+        before + 2,
+        "the cut reply's call takes no result"
+    );
+}
+
+#[test]
+fn a_delegation_is_a_tool_call_answered_once_as_commentary() {
+    let mut bench = ready();
+    let result = |call: &str| LiveRequest::ToolResult {
+        call: call.into(),
+        output: "18 degrees".into(),
+    };
+    let sent = bench.sent().len();
+    // A result for a delegation the provider has not made is not sent.
+    bench.ask(result("d1"));
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Error(LiveError::UnknownCall("d1".into()))]
+    );
+    let created = json!({"type": "session.delegation.created", "delegation": {"id": "d1", "target": "client"}});
+    bench.read([created]);
+    let call = LiveEvent::ToolCall {
+        reply: 1,
+        call: "d1".into(),
+        name: String::new(),
+        arguments: String::new(),
+    };
+    assert_eq!(bench.told(), [LiveEvent::ReplyStarted { reply: 1 }, call]);
+    bench.ask(result("d1"));
+    bench.ask(result("d1"));
+    let frames = bench.sent();
+    // One frame went: the commentary, with the delegation it answers and the result.
+    let answer = match frames.get(sent..) {
+        Some([one]) => one.as_object().expect("an object"),
+        other => panic!("{other:?}"),
+    };
+    let values: Vec<_> = answer.values().cloned().collect();
+    let expected = [
+        json!("session.commentary.append"),
+        json!("d1"),
+        json!("18 degrees"),
+    ];
+    assert!(
+        answer.len() == 3 && expected.iter().all(|value| values.contains(value)),
+        "{answer:?}"
+    );
+    assert_eq!(
+        bench.told(),
+        [LiveEvent::Error(LiveError::UnknownCall("d1".into()))]
+    );
+}
+
+#[test]
+fn the_session_ends_by_its_own_event_and_then_this_side_closes_the_link() {
+    let mut bench = ready();
+    bench.ask(LiveRequest::Close);
+    assert_eq!(bench.sent().last(), Some(&json!({"type": "session.close"})));
+    assert!(
+        bench.link.script().closed.is_none(),
+        "the link stays open for the final event"
+    );
+    let error = json!({"type": "error", "error": {"code": null, "message": "response.item.create requires Responses delegation."}});
+    bench.read([error]);
+    let refused = LiveError::Provider {
+        code: None,
+        message: "response.item.create requires Responses delegation.".into(),
+    };
+    assert_eq!(bench.told(), [LiveEvent::Error(refused)]);
+    let closed = json!({"type": "session.closed", "reason": "asked"});
+    bench
+        .link
+        .script()
+        .inbound
+        .push_back(crate::link::Recv::Frame(
+            LiveLane::Control,
+            closed.to_string(),
+        ));
+    // The step that read the event asked for the close, which waits for the stream to end.
+    let waits = format!("{:?}", [bench.turn(), bench.turn()]);
+    assert_eq!(waits, "[Ready(Ok(Continue(()))), Pending]");
+    let ends = crate::link::Recv::Closed(None);
+    bench.link.script().inbound.push_back(ends);
+    assert_eq!(format!("{:?}", bench.turn()), "Ready(Ok(Break(())))");
+    assert_eq!(bench.told(), [LiveEvent::Ended("asked".into())]);
+    assert_eq!(
+        bench.link.script().closed,
+        Some(None),
+        "one close, with no status"
+    );
+}

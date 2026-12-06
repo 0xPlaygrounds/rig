@@ -32,6 +32,7 @@ const PROVIDER_CASSETTE_SUITES: &[ProviderCassetteSuite] = &[
             "with_openai_audio_cassette",
             "with_openai_websocket_cassette",
             "with_openai_links_cassette",
+            "with_openai_voice_cassette",
             "with_openai_long_run_cassette",
             "with_openai_model_session_cassette",
         ],
@@ -111,6 +112,7 @@ const PROVIDER_CASSETTE_SUITES: &[ProviderCassetteSuite] = &[
             "with_gemini_cassette_bogus_key",
             "with_gemini_stream_terminal_cassette",
             "with_gemini_auto_caching_cassette",
+            "with_gemini_voice_cassette",
         ],
     },
     ProviderCassetteSuite {
@@ -252,6 +254,70 @@ fn cassettes_do_not_contain_obvious_secrets() {
         "cassette secret scan failed:\n{}",
         failures.join("\n")
     );
+}
+
+/// All committed speech clips together.
+const CLIPS_CEILING: usize = 262_144;
+
+/// The clips folder holds its two documents and the clips `clips.toml`
+/// admits, and nothing else. An admitted clip has a text, the listed length
+/// and sum, and is PCM 16-bit mono at 8 kHz in one `data` chunk. This checks
+/// what is admitted and its format, not where the speech came from.
+#[test]
+fn every_clip_is_admitted_by_its_text() {
+    let clips = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/clips");
+    let manifest = fs::read_to_string(clips.join("clips.toml")).expect("the manifest");
+    let field = |entry: &str, key: &str| {
+        let line = entry
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key} = ")));
+        line.map(|value| value.trim_matches('"').to_owned())
+    };
+    let mut admitted = BTreeSet::from(["README.md".to_owned(), "clips.toml".to_owned()]);
+    let mut total = 0;
+    for entry in manifest.split("[[clip]]").skip(1) {
+        let name = field(entry, "name").expect("a name");
+        assert!(
+            field(entry, "text").is_some_and(|text| !text.trim().is_empty()),
+            "{name} has no text"
+        );
+        assert!(
+            admitted.insert(format!("{name}.wav")),
+            "{name} is listed twice"
+        );
+        let file = fs::read(clips.join(format!("{name}.wav"))).expect("an entry has its clip");
+        let sum = file.iter().fold(0xcbf2_9ce4_8422_2325_u64, |sum, byte| {
+            (sum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let listed = (field(entry, "bytes"), field(entry, "sum"));
+        let found = (Some(file.len().to_string()), Some(format!("{sum:016x}")));
+        assert_eq!(listed, found, "{name}");
+        // RIFF of the whole file, WAVE, a 16-byte PCM format, one channel, 8 kHz,
+        // 16,000 bytes a second, 2 a sample, 16 bits, and a `data` chunk that is the rest.
+        let size = |less: usize| {
+            u32::try_from(file.len() - less)
+                .expect("small")
+                .to_le_bytes()
+        };
+        let header = [
+            &b"RIFF"[..],
+            &size(8),
+            b"WAVEfmt ",
+            &[16, 0, 0, 0, 1, 0, 1, 0],
+            &[0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0],
+            b"data",
+            &size(44),
+        ];
+        assert_eq!(file.get(..44), Some(&header.concat()[..]), "{name}");
+        assert_eq!(file.len() % 2, 0, "{name}: whole samples");
+        total += file.len();
+    }
+    let found = fs::read_dir(&clips).expect("the folder").flatten();
+    let found: BTreeSet<_> = found
+        .map(|file| file.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(found, admitted, "the folder holds what is admitted, only");
+    assert!(total <= CLIPS_CEILING, "{total} bytes of clips");
 }
 
 #[test]

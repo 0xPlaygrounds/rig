@@ -26,7 +26,9 @@ pub const PROVIDER_NAME: &str = "openai";
 pub mod completion;
 pub mod embedding;
 pub mod extension;
+pub mod gpt_live;
 pub(crate) mod options;
+pub mod realtime;
 pub mod responses_api;
 
 /// The OpenAI wires: the configuration, the chat-completions wire and one

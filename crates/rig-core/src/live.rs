@@ -1,0 +1,707 @@
+//! The vocabulary of a live voice session: what an app asks ([`LiveRequest`])
+//! and is told ([`LiveEvent`]), audio as chunks placed in the reply they
+//! belong to, and the setup every provider's machine reads. A provider's
+//! machine is a [`Voice`]: an app written against these types runs on any
+//! of them. This module names no provider.
+//!
+//! A machine is a pure [`Machine`]: a [`Session`](crate::session::Session)
+//! runs it on a link. [`LiveSocket`] is the wire of one WebSocket, with
+//! audio inside the events; a wire with a media track beside its events
+//! implements [`LiveWire`] with `IN_BAND = false`.
+//!
+//! A request made before [`LiveEvent::Ready`] is refused with
+//! [`LiveError::NotReady`], so that the setup is the first frame a machine
+//! sends. Only [`LiveRequest::Close`] is carried out then, on the link.
+//!
+//! ```
+//! use rig_core::live::{AudioFormat, LiveRequest};
+//!
+//! let format = AudioFormat::pcm16(24_000);
+//! let played = format.duration(4_800);
+//! assert_eq!(played.as_millis(), 100);
+//! let cut = LiveRequest::Cut { reply: 1, played };
+//! # drop(cut);
+//! ```
+
+use std::collections::VecDeque;
+use std::ops::ControlFlow;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use serde_json::Value;
+
+use crate::completion::ToolDefinition;
+use crate::error::ProviderError;
+use crate::http_client::{NoBody, Request};
+use crate::link::{Close, Lane, Ordered, Protocol};
+use crate::session::{Machine, Turn, Tx};
+
+/// The lanes of a live session. Frames of one lane keep their order. A
+/// frame of [`Control`](Self::Control) that is ready goes before queued
+/// microphone audio, but not before what the link already took.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum LiveLane {
+    /// Setup, cuts, tool results, text.
+    Control,
+    /// The microphone, and a request that must follow it in order, which
+    /// waits behind it.
+    Audio,
+}
+
+impl Lane for LiveLane {
+    const MAIN: Self = Self::Control;
+}
+
+/// A wire that carries a live provider's JSON events as text.
+pub trait LiveWire: Protocol<Up = String, Down = String, Lane = LiveLane, Mode = Ordered> {
+    /// Whether audio travels inside the events. Otherwise it is on a media
+    /// track beside them, and the machine never sees it.
+    const IN_BAND: bool;
+}
+
+/// The events on one WebSocket, with audio inside them. Its dial is the
+/// handshake request.
+pub struct LiveSocket;
+
+impl Protocol for LiveSocket {
+    type Dial = Request<NoBody>;
+    type Up = String;
+    type Down = String;
+    type Lane = LiveLane;
+    type Mode = Ordered;
+
+    fn size(frame: &String) -> usize {
+        frame.len()
+    }
+}
+
+impl LiveWire for LiveSocket {
+    const IN_BAND: bool = true;
+}
+
+/// How long a microphone frame may wait in the session before it is dropped.
+pub const MIC_STALE: Duration = Duration::from_secs(2);
+
+/// Audio as 16-bit little-endian mono PCM at `rate` samples a second.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioFormat {
+    /// Samples a second.
+    pub rate: u32,
+}
+
+impl AudioFormat {
+    /// PCM at `rate` samples a second.
+    #[must_use]
+    pub const fn pcm16(rate: u32) -> Self {
+        Self { rate }
+    }
+
+    /// How long `bytes` bytes of this format play.
+    #[must_use]
+    pub fn duration(self, bytes: u64) -> Duration {
+        let (samples, rate) = (bytes / 2, u64::from(self.rate.max(1)));
+        // The part of a second is under a thousand million nanoseconds.
+        let nanos = (samples % rate) * 1_000_000_000 / rate;
+        Duration::new(samples / rate, u32::try_from(nanos).unwrap_or(u32::MAX))
+    }
+}
+
+/// One chunk of a reply's audio.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioChunk {
+    /// The reply it belongs to.
+    pub reply: u64,
+    /// Where it starts in that reply's audio.
+    pub at: Duration,
+    /// Its format.
+    pub format: AudioFormat,
+    /// The samples.
+    pub data: Bytes,
+}
+
+/// What a session is set up with. Each machine puts each field where its
+/// provider reads it.
+#[derive(Clone, Debug, Default)]
+pub struct LiveSetup {
+    /// The model, where the setup names it. A provider whose dial names
+    /// the model does not read this.
+    pub model: String,
+    /// The instructions.
+    pub instructions: String,
+    /// The voice, or the provider's default.
+    pub voice: Option<String>,
+    /// The tools the model may call. A provider that takes no tool list is
+    /// told only that there are tools, and its call names none.
+    pub tools: Vec<ToolDefinition>,
+    /// A JSON object of provider fields merged over the setup the machine
+    /// builds, such as a setting this type has no field for.
+    pub extra: Option<Value>,
+}
+
+/// What an app asks of a live session.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveRequest {
+    /// Microphone samples in the machine's [`Voice::INPUT`] format. They may
+    /// be dropped if they wait longer than [`MIC_STALE`].
+    Audio(Bytes),
+    /// The microphone's audio ended for now. A machine whose provider
+    /// decides the turns alone sends nothing for it.
+    EndOfSpeech,
+    /// Text from the person. A provider that takes none answers it with
+    /// [`LiveEvent::Error`].
+    Text(String),
+    /// Stop the reply: no more of its audio is emitted, its tool calls wait
+    /// for no result if it has not ended, and where the provider keeps what
+    /// was said, it is cut at `played`, or at the end of the audio that came
+    /// if that is sooner. A second cut of a reply does nothing.
+    Cut {
+        /// The reply.
+        reply: u64,
+        /// How much of its audio the person heard.
+        played: Duration,
+    },
+    /// The result of a tool call that waits for one. The machine sends it
+    /// when the provider can take it: at once, or once the reply that made
+    /// the call has ended.
+    ToolResult {
+        /// The call, as [`LiveEvent::ToolCall`] named it.
+        call: String,
+        /// The result.
+        output: String,
+    },
+    /// End the session in order.
+    Close,
+}
+
+/// How a reply ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReplyStatus {
+    /// It ended and was not cut. Where the provider marks no end, the
+    /// machine takes its silence for one.
+    Completed,
+    /// It was cut: by a [`LiveRequest::Cut`], or by the provider when the person spoke.
+    Cut,
+    /// Any other end, in the provider's word.
+    Other(String),
+}
+
+/// What an app is told by a live session.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiveEvent {
+    /// The session is set up: audio and requests may be sent.
+    Ready {
+        /// The provider's id of the session, where it has one.
+        session: Option<String>,
+        /// The model: as the provider named it, or as the setup did where
+        /// the provider names none.
+        model: String,
+    },
+    /// The provider reported the person speaking. Some providers report it
+    /// only when it interrupts a reply, and some never.
+    PersonStarted,
+    /// The provider heard the person stop.
+    PersonStopped,
+    /// What the provider heard the person say, in pieces.
+    Heard(String),
+    /// A reply began.
+    ReplyStarted {
+        /// Its number in this session, from 1.
+        reply: u64,
+    },
+    /// Audio of a reply. None is emitted for a reply after it was cut or ended.
+    Audio(AudioChunk),
+    /// What a reply says, as text, in pieces.
+    Said {
+        /// The reply.
+        reply: u64,
+        /// The text.
+        text: String,
+    },
+    /// The model calls a tool. Answer with [`LiveRequest::ToolResult`]. A
+    /// call is announced once, and none for a reply that was cut or ended.
+    ToolCall {
+        /// The reply that made the call: one that began before this event.
+        reply: u64,
+        /// The call's id.
+        call: String,
+        /// The tool, empty where the provider names none.
+        name: String,
+        /// Its arguments as JSON text, empty where the provider gives none.
+        arguments: String,
+    },
+    /// A reply ended.
+    ReplyEnded {
+        /// The reply.
+        reply: u64,
+        /// How.
+        status: ReplyStatus,
+    },
+    /// The provider cut what it keeps of the reply at `played`.
+    Truncated {
+        /// The reply.
+        reply: u64,
+        /// Where it was cut.
+        played: Duration,
+    },
+    /// The reply was cut on this side only: the provider takes no cut, or
+    /// keeps none of its audio past what was heard.
+    NotTruncated {
+        /// The reply.
+        reply: u64,
+    },
+    /// The provider ended the session in order, for this reason.
+    Ended(String),
+    /// Something was refused. The session goes on unless the link ends.
+    Error(LiveError),
+}
+
+/// Why a request of a live session was not carried out, or why the provider closed it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LiveError {
+    /// The provider's error event, in its words.
+    #[error("the provider refused a request: {message} (code {code:?})")]
+    Provider {
+        /// Its code, when it gave one.
+        code: Option<String>,
+        /// Its message.
+        message: String,
+    },
+    /// The provider closed the link with a status other than a normal end.
+    #[error("the provider closed the session: {code} {reason}")]
+    Closed {
+        /// The close code.
+        code: u64,
+        /// The close reason.
+        reason: String,
+    },
+    /// A tool result for a call that is not waiting for one: it was never
+    /// announced, was answered or taken back, or its reply was cut.
+    #[error("no tool call `{0}` is waiting for a result")]
+    UnknownCall(String),
+    /// A cut of a reply that never began or is no longer kept.
+    #[error("no reply {0} is kept")]
+    UnknownReply(u64),
+    /// A request made before [`LiveEvent::Ready`]. It was not carried out.
+    #[error("the session is not ready")]
+    NotReady,
+    /// The request cannot be made on this wire or of this provider.
+    #[error("{0}")]
+    Unsupported(&'static str),
+}
+
+/// A provider's live machine: any of them runs an app written against
+/// [`LiveRequest`] and [`LiveEvent`].
+pub trait Voice: Machine<Command = LiveRequest, Event = LiveEvent> {
+    /// The format of the microphone audio it takes.
+    const INPUT: AudioFormat;
+    /// The format of the reply audio it emits.
+    const OUTPUT: AudioFormat;
+}
+
+/// How many replies a session keeps.
+const KEPT: usize = 8;
+
+/// How many tool calls one reply may make.
+const CALLS: usize = 32;
+
+/// Where a reply is. A cut holds how much of the reply the person heard.
+enum Stage {
+    /// The provider is saying it.
+    Open,
+    /// Cut on this side, while the provider may still send it.
+    Cut(Duration),
+    /// Ended, and cut if this side cut it then or since.
+    Ended(Option<Duration>),
+}
+
+/// A stretch of a reply's audio, as the provider names it.
+struct Part {
+    item: String,
+    index: u64,
+    bytes: u64,
+}
+
+/// What became of a tool call's result.
+enum Answer {
+    Waiting,
+    /// Given, and not yet sent.
+    Given(String),
+    /// Sent, or never to be: the call was taken back or its reply was cut.
+    Done,
+}
+
+struct Call {
+    id: String,
+    name: String,
+    answer: Answer,
+}
+
+struct Reply {
+    number: u64,
+    key: String,
+    stage: Stage,
+    parts: Vec<Part>,
+    calls: Vec<Call>,
+}
+
+impl Reply {
+    fn ended(&self) -> bool {
+        matches!(self.stage, Stage::Ended(_))
+    }
+
+    /// Whether a call of this reply still waits for its result or to be sent.
+    fn waits(&self) -> bool {
+        let done = |call: &Call| matches!(call.answer, Answer::Done);
+        !self.calls.iter().all(done)
+    }
+
+    fn retire(&mut self) {
+        let calls = self.calls.iter_mut();
+        calls.for_each(|call| call.answer = Answer::Done);
+    }
+
+    /// Each part with the bytes of this reply's audio before it.
+    fn placed(&self) -> impl Iterator<Item = (u64, &Part)> {
+        self.parts.iter().scan(0_u64, |before, part| {
+            let start = *before;
+            *before = start.saturating_add(part.bytes);
+            Some((start, part))
+        })
+    }
+
+    fn bytes(&self) -> u64 {
+        let bytes = self.parts.iter().map(|part| part.bytes);
+        bytes.fold(0, u64::saturating_add)
+    }
+}
+
+/// A tool result that may be sent.
+pub(crate) struct Due {
+    pub(crate) call: String,
+    pub(crate) name: String,
+    pub(crate) output: String,
+    /// No other call of its reply waits.
+    pub(crate) last: bool,
+}
+
+fn too_many(what: &str) -> ProviderError {
+    ProviderError::Response(format!("a live session with too many {what}"))
+}
+
+/// The replies of one session. A reply owns its audio, its cut and its tool
+/// calls, so none of them is another reply's.
+///
+/// What comes too late is dropped by rule. Audio for a reply that was cut,
+/// that ended or that is no longer kept is held back and counted. A call
+/// for such a reply, or with the id of a call a kept reply made, is not
+/// announced. A second start of a named reply and a second cut do nothing.
+///
+/// Eight replies are kept. The next one takes the place of the oldest that
+/// ended with no call waiting. Where there is none, or a reply makes a
+/// thirty-third call, the session fails.
+pub(crate) struct Replies {
+    format: AudioFormat,
+    count: u64,
+    kept: VecDeque<Reply>,
+    held: u64,
+}
+
+impl Replies {
+    /// No reply yet. Reply audio is in `format`.
+    pub(crate) fn new(format: AudioFormat) -> Self {
+        Self {
+            format,
+            count: 0,
+            kept: VecDeque::new(),
+            held: 0,
+        }
+    }
+
+    fn reply(&mut self, number: u64) -> Option<&mut Reply> {
+        self.kept.iter_mut().find(|reply| reply.number == number)
+    }
+
+    /// Begin the next reply and return its number, from 1.
+    pub(crate) fn start(&mut self) -> Result<u64, ProviderError> {
+        if self.kept.len() == KEPT {
+            let settled = |reply: &Reply| reply.ended() && !reply.waits();
+            let oldest = self.kept.iter().position(settled);
+            self.kept
+                .remove(oldest.ok_or_else(|| too_many("replies in progress"))?);
+        }
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| too_many("replies"))?;
+        self.kept.push_back(Reply {
+            number: self.count,
+            key: String::new(),
+            stage: Stage::Open,
+            parts: Vec::new(),
+            calls: Vec::new(),
+        });
+        Ok(self.count)
+    }
+
+    /// Begin the reply the provider knows as `key`. `None` for one already kept.
+    pub(crate) fn named(&mut self, key: &str) -> Result<Option<u64>, ProviderError> {
+        if self.of(key).is_some() {
+            return Ok(None);
+        }
+        let number = self.start()?;
+        if let Some(reply) = self.kept.back_mut() {
+            key.clone_into(&mut reply.key);
+        }
+        Ok(Some(number))
+    }
+
+    /// The reply the provider knows as `key`, ended or not.
+    pub(crate) fn of(&self, key: &str) -> Option<u64> {
+        let named = self.kept.iter().find(|reply| reply.key == key);
+        named.map(|reply| reply.number)
+    }
+
+    /// The reply the provider knows as `key`, while it has not ended.
+    pub(crate) fn saying(&self, key: &str) -> Option<u64> {
+        let named = self.kept.iter().find(|reply| reply.key == key);
+        named
+            .filter(|reply| !reply.ended())
+            .map(|reply| reply.number)
+    }
+
+    /// The newest reply, while it has not ended.
+    pub(crate) fn open(&self) -> Option<u64> {
+        let newest = self.kept.back().filter(|reply| !reply.ended());
+        newest.map(|reply| reply.number)
+    }
+
+    /// Place `data`, of the part `item` and `index`, in `reply`. `None`,
+    /// and counted as held, unless the reply is open.
+    pub(crate) fn audio(
+        &mut self,
+        reply: u64,
+        (item, index): (&str, u64),
+        data: Bytes,
+    ) -> Option<AudioChunk> {
+        let format = self.format;
+        let open = |reply: &&mut Reply| matches!(reply.stage, Stage::Open);
+        let Some(placed) = self.reply(reply).filter(open) else {
+            self.held = self.held.saturating_add(1);
+            return None;
+        };
+        let (at, bytes) = (format.duration(placed.bytes()), data.len() as u64);
+        let same = |part: &&mut Part| part.item == item && part.index == index;
+        match placed.parts.last_mut().filter(same) {
+            Some(part) => part.bytes = part.bytes.saturating_add(bytes),
+            None => placed.parts.push(Part {
+                item: item.to_owned(),
+                index,
+                bytes,
+            }),
+        }
+        Some(AudioChunk {
+            reply,
+            at,
+            format,
+            data,
+        })
+    }
+
+    /// Cut `reply` where the person heard it to: at `played`, or at the end
+    /// of the audio that came if that is sooner. A reply that has not ended
+    /// loses its calls. `Ok(None)` for one already cut. Otherwise each part
+    /// from the one the person was hearing, with where in it they stopped.
+    /// The last part of a reply that has not ended is one: more of it may come.
+    pub(crate) fn cut(
+        &mut self,
+        reply: u64,
+        played: Duration,
+    ) -> Result<Option<Vec<(String, u64, Duration)>>, LiveError> {
+        let format = self.format;
+        let cut = self.reply(reply).ok_or(LiveError::UnknownReply(reply))?;
+        let heard = played.min(format.duration(cut.bytes()));
+        let growing = (!cut.ended()).then(|| cut.parts.len().saturating_sub(1));
+        cut.stage = match cut.stage {
+            Stage::Open => {
+                cut.retire();
+                Stage::Cut(heard)
+            }
+            Stage::Ended(None) => Stage::Ended(Some(heard)),
+            Stage::Cut(_) | Stage::Ended(Some(_)) => return Ok(None),
+        };
+        let unheard = cut.placed().enumerate().filter_map(|(at, (start, part))| {
+            let end = format.duration(start.saturating_add(part.bytes));
+            let within = heard.saturating_sub(format.duration(start));
+            (end > heard || growing == Some(at)).then(|| (part.item.clone(), part.index, within))
+        });
+        Ok(Some(unheard.collect()))
+    }
+
+    /// The reply whose cut the provider confirms by cutting the part `item`
+    /// and `index` at `end`, and where in the reply that is. `None` for a
+    /// part past the one the person was hearing.
+    pub(crate) fn truncated(
+        &self,
+        item: &str,
+        index: u64,
+        end: Duration,
+    ) -> Option<(u64, Duration)> {
+        let format = self.format;
+        self.kept.iter().find_map(|reply| {
+            let (Stage::Cut(heard) | Stage::Ended(Some(heard))) = reply.stage else {
+                return None;
+            };
+            let mut parts = reply.placed();
+            let (start, _) = parts.find(|(_, part)| part.item == item && part.index == index)?;
+            let start = format.duration(start);
+            (start <= heard).then_some((reply.number, start.saturating_add(end)))
+        })
+    }
+
+    /// End `reply`, and with `retire` its calls. Whether this call ended
+    /// it, and whether it was cut.
+    pub(crate) fn end(&mut self, reply: u64, retire: bool) -> Option<bool> {
+        let reply = self.reply(reply)?;
+        let cut = match reply.stage {
+            Stage::Open => None,
+            Stage::Cut(heard) => Some(heard),
+            Stage::Ended(_) => return None,
+        };
+        reply.stage = Stage::Ended(cut);
+        if retire {
+            reply.retire();
+        }
+        Some(cut.is_some())
+    }
+
+    /// Whether `reply` was cut and has not ended.
+    pub(crate) fn is_cut(&self, reply: u64) -> bool {
+        let cut = |kept: &Reply| kept.number == reply && matches!(kept.stage, Stage::Cut(_));
+        self.kept.iter().any(cut)
+    }
+
+    /// Note the call `id` of `reply`. Whether it is to be announced: an open
+    /// reply made it, and no kept reply made a call of that id before.
+    pub(crate) fn call(&mut self, reply: u64, id: &str, name: &str) -> Result<bool, ProviderError> {
+        let mut calls = self.kept.iter().flat_map(|reply| &reply.calls);
+        let known = calls.any(|call| call.id == id);
+        let open = |reply: &&mut Reply| !known && matches!(reply.stage, Stage::Open);
+        let Some(reply) = self.reply(reply).filter(open) else {
+            return Ok(false);
+        };
+        if reply.calls.len() == CALLS {
+            return Err(too_many("tool calls in one reply"));
+        }
+        reply.calls.push(Call {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            answer: Answer::Waiting,
+        });
+        Ok(true)
+    }
+
+    /// Take back the call `id`: it waits for no result.
+    pub(crate) fn cancel(&mut self, id: &str) {
+        let calls = self.kept.iter_mut().flat_map(|reply| &mut reply.calls);
+        calls
+            .filter(|call| call.id == id)
+            .for_each(|call| call.answer = Answer::Done);
+    }
+
+    /// Give the call `id` its result, to be taken by [`Self::due`].
+    pub(crate) fn answer(&mut self, id: &str, output: String) -> Result<(), LiveError> {
+        let mut calls = self.kept.iter_mut().flat_map(|reply| &mut reply.calls);
+        let waiting = calls.find(|call| call.id == id && matches!(call.answer, Answer::Waiting));
+        let call = waiting.ok_or_else(|| LiveError::UnknownCall(id.to_owned()))?;
+        call.answer = Answer::Given(output);
+        Ok(())
+    }
+
+    /// The next result to send: one that was given, and with `ended` only
+    /// one whose reply ended.
+    pub(crate) fn due(&mut self, ended: bool) -> Option<Due> {
+        let replies = self.kept.iter_mut();
+        replies
+            .filter(|reply| reply.ended() || !ended)
+            .find_map(|reply| {
+                let given = |call: &&mut Call| matches!(call.answer, Answer::Given(_));
+                let call = reply.calls.iter_mut().find(given)?;
+                let Answer::Given(output) = std::mem::replace(&mut call.answer, Answer::Done)
+                else {
+                    return None;
+                };
+                let (call, name) = (call.id.clone(), call.name.clone());
+                Some(Due {
+                    call,
+                    name,
+                    output,
+                    last: !reply.waits(),
+                })
+            })
+    }
+
+    /// How many chunks of audio were held back.
+    pub(crate) fn held(&self) -> u64 {
+        self.held
+    }
+}
+
+/// `built` with the setup's extra fields merged over it, object by object.
+pub(crate) fn merged(mut built: Value, extra: Option<Value>) -> Value {
+    if let (Value::Object(lower), Some(Value::Object(upper))) = (&mut built, extra) {
+        crate::json_utils::deep_merge(lower, upper);
+    }
+    built
+}
+
+/// The event of a JSON frame, or the error of a frame that is not JSON.
+pub(crate) fn parse(frame: &str) -> Result<Value, ProviderError> {
+    let parsed = serde_json::from_str(frame);
+    parsed
+        .map_err(|error| ProviderError::Response(format!("a live event that is not JSON: {error}")))
+}
+
+/// Audio out of a base64 field.
+pub(crate) fn decode(field: &str) -> Result<Bytes, ProviderError> {
+    let decoded = STANDARD.decode(field);
+    let decoded =
+        decoded.map_err(|_| ProviderError::Response("live audio that is not base64".into()))?;
+    Ok(decoded.into())
+}
+
+/// Audio as a base64 field.
+pub(crate) fn encode(audio: &[u8]) -> String {
+    STANDARD.encode(audio)
+}
+
+/// The string at `pointer` of `event`, or `""`.
+pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
+    event
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// A request made before the session is ready. The setup is the first
+/// frame, so only a close is carried out, on the link; any other is refused.
+pub(crate) fn unready<P: Protocol>(command: &LiveRequest, out: &mut Tx<P, LiveEvent>) -> Turn {
+    match command {
+        LiveRequest::Close => out.close(None),
+        _ => out.emit(LiveEvent::Error(LiveError::NotReady))?,
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// The link's close as the end of the session: a status other than a normal
+/// end is told as an error first.
+pub(crate) fn closed<P: Protocol>(close: Option<Close>, out: &mut Tx<P, LiveEvent>) -> Turn {
+    if let Some(Close { code, reason }) = close.filter(|close| close.code != 1000) {
+        out.emit(LiveEvent::Error(LiveError::Closed { code, reason }))?;
+    }
+    Ok(ControlFlow::Break(()))
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

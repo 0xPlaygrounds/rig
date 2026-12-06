@@ -20,10 +20,13 @@ use std::task::{Context, Poll, ready};
 
 use futures::{Sink, StreamExt, future, stream};
 
-use super::{Close, Lane, Outgoing, Recv};
-use crate::driver::Opened;
+use super::{Close, Lane, Ordered, Outgoing, Protocol, Recv};
+use crate::driver::{Exchange, Opened, Opening, Transport};
 use crate::error::{LinkError, ProviderError};
-use crate::ws_client::{CloseFrame, Frame, FrameSink, WebSocket};
+use crate::http_client::{NoBody, Request};
+use crate::ws_client::{
+    CloseFrame, ConnectOptions, Frame, FrameSink, WebSocket, WebSocketClientExt,
+};
 
 /// What each half tells the other about the two closes.
 #[derive(Default)]
@@ -170,6 +173,45 @@ pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
     };
     let down = frames.chain(cut.filter_map(future::ready));
     Opened::duplex(up, down).with_http(socket.status, socket.headers)
+}
+
+/// A websocket backend as an edge: it opens the link of every wire whose
+/// dial is the handshake request and whose frames are text, with [`opened`].
+/// A rejected upgrade fails the opening with its status and body.
+#[derive(Clone)]
+pub struct Sockets<W> {
+    backend: W,
+    timeout: Option<std::time::Duration>,
+}
+
+impl<W: WebSocketClientExt> Sockets<W> {
+    /// Sockets of `backend`, each given 30 seconds to connect.
+    pub fn new(backend: W) -> Self {
+        let timeout = Some(std::time::Duration::from_secs(30));
+        Self { backend, timeout }
+    }
+
+    /// Give each connection `timeout` to open, or no limit.
+    #[must_use]
+    pub fn with_connect_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+impl<P, W> Transport<P> for Sockets<W>
+where
+    P: Protocol<Dial = Request<NoBody>, Up = String, Down = String, Mode = Ordered>,
+    W: WebSocketClientExt,
+{
+    fn send(&self, dial: Request<NoBody>, _: Exchange) -> Opening<String, String, P::Lane> {
+        let options = ConnectOptions::new().with_timeout(self.timeout);
+        let backend = self.backend.clone();
+        Opening::new(async move {
+            let socket = backend.connect(dial, options).await;
+            Ok(opened(socket.map_err(ProviderError::from_transport_error)?))
+        })
+    }
 }
 
 #[cfg(test)]

@@ -241,8 +241,13 @@ then:
 
 An entry has `dir` (`up` from this side, `down` from the peer), `us` (whole
 microseconds since the session's one `Links::drive` began, never decreasing) and exactly one of
-`open`, `text` and `close`. Entry 0 is the connection's `open`. A tape holds
-at most one `up` close and exactly one `down` close. A rejected dial recorded
+`open`, `text`, `close` and `end`. Entry 0 is the connection's `open`. A tape holds
+at most one `up` close and exactly one `down` close, after which the peer
+sent nothing, or in its place one `end` as the last entry: the stream ended
+with no close frame after this side's close. Replay refuses the dial of a
+tape that ends with `end` unless the wire's `classify` keeps `Message::End`. A `text` may also hold
+`binary: true`, a message the peer sent as a binary message that is UTF-8, and
+`media`, described below. A rejected dial recorded
 through `Links` is `link: {v: 1, rejected_us: 1200}` beside the refusal: the
 microseconds, counted the same way, at which the refusal came. A reader
 refuses any other `v`, an unknown key, and a tape that breaks these rules. The
@@ -270,15 +275,17 @@ one parse of each message; the session's last scrub parses what is held again.
 `false`. `LinkRules::classify` names the layout a message is held by:
 `Layout::Whole`, or `Layout::Fields` with the fields kept, by JSON pointer
 and type. A kind with no layout, a field, a list or an object outside its
-layout, a message with a duplicate key, a binary message, a ping or pong
-from this side, and text the committed-fixture check refuses after scrubbing
-each refuse the recording. What this side sends is then not forwarded. What
+layout, a message with a duplicate key, a binary message from this side or
+one from the peer that is not UTF-8, a ping or pong from this side, a payload
+no layout declared as media, and text the committed-fixture check refuses
+after scrubbing each refuse the recording. What this side sends is then not forwarded. What
 the peer sent still reaches the session, which reads it, and the recording is
 refused. So do a transport error on a read or a write, a dial dropped before
 its reply, a dial whose method or a query's name is a credential (checked
 before the dial is made, and again when the session finishes, by which time
 its messages may have named one), a link
-that ended with no close from the peer, and one still open five seconds
+that ended with no close from the peer (unless this side had closed and
+`classify` keeps `Message::End`), and one still open five seconds
 after the test ended. While recording, the session gets a transport error
 by its kind and without its text.
 
@@ -298,7 +305,7 @@ exchange at all, HTTP ones included: its attempt file holds one line for the
 dial and one for each entry reached, with the exchange's number, the entry's
 number, direction and kind, and the engine's name for what refused it
 (`before_send`, `classify`, `layout`, `duplicate key`, `binary`, `control`,
-`unsafe`, `transport error`). Its messages name no request line. A replay
+`payload`, `unsafe`, `transport error`). Its messages name no request line. A replay
 that fails names entries, directions, kinds and, for a mismatch, the JSON
 pointer of the first difference by the recording's keys, and no value.
 
@@ -311,6 +318,28 @@ connect timeout that is shorter comes first, as it does for an accepted one.
 A send the gate refuses on replay matches no entry: it is a mismatch at the
 message's root.
 
+Audio in a field a layout declares is never held. A field a layout lists as
+`Kind::Media` is base64: the recorder decodes it, leaves `""` in the text, and holds a
+descriptor in the entry's `media`: the field's JSON pointer (`at`), the
+decoded length (`bytes`), FNV-1a 64 of the decoded bytes (`sum`), and
+`zero: true` when every byte is zero. One payload decodes to at most
+1,048,576 bytes. Two descriptors never name one field. After the layout ran,
+the gate refuses a run of 512 or more characters of the base64 alphabet
+under any layout: in a string or a key, alone or inside a longer string, also
+when it is wrapped into lines, and in text that is not JSON. The
+committed-fixture check refuses a tape that holds one. That is a backstop,
+not a proof: a shorter fragment in a field kept by `Layout::Whole` passes it,
+so a wrapper gives every kind that can hold audio a `Layout::Fields`, and
+keeps whole only kinds that cannot. On replay a `down`
+entry's media is rebuilt to its length, as zeros when `zero` and as the byte
+`0x01` otherwise, so a test asserts lengths, positions and silence, never
+samples. A message the session sends is described the same way and compared
+with its entry: where the texts agree, other audio at a media field is a
+`LinkMismatch` at `/media`; audio at another field is first a difference of
+the texts, at that field. A cell's microphone is a committed synthetic clip
+from `fixtures/clips`, admitted by the text it was made from in `clips.toml`;
+the safety suite checks the folder against that list in every feature set.
+
 Replay returns taped sockets. A dial matches only an interaction with
 `then.link`, by the request line, and an HTTP request never matches one. A
 dial whose `open` is due after its connect timeout on the link clock fails as
@@ -319,11 +348,13 @@ timed out, and leaves its tape unplayed. On a tape:
 - the k-th message the session sends is compared with the k-th `up` entry
   after scrubbing: JSON as canonical JSON, text that is not JSON as the same
   text, and a close by its code and the reason its layout keeps
-  (`LinkMismatch` names the JSON pointer of the first difference;
+  (`LinkMismatch` names the JSON pointer of the first difference, or `/media`
+  for audio that differs in a message whose text agrees;
   `LinkUnexpected` is a send the tape does not hold next, a binary message,
   ping or pong among them);
 - `down` entries are delivered in tape order, each only after every earlier
-  send that `LinkRules::causes` marks, and every earlier close, was made;
+  send that `LinkRules::causes` marks, and every earlier close, was made; an
+  `end` ends the stream;
 - a send like the first of a pair in `LinkRules::needs` is `LinkEarly` unless
   the nearest earlier event like the second, if there is one, was read;
 - `finish` fails with the first failure a link kept, and otherwise with

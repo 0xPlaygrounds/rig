@@ -43,7 +43,9 @@ use super::{
 use crate::lock;
 use crate::scrub::{Scrubber, decode_json};
 
+mod media;
 mod player;
+use media::Media;
 use player::{Due, Player, Sent};
 
 /// The format this engine writes, and the only one it reads.
@@ -90,7 +92,8 @@ impl Dir {
 }
 
 /// One event of a connection: its direction, its time in whole microseconds
-/// since [`Links::drive`] began, and exactly one of `open`, `text`, `close`.
+/// since [`Links::drive`] began, and exactly one of `open`, `text`, `close`,
+/// `end`. A `text` may also hold `media` and `binary`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
@@ -114,6 +117,15 @@ pub(crate) struct Entry {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) close: Option<Closed>,
+    /// The stream ended with no close frame, after this side's close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) end: Option<Open>,
+    /// What each media field of `text` held, in place of its payload.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) media: Vec<Media>,
+    /// The transport carried `text` as a binary message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) binary: bool,
 }
 
 /// The value of a key that is there: a null is refused, not read as no key.
@@ -142,12 +154,56 @@ pub(crate) struct Closed {
 }
 
 impl Entry {
+    /// An entry with no payload yet.
+    pub(crate) fn at(dir: Dir, us: u64) -> Self {
+        let (open, text, close, end) = (None, None, None, None);
+        let (media, binary) = (Vec::new(), false);
+        Self {
+            dir,
+            us,
+            open,
+            text,
+            close,
+            end,
+            media,
+            binary,
+        }
+    }
+
     fn kind(&self) -> &'static str {
-        match (&self.open, &self.text, &self.close) {
-            (Some(_), None, None) => "open",
-            (None, Some(_), None) => "text",
-            (None, None, Some(_)) => "close",
+        let text_only = self.text.is_some() || (self.media.is_empty() && !self.binary);
+        match (&self.open, &self.text, &self.close, &self.end) {
+            _ if !text_only => "invalid",
+            (Some(_), None, None, None) => "open",
+            (None, Some(_), None, None) => "text",
+            (None, None, Some(_), None) => "close",
+            (None, None, None, Some(_)) => "end",
             _ => "invalid",
+        }
+    }
+
+    /// Why this entry's `text` cannot be committed or replayed: a media
+    /// descriptor that does not fit it, or a payload nobody declared.
+    fn check_text(&self) -> std::result::Result<(), String> {
+        let Some(text) = &self.text else {
+            return Ok(());
+        };
+        let Ok(message) = decode_json(text) else {
+            let plain = self.media.is_empty() && !media::payload(text);
+            return plain
+                .then_some(())
+                .ok_or_else(|| "text that is not JSON holds media or a payload".to_owned());
+        };
+        self.media
+            .iter()
+            .try_for_each(|item| item.check(&message))?;
+        let mut places = self.media.iter().map(|item| &item.at);
+        if places.any(|at| self.media.iter().filter(|item| item.at == *at).count() > 1) {
+            return Err("two media descriptors name one field".to_owned());
+        }
+        match media::undeclared(&message) {
+            true => Err("a message holds a payload no layout declared".to_owned()),
+            false => Ok(()),
         }
     }
 }
@@ -155,8 +211,11 @@ impl Entry {
 impl Link {
     /// Why this link cannot be replayed or committed: an unknown format, an
     /// entry with no payload key or two, a tape that does not begin with
-    /// the connection's `open` or holds another, a time that goes back, or
-    /// closes other than at most one `up` and exactly one `down`.
+    /// the connection's `open` or holds another, a time that goes back,
+    /// closes other than at most one `up` and exactly one `down` (an `end`
+    /// stands for the `down` one, as the last entry and only after the `up`
+    /// one), a `down` entry after the peer's close, media that does not fit
+    /// its message, or an undeclared payload.
     pub(crate) fn check(&self) -> std::result::Result<(), String> {
         if self.v != FORMAT {
             return Err(format!("link format {} is not {FORMAT}", self.v));
@@ -183,6 +242,9 @@ impl Link {
             if entry.us < last {
                 return Err(format!("entry {index} goes back in time"));
             }
+            if entry.dir == Dir::Down && closes[1] > 0 {
+                return Err(format!("entry {index} comes after the peer's close"));
+            }
             if let Some(close) = &entry.close {
                 if close.code.is_some() != close.reason.is_some() {
                     return Err(format!(
@@ -191,12 +253,27 @@ impl Link {
                 }
                 closes[usize::from(entry.dir == Dir::Down)] += 1;
             }
+            if entry.end.is_some() {
+                let last = index + 1 == self.tape.len();
+                if !(last && entry.dir == Dir::Down && closes == [1, 0]) {
+                    return Err(format!(
+                        "entry {index}: an `end` is the last entry, `down`, after this side's close"
+                    ));
+                }
+                closes[1] += 1;
+            }
+            if entry.binary && entry.dir != Dir::Down {
+                return Err(format!("entry {index}: only a `down` text is `binary`"));
+            }
+            entry
+                .check_text()
+                .map_err(|why| format!("entry {index}: {why}"))?;
             last = entry.us;
         }
         match (self.tape.is_empty(), closes) {
             (false, [0 | 1, 1]) => Ok(()),
             _ => Err(
-                "a tape holds its `open`, at most one `up` close and exactly one `down` close"
+                "a tape holds its `open`, at most one `up` close and exactly one `down` close or `end`"
                     .to_owned(),
             ),
         }
@@ -234,15 +311,22 @@ fn scrubbed(scrubber: &mut Scrubber, text: &str, json: Option<Value>) -> String 
 
 /// The gate: the only way text of a message or of a close reason is held, on
 /// a tape or to be compared with one. It is [`scrubbed`], and text the
-/// committed-fixture check refuses even then is not held at all.
+/// committed-fixture check refuses even then is not held at all. Nor is
+/// text that holds a payload no layout declared as media.
 fn held(
     scrubber: &mut Scrubber,
     text: &str,
     json: Option<Value>,
 ) -> std::result::Result<String, &'static str> {
+    let payload = json
+        .as_ref()
+        .map_or_else(|| media::payload(text), media::undeclared);
     let held = scrubbed(scrubber, text, json);
     let unsafe_ = super::artifact_safety_failures(std::path::Path::new(""), &held);
-    unsafe_.is_empty().then_some(held).ok_or("unsafe")
+    match payload {
+        true => Err("payload"),
+        false => unsafe_.is_empty().then_some(held).ok_or("unsafe"),
+    }
 }
 
 /// A close as it is held under its `layout`: its reason through [`held`]
@@ -283,6 +367,8 @@ pub enum Message<'a> {
     Text(&'a str),
     /// A close, with its code and reason when it has a status.
     Close(Option<(u16, &'a str)>),
+    /// The stream ended with no close frame.
+    End,
 }
 
 /// The type of a kept field.
@@ -296,12 +382,16 @@ pub enum Kind {
     Bool,
     /// Null.
     Null,
+    /// A string that is standard base64 of audio. It is never held: the
+    /// entry keeps its length, its checksum and whether it is all zeros.
+    Media,
 }
 
 /// What is kept of a message of one kind.
 #[derive(Clone, Copy, Debug)]
 pub enum Layout {
-    /// Every field, after the scrubber. For a close, its reason too.
+    /// Every field, after the scrubber. For a close, its reason too. A
+    /// message that holds a long base64 string is refused under it.
     Whole,
     /// These fields only, each by its JSON pointer (an array index is `*`, so
     /// no key may be) and type. A field, a list or an object outside the list
@@ -309,19 +399,24 @@ pub enum Layout {
     Fields(&'static [(&'static str, Kind)]),
 }
 
-/// "The value at this JSON pointer is one of these strings."
+/// "The value at this JSON pointer is one of these strings", or, with no
+/// strings, "this JSON pointer holds a value".
 #[derive(Clone, Copy, Debug)]
 pub struct Like {
     /// The JSON pointer.
     pub pointer: &'static str,
-    /// The values.
+    /// The values. Empty: any value.
     pub values: &'static [&'static str],
 }
 
 impl Like {
     fn is(&self, message: &Value) -> bool {
-        let value = message.pointer(self.pointer).and_then(Value::as_str);
-        value.is_some_and(|value| self.values.contains(&value))
+        let value = message.pointer(self.pointer);
+        let listed = value.and_then(Value::as_str);
+        match self.values.is_empty() {
+            true => value.is_some(),
+            false => listed.is_some_and(|value| self.values.contains(&value)),
+        }
     }
 }
 
@@ -346,7 +441,8 @@ pub struct LinkRules {
 
 /// What the recorder holds of `frame`, or the engine's name for what refuses
 /// it. The peer's ping or pong is not recorded, and this side's is refused.
-/// The order is parse, `before_send`, `classify`, then [`held`], the rules
+/// The peer's binary message that is UTF-8 is held as text, marked. The
+/// order is parse, `before_send`, `classify`, media, then [`held`], the rules
 /// outside the scrubber's lock.
 fn capture(
     rules: &LinkRules,
@@ -354,53 +450,72 @@ fn capture(
     dir: Dir,
     frame: &Frame,
 ) -> std::result::Result<Option<Entry>, &'static str> {
-    let entry = |text, close| Entry {
-        dir,
-        us: 0,
-        open: None,
-        text,
-        close,
-    };
     let layout = |message: &Message<'_>| {
         if dir == Dir::Up && !(rules.before_send)(message) {
             return Err("before_send");
         }
         (rules.classify)(dir, message).ok_or("classify")
     };
-    let text = match frame {
+    let (text, binary) = match frame {
         Frame::Ping(_) | Frame::Pong(_) if dir == Dir::Down => return Ok(None),
         Frame::Ping(_) | Frame::Pong(_) => return Err("control"),
-        Frame::Binary(_) => return Err("binary"),
+        Frame::Binary(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) if dir == Dir::Down => (text, true),
+            _ => return Err("binary"),
+        },
         Frame::Close(close) => {
             let status = close
                 .as_ref()
                 .map(|close| (close.code, close.reason.as_str()));
             let layout = layout(&Message::Close(status))?;
-            let held = held_close(layout, &mut lock(scrubber), status)?;
-            return Ok(Some(entry(None, Some(held))));
+            let close = Some(held_close(layout, &mut lock(scrubber), status)?);
+            return Ok(Some(Entry {
+                close,
+                ..Entry::at(dir, 0)
+            }));
         }
-        Frame::Text(text) => text,
+        Frame::Text(text) => (text.as_str(), false),
     };
-    let json = match decode_json(text) {
+    let mut json = match decode_json(text) {
         Ok(json) => Some(json),
         Err(crate::scrub::JsonFailure::DuplicateKey) => return Err("duplicate key"),
         Err(crate::scrub::JsonFailure::Invalid) => None,
     };
     let message = json.as_ref().map_or(Message::Text(text), Message::Json);
-    match (layout(&message)?, &json) {
-        (Layout::Whole, _) => {}
-        (Layout::Fields(kept), Some(json)) => fields(json, &mut String::new(), kept)?,
+    let media = match (layout(&message)?, &mut json) {
+        (Layout::Whole, _) => Vec::new(),
+        (Layout::Fields(kept), Some(json)) => described(json, kept)?,
         (Layout::Fields(_), None) => return Err("layout"),
-    }
+    };
     let held = held(&mut lock(scrubber), text, json)?;
-    Ok(Some(entry(Some(held), None)))
+    Ok(Some(Entry {
+        text: Some(held),
+        media,
+        binary,
+        ..Entry::at(dir, 0)
+    }))
 }
 
-/// Refuse what `kept` does not list at `at`: a field with its type, or a list or object over none.
-fn fields(
-    value: &Value,
-    at: &mut String,
+/// Check `message` against the fields `kept` lists, and take each media
+/// field out of it: its descriptor is returned and `""` is left in its place.
+fn described(
+    message: &mut Value,
     kept: &[(&str, Kind)],
+) -> std::result::Result<Vec<Media>, &'static str> {
+    let mut media = Vec::new();
+    let mut at = (String::new(), String::new());
+    fields(message, &mut at, kept, &mut media)?;
+    Ok(media)
+}
+
+/// Refuse what `kept` does not list at `at`: a field with its type, or a
+/// list or object over none. `at` is the place twice: as the layout names it,
+/// a list's step `*`, and as the message has it.
+fn fields(
+    value: &mut Value,
+    at: &mut (String, String),
+    kept: &[(&str, Kind)],
+    media: &mut Vec<Media>,
 ) -> std::result::Result<(), &'static str> {
     let kind = match value {
         Value::Object(_) | Value::Array(_) => None,
@@ -409,32 +524,50 @@ fn fields(
         Value::Bool(_) => Some(Kind::Bool),
         Value::Null => Some(Kind::Null),
     };
-    let listed = |(pointer, listed): &(&str, Kind)| match (kind, pointer.strip_prefix(at.as_str()))
-    {
-        (Some(kind), Some("")) => *listed == kind,
-        (None, Some(under)) => under.starts_with('/'),
-        _ => false,
-    };
-    if !(kept.iter().any(listed) || (kind.is_none() && at.is_empty())) {
+    let listed =
+        |(pointer, listed): &&(&str, Kind)| match (kind, pointer.strip_prefix(at.0.as_str())) {
+            (Some(Kind::String), Some("")) => matches!(listed, Kind::String | Kind::Media),
+            (Some(kind), Some("")) => *listed == kind,
+            (None, Some(under)) => under.starts_with('/'),
+            _ => false,
+        };
+    let found = kept.iter().find(listed);
+    if !(found.is_some() || (kind.is_none() && at.0.is_empty())) {
         return Err("layout");
     }
-    let mut under = |key: &str, value: &Value| {
-        let length = at.len();
-        at.push('/');
-        at.push_str(key);
-        let checked = fields(value, at, kept);
-        at.truncate(length);
+    if let (Some((_, Kind::Media)), Value::String(field)) = (found, &mut *value) {
+        media.push(Media::describe(&at.1, field)?);
+        field.clear();
+        return Ok(());
+    }
+    let mut under = |key: &str, step: &str, value: &mut Value| {
+        let lengths = (at.0.len(), at.1.len());
+        at.0.push('/');
+        at.0.push_str(key);
+        at.1.push('/');
+        at.1.push_str(step);
+        let checked = fields(value, at, kept, media);
+        at.0.truncate(lengths.0);
+        at.1.truncate(lengths.1);
         checked
     };
     match value {
         // A key is one escaped step of a pointer, and `*` is a list's step only.
-        Value::Object(object) => object
-            .iter()
-            .try_for_each(|(key, value)| match key.as_str() {
-                "*" => Err("layout"),
-                key => under(&key.replace('~', "~0").replace('/', "~1"), value),
-            }),
-        Value::Array(array) => array.iter().try_for_each(|value| under("*", value)),
+        Value::Object(object) => {
+            object
+                .iter_mut()
+                .try_for_each(|(key, value)| match key.as_str() {
+                    "*" => Err("layout"),
+                    key => {
+                        let key = key.replace('~', "~0").replace('/', "~1");
+                        under(&key, &key, value)
+                    }
+                })
+        }
+        Value::Array(array) => {
+            let mut items = array.iter_mut().enumerate();
+            items.try_for_each(|(index, value)| under("*", &index.to_string(), value))
+        }
         _ => Ok(()),
     }
 }
@@ -818,6 +951,12 @@ async fn replay(
         (index, link, (reply.status, reply.headers.clone(), body))
     };
     let (status, headers, body) = reply;
+    // An `end` is a tape's only where the wire's rules keep one.
+    let ends = link.tape.last().is_some_and(|last| last.end.is_some());
+    if ends && (links.0.rules.classify)(Dir::Down, &Message::End).is_none() {
+        let refused = "the tape ends with an `end`, which this wire's rules do not keep";
+        return Err(Error::permanent(std::io::Error::other(refused)));
+    }
     let clock = links.clock();
     // The reply comes when it came: a refusal at its time, and the socket
     // when its tape's `open` is due. Either is before a timeout at its instant.
@@ -934,8 +1073,18 @@ impl Stream for Taped {
                     return Poll::Pending;
                 }
             };
+            if entry.end.is_some() {
+                return Poll::Ready(None);
+            }
             let frame = match (entry.text, entry.close) {
-                (Some(text), _) => Frame::Text(text),
+                (Some(text), _) => match media::rebuild(&text, &entry.media) {
+                    Ok(text) if entry.binary => Frame::Binary(text.into()),
+                    Ok(text) => Frame::Text(text),
+                    Err(why) => {
+                        let failed = Error::permanent(std::io::Error::other(why));
+                        return Poll::Ready(Some(Err(failed)));
+                    }
+                },
                 (
                     None,
                     Some(Closed {
@@ -1067,11 +1216,8 @@ async fn record(
         held: Mutex::default(),
     });
     let open = Entry {
-        dir: Dir::Down,
-        us: 0,
         open: Some(Open {}),
-        text: None,
-        close: None,
+        ..Entry::at(Dir::Down, 0)
     };
     taping.hold(Dir::Down, "open", Ok(Some(open)));
     let sink = Box::pin(Recording {
@@ -1192,6 +1338,15 @@ impl Taping {
         held.reached += 1;
     }
 
+    /// The stream ended: hold `end` unless the peer's close was read, in
+    /// which case the tape is whole without it.
+    fn end(&self, end: std::result::Result<Option<Entry>, &'static str>) {
+        let closed = |entry: &Entry| entry.dir == Dir::Down && entry.close.is_some();
+        if !lock(&self.held).tape.iter().any(closed) {
+            self.hold(Dir::Down, "end", end);
+        }
+    }
+
     /// Capture `frame` through the rules, before it is forwarded or read on.
     fn capture(&self, dir: Dir, frame: &Frame) -> std::result::Result<Option<Entry>, &'static str> {
         capture(&self.rules, &self.recorder.scrubber, dir, frame)
@@ -1291,7 +1446,16 @@ impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame>> + Send>>> {
                 self.taping.hold(Dir::Down, kind(frame), captured);
             }
             Some(Err(_)) => self.taping.hold(Dir::Down, "error", Err("transport error")),
-            None => {}
+            // The stream ended. With no close frame read, that is an entry
+            // of its own where the rules keep one.
+            None => {
+                let ended = (self.taping.rules.classify)(Dir::Down, &Message::End);
+                let end = Entry {
+                    end: Some(Open {}),
+                    ..Entry::at(Dir::Down, 0)
+                };
+                self.taping.end(ended.map(|_| Some(end)).ok_or("classify"));
+            }
         };
         Poll::Ready(next)
     }

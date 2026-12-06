@@ -1,0 +1,476 @@
+//! The voice cell every live provider records: a spoken question that gets a
+//! long answer, a second question spoken over that answer, one tool call,
+//! its result, the answer to it, and an orderly close. One driver runs it on
+//! any [`Voice`] machine; the microphone is a committed synthetic clip.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use futures::future::{Either, select};
+use futures::{FutureExt, SinkExt, StreamExt};
+use rig::completion::ToolDefinition;
+use rig::http_client::{NoBody, Request};
+use rig::link::socket::Sockets;
+use rig::link::{Ordered, Protocol};
+use rig::live::{LiveEvent, LiveLane, LiveRequest, LiveSetup, ReplyStatus, Voice};
+use rig::session::{Clock, Session};
+use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
+use rig_cassette::http::link::{Like, LinkRules, LinkSockets, Links};
+use rig_cassette::http::{CassetteError, ProviderCassette};
+use serde_json::{Value, json};
+
+/// The microphone's frame: 100 ms.
+const FRAME: Duration = Duration::from_millis(100);
+
+/// How much of the first reply the person is taken to have heard at the cut.
+const HEARD: Duration = Duration::from_millis(600);
+
+/// How much of the first reply has come when the person speaks over it.
+const BARGE: Duration = Duration::from_millis(800);
+
+fn clips() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/clips")
+}
+
+/// The samples of the clip `name`, at 8 kHz.
+fn clip(name: &str) -> Vec<i16> {
+    let file = std::fs::read(clips().join(format!("{name}.wav"))).expect("the clip");
+    let samples = file.get(44..).expect("a header").chunks_exact(2);
+    samples
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect()
+}
+
+/// `samples` at `factor` times their rate, each gap filled along a straight line.
+fn upsampled(samples: &[i16], factor: i32) -> Vec<u8> {
+    let next = samples.iter().skip(1).chain(samples.last());
+    let steps = samples.iter().zip(next).flat_map(|(from, to)| {
+        let (from, to) = (i32::from(*from), i32::from(*to));
+        (0..factor).map(move |step| (from + (to - from) * step / factor) as i16)
+    });
+    steps.flat_map(i16::to_le_bytes).collect()
+}
+
+/// What the cell's session is set up with, on any provider.
+pub fn setup(model: &str) -> LiveSetup {
+    let city =
+        json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]});
+    let name = "get_weather".try_into().expect("a tool name");
+    let instructions = "When asked for a story, tell a long one. Answer any other question in one short \
+        sentence. For any question about the weather, call get_weather, and say what it answers.";
+    LiveSetup {
+        model: model.to_owned(),
+        instructions: instructions.to_owned(),
+        voice: None,
+        tools: vec![ToolDefinition::new(
+            name,
+            "The weather in a city right now.",
+            city,
+        )],
+        extra: None,
+    }
+}
+
+/// What the scenario gave.
+#[derive(Debug, Default)]
+pub struct Told {
+    pub session: Option<String>,
+    pub model: String,
+    /// What the provider heard the person say.
+    pub heard: String,
+    /// Each reply by its number: how it ended, the bytes of audio emitted
+    /// for it, and what it said.
+    pub replies: Vec<(u64, Option<ReplyStatus>, usize, String)>,
+    pub tool_calls: Vec<(String, String)>,
+    /// The provider reported the person speaking.
+    pub person_started: usize,
+    pub truncated: Option<Duration>,
+    /// Chunks of the cut reply that came after the cut and were held back.
+    pub held: u64,
+    /// Chunks of the first reply that were emitted after its cut was asked.
+    pub after_cut: usize,
+    /// The reason the provider gave when it ended the session itself.
+    pub ended: Option<String>,
+    /// Every chunk of a reply began where the one before it ended.
+    pub contiguous: bool,
+    pub errors: Vec<String>,
+}
+
+impl Told {
+    fn reply(&mut self, reply: u64) -> &mut (u64, Option<ReplyStatus>, usize, String) {
+        if !self.replies.iter().any(|(number, ..)| *number == reply) {
+            self.replies.push((reply, None, 0, String::new()));
+        }
+        let at = self
+            .replies
+            .iter()
+            .position(|(number, ..)| *number == reply);
+        &mut self.replies[at.expect("just pushed")]
+    }
+
+    /// The reply that answered the tool's result: the last one said to its end.
+    pub fn answer(&self) -> Option<&(u64, Option<ReplyStatus>, usize, String)> {
+        let said = |reply: &&(u64, Option<ReplyStatus>, usize, String)| {
+            reply.1 == Some(ReplyStatus::Completed)
+        };
+        self.replies.iter().rev().find(said)
+    }
+}
+
+/// Run the scenario on `machine` over the cassette's links, and return what
+/// the session told. `held` reads the machine's count of held-back audio.
+///
+/// The microphone sends one frame every 100 ms from the moment the session
+/// is ready: the first clip, silence, the second clip once 800 ms of the
+/// first reply has come, then silence. The reply is cut when the provider
+/// reports the person, or, with `cut_at_barge`, when the second clip
+/// starts. The tool call is answered at once, and the session is closed when
+/// a reply after the tool's result was said to its end. The session's
+/// sockets are `backend`: the links' own, or ones made wrong on purpose.
+pub async fn two_turns_a_cut_and_a_tool<M>(
+    machine: M,
+    dial: <M::Link as Protocol>::Dial,
+    (links, backend): (&Links, impl WebSocketClientExt),
+    cut_at_barge: bool,
+    held: fn(&M) -> u64,
+) -> Told
+where
+    M: Voice,
+    M::Link: Protocol<
+            Dial = rig::http_client::Request<rig::http_client::NoBody>,
+            Up = String,
+            Down = String,
+            Lane = LiveLane,
+            Mode = Ordered,
+        >,
+{
+    let clock = links.clock();
+    let factor = i32::try_from(M::INPUT.rate / 8_000).expect("a small factor");
+    let frame = (M::INPUT.rate as usize / 10) * 2;
+    let frames = |name: &str| -> VecDeque<Vec<u8>> {
+        let audio = upsampled(&clip(name), factor);
+        audio.chunks(frame).map(<[u8]>::to_vec).collect()
+    };
+    let mut session = Session::open(machine, &Sockets::new(backend), dial);
+    let mut told = Told {
+        contiguous: true,
+        ..Told::default()
+    };
+    let (mut microphone, mut next_frame) = (VecDeque::new(), None::<Duration>);
+    let (mut barged, mut cut, mut answered, mut closing) = (false, false, false, false);
+    let mut placed: Vec<(u64, Duration)> = Vec::new();
+    let deadline = Duration::from_secs(90);
+    loop {
+        // Turn the session until the microphone's next frame is due, or the
+        // deadline is: a turn that never ends is bounded too.
+        let turned = {
+            let turn = pin!(session.turn(&clock));
+            let tick = pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
+            // The frame that is due goes first: a turn that is ready too must not hold it back.
+            match select(tick, turn).await {
+                Either::Left(((), _)) => None,
+                Either::Right((turned, _)) => Some(turned),
+            }
+        };
+        // A failure names its step only: the record command keeps this output.
+        assert!(clock.now() < deadline, "the scenario did not end");
+        let over = match turned {
+            Some(Ok(over)) => over.is_break(),
+            Some(Err(_)) => panic!("the session failed"),
+            None => {
+                let audio = microphone.pop_front().unwrap_or_else(|| vec![0; frame]);
+                let sent = session.command(clock.now(), LiveRequest::Audio(audio.into()));
+                assert!(sent.is_ok(), "a microphone frame was refused");
+                next_frame = next_frame.map(|at| at + FRAME);
+                false
+            }
+        };
+        // What the last turn told is read before the session is left.
+        while let Some(event) = session.event() {
+            let now = clock.now();
+            let mut ask = |request: LiveRequest| {
+                let asked = session.command(now, request);
+                assert!(asked.is_ok(), "a request was refused");
+            };
+            match event {
+                LiveEvent::Ready { session, model } => {
+                    (told.session, told.model) = (session, model);
+                    microphone = frames("sea_story");
+                    next_frame = Some(now + FRAME);
+                }
+                LiveEvent::Audio(chunk) => {
+                    told.after_cut += usize::from(cut && chunk.reply == 1);
+                    let end = chunk.at + chunk.format.duration(chunk.data.len() as u64);
+                    let before = placed.iter_mut().find(|(reply, _)| *reply == chunk.reply);
+                    match before {
+                        Some((_, at)) => told.contiguous &= std::mem::replace(at, end) == chunk.at,
+                        None => {
+                            told.contiguous &= chunk.at.is_zero();
+                            placed.push((chunk.reply, end));
+                        }
+                    }
+                    told.reply(chunk.reply).2 += chunk.data.len();
+                    if chunk.reply == 1 && end >= BARGE && !std::mem::replace(&mut barged, true) {
+                        microphone = frames("paris_weather");
+                        if cut_at_barge && !std::mem::replace(&mut cut, true) {
+                            ask(LiveRequest::Cut {
+                                reply: 1,
+                                played: HEARD,
+                            });
+                        }
+                    }
+                }
+                LiveEvent::PersonStarted => {
+                    told.person_started += 1;
+                    if barged && !std::mem::replace(&mut cut, true) {
+                        ask(LiveRequest::Cut {
+                            reply: 1,
+                            played: HEARD,
+                        });
+                    }
+                }
+                LiveEvent::ToolCall {
+                    call,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    told.tool_calls.push((name, arguments));
+                    let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                    ask(LiveRequest::ToolResult { call, output });
+                    answered = true;
+                }
+                LiveEvent::ReplyEnded { reply, status } => {
+                    let said = status == ReplyStatus::Completed && told.reply(reply).2 > 0;
+                    told.reply(reply).1 = Some(status);
+                    if answered && said && !std::mem::replace(&mut closing, true) {
+                        next_frame = None;
+                        ask(LiveRequest::Close);
+                    }
+                }
+                LiveEvent::Heard(text) => told.heard.push_str(&text),
+                LiveEvent::Said { reply, text } => told.reply(reply).3.push_str(&text),
+                LiveEvent::Truncated { played, .. } => told.truncated = Some(played),
+                LiveEvent::Error(error) => told.errors.push(error.to_string()),
+                LiveEvent::ReplyStarted { reply } => drop(told.reply(reply)),
+                LiveEvent::Ended(reason) => told.ended = Some(reason),
+                LiveEvent::PersonStopped | LiveEvent::NotTruncated { .. } => {}
+            }
+        }
+        if over {
+            break;
+        }
+    }
+    told.held = held(session.machine());
+    told
+}
+
+/// What every provider's cell holds of the scenario.
+pub fn assert_two_turns_a_cut_and_a_tool(told: &Told) {
+    assert!(told.errors.is_empty(), "the provider told an error");
+    assert!(told.contiguous, "a reply's audio has no gap and no overlap");
+    let first = told.replies.first().expect("a first reply");
+    assert_eq!(
+        (first.0, &first.1),
+        (1, &Some(ReplyStatus::Cut)),
+        "the first reply was cut"
+    );
+    assert!(first.2 > 0, "some of it was heard before the cut");
+    assert_eq!(told.after_cut, 0, "none of it was emitted after the cut");
+    assert_eq!(told.tool_calls.len(), 1, "one tool call");
+    let answer = told.answer().expect("a reply said to its end");
+    assert!(answer.0 > 1 && answer.2 > 0, "a later reply has audio");
+    let said = answer.3.to_lowercase();
+    assert!(
+        said.contains("18") || said.contains("eighteen"),
+        "the answer says what the tool gave"
+    );
+    assert!(
+        told.heard.to_lowercase().contains("paris"),
+        "the second question was heard"
+    );
+}
+
+/// Whether a voice message that is kept whole may be: it holds no string
+/// under a key named `audio` or `data`, and nothing under a key that names
+/// a handle or a secret.
+pub fn kept_whole(message: &Value) -> bool {
+    let named =
+        |key: &str, words: [&str; 2]| words.iter().any(|word| key.to_lowercase().contains(word));
+    match message {
+        Value::Array(items) => items.iter().all(kept_whole),
+        Value::Object(fields) => fields.iter().all(|(key, value)| {
+            let payload = matches!(key.as_str(), "audio" | "data") && value.is_string();
+            let credential = named(key, ["handle", "secret"]) && !value.is_null();
+            !payload && !credential && kept_whole(value)
+        }),
+        _ => true,
+    }
+}
+
+/// How a session is made wrong: counted in its text sends, from 0.
+#[derive(Clone, Copy, Debug)]
+pub enum Fault {
+    /// Right after `.0` sends it makes one more, before it read anything new.
+    Hasty(usize),
+    /// It makes `.0` sends and then no other, and goes on reading.
+    Mute(usize),
+}
+
+/// A session's sockets, made wrong by a [`Fault`]. It counts what the session read.
+#[derive(Clone)]
+pub struct Wrong {
+    backend: LinkSockets,
+    fault: Fault,
+    reads: Arc<AtomicUsize>,
+}
+
+impl WebSocketClientExt for Wrong {
+    async fn connect(
+        &self,
+        request: Request<NoBody>,
+        options: ConnectOptions,
+    ) -> rig::http_client::Result<WebSocket> {
+        let mut socket = self.backend.connect(request, options).await?;
+        let (fault, reads, mut made) = (self.fault, self.reads.clone(), 0);
+        let extra = || Frame::Text("{}".to_owned());
+        if matches!(fault, Fault::Hasty(0)) {
+            // The replay keeps why it refused this send; the session goes on to meet it.
+            let _refused = socket.sink.send(extra()).await;
+        }
+        let sink = socket.sink.with_flat_map(move |frame| {
+            made += 1;
+            let sent = match fault {
+                Fault::Hasty(after) if made == after => vec![frame, extra()],
+                Fault::Mute(after) if made > after => Vec::new(),
+                Fault::Hasty(_) | Fault::Mute(_) => vec![frame],
+            };
+            futures::stream::iter(sent.into_iter().map(Ok))
+        });
+        let stream = socket.stream.inspect(move |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+        });
+        Ok(WebSocket {
+            sink: Box::pin(sink),
+            stream: Box::pin(stream),
+            ..socket
+        })
+    }
+}
+
+/// Run `session` on sockets made wrong by `fault` over a replayed fixture.
+/// Returns how many messages it read, and what the replay failed with.
+pub async fn wrong<S: Future>(
+    (cassette, links): (ProviderCassette, Links),
+    fault: Fault,
+    session: impl FnOnce(Wrong) -> S,
+) -> (usize, Option<CassetteError>) {
+    let (backend, reads) = (links.sockets(), Arc::default());
+    let wrong = Wrong {
+        backend,
+        fault,
+        reads: Arc::clone(&reads),
+    };
+    // The wrong session fails or never ends: what the replay kept is what is asked.
+    let _failed = AssertUnwindSafe(links.try_drive(session(wrong)))
+        .catch_unwind()
+        .await;
+    (
+        reads.load(Ordering::SeqCst),
+        cassette.try_finish().await.err(),
+    )
+}
+
+/// Pin the causes and needs of `rules` on the committed tape of `provider`'s
+/// `scenario`, each by a session made wrong for it, which `run` replays.
+///
+/// A send that is a cause is not made, nor any after it: the session reads
+/// nothing recorded after that send. A send that needs an event is made
+/// before that event was read: the replay fails with `LinkEarly`, at that
+/// send and naming that event. Returns each cause and need as `pinned`, or
+/// as `unpinned` where the tape cannot pin it: a cause with no event
+/// recorded right after it, and a need whose event was never recorded
+/// between two sends.
+pub async fn pin_causes_and_needs<R: Future<Output = (usize, Option<CassetteError>)>>(
+    (provider, scenario): (&str, &str),
+    rules: LinkRules,
+    run: impl Fn(Fault) -> R,
+) -> Vec<String> {
+    let path = rig_test_support::cassettes::cassette_path(provider, scenario);
+    let fixture = std::fs::read_to_string(path).expect("the fixture");
+    let fixture: Value = serde_yaml::from_str(&fixture).expect("YAML");
+    let tape = fixture.pointer("/then/link/tape").and_then(Value::as_array);
+    let entry = |entry: &Value| {
+        let text = entry.get("text").and_then(Value::as_str);
+        let json = text.and_then(|text| serde_json::from_str::<Value>(text).ok());
+        (entry.get("dir") == Some(&json!("up")), json)
+    };
+    let tape: Vec<_> = tape.expect("a tape").iter().map(entry).collect();
+    let is = |like: &Like, values: &[&str], at: usize, up: bool| {
+        let json = tape.get(at).filter(|entry| entry.0 == up);
+        let value = json.and_then(|entry| entry.1.as_ref()?.pointer(like.pointer));
+        match values.is_empty() {
+            true => value.is_some(),
+            false => value
+                .and_then(Value::as_str)
+                .is_some_and(|value| values.contains(&value)),
+        }
+    };
+    let ups = |before: usize| tape.iter().take(before).filter(|entry| entry.0).count();
+    let mut pins = Vec::new();
+    for cause in rules.causes {
+        // Each kind a cause lists is one cause; a cause that lists none is one.
+        let kinds: Vec<&[&str]> = match cause.values.is_empty() {
+            true => vec![&[]],
+            false => cause.values.chunks(1).collect(),
+        };
+        for kind in kinds {
+            let followed = |at: &usize| tape.get(at + 1).is_some_and(|next| !next.0);
+            let sent = (0..tape.len()).filter(|at| is(cause, kind, *at, true));
+            let Some(at) = sent.into_iter().find(followed) else {
+                pins.push(format!("unpinned cause {}{kind:?}", cause.pointer));
+                continue;
+            };
+            // The `open` is the dial's: what the session reads comes after it.
+            let (read, _) = run(Fault::Mute(ups(at))).await;
+            assert_eq!(
+                read,
+                at - ups(at) - 1,
+                "{}{kind:?}: muted at entry {at}",
+                cause.pointer
+            );
+            pins.push(format!("pinned cause {}{kind:?}", cause.pointer));
+        }
+    }
+    for (send, event) in rules.needs {
+        let pinned = (0..tape.len()).filter(|at| is(send, send.values, *at, true));
+        let pinned = pinned.into_iter().find_map(|at| {
+            let needs = (0..at)
+                .rev()
+                .find(|before| is(event, event.values, *before, false))?;
+            let between =
+                (needs..at).all(|between| tape.get(between).is_some_and(|entry| !entry.0));
+            between.then_some((at, needs))
+        });
+        let Some((at, needs)) = pinned else {
+            pins.push(format!("unpinned need {}{:?}", send.pointer, send.values));
+            continue;
+        };
+        let (_, fault) = run(Fault::Hasty(ups(at))).await;
+        assert!(
+            matches!(&fault, Some(CassetteError::LinkEarly { at: sent, needs: read, .. })
+                if (sent.entry, read.entry) == (at, needs)),
+            "{}{:?} at entry {at} needs entry {needs}: {fault:?}",
+            send.pointer,
+            send.values
+        );
+        pins.push(format!("pinned need {}{:?}", send.pointer, send.values));
+    }
+    pins
+}

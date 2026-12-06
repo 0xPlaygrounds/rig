@@ -21,6 +21,7 @@ pub mod embedding;
 pub mod extension;
 pub mod image_generation;
 pub mod interactions_api;
+pub mod live;
 pub mod model_listing;
 mod options;
 pub mod streaming;
