@@ -388,7 +388,8 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     out.emit(LiveEvent::ReplyStarted { reply })?;
                 }
             }
-            "response.output_audio.delta" => {
+            // Where the audio is on a track or elsewhere, none is taken from an event.
+            "response.output_audio.delta" if W::AUDIO == AudioRoute::Events => {
                 let data = decode(text(&event, "/delta"))?;
                 // Audio names its own reply: a late chunk is not the next
                 // reply's. Reply 0 is none, and audio that names none is held back.

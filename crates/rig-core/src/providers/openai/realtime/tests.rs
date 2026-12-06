@@ -660,7 +660,8 @@ fn a_cut_on_a_call_clears_what_the_provider_plays_and_what_is_in_flight_is_held_
     };
     let part = json!({"type": "response.content_part.added", "response_id": "a", "item_id": "item_a", "content_index": 0, "part": {"type": "audio"}});
     let mut bench = call();
-    bench.read([created("a"), part, buffer("started", "a")]);
+    // Audio in an event is not this wire's: the track's frames are the reply's audio.
+    bench.read([created("a"), part, buffer("started", "a"), delta("a", 320)]);
     (0..4).for_each(|_| bench.ask(frame()));
     bench.ask(cut(1));
     // Frames the provider sent before it read the cut are still on their way.
@@ -817,16 +818,17 @@ fn a_sideband_sets_what_its_setup_holds_steers_the_call_and_refuses_what_is_the_
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
 
     // It hears and plays nothing: the call's audio, turns and cuts are not its to send.
-    bench.read([created("a"), buffer("started", "a")]);
+    bench.read([created("a"), buffer("started", "a"), delta("a", 4_800)]);
     let cut = LiveRequest::Cut {
         reply: 1,
         played: Duration::ZERO,
     };
-    let audio = LiveRequest::Audio(vec![2; 480].into());
-    [audio, LiveRequest::EndOfSpeech, cut, frame()]
+    let microphone = LiveRequest::Audio(vec![2; 480].into());
+    [microphone, LiveRequest::EndOfSpeech, cut, frame()]
         .into_iter()
         .for_each(|request| bench.ask(request));
-    assert_eq!(unsupported(&bench.told()), 4);
+    let told = bench.told();
+    assert_eq!((unsupported(&told), audio(&told)), (4, vec![]));
     assert_eq!(bench.sent().len(), 1, "none of them was sent");
 
     // It sees the call's tool call and answers it, and it says what the model is to do.
