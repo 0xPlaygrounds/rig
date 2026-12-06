@@ -430,3 +430,17 @@ async fn once_a_link_is_refused_the_attempt_holds_no_payload_of_any_link() {
         "{kept}"
     );
 }
+
+#[test]
+fn a_rebuild_that_leaves_a_field_off_its_descriptors_length_is_refused() {
+    let at = |bytes| Media {
+        at: "/audio".to_owned(),
+        bytes,
+        zero: false,
+    };
+    let text = r#"{"type":"sound","audio":""}"#;
+    assert!(media::rebuild(text, &[at(960)]).is_ok());
+    // Two descriptors of one place: the field cannot be both lengths.
+    let why = media::rebuild(text, &[at(960), at(961)]).expect_err("a length is off");
+    assert!(why.contains("`/audio`") && !why.contains("AQEB"), "{why}");
+}

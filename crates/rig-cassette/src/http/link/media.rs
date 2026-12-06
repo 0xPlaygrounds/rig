@@ -60,7 +60,7 @@ impl Media {
     }
 }
 
-/// `text` with each media field rebuilt from its descriptor.
+/// `text` with each media field rebuilt from its descriptor, to its length.
 pub(crate) fn rebuild(text: &str, media: &[Media]) -> Result<String, String> {
     if media.is_empty() {
         return Ok(text.to_owned());
@@ -71,7 +71,11 @@ pub(crate) fn rebuild(text: &str, media: &[Media]) -> Result<String, String> {
         let field = field.ok_or_else(|| format!("no field at `{}`", item.at))?;
         *field = Value::String(item.rebuilt());
     }
-    Ok(message.to_string())
+    let held = |at: &str| Some(STANDARD.decode(message.pointer(at)?.as_str()?).ok()?.len());
+    match media.iter().find(|item| held(&item.at) != Some(item.bytes)) {
+        Some(item) => Err(format!("`{}` is rebuilt off its length", item.at)),
+        None => Ok(message.to_string()),
+    }
 }
 
 /// Whether `value` holds a string or a key that is a payload nobody declared.
