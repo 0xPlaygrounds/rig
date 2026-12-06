@@ -39,10 +39,10 @@ use serde_json::{Value, json};
 use super::OpenAIConfig;
 use super::realtime::refused;
 use crate::error::{EncodeError, ProviderError};
-use crate::http_client::{HttpClientExt, NoBody, Request};
+use crate::http_client::{NoBody, Request};
 use crate::live::{
     Answer, AudioFormat, AudioRoute, LiveChannel, LiveError, LiveEvent, LiveLane, LiveRequest,
-    LiveSetup, LiveSocket, LiveWire, MIC_STALE, Replies, ReplyStatus, Voice, closed, decode,
+    LiveSetup, LiveSocket, LiveWire, MIC_STALE, Offer, Replies, ReplyStatus, Voice, closed, decode,
     encode, merged, parse, text, unready,
 };
 use crate::session::{Input, Machine, Turn, Tx};
@@ -73,41 +73,23 @@ impl OpenAIConfig {
         Ok(self.headers_in_session(request, None).body(NoBody)?)
     }
 
-    /// Begin a GPT Live session over a peer connection: offer the session
-    /// description `offer` with `session`, the setup [`GptLive::for_call`]
-    /// returned, and take the answer. Its id is the session's.
-    ///
-    /// # Errors
-    ///
-    /// The provider's refusal, with its status and body, the transport's
-    /// error, or a reply that holds no answer.
-    pub async fn live_call<H: HttpClientExt>(
-        &self,
-        http: &H,
-        session: &Value,
-        offer: String,
-    ) -> Result<Answer, ProviderError> {
+    /// The offer that begins a GPT Live session over a peer connection:
+    /// the session description `offer` with `session`, the setup
+    /// [`GptLive::for_call`] returned. The answer's id is the session's.
+    pub fn live_offer(&self, session: &Value, offer: String) -> Result<Offer, EncodeError> {
         let (parts, NoBody) = self.live_sessions()?.into_parts();
         let body = json!({"session": session, "transport": {"type": "webrtc", "sdp": offer}});
-        let sent = http.send(Request::from_parts(parts, body.to_string().into()));
-        let (reply, body) = sent
-            .await
-            .map_err(ProviderError::from_transport_error)?
-            .into_parts();
-        let body = body.await.map_err(ProviderError::from_transport_error)?;
-        if !reply.status.is_success() {
-            let body = String::from_utf8_lossy(&body).into_owned();
-            return Err(ProviderError::from_http_response(reply.status, body));
-        }
-        let reply: Value = serde_json::from_slice(&body)?;
-        let sdp = text(&reply, "/transport/sdp").to_owned();
-        if sdp.is_empty() {
-            return Err(ProviderError::Response(
-                "a live session's reply holds no answer".into(),
-            ));
-        }
-        let id = Some(text(&reply, "/session/id").to_owned()).filter(|id| !id.is_empty());
-        Ok(Answer { sdp, id })
+        let request = Request::from_parts(parts, body.to_string().into());
+        Ok(Offer::json(request, |_, body| {
+            let reply: Value = serde_json::from_slice(body)?;
+            let sdp = text(&reply, "/transport/sdp").to_owned();
+            if sdp.is_empty() {
+                let why = "a live session's reply holds no answer";
+                return Err(ProviderError::Response(why.into()));
+            }
+            let id = Some(text(&reply, "/session/id").to_owned()).filter(|id| !id.is_empty());
+            Ok(Answer { sdp, id })
+        }))
     }
 }
 
@@ -134,7 +116,7 @@ impl GptLive {
 
     /// A machine for the data channel of a session begun with an offer,
     /// and the session that offer carries: give it to
-    /// [`live_call`](OpenAIConfig::live_call). The machine sends no start.
+    /// [`live_offer`](OpenAIConfig::live_offer). The machine sends no start.
     /// `heard` is the format the app decodes the session's track to.
     #[must_use]
     pub fn for_call(setup: LiveSetup, heard: AudioFormat) -> (GptLive<LiveChannel>, Value) {

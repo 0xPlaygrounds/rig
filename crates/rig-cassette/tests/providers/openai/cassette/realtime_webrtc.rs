@@ -29,7 +29,7 @@ const HEARD: AudioFormat = AudioFormat::pcm16(8_000);
 const EXCHANGE: Exchange = |config, http, offer| {
     Box::pin(async move {
         let (_, session) = Realtime::for_call(setup_for_a_call(MODEL), HEARD);
-        config.realtime_call(&http, &session, offer).await
+        config.realtime_offer(&session, offer)?.post(&http).await
     })
 };
 

@@ -451,7 +451,8 @@ fn the_offer_is_posted_as_the_sessions_transport_and_a_reply_without_an_answer_i
     );
     let post = |status, body| {
         let http = Replying(status, "", body);
-        futures::executor::block_on(config.live_call(&http, &json!({}), "v=0".into()))
+        let offer = config.live_offer(&json!({}), "v=0".into());
+        futures::executor::block_on(offer.expect("an offer").post(&http))
     };
     let answered =
         r#"{"session": {"id": "live_1"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}"#;

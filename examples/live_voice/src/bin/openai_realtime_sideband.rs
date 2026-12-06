@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
         ..LiveSetup::default()
     };
     let (machine, session) = Realtime::for_call(bare, AudioFormat::pcm16(8_000));
-    let exchange = async |offer| config.realtime_call(&http, &session, offer).await;
+    let exchange = async |offer| config.realtime_offer(&session, offer)?.post(&http).await;
     let attach = |call: Option<&str>| {
         let call = call.ok_or_else(|| anyhow!("the answer named no call"))?;
         let dial = config.realtime_sideband(call)?;

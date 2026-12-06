@@ -39,7 +39,7 @@ fn delegating() -> rig::live::LiveSetup {
 const EXCHANGE: Exchange = |config, http, offer| {
     Box::pin(async move {
         let (_, session) = GptLive::for_call(delegating(), HEARD);
-        config.live_call(&http, &session, offer).await
+        config.live_offer(&session, offer)?.post(&http).await
     })
 };
 

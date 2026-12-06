@@ -45,11 +45,11 @@ use serde_json::{Value, json};
 
 use super::OpenAIConfig;
 use crate::error::{EncodeError, ProviderError};
-use crate::http_client::{HttpClientExt, MultipartForm, NoBody, Request};
+use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::{
     Answer, AudioFormat, AudioRoute, LiveChannel, LiveError, LiveEvent, LiveLane, LiveRequest,
-    LiveSetup, LiveSideband, LiveSocket, LiveWire, MIC_STALE, Replies, ReplyStatus, Voice, closed,
-    decode, encode, merged, parse, text, unready,
+    LiveSetup, LiveSideband, LiveSocket, LiveWire, MIC_STALE, Offer, Replies, ReplyStatus, Voice,
+    closed, decode, encode, merged, parse, text, unready,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -89,37 +89,25 @@ impl OpenAIConfig {
         Ok(self.headers_in_session(request, None).body(NoBody)?)
     }
 
-    /// Begin a Realtime call: offer the session description `offer` with
-    /// `session`, the setup [`Realtime::for_call`] returned, and take the
-    /// answer. Its id is the call's, which a sideband attaches by.
-    ///
-    /// # Errors
-    ///
-    /// The provider's refusal, with its status and body, or the transport's.
-    pub async fn realtime_call<H: HttpClientExt>(
-        &self,
-        http: &H,
-        session: &Value,
-        offer: String,
-    ) -> Result<Answer, ProviderError> {
+    /// The offer of a Realtime call: the session description `offer` with
+    /// `session`, the setup [`Realtime::for_call`] returned. The answer's
+    /// id is the call's, which a sideband attaches by.
+    pub fn realtime_offer(&self, session: &Value, offer: String) -> Result<Offer, EncodeError> {
         let (parts, NoBody) = self.realtime_calls()?.into_parts();
         let form = MultipartForm::new()
             .text("sdp", offer)
             .text("session", session.to_string());
-        let sent = http.send_multipart(Request::from_parts(parts, form)).await;
-        let (reply, body) = sent
-            .map_err(ProviderError::from_transport_error)?
-            .into_parts();
-        let body = body.await.map_err(ProviderError::from_transport_error)?;
-        let sdp = String::from_utf8_lossy(&body).into_owned();
-        if !reply.status.is_success() {
-            return Err(ProviderError::from_http_response(reply.status, sdp));
-        }
-        // The id is the last step of the reply's location. One that is no text is no id.
-        let location = reply.headers.get(http::header::LOCATION);
-        let id = location.and_then(|value| value.to_str().ok()?.rsplit('/').next());
-        let id = id.filter(|id| !id.is_empty()).map(str::to_owned);
-        Ok(Answer { sdp, id })
+        Ok(Offer::form(
+            Request::from_parts(parts, form),
+            |headers, body| {
+                let sdp = String::from_utf8_lossy(body).into_owned();
+                // The id is the last step of the reply's location. One that is no text is no id.
+                let location = headers.get(http::header::LOCATION);
+                let id = location.and_then(|value| value.to_str().ok()?.rsplit('/').next());
+                let id = id.filter(|id| !id.is_empty()).map(str::to_owned);
+                Ok(Answer { sdp, id })
+            },
+        ))
     }
 }
 
@@ -161,7 +149,7 @@ impl Realtime {
 
     /// A machine for the data channel of a call, and the session the
     /// call's offer carries: give it to
-    /// [`realtime_call`](OpenAIConfig::realtime_call). The machine sends no
+    /// [`realtime_offer`](OpenAIConfig::realtime_offer). The machine sends no
     /// setup. `heard` is the format the app decodes the call's track to.
     #[must_use]
     pub fn for_call(setup: LiveSetup, heard: AudioFormat) -> (Realtime<LiveChannel>, Value) {

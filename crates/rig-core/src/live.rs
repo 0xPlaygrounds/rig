@@ -43,7 +43,7 @@ use serde_json::Value;
 
 use crate::completion::ToolDefinition;
 use crate::error::ProviderError;
-use crate::http_client::{NoBody, Request};
+use crate::http_client::{HttpClientExt, MultipartForm, NoBody, Request};
 use crate::link::{Close, Lane, Ordered, Protocol};
 use crate::session::{Machine, Turn, Tx};
 
@@ -128,6 +128,58 @@ pub struct Answer {
     pub sdp: String,
     /// The id the answering side gave the connection, if it gave one.
     pub id: Option<String>,
+}
+
+/// How a provider reads the answer in the headers and the body of a reply.
+type ReadAnswer = fn(&http::HeaderMap, &[u8]) -> Result<Answer, ProviderError>;
+
+enum Offered {
+    Form(Request<MultipartForm>),
+    Json(Request<Bytes>),
+}
+
+/// A session description offered to a provider, as the request that
+/// carries it: a provider's configuration builds one, and [`Offer::post`]
+/// sends it.
+pub struct Offer {
+    request: Offered,
+    read: ReadAnswer,
+}
+
+impl Offer {
+    /// An offer posted as a multipart form.
+    pub(crate) fn form(request: Request<MultipartForm>, read: ReadAnswer) -> Self {
+        let request = Offered::Form(request);
+        Self { request, read }
+    }
+
+    /// An offer posted as a JSON body.
+    pub(crate) fn json(request: Request<Bytes>, read: ReadAnswer) -> Self {
+        let request = Offered::Json(request);
+        Self { request, read }
+    }
+
+    /// Post the offer through `http` and read the answer.
+    ///
+    /// # Errors
+    ///
+    /// The provider's refusal, with its status and body, the transport's
+    /// error, or a reply that holds no answer.
+    pub async fn post<H: HttpClientExt>(self, http: &H) -> Result<Answer, ProviderError> {
+        let sent = match self.request {
+            Offered::Form(request) => http.send_multipart(request).await,
+            Offered::Json(request) => http.send(request).await,
+        };
+        let (reply, body) = sent
+            .map_err(ProviderError::from_transport_error)?
+            .into_parts();
+        let body = body.await.map_err(ProviderError::from_transport_error)?;
+        if !reply.status.is_success() {
+            let body = String::from_utf8_lossy(&body).into_owned();
+            return Err(ProviderError::from_http_response(reply.status, body));
+        }
+        (self.read)(&reply.headers, &body)
+    }
 }
 
 /// The events on one WebSocket, with audio inside them. Its dial is the

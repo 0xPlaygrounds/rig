@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
         .to_owned();
     // The session's track is G.711: 8 kHz once decoded.
     let (machine, session) = GptLive::for_call(setup, AudioFormat::pcm16(8_000));
-    let exchange = async |offer| config.live_call(&http, &session, offer).await;
+    let exchange = async |offer| config.live_offer(&session, offer)?.post(&http).await;
     let machine = call(machine, "oai-events", exchange, alone, (&files.0, &files.1)).await?;
     println!(
         "held back: {} track frames outside any reply",

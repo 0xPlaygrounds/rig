@@ -361,13 +361,14 @@ let session = Session::open(machine, &sockets, config.realtime_socket(model)?);
 
 // After: a call. The offer carries the setup, and the tracks carry the audio.
 let (machine, offered) = Realtime::for_call(setup, AudioFormat::pcm16(8_000));
-let exchange = async |offer| config.realtime_call(&http, &offered, offer).await;
+let exchange = async |offer| config.realtime_offer(&offered, offer)?.post(&http).await;
 let connection = rig_webrtc::WebRtc::new(socket, clock).label("oai-events").dial(exchange).await?;
 let session = Session::new(machine, connection.channel.opening());
 ```
 
-- **The setup** goes with the offer (`OpenAIConfig::realtime_call`,
-  `OpenAIConfig::live_call`), so the machine sends none on the channel.
+- **The setup** goes with the offer (`OpenAIConfig::realtime_offer`,
+  `OpenAIConfig::live_offer`, posted with `live::Offer::post`), so the
+  machine sends none on the channel.
 - **The microphone** is the track the app sends on. `LiveRequest::Audio` is
   refused on this wire.
 - **A reply's audio** is the track the app reads. A track names no reply,

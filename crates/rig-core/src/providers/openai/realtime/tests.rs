@@ -561,7 +561,8 @@ fn the_offer_is_posted_to_the_calls_endpoint_and_a_refusal_is_the_providers_erro
         "wss://api.openai.com/v1/realtime?call_id=rtc_1"
     );
     let post = |http: Replying| {
-        futures::executor::block_on(config.realtime_call(&http, &json!({}), "v=0".into()))
+        let offer = config.realtime_offer(&json!({}), "v=0".into());
+        futures::executor::block_on(offer.expect("an offer").post(&http))
     };
     let answer = post(Replying(201, "/v1/realtime/calls/rtc_1", "v=0 answer")).expect("an answer");
     assert_eq!(

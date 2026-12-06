@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
     // The call's track is G.711: 8 kHz once decoded.
     let (machine, session) =
         Realtime::for_call(live_voice::setup(&model)?, AudioFormat::pcm16(8_000));
-    let exchange = async |offer| config.realtime_call(&http, &session, offer).await;
+    let exchange = async |offer| config.realtime_offer(&session, offer)?.post(&http).await;
     let machine = call(machine, "oai-events", exchange, alone, (&files.0, &files.1)).await?;
     println!(
         "held back: {} track frames outside any reply",
