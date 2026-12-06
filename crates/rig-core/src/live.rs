@@ -1,8 +1,8 @@
 //! The vocabulary of a live voice session: what an app asks ([`LiveRequest`])
 //! and is told ([`LiveEvent`]), audio as chunks placed in the reply they
 //! belong to, and the setup every provider's machine reads. A provider's
-//! machine is a [`Voice`]: an app written against these types runs on any
-//! of them. This module names no provider.
+//! machine on a wire that carries audio in its events is a [`Voice`]: an app
+//! written against these types runs on any of them. This module names no provider.
 //!
 //! A machine is a pure [`Machine`]: a [`Session`](crate::session::Session)
 //! runs it on a link. A [`LiveWire`] says where the audio travels:

@@ -298,7 +298,7 @@ mapping, so authorization failures do not become recreation loops.
 `LiveRequest` (microphone audio, text, a cut, a tool result, a close) and reads
 `LiveEvent` (what was heard and said, a reply's audio as `AudioChunk`s placed in
 their reply, tool calls, how each reply ended, the provider's errors). Each
-provider is one machine that implements `Voice`:
+provider is one machine that, on a wire with audio in its events, implements `Voice`:
 `providers::openai::realtime::Realtime`, `providers::openai::gpt_live::GptLive`
 and `providers::gemini::live::GeminiLive`. A `Session` runs a machine on a
 link; `link::socket::Sockets` opens one over a WebSocket backend, and the
