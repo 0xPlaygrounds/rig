@@ -6,7 +6,10 @@
 //!
 //! A track's frames cross a socket as runs: one JSON message for up to
 //! [`RUN`] frames, their audio decoded to PCM in a media field, so that a
-//! tape holds each run's length and silence and no sound.
+//! tape holds each run's length and silence and no sound. A run read from
+//! a track is all silence or holds none, and a frame that is nearly silent
+//! is made silent before it is recorded: replay gives a session each frame
+//! as silence or as sound, as the recording did.
 
 use std::convert::Infallible;
 use std::ops::ControlFlow;
@@ -73,6 +76,27 @@ fn run(frames: &[Audio]) -> Option<Frame> {
         run["gap"] = Value::Bool(true);
     }
     Some(Frame::Text(run.to_string()))
+}
+
+/// The loudest sample of a frame that is recorded as silence. A machine
+/// that tells silence by a threshold no higher than this hears in replay
+/// what it heard live: replay's sound is louder.
+const QUIET: u16 = 64;
+
+/// Whether a frame decodes to digital silence. A frame of no G.711 codec does not.
+fn silent(frame: &Audio) -> bool {
+    Law::of(frame.codec).is_some_and(|law| law.decode(&frame.data).iter().all(|at| *at == 0))
+}
+
+/// `frame`, as digital silence if no sample of it is louder than [`QUIET`].
+fn squelched(mut frame: Audio) -> Audio {
+    if let Some(law) = Law::of(frame.codec) {
+        let samples = law.decode(&frame.data);
+        if samples.iter().all(|at| at.unsigned_abs() <= QUIET) {
+            frame.data = law.encode(&vec![0; samples.len()]);
+        }
+    }
+    frame
 }
 
 /// The frames of a run, numbered in time from `time`.
@@ -381,12 +405,25 @@ impl<W: WebSocketClientExt> WebSocketClientExt for Peers<W> {
                     .take()
                     .ok_or_else(twice)?;
                 let session = Session::new(Speaker::default(), subscribe.opening());
-                let mut held = Vec::new();
+                let mut held = Vec::<Audio>::new();
+                // A run is all silence or holds none, so that a tape says of
+                // each frame whether it sounded: a frame of the other kind
+                // ends the run before it.
                 let down = move |frame: Option<Audio>| {
-                    let whole = frame.is_none();
+                    let frame = frame.map(squelched);
+                    let turns = match (&frame, held.last()) {
+                        (Some(frame), Some(last)) => silent(frame) != silent(last),
+                        _ => false,
+                    };
+                    let whole = frame.is_none() || turns || held.len() + 1 >= RUN;
+                    let before = turns.then(|| std::mem::take(&mut held));
                     held.extend(frame);
-                    (held.len() >= RUN || (whole && !held.is_empty()))
-                        .then(|| run(&std::mem::take(&mut held)))?
+                    let ended = match before {
+                        Some(before) => before,
+                        None if whole => std::mem::take(&mut held),
+                        None => return None,
+                    };
+                    run(&ended)
                 };
                 let up = |_| Ok(Vec::<Hush>::new());
                 Ok(socket(session, down, up, http::HeaderMap::new()))

@@ -493,7 +493,10 @@ pub async fn pin_causes_and_needs<R: Future<Output = (usize, Option<CassetteErro
 /// it answers the tool call, and the call's own session does not; it is
 /// closed first, and the call once it ended. The reply is cut when the
 /// provider reports the person, or, with `cut_at_barge`, when the second
-/// clip starts. Every session is turned until all are over.
+/// clip starts. A second question that gets no tool call within five
+/// seconds of its end is asked again, twice at most: a provider that
+/// speaks may not hear what is said over it. Every session is turned until
+/// all are over.
 pub async fn two_turns_a_cut_and_a_tool_on_a_call<M, S>(
     machine: M,
     call: crate::peer::Call,
@@ -532,6 +535,8 @@ where
     let (mut microphone, mut next_frame, mut sent) = (VecDeque::new(), None::<Duration>, 0_u64);
     let (mut barged, mut cut, mut answered, mut closing) = (false, false, false, false);
     let mut closed = false;
+    // Runs of silence since the second question ran out, and how often it was asked again.
+    let (mut unanswered, mut again) = (0_u32, 0_u32);
     let mut placed: Vec<(u64, Duration)> = Vec::new();
     // Which sessions are over: the channel's, the two tracks'.
     let mut over = [false; 3];
@@ -580,6 +585,13 @@ where
         let now = clock.now();
         assert!(now < deadline, "the scenario did not end");
         if next_frame.is_some_and(|at| now >= at) && !over[1] {
+            unanswered = match barged && !answered && microphone.is_empty() {
+                true => unanswered + 1,
+                false => 0,
+            };
+            if unanswered > 50 && again < 2 {
+                (microphone, unanswered, again) = (frames("paris_weather"), 0, again + 1);
+            }
             for _ in 0..crate::peer::RUN {
                 let frame = microphone
                     .pop_front()
