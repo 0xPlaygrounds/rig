@@ -64,8 +64,6 @@ impl Count {
 pub(crate) struct Bytes(usize);
 
 impl Bytes {
-    pub(crate) const ZERO: Self = Self(0);
-
     pub(crate) const fn of(bytes: usize) -> Self {
         Self(bytes)
     }
@@ -76,10 +74,6 @@ impl Bytes {
 
     pub(crate) const fn plus(self, more: Self) -> Self {
         Self(self.0.saturating_add(more.0))
-    }
-
-    pub(crate) const fn less(self, fewer: Self) -> Self {
-        Self(self.0.saturating_sub(fewer.0))
     }
 
     /// Whether `more` bytes fit under `cap` beside these.

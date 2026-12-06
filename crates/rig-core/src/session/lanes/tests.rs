@@ -412,13 +412,14 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     // Expirable: the next frame makes its room from the one that fills the cap.
     assert!(lanes.send(L::Both(1), 0, far).is_ok());
     assert!(lanes.send(L::Both(1), 1, far).is_ok());
-    assert_eq!((lanes.stats.evicted, lanes.expirable()), (1, 1));
+    assert_eq!((lanes.stats.evicted, lanes.pending(false)), (1, 1));
     assert_eq!(lanes.queued(L::Both(1)), 1);
     // A reset of a lane that holds both classes takes each out of its own total.
     assert!(lanes.send(L::Main, 1, far).is_ok());
     assert!(lanes.end(L::Main, End::Reset(RESET)).is_ok());
-    let reliable = (lanes.stats.pending_reliable, lanes.reliable_bytes);
-    let held = (reliable.0, reliable.1, lanes.expirable());
+    let reliable = super::queued(lanes.all(), true);
+    let reliable = (reliable.0.get(), reliable.1.get());
+    let held = (reliable.0, reliable.1, lanes.pending(false));
     assert_eq!((lanes.stats.cleared, held), (2, (0, 0, 1)));
     // Two lanes that expire in one turn, after drops that already filled the byte total.
     assert!(lanes.send(L::Both(1), 0, far).is_ok());
@@ -431,10 +432,16 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     assert_eq!((lanes.stats.evicted, lanes.stats.expired), (2, 2));
     assert!(lanes.stats.dropped_bytes >= usize::MAX as u64);
     // What was dropped is out of the queues exactly: both caps have their room again.
-    assert_eq!(lanes.expirable(), 0);
+    assert_eq!(lanes.pending(false), 0);
     assert!(lanes.send(L::Both(1), 0, None).is_ok());
     assert!(lanes.send(L::Both(1), 0, far).is_ok());
-    assert_eq!((lanes.reliable_bytes, lanes.expirable()), (usize::MAX, 1));
+    assert_eq!(
+        (
+            super::queued(lanes.all(), true).1.get(),
+            lanes.pending(false)
+        ),
+        (usize::MAX, 1)
+    );
     // An expirable frame found past its time at the hand-over is counted the same way.
     let now = super::At::of(std::time::Duration::from_secs(3600));
     let super::Taken::Frame(frame, receipt) = lanes.take(L::Both(1), now) else {
@@ -443,7 +450,7 @@ fn a_frame_as_large_as_the_byte_cap_leaves_no_room_and_overflows_nothing() {
     assert_eq!(frame.taken(), 0);
     lanes.sent(receipt, now);
     assert!(matches!(lanes.take(L::Both(1), now), super::Taken::Expired));
-    assert_eq!((lanes.stats.expired, lanes.expirable()), (3, 0));
+    assert_eq!((lanes.stats.expired, lanes.pending(false)), (3, 0));
 }
 
 #[test]

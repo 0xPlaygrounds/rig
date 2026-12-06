@@ -814,7 +814,8 @@ impl<M: Machine> Session<M> {
     pub fn stats(&self) -> LinkStats {
         let lanes = &self.tx.lanes;
         LinkStats {
-            pending_expirable: lanes.expirable(),
+            pending_reliable: lanes.pending(true),
+            pending_expirable: lanes.pending(false),
             oldest_wait: lanes.oldest().map(|at| lanes.now.since(at)),
             lanes: lanes.count(),
             ..lanes.stats

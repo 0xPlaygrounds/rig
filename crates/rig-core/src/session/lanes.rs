@@ -52,23 +52,32 @@ enum Sending {
 struct Held<L, U> {
     lane: L,
     queue: VecDeque<Queued<U>>,
-    expirable: Count,
-    expirable_bytes: Bytes,
     send: Sending,
     hears: bool,
     /// When the lane came to hold a reliable frame, having held none, or last had a frame taken, whichever is later.
     moved: At,
 }
 
-/// What a shed took out of a lane's queue: its frames, and of them the
-/// reliable ones with their exact bytes. `bytes` is the total to report,
-/// and stops at `u64::MAX`.
+/// What a shed took out of a lane's queue: its frames, and their bytes to
+/// report, which stop at `u64::MAX`.
 #[derive(Default)]
 struct Shed {
     frames: Count,
     bytes: u64,
-    reliable: Count,
-    reliable_bytes: Bytes,
+}
+
+/// The frames of one class queued on `lanes`, reliable or expirable, and
+/// their bytes. The queues are the only record of what is queued.
+fn queued<'a, L: 'a, U: 'a>(
+    lanes: impl IntoIterator<Item = &'a Held<L, U>>,
+    reliable: bool,
+) -> (Count, Bytes) {
+    let queued = lanes.into_iter().flat_map(|out| &out.queue);
+    let class = queued.filter(|queued| queued.until.is_none() == reliable);
+    class.fold(
+        (Count::ZERO, Bytes::default()),
+        |(frames, bytes), queued| (frames.plus(Count::ONE), bytes.plus(queued.size)),
+    )
 }
 
 /// Why the session let go of a frame it held.
@@ -113,8 +122,6 @@ impl<L: Lane, U> Held<L, U> {
         Self {
             lane,
             queue: VecDeque::new(),
-            expirable: Count::ZERO,
-            expirable_bytes: Bytes::ZERO,
             send,
             hears: lane.dir() != Dir::Up,
             moved: now,
@@ -132,33 +139,19 @@ impl<L: Lane, U> Held<L, U> {
 
     /// Whether the lane has a reliable frame queued.
     fn holds(&self) -> bool {
-        self.queue.len() > self.expirable.get()
+        self.queue.iter().any(|queued| queued.until.is_none())
     }
 
     /// Drop the queued frames `gone` selects.
     fn shed(&mut self, mut gone: impl FnMut(&Queued<U>) -> bool) -> Shed {
         let mut shed = Shed::default();
-        // Each class is summed apart: either sum is at most what its own cap admitted.
-        let (mut expirable, mut expirable_bytes) = (Count::ZERO, Bytes::ZERO);
         self.queue.retain(|queued| {
             let goes = gone(queued);
             if goes {
                 shed.add(Count::ONE, queued.size.total());
-                match queued.until {
-                    None => {
-                        shed.reliable = shed.reliable.plus(Count::ONE);
-                        shed.reliable_bytes = shed.reliable_bytes.plus(queued.size);
-                    }
-                    Some(_) => {
-                        expirable = expirable.plus(Count::ONE);
-                        expirable_bytes = expirable_bytes.plus(queued.size);
-                    }
-                }
             }
             !goes
         });
-        self.expirable = self.expirable.less(expirable);
-        self.expirable_bytes = self.expirable_bytes.less(expirable_bytes);
         shed
     }
 }
@@ -236,9 +229,8 @@ pub(super) struct Lanes<P: Protocol> {
     /// reset and a stop at their call, a finish by [`Lanes::next_end`].
     ends: VecDeque<(P::Lane, End)>,
     pub(super) limits: Limits,
-    /// Its `pending_reliable` is the count the reliable limit and a close read.
+    /// What was taken and dropped. What is queued now is counted from the queues.
     pub(super) stats: LinkStats,
-    reliable_bytes: usize,
     /// The time of the step or turn in progress.
     pub(super) now: At,
 }
@@ -251,7 +243,6 @@ impl<P: Protocol> Default for Lanes<P> {
             ends: VecDeque::new(),
             limits: Limits::default(),
             stats: LinkStats::default(),
-            reliable_bytes: 0,
             now: At::default(),
         }
     }
@@ -273,14 +264,9 @@ impl<P: Protocol> Lanes<P> {
         std::iter::once(&self.main).chain(&self.rest)
     }
 
-    /// Count what a shed dropped, and take its reliable frames out of the totals.
+    /// Count what a shed dropped.
     fn dropped(&mut self, shed: Shed, why: Dropped) {
         self.stats.record_drop(why, shed.frames, shed.bytes);
-        let reliable = &mut self.stats.pending_reliable;
-        *reliable = reliable.saturating_sub(shed.reliable.get());
-        self.reliable_bytes = self
-            .reliable_bytes
-            .saturating_sub(shed.reliable_bytes.get());
     }
 
     /// A datagram left its queue to make room: dropped, and counted.
@@ -325,12 +311,12 @@ impl<P: Protocol> Lanes<P> {
             let lane = name(lane);
             return Err(LinkError::Ended { lane, by }.into());
         }
-        let (frames, bytes) = (self.stats.pending_reliable, self.reliable_bytes);
-        let room = Bytes::of(bytes).fits(size, self.limits.reliable_bytes);
+        let (frames, bytes) = queued(self.all(), true);
+        let (frames, room) = (frames.get(), bytes.fits(size, self.limits.reliable_bytes));
         let opens = held.is_none();
         if (opens && !self.room()) || (reliable && (frames >= self.limits.reliable_frames || !room))
         {
-            let lane = name(lane);
+            let (lane, bytes) = (name(lane), bytes.get());
             return Err(LinkError::Full {
                 lane,
                 frames,
@@ -362,20 +348,18 @@ impl<P: Protocol> Lanes<P> {
             }
             Some(_) => {
                 // Room is made from the lane's oldest expirable frames.
-                while fits
-                    && !out.expirable.is_zero()
-                    && (out.expirable.get() >= limits.expirable_frames
-                        || !out.expirable_bytes.fits(size, limits.expirable_bytes))
-                {
+                let full = |out: &Held<_, _>| {
+                    let (frames, bytes) = queued([out], false);
+                    let over = frames.get() >= limits.expirable_frames;
+                    !frames.is_zero() && (over || !bytes.fits(size, limits.expirable_bytes))
+                };
+                while fits && full(out) {
                     let mut first = true;
                     let shed = out.shed(|q| q.until.is_some() && std::mem::take(&mut first));
                     evicted.add(shed.frames, shed.bytes);
                 }
                 if !fits {
                     evicted.add(Count::ONE, size.total());
-                } else {
-                    out.expirable = out.expirable.plus(Count::ONE);
-                    out.expirable_bytes = out.expirable_bytes.plus(size);
                 }
             }
         }
@@ -386,10 +370,6 @@ impl<P: Protocol> Lanes<P> {
                 size,
                 at,
             });
-        }
-        if until.is_none() {
-            self.stats.pending_reliable = self.stats.pending_reliable.saturating_add(1);
-            self.reliable_bytes = self.reliable_bytes.saturating_add(size.get());
         }
         self.dropped(evicted, Dropped::Evicted);
     }
@@ -530,26 +510,14 @@ impl<P: Protocol> Lanes<P> {
     /// Readiness, or the step before, may have taken the frame past its
     /// time, so expiry is decided here, at the time of the admission.
     pub(super) fn take(&mut self, lane: P::Lane, now: At) -> Taken<P::Lane, P::Up> {
-        let Some(out) = self.held(lane) else {
+        let head = self.held(lane).and_then(|out| out.queue.pop_front());
+        let Some(queued) = head else {
             return Taken::Nothing;
         };
-        let Some(queued) = out.queue.pop_front() else {
-            return Taken::Nothing;
-        };
-        match queued.until {
-            Some(until) => {
-                out.expirable = out.expirable.less(Count::ONE);
-                out.expirable_bytes = out.expirable_bytes.less(queued.size);
-                if until <= now {
-                    let bytes = queued.size.total();
-                    self.stats.record_drop(Dropped::Expired, Count::ONE, bytes);
-                    return Taken::Expired;
-                }
-            }
-            None => {
-                self.stats.pending_reliable = self.stats.pending_reliable.saturating_sub(1);
-                self.reliable_bytes = self.reliable_bytes.saturating_sub(queued.size.get());
-            }
+        if queued.until.is_some_and(|until| until <= now) {
+            let bytes = queued.size.total();
+            self.stats.record_drop(Dropped::Expired, Count::ONE, bytes);
+            return Taken::Expired;
         }
         let expirable = queued.until.is_some();
         Taken::Frame(Owed::new(queued.frame), Receipt { lane, expirable })
@@ -607,10 +575,8 @@ impl<P: Protocol> Lanes<P> {
         self.now = now;
         let mut gone = Shed::default();
         for out in std::iter::once(&mut self.main).chain(&mut self.rest) {
-            if !out.expirable.is_zero() {
-                let shed = out.shed(|q| q.until.is_some_and(|until| closing || until <= now));
-                gone.add(shed.frames, shed.bytes);
-            }
+            let shed = out.shed(|q| q.until.is_some_and(|until| closing || until <= now));
+            gone.add(shed.frames, shed.bytes);
         }
         match closing {
             true => self.dropped(gone, Dropped::Cleared),
@@ -632,10 +598,8 @@ impl<P: Protocol> Lanes<P> {
     /// When the session must look at its queues again: the next expiry, or
     /// the stuck bound, which a close replaces with its own.
     pub(super) fn wake_at(&self, closing: bool) -> Option<At> {
-        let expirable = self.all().filter(|out| !out.expirable.is_zero());
-        let expiry = expirable
-            .flat_map(|out| out.queue.iter().filter_map(|q| q.until))
-            .min();
+        let queued = self.all().flat_map(|out| &out.queue);
+        let expiry = queued.filter_map(|queued| queued.until).min();
         let moved = self.all().filter(|out| out.holds()).map(|out| out.moved);
         let stuck = self.limits.stuck.filter(|_| !closing).zip(moved.min());
         // A bound past what a `Duration` holds arms no timer.
@@ -659,9 +623,9 @@ impl<P: Protocol> Lanes<P> {
         self.find(lane).map_or(0, |out| out.queue.len())
     }
 
-    pub(super) fn expirable(&self) -> usize {
-        let all = self.all().map(|out| out.expirable);
-        all.fold(Count::ZERO, Count::plus).get()
+    /// The frames of one class queued now, on every lane.
+    pub(super) fn pending(&self, reliable: bool) -> usize {
+        queued(self.all(), reliable).0.get()
     }
 }
 
