@@ -107,9 +107,6 @@ and the tool stay as they are.
 - A dozen vector stores behind one interface.
 - Agents with tools, streaming and typed hooks.
 - Completion, embedding, transcription, audio and image models.
-- Live voice sessions with OpenAI Realtime, GPT Live and Gemini Live over a
-  WebSocket (feature `websocket`) and with the first two over WebRTC (feature
-  `webrtc`, from [`rig-webrtc`](crates/rig-webrtc)).
 - OpenTelemetry GenAI conventions.
 - `rig-core` and `rig-agent` build for browser WASM.
 
