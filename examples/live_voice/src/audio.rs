@@ -224,6 +224,7 @@ mod devices {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let held = shared.clone();
         let give = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            // A queue this side poisoned plays as silence: the next call here reports it.
             let mut shared = held.lock().ok();
             for frame in data.chunks_mut(channels.max(1)) {
                 let sample = shared

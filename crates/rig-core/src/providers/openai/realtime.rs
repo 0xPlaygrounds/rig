@@ -115,6 +115,7 @@ impl OpenAIConfig {
         if !reply.status.is_success() {
             return Err(ProviderError::from_http_response(reply.status, sdp));
         }
+        // The id is the last step of the reply's location. One that is no text is no id.
         let location = reply.headers.get(http::header::LOCATION);
         let id = location.and_then(|value| value.to_str().ok()?.rsplit('/').next());
         let id = id.filter(|id| !id.is_empty()).map(str::to_owned);
@@ -173,7 +174,8 @@ impl Realtime {
 
     /// A machine for a socket attached to a call. When it opens it sends
     /// the instructions, the voice, the tools and the extra fields `setup`
-    /// holds, and leaves what `setup` leaves empty as the call has it.
+    /// holds, and leaves what `setup` leaves empty as the call has it. The
+    /// model is the call's: the setup's is not sent.
     #[must_use]
     pub fn sideband(setup: LiveSetup) -> Realtime<LiveSideband> {
         Realtime::on_wire(Some(setup), FORMAT)
