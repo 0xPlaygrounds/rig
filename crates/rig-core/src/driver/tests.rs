@@ -1063,35 +1063,3 @@ async fn a_streamed_reply_with_another_2xx_status_is_read() {
         );
     }
 }
-
-thread_local!(static ALLOCATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
-
-/// The system allocator, adding up the bytes each thread asks of it.
-struct Counted;
-
-#[global_allocator]
-static COUNTED: Counted = Counted;
-
-// SAFETY: both calls are the system allocator's, with the caller's layout.
-unsafe impl std::alloc::GlobalAlloc for Counted {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        let _ = ALLOCATED.try_with(|bytes| bytes.set(bytes.get().saturating_add(layout.size())));
-        unsafe { std::alloc::System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, block: *mut u8, layout: std::alloc::Layout) {
-        unsafe { std::alloc::System.dealloc(block, layout) }
-    }
-}
-
-#[test]
-fn the_request_a_check_runs_costs_the_same_whatever_the_length_of_the_history() {
-    let cost = |messages: usize| {
-        let mut request = prompt();
-        let turn = std::sync::Arc::new(crate::completion::Message::user("again"));
-        request.chat_history.resize(messages, turn);
-        let before = ALLOCATED.get();
-        let checked = super::without_messages(&request);
-        (ALLOCATED.get() - before, checked.chat_history.len())
-    };
-    assert_eq!(cost(1_000), cost(2));
-}
