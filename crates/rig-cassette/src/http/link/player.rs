@@ -185,7 +185,14 @@ impl Player {
                     match (json(recorded), json(&sent)) {
                         (Ok(Some(recorded)), Ok(Some(sent))) => {
                             let text = difference(&recorded, &sent, String::new());
-                            text.or_else(|| (*held != media).then(|| "/media".to_owned()))
+                            // A message's keys have no order: its media are compared by place.
+                            let placed = |media: &[super::Media]| -> Vec<super::Media> {
+                                let mut placed = media.to_vec();
+                                placed.sort_by(|one, other| one.at.cmp(&other.at));
+                                placed
+                            };
+                            let media = placed(held) != placed(&media);
+                            text.or_else(|| media.then(|| "/media".to_owned()))
                         }
                         (Ok(None), Ok(None)) if recorded == sent => None,
                         _ => Some(String::new()),

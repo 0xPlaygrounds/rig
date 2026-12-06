@@ -369,6 +369,32 @@ async fn a_voice_link_records_no_audio_and_replays_its_lengths_its_binary_and_it
 }
 
 #[tokio::test]
+async fn a_send_with_its_media_fields_in_another_order_is_the_recorded_send() {
+    let (first, parts) = (
+        STANDARD.encode([1; 30]),
+        json!([{"data": STANDARD.encode([2; 60])}]),
+    );
+    let recorded = json!({"type": "sound", "audio": first, "parts": parts});
+    let replayed = json!({"parts": parts, "audio": first, "type": "sound"});
+    let sends = |message: &Value| vec![text(message.to_string()), Frame::Close(None)];
+    let (cell, live) = Cell::recording(vec![]).await;
+    let links = cell.cassette.links(VOICE, live);
+    links.drive(speak(links.clone(), sends(&recorded))).await;
+    let Cell { dir, cassette, .. } = cell;
+    cassette.try_finish().await.expect("a whole tape");
+    let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
+    let tape = try_parse_cassette_interactions(dir.path(), &yaml).expect("it parses");
+    let cell = Cell::replaying(&tape).await;
+    let links = cell.cassette.links(VOICE, Live::default());
+    let (sent, _) = links.drive(speak(links.clone(), sends(&replayed))).await;
+    assert_eq!(sent, [true; 2]);
+    cell.cassette
+        .try_finish()
+        .await
+        .expect("every entry was played");
+}
+
+#[tokio::test]
 async fn once_a_link_is_refused_the_attempt_holds_no_payload_of_any_link() {
     let whole = vec![
         Ok(text(
