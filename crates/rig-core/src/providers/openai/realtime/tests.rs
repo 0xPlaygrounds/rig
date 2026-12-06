@@ -571,6 +571,14 @@ fn the_offer_is_posted_to_the_calls_endpoint_and_a_refusal_is_the_providers_erro
     );
     let unnamed = post(Replying(201, "", "v=0 answer")).expect("an answer");
     assert_eq!(unnamed.id, None);
+    // An id is a path's last step: what follows the path is not the call's.
+    let queried = post(Replying(201, "/calls/rtc_1?token=t#part", "v=0")).expect("an answer");
+    assert_eq!(queried.id.as_deref(), Some("rtc_1"));
+    // An answer never shows its description, and a reply with none is no answer.
+    let shown = format!("{answer:?}");
+    assert!(shown.contains("rtc_1") && !shown.contains("v=0"), "{shown}");
+    let empty = post(Replying(201, "/v1/realtime/calls/rtc_1", " \r\n"));
+    assert!(matches!(empty, Err(ProviderError::Response(_))));
     let refused = post(Replying(401, "", "{\"error\":{\"message\":\"no\"}}"));
     assert!(
         matches!(&refused, Err(error) if error.provider_response_status() == Some(http::StatusCode::UNAUTHORIZED)),
@@ -738,6 +746,73 @@ fn a_cut_on_a_call_clears_what_the_provider_plays_and_what_is_in_flight_is_held_
 }
 
 #[test]
+fn a_reply_the_provider_cleared_is_cut_whichever_of_its_two_ends_comes_first() {
+    let cut = |reply| LiveEvent::ReplyEnded {
+        reply,
+        status: ReplyStatus::Cut,
+    };
+    let mut bench = call();
+    // No cut was asked: the provider cleared its buffer before the reply's generation ended.
+    bench.read([created("a"), buffer("started", "a"), buffer("cleared", "a")]);
+    bench.ask(frame());
+    // Another reply cleared before the first one's end keeps its own fact, and takes none.
+    bench.read([created("b"), buffer("started", "b"), buffer("cleared", "b")]);
+    bench.read([done("a", "completed"), done("b", "completed")]);
+    bench.read([created("c"), buffer("started", "c"), done("c", "completed")]);
+    bench.read([buffer("cleared", "c")]);
+    let told = bench.told();
+    let ends = |event: &&LiveEvent| matches!(event, LiveEvent::ReplyEnded { .. });
+    assert_eq!(
+        told.iter().filter(ends).collect::<Vec<_>>(),
+        [&cut(1), &cut(2), &cut(3)]
+    );
+    assert_eq!((audio(&told), bench.session.machine().held()), (vec![], 1));
+}
+
+#[test]
+fn a_cut_before_the_first_frame_is_confirmed_by_the_part_the_channel_named() {
+    let named = |kind: &str, reply: &str| json!({"type": kind, "response_id": reply, "item_id": format!("item_{reply}"), "content_index": 0, "part": {"type": "audio"}, "audio_end_ms": 40});
+    let part = |reply: &str| named("response.content_part.added", reply);
+    let mut bench = call();
+    // The part of another reply, named while this one plays, is not this one's.
+    bench.read([created("a"), part("a"), buffer("started", "a")]);
+    bench.read([created("b"), part("b")]);
+    bench.ask(LiveRequest::Cut {
+        reply: 1,
+        played: Duration::ZERO,
+    });
+    bench.read([buffer("cleared", "a"), done("a", "cancelled")]);
+    bench.read([named("conversation.item.truncated", "a")]);
+    let played = Duration::from_millis(40);
+    let told = bench.told();
+    assert!(
+        told.contains(&LiveEvent::Truncated { reply: 1, played }),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_late_start_that_names_no_reply_in_progress_leaves_the_one_playing() {
+    let mut bench = call();
+    bench.read([created("a"), buffer("started", "a"), done("a", "completed")]);
+    bench.read([buffer("stopped", "a"), created("b"), buffer("started", "b")]);
+    bench.read([done("b", "completed")]);
+    for late in ["a", "never"] {
+        bench.read([buffer("started", late)]);
+        bench.ask(frame());
+    }
+    let ended = LiveEvent::ReplyEnded {
+        reply: 2,
+        status: ReplyStatus::Completed,
+    };
+    let told = bench.told();
+    assert_eq!(audio(&told), [(2, 0, 320), (2, 20, 320)]);
+    assert!(!told.contains(&ended), "it is still played");
+    bench.read([buffer("stopped", "b")]);
+    assert_eq!(bench.told(), [ended]);
+}
+
+#[test]
 fn on_a_call_a_reply_ends_when_the_provider_stopped_playing_it_and_its_tool_result_goes_then() {
     let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
     let result = || LiveRequest::ToolResult {
@@ -813,8 +888,10 @@ fn a_sideband_sets_what_its_setup_holds_steers_the_call_and_refuses_what_is_the_
         at("/session/audio/input").is_null() && at("/session/output_modalities").is_null(),
         "what the setup leaves empty stays the call's: {update}"
     );
+    // Before the provider described the session every request is refused as early, the call's too.
     bench.ask(LiveRequest::Text("early".into()));
-    assert_eq!(bench.told(), [LiveEvent::Error(LiveError::NotReady)]);
+    bench.ask(LiveRequest::EndOfSpeech);
+    assert_eq!(bench.told(), vec![LiveEvent::Error(LiveError::NotReady); 2]);
     bench.read([json!({"type": "session.updated", "session": {"id": "sess_1", "model": "gpt-realtime-mini"}})]);
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
 

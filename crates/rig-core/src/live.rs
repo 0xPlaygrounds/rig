@@ -121,13 +121,21 @@ impl LiveWire for LiveSideband {
     const AUDIO: AudioRoute = AudioRoute::Elsewhere;
 }
 
-/// The answer to a session description offered to a provider.
-#[derive(Clone, Debug)]
+/// The answer to a session description offered to a provider. Its `Debug`
+/// shows the id and not the description, which holds credentials.
+#[derive(Clone)]
 pub struct Answer {
     /// The SDP answer.
     pub sdp: String,
     /// The id the answering side gave the connection, if it gave one.
     pub id: Option<String>,
+}
+
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let answer = &mut f.debug_struct("Answer");
+        answer.field("id", &self.id).finish_non_exhaustive()
+    }
 }
 
 /// How a provider reads the answer in the headers and the body of a reply.
@@ -633,6 +641,25 @@ impl Replies {
             format,
             data,
         })
+    }
+
+    /// Note the part `item` and `index` of `reply`'s audio, before any of
+    /// it came, unless it is the newest part already.
+    pub(crate) fn part(&mut self, reply: u64, item: &str, index: u64) {
+        let newest = |part: &Part| part.item == item && part.index == index;
+        let fresh = |reply: &&mut Reply| !reply.parts.last().is_some_and(newest);
+        if let Some(reply) = self.reply(reply).filter(fresh) {
+            let (item, bytes) = (item.to_owned(), 0);
+            reply.parts.push(Part { item, index, bytes });
+        }
+    }
+
+    /// Place `data`, read from a track, in the newest part of `reply`.
+    pub(crate) fn track(&mut self, reply: u64, data: Bytes) -> Option<AudioChunk> {
+        let newest = self.reply(reply).and_then(|reply| reply.parts.last());
+        let (item, index) =
+            newest.map_or_else(Default::default, |part| (part.item.clone(), part.index));
+        self.audio(reply, (&item, index), data)
     }
 
     /// Cut `reply` where the person heard it to: at `played`, or at the end

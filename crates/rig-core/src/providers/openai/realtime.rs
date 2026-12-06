@@ -17,8 +17,8 @@
 //!
 //! On a call the setup travels with the offer, so the machine sends none,
 //! and a reply ends when the provider stopped playing it, or at the
-//! provider's `response.done` when it plays none of it. A tool result goes
-//! then. A sideband sends the fields its setup holds when it opens, hears
+//! provider's `response.done` when it plays none of it or cancelled it. One
+//! whose audio the provider cleared ends as cut. A tool result goes then. A sideband sends the fields its setup holds when it opens, hears
 //! nothing and plays nothing: it takes text, tool results and a close, and
 //! refuses audio, the end of speech and a cut. A tool result any connection
 //! gave settles the call on every other.
@@ -103,8 +103,13 @@ impl OpenAIConfig {
                 let sdp = String::from_utf8_lossy(body).into_owned();
                 // The id is the last step of the reply's location. One that is no text is no id.
                 let location = headers.get(http::header::LOCATION);
-                let id = location.and_then(|value| value.to_str().ok()?.rsplit('/').next());
+                let path = location.and_then(|value| value.to_str().ok()?.split(['?', '#']).next());
+                let id = path.and_then(|path| path.rsplit('/').next());
                 let id = id.filter(|id| !id.is_empty()).map(str::to_owned);
+                if sdp.trim().is_empty() {
+                    let why = "a call's reply holds no answer";
+                    return Err(ProviderError::Response(why.into()));
+                }
                 Ok(Answer { sdp, id })
             },
         ))
@@ -124,9 +129,10 @@ pub struct Realtime<W = LiveSocket> {
     /// The reply the provider plays on its track, and the status its
     /// generation ended with, once it has.
     playing: Option<(u64, Option<String>)>,
-    /// The part of a reply's audio the provider last began: the reply, its
-    /// item and its index. A track's frames of that reply are of that part.
-    voiced: (u64, String, u64),
+    /// The replies whose audio the provider cleared before their
+    /// generation ended: each is cut when it ends. They have not ended, so
+    /// they are no more than the replies kept.
+    cleared: Vec<u64>,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -180,7 +186,7 @@ impl<W: LiveWire> Realtime<W> {
             replies: Replies::new(format),
             interrupting: false,
             playing: None,
-            voiced: (0, String::new(), 0),
+            cleared: Vec::new(),
             wire: PhantomData,
         }
     }
@@ -276,6 +282,9 @@ impl<W: LiveWire> Realtime<W> {
         cleared: bool,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<(), ProviderError> {
+        let before = self.cleared.len();
+        self.cleared.retain(|early| *early != reply);
+        let cleared = cleared || self.cleared.len() != before;
         // A reply the provider cancelled takes no result for its calls.
         if let Some(cut) = self.replies.end(reply, status == "cancelled") {
             let status = match status {
@@ -419,28 +428,38 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     _ => self.finish(reply, status, false, out)?,
                 }
             }
-            "response.content_part.added" if text(&event, "/part/type") == "audio" => {
+            // A track's frames name no part: the channel names the one they are of.
+            "response.content_part.added"
+                if W::AUDIO == AudioRoute::Track && text(&event, "/part/type") == "audio" =>
+            {
                 if let Some(reply) = reply(&self.replies) {
-                    self.voiced = (reply, part.0.to_owned(), part.1);
+                    self.replies.part(reply, part.0, part.1);
                 }
             }
             "output_audio_buffer.started" if W::AUDIO == AudioRoute::Track => {
-                let reply = self.replies.saying(text(&event, "/response_id"));
-                let before = self.playing.take_if(|playing| Some(playing.0) != reply);
+                // A start that names no reply in progress is late: the one playing goes on.
+                let Some(reply) = self.replies.saying(text(&event, "/response_id")) else {
+                    return Ok(ControlFlow::Continue(()));
+                };
+                let before = self.playing.take_if(|playing| playing.0 != reply);
                 // The reply played before this one ends here if its stop never came.
                 if let Some((before, Some(status))) = before {
                     self.finish(before, &status, false, out)?;
                 }
-                self.playing = self.playing.take().or(reply.map(|reply| (reply, None)));
+                self.playing = self.playing.take().or(Some((reply, None)));
             }
             kind @ ("output_audio_buffer.stopped" | "output_audio_buffer.cleared") => {
-                let named = self.replies.of(text(&event, "/response_id"));
+                let id = text(&event, "/response_id");
+                let (named, cleared) = (self.replies.of(id), kind.ends_with("cleared"));
                 let stopped = |playing: &(u64, Option<String>)| Some(playing.0) == named;
                 // A stop that names another reply than the one playing is late: that one goes on.
-                if let Some((reply, Some(status))) =
-                    self.playing.take_if(|playing| stopped(playing))
-                {
-                    self.finish(reply, &status, kind.ends_with("cleared"), out)?;
+                match self.playing.take_if(|playing| stopped(playing)) {
+                    Some((reply, Some(status))) => self.finish(reply, &status, cleared, out)?,
+                    Some((reply, None)) if cleared && self.replies.saying(id) == Some(reply) => {
+                        self.cleared.retain(|early| *early != reply);
+                        self.cleared.push(reply);
+                    }
+                    _ => {}
                 }
             }
             "conversation.item.added" | "conversation.item.done"
@@ -496,13 +515,7 @@ impl<W: LiveWire> Realtime<W> {
                 // A frame is of the reply the provider said it plays. Reply 0
                 // is none: a frame handed over outside any reply is held back.
                 let reply = self.playing.as_ref().map_or(0, |playing| playing.0);
-                let (of, item, index) = &self.voiced;
-                let part = if *of == reply {
-                    (item.as_str(), *index)
-                } else {
-                    ("", 0)
-                };
-                if let Some(chunk) = self.replies.audio(reply, part, data) {
+                if let Some(chunk) = self.replies.track(reply, data) {
                     out.emit(LiveEvent::Audio(chunk))?;
                 }
             }
