@@ -25,8 +25,8 @@ fn ended<P: rig_core::link::Protocol, C>(input: Input<C, P>) -> Turn {
     }
 }
 
-/// Sends each frame it is given on the published track. A frame that waits
-/// in the session longer than [`MIC_STALE`] is dropped.
+/// Sends each frame it is given on the published track. A frame still
+/// queued in the session when [`MIC_STALE`] has elapsed is dropped.
 #[derive(Default)]
 pub struct Microphone;
 

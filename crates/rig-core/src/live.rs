@@ -276,7 +276,7 @@ pub struct LiveSetup {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LiveRequest {
     /// Microphone samples in the machine's [`Voice::INPUT`] format. They may
-    /// be dropped if they wait longer than [`MIC_STALE`].
+    /// be dropped if still queued when [`MIC_STALE`] has elapsed.
     Audio(Bytes),
     /// A frame read from the wire's media track, decoded to the format the
     /// machine was built with. The machine places it in a reply by its own
