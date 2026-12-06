@@ -1918,7 +1918,7 @@ async fn the_sentence_said_for_a_withheld_refusal_spells_no_learned_secret() {
 
 /// The rules and the gate are given the one value a message was decoded to.
 #[test]
-fn a_captured_message_is_decoded_once() {
+fn the_rules_and_the_capture_share_one_decode_of_a_message() {
     let whole = LinkRules {
         classify: |_, _| Some(Layout::Whole),
         ..RULES

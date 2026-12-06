@@ -275,7 +275,7 @@ fn kind(frame: &Frame) -> &'static str {
     }
 }
 
-/// One message as the rules see it, parsed once.
+/// One message as the rules see it, from the one decode the capture shares.
 pub enum Message<'a> {
     /// A text message that is JSON.
     Json(&'a Value),

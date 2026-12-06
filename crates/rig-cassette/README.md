@@ -264,8 +264,9 @@ Call `drive` once for a cassette session: time zero is the first call's start.
 
 Recording dials the real upstream origin with `live_backend` and copies each
 message to the tape as the session hands it over or reads it: a message it
-sends is held once the live socket took it. The rules and the capture read
-one parse of each message; the session's last scrub parses what is held again.
+sends is held once the live socket took it. The rules and the capture share
+one checked decode of each message, which reads its text twice; the session's
+last scrub decodes what is held again.
 `LinkRules::before_send` may refuse a text message or a close by returning
 `false`. `LinkRules::classify` names the layout a message is held by:
 `Layout::Whole`, or `Layout::Fields` with the fields kept, by JSON pointer
