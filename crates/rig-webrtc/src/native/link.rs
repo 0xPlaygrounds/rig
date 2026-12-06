@@ -109,6 +109,7 @@ impl<L: Lane> Link<String, String, L> for ChannelLink<L> {
     }
 
     fn start_send(self: Pin<&mut Self>, lane: L, frame: String) -> Result<(), ProviderError> {
+        self.0.shared.sound()?;
         // The stack gives an empty message its place in the order and sends nothing.
         if frame.is_empty() {
             return refuse(lane, "an empty message on a data channel");
@@ -117,6 +118,7 @@ impl<L: Lane> Link<String, String, L> for ChannelLink<L> {
     }
 
     fn end(self: Pin<&mut Self>, lane: L, how: End) -> Result<(), ProviderError> {
+        self.0.shared.sound()?;
         match how {
             // A data channel has no half-close: a finish sends nothing.
             End::Finish => Ok(()),
@@ -129,6 +131,7 @@ impl<L: Lane> Link<String, String, L> for ChannelLink<L> {
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>, close: Option<&Close>) -> Polled<()> {
+        self.0.shared.sound()?;
         plain(close)?;
         self.0.shared.poll(cx, |peer| {
             // The close cuts what is on its way: every message taken goes first.
@@ -187,6 +190,7 @@ impl Link<Infallible, Audio, Sent> for Publish {
     }
 
     fn end(self: Pin<&mut Self>, lane: Sent, how: End) -> Result<(), ProviderError> {
+        self.shared.sound()?;
         match how {
             // Neither reaches the peer: a packet sent is sent, and the track goes on.
             End::Finish | End::Reset(_) => Ok(()),
@@ -200,6 +204,7 @@ impl Link<Infallible, Audio, Sent> for Publish {
 
     /// A track ends only with its connection: the link is let go of locally.
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>, close: Option<&Close>) -> Polled<()> {
+        self.shared.sound()?;
         plain(close)?;
         self.shared.poll(cx, |_| Poll::Ready(Ok(())))
     }
@@ -253,8 +258,8 @@ impl Link<Audio, Infallible, Heard> for Subscribe {
         })
     }
 
-    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>, _lane: Heard) -> Polled<()> {
-        Poll::Ready(Ok(()))
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>, _lane: Heard) -> Polled<()> {
+        self.shared.poll(cx, |_| Poll::Ready(Ok(())))
     }
 
     fn start_send(
@@ -267,6 +272,7 @@ impl Link<Audio, Infallible, Heard> for Subscribe {
 
     fn end(self: Pin<&mut Self>, lane: Heard, how: End) -> Result<(), ProviderError> {
         let this = self.get_mut();
+        this.shared.sound()?;
         match how {
             // The peer cannot be told. What the edge holds is dropped, and
             // what arrives from here on is the next lane's.
@@ -287,6 +293,7 @@ impl Link<Audio, Infallible, Heard> for Subscribe {
 
     /// A track ends only with its connection: the link is let go of locally.
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>, close: Option<&Close>) -> Polled<()> {
+        self.shared.sound()?;
         plain(close)?;
         self.shared.poll(cx, |_| Poll::Ready(Ok(())))
     }

@@ -291,6 +291,12 @@ impl Shared {
         Ok(asked?)
     }
 
+    /// The connection's failure, if it has one: what a link's call asks
+    /// before anything it can answer alone.
+    pub(crate) fn sound(&self) -> Result<(), ProviderError> {
+        self.ask(|_| Ok(()))
+    }
+
     /// One poll of a link: keep its waker, drive the connection, then `ask`.
     /// A failure of the connection, found before, by the drive or by the
     /// asking, is the answer whatever `ask` said.

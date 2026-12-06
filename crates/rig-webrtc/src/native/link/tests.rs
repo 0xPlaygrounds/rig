@@ -54,3 +54,53 @@ fn a_track_with_no_lane_left_refuses_the_stop_that_needs_the_next() {
     assert!(stopped.is_err(), "{stopped:?}");
     assert_eq!((track.lane, track.announced), (Heard(u64::MAX), true));
 }
+
+/// Whether `answer` is the connection's failure, a clock out of range, and nothing else.
+fn clock<T>(answer: Polled<T>) -> bool {
+    matches!(answer, Poll::Ready(Err(error)) if format!("{error:?}").contains("Clock"))
+}
+
+#[test]
+fn every_call_of_every_link_answers_with_the_connections_failure() {
+    let (stack, ..) = answered();
+    let shared = Shared::new(Peer::new(Box::new(Manual::default()), |_| stack));
+    let frame = Audio::new(crate::Codec::Pcmu, 0, [0; 4]);
+    shared.with(|peer| {
+        peer.stack.state.audio.push_back(frame.clone());
+        peer.stack.state.fail(Error::Clock);
+    });
+    let channel = Channel::new(shared.clone(), None);
+    let mut channel = ChannelLink(channel, PhantomData::<fn(rig_core::link::Sole)>);
+    let mut publish = Publish::new(shared.clone());
+    let mut subscribe = Subscribe::new(shared.clone());
+    let (mut cx, status) = (Context::from_waker(Waker::noop()), Close::new(1000, ""));
+    let (sole, sent, heard) = (rig_core::link::Sole::MAIN, Sent(0), Heard(0));
+    let mut wrong = Vec::new();
+    // One row for each call of a link: the calls every link has, then its sends.
+    macro_rules! calls {
+        ($name:literal, $link:expr, $lane:expr $(, $frame:expr)*) => {
+            let mut row = |call: &str, failed: bool| {
+                if !failed {
+                    wrong.push(format!("{} {call}", $name));
+                }
+            };
+            row("recv", clock(Pin::new(&mut $link).poll_recv(&mut cx)));
+            row("ready", clock(Pin::new(&mut $link).poll_ready(&mut cx, $lane)));
+            row("flush", clock(Pin::new(&mut $link).poll_flush(&mut cx)));
+            for close in [None, Some(&status)] {
+                row("close", clock(Pin::new(&mut $link).poll_close(&mut cx, close)));
+            }
+            for how in [End::Finish, End::Reset(0), End::Stop(0)] {
+                row("end", clock(Poll::Ready(Pin::new(&mut $link).end($lane, how))));
+            }
+            $(row("send", clock(Poll::Ready(Pin::new(&mut $link).start_send($lane, $frame))));)*
+        };
+    }
+    calls!("channel", channel, sole, "text".to_owned(), String::new());
+    calls!("publish", publish, sent, frame.clone());
+    calls!("subscribe", subscribe, heard);
+    assert!(wrong.is_empty(), "{wrong:?}");
+    // A stop that failed moved no lane and dropped nothing.
+    assert_eq!((subscribe.lane, subscribe.announced), (Heard(0), true));
+    assert_eq!(shared.with(|peer| peer.stack.state.audio.len()), 1);
+}
