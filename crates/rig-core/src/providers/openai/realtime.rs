@@ -23,11 +23,11 @@
 //! and a reply ends when the provider stopped playing it, or at the
 //! provider's `response.done` when it plays none of it or cancelled it. One
 //! that completed with its audio cleared by the provider ends as cut. A
-//! tool result goes then. A sideband sends the fields its setup holds when it opens, hears
-//! nothing and plays nothing: once it is ready it takes text, tool results
-//! and a close, and refuses audio, the end of speech and a cut as
-//! unsupported. A tool result any connection gave settles the call on
-//! every other.
+//! tool result goes then. A sideband sends the fields its setup holds when
+//! it opens, hears nothing and plays nothing: once it is ready it takes
+//! text, tool results and a close, and refuses audio, the end of speech
+//! and a cut as unsupported. A tool result any connection gave settles the
+//! call on every other.
 //!
 //! ```no_run
 //! use rig_core::link::socket::Sockets;
