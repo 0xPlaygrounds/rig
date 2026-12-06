@@ -1141,10 +1141,12 @@ fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_char
     fn escape(c: char, slash: &str) -> Option<String> {
         Some(format!("{slash}u{:04X}", u32::from(c.to_ascii_uppercase())))
     }
-    /// A separator's percent form in capital hex, its `%` spelled as `percent`.
+    /// The percent form of the capital of `c` in capital hex, its `%` as `percent`.
     fn coded(c: char, percent: &str) -> Option<String> {
-        let coded = format!("{percent}{:02X}", u32::from(c));
-        matches!(c, '=' | ':' | ' ').then_some(coded)
+        Some(format!(
+            "{percent}{:02X}",
+            u32::from(c.to_ascii_uppercase())
+        ))
     }
     let spellings: &[(&str, fn(char) -> Option<String>)] = &[
         ("an escape", |c| Some(format!("\\u{:04x}", u32::from(c)))),
@@ -1157,6 +1159,11 @@ fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_char
         ("an escaped backslash's", |c| escape(c, "\\u005C")),
         ("a percent of a percent", |c| coded(c, "%25")),
         ("all of them", |c| coded(c, "%25\\\\u0032\\u0035")),
+        ("a percent of the backslash of", |c| escape(c, "%5C")),
+        ("one in small hex of", |c| escape(c, "%5c")),
+        ("a percent, its hex escaped, of the backslash of", |c| {
+            escape(c, "%5\\u0043")
+        }),
         ("an escape of each character of a percent", |c| {
             coded(c, "%")?.chars().map(|c| escape(c, "\\")).collect()
         }),

@@ -2832,14 +2832,25 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
 }
 
 /// `text` as the session-description patterns read it: JSON escapes undone, the
-/// percent forms of `=`, `:`, a space and `%` and a form's `+` decoded, ASCII case
+/// percent form of every ASCII byte and a form's `+` decoded, ASCII case
 /// folded, each repeated until a round changes nothing. `None` past 16 such rounds.
 fn plain_view(mut view: String) -> Option<String> {
     for _ in 0..16 {
-        let next = crate::scrub::unescaped(&view).to_ascii_lowercase();
-        let next = next.replace("%3d", "=").replace("%3a", ":");
-        let next = next.replace("%20", " ").replace('+', " ");
-        let next = next.replace("%25", "%");
+        let text = crate::scrub::unescaped(&view).replace('+', " ");
+        let mut next = String::with_capacity(text.len());
+        for (at, part) in text.split('%').enumerate() {
+            let byte = part
+                .get(..2)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            let byte = byte.filter(|byte| at > 0 && byte.is_ascii());
+            next.extend((at > 0 && byte.is_none()).then_some('%'));
+            next.extend(byte.map(char::from));
+            next.push_str(
+                part.get(if byte.is_some() { 2 } else { 0 }..)
+                    .unwrap_or_default(),
+            );
+        }
+        let next = next.to_ascii_lowercase();
         if next == view {
             return Some(view);
         }
