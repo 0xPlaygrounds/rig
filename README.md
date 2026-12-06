@@ -75,7 +75,8 @@ async fn main() -> anyhow::Result<()> {
 Rig puts over 20 model providers and a dozen vector stores behind one
 interface. It has agents with tools, streaming and typed hooks. It covers
 completion, embedding, transcription, audio and image models, holds live voice
-sessions with OpenAI Realtime, GPT Live and Gemini Live, and follows the
+sessions with OpenAI Realtime, GPT Live and Gemini Live over a WebSocket or
+WebRTC, and follows the
 OpenTelemetry GenAI conventions. `rig-core` and `rig-agent` build for browser
 WASM. See [`examples/`](examples), the [guides](https://rig.rs/docs) and the
 [API reference](https://docs.rs/rig).

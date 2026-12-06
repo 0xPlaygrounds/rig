@@ -65,6 +65,12 @@ rig-core's `CONTRACT.md` says what a link is. A peer connection is not quite tha
 
 **A failure of the connection reaches every session.** A stack error, in a read, a write or the close, a socket that cannot be read, a lost peer and the two caps' failures fail every link at its next call, and the call that found the failure does not report success. A frame of a codec that was not agreed, a message too large and what is `Unsupported` fail their own session only. One thing the stack does not tell apart: when it gives up on the SCTP association it reports the same end as for the peer's close, so that loss reaches the sessions as `Closed(None)`. The session sees `ProviderError::Http`, and the `Error` of this crate is the source of the transport error inside it.
 
+## The tracks of a voice app
+
+`Microphone` and `Speaker` are the two machines most apps want on the tracks. A `Microphone` session sends each `Audio` frame it is given, and drops one that waited two seconds in the session (`rig_core::live::MIC_STALE`), counted in the session's statistics. A `Speaker` session emits each frame it reads. Its one request, `Hush`, stops the lane being read, so the edge drops what it holds: send it when the person speaks over a reply. With no frame read since the last one, `Hush` asks nothing. Either session ends in order with the connection.
+
+The three sessions are apart: a track that takes no frame holds back the microphone and nothing on the data channel. What a frame read from the track belongs to is for the machine of the data channel to say, so an app decodes each frame and hands it to that machine (`rig_core::live::LiveRequest::Track`).
+
 ## What is not here
 
 A jitter buffer, loss concealment, resampling, echo cancellation and devices are the application's. The connection uses one UDP host candidate, which is enough against a service with public addresses: there is no STUN or TURN client, no ICE over TCP, no trickle and no ICE restart. A browser has its own peer connection, so the crate does not build for wasm.

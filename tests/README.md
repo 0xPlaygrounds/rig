@@ -244,6 +244,28 @@ for a send the session never makes. The same failures on a fixture that
 replayed before mean the session changed, not the tape: each wrapper's cell
 has a test that makes a session wrong on purpose and expects them.
 
+A cell on a peer connection records three links in one cassette: the data
+channel and each track, dialled with `peer::dial` (`tests/common/peer.rs`).
+The channel's dial is the request line of the offer exchange; a track's is a
+`GET` of that path with `track=up` or `track=down`. While recording,
+`peer::Peers` makes the real connection and runs the exchange outside the
+cassette, so the offer, the answer and their ICE and DTLS credentials never
+reach the recorder: only the id the answer came with does, as a reply
+header. A fixture that holds an `a=ice-ufrag:`, `a=ice-pwd:` or
+`a=fingerprint:` line is refused. A track's frames cross as runs of up to
+five, their audio a media field, and a run read from a track is all silence
+or holds none, so that a machine which tells replies apart by silence hears
+in replay what it heard live. Replay makes no connection.
+`voice::two_turns_a_cut_and_a_tool_on_a_call` is the scenario, and takes a
+session on a socket attached to the call. A replay does not reproduce when a
+frame arrived or which were lost: a cell asserts per reply that audio was
+placed, that none was after its cut, and the order of the three tapes as
+recorded.
+
+```bash
+cargo xtask cassette record openai/realtime_webrtc/two_voice_turns_a_cut_and_a_tool_call.yaml
+```
+
 Fixtures older than the stored-state rule are listed in
 `crates/rig-cassette/tests/common/stored_state_grandfathered.txt`. When you
 re-record one with `store: false`, delete its line; the safety tests fail

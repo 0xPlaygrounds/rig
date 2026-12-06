@@ -48,7 +48,8 @@ pub use rig_tungstenite;
 
 /// A WebRTC peer connection as links (`rig-webrtc`), on native targets: a
 /// data channel of text messages and an audio track each way, opened with an
-/// offer exchange the caller supplies.
+/// offer exchange the caller supplies. A live voice machine built for a call
+/// runs on the data channel, with the audio on the tracks.
 #[cfg(all(feature = "webrtc", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "webrtc")))]
 pub use rig_webrtc;

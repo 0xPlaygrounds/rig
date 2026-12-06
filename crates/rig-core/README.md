@@ -26,7 +26,7 @@ More information about this crate can be found in the [crate documentation](http
 - 10+ vector store integrations, all under one singular unified interface
 - Full support for LLM completion and embedding workflows
 - Support for transcription, audio generation and image generation model capabilities
-- Live voice sessions over a WebSocket with OpenAI Realtime, GPT Live and Gemini Live: one request and event vocabulary (`live`), with audio in and out, a cut, and tool calls
+- Live voice sessions with OpenAI Realtime, GPT Live and Gemini Live over a WebSocket, and with the first two over WebRTC: one request and event vocabulary (`live`), with audio in and out, a cut, and tool calls
 - Integrate LLMs in your app with minimal boilerplate
 - Builds for browser WASM (`wasm32-unknown-unknown`); WASI is not supported
 
@@ -347,3 +347,52 @@ in reach by provider: GPT Live takes text only with a Responses backend,
 names no tool in its call, and reports no start of speech; Gemini Live
 reports the person only when it interrupts a reply. The examples in
 `examples/live_voice` speak a WAV file and write the answer to one.
+
+### Over WebRTC
+
+Realtime and GPT Live also run over a peer connection: the events on its
+data channel, the audio on its tracks. The machine is the same one, built
+for that wire, and what differs is where three things travel.
+
+```rust,ignore
+// Before: a WebSocket. The machine sends the setup and carries the audio.
+let machine = Realtime::new(setup);
+let session = Session::open(machine, &sockets, config.realtime_socket(model)?);
+
+// After: a call. The offer carries the setup, and the tracks carry the audio.
+let (machine, offered) = Realtime::for_call(setup, AudioFormat::pcm16(8_000));
+let exchange = async |offer| config.realtime_call(&http, &offered, offer).await;
+let connection = rig_webrtc::WebRtc::new(socket, clock).label("oai-events").dial(exchange).await?;
+let session = Session::new(machine, connection.channel.opening());
+```
+
+- **The setup** goes with the offer (`OpenAIConfig::realtime_call`,
+  `OpenAIConfig::live_call`), so the machine sends none on the channel.
+- **The microphone** is the track the app sends on. `LiveRequest::Audio` is
+  refused on this wire.
+- **A reply's audio** is the track the app reads. A track names no reply,
+  so the app hands each decoded frame to the machine as
+  `LiveRequest::Track` and the machine places it: Realtime in the reply the
+  provider said it plays (from its `output_audio_buffer.started` until its
+  stop or its clearing), GPT Live in the reply whose sound it is, between
+  silences. A frame it can place in no reply is held back and counted
+  (`held()`), never given to the next reply. The events and the track are
+  two orderings with nothing between them: a frame still on its way when
+  the provider says it plays the next reply is placed in that one, so stop
+  the lane the track is read on when a reply is cut.
+
+On a Realtime call a reply ends when the provider stopped playing it, and a
+tool result goes then. A cut has the provider drop what it has not played
+(`output_audio_buffer.clear`); the provider knows what it played, so it
+truncates its own record, and where it did is told as `Truncated` for a reply
+the app cut.
+
+A server can attach a second connection to a Realtime call by the id of the
+offer's answer: `Session::open(Realtime::sideband(setup), &sockets,
+config.realtime_sideband(call_id)?)`. That machine sets the fields its setup
+holds and leaves the rest as the call has them, reads the call's events, and
+takes `Text`, `ToolResult` and `Close`. It hears and plays nothing: `Audio`,
+`Track`, `EndOfSpeech` and `Cut` are `LiveError::Unsupported` there. A tool
+result one connection gave settles the call on the other, where a second
+result is `LiveError::UnknownCall`. The `*_webrtc` and `*_sideband` binaries
+of `examples/live_voice` run each.
