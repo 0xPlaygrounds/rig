@@ -2282,14 +2282,14 @@ fn the_player_reads_a_burst_in_linear_work() {
         let place = (std::path::PathBuf::new(), 0);
         let mut player = Player::new(place, tape.collect(), RULES, Scrubber::default());
         player::STEPS.set(0);
-        let asked = player.send(Sent::Text(ask(1))).is_ok();
+        let asked = player.send(&text(ask(1))).is_ok();
         let read = |_: &usize| {
             let due = matches!(player.due(), Due::At(..));
             player.release();
             due && matches!(player.take(), Ok(Some(_)))
         };
         let read = (0..burst).filter(read).count();
-        let closed = player.send(Sent::Close(None)).is_ok();
+        let closed = player.send(&Frame::Close(None)).is_ok();
         assert!(asked && closed && read == burst && player.unplayed().is_empty());
         player::STEPS.get()
     };

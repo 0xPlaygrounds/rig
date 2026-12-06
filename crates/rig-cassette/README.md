@@ -375,8 +375,9 @@ entry's media is rebuilt to its length, as zeros when `zero` and as the byte
 samples. A message the session sends is described the same way and compared
 with its entry by length and silence, never by its samples: where the texts
 agree, audio of another length at a media field, or silence where there was
-sound, is a `LinkMismatch` at `/media`; audio at another field is first a difference of
-the texts, at that field. A cell's microphone is a committed synthetic clip
+sound, is a `LinkMismatch` at `/media`. A send the recorder would refuse, audio
+at another field among them, matches no entry: a `LinkMismatch` with an empty
+pointer. A cell's microphone is a committed synthetic clip
 from `fixtures/clips`, admitted by the text it was made from in `clips.toml`;
 the safety suite checks the folder against that list in every feature set.
 
@@ -385,8 +386,8 @@ Replay returns taped sockets. A dial matches only an interaction with
 dial whose `open` is due after its connect timeout on the link clock fails as
 timed out, and leaves its tape unplayed. On a tape:
 
-- the k-th message the session sends is compared with the k-th `up` entry
-  after scrubbing: JSON as canonical JSON, text that is not JSON as the same
+- the k-th message the session sends is held as the recorder holds a send, by
+  the same rules, and compared with the k-th `up` entry: JSON as canonical JSON, text that is not JSON as the same
   text, and a close by its code and the reason its layout keeps
   (`LinkMismatch` names the JSON pointer of the first difference, or `/media`
   for audio that differs in a message whose text agrees;

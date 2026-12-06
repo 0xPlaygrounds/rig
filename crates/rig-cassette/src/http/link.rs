@@ -46,7 +46,7 @@ use crate::scrub::{RequestBodyRef, Scrubber, decode_json, header_pairs};
 mod media;
 mod player;
 use media::Media;
-use player::{Due, Player, Sent};
+use player::{Due, Player};
 
 /// The format this engine writes, and the only one it reads.
 const FORMAT: u32 = 1;
@@ -408,12 +408,14 @@ impl Like {
 }
 
 /// A wire's rules for its links, written once in its test support. The
-/// first two are asked while recording, and a refusal names the one that
-/// refused, not anything it returned; the last two are replay's.
+/// first two are asked of what is recorded and of what a replay is sent, and
+/// a refusal names the one that refused, not anything it returned; the last
+/// two are replay's.
 #[derive(Clone, Copy)]
 pub struct LinkRules {
     /// Before a text message or a close goes to the live socket: `false`
-    /// refuses the send, and it is not forwarded.
+    /// refuses the send, and it is not forwarded. On replay such a send
+    /// matches no entry.
     pub before_send: fn(&Message<'_>) -> bool,
     /// For every message and close in both directions, before it is held:
     /// the layout it is held by. A kind with no layout is refused.
@@ -431,7 +433,8 @@ pub struct LinkRules {
 /// The peer's binary message that is UTF-8 is held as text, marked. The
 /// order is parse, `before_send`, `classify`, media, then [`held`], the rules
 /// outside the scrubber's lock. The session's scrubber learns from the frame,
-/// and a send is then held by `sends`, the link's own, as replay will hold it.
+/// and a send is then held by `sends`, the link's own. Replay holds a send by
+/// this function too, with the link's own scrubber as both.
 fn capture(
     rules: &LinkRules,
     (scrubber, sends): (&Mutex<Scrubber>, Option<&Mutex<Scrubber>>),
@@ -1005,14 +1008,9 @@ impl Sink<Frame> for Taped {
     }
 
     fn start_send(self: Pin<&mut Self>, frame: Frame) -> Result<()> {
-        let sent = match frame {
-            Frame::Text(text) => Sent::Text(text),
-            Frame::Close(close) => Sent::Close(close.map(|close| (close.code, close.reason))),
-            other => Sent::Other(kind(&other)),
-        };
         self.with(|deck, slot| {
             let played = match deck.players.get_mut(slot) {
-                Some((player, _)) => player.send(sent),
+                Some((player, _)) => player.send(&frame),
                 None => Err(undriven(&self.links.0.path, "a tape")),
             };
             played.map_err(|fault| deck.fault(fault))

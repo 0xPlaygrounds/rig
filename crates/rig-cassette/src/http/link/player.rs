@@ -2,23 +2,17 @@
 //! may send next, which entry may be delivered next, and what was played.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
+use rig_core::ws_client::Frame;
 use serde_json::Value;
 
-use super::{Dir, Entry, LinkRules, Message, What};
+use super::{Dir, Entry, LinkRules, What, capture};
 use crate::http::{CassetteError, LinkEntry};
 use crate::scrub::{Scrubber, canonical_json};
 
 #[cfg(test)]
 thread_local!(pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
-
-/// What the session handed to the taped socket.
-pub(crate) enum Sent {
-    Text(String),
-    Close(Option<(u16, String)>),
-    /// A frame of a kind no tape holds, by that kind.
-    Other(&'static str),
-}
 
 /// What the tape can deliver next.
 #[derive(Debug, PartialEq, Eq)]
@@ -42,7 +36,8 @@ pub(crate) struct Player {
     /// of what follows it: a close always is, and a message the rules mark.
     cause: Vec<usize>,
     rules: LinkRules,
-    scrubber: Scrubber,
+    /// What the dial named, and what was sent since.
+    scrubber: Mutex<Scrubber>,
     /// The entries before it that are `up` were matched.
     sent: usize,
     /// The `down` entries before it are readable.
@@ -79,7 +74,7 @@ impl Player {
             interaction,
             tape,
             rules,
-            scrubber,
+            scrubber: scrubber.into(),
             sent: 0,
             released: 0,
             taken: 0,
@@ -108,13 +103,9 @@ impl Player {
     /// R1 and R6: the session hands over its next message. It is the next
     /// `up` entry, every earlier `down` entry that entry needs was read, and
     /// its content is the recorded one, or the send fails.
-    pub(crate) fn send(&mut self, sent: Sent) -> Result<(), CassetteError> {
+    pub(crate) fn send(&mut self, frame: &Frame) -> Result<(), CassetteError> {
         let path = self.path.clone();
-        let kind = match &sent {
-            Sent::Text(_) => "text",
-            Sent::Close(_) => "close",
-            Sent::Other(kind) => kind,
-        };
+        let kind = super::kind(frame);
         let next = self.next(Dir::Up, self.sent);
         let recorded = next.and_then(|next| self.tape.get(next));
         let Some((at, recorded)) = next.zip(recorded).filter(|(_, entry)| entry.kind() == kind)
@@ -154,54 +145,35 @@ impl Player {
                 gap_us,
             });
         }
+        // Held by the recorder's own function, then compared. A send it refuses
+        // is held by no tape, and differs from any entry.
+        let sent = capture(&self.rules, (&self.scrubber, None), Dir::Up, frame);
         let differs = match (sent, &recorded.what) {
-            (Sent::Close(close), What::Close { close: recorded }) => {
-                // Held as the recorder held it, by the same rule, then compared.
-                let status = close
-                    .as_ref()
-                    .map(|(code, reason)| (*code, reason.as_str()));
-                let held = (self.rules.classify)(Dir::Up, &Message::Close(status))
-                    .and_then(|layout| super::held_close(layout, &mut self.scrubber, status).ok());
-                (held.as_ref() != Some(recorded)).then(String::new)
-            }
-            // Described and held as the recording was when written, then
-            // compared. Text the gate refuses is held by no tape, and differs
-            // from any entry.
             (
-                Sent::Text(text),
+                Ok(Some(What::Text { text, media, .. })),
                 What::Text {
                     text: recorded,
                     media: held,
                     ..
                 },
-            ) => match self.described(&text).and_then(|(json, media)| {
-                Ok((super::held(&mut self.scrubber, &text, json)?, media))
-            }) {
-                Err(_) => Some(String::new()),
-                Ok((sent, media)) => {
-                    // A refused document has no canonical form, and is never compared as text.
-                    // Text that is no document is `None`, and equals only the same text.
-                    let canonical = rig_core::json_utils::canonical;
-                    let json = |text| super::document(text).map(|json| json.map(canonical));
-                    match (json(recorded), json(&sent)) {
-                        (Ok(Some(recorded)), Ok(Some(sent))) => {
-                            let text = difference(&recorded, &sent, String::new());
-                            // A message's keys have no order: its media are compared by place.
-                            let placed = |media: &[super::Media]| -> Vec<super::Media> {
-                                let mut placed = media.to_vec();
-                                placed.sort_by(|one, other| one.at.cmp(&other.at));
-                                placed
-                            };
-                            let media = placed(held) != placed(&media);
-                            text.or_else(|| media.then(|| "/media".to_owned()))
-                        }
-                        (Ok(None), Ok(None)) if *recorded == sent => None,
-                        _ => Some(String::new()),
-                    }
+            ) => match (self.json.get(at), canonical_json(&text)) {
+                (Some(Some(recorded)), Some(sent)) => {
+                    let text = difference(recorded, &sent, String::new());
+                    // A message's keys have no order: its media are compared by place.
+                    let placed = |media: &[super::Media]| -> Vec<super::Media> {
+                        let mut placed = media.to_vec();
+                        placed.sort_by(|one, other| one.at.cmp(&other.at));
+                        placed
+                    };
+                    let media = placed(held) != placed(&media);
+                    text.or_else(|| media.then(|| "/media".to_owned()))
                 }
+                // Text that is no document equals only the same text.
+                (Some(None), None) if *recorded == text => None,
+                _ => Some(String::new()),
             },
-            // The kinds agree, and no tape holds another.
-            _ => None,
+            (Ok(Some(sent)), recorded) => (sent != *recorded).then(String::new),
+            (Ok(None) | Err(_), _) => Some(String::new()),
         };
         if let Some(pointer) = differs {
             let at = self.place(at);
@@ -209,28 +181,6 @@ impl Player {
         }
         self.sent = at.saturating_add(1);
         Ok(())
-    }
-
-    /// A sent message decoded, as the recorder would hold it: each field its
-    /// layout names as media taken out and described. A message the rules
-    /// refuse is compared as it was sent, and a document a link refuses is
-    /// that refusal.
-    fn described(
-        &self,
-        text: &str,
-    ) -> std::result::Result<(Option<Value>, Vec<super::Media>), &'static str> {
-        let Some(sent) = super::document(text)? else {
-            return Ok((None, Vec::new()));
-        };
-        let mut message = sent.clone();
-        let described = match (self.rules.classify)(Dir::Up, &Message::Json(&sent)) {
-            Some(super::Layout::Fields(kept)) => super::described(&mut message, kept).ok(),
-            _ => None,
-        };
-        Ok(match described {
-            Some(media) => (Some(message), media),
-            None => (Some(sent), Vec::new()),
-        })
     }
 
     /// R2 and R3: the next `down` entry in tape order, once every `up` entry
