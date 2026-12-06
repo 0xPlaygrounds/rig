@@ -128,7 +128,7 @@ pub(crate) struct Open {}
 
 /// A close: `{}` with no status, or its code and reason.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct Closed {
     #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub(crate) code: Option<u16>,
@@ -956,13 +956,17 @@ async fn record(
     uri.set_path(request.uri().path());
     uri.set_query(request.uri().query());
     *request.uri_mut() = uri.as_str().parse().map_err(|error| invalid(&error))?;
+    if !readable(request.headers()) {
+        recorder.refuse(UNREADABLE.to_owned());
+        return Err(invalid(&UNREADABLE));
+    }
     let number = recorder.next_number();
     recorder.exchange_opened();
     let dialling = Dialling(recorder, number);
     lock(&recorder.scrubber)
         .learn_request(uri.as_str(), crate::scrub::header_pairs(request.headers()));
     let headers = request.headers().iter();
-    let headers = headers.filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)));
+    let headers = headers.filter_map(|(name, value)| Some((name.as_str(), utf8(value)?)));
     let when = recorded_request(request.method().as_str(), uri.as_str(), headers, b"");
     let reply = |status: http::StatusCode, headers: &http::HeaderMap, body: &str, link| {
         let headers = headers
@@ -980,14 +984,14 @@ async fn record(
     let dialled = live(request, options).await;
     std::mem::forget(dialling);
     let socket = match dialled {
-        Ok(socket) => socket,
-        Err(error) => {
-            match &error {
-                Error::InvalidStatusCodeWithDetails {
+        Ok(socket) if readable(&socket.headers) => socket,
+        dialled => {
+            match &dialled {
+                Err(Error::InvalidStatusCodeWithDetails {
                     status,
                     body,
                     headers,
-                } => {
+                }) if readable(headers) => {
                     let rejected = Link {
                         v: FORMAT,
                         tape: Vec::new(),
@@ -995,10 +999,13 @@ async fn record(
                     };
                     recorder.keep(number, reply(*status, headers, body, Some(rejected)));
                 }
-                _ => recorder.refuse(format!("the dial of exchange {number} got no reply")),
+                Err(Error::InvalidStatusCodeWithDetails { .. }) | Ok(_) => {
+                    recorder.refuse(UNREADABLE.to_owned());
+                }
+                Err(_) => recorder.refuse(format!("the dial of exchange {number} got no reply")),
             }
             recorder.exchange_closed();
-            return Err(error);
+            return dialled.and(Err(invalid(&UNREADABLE)));
         }
     };
     let taping = Arc::new(Taping {
@@ -1031,6 +1038,17 @@ async fn record(
         sink,
         stream,
     })
+}
+
+const UNREADABLE: &str = "a header of a dial or of its reply is not UTF-8";
+
+/// Whether every value is text, so that the scrubber learned it and it is recorded whole.
+fn readable(headers: &http::HeaderMap) -> bool {
+    headers.values().all(|value| utf8(value).is_some())
+}
+
+fn utf8(value: &http::HeaderValue) -> Option<&str> {
+    std::str::from_utf8(value.as_bytes()).ok()
 }
 
 /// A dial under way: dropped unanswered, it is refused and no longer an open exchange.

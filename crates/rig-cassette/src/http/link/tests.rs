@@ -211,6 +211,8 @@ struct Live {
     rejects: bool,
     hangs: bool,
     broken: bool,
+    /// A header of the reply.
+    cookie: Option<http::HeaderValue>,
 }
 
 impl WebSocketClientExt for Live {
@@ -225,6 +227,11 @@ impl WebSocketClientExt for Live {
         headers.insert(
             "sec-websocket-accept",
             http::HeaderValue::from_static("accepted"),
+        );
+        headers.extend(
+            self.cookie
+                .clone()
+                .map(|cookie| (http::header::SET_COOKIE, cookie)),
         );
         if self.hangs {
             return std::future::pending().await;
@@ -747,13 +754,6 @@ async fn a_dial_the_tape_opens_after_the_connect_timeout_times_out() {
     }
 }
 
-/// The failure of a body that stalled or panicked is the one reported: the
-/// drop guard of the session it left unplayed does not replace it.
-#[tokio::test]
-async fn a_body_that_stalls_or_panics_is_the_failure_reported_after_the_test() {
-    use futures::FutureExt;
-    use std::panic::AssertUnwindSafe;
-    for (stalls, expected) in [(true, "stalled waiting"), (false, "the body's own")] {
 /// `Duration::MAX` is "no timeout": the deadline does not overflow the clock.
 #[tokio::test]
 async fn a_dial_with_the_longest_timeout_opens_after_the_clock_moved() {
@@ -768,6 +768,13 @@ async fn a_dial_with_the_longest_timeout_opens_after_the_clock_moved() {
     assert!(matches!(opened, Ok(true)), "{opened:?}");
 }
 
+/// The failure of a body that stalled or panicked is the one reported: the
+/// drop guard of the session it left unplayed does not replace it.
+#[tokio::test]
+async fn a_body_that_stalls_or_panics_is_the_failure_reported_after_the_test() {
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
+    for (stalls, expected) in [(true, "stalled waiting"), (false, "the body's own")] {
         let cell = Cell::tape(WHOLE).await;
         let links = cell.links.clone();
         let body = cell.links.drive(async move {
@@ -961,13 +968,6 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         ("      us: 900", "      us: 900\n      on: main"),
         ("open: {}", "open: {on: main}"),
         ("code: 1000", "code: 1000\n        clean: true"),
-    ];
-    for (known, with_unknown) in unknown {
-        let changed = yaml.replacen(known, with_unknown, 1);
-        assert_ne!(changed, yaml, "{known}");
-        let parsed = try_parse_cassette_interactions(std::path::Path::new("links.yaml"), &changed);
-        assert!(
-            matches!(parsed, Err(CassetteError::MalformedFixture { .. })),
         // An explicit null is not the key's absence.
         ("open: {}", "open: {}\n      text: null"),
         ("      us: 900", "      us: 900\n      open: null"),
@@ -975,6 +975,13 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         ("code: 1000", "code: null"),
         ("reason: bye", "reason: null"),
         ("    v: 1", "    v: 1\n    rejected: null"),
+    ];
+    for (known, with_unknown) in unknown {
+        let changed = yaml.replacen(known, with_unknown, 1);
+        assert_ne!(changed, yaml, "{known}");
+        let parsed = try_parse_cassette_interactions(std::path::Path::new("links.yaml"), &changed);
+        assert!(
+            matches!(parsed, Err(CassetteError::MalformedFixture { .. })),
             "{with_unknown}"
         );
     }
@@ -1314,6 +1321,49 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
         .collect();
     assert_eq!(held.first().cloned().map(text), Some(kept));
     assert_eq!(held.last().map(String::as_str), Some(""), "{held:?}");
+}
+
+/// A header that is not text is known to no scrubber: the dial is not
+/// forwarded, a reply is not kept, and the recording is refused.
+#[tokio::test]
+async fn a_header_that_is_not_text_refuses_the_recording() {
+    let raw = http::HeaderValue::from_bytes(b"sid=\xff-marker").expect("a header value");
+    for (sent, rejects) in [(true, false), (false, false), (false, true)] {
+        let dir = assert_fs::TempDir::new().expect("scratch directory");
+        let live = Live {
+            frames: Arc::new(Mutex::new(peer())),
+            cookie: (!sent).then(|| raw.clone()),
+            rejects,
+            ..Live::default()
+        };
+        let cell = Cell::start(dir, CassetteMode::Record, live.clone()).await;
+        let cell = cell.expect("recording starts");
+        let cookie = match sent {
+            true => raw.clone(),
+            false => http::HeaderValue::from_static("sid=1"),
+        };
+        let request = Request::get("ws://replay.invalid/v1/socket").header("cookie", cookie);
+        let request = request.body(NoBody).expect("request");
+        let sockets = cell.links.sockets();
+        let dialled = cell
+            .links
+            .drive(async move { sockets.connect(request, ConnectOptions::new()).await.err() })
+            .await
+            .map(|error| error.to_string());
+        let forwarded = lock(&live.dialled).len();
+        let Cell { dir, cassette, .. } = cell;
+        let finished = cassette.try_finish().await;
+        let written = written(dir.path());
+        assert!(
+            matches!(&dialled, Some(error) if rejects || error.contains("not UTF-8"))
+                && forwarded == usize::from(!sent)
+                && matches!(&finished, Err(CassetteError::RecordingRefused { refusals, .. })
+                    if refusals.iter().any(|refusal| refusal.contains("not UTF-8")))
+                && !written.contains("marker")
+                && !written.contains("link:"),
+            "sent {sent}, rejects {rejects}: {dialled:?}, {forwarded}, {finished:?}\n{written}"
+        );
+    }
 }
 
 /// The live socket took nothing of a send it failed, so nothing of it is kept.
