@@ -6,7 +6,7 @@ use rig_http::http_client::{Error, Result};
 use rig_http::ws_client::{CloseFrame, Frame};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Wake, Waker, ready};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame as TungsteniteCloseFrame;
@@ -22,6 +22,19 @@ pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct Shared {
     socket: Mutex<Socket>,
     handle: Handle,
+    /// The task each half last polled a write from: the sender, and the
+    /// reader while it flushes the reply to a close.
+    writers: Mutex<[Option<Waker>; 2]>,
+}
+
+/// Wakes both halves' tasks: the socket keeps one waker for its writes, and
+/// either half's poll would replace the other's.
+struct Both([Option<Waker>; 2]);
+
+impl Wake for Both {
+    fn wake(self: Arc<Self>) {
+        self.0.iter().flatten().for_each(Waker::wake_by_ref);
+    }
 }
 
 impl Shared {
@@ -31,6 +44,29 @@ impl Shared {
         let _entered = self.handle.enter();
         let mut socket = self.socket.lock().unwrap_or_else(PoisonError::into_inner);
         poll(Pin::new(&mut socket))
+    }
+
+    /// One poll of the socket's write side for the half `me`, which wakes
+    /// the other half too while that one waits on a write.
+    fn write<T>(
+        &self,
+        me: usize,
+        cx: &mut Context<'_>,
+        poll: impl FnOnce(Pin<&mut Socket>, &mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        let both = {
+            let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(mine) = writers.get_mut(me) {
+                *mine = Some(cx.waker().clone());
+            }
+            Waker::from(Arc::new(Both(writers.clone())))
+        };
+        let polled = self.poll(|socket| poll(socket, &mut Context::from_waker(&both)));
+        if polled.is_ready() {
+            let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+            writers.get_mut(me).map(Option::take);
+        }
+        polled
     }
 }
 
@@ -46,7 +82,12 @@ pub(crate) struct Down {
 /// `socket` as its two halves, polled in the context of `handle`.
 pub(crate) fn split(socket: Socket, handle: Handle) -> (Up, Down) {
     let socket = Mutex::new(socket);
-    let shared = Arc::new(Shared { socket, handle });
+    let writers = Mutex::default();
+    let shared = Arc::new(Shared {
+        socket,
+        handle,
+        writers,
+    });
     let closed = None;
     (Up(shared.clone()), Down { shared, closed })
 }
@@ -55,7 +96,7 @@ impl Sink<Frame> for Up {
     type Error = Error;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        let ready = self.0.poll(|socket| socket.poll_ready(cx));
+        let ready = self.0.write(0, cx, |socket, cx| socket.poll_ready(cx));
         ready.map_err(super::from_tungstenite)
     }
 
@@ -65,7 +106,7 @@ impl Sink<Frame> for Up {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        let flushed = self.0.poll(|socket| socket.poll_flush(cx));
+        let flushed = self.0.write(0, cx, |socket, cx| socket.poll_flush(cx));
         flushed.map_err(super::from_tungstenite)
     }
 
@@ -79,35 +120,30 @@ impl Stream for Down {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
         let this = self.get_mut();
-        this.shared.poll(|mut socket| {
-            loop {
-                if this.closed.is_some() {
-                    // tungstenite queued the reply when it read the close.
-                    let flushed = ready!(socket.as_mut().poll_flush(cx));
-                    let closed = this.closed.take().map(Ok);
-                    return Poll::Ready(match flushed {
-                        Ok(()) | Err(tungstenite::Error::ConnectionClosed) => closed,
-                        Err(error) => Some(Err(super::from_tungstenite(error))),
-                    });
-                }
-                match ready!(socket.as_mut().poll_next(cx)) {
-                    Some(Ok(message)) => match from_message(message) {
-                        Some(closed @ Frame::Close(_)) => this.closed = Some(closed),
-                        Some(frame) => return Poll::Ready(Some(Ok(frame))),
-                        // A raw frame carries no protocol payload.
-                        None => {}
-                    },
-                    // A peer that dropped the transport sent no close: the
-                    // stream ends, and its reader sees that none came.
-                    None
-                    | Some(Err(tungstenite::Error::Protocol(
-                        tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-                    ))) => return Poll::Ready(None),
-                    Some(Err(error)) => {
-                        return Poll::Ready(Some(Err(super::from_tungstenite(error))));
-                    }
-                }
+        while this.closed.is_none() {
+            let next = this.shared.poll(|socket| socket.poll_next(cx));
+            match ready!(next) {
+                Some(Ok(message)) => match from_message(message) {
+                    Some(closed @ Frame::Close(_)) => this.closed = Some(closed),
+                    Some(frame) => return Poll::Ready(Some(Ok(frame))),
+                    // A raw frame carries no protocol payload.
+                    None => {}
+                },
+                // A peer that dropped the transport sent no close: the
+                // stream ends, and its reader sees that none came.
+                None
+                | Some(Err(tungstenite::Error::Protocol(
+                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ))) => return Poll::Ready(None),
+                Some(Err(error)) => return Poll::Ready(Some(Err(super::from_tungstenite(error)))),
             }
+        }
+        // tungstenite queued the reply when it read the close.
+        let flushed = ready!(this.shared.write(1, cx, |socket, cx| socket.poll_flush(cx)));
+        let closed = this.closed.take().map(Ok);
+        Poll::Ready(match flushed {
+            Ok(()) | Err(tungstenite::Error::ConnectionClosed) => closed,
+            Err(error) => Some(Err(super::from_tungstenite(error))),
         })
     }
 }
