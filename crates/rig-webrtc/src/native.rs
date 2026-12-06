@@ -10,6 +10,7 @@ mod net;
 pub mod opus;
 mod peer;
 mod stack;
+mod voice;
 
 use std::future::Future;
 
@@ -24,19 +25,14 @@ pub use error::Error;
 pub use link::{Channel, Publish, Subscribe};
 pub use net::{Socket, Udp};
 pub use stack::Counters;
+pub use voice::{Hush, Microphone, Speaker};
 
 use peer::{Peer, Shared, Time};
 use stack::{Stack, State};
 
-/// What the caller's exchange gives back for an offer.
-#[derive(Clone, Debug)]
-pub struct Answer {
-    /// The SDP answer.
-    pub sdp: String,
-    /// The id the answering side gave the connection, if it gave one. One
-    /// that is not empty becomes the data channel link's request id.
-    pub id: Option<String>,
-}
+/// What the caller's exchange gives back for an offer. An id that is not
+/// empty becomes the data channel link's request id.
+pub use rig_core::live::Answer;
 
 /// One peer connection to be: its socket, its clock, and what its offer names.
 pub struct WebRtc {
