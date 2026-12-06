@@ -167,7 +167,7 @@ impl Cell {
         let link = Link {
             v: FORMAT,
             tape,
-            rejected: false,
+            rejected_us: None,
         };
         Self::replaying(&[dialled(Some(link), 101, None)]).await
     }
@@ -831,7 +831,7 @@ async fn a_dial_matches_only_a_link_and_an_http_request_never_does() {
         Some(Link {
             v: FORMAT,
             tape: Vec::new(),
-            rejected: true,
+            rejected_us: Some(0),
         }),
         401,
         Some("no"),
@@ -934,7 +934,7 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
     let link = |entries: &[(Dir, u64, &str)]| Link {
         v: FORMAT,
         tape: entries.iter().map(entry).collect(),
-        rejected: false,
+        rejected_us: None,
     };
     // Each breaks one rule only: the tape's closes stay as they were.
     let (mut two_keys, mut no_key) = (link(WHOLE), link(WHOLE));
@@ -951,7 +951,7 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
             ..link(WHOLE)
         },
         Link {
-            rejected: true,
+            rejected_us: Some(0),
             ..link(WHOLE)
         },
         link(&[]),
@@ -1000,7 +1000,7 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         ("      us: 900", "      us: 900\n      close: null"),
         ("code: 1000", "code: null"),
         ("reason: bye", "reason: null"),
-        ("    v: 1", "    v: 1\n    rejected: null"),
+        ("    v: 1", "    v: 1\n    rejected_us: null"),
     ];
     for (known, with_unknown) in unknown {
         let changed = yaml.replacen(known, with_unknown, 1);
@@ -1171,27 +1171,45 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
     cell.cassette
         .expect_account_failure(crate::http::AccountFailure::Auth);
     let links = cell.links.clone();
-    assert!(
-        cell.links
-            .drive(async move { dial(&links).await.is_err() })
-            .await
-    );
+    let late = async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        dial(&links).await.is_err()
+    };
+    assert!(cell.links.drive(late).await);
     let Cell { dir, cassette, .. } = cell;
     cassette.try_finish().await.expect("the refusal is written");
     let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
+    // Replay answers when the reply came, so a shorter connect timeout comes first.
+    for (within, timed_out) in [(Some(Duration::from_micros(4_999)), true), (None, false)] {
+        let again = assert_fs::TempDir::new().expect("scratch directory");
+        std::fs::write(again.path().join("links.yaml"), &yaml).expect("write fixture");
+        let cell = Cell::start(again, CassetteMode::Replay, Live::default()).await;
+        let cell = cell.expect("replay starts");
+        let links = cell.links.clone();
+        let replayed = cell.links.drive(async move {
+            let refused = dial_within(&links, within).await.err().expect("no socket");
+            (refused.to_string(), links.clock().now())
+        });
+        let (refused, now) = replayed.await;
+        assert_eq!(
+            refused.contains("timed out connecting"),
+            timed_out,
+            "{refused}"
+        );
+        assert_eq!(now < Duration::from_micros(5_000), timed_out, "{now:?}");
+        assert!(cell.cassette.try_finish().await.is_ok());
+    }
     let recorded = try_parse_cassette_interactions(dir.path(), &yaml).expect("it parses");
     let then = recorded
         .first()
         .map(|dial| dial.then.clone())
         .expect("a dial");
     assert_eq!((then.status, then.body.as_deref()), (401, Some("no")));
-    assert_eq!(
-        then.link,
-        Some(Link {
-            v: FORMAT,
-            tape: Vec::new(),
-            rejected: true
-        })
+    assert!(
+        matches!(&then.link, Some(Link { v: FORMAT, tape, rejected_us: Some(us) })
+            if tape.is_empty() && *us >= 5_000),
+        "{:?}",
+        then.link
     );
 }
 
@@ -1670,7 +1688,7 @@ fn a_handshake_header_name_is_refused_only_beside_a_link() {
     let link = Link {
         v: FORMAT,
         tape: WHOLE.iter().map(entry).collect(),
-        rejected: false,
+        rejected_us: None,
     };
     let said = Some("the reply names Sec-WebSocket-Accept");
     for (link, refused) in [(None, false), (Some(link), true)] {

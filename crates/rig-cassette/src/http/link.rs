@@ -60,9 +60,14 @@ pub(crate) struct Link {
     /// An accepted dial's messages, from the connection's opening.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tape: Vec<Entry>,
-    /// The dial was refused: the reply beside this is the refusal.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) rejected: bool,
+    /// The dial was refused: the reply beside this is the refusal, which
+    /// came at this many microseconds since [`Links::drive`] began.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) rejected_us: Option<u64>,
 }
 
 /// Which way a tape entry went.
@@ -156,7 +161,7 @@ impl Link {
         if self.v != FORMAT {
             return Err(format!("link format {} is not {FORMAT}", self.v));
         }
-        if self.rejected {
+        if self.rejected_us.is_some() {
             let empty = self.tape.is_empty();
             return empty
                 .then_some(())
@@ -769,6 +774,7 @@ async fn replay(
     request: Request<NoBody>,
     options: ConnectOptions,
 ) -> Result<WebSocket> {
+    use rig_core::session::Clock;
     let (parts, _) = request.into_parts();
     let scrubber = Scrubber::for_request(&parts.uri.to_string(), &parts.headers);
     let dial = IncomingRequest {
@@ -785,8 +791,11 @@ async fn replay(
             interaction.link.is_some() && request_line_matches(policy, &dial, &interaction.when)
         };
         let found = unplayed_matching_index(policy, &state.interactions, dialled, |_| 0);
-        let found = found.and_then(|index| Some((index, state.interactions.get_mut(index)?)));
-        let Some((index, interaction)) = found else {
+        let found = found.and_then(|index| {
+            let interaction = state.interactions.get_mut(index)?;
+            Some((index, interaction.link.clone()?, interaction))
+        });
+        let Some((index, link, interaction)) = found else {
             // The dial's request line is not named: no fixture vouches for it.
             let diagnostic = "a dial matches no unplayed interaction that holds a link";
             state.misses.push(ReplayMiss {
@@ -800,62 +809,55 @@ async fn replay(
             ReplayBody::Whole(body) => String::from_utf8_lossy(body).into_owned(),
             ReplayBody::Sse(_) => String::new(),
         };
-        (
-            index,
-            interaction.link.clone(),
-            (reply.status, reply.headers.clone(), body),
-        )
+        (index, link, (reply.status, reply.headers.clone(), body))
     };
     let (status, headers, body) = reply;
-    let Some(Link {
-        tape,
-        rejected: false,
-        ..
-    }) = link
-    else {
-        return Err(Error::non_success_with_details(status, headers, body));
-    };
-    let slot = {
-        let mut deck = lock(deck);
-        let player = Player::new((links.0.path.clone(), index), tape, links.0.rules, scrubber);
-        deck.players.push((player, None));
-        deck.players.len() - 1
-    };
-    let taped = Taped {
-        links: links.clone(),
-        deck: deck.clone(),
-        slot,
-    };
-    // The socket is returned when the tape's `open` is due, if that is
-    // within the dial's timeout on the link clock.
-    let mut opening = Taped { ..taped.clone() };
-    let opened = std::future::poll_fn(|cx| Pin::new(&mut opening).poll_next(cx));
     let clock = links.clock();
-    let opened = match options.timeout {
-        None => opened.await,
-        Some(within) => {
-            use rig_core::session::Clock;
-            let late = std::pin::pin!(clock.wait_until(clock.now().saturating_add(within)));
-            match futures::future::select(std::pin::pin!(opened), late).await {
-                Either::Left((opened, _)) => opened,
-                Either::Right(_) => {
-                    let late = format!("timed out connecting the websocket after {within:?}");
-                    return Err(Error::transient(std::io::Error::other(late)));
-                }
-            }
+    // The reply comes when it came: a refusal at its time, and the socket
+    // when its tape's `open` is due. Either is before a timeout at its instant.
+    let refused = link.rejected_us.map(Duration::from_micros);
+    let refused = refused.map(|at| clock.wait_until(at));
+    let dialled = async {
+        if let Some(refused) = refused {
+            refused.await;
+            return Err(Error::non_success_with_details(status, headers, body));
         }
+        let slot = {
+            let mut deck = lock(deck);
+            let place = (links.0.path.clone(), index);
+            let player = Player::new(place, link.tape, links.0.rules, scrubber);
+            deck.players.push((player, None));
+            deck.players.len() - 1
+        };
+        let taped = Taped {
+            links: links.clone(),
+            deck: deck.clone(),
+            slot,
+        };
+        let mut opening = taped.clone();
+        let opened = std::future::poll_fn(|cx| Pin::new(&mut opening).poll_next(cx));
+        if let Some(Err(error)) = opened.await {
+            return Err(error);
+        }
+        let (sink, stream) = (Box::pin(taped.clone()), Box::pin(taped));
+        Ok(WebSocket {
+            status,
+            headers,
+            sink,
+            stream,
+        })
     };
-    match opened {
-        Some(Ok(_)) | None => {}
-        Some(Err(error)) => return Err(error),
+    let Some(within) = options.timeout else {
+        return dialled.await;
+    };
+    let late = std::pin::pin!(clock.wait_until(clock.now().saturating_add(within)));
+    match futures::future::select(std::pin::pin!(dialled), late).await {
+        Either::Left((dialled, _)) => dialled,
+        Either::Right(_) => {
+            let late = format!("timed out connecting the websocket after {within:?}");
+            Err(Error::transient(std::io::Error::other(late)))
+        }
     }
-    let (sink, stream) = (Box::pin(taped.clone()), Box::pin(taped));
-    Ok(WebSocket {
-        status,
-        headers,
-        sink,
-        stream,
-    })
 }
 
 /// Both halves of a taped socket.
@@ -1020,7 +1022,7 @@ async fn record(
                     let rejected = Link {
                         v: FORMAT,
                         tape: Vec::new(),
-                        rejected: true,
+                        rejected_us: Some(since(*zero.get_or_init(Instant::now))),
                     };
                     recorder.keep(number, reply(*status, headers, body, Some(rejected)));
                 }
@@ -1088,6 +1090,11 @@ pub(super) fn named(recorder: &DirectRecorder) -> Option<&'static str> {
     named.then_some(NAMED)
 }
 
+/// Whole microseconds since `zero`, the start of [`Links::drive`].
+fn since(zero: Instant) -> u64 {
+    u64::try_from(zero.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 const UNREADABLE: &str = "a header of a dial or of its reply is not UTF-8";
 
 /// Whether every value is text, so that the scrubber learned it and it is recorded whole.
@@ -1153,7 +1160,7 @@ impl Taping {
         match captured {
             Ok(None) => return,
             Ok(Some(entry)) => {
-                let us = u64::try_from(self.zero.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let us = since(self.zero);
                 self.recorder.mark(place.0, place.1, &[dir.name(), kind]);
                 held.tape.push(Entry { us, ..entry });
             }
@@ -1190,7 +1197,7 @@ impl Drop for Taping {
         let link = Link {
             v: FORMAT,
             tape,
-            rejected: false,
+            rejected_us: None,
         };
         match link.check() {
             Ok(()) if !refused => {
