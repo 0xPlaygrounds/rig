@@ -28,7 +28,8 @@ pub enum Error {
     Lost,
     /// The connection ended: a frame was offered after its end, the end came
     /// before the data channel opened, or a close found that the peer had
-    /// ended with messages it had not acknowledged.
+    /// ended before the edge could confirm it acknowledged every message.
+    /// That last case does not prove a message was lost.
     #[error("webrtc: the connection is closed")]
     Closed,
     /// The offer and the answer do not agree on the connection's shape: an

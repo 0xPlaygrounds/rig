@@ -184,7 +184,8 @@ impl Peer {
 
     /// Whether the peer acknowledged every message taken. A peer that ended
     /// the connection or the channel cannot any more: that is an error when
-    /// messages were owed, and nothing to wait for when none was.
+    /// messages were owed, and nothing to wait for when none was. An
+    /// acknowledgement in the same datagram as the end is not seen: still owed.
     pub(crate) fn delivered(&mut self) -> Result<bool, Error> {
         let state = &self.stack.state;
         match state.ended || state.shut {
