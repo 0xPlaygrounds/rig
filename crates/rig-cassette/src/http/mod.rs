@@ -3134,6 +3134,11 @@ const FORBIDDEN_CASSETTE_PATTERNS: &[&str] = &[
     "credential=",
     "signedheaders=",
     "x-amz-credential",
+    // The credentials of a session description: an ICE user fragment and
+    // password, and a certificate's fingerprint.
+    "a=ice-ufrag:",
+    "a=ice-pwd:",
+    "a=fingerprint:",
     "x-amz-signature",
     "x-amz-security-token",
 ];
