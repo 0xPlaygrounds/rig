@@ -483,6 +483,12 @@ pub async fn pin_causes_and_needs<R: Future<Output = (usize, Option<CassetteErro
     pins
 }
 
+/// Whether a turn ended its session. A failure names its step only: the
+/// record command keeps this output.
+fn said(turned: rig::session::Turn, step: &str) -> bool {
+    turned.unwrap_or_else(|_| panic!("{step}")).is_break()
+}
+
 /// The scenario of [`two_turns_a_cut_and_a_tool`] on a peer connection:
 /// `machine` on the data channel of `call`, the microphone on the track
 /// this side sends on, five frames of 20 ms every 100 ms, and each frame
@@ -553,13 +559,13 @@ where
             if !over[0]
                 && let Poll::Ready(turned) = control.poll_turn(cx, &clock)
             {
-                over[0] = turned.expect("the channel's session failed").is_break();
+                over[0] = said(turned, "the channel's session failed");
                 events.extend(std::iter::from_fn(|| control.event()).map(|event| (false, event)));
                 return Poll::Ready((events, Vec::new()));
             }
             if let Some(Poll::Ready(turned)) = side.as_mut().map(|side| side.poll_turn(cx, &clock))
             {
-                let ended = turned.expect("the attached session failed").is_break();
+                let ended = said(turned, "the attached session failed");
                 let attached = side.as_mut().expect("polled");
                 events.extend(std::iter::from_fn(|| attached.event()).map(|event| (true, event)));
                 if ended {
@@ -570,13 +576,13 @@ where
             if !over[2]
                 && let Poll::Ready(turned) = speaker.poll_turn(cx, &clock)
             {
-                over[2] = turned.expect("the read track's session failed").is_break();
+                over[2] = said(turned, "the read track's session failed");
                 return Poll::Ready((events, std::iter::from_fn(|| speaker.event()).collect()));
             }
             if !over[1]
                 && let Poll::Ready(turned) = mic.poll_turn(cx, &clock)
             {
-                over[1] = turned.expect("the sent track's session failed").is_break();
+                over[1] = said(turned, "the sent track's session failed");
                 return Poll::Ready((events, Vec::new()));
             }
             Poll::Pending
