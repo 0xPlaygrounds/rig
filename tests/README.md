@@ -208,12 +208,14 @@ cargo xtask cassette record openai/responses_websocket/two_turns_and_an_orderly_
 A recording that changed or names a fixture holding a link is accepted only
 after its test replayed once with every `*_API_KEY` removed, whether or not
 the fixture's bytes changed. The engine writes a link fixture for that runner
-only: `RIG_PROVIDER_TEST_MODE=record` by hand refuses it and keeps the
-attempt. The recorder refuses a
-message its rules do not keep, so a provider's new event kind costs a refused
-recording and a new line in the rules. A refused link keeps none of its
-payload under the attempt root, only which entry was refused, its kind and
-the rule. A wrapper is listed in `PROVIDER_CASSETTE_SUITES`, or its fixture is
+only: `RIG_PROVIDER_TEST_MODE=record` by hand refuses it. The recorder
+refuses a message its rules do not keep, so a provider's new event kind costs
+a refused recording and a new line in the rules. A failed or refused pass
+that dialled a link keeps no exchange under the attempt root, only each
+entry's number, direction and kind and which of the engine's checks refused
+one. The record command keeps the test's own output in its log, so a link
+cell's assertions name the step that failed and print no error text, id or
+answer. A wrapper is listed in `PROVIDER_CASSETTE_SUITES`, or its fixture is
 an orphan, and its name contains `cassette`, or `cargo xtask cassette record`
 does not find the fixture's test.
 

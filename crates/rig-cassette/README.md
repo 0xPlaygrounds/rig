@@ -264,23 +264,37 @@ Recording dials the real upstream origin with `live_backend` and copies each
 message to the tape as the session hands it over or reads it: a message it
 sends is held once the live socket took it. The rules and the capture read
 one parse of each message; the session's last scrub parses what is held again.
-`LinkRules::before_send` may refuse a text message or a close, and it is then
-not forwarded. `LinkRules::classify` names the layout a message is held by:
+`LinkRules::before_send` may refuse a text message or a close by returning
+`false`. `LinkRules::classify` names the layout a message is held by:
 `Layout::Whole`, or `Layout::Fields` with the fields kept, by JSON pointer
 and type. A kind with no layout, a field, a list or an object outside its
-layout, a message with a duplicate key, a binary message and a ping or pong
-from this side each refuse the recording and are not forwarded. So do a
-transport error on a read or a write, a dial dropped before its reply, a link
-that ended with no close from the peer, and one still open five seconds after
-the test ended. A refused link that ended leaves its dial with its entries'
-numbers, directions and kinds and the rule that refused, and none of its
-payload; other interactions of the attempt are kept as HTTP attempts are. A
-link still open leaves nothing.
+layout, a message with a duplicate key, a binary message, a ping or pong
+from this side, and text the committed-fixture check refuses after scrubbing
+each refuse the recording. What this side sends is then not forwarded. What
+the peer sent still reaches the session, which reads it, and the recording is
+refused. So do a transport error on a read or a write, a dial dropped before
+its reply, a dial whose method or a query's name is a credential, a link
+that ended with no close from the peer, and one still open five seconds
+after the test ended. While recording, the session gets a transport error
+by its kind and without its text.
+
+Text of a message or of a close reason is held only after the scrubber read
+the whole of it, so a credential one field names is removed from every
+field. A failed test or a refused recording that dialled a link keeps no
+exchange at all, HTTP ones included: its attempt file holds one line for the
+dial and one for each entry reached, with the exchange's number, the entry's
+number, direction and kind, and the engine's name for what refused it
+(`before_send`, `classify`, `layout`, `duplicate key`, `binary`, `control`,
+`unsafe`, `transport error`). Its messages name no request line. A replay
+that fails names entries, directions, kinds and, for a mismatch, the JSON
+pointer of the first difference by the recording's keys, and no value.
 
 A recording that holds a link is written to its fixture only when
-`RIG_CASSETTE_LINK_REPLAY` is set, and is refused and kept as an attempt
-otherwise. `cargo xtask cassette record` sets it, then replays the test with
+`RIG_CASSETTE_LINK_REPLAY` is set, and is refused otherwise. `cargo xtask cassette record` sets it, then replays the test with
 no key and restores the fixture if that replay fails.
+
+A rejected dial holds no time: replay answers it at once, so no connect
+timeout comes first.
 
 Replay returns taped sockets. A dial matches only an interaction with
 `then.link`, by the request line, and an HTTP request never matches one. A
