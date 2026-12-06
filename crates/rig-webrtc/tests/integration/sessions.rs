@@ -524,6 +524,16 @@ fn a_message_over_the_peers_limit_fails_the_channel_and_closes_the_tracks() {
     assert!(matches!(failure, Error::TooLarge(307_200)), "{failure}");
     // No error is the connection's: the channel's link is dropped, and that closes it in order.
     assert!(w.a.mic.ended() && w.a.ear.ended());
+
+    // A microphone given one more frame after that end has it refused, and ends with that.
+    let mut w = World::new().up();
+    w.a.talk
+        .tell(w.clock.now(), Say::Text("x".repeat(300 << 10)));
+    settle(&w.clock, &mut [&mut w.a.talk]);
+    assert!(matches!(w.a.talk.failure(), Error::TooLarge(_)));
+    w.a.mic.play(w.clock.now(), Codec::Pcmu, 1, 1);
+    w.settle();
+    assert!(matches!(w.a.mic.failure(), Error::Closed) && w.a.ear.ended());
 }
 
 #[test]
