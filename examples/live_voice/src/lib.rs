@@ -7,6 +7,8 @@
 //! ends the session three seconds after a spoken reply ended with no other
 //! begun.
 
+pub mod audio;
+pub mod call;
 pub mod wav;
 
 use std::collections::VecDeque;
@@ -69,7 +71,7 @@ pub fn setup(model: &str) -> Result<LiveSetup> {
 }
 
 /// How long after a spoken reply the examples wait for another before they end the session.
-const LINGER: Duration = Duration::from_secs(3);
+pub(crate) const LINGER: Duration = Duration::from_secs(3);
 
 /// Ask `request` of a session that goes on.
 fn ask<M: Voice>(session: &mut Session<M>, now: Duration, request: LiveRequest) -> Result<()> {
