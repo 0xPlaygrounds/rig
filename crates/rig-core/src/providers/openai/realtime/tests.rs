@@ -775,6 +775,140 @@ fn a_reply_the_provider_cleared_is_cut_whichever_of_its_two_ends_comes_first() {
     assert_eq!((audio(&told), bench.session.machine().held()), (vec![], 1));
 }
 
+/// What can happen to one reply of a call after its `response.created`, a
+/// letter each: `S` the provider says it plays it, `P` it stopped, `X` it
+/// cleared it, `D` its generation completed, `K` it was cancelled, `c` this
+/// side cuts it. With each order, the step that ends the reply and whether
+/// it ends as cut.
+const ORDERS: &[(&str, usize, bool)] = &[
+    ("D", 0, false),
+    ("K", 0, true),
+    ("DS", 0, false),
+    ("XD", 1, true),
+    ("cD", 1, true),
+    ("cK", 1, true),
+    ("SK", 1, true),
+    ("SDP", 2, false),
+    ("SPD", 2, false),
+    ("SDX", 2, true),
+    ("SXD", 2, true),
+    ("SXK", 2, true),
+    ("SDPX", 2, false),
+    ("SDPc", 2, false),
+    ("ScKX", 2, true),
+    ("SPXD", 3, true),
+    ("ScXK", 3, true),
+    ("SXcK", 3, true),
+    ("ScDX", 3, true),
+    ("SDcX", 3, true),
+    ("SDcP", 3, true),
+];
+
+#[test]
+fn every_order_of_a_calls_events_ends_the_reply_at_one_step_and_a_cut_one_takes_no_result() {
+    let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
+    let result = || LiveRequest::ToolResult {
+        call: "c1".into(),
+        output: "sunny".into(),
+    };
+    let results = |sent: &[Value]| {
+        let kinds = kinds(sent).into_iter();
+        let kinds =
+            kinds.filter(|kind| matches!(*kind, "conversation.item.create" | "response.create"));
+        kinds.count()
+    };
+    // The call: none, made first and answered at once, made first and
+    // answered after everything, made as the last thing the reply generates.
+    for (&(order, end, cut), calls) in ORDERS.iter().flat_map(|row| (0..4).map(move |n| (row, n))) {
+        let row = format!("{order}, calls {calls}");
+        let mut bench = call();
+        bench.read([created("a")]);
+        if matches!(calls, 1 | 2) {
+            bench.read([called.clone()]);
+        }
+        if calls == 1 {
+            bench.ask(result());
+        }
+        let _started = bench.told();
+        // Whether the reply is over for this side, and whether a frame is the reply's.
+        let (mut over, mut plays) = (false, false);
+        for (at, step) in order.chars().enumerate() {
+            if calls == 3 && matches!(step, 'D' | 'K') {
+                bench.read([called.clone()]);
+                let announced = |event: &LiveEvent| matches!(event, LiveEvent::ToolCall { .. });
+                assert_eq!(bench.told().iter().any(announced), !over, "{row}");
+                bench.ask(result());
+            }
+            match step {
+                'S' => bench.read([buffer("started", "a")]),
+                'P' => bench.read([buffer("stopped", "a")]),
+                'X' => bench.read([buffer("cleared", "a")]),
+                'D' => bench.read([done("a", "completed")]),
+                'K' => bench.read([done("a", "cancelled")]),
+                _ => bench.ask(LiveRequest::Cut {
+                    reply: 1,
+                    played: Duration::ZERO,
+                }),
+            }
+            over |= matches!(step, 'c' | 'X' | 'K') || at == end;
+            plays = !over && (step == 'S' || (step == 'D' && plays));
+            bench.ask(frame());
+            let told = bench.told();
+            assert_eq!(audio(&told).len(), usize::from(plays), "{row}, step {at}");
+            let ended = told.iter().find_map(|event| match event {
+                LiveEvent::ReplyEnded { status, .. } => Some(status == &ReplyStatus::Cut),
+                _ => None,
+            });
+            assert_eq!(ended, (at == end).then_some(cut), "{row}, step {at}");
+            // A result goes when its reply ended, and never for a reply that was cut.
+            let goes = matches!(calls, 1 | 3) && !cut && at >= end;
+            assert_eq!(
+                results(&bench.sent()),
+                2 * usize::from(goes),
+                "{row}, step {at}"
+            );
+        }
+        if calls == 2 {
+            bench.ask(result());
+            let unknown = LiveEvent::Error(LiveError::UnknownCall("c1".into()));
+            assert_eq!(bench.told().contains(&unknown), cut, "{row}");
+            assert_eq!(results(&bench.sent()), 2 * usize::from(!cut), "{row}");
+        }
+    }
+}
+
+#[test]
+fn on_a_call_the_provider_says_where_a_cut_is_whatever_this_side_guessed() {
+    let part = |item: &str| json!({"type": "response.content_part.added", "response_id": "a", "item_id": item, "content_index": 0, "part": {"type": "audio"}});
+    let truncated = |item: &str, end: u64| json!({"type": "conversation.item.truncated", "item_id": item, "content_index": 0, "audio_end_ms": end});
+    let cut = LiveRequest::Cut {
+        reply: 1,
+        played: Duration::ZERO,
+    };
+    let at = |played| LiveEvent::Truncated {
+        reply: 1,
+        played: Duration::from_millis(played),
+    };
+    // A frame read before the channel named its part is that part's.
+    let mut bench = call();
+    bench.read([created("a"), buffer("started", "a")]);
+    bench.ask(frame());
+    bench.read([part("item_1")]);
+    bench.ask(cut.clone());
+    bench.read([truncated("item_1", 500)]);
+    let told = bench.told();
+    assert!(told.contains(&at(500)), "{told:?}");
+    // A later part is cut where the provider says, after the 20 ms before it.
+    let mut bench = call();
+    bench.read([created("a"), part("item_1"), buffer("started", "a")]);
+    bench.ask(frame());
+    bench.read([part("item_2")]);
+    bench.ask(cut);
+    bench.read([truncated("item_2", 200)]);
+    let told = bench.told();
+    assert!(told.contains(&at(220)), "{told:?}");
+}
+
 #[test]
 fn a_cut_before_the_first_frame_is_confirmed_by_the_part_the_channel_named() {
     let named = |kind: &str, reply: &str| json!({"type": kind, "response_id": reply, "item_id": format!("item_{reply}"), "content_index": 0, "part": {"type": "audio"}, "audio_end_ms": 40});

@@ -648,13 +648,19 @@ impl Replies {
     }
 
     /// Note the part `item` and `index` of `reply`'s audio, before any of
-    /// it came, unless it is the newest part already.
+    /// it came, unless it is the newest part already. Audio placed before
+    /// any part was named is this part's.
     pub(crate) fn part(&mut self, reply: u64, item: &str, index: u64) {
-        let newest = |part: &Part| part.item == item && part.index == index;
-        let fresh = |reply: &&mut Reply| !reply.parts.last().is_some_and(newest);
-        if let Some(reply) = self.reply(reply).filter(fresh) {
-            let (item, bytes) = (item.to_owned(), 0);
-            reply.parts.push(Part { item, index, bytes });
+        let Some(reply) = self.reply(reply) else {
+            return;
+        };
+        let (item, bytes) = (item.to_owned(), 0);
+        match reply.parts.last_mut() {
+            Some(part) if part.item == item && part.index == index => {}
+            Some(unnamed) if unnamed.item.is_empty() => {
+                (unnamed.item, unnamed.index) = (item, index)
+            }
+            _ => reply.parts.push(Part { item, index, bytes }),
         }
     }
 
