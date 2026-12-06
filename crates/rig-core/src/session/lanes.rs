@@ -234,7 +234,7 @@ pub(super) struct Lanes<P: Protocol> {
     rest: Vec<Held<P::Lane, P::Up>>,
     /// Lane ends not handed to the edge yet, in the order they were listed: a
     /// reset and a stop at their call, a finish by [`Lanes::next_end`].
-    ends: Vec<(P::Lane, End)>,
+    ends: VecDeque<(P::Lane, End)>,
     pub(super) limits: Limits,
     /// Its `pending_reliable` is the count the reliable limit and a close read.
     pub(super) stats: LinkStats,
@@ -248,7 +248,7 @@ impl<P: Protocol> Default for Lanes<P> {
         Self {
             main: Held::new(P::Lane::MAIN, At::default()),
             rest: Vec::new(),
-            ends: Vec::new(),
+            ends: VecDeque::new(),
             limits: Limits::default(),
             stats: LinkStats::default(),
             reliable_bytes: 0,
@@ -572,15 +572,12 @@ impl<P: Protocol> Lanes<P> {
         for out in std::iter::once(&mut self.main).chain(&mut self.rest) {
             if out.send == Sending::Finishing && out.queue.is_empty() {
                 out.send = Sending::Over(EndedBy::Finished);
-                self.ends.push((out.lane, End::Finish));
+                self.ends.push_back((out.lane, End::Finish));
             }
         }
         self.rest.retain(Held::live);
         // The few ends there are leave in the order they became due.
-        match self.ends.is_empty() {
-            true => None,
-            false => Some(self.ends.remove(0)),
-        }
+        self.ends.pop_front()
     }
 
     /// Whether any lane holds a frame.
