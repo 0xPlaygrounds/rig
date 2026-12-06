@@ -309,7 +309,8 @@ pub enum Layout {
     Whole,
     /// These fields only, each by its JSON pointer (an array index is `*`, so
     /// no key may be) and type. A field, a list or an object outside the list
-    /// refuses the message. A close keeps its code, with `''` for its reason.
+    /// refuses the message; the message itself, a list or object that holds
+    /// nothing, does not. A close keeps its code, with `''` for its reason.
     Fields(&'static [(&'static str, Kind)]),
 }
 
@@ -414,7 +415,8 @@ fn document(text: &str) -> std::result::Result<Option<Value>, &'static str> {
     }
 }
 
-/// Refuse what `kept` does not list at `at`: a field with its type, or a list or object over none.
+/// Refuse what `kept` does not list at `at`: a field with its type, or a list or object over none
+/// that is not the message itself.
 fn fields(
     value: &Value,
     at: &mut String,
