@@ -215,6 +215,8 @@ struct Live {
     cookie: Option<http::HeaderValue>,
     /// The body of a rejection, when it is not `no`.
     said: Option<String>,
+    /// The media type of the reply, when it has one.
+    media: Option<&'static str>,
 }
 
 impl WebSocketClientExt for Live {
@@ -235,6 +237,8 @@ impl WebSocketClientExt for Live {
                 .clone()
                 .map(|cookie| (http::header::SET_COOKIE, cookie)),
         );
+        let media = self.media.map(http::HeaderValue::from_static);
+        headers.extend(media.map(|media| (http::header::CONTENT_TYPE, media)));
         if self.hangs {
             return std::future::pending().await;
         }
@@ -1252,6 +1256,57 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         "{:?}",
         then.link
     );
+}
+
+/// A rejected dial's body is captured as an HTTP reply's is, and replay refuses a withheld one.
+#[tokio::test]
+async fn a_rejected_dials_body_is_withheld_as_an_http_replys_is_and_then_refused_in_replay() {
+    let json = "application/json";
+    let rows = [
+        (json, r#"{"a":1,"a":2}"#, false),
+        (json, r#"{"$serde_json::private::RawValue":"1"}"#, false),
+        ("application/gzip", "opaque-bytes", false),
+        (json, r#"{"error":"no"}"#, true),
+        ("text/plain", "no", true),
+        ("text/plain", "", true),
+    ];
+    let mut recorded = Vec::new();
+    for (media, said, _) in rows {
+        let mut live = Live::default();
+        (live.rejects, live.said, live.media) = (true, Some(said.to_owned()), Some(media));
+        let dir = assert_fs::TempDir::new().expect("scratch directory");
+        let cell = Cell::start(dir, CassetteMode::Record, live).await;
+        let cell = cell.expect("recording starts");
+        let failure = crate::http::AccountFailure::Auth;
+        cell.cassette.expect_account_failure(failure);
+        let links = cell.links.clone();
+        let dialled = cell.links.drive(async move { dial(&links).await.is_err() });
+        assert!(dialled.await);
+        let Cell { dir, cassette, .. } = cell;
+        cassette.try_finish().await.expect("the refusal is written");
+        let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
+        let dials = try_parse_cassette_interactions(dir.path(), &yaml).expect("it parses");
+        let then = dials.first().map(|dial| dial.then.clone()).expect("a dial");
+        recorded.push([
+            then.withheld.is_none(),
+            then.body.unwrap_or_default() == said,
+        ]);
+    }
+    assert_eq!(recorded, rows.map(|(_, _, kept)| [kept; 2]));
+    for withheld in [false, true] {
+        let link = serde_json::from_value(json!({"v": FORMAT, "rejected_us": 700})).ok();
+        let mut rejected = dialled(link, 401, Some("no"));
+        let summary = crate::scrub::OpaqueBody::new(12, Some("application/gzip"));
+        rejected.then.withheld = withheld.then_some(summary);
+        let cell = Cell::replaying(&[rejected]).await;
+        let links = cell.links.clone();
+        let refused = cell.links.drive(async move { dial(&links).await.err() });
+        let refused = refused.await.expect("no socket").to_string();
+        let finished = cell.cassette.try_finish().await;
+        let missed = matches!(&finished, Err(CassetteError::ReplayMismatch { .. }));
+        let seen = (refused.ends_with("with message: no"), missed);
+        assert_eq!(seen, (!withheld, withheld), "{refused} {finished:?}");
+    }
 }
 
 #[tokio::test]
