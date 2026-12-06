@@ -432,9 +432,9 @@ pub struct LinkRules {
 /// it. The peer's ping or pong is not recorded, and this side's is refused.
 /// The peer's binary message that is UTF-8 is held as text, marked. The
 /// order is parse, `before_send`, `classify`, media, then [`held`], the rules
-/// outside the scrubber's lock. The session's scrubber learns from the frame,
-/// and a send is then held by `sends`, the link's own. Replay holds a send by
-/// this function too, with the link's own scrubber as both.
+/// outside the scrubber's lock. The session's scrubber learns from a send,
+/// which is then held, and judged once, by `sends`, the link's own. Replay
+/// holds a send by this function too, with the link's own scrubber alone.
 fn capture(
     rules: &LinkRules,
     (scrubber, sends): (&Mutex<Scrubber>, Option<&Mutex<Scrubber>>),
@@ -459,8 +459,10 @@ fn capture(
                 .as_ref()
                 .map(|close| (close.code, close.reason.as_str()));
             let layout = layout(&Message::Close(status))?;
-            let held = |by| held_close(layout, &mut lock(by), status);
-            let close = sends.map_or(held(scrubber), held)?;
+            if let (Some(_), Some((_, reason))) = (sends, status) {
+                scrubbed(&mut lock(scrubber), reason, document(reason)?);
+            }
+            let close = held_close(layout, &mut lock(sends.unwrap_or(scrubber)), status)?;
             return Ok(Some(What::Close { close }));
         }
         Frame::Text(text) => (text.as_str(), false),
@@ -472,8 +474,10 @@ fn capture(
         (Layout::Fields(kept), Some(json)) => described(json, kept)?,
         (Layout::Fields(_), None) => return Err("layout"),
     };
-    let held = |by| held(&mut lock(by), text, json.clone());
-    let text = sends.map_or(held(scrubber), held)?;
+    if sends.is_some() {
+        scrubbed(&mut lock(scrubber), text, json.clone());
+    }
+    let text = held(&mut lock(sends.unwrap_or(scrubber)), text, json)?;
     Ok(Some(What::Text {
         text,
         media,

@@ -2161,6 +2161,42 @@ async fn the_sentence_said_for_a_withheld_refusal_spells_no_learned_secret() {
 
 /// The rules and the gate are given the one value a message was decoded to.
 #[test]
+fn a_send_teaches_the_sessions_scrubber_and_is_judged_once() {
+    let (session, sends) = (Mutex::default(), Mutex::default());
+    let judged = |sends, frame: Frame| {
+        crate::http::READ.set(0);
+        let held = capture(&RULES, (&session, sends), Up, &frame);
+        assert!(matches!(held, Ok(Some(_))), "{held:?}");
+        crate::http::READ.get()
+    };
+    let close = || {
+        let (code, reason) = (1000, "done".to_owned());
+        Frame::Close(Some(CloseFrame { code, reason }))
+    };
+    assert_eq!(
+        judged(Some(&sends), text(ask(1))),
+        judged(None, text(ask(1)))
+    );
+    assert_eq!(judged(Some(&sends), close()), judged(None, close()));
+    // And the session's scrubber learned from it: what the peer echoes is redacted.
+    let reason = r#"{"password":"closing-canary-5"}"#.to_owned();
+    let (said, close) = (
+        text(r#"{"type":"note","password":"sent-canary-77"}"#),
+        Frame::Close(Some(CloseFrame { code: 1000, reason })),
+    );
+    for (sent, secret) in [(said, "sent-canary-77"), (close, "closing-canary-5")] {
+        let held = capture(&RULES, (&session, Some(&sends)), Up, &sent);
+        assert!(matches!(held, Ok(Some(_))), "{held:?}");
+        let echo = text(json!({"type": "told", "echo": secret}).to_string());
+        let held = capture(&RULES, (&session, None), Down, &echo);
+        assert!(
+            matches!(&held, Ok(Some(What::Text { text, .. })) if !text.contains(secret)),
+            "{held:?}"
+        );
+    }
+}
+
+#[test]
 fn the_rules_and_the_capture_share_one_decode_of_a_message() {
     let whole = LinkRules {
         classify: |_, _| Some(Layout::Whole),
