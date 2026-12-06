@@ -743,9 +743,12 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     /// the socket holds. So this call can return a read's error, and a
     /// terminal event it read has already moved
     /// [`Self::previous_response_id`]. `Ok` does not mean the create was
-    /// written or flushed: a later [`Self::next_event`], [`Self::completion`]
-    /// or [`Self::warmup`] finishes that, and a session dropped first may
-    /// have sent nothing.
+    /// written or flushed. A later [`Self::next_event`] with no event waiting
+    /// polls the session again and can hand the create over, and
+    /// [`Self::close`] writes and flushes it inside its bound.
+    /// [`Self::completion`] and [`Self::warmup`] send first, so they fail
+    /// and poll nothing until the turn's terminal event was read. A session
+    /// dropped first may have sent nothing.
     ///
     /// A create over 4 MiB as JSON is refused with [`LinkError::Full`](crate::error::LinkError::Full)
     /// before the socket sees it. One the socket does not take within 10
