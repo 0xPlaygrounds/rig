@@ -27,27 +27,25 @@ const DONE: Like = Like {
 /// `strict` keeps listed fields only, and a close of code 1001 no reason.
 const RULES: LinkRules = LinkRules {
     before_send: |message| match message {
-        Message::Json(ask) if ASK.is(ask) && ask.get("keep") != Some(&Value::Bool(false)) => {
-            Err("keep")
-        }
-        Message::Close(Some((4000, _))) => Err("code"),
-        _ => Ok(()),
+        Message::Json(ask) if ASK.is(ask) => ask.get("keep") == Some(&Value::Bool(false)),
+        Message::Close(Some((4000, _))) => false,
+        _ => true,
     },
     classify: |dir, message| match message {
         Message::Json(json) => match json.get("type").and_then(Value::as_str) {
-            Some("ask" | "note" | "told" | "done") => Ok(Layout::Whole),
-            Some("strict") => Ok(Layout::Fields(&[
+            Some("ask" | "note" | "told" | "done") => Some(Layout::Whole),
+            Some("strict") => Some(Layout::Fields(&[
                 ("/type", Kind::String),
                 ("/list/*/n", Kind::Number),
             ])),
-            _ => Err("kind"),
+            _ => None,
         },
-        Message::Text(text) if *text == "plain" => Ok(Layout::Whole),
-        Message::Text(_) => Err("kind"),
-        Message::Close(Some((_, reason))) if reason.contains("refuse") => Err("close"),
-        Message::Close(Some((1001, _))) => Ok(Layout::Fields(&[])),
-        Message::Close(_) if dir == Up => Ok(Layout::Whole),
-        Message::Close(_) => Ok(Layout::Fields(&[])),
+        Message::Text(text) if text.starts_with("plain") => Some(Layout::Whole),
+        Message::Text(_) => None,
+        Message::Close(Some((_, reason))) if reason.contains("refuse") => None,
+        Message::Close(Some((1001, _))) => Some(Layout::Fields(&[])),
+        Message::Close(_) if dir == Up => Some(Layout::Whole),
+        Message::Close(_) => Some(Layout::Fields(&[])),
     },
     causes: &[ASK],
     needs: &[(ASK, DONE)],
@@ -373,24 +371,28 @@ async fn fault(
 
 #[tokio::test]
 async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
-    let changed = text(r#"{"type":"ask","n":2,"keep":false}"#);
-    let (sent, fault) = fault(WHOLE, vec![(0, changed)]).await;
-    assert_eq!(sent, [false]);
-    let CassetteError::LinkMismatch {
-        at,
-        pointer,
-        recorded,
-        sent,
-        ..
-    } = fault
-    else {
-        panic!("{fault}")
-    };
-    assert_eq!((at.entry, at.dir, at.kind), (1, "up", "text"));
-    assert_eq!(
-        (pointer.as_str(), recorded.as_str(), sent.as_str()),
-        ("/n", "1", "2")
-    );
+    // The pointer's steps are the recording's keys, and the report holds no value
+    // and no key of what was sent: nothing vouches for either.
+    let extra = format!(r#""{CANARY}-key":"Bearer {CANARY}""#);
+    for (changed, differs) in [
+        (
+            format!(r#"{{"type":"ask","n":"{CANARY}","keep":false,{extra}}}"#),
+            "/n",
+        ),
+        (
+            format!(r#"{{"type":"ask","n":1,"keep":false,{extra}}}"#),
+            "",
+        ),
+    ] {
+        let (sent, fault) = fault(WHOLE, vec![(0, text(changed))]).await;
+        assert_eq!(sent, [false]);
+        assert!(!fault.to_string().contains(CANARY), "{fault}");
+        let CassetteError::LinkMismatch { at, pointer, .. } = fault else {
+            panic!("{fault}")
+        };
+        assert_eq!((at.entry, at.dir, at.kind), (1, "up", "text"));
+        assert_eq!(pointer, differs);
+    }
 
     // A duplicate key is never compared, whichever value a lenient parser would read.
     let twice = text(r#"{"type":"ask","n":1,"keep":true,"keep":false}"#);
@@ -402,12 +404,13 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
 
     let status = Frame::Close(Some(CloseFrame {
         code: 1000,
-        reason: "done".to_owned(),
+        reason: CANARY.to_owned(),
     }));
     let (sent, fault) = super::tests::fault(WHOLE, vec![(0, text(ask(1))), (2, status)]).await;
     assert_eq!(sent, [true, false]);
     assert!(
-        matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 4),
+        matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 4)
+            && !fault.to_string().contains(CANARY),
         "{fault}"
     );
 
@@ -882,9 +885,17 @@ async fn a_dial_matches_only_a_link_and_an_http_request_never_does() {
             .await
     );
     assert_eq!(get_plain(&cell).await, 200);
+    // A dial that matches nothing is reported without its request line.
+    let request = Request::get(format!("ws://replay.invalid/v1/{OPAQUE}?{OPAQUE}=1"));
+    let request = request.body(NoBody).expect("request");
+    let sockets = cell.links.sockets();
+    let missed = sockets.connect(request, ConnectOptions::new()).await;
+    let missed = missed.err().map(|error| error.to_string());
+    let kept = cell.cassette.try_finish().await;
+    let kept = kept.expect_err("the refused dials are kept").to_string();
     assert!(
-        cell.cassette.try_finish().await.is_err(),
-        "the refused dial is kept"
+        missed.is_some() && !format!("{missed:?} {kept}").contains(OPAQUE),
+        "{missed:?} {kept}"
     );
 }
 
@@ -1183,9 +1194,9 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
     };
     // What the session sends after one kept message, what the peer sends, and what the
     // attempt holds of the refusal. Every payload a case adds holds the word `marker`.
-    let up = |kind: &str, rule: &str| format!("entry 2 up {kind} refused by rule `{rule}`");
+    let up = |kind: &str, rule: &str| format!("exchange 1 entry 2: up {kind} refused by {rule}");
     let down = |at: u32, kind: &str, rule: &str| {
-        format!("entry {at} down {kind} refused by rule `{rule}`")
+        format!("exchange 1 entry {at}: down {kind} refused by {rule}")
     };
     let told = || Ok(text(json!({"type": "told", "said": "marker"}).to_string()));
     let cases: Vec<(Vec<Frame>, Vec<Result<Frame>>, String)> = vec![
@@ -1199,14 +1210,18 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
         (
             vec![text(r#"{"type":"ask","said":"marker"}"#)],
             peer(),
-            up("text", "keep"),
+            up("text", "before_send"),
         ),
         (
             vec![text(r#"{"type":"ask","said":"marker","keep":true}"#)],
             peer(),
-            up("text", "keep"),
+            up("text", "before_send"),
         ),
-        (vec![status(4000, "marker")], peer(), up("close", "code")),
+        (
+            vec![status(4000, "marker")],
+            peer(),
+            up("close", "before_send"),
+        ),
         (
             vec![Frame::Binary("marker".into())],
             peer(),
@@ -1220,9 +1235,19 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
         (
             vec![text(message("unheard-of-marker"))],
             peer(),
-            up("text", "kind"),
+            up("text", "classify"),
         ),
-        (vec![text("not json marker")], peer(), up("text", "kind")),
+        (
+            vec![text("not json marker")],
+            peer(),
+            up("text", "classify"),
+        ),
+        // Text the committed-fixture check refuses is not held, whatever its layout.
+        (
+            vec![text(r#"{"type":"note","said":"Bearer marker"}"#)],
+            peer(),
+            up("text", "unsafe"),
+        ),
         (
             vec![strict(json!({"extra": "marker"}))],
             peer(),
@@ -1252,7 +1277,7 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
         (
             vec![status(1000, "refuse this marker")],
             peer(),
-            up("close", "close"),
+            up("close", "classify"),
         ),
         (
             vec![],
@@ -1260,7 +1285,7 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
                 Ok(text(message("unheard-of-marker"))),
                 Ok(Frame::Close(None)),
             ],
-            down(2, "text", "kind"),
+            down(2, "text", "classify"),
         ),
         (
             vec![],
@@ -1288,12 +1313,14 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
         let Cell { dir, cassette, .. } = cell;
         let finished = cassette.try_finish().await;
         let written = written(dir.path());
+        // The attempt is the link's marks, and the dial itself is not among them.
         let structure = matches!(
             &finished,
             Err(CassetteError::RecordingRefused { refusals, kept_at: Some(_), .. })
                 if refusals.iter().all(|refusal| !refusal.contains("marker"))
-        ) && written.contains(&line)
-            && written.contains("entry 1 up text")
+                    && (written.contains(&line) || refusals.iter().any(|told| told.contains(&line)))
+        ) && written.contains("exchange 1 entry 1: up text")
+            && !written.contains("/v1/socket")
             && !written.contains("marker")
             && !written.contains("canary");
         if sent.len() != 1 + usize::from(upward) || !forwarded || !structure {
@@ -1371,8 +1398,14 @@ async fn a_header_that_is_not_text_refuses_the_recording() {
 async fn a_send_the_live_socket_fails_refuses_the_recording() {
     // The failure comes from the socket's readiness, and from the hand-over itself.
     for (ready, line) in [
-        (true, "entry 1 up error refused by rule `transport error`"),
-        (false, "entry 1 up text refused by rule `transport error`"),
+        (
+            true,
+            "exchange 1 entry 1: up error refused by transport error",
+        ),
+        (
+            false,
+            "exchange 1 entry 1: up text refused by transport error",
+        ),
     ] {
         let dir = assert_fs::TempDir::new().expect("scratch directory");
         let live = Live {
@@ -1438,4 +1471,167 @@ async fn a_dropped_dial_is_refused_at_once_and_a_link_left_open_after_five_secon
     let refused = refusals(cell.cassette.try_finish().await);
     assert!(refused.contains("still under way 5s"), "{refused}");
     drop(open);
+}
+
+/// A string no scrubber knows and no check refuses.
+const OPAQUE: &str = "opaque-sweep-7731";
+
+/// One recording with [`OPAQUE`] in one kind of content, ended as a failed
+/// test or as a refused recording: every file it wrote, and every message of
+/// the engine. The session reads its own frames, and those are not messages.
+async fn swept(place: &str, fails: bool) -> String {
+    let said = |kind: &str| text(json!({"type": kind, "said": OPAQUE}).to_string());
+    let bye = |reason: &str| {
+        let reason = reason.to_owned();
+        Ok(Frame::Close(Some(CloseFrame { code: 1000, reason })))
+    };
+    let frames = match place {
+        "received" => vec![Ok(said("told")), bye("")],
+        "down close" => vec![bye(OPAQUE)],
+        "error" => vec![Err(Error::transient(std::io::Error::other(OPAQUE)))],
+        _ => vec![bye("")],
+    };
+    let dir = assert_fs::TempDir::new().expect("scratch directory");
+    let live = Live {
+        frames: Arc::new(Mutex::new(frames)),
+        rejects: place == "rejected path",
+        ..Live::default()
+    };
+    let cell = Cell::start(dir, CassetteMode::Record, live).await;
+    let mut cell = cell.expect("recording starts");
+    cell.cassette.replays_links = fails;
+    let uri = match place {
+        "query" => format!("ws://replay.invalid/v1/socket?{OPAQUE}=1"),
+        "path" | "rejected path" => format!("ws://replay.invalid/v1/{OPAQUE}"),
+        _ => "ws://replay.invalid/v1/socket".to_owned(),
+    };
+    let header = if place == "header" { OPAQUE } else { "plain" };
+    let request = Request::get(uri).header("x-tenant", header);
+    let request = request.body(NoBody).expect("request");
+    let send = match place {
+        "sent" => said("note"),
+        "up close" => Frame::Close(Some(CloseFrame {
+            code: 1000,
+            reason: OPAQUE.to_owned(),
+        })),
+        _ => text(ask(1)),
+    };
+    let sockets = cell.links.sockets();
+    let told = cell.links.drive(async move {
+        let mut socket = match sockets.connect(request, ConnectOptions::new()).await {
+            Ok(socket) => socket,
+            Err(error) => return error.to_string(),
+        };
+        let sent = socket.sink.send(send).await.err();
+        let mut read = Vec::new();
+        while let Some(next) = socket.stream.next().await {
+            read.extend(next.err());
+        }
+        let errors = sent.into_iter().chain(read);
+        errors.map(|error| error.to_string()).collect()
+    });
+    // A rejection's own error is the provider's reply, which the session is given whole.
+    let told = match place {
+        "rejected path" => told.await.replace(OPAQUE, ""),
+        _ => told.await,
+    };
+    let Cell { dir, cassette, .. } = cell;
+    let finished = match fails {
+        true => {
+            let failed = cassette.finish_after_test_result(Ok(Err("the test failed")));
+            format!("{:?}", failed.await)
+        }
+        false => match cassette.try_finish().await {
+            Err(refused) => format!("{refused} {refused:?}"),
+            Ok(()) => panic!("{place}: the recording was accepted"),
+        },
+    };
+    format!("{told}\n{finished}\n{}", written(dir.path()))
+}
+
+#[tokio::test]
+async fn a_failed_or_refused_recording_writes_and_says_nothing_of_the_wire_or_the_dial() {
+    let places = "header|query|path|rejected path|sent|received|up close|down close|error";
+    for place in places.split('|') {
+        for fails in [true, false] {
+            let all = swept(place, fails).await;
+            assert!(
+                !all.contains(OPAQUE) && all.contains("exchange 1: dialled"),
+                "{place}, a failed test {fails}:\n{all}"
+            );
+        }
+    }
+    // A credential the dial taught may not be a query's name: the dial is refused, and not made.
+    let (cell, live) = Cell::recording(peer()).await;
+    let request = Request::get(format!("ws://replay.invalid/v1/socket?{CANARY}=1"))
+        .header("authorization", format!("Bearer {CANARY}"));
+    let request = request.body(NoBody).expect("request");
+    let sockets = cell.links.sockets();
+    let dialled = sockets.connect(request, ConnectOptions::new()).await;
+    let refused = dialled.err().map(|error| error.to_string());
+    assert!(
+        matches!(&refused, Some(why) if why.contains("a query's name") && !why.contains(CANARY)),
+        "{refused:?}"
+    );
+    assert!(lock(&live.dialled).is_empty());
+    assert!(cell.cassette.try_finish().await.is_err());
+}
+
+/// A credential that one part of a message or of a close reason names is
+/// removed from every part and every other entry, and the fixture replays.
+#[tokio::test]
+async fn a_credential_one_part_names_leaves_every_part_of_the_fixture() {
+    let reason =
+        |n: u32| format!(r#"{{"password":"quiet-canary-{n}","detail":"quiet-canary-{n}"}}"#);
+    let sends = || {
+        vec![
+            text(r#"plain failed {"password":"quiet-canary-1"}; detail=quiet-canary-1"#),
+            Frame::Close(Some(CloseFrame {
+                code: 1000,
+                reason: reason(2),
+            })),
+        ]
+    };
+    // The peer's reason is dropped by its layout, and still teaches the scrubber
+    // what an earlier entry holds.
+    let echo = text(json!({"type": "told", "said": "quiet-canary-3"}).to_string());
+    let bye = CloseFrame {
+        code: 1000,
+        reason: reason(3),
+    };
+    let (cell, _) = Cell::recording(vec![Ok(echo), Ok(Frame::Close(Some(bye)))]).await;
+    let links = cell.links.clone();
+    let (sent, ..) = cell.links.drive(talk(links, sends())).await;
+    assert_eq!(sent, [true; 2]);
+    let Cell { dir, cassette, .. } = cell;
+    cassette
+        .try_finish()
+        .await
+        .expect("the recording is written");
+    let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
+    assert!(!yaml.contains("quiet-canary"), "{yaml}");
+    let cell = Cell::start(dir, CassetteMode::Replay, Live::default()).await;
+    let cell = cell.expect("replay starts");
+    let links = cell.links.clone();
+    let (sent, ..) = cell.links.drive(talk(links, sends())).await;
+    assert_eq!(sent, [true; 2]);
+    assert!(cell.cassette.try_finish().await.is_ok());
+}
+
+/// The handshake's header names are refused in a fixture that holds a link,
+/// and are text like any other in one that holds none.
+#[test]
+fn a_handshake_header_name_is_refused_only_beside_a_link() {
+    let link = Link {
+        v: FORMAT,
+        tape: WHOLE.iter().map(entry).collect(),
+        rejected: false,
+    };
+    let said = Some("the reply names Sec-WebSocket-Accept");
+    for (link, refused) in [(None, false), (Some(link), true)] {
+        let yaml = serialize_cassette_interactions(&[dialled(link, 200, said)]);
+        let yaml = crate::http::scrub_cassette_contents(&yaml);
+        let failures = cassette_safety_failures(std::path::Path::new("links.yaml"), &yaml);
+        assert_eq!(!failures.is_empty(), refused, "{failures:?}");
+    }
 }

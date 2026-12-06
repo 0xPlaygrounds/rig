@@ -642,6 +642,109 @@ async fn the_handshake_session_id_is_the_cache_key() {
     );
 }
 
+/// A caller's session on a memory link, timed by `clock`.
+fn caller(clock: &Manual) -> (ResponsesWebSocketSession<Manual>, Memory<ResponsesSocket>) {
+    let (link, wire) = (Memory::default(), test_wire("wss://api.openai.com/v1"));
+    let session = ResponsesWebSocketSession::from_opened(wire, link.folded(), None, clock.clone());
+    (session, link)
+}
+
+fn prompt(text: &str) -> crate::completion::CompletionRequest {
+    crate::completion::CompletionRequest::new(text)
+}
+
+/// The shell's limit for a frame holds for a create, and refusing one ends the session.
+#[tokio::test]
+async fn a_create_over_four_mebibytes_is_refused_before_the_socket_sees_it() {
+    let (mut session, link) = caller(&Manual::default());
+    let refused = session.send(prompt(&"x".repeat(4 << 20))).await;
+    assert!(
+        matches!(
+            refused,
+            Err(ProviderError::Link(crate::error::LinkError::Full { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert!(link.script().sent.is_empty());
+    assert!(session.send(prompt("next")).await.is_err());
+}
+
+/// A send polls the session once: it reads what the socket holds, and a
+/// create the socket never takes is stuck after ten seconds with no event timeout.
+#[tokio::test]
+async fn a_send_reads_what_is_there_and_a_create_never_taken_is_stuck() {
+    use futures::FutureExt as _;
+    let clock = Manual::default();
+    let (mut session, link) = caller(&clock);
+    let done = |id: &str| {
+        let done = lifecycle("response.completed", id, "completed");
+        Recv::Frame(Sole, done.to_string())
+    };
+    // The first poll of a link reads its opening.
+    session.send(prompt("one")).await.expect("queued");
+    link.script().inbound.push_back(done("resp_one"));
+    session.next_event().await.expect("the terminal event");
+    link.script().inbound.push_back(done("resp_early"));
+    session.send(prompt("two")).await.expect("queued");
+    assert_eq!(session.previous_response_id(), Some("resp_early"));
+
+    let (mut session, link) = caller(&clock);
+    link.script().blocked.push(Sole);
+    session
+        .send(prompt("one"))
+        .await
+        .expect("queued, not written");
+    assert!(link.script().sent.is_empty());
+    clock.advance(Duration::from_secs(10));
+    let stuck = session.next_event().now_or_never();
+    assert!(
+        matches!(
+            stuck,
+            Some(Err(ProviderError::Link(
+                crate::error::LinkError::Stuck { .. }
+            )))
+        ),
+        "{stuck:?}"
+    );
+}
+
+/// A close takes the session with it: dropped while it waits, it is not resumed.
+#[tokio::test]
+async fn a_close_dropped_while_it_waits_ends_the_session() {
+    let (mut session, _link) = caller(&Manual::default());
+    assert!(futures::poll!(std::pin::pin!(session.close())).is_pending());
+    assert!(session.close().await.is_ok());
+    assert!(session.send(prompt("after")).await.is_err());
+}
+
+/// A backend whose clone shares nothing with it.
+#[derive(Default)]
+struct Unshared(RecordingBackend);
+
+impl Clone for Unshared {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl WebSocketClientExt for Unshared {
+    async fn connect(
+        &self,
+        request: http_client::Request<NoBody>,
+        options: ConnectOptions,
+    ) -> Result<WebSocket, http_client::Error> {
+        self.0.connect(request, options).await
+    }
+}
+
+#[tokio::test]
+async fn the_dial_is_made_on_the_backend_it_was_given() {
+    let backend = Unshared::default();
+    let builder = ResponsesWebSocketSessionBuilder::new(test_wire("wss://api.openai.com/v1"));
+    let _refused = builder.connect_with(&backend).await;
+    assert!(backend.0.0.lock().expect("not poisoned").is_some());
+}
+
 /// A socket that fails after the upgrade with a reply its backend preserved:
 /// on a read, on a write, or on this side's close frame.
 #[tokio::test]

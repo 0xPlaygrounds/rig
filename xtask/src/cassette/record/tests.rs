@@ -144,19 +144,29 @@ fn a_link_fixture_a_run_names_is_replayed_though_the_run_left_it_as_it_was() {
     let dir = std::env::temp_dir().join(format!("xtask-link-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("openai")).expect("dir");
-    let link = "- when: {}\n  then:\n    status: 101\n  link:\n    v: 1\n";
+    // The key is found as the cassette reader finds it, quoted or not, in any document.
+    let link = "when: {}\nthen:\n  status: 200\n---\nwhen: {}\nthen:\n  \"link\":\n    v: 1\n";
     std::fs::write(dir.join("openai/socket.yaml"), link).expect("fixture");
-    std::fs::write(dir.join("openai/plain.yaml"), "- when: {}\n").expect("fixture");
+    let plain = "when: {}\nthen:\n  body: '  link:'\n";
+    std::fs::write(dir.join("openai/plain.yaml"), plain).expect("fixture");
+    std::fs::write(dir.join("openai/torn.yaml"), "when: [\n").expect("fixture");
     let named = |name: &str| vec![format!("openai/{name}.yaml")];
     let (socket, plain) = (named("socket"), named("plain"));
     assert_eq!(
         touched(&dir, "openai", &[], &socket),
-        (socket.clone(), true)
+        (socket.clone(), Ok(true))
     );
-    assert_eq!(touched(&dir, "openai", &[], &plain), (plain.clone(), false));
+    assert_eq!(
+        touched(&dir, "openai", &[], &plain),
+        (plain.clone(), Ok(false))
+    );
     let changed = [PathBuf::from("socket.yaml")];
     let both = vec![socket[0].clone(), plain[0].clone()];
-    assert_eq!(touched(&dir, "openai", &changed, &plain), (both, true));
+    assert_eq!(touched(&dir, "openai", &changed, &plain), (both, Ok(true)));
+    // A fixture that is not there holds none, and one that cannot be read fails the attempt.
+    let absent = touched(&dir, "openai", &[], &named("absent"));
+    assert_eq!(absent.1, Ok(false));
+    assert!(touched(&dir, "openai", &[], &named("torn")).1.is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

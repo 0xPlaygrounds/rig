@@ -391,3 +391,44 @@ async fn a_peer_that_drops_the_transport_ends_the_stream_with_no_close_frame() {
     let end = socket.stream.next().await;
     assert!(end.is_none(), "no close frame and no error: {end:?}");
 }
+
+/// The sender waits on a write, then the reader flushes the reply to a close
+/// from another task: room to write wakes both.
+#[tokio::test]
+async fn a_reader_flushing_its_reply_keeps_the_senders_wake() {
+    use futures::{SinkExt as _, StreamExt as _};
+    use rig_http::ws_client::Frame;
+    use std::task::{Context, Wake, Waker};
+
+    struct Woken(tokio::sync::Notify);
+    impl Wake for Woken {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let (read_tx, read) = tokio::sync::oneshot::channel::<()>();
+    let (url, served) = serve(|mut socket| async move {
+        socket.send(tungstenite::Message::Close(None)).await.ok();
+        read.await.ok();
+        while let Some(Ok(_)) = socket.next().await {}
+    })
+    .await;
+    let mut socket = connect(&url).await;
+    let sender = std::sync::Arc::new(Woken(tokio::sync::Notify::new()));
+    let waker = Waker::from(sender.clone());
+    let mut cx = Context::from_waker(&waker);
+    // The peer reads nothing, so the socket fills and a flush waits.
+    while socket.sink.as_mut().poll_flush(&mut cx).is_ready() {
+        let megabyte = Frame::Text("x".repeat(1 << 20));
+        socket.sink.as_mut().start_send(megabyte).expect("queued");
+    }
+    // The reader, on this task, reads the close and waits to flush its reply.
+    assert!(futures::poll!(socket.stream.next()).is_pending());
+    read_tx.send(()).expect("the server waits");
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(5), sender.0.notified());
+    woken
+        .await
+        .expect("the sender is woken when the socket has room");
+    served.abort();
+}

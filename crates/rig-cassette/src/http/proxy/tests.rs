@@ -23,6 +23,7 @@ fn recorder(
         scrubber: Arc::default(),
         in_flight: Arc::default(),
         started: Arc::default(),
+        marks: Arc::default(),
     };
     (recorder, interactions)
 }

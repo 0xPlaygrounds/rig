@@ -25,18 +25,13 @@ fn a_create_leaves_only_with_an_explicit_store_false() {
     use rig_cassette::http::link::Message;
     let gate =
         |create: serde_json::Value| (RESPONSES_SOCKET_RULES.before_send)(&Message::Json(&create));
-    assert_eq!(
-        gate(serde_json::json!({"type": "response.create"})),
-        Err("store")
-    );
-    assert_eq!(
-        gate(serde_json::json!({"type": "response.create", "store": true})),
-        Err("store")
-    );
-    assert_eq!(
-        gate(serde_json::json!({"type": "response.create", "store": false})),
-        Ok(())
-    );
+    assert!(!gate(serde_json::json!({"type": "response.create"})));
+    assert!(!gate(
+        serde_json::json!({"type": "response.create", "store": true})
+    ));
+    assert!(gate(
+        serde_json::json!({"type": "response.create", "store": false})
+    ));
 }
 
 /// Two turns on one socket: the second is chained to the first by its
@@ -48,14 +43,18 @@ async fn two_turns_and_an_orderly_close() {
         |client, links| async move {
             let mut model = client.openai.responses(openai::GPT_5_4_MINI);
             model.wire = model.wire.with_store(false);
-            let mut session = model
-                .responses_websocket()
-                .connect_on(&links.sockets(), links.clock())
-                .await
-                .expect("the socket opens");
+            // A failure here names its step only: an error's text and an id are
+            // the wire's, and the record command keeps this test's output.
+            let session = model.responses_websocket();
+            let session = session.connect_on(&links.sockets(), links.clock()).await;
+            let Ok(mut session) = session else {
+                panic!("the socket did not open");
+            };
 
             let ask = CompletionRequest::new("What is 2+2? Answer with the number only.");
-            let first = session.completion(ask).await.expect("the first turn");
+            let Ok(first) = session.completion(ask).await else {
+                panic!("the first turn failed");
+            };
             let chained = session.previous_response_id().map(str::to_owned);
             assert!(
                 chained.is_some(),
@@ -63,15 +62,16 @@ async fn two_turns_and_an_orderly_close() {
             );
 
             let ask = CompletionRequest::new("Add one to it.");
-            let second = session.completion(ask).await.expect("the second turn");
-            assert_ne!(session.previous_response_id(), chained.as_deref());
-            session.close().await.expect("an orderly close");
+            let Ok(second) = session.completion(ask).await else {
+                panic!("the second turn failed");
+            };
+            let moved = session.previous_response_id() != chained.as_deref();
+            assert!(moved, "the second turn left the chain where it was");
+            assert!(session.close().await.is_ok(), "the close was not orderly");
 
             let (first, second) = (text(first.choice), text(second.choice));
-            assert!(
-                first.contains('4') && second.contains('5'),
-                "{first} / {second}"
-            );
+            assert!(first.contains('4'), "the first answer is not 4");
+            assert!(second.contains('5'), "the second answer is not 5");
         },
     )
     .await;

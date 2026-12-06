@@ -360,6 +360,7 @@ async fn direct_recording_keeps_a_streamed_reply() {
         scrubber: Arc::default(),
         in_flight: Arc::default(),
         started: Arc::default(),
+        marks: Arc::default(),
     };
     let sse = "data: {\"text\":\"hi\"}\n\ndata: [DONE]\n\n";
     let provider = rig_core::test_utils::MockStreamingClient {
@@ -404,6 +405,7 @@ async fn direct_recorder_omits_sigv4_headers() {
         scrubber: Arc::default(),
         in_flight: Arc::default(),
         started: Arc::default(),
+        marks: Arc::default(),
     };
 
     recorder.record_http_interaction(

@@ -277,3 +277,32 @@ fn a_read_error_and_a_binary_message_that_is_not_text_fail_the_link() {
         assert_eq!(closes(&sent), []);
     }
 }
+
+/// The reader's budget counts inputs, and a ping is none: the adapter bounds them itself.
+#[test]
+fn a_flood_of_pings_yields_after_sixty_four() {
+    use futures::SinkExt as _;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counted, sink) = (read.clone(), futures::sink::drain());
+    let pings = stream::iter(0..10_000).map(move |_| {
+        counted.fetch_add(1, Relaxed);
+        Ok(Frame::Ping(Default::default()))
+    });
+    let socket = WebSocket {
+        status: http::StatusCode::SWITCHING_PROTOCOLS,
+        headers: http::HeaderMap::new(),
+        sink: Box::pin(sink.sink_map_err(|never| match never {})),
+        stream: Box::pin(pings.chain(stream::pending())),
+    };
+    let mut session = Session::from_opened(Relay, opened::<Sole>(socket));
+    let (clock, mut cx) = (Manual::default(), Context::from_waker(Waker::noop()));
+    // The first poll that reads the socket stops at the bound, and asked to be polled again.
+    for _ in 0..4 {
+        if read.load(Relaxed) == 0 {
+            let _ = session.poll_turn(&mut cx, &clock);
+        }
+    }
+    assert_eq!(read.load(Relaxed), 64);
+    let _ = session.poll_turn(&mut cx, &clock);
+    assert_eq!(read.load(Relaxed), 128, "and after every 64 more");
+}

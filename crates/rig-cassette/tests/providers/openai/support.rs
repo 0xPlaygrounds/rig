@@ -380,10 +380,8 @@ const TEXT_TURN: &[&str] = &[
 /// events after it, and needs the terminal event of the turn before it.
 pub(super) const RESPONSES_SOCKET_RULES: LinkRules = LinkRules {
     before_send: |message| match message {
-        Message::Json(create) if create.get("store") != Some(&serde_json::Value::Bool(false)) => {
-            Err("store")
-        }
-        _ => Ok(()),
+        Message::Json(create) => create.get("store") == Some(&serde_json::Value::Bool(false)),
+        _ => true,
     },
     classify: |dir, message| {
         let kind = |message: &serde_json::Value| {
@@ -392,17 +390,17 @@ pub(super) const RESPONSES_SOCKET_RULES: LinkRules = LinkRules {
         };
         match (dir, message) {
             (Dir::Up, Message::Json(create)) if kind(create) == "response.create" => {
-                Ok(Layout::Whole)
+                Some(Layout::Whole)
             }
             (Dir::Down, Message::Json(event))
                 if TEXT_TURN.contains(&kind(event).as_str())
                     || TERMINAL.values.contains(&kind(event).as_str()) =>
             {
-                Ok(Layout::Whole)
+                Some(Layout::Whole)
             }
-            (Dir::Up, Message::Close(None)) => Ok(Layout::Whole),
-            (Dir::Down, Message::Close(_)) => Ok(Layout::Fields(&[])),
-            _ => Err("kind"),
+            (Dir::Up, Message::Close(None)) => Some(Layout::Whole),
+            (Dir::Down, Message::Close(_)) => Some(Layout::Fields(&[])),
+            _ => None,
         }
     },
     causes: &[CREATE],
