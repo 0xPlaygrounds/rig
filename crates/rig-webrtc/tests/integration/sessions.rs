@@ -567,8 +567,8 @@ fn a_close_that_waits_for_a_peer_that_went_ends_as_lost() {
     w.a.talk.tell(w.clock.now(), Say::Text("never read".into()));
     run(&w.clock, &mut w.a.seats(), Duration::from_secs(12));
     assert!(w.a.talk.end.is_none());
-    let closed = close(w.a.talk.session, &w.clock, &mut [&mut w.a.mic]);
-    assert!(matches!(closed.as_ref().err().and_then(cause), Some(Error::Lost)));
+    let lost = close(w.a.talk.session, &w.clock, &mut [&mut w.a.mic]).err();
+    assert!(matches!(lost.as_ref().and_then(cause), Some(Error::Lost)));
 }
 
 #[test]
