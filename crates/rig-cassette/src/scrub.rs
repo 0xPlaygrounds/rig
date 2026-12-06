@@ -498,10 +498,6 @@ impl<'de> serde::de::Visitor<'de> for UniqueJson<'_> {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut object: A) -> Result<(), A::Error> {
         let mut keys = std::collections::BTreeSet::new();
         while let Some(name) = object.next_key::<String>()? {
-            // `Value` reads an object under such a key as what the key's string spells.
-            if name.starts_with("$serde_json::private::") {
-                return Err(serde::de::Error::custom("a private marker key"));
-            }
             if !keys.insert(name) {
                 *self.0 = true;
                 return Err(serde::de::Error::custom("duplicate JSON object key"));
@@ -559,8 +555,10 @@ fn collect_texts(value: &Value, texts: &mut Vec<String>) {
 /// `text` as JSON with no repeated key, read twice: for a repeat, then to a
 /// value. `DuplicateKey` is a repeat where it is read, in a complete document
 /// or not. `Invalid` is any other failure, a document the parser cannot hold
-/// or one with a key that begins as serde_json's private markers do
 /// included. A link tells those apart by syntax first, in `link::document`.
+/// Invariant: the answer is that of those two reads alone, but their `Ok` is
+/// `Invalid` when a key in the text begins as serde_json's private markers do:
+/// `Value` reads that object as what the key's string spells.
 pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
     use serde::de::DeserializeSeed;
     #[cfg(test)]
@@ -568,8 +566,20 @@ pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
     let mut duplicate = false;
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let checked = UniqueJson(&mut duplicate).deserialize(&mut deserializer);
+    // Asked of the text, since a number can reach a visitor under such a key. In a
+    // document, a `"` before `$` opens a string unless a backslash is before it.
+    let starts = text.match_indices('$').chain(text.match_indices('\\'));
+    let mut marks = starts.filter_map(|(at, _)| {
+        let (before, tail) = text.split_at_checked(at.checked_sub(1)?)?;
+        let open = tail.starts_with("\"$") || tail.starts_with("\"\\u0024");
+        let read = || serde_json::Deserializer::from_str(tail).into_iter::<String>();
+        let mut key = (open && !before.ends_with('\\')).then(read)?;
+        let name = key.next()?.ok()?;
+        let colon = tail.get(key.byte_offset()..)?.trim_start().starts_with(':');
+        Some(colon && name.starts_with("$serde_json::private::"))
+    });
     match checked {
-        Ok(()) if deserializer.end().is_ok() => {
+        Ok(()) if deserializer.end().is_ok() && !marks.any(|marked| marked) => {
             serde_json::from_str::<Value>(text).map_err(|_| JsonFailure::Invalid)
         }
         _ if duplicate => Err(JsonFailure::DuplicateKey),
