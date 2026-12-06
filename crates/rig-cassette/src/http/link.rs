@@ -202,11 +202,14 @@ impl Link {
         }
     }
 
-    /// Scrub every message and close reason of the peer again, as the
-    /// session's last scrub does once it knows every credential. An `up`
-    /// entry stays as it was held, which is the scrub replay repeats on a send.
+    /// Scrub every message and close reason again: the peer's with `scrubber`,
+    /// as the session's last scrub does once it knows every credential, and a
+    /// send by what the link's sends name alone, the scrub replay repeats on one.
     pub(crate) fn scrub(&mut self, scrubber: &mut Scrubber) {
-        for entry in self.tape.iter_mut().filter(|it| it.dir == Dir::Down) {
+        let mut sends = Scrubber::default();
+        for entry in &mut self.tape {
+            let up = entry.dir == Dir::Up;
+            let scrubber = if up { &mut sends } else { &mut *scrubber };
             if let Some(text) = &mut entry.text {
                 *text = scrubbed(scrubber, text, decode_json(text).ok());
             }
@@ -348,10 +351,11 @@ pub struct LinkRules {
 /// What the recorder holds of `frame`, or the engine's name for what refuses
 /// it. The peer's ping or pong is not recorded, and this side's is refused.
 /// The order is parse, `before_send`, `classify`, then [`held`], the rules
-/// outside the scrubber's lock.
+/// outside the scrubber's lock. The session's scrubber learns from the frame,
+/// and a send is then held by `sends`, the link's own, as replay will hold it.
 fn capture(
     rules: &LinkRules,
-    scrubber: &Mutex<Scrubber>,
+    (scrubber, sends): (&Mutex<Scrubber>, Option<&Mutex<Scrubber>>),
     dir: Dir,
     frame: &Frame,
 ) -> std::result::Result<Option<Entry>, &'static str> {
@@ -377,7 +381,8 @@ fn capture(
                 .as_ref()
                 .map(|close| (close.code, close.reason.as_str()));
             let layout = layout(&Message::Close(status))?;
-            let held = held_close(layout, &mut lock(scrubber), status)?;
+            let held = |by| held_close(layout, &mut lock(by), status);
+            let held = sends.map_or(held(scrubber), held)?;
             return Ok(Some(entry(None, Some(held))));
         }
         Frame::Text(text) => text,
@@ -389,7 +394,8 @@ fn capture(
         (Layout::Fields(kept), Some(json)) => fields(json, &mut String::new(), kept)?,
         (Layout::Fields(_), None) => return Err("layout"),
     }
-    let held = held(&mut lock(scrubber), text, json)?;
+    let held = |by| held(&mut lock(by), text, json.clone());
+    let held = sends.map_or(held(scrubber), held)?;
     Ok(Some(entry(Some(held), None)))
 }
 
@@ -1016,6 +1022,7 @@ async fn record(
     }
     recorder.exchange_opened();
     let dialling = Dialling(recorder, number);
+    let sends = Scrubber::for_request(uri.as_str(), request.headers()).into();
     let headers = request.headers().iter();
     let headers = headers.filter_map(|(name, value)| Some((name.as_str(), utf8(value)?)));
     let when = recorded_request(request.method().as_str(), uri.as_str(), headers, b"");
@@ -1095,6 +1102,7 @@ async fn record(
         zero: *zero.get_or_init(Instant::now),
         number,
         accepted: reply(socket.status, &socket.headers, "", None),
+        sends,
         held: Mutex::default(),
     });
     let open = Entry {
@@ -1186,6 +1194,8 @@ struct Taping {
     number: u64,
     /// The dial and its reply, with no link yet.
     accepted: CassetteInteraction,
+    /// What replay's scrubber will know: the dial, and what was sent.
+    sends: Mutex<Scrubber>,
     held: Mutex<Held>,
 }
 
@@ -1225,7 +1235,8 @@ impl Taping {
 
     /// Capture `frame` through the rules, before it is forwarded or read on.
     fn capture(&self, dir: Dir, frame: &Frame) -> std::result::Result<Option<Entry>, &'static str> {
-        capture(&self.rules, &self.recorder.scrubber, dir, frame)
+        let sends = (dir == Dir::Up).then_some(&self.sends);
+        capture(&self.rules, (&self.recorder.scrubber, sends), dir, frame)
     }
 
     /// A write the live socket failed refuses the recording.

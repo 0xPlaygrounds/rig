@@ -2097,7 +2097,7 @@ fn the_rules_and_the_capture_share_one_decode_of_a_message() {
         ..RULES
     };
     let before = crate::scrub::DECODES.get();
-    let held = capture(&whole, &Mutex::default(), Down, &text(r#"{"n":1}"#));
+    let held = capture(&whole, (&Mutex::default(), None), Down, &text(r#"{"n":1}"#));
     assert!(matches!(held, Ok(Some(_))), "{held:?}");
     assert_eq!(crate::scrub::DECODES.get() - before, 1);
 }
