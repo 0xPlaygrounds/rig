@@ -418,8 +418,10 @@ impl Flight {
 pub struct ResponsesTurns {
     wire: Responses,
     previous_response_id: Option<String>,
-    /// The id of the turn whose trailing `response.done` may still arrive.
-    pending_done: Option<String>,
+    /// The id of the turn whose trailing `response.done` may still arrive,
+    /// `Some(None)` when that turn's response had no id: such a done is
+    /// awaited until the next turn reads an event of its own.
+    pending_done: Option<Option<String>>,
     /// Set by a create and taken only by [`Self::land`], at a terminal event.
     flight: Option<Flight>,
     event_timeout: Option<Duration>,
@@ -530,14 +532,16 @@ impl ResponsesTurns {
             return Ok(ControlFlow::Continue(()));
         };
         if let ResponsesWebSocketEvent::Done(done) = &event
-            && self.pending_done.is_some()
-            && self.pending_done.as_deref() == done.response_id()
+            && let Some(pending) = &self.pending_done
+            && pending.as_deref() == done.response_id()
         {
             self.pending_done = None;
             return Ok(ControlFlow::Continue(()));
         }
         let ended = match &mut self.flight {
             Some(flight) => {
+                // A done that names no response is the last turn's only before this turn's first event.
+                self.pending_done.take_if(|pending| pending.is_none());
                 flight.last_event = now;
                 flight.feed(reply_frame(&event, payload))
             }
@@ -567,7 +571,7 @@ impl ResponsesTurns {
                 // turn can chain from, like a completed one.
                 self.previous_response_id =
                     id.filter(|_| kind != "response.failed").map(str::to_owned);
-                self.pending_done = id.map(str::to_owned);
+                self.pending_done = Some(id.map(str::to_owned));
             }
             ResponsesWebSocketEvent::Done(done) => {
                 match done.status() {

@@ -449,26 +449,37 @@ fn a_create_adds_the_warmup_flag_and_the_chain_a_request_does_not_name() {
     );
 }
 
-/// A terminal event that names no response ends its own turn, whatever the
-/// turn before it left: no id is not an id a trailing done can match.
+/// A `response.done` that names no response is the trailing one of a turn
+/// that named none only until the next turn reads an event of its own:
+/// after that it ends the turn it arrives in.
 #[test]
-fn a_done_that_names_no_response_ends_the_turn_after_one_that_named_none() {
+fn a_done_that_names_no_response_ends_the_turn_that_read_an_event_before_it() {
     let done = json!({"type": "response.done", "response": {"status": "completed"}});
     let completed = json!({"type": "response.completed", "response": {"status": "completed"}});
+    let created = json!({"type": "response.created", "response": {"status": "in_progress"}});
     for first in [completed, done.clone()] {
         let (mut session, link) = turns(None);
         let clock = Manual::default();
-        for terminal in [&first, &done] {
-            assert!(ask(&mut session, Duration::ZERO, "ping").is_ok());
-            read(&mut session, &link, &clock, [terminal.clone()]);
-            assert!(!session.machine().in_flight(), "{first} then {terminal}");
-        }
+        assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+        read(&mut session, &link, &clock, [first.clone()]);
+        assert!(ask(&mut session, Duration::ZERO, "second").is_ok());
+        read(&mut session, &link, &clock, [created.clone(), done.clone()]);
+        assert!(!session.machine().in_flight(), "after {first}");
         let told = std::iter::from_fn(|| session.event());
         assert_eq!(told.filter(|told| told.reply.is_some()).count(), 2);
         // With no turn in flight it is told, and is no turn's reply.
         read(&mut session, &link, &clock, [done.clone()]);
         assert!(session.event().is_some_and(|told| told.reply.is_none()));
     }
+    // Before the next turn's first event it is the last turn's, and is dropped.
+    let (mut session, link) = turns(None);
+    let clock = Manual::default();
+    let completed = json!({"type": "response.completed", "response": {"status": "completed"}});
+    assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+    read(&mut session, &link, &clock, [completed]);
+    assert!(ask(&mut session, Duration::ZERO, "second").is_ok());
+    read(&mut session, &link, &clock, [done]);
+    assert!(session.machine().in_flight());
 }
 
 /// The event timeout is the machine's deadline: it runs from the create or
