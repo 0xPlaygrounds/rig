@@ -121,6 +121,29 @@ fn a_reply_is_the_sound_between_silences_and_its_audio_is_never_the_next_replys(
 }
 
 #[test]
+fn a_second_of_silence_ends_a_reply_that_never_sounded() {
+    let said = |text: &str| json!({"type": "session.output_transcript.delta", "delta": text});
+    let mut bench = ready();
+    // Words begin a reply, and silence that is short of a second is inside it, unplayed.
+    bench.read([vec![said("one")], stream(9, false), vec![said(" more")]].concat());
+    let told = bench.told();
+    assert_eq!(told.first(), Some(&LiveEvent::ReplyStarted { reply: 1 }));
+    assert_eq!((told.len(), audio(&told).len()), (3, 0));
+    // A second of it ends the reply: the words after it are the next reply's.
+    bench.read([stream(10, false), vec![said("two")]].concat());
+    let ended = LiveEvent::ReplyEnded {
+        reply: 1,
+        status: ReplyStatus::Completed,
+    };
+    let said = LiveEvent::Said {
+        reply: 2,
+        text: "two".into(),
+    };
+    let next = LiveEvent::ReplyStarted { reply: 2 };
+    assert_eq!(bench.told(), [ended, next, said]);
+}
+
+#[test]
 fn a_cut_holds_back_the_rest_of_the_reply_until_the_provider_falls_silent() {
     let mut bench = ready();
     bench.read(stream(2, true));

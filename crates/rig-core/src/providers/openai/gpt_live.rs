@@ -5,12 +5,14 @@
 //! owns the turns and the interruption: its audio is one continuous stream
 //! with no reply ids, in its events or on its track, so the machine starts
 //! a reply at the first sound, transcript or delegation after silence and
-//! ends it after one second of silence. Silence before a reply first sounds is no
-//! reply's and is not counted as held back. On a track, silence is a frame
-//! with no sample louder than 64. A tool call is a delegation to the client, answered as
-//! commentary: it belongs to the reply in progress, or begins the reply
-//! that will say its answer. Text is taken only by a session with a
-//! Responses backend: any other answers it with an error event.
+//! ends it after one second of silence, also a reply that never sounded.
+//! Silence before a reply first sounds is no reply's audio and is not
+//! counted as held back. On a track, silence is a frame with no sample
+//! louder than 64. A tool call is a delegation to the client, answered as
+//! commentary: it belongs to the reply in progress, or begins one, which
+//! says its answer if that comes before the silence ends it. Text is taken
+//! only by a session with a Responses backend: any other answers it with an
+//! error event.
 //!
 //! The provider takes no cut. A cut holds the reply's audio back until the
 //! provider falls silent, sounds or speaks again after it heard the person,
@@ -100,9 +102,10 @@ pub struct GptLive<W = LiveSocket> {
     ready: bool,
     format: AudioFormat,
     replies: Replies,
-    /// Bytes of silence since the reply in progress last sounded. `None`
-    /// until it first sounds.
-    quiet: Option<u64>,
+    /// Bytes of silence since the reply in progress last sounded, or since
+    /// it began, and whether it has sounded.
+    quiet: u64,
+    sounded: bool,
     /// The provider transcribed the person since the reply in progress was cut.
     heard: bool,
     wire: PhantomData<fn() -> W>,
@@ -133,7 +136,8 @@ impl<W: LiveWire> GptLive<W> {
             ready: false,
             format,
             replies: Replies::new(format),
-            quiet: None,
+            quiet: 0,
+            sounded: false,
             heard: false,
             wire: PhantomData,
         }
@@ -275,7 +279,7 @@ impl<W: LiveWire> GptLive<W> {
     }
 
     fn end(&mut self, reply: u64, out: &mut Tx<W, LiveEvent>) -> Result<(), crate::ProviderError> {
-        (self.quiet, self.heard) = (None, false);
+        (self.quiet, self.sounded, self.heard) = (0, false, false);
         // A delegation outlives the sound of its reply: its answer is said later.
         if let Some(cut) = self.replies.end(reply, false) {
             let status = if cut {
@@ -316,17 +320,18 @@ impl<W: LiveWire> GptLive<W> {
             (_, false) => self.speaking(self.heard, out)?,
         };
         let cut = self.replies.is_cut(reply);
-        let quiet = match (silent, self.quiet) {
-            (false, _) => 0,
-            (true, Some(quiet)) => quiet.saturating_add(data.len() as u64),
-            (true, None) if cut => second,
-            (true, None) => return Ok(()),
+        self.quiet = match silent {
+            true => self.quiet.saturating_add(data.len() as u64),
+            false => 0,
         };
-        self.quiet = Some(quiet);
-        if let Some(chunk) = self.replies.audio(reply, ("", 0), data) {
-            out.emit(LiveEvent::Audio(chunk))?;
+        self.sounded |= !silent;
+        // Silence before a reply first sounds is counted, and is not the reply's audio.
+        if self.sounded || cut {
+            if let Some(chunk) = self.replies.audio(reply, ("", 0), data) {
+                out.emit(LiveEvent::Audio(chunk))?;
+            }
         }
-        if (cut && silent) || quiet >= second {
+        if (cut && silent) || self.quiet >= second {
             self.end(reply, out)?;
         }
         Ok(())
