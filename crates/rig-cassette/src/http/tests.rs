@@ -1084,6 +1084,26 @@ then:
 }
 
 #[test]
+fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them() {
+    let refused = |text: &str| !artifact_safety_failures(Path::new("f.yaml"), text).is_empty();
+    // A description with no credential in it is not what the rule is for.
+    assert!(!refused(
+        "v=0 a=mid:0 a=sendrecv a=candidate:1 1 udp 1 192.0.2.1 9 typ host"
+    ));
+    for credential in [
+        "a=ice-ufrag:Ab1+",
+        "a=ice-pwd:0123456789abcdef012345",
+        "a=fingerprint:sha-256 0A:1B",
+        "A=ICE-PWD:0123456789abcdef012345",
+    ] {
+        let header = format!("header:\n- name: x-request-id\n  value: '{credential}'\n");
+        assert!(refused(&header), "{credential} in a header");
+        let body = format!("body: 'v=0\\r\\n{credential}\\r\\na=mid:0'");
+        assert!(refused(&body), "{credential} in a body");
+    }
+}
+
+#[test]
 fn scrubber_removes_sensitive_query_params_embedded_in_body_text() {
     let cassette = r#"when:
   path: /v1beta/models

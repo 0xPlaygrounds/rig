@@ -1283,6 +1283,14 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
             peer(),
             up("text", "unsafe"),
         ),
+        // So is a session description's credential, in a message that is otherwise kept.
+        (
+            vec![text(
+                r#"{"type":"note","said":"marker a=ice-pwd:0123456789abcdef"}"#,
+            )],
+            peer(),
+            up("text", "unsafe"),
+        ),
         (
             vec![strict(json!({"extra": "marker"}))],
             peer(),
