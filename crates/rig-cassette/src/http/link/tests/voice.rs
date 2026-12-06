@@ -249,6 +249,14 @@ fn a_reader_refuses_media_that_does_not_fit_and_an_end_out_of_place() {
     let mut marked = entry(Down, "close");
     marked.binary = true;
     refused(&[entry(Down, "open"), marked], "exactly one payload key");
+    // No bytes that are not silence is nothing a recorder writes.
+    let mut empty = entry(Down, &sound(&[]));
+    let (at, bytes, zero) = ("/audio".to_owned(), 0, false);
+    empty.media = vec![media::Media { at, bytes, zero }];
+    refused(
+        &[entry(Down, "open"), empty, entry(Down, "close")],
+        "media descriptor",
+    );
     // A document the decode refuses is no plain text, whatever its escapes hide.
     let escaped = format!(r#"{{"a":"x","a":"{}"}}"#, r"\u0041".repeat(512));
     refused(
@@ -274,6 +282,23 @@ fn a_reader_refuses_media_that_does_not_fit_and_an_end_out_of_place() {
 async fn speak(links: Links, sends: Vec<Frame>) -> (Vec<bool>, Vec<Frame>) {
     let (sent, read, _) = talk(links, sends).await;
     (sent, read)
+}
+
+#[tokio::test]
+async fn the_peers_binary_text_that_is_not_json_passes_its_own_check_and_replays() {
+    let plain = Frame::Binary("plain hello".into());
+    let (cell, live) = Cell::recording(vec![Ok(plain.clone()), Ok(Frame::Close(None))]).await;
+    let links = cell.cassette.links(super::RULES, live);
+    links.drive(speak(links.clone(), vec![])).await;
+    let Cell { dir, cassette, .. } = cell;
+    cassette.try_finish().await.expect("its own check passes");
+    let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
+    assert!(yaml.contains("binary: true"), "{yaml}");
+    let recorded = try_parse_cassette_interactions(dir.path(), &yaml).expect("it parses");
+    let cell = Cell::replaying(&recorded).await;
+    let links = cell.cassette.links(super::RULES, Live::default());
+    let (_, read) = links.drive(speak(links.clone(), vec![])).await;
+    assert_eq!(read.first(), Some(&plain));
 }
 
 #[tokio::test]
