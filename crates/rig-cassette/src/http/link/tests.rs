@@ -1211,7 +1211,10 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         ..Live::default()
     };
     // Of the live reply's headers the fixture holds the allowlisted ones, and replay returns those.
-    let kept = [r#"x-request-id: "req_live""#, r#"content-type: "text/plain""#];
+    let kept = [
+        r#"x-request-id: "req_live""#,
+        r#"content-type: "text/plain""#,
+    ];
     let dir = assert_fs::TempDir::new().expect("scratch directory");
     let cell = Cell::start(dir, CassetteMode::Record, live).await;
     let cell = cell.expect("recording starts");
@@ -1243,7 +1246,9 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         let late = refused.to_string().contains("timed out connecting");
         assert_eq!((late, recorded), (timed_out, !timed_out), "{refused}");
         if let Error::InvalidStatusCodeWithDetails { headers, .. } = &refused {
-            let replayed = headers.iter().map(|(name, value)| format!("{name}: {value:?}"));
+            let replayed = headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value:?}"));
             assert_eq!(replayed.collect::<Vec<_>>(), kept);
         }
         assert_eq!(now < Duration::from_micros(5_000), timed_out, "{now:?}");
@@ -1255,7 +1260,10 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         .map(|dial| dial.then.clone())
         .expect("a dial");
     assert_eq!((then.status, then.body.as_deref()), (401, Some("no")));
-    let held = then.header.iter().map(|it| format!("{}: {:?}", it.name, it.value));
+    let held = then
+        .header
+        .iter()
+        .map(|it| format!("{}: {:?}", it.name, it.value));
     assert_eq!(held.collect::<Vec<_>>(), kept, "{yaml}");
     assert!(
         matches!(&then.link, Some(Link { v: FORMAT, tape, rejected_us: Some(us) })
