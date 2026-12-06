@@ -796,6 +796,7 @@ const ORDERS: &[(&str, usize, bool)] = &[
     ("cI", 1, true),
     ("cU", 1, true),
     ("SK", 1, true),
+    ("SKc", 1, true),
     ("SDP", 2, false),
     ("SPD", 2, false),
     ("SDX", 2, true),
@@ -814,6 +815,7 @@ const ORDERS: &[(&str, usize, bool)] = &[
     ("SDcP", 3, true),
     ("ScFX", 3, true),
     ("ScUX", 3, true),
+    ("ScXSD", 4, true),
 ];
 
 /// The provider's word for each of the letters `DKFIU`.
@@ -847,6 +849,8 @@ fn every_order_of_a_calls_events_ends_the_reply_at_one_step_and_a_cut_one_takes_
         let _started = bench.told();
         // Whether the reply is over for this side, and whether a frame is the reply's.
         let (mut over, mut plays) = (false, false);
+        // Whether the provider plays the reply, and how often it was told to clear it.
+        let (mut sounding, mut clears) = (false, 0);
         for (at, step) in order.chars().enumerate() {
             let status = "DKFIU".find(step).and_then(|at| STATUSES.get(at));
             if calls == 3 && status.is_some() {
@@ -865,6 +869,16 @@ fn every_order_of_a_calls_events_ends_the_reply_at_one_step_and_a_cut_one_takes_
                     played: Duration::ZERO,
                 }),
             }
+            // A cut clears the buffer of a reply the provider plays, and of no other.
+            clears += usize::from(step == 'c' && sounding && !over);
+            sounding =
+                !matches!(step, 'P' | 'X') && at != end && (sounding || step == 'S' && !over);
+            let sent = bench.sent();
+            let kinds = kinds(&sent).into_iter();
+            let told = kinds
+                .filter(|kind| *kind == "output_audio_buffer.clear")
+                .count();
+            assert_eq!(told, clears, "{row}, step {at}");
             over |= matches!(step, 'c' | 'X' | 'K') || at == end;
             plays = !over && (step == 'S' || (status.is_some() && plays));
             bench.ask(frame());

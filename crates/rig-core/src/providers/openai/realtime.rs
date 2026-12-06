@@ -139,7 +139,7 @@ pub struct Realtime<W = LiveSocket> {
     interrupting: bool,
     /// The reply the provider plays on its track, and the status its
     /// generation ended with, once it has.
-    playing: Option<(u64, Option<String>)>,
+    playing: Option<(u64, Option<ReplyStatus>)>,
     wire: PhantomData<fn() -> W>,
 }
 
@@ -281,19 +281,15 @@ impl<W: LiveWire> Realtime<W> {
         out.emit(LiveEvent::Ready { session, model })
     }
 
-    /// End `reply` with the provider's `status`, or as cut when it was,
-    /// and send the results that waited for its end.
+    /// End `reply` with the provider's `status`, or as cut when it was: it is
+    /// played no more, and the results that waited for its end are sent.
     fn finish(
         &mut self,
         reply: u64,
-        status: &str,
+        status: ReplyStatus,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<(), ProviderError> {
-        let status = match status {
-            "completed" => ReplyStatus::Completed,
-            "cancelled" => ReplyStatus::Cut,
-            other => ReplyStatus::Other(other.to_owned()),
-        };
+        self.playing.take_if(|playing| playing.0 == reply);
         // A reply the provider cancelled takes no result for its calls.
         let retire = status == ReplyStatus::Cut;
         if let Some(ended) = self.replies.end(reply, status, retire) {
@@ -304,10 +300,7 @@ impl<W: LiveWire> Realtime<W> {
 
     /// Send the results that may go: those of calls whose reply ended. The
     /// reply is asked to go on once none of that reply's calls is left.
-    fn answer<P: LiveWire>(
-        &mut self,
-        out: &mut Tx<P, LiveEvent>,
-    ) -> Result<(), crate::ProviderError> {
+    fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         while let Some(due) = self.replies.due(true) {
             let item =
                 json!({"type": "function_call_output", "call_id": due.call, "output": due.output});
@@ -416,11 +409,15 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 let Some(reply) = self.replies.of(text(&event, "/response/id")) else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                let status = text(&event, "/response/status");
+                let status = match text(&event, "/response/status") {
+                    "completed" => ReplyStatus::Completed,
+                    "cancelled" => ReplyStatus::Cut,
+                    other => ReplyStatus::Other(other.to_owned()),
+                };
                 // What the provider still plays of it is the reply's: it ends when that stops.
                 match &mut self.playing {
-                    Some((playing, done)) if *playing == reply && status != "cancelled" => {
-                        *done = Some(status.to_owned());
+                    Some((playing, done)) if *playing == reply && status != ReplyStatus::Cut => {
+                        *done = Some(status);
                     }
                     _ => self.finish(reply, status, out)?,
                 }
@@ -434,32 +431,34 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 }
             }
             "output_audio_buffer.started" if W::AUDIO == AudioRoute::Track => {
-                // A start that names no reply in progress is late: the one playing goes on.
-                let Some(reply) = self.replies.saying(text(&event, "/response_id")) else {
+                // A start that names no reply in progress and uncut is late: the one playing goes on.
+                let named = self.replies.saying(text(&event, "/response_id"));
+                let Some(reply) = named.filter(|reply| !self.replies.is_cut(*reply)) else {
                     return Ok(ControlFlow::Continue(()));
                 };
                 let before = self.playing.take_if(|playing| playing.0 != reply);
                 // The reply played before this one ends here if its stop never came.
                 if let Some((before, Some(status))) = before {
-                    self.finish(before, &status, out)?;
+                    self.finish(before, status, out)?;
                 }
-                self.playing = self.playing.take().or(Some((reply, None)));
+                self.playing.get_or_insert((reply, None));
             }
             kind @ ("output_audio_buffer.stopped" | "output_audio_buffer.cleared")
                 if W::AUDIO == AudioRoute::Track =>
             {
                 let id = text(&event, "/response_id");
-                let cleared = kind.ends_with("cleared").then_some(id);
                 // A reply the provider cleared before its end is cut, whoever asked and
                 // whether or not it plays. It has not ended, so it is kept and the cut is taken.
-                if let Some(reply) = cleared.and_then(|id| self.replies.saying(id)) {
+                if kind == "output_audio_buffer.cleared"
+                    && let Some(reply) = self.replies.saying(id)
+                {
                     let _unheard = self.replies.cut(reply, Duration::MAX);
                 }
                 let named = self.replies.of(id);
                 // A stop that names another reply than the one playing is late: that one goes on.
                 let stopped = self.playing.take_if(|playing| Some(playing.0) == named);
                 if let Some((reply, Some(status))) = stopped {
-                    self.finish(reply, &status, out)?;
+                    self.finish(reply, status, out)?;
                 }
             }
             "conversation.item.added" | "conversation.item.done"
