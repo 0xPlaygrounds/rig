@@ -216,7 +216,7 @@ fn the_client_request_keeps_the_callers_headers() {
 }
 
 /// A loopback server that runs `serve` on the one socket it accepts.
-async fn serve<F, Fut>(serve: F) -> (String, tokio::task::JoinHandle<Fut::Output>)
+pub(super) async fn serve<F, Fut>(serve: F) -> (String, tokio::task::JoinHandle<Fut::Output>)
 where
     F: FnOnce(tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Fut + Send + 'static,
     Fut: Future + Send,

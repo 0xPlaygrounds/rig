@@ -22,18 +22,25 @@ pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct Shared {
     socket: Mutex<Socket>,
     handle: Handle,
-    /// The task each half last polled a write from: the sender, and the
-    /// reader while it flushes the reply to a close.
-    writers: Mutex<[Option<Waker>; 2]>,
+    writers: Arc<Writers>,
 }
 
-/// Wakes both halves' tasks: the socket keeps one waker for its writes, and
-/// either half's poll would replace the other's.
-struct Both([Option<Waker>; 2]);
+/// The task each half last polled a write from: the sender, and the reader
+/// while it flushes the reply to a close. The socket keeps one waker for its
+/// writes, and this is the only one it is given: it wakes the tasks that
+/// wait when it is woken, whichever poll handed it over last.
+#[derive(Default)]
+struct Writers(Mutex<[Option<Waker>; 2]>);
 
-impl Wake for Both {
+impl Wake for Writers {
     fn wake(self: Arc<Self>) {
-        self.0.iter().flatten().for_each(Waker::wake_by_ref);
+        // Woken with the lock released: a waker may run its task at once.
+        let waiting = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        waiting.iter().flatten().for_each(Waker::wake_by_ref);
     }
 }
 
@@ -46,6 +53,19 @@ impl Shared {
         poll(Pin::new(&mut socket))
     }
 
+    /// Note that the half `me` waits on a write: the waker to poll it with.
+    fn register(&self, me: usize, cx: &Context<'_>) -> Waker {
+        let mut writers = self
+            .writers
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(mine) = writers.get_mut(me) {
+            *mine = Some(cx.waker().clone());
+        }
+        Waker::from(self.writers.clone())
+    }
+
     /// One poll of the socket's write side for the half `me`, which wakes
     /// the other half too while that one waits on a write.
     fn write<T>(
@@ -54,16 +74,14 @@ impl Shared {
         cx: &mut Context<'_>,
         poll: impl FnOnce(Pin<&mut Socket>, &mut Context<'_>) -> Poll<T>,
     ) -> Poll<T> {
-        let both = {
-            let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(mine) = writers.get_mut(me) {
-                *mine = Some(cx.waker().clone());
-            }
-            Waker::from(Arc::new(Both(writers.clone())))
-        };
+        let both = self.register(me, cx);
         let polled = self.poll(|socket| poll(socket, &mut Context::from_waker(&both)));
         if polled.is_ready() {
-            let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut writers = self
+                .writers
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             writers.get_mut(me).map(Option::take);
         }
         polled
@@ -82,7 +100,7 @@ pub(crate) struct Down {
 /// `socket` as its two halves, polled in the context of `handle`.
 pub(crate) fn split(socket: Socket, handle: Handle) -> (Up, Down) {
     let socket = Mutex::new(socket);
-    let writers = Mutex::default();
+    let writers = Arc::default();
     let shared = Arc::new(Shared {
         socket,
         handle,
