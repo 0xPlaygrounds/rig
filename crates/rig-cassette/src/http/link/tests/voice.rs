@@ -112,6 +112,21 @@ fn a_media_field_is_held_as_its_descriptor_and_a_payload_nobody_declared_is_refu
     assert_eq!(held(Up, &text(huge)).err(), Some("media too large"));
 }
 
+/// A send that holds media is held by the link's own scrubber, as replay
+/// holds it: a value the peer named a secret stays in it, to refuse the recording.
+#[test]
+fn a_send_that_holds_media_is_held_by_the_links_own_scrubber() {
+    let (session, sends) = (Mutex::default(), Mutex::default());
+    let told = text(r#"{"ready":true,"password":"quiet-canary-9"}"#);
+    assert!(capture(&VOICE, (&session, None), Down, &told).is_ok());
+    let sent =
+        json!({"type": "sound", "audio": STANDARD.encode([7_u8; 960]), "said": "quiet-canary-9"});
+    let (both, sent) = ((&session, Some(&sends)), text(sent.to_string()));
+    let entry = capture(&VOICE, both, Up, &sent);
+    let held = entry.map(|entry| entry.map(|entry| (entry.media.len(), entry.text)));
+    assert!(matches!(held, Ok(Some((1, Some(kept)))) if kept.contains("quiet-canary-9")));
+}
+
 #[test]
 fn a_descriptor_is_rebuilt_to_its_length_and_its_silence() {
     for bytes in [0, 1, 2, 3, 4, 959, 960, 4_800, 4_801] {
