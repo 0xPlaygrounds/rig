@@ -260,6 +260,8 @@ pub struct DirectRecorder {
     in_flight: Arc<AtomicUsize>,
     /// How many exchanges the session started; each takes the next number.
     started: Arc<AtomicU64>,
+    /// The structure of every link the session dialled: see [`Self::mark`].
+    marks: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl fmt::Debug for DirectRecorder {
@@ -576,6 +578,26 @@ impl DirectRecorder {
 
     fn refuse(&self, why: String) {
         crate::lock(&self.refusals).push(why);
+    }
+
+    /// Note one step of a link: its exchange, an entry's number, and the
+    /// engine's own words for it. Nothing from the wire or a dial has this type.
+    pub(crate) fn mark(&self, exchange: u64, entry: Option<usize>, words: &[&'static str]) {
+        let entry = entry.map_or_else(String::new, |entry| format!(" entry {entry}"));
+        crate::lock(&self.marks).push(format!("exchange {exchange}{entry}: {}", words.join(" ")));
+    }
+
+    /// What a failed or refused pass keeps. A session that dialled a link
+    /// keeps its marks and no exchange at all: what one message taught the
+    /// scrubber too late, or never, is in none of them.
+    fn attempt(&self) -> Option<String> {
+        let marks = crate::lock(&self.marks).join("\n");
+        match marks.is_empty() {
+            true => self
+                .recorded_yaml()
+                .map(|yaml| scrub_cassette_contents(&yaml)),
+            false => Some(marks),
+        }
     }
 
     /// The kept interactions as YAML, scrubbed again with the session's
@@ -906,6 +928,7 @@ impl ProviderCassette {
                 scrubber: Arc::default(),
                 in_flight: Arc::default(),
                 started: Arc::default(),
+                marks: Arc::default(),
             };
             let bind_error = |source| CassetteError::Bind {
                 path: cassette_path.clone(),
@@ -1067,7 +1090,7 @@ impl ProviderCassette {
             ..
         } = self;
 
-        let (yaml, refusals) = match server {
+        let (yaml, refusals, attempt) = match server {
             CassetteServer::Replay(mut server) => {
                 let consumed = server.check_consumed(&cassette_path).await;
                 server.shutdown().await;
@@ -1090,6 +1113,8 @@ impl ProviderCassette {
                         IN_FLIGHT_WAIT.as_secs()
                     ));
                 }
+                let attempt = recorder.attempt();
+                let linked = !crate::lock(&recorder.marks).is_empty();
                 let Some(yaml) = recorder.recorded_yaml() else {
                     return Err(if refusals.is_empty() {
                         CassetteError::EmptyRecording {
@@ -1099,11 +1124,12 @@ impl ProviderCassette {
                         CassetteError::RecordingRefused {
                             path: cassette_path,
                             refusals,
-                            kept_at: None,
+                            kept_at: write_attempt(&attempt_root, provider, scenario, attempt)
+                                .await,
                         }
                     });
                 };
-                refusals.extend(recording_refusals(provider, &yaml, expected));
+                refusals.extend(recording_refusals(provider, &yaml, expected, linked));
                 let recorded = crate::lock(&recorder.interactions);
                 if !replays_links && recorded.iter().any(|(_, held)| held.then.link.is_some()) {
                     refusals.push(format!(
@@ -1112,12 +1138,12 @@ impl ProviderCassette {
                     ));
                 }
                 drop(recorded);
-                (yaml, refusals)
+                (yaml, refusals, attempt)
             }
         };
 
         if !refusals.is_empty() {
-            let kept_at = write_attempt(&attempt_root, provider, scenario, &yaml).await;
+            let kept_at = write_attempt(&attempt_root, provider, scenario, attempt).await;
             return Err(CassetteError::RecordingRefused {
                 path: cassette_path,
                 refusals,
@@ -1178,9 +1204,11 @@ impl ProviderCassette {
             attempt_root,
             ..
         } = self;
-        if let Some(yaml) = server.recorded_yaml()
-            && let Some(path) = write_attempt(&attempt_root, provider, scenario, &yaml).await
-        {
+        let attempt = match &server {
+            CassetteServer::Recording { recorder, .. } => recorder.attempt(),
+            CassetteServer::Replay(_) => None,
+        };
+        if let Some(path) = write_attempt(&attempt_root, provider, scenario, attempt).await {
             eprintln!("failed recording kept at {}", path.display());
         }
     }
@@ -2698,11 +2726,18 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
         ));
     }
 
+    let lower = contents.to_ascii_lowercase();
     let links = parse_cassette_interactions(cassette_path, contents)
         .into_iter()
         .enumerate()
         .filter_map(|(index, interaction)| Some((index, interaction.then.link?)));
     for (index, link) in links {
+        if lower.contains("sec-websocket-key") || lower.contains("sec-websocket-accept") {
+            failures.push(format!(
+                "{} holds a link and a websocket handshake header",
+                cassette_path.display()
+            ));
+        }
         if let Err(why) = link.check() {
             failures.push(format!(
                 "{} interaction {index} holds a link that cannot be replayed: {why}",
@@ -2867,23 +2902,28 @@ pub fn cassette_stored_state(provider: &str, contents: &str) -> Vec<String> {
 /// Why a finished recording must not become a fixture: each reply that is an
 /// account failure the session did not declare, and each response it stored
 /// without deleting.
-fn recording_refusals(provider: &str, yaml: &str, expected: u8) -> Vec<String> {
+/// A session that dialled a link (`linked`) names no request line and no id.
+fn recording_refusals(provider: &str, yaml: &str, expected: u8, linked: bool) -> Vec<String> {
     let mut refusals: Vec<String> = cassette_account_failures(yaml)
         .into_iter()
         .filter(|found| expected & found.failure.bit() == 0)
         .map(|found| {
+            let request = if linked { "a request" } else { &found.request };
             format!(
-                "interaction {} ({}) is an undeclared {:?} failure (status {})",
-                found.index, found.request, found.failure, found.status
+                "interaction {} ({request}) is an undeclared {:?} failure (status {})",
+                found.index, found.failure, found.status
             )
         })
         .collect();
     let stored = cassette_stored_state(provider, yaml);
     if !stored.is_empty() {
+        let which = match linked {
+            true => stored.len().to_string(),
+            false => stored.join(", "),
+        };
         refusals.push(format!(
-            "it stored responses it never deleted ({}); send `store: false`, or delete them in \
-             the same session",
-            stored.join(", ")
+            "it stored responses it never deleted ({which}); send `store: false`, or delete \
+             them in the same session"
         ));
     }
     refusals
@@ -2925,11 +2965,16 @@ pub(crate) fn target_dir_of(exe: &Path) -> Option<PathBuf> {
         .flatten()
 }
 
-/// Scrub `yaml` and write it to a fresh file under `root`:
-/// `<provider>/<scenario>.<unix seconds>-<pid>-<n>.yaml`. Returns the path,
-/// or `None` when the write failed.
-async fn write_attempt(root: &Path, provider: &str, scenario: &str, yaml: &str) -> Option<PathBuf> {
-    let redacted = scrub_cassette_contents(yaml);
+/// Write `attempt`, which is [`DirectRecorder::attempt`]'s, to a fresh file
+/// under `root`: `<provider>/<scenario>.<unix seconds>-<pid>-<n>.yaml`.
+/// Returns the path, or `None` with nothing to keep or when the write failed.
+async fn write_attempt(
+    root: &Path,
+    provider: &str,
+    scenario: &str,
+    attempt: Option<String>,
+) -> Option<PathBuf> {
+    let redacted = attempt?;
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -3061,8 +3106,6 @@ const FORBIDDEN_CASSETTE_PATTERNS: &[&str] = &[
     "x-amz-credential",
     "x-amz-signature",
     "x-amz-security-token",
-    "sec-websocket-key",
-    "sec-websocket-accept",
 ];
 
 const RECORDED_REQUEST_HEADERS: &[&str] = &[

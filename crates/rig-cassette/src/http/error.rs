@@ -228,7 +228,7 @@ pub enum CassetteError {
     /// Replay: a message the session sent on a link differs from the one
     /// recorded in its place.
     #[error(
-        "{at} of {} differs from what the session sent, at {pointer:?}:\n  recorded: {recorded}\n  sent:     {sent}",
+        "{at} of {} differs from what the session sent, at {pointer:?} of the recording",
         .path.display()
     )]
     LinkMismatch {
@@ -236,12 +236,9 @@ pub enum CassetteError {
         path: PathBuf,
         /// The recorded entry the message was compared with.
         at: LinkEntry,
-        /// The JSON pointer of the first difference; empty for the whole message.
+        /// The JSON pointer of the first difference, by the recording's keys;
+        /// empty for the whole message. No value of either side is given.
         pointer: String,
-        /// The recorded value there, scrubbed and cut short.
-        recorded: String,
-        /// The sent value there, scrubbed and cut short.
-        sent: String,
     },
     /// Replay: the session sent a message where the tape holds no send, or
     /// a send of another kind.

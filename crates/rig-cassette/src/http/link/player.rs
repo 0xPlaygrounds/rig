@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::{Dir, Entry, LinkRules, Message};
-use crate::http::{CassetteError, LinkEntry, body_preview};
+use crate::http::{CassetteError, LinkEntry};
 use crate::scrub::{Scrubber, canonical_json};
 
 /// What the session handed to the taped socket.
@@ -152,14 +152,12 @@ impl Player {
                     .as_ref()
                     .map(|(code, reason)| (*code, reason.as_str()));
                 let held = (self.rules.classify)(Dir::Up, &Message::Close(status))
-                    .map(|layout| super::held_close(layout, &mut self.scrubber, status));
-                let recorded = recorded.close.as_ref();
-                (held.as_ref().ok() != recorded)
-                    .then(|| (String::new(), format!("{recorded:?}"), format!("{held:?}")))
+                    .and_then(|layout| super::held_close(layout, &mut self.scrubber, status).ok());
+                (held.as_ref() != recorded.close.as_ref()).then(String::new)
             }
             Sent::Text(text) => {
-                // Scrubbed as the recording was when written, then compared.
-                let sent = super::scrubbed(&mut self.scrubber, &text);
+                // Held as the recording was when written, then compared.
+                let sent = super::held(&mut self.scrubber, &text).unwrap_or_default();
                 let recorded = recorded.text.clone().unwrap_or_default();
                 // A duplicate key has no canonical form, and is never compared as text.
                 // Text that is not JSON is `None`, and equals only the same text.
@@ -173,25 +171,13 @@ impl Player {
                         difference(&recorded, &sent, String::new())
                     }
                     (Ok(None), Ok(None)) if recorded == sent => None,
-                    (Ok(_), Ok(_)) => Some((String::new(), recorded, sent)),
-                    _ => Some((
-                        String::new(),
-                        recorded,
-                        "a message with a duplicate key".into(),
-                    )),
+                    _ => Some(String::new()),
                 }
             }
         };
-        if let Some((pointer, recorded, sent)) = differs {
-            let (at, recorded, sent) =
-                (self.place(at), body_preview(&recorded), body_preview(&sent));
-            return Err(CassetteError::LinkMismatch {
-                path,
-                at,
-                pointer,
-                recorded,
-                sent,
-            });
+        if let Some(pointer) = differs {
+            let at = self.place(at);
+            return Err(CassetteError::LinkMismatch { path, at, pointer });
         }
         self.sent = at.saturating_add(1);
         Ok(())
@@ -241,35 +227,28 @@ impl Player {
     }
 }
 
-/// The JSON pointer of the first difference between two values, with both sides there.
-fn difference(recorded: &Value, sent: &Value, at: String) -> Option<(String, String, String)> {
+/// The JSON pointer of the first difference between two values. Its steps
+/// are the recording's keys and list indexes only: a key only the session
+/// sent is a difference at the object that holds it, and no value is given.
+fn difference(recorded: &Value, sent: &Value, at: String) -> Option<String> {
     match (recorded, sent) {
         (Value::Object(left), Value::Object(right)) => {
-            let keys = left
-                .keys()
-                .chain(right.keys().filter(|key| !left.contains_key(*key)));
-            keys.into_iter().find_map(|key| {
+            let differs = left.iter().find_map(|(key, left)| {
                 let at = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
-                let (left, right) = (left.get(key), right.get(key));
-                match (left, right) {
-                    (Some(left), Some(right)) => difference(left, right, at),
-                    _ => Some((at, absent(left), absent(right))),
+                match right.get(key) {
+                    Some(right) => difference(left, right, at),
+                    None => Some(at),
                 }
-            })
+            });
+            differs.or_else(|| (left.len() != right.len()).then_some(at))
         }
         (Value::Array(left), Value::Array(right)) => {
-            (0..left.len().max(right.len())).find_map(|index| {
-                let at = format!("{at}/{index}");
-                match (left.get(index), right.get(index)) {
-                    (Some(left), Some(right)) => difference(left, right, at),
-                    (left, right) => Some((at, absent(left), absent(right))),
-                }
-            })
+            let mut both = left.iter().zip(right).enumerate();
+            let differs = both.find_map(|(index, (left, right))| {
+                difference(left, right, format!("{at}/{index}"))
+            });
+            differs.or_else(|| (left.len() != right.len()).then_some(at))
         }
-        _ => (recorded != sent).then(|| (at, recorded.to_string(), sent.to_string())),
+        _ => (recorded != sent).then_some(at),
     }
-}
-
-fn absent(value: Option<&Value>) -> String {
-    value.map_or_else(|| "<absent>".to_owned(), Value::to_string)
 }

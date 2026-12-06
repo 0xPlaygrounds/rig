@@ -205,32 +205,53 @@ impl Link {
                 *text = scrubbed(scrubber, text);
             }
             if let Some(reason) = entry.close.as_mut().and_then(|close| close.reason.as_mut()) {
-                *reason = scrubber.scrub_text(reason);
+                *reason = scrubbed(scrubber, reason);
             }
         }
     }
 }
 
-/// `text` as it is held: scrubbed field by field when it is JSON, as text otherwise.
+/// `text` scrubbed: the scrubber learns every credential in the whole of it
+/// before it redacts any part, field by field when it is JSON.
 fn scrubbed(scrubber: &mut Scrubber, text: &str) -> String {
     match decode_json(text) {
         Ok(mut value) => {
             scrubber.scrub_json_value(None, &mut value);
             value.to_string()
         }
-        Err(_) => scrubber.scrub_text(text),
+        Err(_) => {
+            scrubber.learn_body(text);
+            scrubber.scrub_text(text)
+        }
     }
 }
 
-/// A close as it is held under its `layout`: its reason scrubbed where the
-/// layout keeps it, and `''` otherwise. Replay holds a sent close the same way.
-fn held_close(layout: Layout, scrubber: &mut Scrubber, close: Option<(u16, &str)>) -> Closed {
-    let reason = close.map(|(_, reason)| match layout {
-        Layout::Whole => scrubber.scrub_text(reason),
+/// The gate: the only way text of a message or of a close reason is held, on
+/// a tape or to be compared with one. It is [`scrubbed`], and text the
+/// committed-fixture check refuses even then is not held at all.
+fn held(scrubber: &mut Scrubber, text: &str) -> std::result::Result<String, &'static str> {
+    let held = scrubbed(scrubber, text);
+    let unsafe_ = super::artifact_safety_failures(std::path::Path::new(""), &held);
+    unsafe_.is_empty().then_some(held).ok_or("unsafe")
+}
+
+/// A close as it is held under its `layout`: its reason through [`held`]
+/// where the layout keeps it, and `''` otherwise. A reason the layout drops
+/// still teaches the scrubber. Replay holds a sent close the same way.
+fn held_close(
+    layout: Layout,
+    scrubber: &mut Scrubber,
+    close: Option<(u16, &str)>,
+) -> std::result::Result<Closed, &'static str> {
+    let reason = close
+        .map(|(_, reason)| held(scrubber, reason))
+        .transpose()?;
+    let reason = reason.map(|reason| match layout {
+        Layout::Whole => reason,
         Layout::Fields(_) => String::new(),
     });
     let code = close.map(|(code, _)| code);
-    Closed { code, reason }
+    Ok(Closed { code, reason })
 }
 
 /// The kind of a frame, as a refusal names it.
@@ -295,16 +316,16 @@ impl Like {
 }
 
 /// A wire's rules for its links, written once in its test support. The
-/// first two are asked while recording, and name the rule that refuses; the
-/// last two are replay's.
+/// first two are asked while recording, and a refusal names the one that
+/// refused, not anything it returned; the last two are replay's.
 #[derive(Clone, Copy)]
 pub struct LinkRules {
-    /// Before a text message or a close goes to the live socket: an `Err`
+    /// Before a text message or a close goes to the live socket: `false`
     /// refuses the send, and it is not forwarded.
-    pub before_send: fn(&Message<'_>) -> std::result::Result<(), &'static str>,
+    pub before_send: fn(&Message<'_>) -> bool,
     /// For every message and close in both directions, before it is held:
     /// the layout it is held by. A kind with no layout is refused.
-    pub classify: fn(Dir, &Message<'_>) -> std::result::Result<Layout, &'static str>,
+    pub classify: fn(Dir, &Message<'_>) -> Option<Layout>,
     /// The sends that cause what follows them: an event recorded after one
     /// is delivered only once that send was made. A close always is one.
     pub causes: &'static [Like],
@@ -313,9 +334,10 @@ pub struct LinkRules {
     pub needs: &'static [(Like, Like)],
 }
 
-/// What the recorder holds of `frame`, or the rule that refuses it. The peer's
-/// ping or pong is not recorded, and this side's is refused. The order is
-/// parse, `before_send`, `classify`, scrub, the rules outside the scrubber's lock.
+/// What the recorder holds of `frame`, or the engine's name for what refuses
+/// it. The peer's ping or pong is not recorded, and this side's is refused.
+/// The order is parse, `before_send`, `classify`, then [`held`], the rules
+/// outside the scrubber's lock.
 fn capture(
     rules: &LinkRules,
     scrubber: &Mutex<Scrubber>,
@@ -329,9 +351,11 @@ fn capture(
         text,
         close,
     };
-    let sending = |message: &Message<'_>| match dir {
-        Dir::Up => (rules.before_send)(message),
-        Dir::Down => Ok(()),
+    let layout = |message: &Message<'_>| {
+        if dir == Dir::Up && !(rules.before_send)(message) {
+            return Err("before_send");
+        }
+        (rules.classify)(dir, message).ok_or("classify")
     };
     let text = match frame {
         Frame::Ping(_) | Frame::Pong(_) if dir == Dir::Down => return Ok(None),
@@ -341,34 +365,24 @@ fn capture(
             let status = close
                 .as_ref()
                 .map(|close| (close.code, close.reason.as_str()));
-            sending(&Message::Close(status))?;
-            let layout = (rules.classify)(dir, &Message::Close(status))?;
-            let held = held_close(layout, &mut lock(scrubber), status);
+            let layout = layout(&Message::Close(status))?;
+            let held = held_close(layout, &mut lock(scrubber), status)?;
             return Ok(Some(entry(None, Some(held))));
         }
         Frame::Text(text) => text,
     };
-    let mut json = match decode_json(text) {
+    let json = match decode_json(text) {
         Ok(json) => Some(json),
         Err(crate::scrub::JsonFailure::DuplicateKey) => return Err("duplicate key"),
         Err(crate::scrub::JsonFailure::Invalid) => None,
     };
     let message = json.as_ref().map_or(Message::Text(text), Message::Json);
-    sending(&message)?;
-    match ((rules.classify)(dir, &message)?, &json) {
+    match (layout(&message)?, &json) {
         (Layout::Whole, _) => {}
         (Layout::Fields(kept), Some(json)) => fields(json, &mut String::new(), kept)?,
         (Layout::Fields(_), None) => return Err("layout"),
     }
-    // The value the rules read is the one scrubbed and held.
-    let held = match &mut json {
-        Some(json) => {
-            lock(scrubber).scrub_json_value(None, json);
-            json.to_string()
-        }
-        None => lock(scrubber).scrub_text(text),
-    };
-    Ok(Some(entry(Some(held), None)))
+    Ok(Some(entry(Some(held(&mut lock(scrubber), text)?), None)))
 }
 
 /// Refuse what `kept` does not list at `at`: a field with its type, or a list or object over none.
@@ -773,13 +787,10 @@ async fn replay(
         let found = unplayed_matching_index(policy, &state.interactions, dialled, |_| 0);
         let found = found.and_then(|index| Some((index, state.interactions.get_mut(index)?)));
         let Some((index, interaction)) = found else {
-            let diagnostic = format!(
-                "a dial of {} {} matches no unplayed interaction that holds a link",
-                dial.method,
-                dial.uri.path()
-            );
+            // The dial's request line is not named: no fixture vouches for it.
+            let diagnostic = "a dial matches no unplayed interaction that holds a link";
             state.misses.push(ReplayMiss {
-                diagnostic: diagnostic.clone(),
+                diagnostic: diagnostic.to_owned(),
             });
             return Err(Error::permanent(std::io::Error::other(diagnostic)));
         };
@@ -956,15 +967,29 @@ async fn record(
     uri.set_path(request.uri().path());
     uri.set_query(request.uri().query());
     *request.uri_mut() = uri.as_str().parse().map_err(|error| invalid(&error))?;
-    if !readable(request.headers()) {
-        recorder.refuse(UNREADABLE.to_owned());
-        return Err(invalid(&UNREADABLE));
-    }
     let number = recorder.next_number();
+    recorder.mark(number, None, &["dialled"]);
+    let refused = |why: &'static str| {
+        recorder.refuse(why.to_owned());
+        Err(invalid(&why))
+    };
+    if !readable(request.headers()) {
+        return refused(UNREADABLE);
+    }
+    // The method and a query's names are recorded as they are, so neither may
+    // hold a credential the dial taught the scrubber.
+    let named = uri.query_pairs().map(|(name, _)| name.into_owned());
+    let mut named = named.chain([request.method().to_string()]);
+    let named = {
+        let mut scrubber = lock(&recorder.scrubber);
+        scrubber.learn_request(uri.as_str(), crate::scrub::header_pairs(request.headers()));
+        named.any(|name| scrubber.scrub_text(&name) != name)
+    };
+    if named {
+        return refused("a credential of a dial is its method or a query's name");
+    }
     recorder.exchange_opened();
     let dialling = Dialling(recorder, number);
-    lock(&recorder.scrubber)
-        .learn_request(uri.as_str(), crate::scrub::header_pairs(request.headers()));
     let headers = request.headers().iter();
     let headers = headers.filter_map(|(name, value)| Some((name.as_str(), utf8(value)?)));
     let when = recorded_request(request.method().as_str(), uri.as_str(), headers, b"");
@@ -1005,7 +1030,11 @@ async fn record(
                 Err(_) => recorder.refuse(format!("the dial of exchange {number} got no reply")),
             }
             recorder.exchange_closed();
-            return dialled.and(Err(invalid(&UNREADABLE)));
+            return Err(match dialled {
+                Err(rejected @ Error::InvalidStatusCodeWithDetails { .. }) => rejected,
+                Err(error) => withheld(error),
+                Ok(_) => invalid(&UNREADABLE),
+            });
         }
     };
     let taping = Arc::new(Taping {
@@ -1051,6 +1080,17 @@ fn utf8(value: &http::HeaderValue) -> Option<&str> {
     std::str::from_utf8(value.as_bytes()).ok()
 }
 
+/// A live socket's failure as a recording session gets it: its kind, and
+/// none of its text, which no scrubber read.
+fn withheld(error: Error) -> Error {
+    let text = std::io::Error::other("the live socket failed; a recording withholds why");
+    match error {
+        Error::StreamEnded => Error::StreamEnded,
+        Error::Transient(_) => Error::transient(text),
+        _ => Error::permanent(text),
+    }
+}
+
 /// A dial under way: dropped unanswered, it is refused and no longer an open exchange.
 struct Dialling<'a>(&'a DirectRecorder, u64);
 
@@ -1076,13 +1116,13 @@ struct Taping {
 #[derive(Default)]
 struct Held {
     tape: Vec<Entry>,
-    /// Each entry reached, by number, direction and kind, and the rule that refused one.
-    structure: Vec<String>,
+    /// How many entries were reached, kept or refused.
+    reached: usize,
     refused: bool,
 }
 
 impl Taping {
-    /// Stamp and hold what [`capture`] made of a frame of `kind`, or note the rule that refused it.
+    /// Stamp and hold what [`capture`] made of a frame of `kind`, or mark what refused it.
     fn hold(
         &self,
         dir: Dir,
@@ -1090,20 +1130,21 @@ impl Taping {
         captured: std::result::Result<Option<Entry>, &'static str>,
     ) {
         let mut held = lock(&self.held);
-        let place = format!("entry {} {} {kind}", held.structure.len(), dir.name());
+        let place = (self.number, Some(held.reached));
         match captured {
-            Ok(None) => {}
+            Ok(None) => return,
             Ok(Some(entry)) => {
                 let us = u64::try_from(self.zero.elapsed().as_micros()).unwrap_or(u64::MAX);
-                held.structure.push(place);
+                self.recorder.mark(place.0, place.1, &[dir.name(), kind]);
                 held.tape.push(Entry { us, ..entry });
             }
             Err(rule) => {
-                held.structure
-                    .push(format!("{place} refused by rule `{rule}`"));
+                let refused = [dir.name(), kind, "refused by", rule];
+                self.recorder.mark(place.0, place.1, &refused);
                 held.refused = true;
             }
         }
+        held.reached += 1;
     }
 
     /// Capture `frame` through the rules, before it is forwarded or read on.
@@ -1116,19 +1157,16 @@ impl Taping {
         if matches!(wrote, Poll::Ready(Err(_))) {
             self.hold(Dir::Up, "error", Err("transport error"));
         }
-        wrote
+        wrote.map_err(withheld)
     }
 }
 
 /// The link ended: both halves are gone. A tape that is whole becomes the
-/// interaction. A refused or incomplete one leaves its structure and no payload.
+/// interaction. A refused or incomplete one leaves its marks, and nothing
+/// of its dial or its payload.
 impl Drop for Taping {
     fn drop(&mut self) {
-        let Held {
-            tape,
-            mut structure,
-            refused,
-        } = std::mem::take(&mut *lock(&self.held));
+        let Held { tape, refused, .. } = std::mem::take(&mut *lock(&self.held));
         let mut interaction = self.accepted.clone();
         let link = Link {
             v: FORMAT,
@@ -1136,7 +1174,10 @@ impl Drop for Taping {
             rejected: false,
         };
         match link.check() {
-            Ok(()) if !refused => interaction.then.link = Some(link),
+            Ok(()) if !refused => {
+                interaction.then.link = Some(link);
+                self.recorder.keep(self.number, interaction);
+            }
             checked => {
                 let why = checked
                     .err()
@@ -1145,11 +1186,8 @@ impl Drop for Taping {
                     "the link of exchange {} was not recorded: {why}",
                     self.number
                 ));
-                structure.push(format!("refused: {why}"));
-                interaction.then.body = Some(structure.join("\n"));
             }
         }
-        self.recorder.keep(self.number, interaction);
         self.recorder.exchange_closed();
     }
 }
@@ -1172,9 +1210,9 @@ impl Sink<Frame> for Recording<FrameSink> {
     fn start_send(mut self: Pin<&mut Self>, frame: Frame) -> Result<()> {
         let (kind, captured) = (kind(&frame), self.taping.capture(Dir::Up, &frame));
         let sent = match captured {
-            Ok(_) => self.half.as_mut().start_send(frame),
+            Ok(_) => self.half.as_mut().start_send(frame).map_err(withheld),
             Err(rule) => {
-                let refused = format!("the recorder's rule `{rule}` refused a message");
+                let refused = format!("the recorder's `{rule}` refused a message");
                 Err(Error::permanent(std::io::Error::other(refused)))
             }
         };
@@ -1200,6 +1238,7 @@ impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame>> + Send>>> {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame>>> {
         let next = std::task::ready!(self.half.as_mut().poll_next(cx));
+        let next = next.map(|next| next.map_err(withheld));
         // What the peer sent is the session's to read: a refusal fails the recording, not the read.
         match &next {
             Some(Ok(frame)) => {

@@ -141,13 +141,14 @@ pub(crate) fn restore_snapshot(
 }
 
 /// The fixtures a run changed or was named for, as `<provider>/<path>` under
-/// `root`, and whether any of them holds a link.
+/// `root`, and whether any of them holds a link, as the cassette reader
+/// would find it, or why one that is there could not be read.
 pub(crate) fn touched(
     root: &Path,
     provider: &str,
     changed: &[PathBuf],
     fixtures: &[String],
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, Result<bool, String>) {
     let mut touched: Vec<String> = changed
         .iter()
         .map(|relative| format!("{provider}/{}", relative.display()))
@@ -157,10 +158,25 @@ pub(crate) fn touched(
             touched.push(fixture.clone());
         }
     }
-    let holds_link = touched.iter().any(|fixture| {
-        let text = std::fs::read_to_string(root.join(fixture)).unwrap_or_default();
-        text.lines().any(|line| line == "  link:")
-    });
+    let holds_link = |fixture: &String| {
+        let text = match std::fs::read_to_string(root.join(fixture)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            text => text.map_err(|error| format!("{fixture}: {error}"))?,
+        };
+        use serde::Deserialize as _;
+        let read = serde_yaml::Deserializer::from_str(&text);
+        let mut read = read.map(serde_yaml::Value::deserialize);
+        read.try_fold(false, |found, interaction| {
+            let interaction = interaction.map_err(|error| format!("{fixture}: {error}"))?;
+            let link = interaction.get("then").and_then(|then| then.get("link"));
+            Ok(found || link.is_some_and(|link| !link.is_null()))
+        })
+    };
+    let holds_link = touched
+        .iter()
+        .map(holds_link)
+        .collect::<Result<Vec<_>, _>>();
+    let holds_link = holds_link.map(|found| found.contains(&true));
     (touched, holds_link)
 }
 
@@ -353,8 +369,12 @@ impl Session<'_> {
         // Price and report every fixture the run touched, named or not.
         let changed = changed_since(&provider_dir, &before).unwrap_or_default();
         let (touched, holds_link) = touched(self.fixture_root, provider, &changed, fixtures);
+        if let Err(error) = &holds_link {
+            passed = false;
+            note.push_str(&format!("; a fixture could not be inspected: {error}"));
+        }
         // A fixture that holds a link is accepted only once it replayed itself, with no key.
-        if passed && holds_link {
+        if passed && holds_link == Ok(true) {
             let replay = log.with_extension("replay.log");
             passed = run_test(self.root, self.attempts, test, &replay, false).unwrap_or(false)
                 && !ran_nothing(&std::fs::read_to_string(&replay).unwrap_or_default());
