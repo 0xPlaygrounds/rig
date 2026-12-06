@@ -445,12 +445,14 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
     );
 }
 
-/// A send the gate refuses is held by no tape, so it matches no entry: not an empty one either.
+/// A send the gate refuses is held by no tape, so it matches no entry: not
+/// one that spells what the send is scrubbed to either.
 #[tokio::test]
 async fn a_send_the_gate_refuses_matches_no_entry() {
-    let tape = [(Down, 0, "open"), (Up, 10, ""), (Down, 20, "close")];
-    let refused = text(r#"{"type":"note","said":"Bearer marker"}"#);
-    let (sent, fault) = fault(&tape, vec![(0, refused)]).await;
+    let refused = r#"{"type":"note","said":"Bearer marker"}"#;
+    let spelt = scrubbed(&mut Scrubber::default(), refused, decode_json(refused).ok());
+    let tape = [(Down, 0, "open"), (Up, 10, &*spelt), (Down, 20, "close")];
+    let (sent, fault) = fault(&tape, vec![(0, text(refused))]).await;
     assert_eq!(sent, [false]);
     assert!(
         matches!(&fault, CassetteError::LinkMismatch { at, pointer, .. }
