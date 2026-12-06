@@ -202,10 +202,11 @@ impl Link {
         }
     }
 
-    /// Scrub every message and close reason again, as the session's last
-    /// scrub does once it knows every credential.
+    /// Scrub every message and close reason of the peer again, as the
+    /// session's last scrub does once it knows every credential. An `up`
+    /// entry stays as it was held, which is the scrub replay repeats on a send.
     pub(crate) fn scrub(&mut self, scrubber: &mut Scrubber) {
-        for entry in &mut self.tape {
+        for entry in self.tape.iter_mut().filter(|it| it.dir == Dir::Down) {
             if let Some(text) = &mut entry.text {
                 *text = scrubbed(scrubber, text, decode_json(text).ok());
             }

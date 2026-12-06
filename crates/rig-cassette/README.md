@@ -266,7 +266,7 @@ Recording dials the real upstream origin with `live_backend` and copies each
 message to the tape as the session hands it over or reads it: a message it
 sends is held once the live socket took it. The rules and the capture share
 one checked decode of each message, which reads its text twice; the session's
-last scrub decodes what is held again. One more pass over each message comes
+last scrub decodes what the peer sent again. One more pass over each message comes
 first: a syntax check that builds no value and has no limit of depth or of a
 number's size. Text that is not one complete JSON document is plain text to the
 rules, a fragment that repeats a key included. A document that repeats a key,
@@ -289,7 +289,10 @@ after the test ended. While recording, the session gets a transport error
 by its kind and without its text.
 
 When a session that dialled a link finishes, every value its scrubber learned
-as a secret is searched for in the fixture it would write. The fixture is read
+as a secret is searched for in the fixture it would write. A message the session
+sent is not scrubbed again, as replay could not repeat that: one holding a value
+that a later message named a secret refuses the recording, since the session
+sent a secret before it knew it was one. The fixture is read
 as written, in every key, string and number it parses to, and in each base64
 body decoded as text. Each text read gives more texts to read: itself
 percent-decoded whole, with `+` kept and with `+` read as a space, itself with
