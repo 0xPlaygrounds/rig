@@ -3521,25 +3521,27 @@ fn the_last_check_reads_a_bounded_number_of_bytes() {
     for _ in 0..30 {
         quoted = format!("%22{}%22", quoted.replace('%', "%25"));
     }
-    // Thirteen strings, then the key and the number the innermost holds.
-    for (text, views, found) in [(nested, 15, false), (quoted, usize::MAX, true)] {
+    // Thirty percent layers beside thirty of escapes: each pair of depths is a distinct text.
+    let grid = format!(r"%{}41\u005c{}u0041", "25".repeat(29), "u005c".repeat(29));
+    for (text, found) in [(nested, false), (quoted, false), (grid, true)] {
         READ.set(0);
-        DECODES.set(0);
         assert_eq!(scrubber.finds(&json!([text])), found, "{text}");
-        let (read, decoded, given) = (READ.get(), DECODES.get(), text.len() + 1);
-        println!("given {given} bytes: read {read} in {decoded} texts");
-        assert!(read <= SEARCH * given && decoded <= views, "{text}");
+        let (read, given) = (READ.get(), text.len() + 1);
+        println!("given {given} bytes: read {read}");
+        assert!(read <= SEARCH * given, "{text}");
     }
 }
 
-/// A string holding JSON that repeats a key cannot be searched, so it is found.
+/// A string holding JSON that repeats a key is read like any other text:
+/// the secret inside is found, and a clean one is not refused.
 #[test]
-fn the_last_check_finds_json_in_a_string_that_repeats_a_key() {
+fn the_last_check_reads_json_in_a_string_that_repeats_a_key() {
     let mut scrubber = Scrubber::default();
     scrubber.learn_header("authorization", "Bearer canary-7731");
     let payload = r#"{"a":1,"a":2,"k":"canary\u002d7731"}"#;
     assert!(scrubber.finds(&json!({"type": "told", "payload": payload})));
     let clean = [
+        r#"{"a":1,"a":2}"#,
         r#"{"a":1,"b":{"a":2}}"#,
         "[DONE",
         r#"{"loc"#,
@@ -3548,15 +3550,50 @@ fn the_last_check_finds_json_in_a_string_that_repeats_a_key() {
     assert!(!scrubber.finds(&json!(clean)));
 }
 
+/// The last check reads a JSON escape wherever it is written: in JSON a
+/// parser refuses, in a fragment, and in a number written with an exponent.
+#[test]
+fn the_last_check_reads_escapes_in_text_that_is_not_json() {
+    let mut scrubber = Scrubber::default();
+    scrubber.learn_header("authorization", "Bearer canary-7731");
+    scrubber.learn_header("authorization", "Bearer 12345678");
+    let escaped = r#""canary\u002d7731""#;
+    let deep = format!("{}{escaped}{}", "[".repeat(160), "]".repeat(160));
+    let told = |payload: &str| json!({"type": "told", "payload": payload}).to_string();
+    for (found, message) in [
+        (true, told(&format!(r#"{{"k":{escaped},"n":1e400}}"#))),
+        (true, told(&format!(r#"{{"k":{escaped},"s":"\ud800"}}"#))),
+        (
+            true,
+            told(&format!(
+                r#"{{"k":{}{escaped}{}}}"#,
+                "[".repeat(129),
+                "]".repeat(129)
+            )),
+        ),
+        (true, json!({"type": "told", &deep: 1}).to_string()),
+        (true, told(&format!(r#"{{"k":{escaped}"#))),
+        (true, told(r#"{"n":1.2345678e7}"#)),
+        (false, told(r#"{"a":1,"a":2"#)),
+        (
+            false,
+            told(r#"{"k":"canary\u002e7731","s":"\ud800\q","n":[1e400,1.2345679e7]}"#),
+        ),
+    ] {
+        assert_eq!(scrubber.finds(&json!([message])), found, "{message}");
+    }
+}
+
 /// The last check finds a learned value under every spelling of at most four
-/// layers, each some or all characters escaped (a `%` always), a form value
+/// layers, each some or all characters escaped (a `%` or not), a form value
 /// or a JSON string.
 #[test]
 fn the_last_check_finds_a_secret_under_any_four_layers() {
     let layer = |text: String, kind: usize| -> String {
-        let escaped = |all: bool| {
-            let escape =
-                |c: char| c.is_ascii() && !c.is_alphanumeric() && (all || "%-=\"\\/".contains(c));
+        let escaped = |some: &str| {
+            let escape = |c: char| {
+                c.is_ascii() && !c.is_alphanumeric() && (some.is_empty() || some.contains(c))
+            };
             let spell = |c: char| {
                 if escape(c) {
                     format!("%{:02x}", u32::from(c))
@@ -3567,8 +3604,9 @@ fn the_last_check_finds_a_secret_under_any_four_layers() {
             text.chars().map(spell).collect()
         };
         match kind {
-            0 => escaped(true),
-            1 => escaped(false),
+            0 => escaped(""),
+            1 => escaped("%-=\"\\/"),
+            4 => escaped("-=\"\\/"),
             2 => url::form_urlencoded::Serializer::new(String::new())
                 .append_key_only(&text)
                 .finish(),
@@ -3582,11 +3620,11 @@ fn the_last_check_finds_a_secret_under_any_four_layers() {
     }
     let mut missed = Vec::new();
     for (layers, kinds) in
-        (0..=4).flat_map(|layers| (0..4_usize.pow(layers)).map(move |kinds| (layers, kinds)))
+        (0..=4).flat_map(|layers| (0..5_usize.pow(layers)).map(move |kinds| (layers, kinds)))
     {
         let spelled = |text: &str| {
             (0..layers).fold(text.to_owned(), |text, at| {
-                layer(text, kinds / 4_usize.pow(at) % 4)
+                layer(text, kinds / 5_usize.pow(at) % 5)
             })
         };
         for text in secrets.map(spelled) {

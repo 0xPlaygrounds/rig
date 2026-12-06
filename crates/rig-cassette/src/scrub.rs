@@ -517,6 +517,26 @@ thread_local!(static READ: std::cell::Cell<usize> = const { std::cell::Cell::new
 #[cfg(any(feature = "http", test))]
 const SEARCH: usize = 64;
 
+/// `text` with each JSON string escape undone, and half a surrogate pair as
+/// U+FFFD. A backslash that starts no escape is kept.
+#[cfg(any(feature = "http", test))]
+fn unescaped(text: &str) -> String {
+    let (mut units, mut rest) = (Vec::with_capacity(text.len()), text);
+    while let Some((kept, escape)) = rest.split_once('\\') {
+        units.extend(kept.encode_utf16());
+        let hex = escape.strip_prefix('u').and_then(|hex| hex.get(..4));
+        let hex = hex.filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let hex = hex.and_then(|hex| Some((u16::from_str_radix(hex, 16).ok()?, 5)));
+        let short = escape.chars().next().and_then(|c| r#""\/bfnrt"#.find(c));
+        let short = short.and_then(|at| Some((u16::from(*b"\"\\/\x08\x0c\n\r\t".get(at)?), 1)));
+        let (unit, len) = hex.or(short).unwrap_or((u16::from(b'\\'), 0));
+        units.push(unit);
+        rest = escape.get(len..).unwrap_or_default();
+    }
+    units.extend(rest.encode_utf16());
+    String::from_utf16_lossy(&units)
+}
+
 /// Every key, string and number in `value`, as text.
 #[cfg(any(feature = "http", test))]
 fn collect_texts(value: &Value, texts: &mut Vec<String>) {
@@ -1683,13 +1703,12 @@ impl Scrubber {
         self.scrub_json_in(key, value, context);
     }
 
-    /// Whether a value this scrubber learned as a secret is anywhere in
-    /// `value`: in a key, a string or a number at any depth, in any text one
-    /// percent-decodes to whole, a `+` kept or read as a space, however many
-    /// times over, or in the JSON any of those holds. Each distinct text is
-    /// read once, and at most `SEARCH` bytes are read for each byte given, so
-    /// a search costs O(bytes given × secrets). It answers found past that,
-    /// and for JSON that repeats a key.
+    /// Whether a value this scrubber learned as a secret is in a key, a
+    /// string or a number of `value`, or in a text one of those decodes to:
+    /// percent-decoded whole with a `+` kept or read as a space, with its
+    /// JSON escapes undone, or a number in it written as JSON writes it, each
+    /// however many times over. Each distinct text is read once, and at most
+    /// `SEARCH` bytes for each byte given. It answers found past that.
     #[cfg(any(feature = "http", test))]
     pub(crate) fn finds(&self, value: &Value) -> bool {
         let mut texts = Vec::new();
@@ -1712,11 +1731,10 @@ impl Scrubber {
             let form = text.replace('&', "%26");
             texts.push(decode_form_component(&form.replace('+', "%2B")));
             texts.push(decode_form_component(&form));
-            match decode_json(&text) {
-                Ok(json) => collect_texts(&json, &mut texts),
-                Err(JsonFailure::DuplicateKey) => return true,
-                Err(JsonFailure::Invalid) => {}
-            }
+            texts.push(unescaped(&text));
+            let runs = text.split(|c: char| !c.is_ascii_digit() && !"+-.eE".contains(c));
+            let number = |run: &str| Some(run.parse::<serde_json::Number>().ok()?.to_string());
+            texts.extend(runs.filter_map(number));
             read.insert(text);
         }
         false
