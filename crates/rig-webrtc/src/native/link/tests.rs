@@ -6,7 +6,7 @@ use std::time::Duration;
 use rig_core::kit::Manual;
 
 use super::*;
-use crate::native::peer::{Peer, Time};
+use crate::native::peer::{Peer, Time, Timer};
 use crate::native::stack::tests::answered;
 
 /// The read track of a connection that answered an offer, on `time`.
@@ -28,7 +28,7 @@ impl Time for Last {
         }
     }
 
-    fn wait(&self, _: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    fn wait(&self, _: Duration) -> Timer {
         Box::pin(std::future::pending())
     }
 }

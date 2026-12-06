@@ -893,18 +893,18 @@ fn on_a_call_the_provider_says_where_a_cut_is_whatever_this_side_guessed() {
     let mut bench = call();
     bench.read([created("a"), buffer("started", "a")]);
     bench.ask(frame());
-    bench.read([part("item_1")]);
+    bench.read([part("one")]);
     bench.ask(cut.clone());
-    bench.read([truncated("item_1", 500)]);
+    bench.read([truncated("one", 500)]);
     let told = bench.told();
     assert!(told.contains(&at(500)), "{told:?}");
     // A later part is cut where the provider says, after the 20 ms before it.
     let mut bench = call();
-    bench.read([created("a"), part("item_1"), buffer("started", "a")]);
+    bench.read([created("a"), part("one"), buffer("started", "a")]);
     bench.ask(frame());
-    bench.read([part("item_2")]);
+    bench.read([part("two")]);
     bench.ask(cut);
-    bench.read([truncated("item_2", 200)]);
+    bench.read([truncated("two", 200)]);
     let told = bench.told();
     assert!(told.contains(&at(220)), "{told:?}");
 }

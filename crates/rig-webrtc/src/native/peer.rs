@@ -34,7 +34,7 @@ pub(crate) trait Time: Send {
     fn wait(&self, at: Duration) -> Timer;
 }
 
-type Timer = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub(crate) type Timer = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl<C: Clock + Send> Time for C {
     fn now(&self) -> Duration {
