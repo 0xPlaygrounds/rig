@@ -411,6 +411,44 @@ fn each_terminal_event_ends_the_turn_and_decides_the_chain() {
     }
 }
 
+/// A create carries the session's fields beside the request's own: the
+/// warmup flag, and the chain unless the request names what it continues.
+#[test]
+fn a_create_adds_the_warmup_flag_and_the_chain_a_request_does_not_name() {
+    let (mut session, link) = turns(None);
+    let clock = Manual::default();
+    assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+    let completed = lifecycle("response.completed", "resp_1", "completed");
+    read(&mut session, &link, &clock, [completed.clone()]);
+    let params = [
+        (json!({"previous_response_id": "own", "user": "u"}), "own"),
+        (json!({"previous_response_id": null}), "resp_1"),
+        (Value::Null, "resp_1"),
+    ];
+    for (params, chained) in params {
+        let request = prompt("next").additional_params(params.clone());
+        let warmup = ResponsesWebSocketCreateOptions::warmup();
+        let create = session.machine().create(request, warmup);
+        let create = create.expect("no turn is in flight");
+        let turn = session.command(clock.now(), ResponsesAsk::Create(create));
+        assert!(turn.is_ok());
+        read(&mut session, &link, &clock, [completed.clone()]);
+        let sent = sent(&link).pop().expect("a create");
+        let fields = ["generate", "previous_response_id", "user"].map(|name| sent.get(name));
+        let user = params.get("user");
+        assert_eq!(fields, [Some(&json!(false)), Some(&json!(chained)), user]);
+    }
+    // A request that asks for nothing more is sent with nothing more.
+    let (mut session, link) = turns(None);
+    assert!(ask(&mut session, Duration::ZERO, "first").is_ok());
+    assert!(poll(&mut session, &clock).is_pending());
+    let sent = sent(&link).pop().expect("a create");
+    assert_eq!(
+        sent.get("generate").or(sent.get("previous_response_id")),
+        None
+    );
+}
+
 /// A terminal event that names no response ends its own turn, whatever the
 /// turn before it left: no id is not an id a trailing done can match.
 #[test]

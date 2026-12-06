@@ -470,33 +470,26 @@ impl ResponsesTurns {
             return Err(in_flight());
         }
         // Null params are no params, so the session's own fields can be added.
-        completion_request
-            .additional_params
-            .take_if(|params| params.is_null());
-        if let Some(generate) = options.generate {
-            let params = completion_request
-                .additional_params
-                .get_or_insert_with(|| Value::Object(Map::new()));
-            if let Some(params) = params.as_object_mut() {
-                params.insert("generate".to_owned(), Value::Bool(generate));
-            }
-        }
+        let params = &mut completion_request.additional_params;
+        params.take_if(|params| params.is_null());
         // A request that names no `previous_response_id` continues the
         // session's chain, so the history is shaped as a stored
         // continuation's.
-        if let Some(previous) = &self.previous_response_id {
-            let params = completion_request
-                .additional_params
-                .get_or_insert_with(|| Value::Object(Map::new()));
-            if let Some(params) = params.as_object_mut()
-                && params
-                    .get("previous_response_id")
-                    .is_none_or(Value::is_null)
+        let named = params
+            .as_ref()
+            .and_then(|params| params.get("previous_response_id"));
+        let chain = self.previous_response_id.clone();
+        let chain = chain.filter(|_| named.is_none_or(Value::is_null));
+        let fields = [
+            ("generate", options.generate.map(Value::Bool)),
+            ("previous_response_id", chain.map(Value::String)),
+        ];
+        for (name, value) in fields {
+            let object = || Value::Object(Map::new());
+            if let Some(value) = value
+                && let Some(params) = params.get_or_insert_with(object).as_object_mut()
             {
-                params.insert(
-                    "previous_response_id".to_owned(),
-                    Value::String(previous.clone()),
-                );
+                params.insert(name.to_owned(), value);
             }
         }
         // The session sends without the driver, so it shapes the history
