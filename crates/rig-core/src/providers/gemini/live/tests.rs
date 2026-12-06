@@ -271,6 +271,20 @@ fn a_tool_result_names_its_call_and_is_not_held_behind_queued_microphone_audio()
             .and_then(|message| message.pointer("/clientContent/turns/0/parts/0/text")),
         Some(&json!("hi"))
     );
+    // Microphone audio still queued when it is stale is dropped, and not before.
+    bench.link.script().blocked.push(LiveLane::Control);
+    bench.ask(LiveRequest::Audio(vec![2; 320].into()));
+    let expired = |bench: &mut Bench<GeminiLive>, after| {
+        bench.clock.advance(after);
+        let _waits = bench.turn();
+        bench.session.stats().expired
+    };
+    let fresh = expired(
+        &mut bench,
+        crate::live::MIC_STALE - Duration::from_millis(1),
+    );
+    let stale = expired(&mut bench, Duration::from_millis(1));
+    assert_eq!((fresh, stale), (0, 1));
 }
 
 #[test]
