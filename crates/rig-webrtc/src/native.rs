@@ -184,13 +184,14 @@ impl WebRtc {
 }
 
 /// The `a=mid` of the first section of `sdp` whose line begins with `kind`,
-/// unless that section is refused (port 0) or goes one way only.
+/// unless that section is refused (port 0, or one that is no number) or
+/// goes one way only.
 fn section<'a>(sdp: &'a str, kind: &str) -> Option<&'a str> {
     let mut lines = sdp.lines().skip_while(|line| !line.starts_with(kind));
-    let refused = lines.next()?.split(' ').nth(1) == Some("0");
+    let port = lines.next()?.split(' ').nth(1)?.parse::<u16>().ok()?;
     let own: Vec<&str> = lines.take_while(|line| !line.starts_with("m=")).collect();
     let one_way = ["a=recvonly", "a=sendonly", "a=inactive"];
-    let whole = !refused && !own.iter().any(|line| one_way.contains(&line.trim()));
+    let whole = port != 0 && !own.iter().any(|line| one_way.contains(&line.trim()));
     let mid = own.iter().find_map(|line| line.strip_prefix("a=mid:"));
     mid.filter(|_| whole).map(str::trim)
 }

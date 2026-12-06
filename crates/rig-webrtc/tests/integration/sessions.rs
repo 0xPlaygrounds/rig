@@ -611,9 +611,14 @@ fn a_description_without_the_track_both_ways_or_the_channel_is_no_connection() {
         ("m=application 9 ", "m=application 0 "),
     );
     // What the answer says, the side that dialed refuses itself.
+    let zeros = ("m=application 9 ", "m=application 00 ");
+    let none = ("m=audio 9 ", "m=audio x ");
     for (from, to) in [
         audio,
         channel,
+        zeros,
+        ("m=audio 9 ", "m=audio 000 "),
+        none,
         ("a=sendrecv", "a=recvonly"),
         ("PCMU", "PCMA"),
     ] {
@@ -626,7 +631,7 @@ fn a_description_without_the_track_both_ways_or_the_channel_is_no_connection() {
         assert!(matches!(refused, Err(Error::NoTrack)), "{from}");
     }
     // What the offer says, the side that answers refuses, and that is the exchange's error.
-    for (from, to) in [channel, ("a=sendrecv", "a=sendonly")] {
+    for (from, to) in [channel, zeros, none, ("a=sendrecv", "a=sendonly")] {
         let (_, _, dialing, answering) = edges();
         let refused = connect_through(dialing, answering, with(from, to), same);
         let Err(Error::Exchange(refused)) = refused else {
