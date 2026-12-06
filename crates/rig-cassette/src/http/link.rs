@@ -821,19 +821,17 @@ async fn replay(
             return Err(Error::permanent(std::io::Error::other(diagnostic)));
         };
         interaction.consumed = true;
-        if interaction.when.withheld.is_some() || interaction.reply.withheld.is_some() {
+        let (reply, asked) = (&interaction.reply, &interaction.when.withheld);
+        // A dial's reply is parsed whole, never in chunks: the other arm is no reply.
+        let (ReplayBody::Whole(body), None, None) = (&reply.body, asked, &reply.withheld) else {
             // Refused as an HTTP exchange recorded without a body is.
             let diagnostic = format!("interaction {index}, a dial, was recorded without a body");
             state.misses.push(ReplayMiss {
                 diagnostic: diagnostic.clone(),
             });
             return Err(Error::permanent(std::io::Error::other(diagnostic)));
-        }
-        let reply = &interaction.reply;
-        let body = match &reply.body {
-            ReplayBody::Whole(body) => String::from_utf8_lossy(body).into_owned(),
-            ReplayBody::Sse(_) => String::new(),
         };
+        let body = String::from_utf8_lossy(body).into_owned();
         (index, link, (reply.status, reply.headers.clone(), body))
     };
     let (status, headers, body) = reply;

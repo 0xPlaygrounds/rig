@@ -1520,7 +1520,7 @@ impl ReplayInteraction {
             let bytes = decode_body(&body, BodyEncoding::Base64)
                 .map_err(|error| format!("response body does not decode: {error}"))?;
             ReplayBody::Whole(bytes.into())
-        } else if is_sse_response(&then.header) {
+        } else if then.link.is_none() && is_sse_response(&then.header) {
             ReplayBody::Sse(sse_body_chunks(&body))
         } else {
             ReplayBody::Whole(body.into())
