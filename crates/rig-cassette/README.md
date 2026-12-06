@@ -283,17 +283,23 @@ after the test ended. While recording, the session gets a transport error
 by its kind and without its text.
 
 When a session that dialled a link finishes, every value its scrubber learned
-as a secret is searched for in the fixture it would write: in every key, name,
-string and number, as written, percent-decoded, and inside the JSON a string
-holds. A string is decoded whole, with `+` kept and with `+` read as a space,
-up to four times over. One that survives refuses the recording, and only the
-marks are kept. The marks and each refusal's text pass the same search, and so
-does the sentence said for a withheld refusal, which becomes `??` when it
-spells one. The search finds a value by the scrubber's own matching rules,
-which match a secret shorter than eight characters at word boundaries only.
-It does not find a value spelled another way: in base64 outside a fixture
-body, in hex, in another case, cut short, or escaped as JSON escapes it inside
-text that is not JSON as a whole.
+as a secret is searched for in the fixture it would write. The fixture is read
+as written, in every key, string and number it parses to, and in each base64
+body decoded as text. Each text read gives more texts to read: itself
+percent-decoded whole, with `+` kept and with `+` read as a space, itself with
+its JSON string escapes undone, and each number in it as JSON writes it. So a
+value is found under any number of those layers, whether or not the text is
+JSON, is complete, or repeats a key. Each distinct text is read once. The
+search stops at the first value found, or when the next text would take it
+past 64 bytes read for each byte it was given. Either refuses the recording
+with the same sentence, so a refusal does not prove a secret was found: text
+with that many distinct decodings is refused unread. Only the marks are kept,
+and not those that fail the same search. Each refusal's text passes it too,
+and so does the sentence said for a withheld refusal, which becomes `??` when
+it fails. The search finds a value by the scrubber's own matching rules, which
+match a secret shorter than eight characters at word boundaries only. It does
+not find a value spelled another way: in base64 outside a fixture body, in
+hex, in another letter case, or cut short.
 
 Text of a message or of a close reason is held only after the scrubber read
 the whole of it, so a credential one field names is removed from every
