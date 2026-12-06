@@ -207,6 +207,8 @@ struct Live {
     forwarded: Arc<Mutex<Vec<Frame>>>,
     dialled: Arc<Mutex<Vec<String>>>,
     rejects: bool,
+    /// How long it holds a rejection back.
+    slow: Duration,
     hangs: bool,
     broken: bool,
     /// A header of the reply.
@@ -235,6 +237,7 @@ impl WebSocketClientExt for Live {
             return std::future::pending().await;
         }
         if self.rejects {
+            tokio::time::sleep(self.slow).await;
             let refused = http::StatusCode::UNAUTHORIZED;
             return Err(Error::non_success_with_details(
                 refused,
@@ -1155,28 +1158,23 @@ async fn a_recorded_link_is_not_published_outside_the_replay_gate() {
 
 #[tokio::test]
 async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
-    let (cell, _) = {
-        let dir = assert_fs::TempDir::new().expect("scratch directory");
-        let live = Live {
-            rejects: true,
-            ..Live::default()
-        };
-        (
-            Cell::start(dir, CassetteMode::Record, live.clone())
-                .await
-                .expect("recording starts"),
-            live,
-        )
+    // The backend holds its refusal back: the time recorded is the reply's, not the dial's.
+    let live = Live {
+        rejects: true,
+        slow: Duration::from_millis(5),
+        ..Live::default()
     };
+    let dir = assert_fs::TempDir::new().expect("scratch directory");
+    let cell = Cell::start(dir, CassetteMode::Record, live).await;
+    let cell = cell.expect("recording starts");
     cell.cassette
         .expect_account_failure(crate::http::AccountFailure::Auth);
     let links = cell.links.clone();
-    let pause = Duration::from_millis(5);
-    let late = async move {
-        tokio::time::sleep(pause).await;
-        dial(&links).await.is_err()
-    };
-    assert!(cell.links.drive(late).await);
+    assert!(
+        cell.links
+            .drive(async move { dial(&links).await.is_err() })
+            .await
+    );
     let Cell { dir, cassette, .. } = cell;
     cassette.try_finish().await.expect("the refusal is written");
     let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
@@ -1189,14 +1187,13 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         let links = cell.links.clone();
         let replayed = cell.links.drive(async move {
             let refused = dial_within(&links, within).await.err().expect("no socket");
-            (refused.to_string(), links.clock().now())
+            (refused, links.clock().now())
         });
         let (refused, now) = replayed.await;
-        assert_eq!(
-            refused.contains("timed out connecting"),
-            timed_out,
-            "{refused}"
-        );
+        let recorded = matches!(&refused, Error::InvalidStatusCodeWithDetails { status, body, .. }
+            if status.as_u16() == 401 && body == "no");
+        let late = refused.to_string().contains("timed out connecting");
+        assert_eq!((late, recorded), (timed_out, !timed_out), "{refused}");
         assert_eq!(now < Duration::from_micros(5_000), timed_out, "{now:?}");
         assert!(cell.cassette.try_finish().await.is_ok());
     }
