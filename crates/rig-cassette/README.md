@@ -296,7 +296,11 @@ after the test ended. While recording, the session gets a transport error
 by its kind and without its text.
 
 When a session that dialled a link finishes, every value its scrubber learned
-as a secret is searched for in the fixture it would write. The fixture is read
+as a secret is searched for in the fixture it would write. A message the session
+sent is held as replay will hold the same send, scrubbed by what the dial and
+the link's own sends name and by nothing the session learned elsewhere: one
+holding a value the peer or another exchange named a secret, before it was sent
+or after, refuses the recording. The fixture is read
 as written, in every key, string and number it parses to, and in each base64
 body decoded as text. Each text read gives more texts to read: itself
 percent-decoded whole, with `+` kept and with `+` read as a space, itself with

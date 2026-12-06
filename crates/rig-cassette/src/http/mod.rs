@@ -1499,6 +1499,8 @@ impl ReplayInteraction {
         then.link.as_ref().map_or(Ok(()), link::Link::check)?;
         let mut headers = axum::http::HeaderMap::new();
         for header in &then.header {
+            // No skipped name is on the response allowlist, so a recording holds none:
+            // `a_rejected_dial_is_recorded_as_the_refusal_it_was` pins that.
             if is_hop_by_hop_header(&header.name) {
                 continue;
             }

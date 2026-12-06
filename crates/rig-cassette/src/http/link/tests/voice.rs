@@ -39,7 +39,9 @@ fn sound(audio: &[u8]) -> String {
 }
 
 fn held(dir: Dir, frame: &Frame) -> std::result::Result<Option<Entry>, &'static str> {
-    capture(&VOICE, &Mutex::default(), dir, frame)
+    let sends = Mutex::default();
+    let sends = (dir == Up).then_some(&sends);
+    capture(&VOICE, (&Mutex::default(), sends), dir, frame)
 }
 
 #[test]
