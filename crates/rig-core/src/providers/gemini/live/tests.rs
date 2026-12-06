@@ -155,12 +155,19 @@ fn a_cut_holds_back_the_rest_of_the_reply_and_sends_the_provider_nothing() {
     });
     bench.read([
         sound(4_800),
+        content(json!({"outputTranscription": {"text": "late"}})),
         sound(4_800),
         content(json!({"turnComplete": true})),
         sound(960),
     ]);
     let told = bench.told();
     assert_eq!(audio(&told), [(1, 0, 4_800), (2, 0, 960)]);
+    // Its words are not held back: they are the cut reply's until the turn ends.
+    let said = LiveEvent::Said {
+        reply: 1,
+        text: "late".into(),
+    };
+    assert!(told.contains(&said), "{told:?}");
     assert!(told.contains(&LiveEvent::NotTruncated { reply: 1 }));
     assert!(told.contains(&LiveEvent::ReplyEnded {
         reply: 1,

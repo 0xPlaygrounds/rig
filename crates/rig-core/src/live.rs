@@ -288,12 +288,15 @@ pub enum LiveRequest {
     /// Text from the person. A provider that takes none answers it with
     /// [`LiveEvent::Error`].
     Text(String),
-    /// Stop the reply: no more of its audio is emitted, its tool calls wait
-    /// for no result if it has not ended. Where the audio is in the events
-    /// and the provider keeps what was said, that is cut at `played`, or at
-    /// the end of the audio that came if that is sooner. Where the audio is
-    /// on a track `played` is not sent: a provider that paces the track cuts
-    /// its own record. A second cut of a reply does nothing.
+    /// Stop the reply: no more of its audio is emitted and no new tool call
+    /// of it is announced. The calls it made wait for no result if it has
+    /// not ended; those of a reply that ended before the cut still wait. A
+    /// transcript that comes for it before its end is still told. Where the
+    /// audio is in the events and the provider keeps what was said, that is
+    /// cut at `played`, or at the end of the audio that came if that is
+    /// sooner. Where the audio is on a track `played` is not sent: a
+    /// provider that paces the track cuts its own record. A second cut of a
+    /// reply does nothing.
     Cut {
         /// The reply.
         reply: u64,
@@ -316,10 +319,11 @@ pub enum LiveRequest {
 /// How a reply ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReplyStatus {
-    /// It ended and was not cut. Where the provider marks no end, the
-    /// machine takes its silence for one.
+    /// It ended and was not cut before that. Where the provider marks no
+    /// end, the machine takes its silence for one.
     Completed,
-    /// It was cut: by a [`LiveRequest::Cut`], or by the provider, as when the person spoke.
+    /// It was cut before its end: by a [`LiveRequest::Cut`], or by the
+    /// provider, as when the person spoke.
     Cut,
     /// Any other end, in the provider's word.
     Other(String),
@@ -350,7 +354,8 @@ pub enum LiveEvent {
     },
     /// Audio of a reply. None is emitted for a reply after it was cut or ended.
     Audio(AudioChunk),
-    /// What a reply says, as text, in pieces.
+    /// What a reply says, as text, in pieces. A cut does not stop them: a
+    /// piece that comes for a cut reply before its end is told.
     Said {
         /// The reply.
         reply: u64,
@@ -417,7 +422,7 @@ pub enum LiveError {
         reason: String,
     },
     /// A tool result for a call that is not waiting for one: it was never
-    /// announced, was answered or taken back, or its reply was cut.
+    /// announced, was answered or taken back, or its reply was cut before it ended.
     #[error("no tool call `{0}` is waiting for a result")]
     UnknownCall(String),
     /// A cut of a reply that never began or is no longer kept.
@@ -469,7 +474,7 @@ enum Owed {
     Waiting,
     /// Given, and not yet sent.
     Given(String),
-    /// Sent, or never to be: the call was taken back or its reply was cut.
+    /// Sent, or never to be: the call was taken back or retired with its reply.
     Done,
 }
 

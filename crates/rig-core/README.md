@@ -336,18 +336,21 @@ while session.turn(&clock).await?.is_continue() {
 A reply's audio can arrive faster than it plays: Realtime and Gemini Live
 send it ahead, GPT Live at the pace of speech. When the person speaks over a
 reply, the app drops what its player has queued and sends `LiveRequest::Cut`
-with how much was heard: the machine emits no more audio of that reply, its
-tool calls take no result, and where the provider keeps what was said
-(Realtime) it is truncated there, item by item. GPT Live and Gemini Live
+with how much was heard: the machine emits no more audio of that reply and
+announces no new tool call of it, and where the provider keeps what was said
+(Realtime) it is truncated there, item by item. The calls the reply made take
+no result if it has not ended; a reply that ended before its cut keeps its
+calls, and their results are still owed. A transcript that comes for a cut
+reply before its end is still told as `Said`. GPT Live and Gemini Live
 interrupt their own reply and take no cut from the client; the event is
-`NotTruncated`. A reply owns its audio and its tool calls: what comes for a
-reply that was cut or ended is dropped, a tool result for a call that does
-not wait is `LiveError::UnknownCall`, and a session that would have to forget
-a reply in progress or a waiting call fails instead. The same names differ
-in reach by provider: GPT Live takes text only with a Responses backend,
-names no tool in its call, and reports no start of speech; Gemini Live
-reports the person only when it interrupts a reply. The examples in
-`examples/live_voice` speak a WAV file and write the answer to one.
+`NotTruncated`. A reply owns its audio and its tool calls: audio and a tool
+call that come for a reply that was cut or ended are dropped, a tool result
+for a call that does not wait is `LiveError::UnknownCall`, and a session that
+would have to forget a reply in progress or a waiting call fails instead.
+The same names differ in reach by provider: GPT Live takes text only with a
+Responses backend, names no tool in its call, and reports no start of
+speech; Gemini Live reports the person only when it interrupts a reply. The
+examples in `examples/live_voice` speak a WAV file and write the answer to one.
 
 ### Over WebRTC
 
@@ -388,8 +391,8 @@ let session = Session::new(machine, connection.channel.opening());
 On a Realtime call a reply ends at the provider's `response.done`. Where the
 provider still plays it at a `response.done` that does not cancel it, it
 ends when that playing stops, is cleared or gives way to the next reply's. A
-tool result goes at that end. A cut has the provider drop what it has not
-played (`output_audio_buffer.clear`), and the cut's `played` is not sent: the
+tool result goes at that end. A cut of the reply the provider plays has it
+drop the rest (`output_audio_buffer.clear`); the cut's `played` is not sent: the
 provider knows what it played, so it truncates its own record, and where it
 did is told as `Truncated` for a reply that was cut. A reply whose audio the
 provider cleared before it ended is cut from then: it ends as `Cut` whatever

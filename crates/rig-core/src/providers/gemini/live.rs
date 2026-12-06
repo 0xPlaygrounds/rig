@@ -2,7 +2,7 @@
 //! bidirectional `BidiGenerateContent` messages on one WebSocket. The
 //! provider detects the person's turns and interrupts its own reply, which
 //! is the one time it reports the person. It takes no cut from the client,
-//! so a cut holds the rest of the reply back on this side. A model turn is
+//! so a cut holds the rest of its audio back on this side. A model turn is
 //! one reply, with its tool calls: a call takes no result once its turn
 //! was interrupted, completed or cut, or the provider took it back.
 //!

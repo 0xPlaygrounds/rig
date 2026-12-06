@@ -264,6 +264,12 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
         (14, Some(&ended)),
         "announced once"
     );
+    // A cut after the reply ended does not end the wait either.
+    bench.ask(LiveRequest::Cut {
+        reply: 1,
+        played: Duration::ZERO,
+    });
+    assert_eq!(bench.told(), [LiveEvent::NotTruncated { reply: 1 }]);
     // With no reply in progress the delegation begins the reply that says its answer.
     bench.read([vec![created("d2")], stream(3, false), stream(2, true)].concat());
     let told = bench.told();

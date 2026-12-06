@@ -188,6 +188,7 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
     let unheard = vec![("j".to_owned(), 0, Duration::from_millis(50))];
     assert_eq!(replies.cut(1, heard), Ok(Some(unheard)));
     assert_eq!(replies.cut(1, heard), Ok(None), "a reply is cut once");
+    assert_eq!(replies.saying("a"), Some(1), "cut, it is still said");
     assert_eq!(replies.cut(9, heard), Err(LiveError::UnknownReply(9)));
     let confirmed = |replies: &Replies, item| replies.truncated(item, 0, Duration::from_millis(50));
     assert_eq!(confirmed(&replies, "j"), Some((1, heard)));
@@ -264,6 +265,8 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     let waiting = replies.start().expect("the first reply made room");
     assert_eq!(replies.call(waiting, "w", "").ok(), Some(true));
     assert_eq!(replies.end(waiting, false), Some(false));
+    // A cut after a reply's end leaves its call waiting.
+    assert_eq!(replies.cut(waiting, Duration::ZERO), Ok(Some(Vec::new())));
     assert_eq!(replies.start().ok(), Some(10), "the second made room");
     assert_eq!(replies.end(third, false), Some(true));
     assert_eq!(replies.start().ok(), Some(11), "the third did");
