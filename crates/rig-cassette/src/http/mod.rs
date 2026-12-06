@@ -2798,13 +2798,18 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     let mut failures = Vec::new();
 
     let lower = contents.to_ascii_lowercase();
-    // A header or a query may hold a description's `=`, `:` and space percent-encoded.
-    let decoded = lower.replace("%3d", "=").replace("%3a", ":");
-    let decoded = decoded.replace("%20", " ");
+    // A string may hold a description behind JSON escapes, one string inside another.
+    let (mut decoded, mut escaped) = (lower.clone(), lower.contains('\\'));
+    while escaped {
+        let plainer = crate::scrub::unescaped(&decoded);
+        (escaped, decoded) = (plainer != decoded, plainer);
+    }
+    // A header, a query or a form may hold its `=`, `:` and space encoded.
+    let decoded = decoded.replace("%3d", "=").replace("%3a", ":");
+    let decoded = decoded.replace("%20", " ").replace('+', " ");
     let found = (FORBIDDEN_CASSETTE_PATTERNS.iter()).filter(|pattern| lower.contains(**pattern));
-    let described = (SESSION_DESCRIPTION_PATTERNS.iter())
-        .filter(|pattern| decoded.contains(**pattern))
-        .chain(origin_address(&decoded).then_some(&"o="));
+    let described =
+        (SESSION_DESCRIPTION_PATTERNS.iter()).filter(|pattern| decoded.contains(**pattern));
     for pattern in found.chain(described) {
         failures.push(format!("{} contains {pattern:?}", cassette_path.display()));
     }
@@ -3153,7 +3158,8 @@ const FORBIDDEN_CASSETTE_PATTERNS: &[&str] = &[
 
 /// What a session description holds of one connection: an ICE user fragment
 /// and password, as its line or as a field of any spelling, a certificate's
-/// fingerprint, a media key, and this side's addresses.
+/// fingerprint, a media key, a candidate, and an address on any line, which
+/// its grammar writes after the network type and the address family.
 const SESSION_DESCRIPTION_PATTERNS: &[&str] = &[
     "ice-ufrag",
     "ice_ufrag",
@@ -3164,25 +3170,9 @@ const SESSION_DESCRIPTION_PATTERNS: &[&str] = &[
     "a=fingerprint:",
     "a=crypto:",
     "a=candidate:",
-    "c=in ip4 ",
-    "c=in ip6 ",
+    "in ip4 ",
+    "in ip6 ",
 ];
-
-/// Whether lowercased `text` holds a session description's origin line with
-/// an address: `o=`, a user, the session's two numbers, then the family.
-fn origin_address(text: &str) -> bool {
-    [" in ip4 ", " in ip6 "].iter().any(|family| {
-        text.match_indices(family).any(|(at, _)| {
-            let mut fields = text.get(..at).unwrap_or_default().rsplit(' ');
-            let mut number = || {
-                (fields.next()).is_some_and(|field| {
-                    !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit())
-                })
-            };
-            number() && number() && fields.next().is_some_and(|user| user.contains("o="))
-        })
-    })
-}
 
 const RECORDED_REQUEST_HEADERS: &[&str] = &[
     "accept",

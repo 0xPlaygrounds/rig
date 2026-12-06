@@ -1094,8 +1094,8 @@ fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them(
     assert!(!refused("credential%3D"));
     assert!(!refused("bearer%20example"));
     assert!(refused("credential=") && refused("bearer example"));
-    // An address is an origin's only after its session's numbers.
-    assert!(!refused("ports 1 2 3 in ip4 networks, o=x in ip6 too"));
+    // An address family is a description's only with its network type and the space after it.
+    assert!(!refused("o=x 1 2 on ip4 networks, in ip6, IN IP4."));
     for credential in [
         "a=ice-ufrag:Ab1+",
         "a=ice-pwd:0123456789abcdef012345",
@@ -1107,6 +1107,15 @@ fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them(
         "c=IN IP6 2001:db8::1",
         "o=- 1 1 IN IP4 192.0.2.1",
         "o%3D-%201%201%20IN%20IP6%202001%3Adb8%3A%3A1",
+        // An address is refused by its family, whatever line holds it.
+        "a=rtcp:49170 IN IP4 192.0.2.17",
+        "a=source-filter: incl IN IP6 * 2001:db8::1",
+        "x=later in ip6 2001:db8::2",
+        // Also behind a JSON escape, of a string inside a string too, and a form's `+`.
+        "c\\u003dIN IP4 192.0.2.1",
+        "a=rtcp:9 IN\\\\u0020IP6\\\\u0020::1",
+        "a\\u003dice-pwd:0123456789abcdef012345",
+        "c%3DIN+IP4+192.0.2.1",
         "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:abcd",
         // The same as a field of a message, in any spelling of its name.
         "\"ice_ufrag\": \"Ab1+\"",

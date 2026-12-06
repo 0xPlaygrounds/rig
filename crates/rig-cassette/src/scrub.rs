@@ -520,7 +520,7 @@ const SEARCH: usize = 64;
 /// `text` with each JSON string escape undone, and half a surrogate pair as
 /// U+FFFD. A backslash that starts no escape is kept.
 #[cfg(any(feature = "http", test))]
-fn unescaped(text: &str) -> String {
+pub(crate) fn unescaped(text: &str) -> String {
     let (mut units, mut rest) = (Vec::with_capacity(text.len()), text);
     while let Some((kept, escape)) = rest.split_once('\\') {
         units.extend(kept.encode_utf16());
