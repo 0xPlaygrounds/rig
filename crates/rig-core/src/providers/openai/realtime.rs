@@ -246,6 +246,7 @@ impl<W: LiveWire> Realtime<W> {
         self.manual = detection.is_none();
         let kept = Some(&Value::Bool(false));
         self.interrupts = detection.is_some_and(|set| set.get("interrupt_response") != kept);
+        self.interrupting &= self.interrupts;
     }
 
     /// Queue the setup, if the machine still holds it.
