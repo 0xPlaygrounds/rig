@@ -334,6 +334,9 @@ no key and restores the fixture if that replay fails.
 
 A rejected dial is answered at its recorded time on the link clock, so a
 connect timeout that is shorter comes first, as it does for an accepted one.
+Its body is captured as an HTTP reply's is. One that is withheld is no reply
+to serve: replay fails that dial at once, naming no request line, and `finish`
+reports it.
 A send the gate refuses on replay matches no entry: it is a mismatch at the
 message's root.
 
