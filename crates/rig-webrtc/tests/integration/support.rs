@@ -317,7 +317,7 @@ pub struct Seat<M: Machine> {
 }
 
 impl<M: Machine> Seat<M> {
-    fn new(session: Session<M>) -> Self {
+    pub fn new(session: Session<M>) -> Self {
         let (woken, seen) = (Arc::default(), None);
         Self {
             session,

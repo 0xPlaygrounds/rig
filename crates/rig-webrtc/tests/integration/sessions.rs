@@ -12,12 +12,12 @@ use std::time::Duration;
 use rig_core::ProviderError;
 use rig_core::error::LinkError;
 use rig_core::link::{Close, Sole};
-use rig_core::session::Clock;
-use rig_webrtc::{Codec, Error, Heard, Sent};
+use rig_core::session::{Clock, Session};
+use rig_webrtc::{Codec, Error, Heard, Microphone, Sent};
 
 use crate::support::{
-    Cut, Play, Say, Side, Turns, World, cause, close, connect, connect_through, edges, heard, run,
-    settle,
+    Cut, Play, Say, Seat, Side, Talk, Turns, World, cause, close, connect, connect_through, edges,
+    frames, heard, run, settle,
 };
 
 #[test]
@@ -312,6 +312,26 @@ fn a_frame_offered_after_the_connection_ended_is_refused() {
     a.mic.play(clock.now(), Codec::Pcmu, 1, 1);
     settle(&clock, &mut [&mut a.mic]);
     assert!(matches!(a.mic.failure(), Error::Closed));
+}
+
+#[test]
+fn pinned_a_microphone_frame_that_expired_before_the_offer_leaves_the_end_in_order() {
+    for early in [0, 1] {
+        let (_net, clock, dialing, answering) = edges();
+        let (a, b) = connect(dialing, answering).unwrap();
+        let mut talk = Seat::new(Session::new(Talk::default(), a.channel.opening()));
+        let mut mic = Seat::new(Session::new(Microphone, a.publish.opening()));
+        let mut b = Side::of(b);
+        let [x, y, z] = b.seats();
+        run(&clock, &mut [&mut talk, x, y, z], Duration::from_secs(1));
+        drop(b);
+        settle(&clock, &mut [&mut talk]);
+        mic.tell(clock.now(), frames(Codec::Pcmu, 1, 1).remove(0));
+        // At its deadline the session drops the frame and offers nothing; before it, the offer is refused.
+        clock.set(clock.now() + rig_core::live::MIC_STALE - Duration::from_millis(early));
+        settle(&clock, &mut [&mut mic]);
+        assert!(mic.ended() != (early > 0 && matches!(mic.failure(), Error::Closed)));
+    }
 }
 
 #[test]
