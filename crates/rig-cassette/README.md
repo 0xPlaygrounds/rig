@@ -130,7 +130,8 @@ mode and exact path: a live capture records into a candidate path, and a
 verification pass replays with `CassetteMode::Replay` even when the environment
 asks for recording, so a candidate is never implicitly promoted to a fixture.
 While a live run is in progress, `checkpoint_recording` writes the completed,
-scrubbed exchanges to a partial path without finalizing the recording.
+scrubbed exchanges to a partial path without finalizing the recording. A
+session that dialled a link has no checkpoint: it writes nothing.
 
 `RIG_CASSETTE_SNAPSHOTS` is off unless set. With `check`, a replay session
 also compares each request body with the fixture's request snapshot,
@@ -242,7 +243,8 @@ An entry has `dir` (`up` from this side, `down` from the peer), `us` (whole
 microseconds since the session's one `Links::drive` began, never decreasing) and exactly one of
 `open`, `text` and `close`. Entry 0 is the connection's `open`. A tape holds
 at most one `up` close and exactly one `down` close. A rejected dial recorded
-through `Links` is `link: {v: 1, rejected: true}` beside the refusal. A reader
+through `Links` is `link: {v: 1, rejected_us: 1200}` beside the refusal: the
+microseconds, counted the same way, at which the refusal came. A reader
 refuses any other `v`, an unknown key, and a tape that breaks these rules. The
 recorder and the committed-fixture check refuse a fixture that holds a link
 and is over 262,144 bytes; replay itself reads a longer one. The peer's pings
@@ -273,7 +275,9 @@ from this side, and text the committed-fixture check refuses after scrubbing
 each refuse the recording. What this side sends is then not forwarded. What
 the peer sent still reaches the session, which reads it, and the recording is
 refused. So do a transport error on a read or a write, a dial dropped before
-its reply, a dial whose method or a query's name is a credential, a link
+its reply, a dial whose method or a query's name is a credential (checked
+before the dial is made, and again when the session finishes, by which time
+its messages may have named one), a link
 that ended with no close from the peer, and one still open five seconds
 after the test ended. While recording, the session gets a transport error
 by its kind and without its text.
@@ -293,8 +297,10 @@ A recording that holds a link is written to its fixture only when
 `RIG_CASSETTE_LINK_REPLAY` is set, and is refused otherwise. `cargo xtask cassette record` sets it, then replays the test with
 no key and restores the fixture if that replay fails.
 
-A rejected dial holds no time: replay answers it at once, so no connect
-timeout comes first.
+A rejected dial is answered at its recorded time on the link clock, so a
+connect timeout that is shorter comes first, as it does for an accepted one.
+A send the gate refuses on replay matches no entry: it is a mismatch at the
+message's root.
 
 Replay returns taped sockets. A dial matches only an interaction with
 `then.link`, by the request line, and an HTTP request never matches one. A
