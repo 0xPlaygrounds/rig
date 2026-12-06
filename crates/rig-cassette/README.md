@@ -364,7 +364,9 @@ decoded length (`bytes`), and
 the gate refuses a run of 512 or more characters of the base64 alphabet
 under any layout: in a string or a key, alone or inside a longer string, also
 when it is wrapped into lines, and in text that is not JSON. The
-committed-fixture check refuses a tape that holds one. That is a backstop,
+committed-fixture check refuses a tape that holds one, in a message or a
+close reason, and a tape with a message recording refuses as a document: one
+that repeats a key or that the decode cannot hold. That is a backstop,
 not a proof: a shorter fragment in a field kept by `Layout::Whole` passes it,
 so a wrapper gives every kind that can hold audio a `Layout::Fields`, and
 keeps whole only kinds that cannot. On replay a `down`
