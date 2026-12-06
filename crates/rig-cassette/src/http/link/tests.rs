@@ -968,6 +968,13 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         let parsed = try_parse_cassette_interactions(std::path::Path::new("links.yaml"), &changed);
         assert!(
             matches!(parsed, Err(CassetteError::MalformedFixture { .. })),
+        // An explicit null is not the key's absence.
+        ("open: {}", "open: {}\n      text: null"),
+        ("      us: 900", "      us: 900\n      open: null"),
+        ("      us: 900", "      us: 900\n      close: null"),
+        ("code: 1000", "code: null"),
+        ("reason: bye", "reason: null"),
+        ("    v: 1", "    v: 1\n    rejected: null"),
             "{with_unknown}"
         );
     }
