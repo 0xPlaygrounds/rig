@@ -390,7 +390,7 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
     let hear = |bench: &mut Bench<_>, frames: Vec<LiveRequest>| {
         frames.into_iter().for_each(|frame| bench.ask(frame));
     };
-    hear(&mut bench, track(1, 900));
+    hear(&mut bench, [track(1, 900), track(1, 0)].concat());
     bench.ask(LiveRequest::Text("hello".into()));
     assert_eq!(bench.told(), [LiveEvent::Error(LiveError::NotReady)]);
     bench.read([json!({"type": "session.started", "session": {"id": "live_1"}})]);
@@ -437,8 +437,8 @@ fn a_session_begun_with_an_offer_sends_no_start_and_its_replies_are_the_tracks_s
         placed.get(1..),
         Some(&[(2, 0, 320), (2, 20, 320), (3, 0, 320)][..])
     );
-    // The frame before the session, and the cut reply's from its cut to the silence that ends it.
-    assert_eq!(bench.session.machine().held(), 1 + 6);
+    // The cut reply's from its cut to the silence that ends it: a frame before the session is none.
+    assert_eq!(bench.session.machine().held(), 6);
 }
 
 #[test]

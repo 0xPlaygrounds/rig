@@ -335,9 +335,8 @@ impl<W: LiveWire> GptLive<W> {
     fn ask(&mut self, now: Duration, command: LiveRequest, out: &mut Tx<W, LiveEvent>) -> Turn {
         let command = match command {
             // A track sounds from the connection's start: what is read
-            // before the session is ready is no reply's.
-            LiveRequest::Track(early) if !self.ready && W::AUDIO == AudioRoute::Track => {
-                let _held = self.replies.audio(0, ("", 0), early);
+            // before the session is ready is no reply's, and is not counted.
+            LiveRequest::Track(_) if !self.ready && W::AUDIO == AudioRoute::Track => {
                 return Ok(ControlFlow::Continue(()));
             }
             command if !self.ready => return unready(&command, out),
