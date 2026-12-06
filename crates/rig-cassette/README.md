@@ -315,9 +315,11 @@ dial and one for each entry reached, with the exchange's number, the entry's
 number, direction and kind, and the engine's name for what refused it
 (`before_send`, `classify`, `layout`, `duplicate key`, `json limit`, `binary`,
 `control`, `unsafe`, `transport error`). A JSON message with a key that begins
-`$serde_json::private::`, at any depth, is refused as `json limit`, since the
-decoder would read that object as the JSON its string holds. The same text as
-a string value is kept. Its messages name no request line. A replay
+`$serde_json::private::`, at any depth, is refused as `json limit`, and such a
+close reason is held as text: the decoder reads an object whose first key is
+one of those markers as the JSON its string holds, and which ones depends on
+serde_json's features, so the rule names every such key wherever it is. The
+same text as a string value is kept. Its messages name no request line. A replay
 that fails names entries, directions, kinds and, for a mismatch, the JSON
 pointer of the first difference by the recording's keys, and no value.
 
