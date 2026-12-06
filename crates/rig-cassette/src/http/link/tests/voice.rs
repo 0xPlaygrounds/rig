@@ -364,6 +364,8 @@ async fn a_voice_link_records_no_audio_and_replays_its_lengths_its_binary_and_it
     let links = cell.cassette.links(super::RULES, Live::default());
     let dialled = links.drive(async { dial(&links).await.is_ok() }).await;
     assert!(!dialled, "the dial fails");
+    let missed = cell.cassette.try_finish().await;
+    assert!(missed.is_err(), "and is the session's miss");
     let (cell, live) = Cell::recording(vec![]).await;
     let links = cell.cassette.links(super::RULES, live);
     let sends = vec![text(ask(1)), Frame::Close(None)];

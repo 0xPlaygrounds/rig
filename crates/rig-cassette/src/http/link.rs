@@ -966,33 +966,28 @@ async fn replay(
         });
         let Some((index, link, interaction)) = found else {
             // The dial's request line is not named: no fixture vouches for it.
-            let diagnostic = "a dial matches no unplayed interaction that holds a link";
-            state.misses.push(ReplayMiss {
-                diagnostic: diagnostic.to_owned(),
-            });
-            return Err(Error::permanent(std::io::Error::other(diagnostic)));
+            let unnamed = "a dial matches no unplayed interaction that holds a link";
+            return Err(missed(&mut state, unnamed.to_owned()));
         };
         interaction.consumed = true;
         let (reply, asked) = (&interaction.reply, &interaction.when.withheld);
         // A dial's reply is parsed whole, never in chunks: the other arm is no reply.
         let (ReplayBody::Whole(body), None, None) = (&reply.body, asked, &reply.withheld) else {
             // Refused as an HTTP exchange recorded without a body is.
-            let diagnostic = format!("interaction {index}, a dial, was recorded without a body");
-            state.misses.push(ReplayMiss {
-                diagnostic: diagnostic.clone(),
-            });
-            return Err(Error::permanent(std::io::Error::other(diagnostic)));
+            let bodiless = format!("interaction {index}, a dial, was recorded without a body");
+            return Err(missed(&mut state, bodiless));
         };
         let body = String::from_utf8_lossy(body).into_owned();
-        (index, link, (reply.status, reply.headers.clone(), body))
+        let reply = (reply.status, reply.headers.clone(), body);
+        // An `end` is a tape's only where the wire's rules keep one.
+        let ends = link.tape.last().is_some_and(|last| last.end.is_some());
+        if ends && (links.0.rules.classify)(Dir::Down, &Message::End).is_none() {
+            let ended = "the tape ends with an `end`, which this wire's rules do not keep";
+            return Err(missed(&mut state, ended.to_owned()));
+        }
+        (index, link, reply)
     };
     let (status, headers, body) = reply;
-    // An `end` is a tape's only where the wire's rules keep one.
-    let ends = link.tape.last().is_some_and(|last| last.end.is_some());
-    if ends && (links.0.rules.classify)(Dir::Down, &Message::End).is_none() {
-        let refused = "the tape ends with an `end`, which this wire's rules do not keep";
-        return Err(Error::permanent(std::io::Error::other(refused)));
-    }
     let clock = links.clock();
     // The reply comes when it came: a refusal at its time, and the socket
     // when its tape's `open` is due. Either is before a timeout at its instant.
@@ -1039,6 +1034,13 @@ async fn replay(
             Err(Error::transient(std::io::Error::other(late)))
         }
     }
+}
+
+/// A dial replay refuses: a miss, which the session does not finish past.
+fn missed(state: &mut ReplayState, diagnostic: String) -> Error {
+    let refused = Error::permanent(std::io::Error::other(diagnostic.clone()));
+    state.misses.push(ReplayMiss { diagnostic });
+    refused
 }
 
 /// Both halves of a taped socket.
