@@ -320,11 +320,12 @@ comparison: serde_json reads an object whose first key is one of those
 markers as the JSON its string holds, and which ones depends on its features.
 A link message that is such a document is refused as `json limit`. A close
 reason, a string value, an SSE `data` field and a body of no JSON media type
-are scrubbed and compared as the text they are. A body of a JSON or JSON
-lines media type is withheld, and so is the whole of a multipart body with
-such an `application/json` part and, with the `bedrock` feature, of an event
-stream with such a payload: the fixture keeps the body's length and content
-type, and replay refuses the exchange. Its messages name no request line. A replay that fails
+are scrubbed and compared as the text they are; where the body or `data` field
+also repeats a key the body is withheld, as any that repeats one is. A body of a JSON
+or JSON lines media type is withheld, and so is the whole of a multipart body
+with a part that would itself be withheld and, with the `bedrock` feature, of
+an event stream with such a payload: the fixture keeps the body's length and
+content type, and replay refuses the exchange. Its messages name no request line. A replay that fails
 names entries, directions, kinds and, for a mismatch, the JSON
 pointer of the first difference by the recording's keys, and no value.
 
