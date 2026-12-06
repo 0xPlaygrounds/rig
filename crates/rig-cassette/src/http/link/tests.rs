@@ -213,6 +213,8 @@ struct Live {
     broken: bool,
     /// A header of the reply.
     cookie: Option<http::HeaderValue>,
+    /// The body of a rejection, when it is not `no`.
+    said: Option<String>,
 }
 
 impl WebSocketClientExt for Live {
@@ -242,7 +244,7 @@ impl WebSocketClientExt for Live {
             return Err(Error::non_success_with_details(
                 refused,
                 headers,
-                "no".to_owned(),
+                self.said.clone().unwrap_or_else(|| "no".to_owned()),
             ));
         }
         let forwarded = self.forwarded.clone();
@@ -1825,6 +1827,42 @@ async fn a_refusal_made_when_the_session_finishes_is_searched_too() {
         all.contains("a secret the session learned") && !all.contains("undeclared"),
         "{all}"
     );
+}
+
+/// What a dial's reply carries is known to the scrubber when it comes, kept or
+/// not: a refusal made before it that spells a secret of it is withheld.
+#[tokio::test]
+async fn a_dials_reply_teaches_the_scrubber_before_a_refusal_is_said() {
+    let cookie = http::HeaderValue::from_str(&format!("sid={OPAQUE}")).ok();
+    let body = json!({"password": OPAQUE}).to_string();
+    for (rejects, cookie, said) in [
+        (false, cookie.clone(), None),
+        (true, cookie, None),
+        (true, None, Some(body)),
+    ] {
+        let live = Live {
+            rejects,
+            cookie,
+            said,
+            ..Live::default()
+        };
+        let dir = assert_fs::TempDir::new().expect("scratch directory");
+        let cell = Cell::start(dir, CassetteMode::Record, live).await;
+        let cell = cell.expect("recording starts");
+        let recorder = cell.cassette.direct_recorder().expect("a direct recording");
+        recorder.refuse(format!("the request POST /v1/{OPAQUE} got no reply"));
+        let links = cell.links.clone();
+        // An accepted socket is dropped unused: its link is refused, and its reply is not kept.
+        let dropped = cell.links.drive(async move { drop(dial(&links).await) });
+        dropped.await;
+        let Cell { dir, cassette, .. } = cell;
+        let refused = cassette.try_finish().await.expect_err("a refusal");
+        let all = format!("{refused} {refused:?}\n{}", written(dir.path()));
+        assert!(
+            all.contains("a secret the session learned") && !all.contains(OPAQUE),
+            "rejects {rejects}:\n{all}"
+        );
+    }
 }
 
 /// The last check reads a secret where it is escaped in JSON a string holds, or percent-encoded.

@@ -1016,6 +1016,19 @@ async fn record(
     };
     let dialled = live(request, options).await;
     std::mem::forget(dialling);
+    // A reply teaches the scrubber when it comes: not every reply is kept.
+    let replied = match &dialled {
+        Ok(socket) => Some((&socket.headers, "")),
+        Err(Error::InvalidStatusCodeWithDetails { headers, body, .. }) => {
+            Some((headers, body.as_str()))
+        }
+        Err(_) => None,
+    };
+    if let Some((headers, body)) = replied {
+        let mut scrubber = lock(&recorder.scrubber);
+        scrubber.learn_request("", crate::scrub::header_pairs(headers));
+        scrubber.learn_body(body);
+    }
     let socket = match dialled {
         Ok(socket) if readable(&socket.headers) => socket,
         dialled => {
