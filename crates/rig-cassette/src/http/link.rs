@@ -12,7 +12,7 @@
 //! # use rig_cassette::http::{ProviderCassette, link::LinkRules};
 //! # async fn cell(cassette: ProviderCassette, rules: LinkRules, live: impl rig_core::ws_client::WebSocketClientExt) {
 //! let links = cassette.links(rules, live);
-//! let (sockets, clock) = (links.sockets(), links.clock());
+//! let (sockets, clock) = (links.clone(), links.clone());
 //! links.drive(async move { /* open a session on `sockets`, timed by `clock` */ }).await;
 //! cassette.finish().await;
 //! # }
@@ -606,6 +606,12 @@ type Live =
     dyn Fn(Request<NoBody>, ConnectOptions) -> BoxFuture<'static, Result<WebSocket>> + Send + Sync;
 
 /// The links of one cassette session: its sockets, its clock and its driver.
+/// As a websocket backend, recording dials the real upstream origin, whatever
+/// host the request names, and copies each message to the tape through the
+/// rules, and replay returns taped sockets. As the clock of `Session::turn`,
+/// `Session::close` and the time given to `Session::command`, it is wall time
+/// while recording and virtual time on replay, both from the start of the
+/// first [`Self::drive`].
 #[derive(Clone)]
 pub struct Links(Arc<Shared>);
 
@@ -652,19 +658,6 @@ impl super::ProviderCassette {
 }
 
 impl Links {
-    /// The sockets of this session. Recording dials the real upstream
-    /// origin, whatever host the request names, and copies each message to
-    /// the tape through the rules. Replay returns taped sockets.
-    pub fn sockets(&self) -> LinkSockets {
-        LinkSockets(self.clone())
-    }
-
-    /// The clock of this session's links: wall time while recording,
-    /// virtual time on replay, both from the start of the first [`Self::drive`].
-    pub fn clock(&self) -> LinkClock {
-        LinkClock(self.clone())
-    }
-
     /// Run `body`, which holds every session on these links and all their
     /// waits, and makes no HTTP call. Call it once for a cassette session:
     /// the first call's start is time zero. Recording
@@ -838,21 +831,16 @@ fn undriven(path: &std::path::Path, what: &'static str) -> CassetteError {
     }
 }
 
-/// The clock of a session's links, for `Session::turn`, `Session::close` and
-/// the time given to `Session::command`.
-#[derive(Clone)]
-pub struct LinkClock(Links);
-
-impl rig_core::session::Clock for LinkClock {
+impl rig_core::session::Clock for Links {
     fn now(&self) -> Duration {
-        match &self.0.0.mode {
+        match &self.0.mode {
             Mode::Record { zero, .. } => zero.get().map_or(Duration::ZERO, Instant::elapsed),
             Mode::Replay { deck, .. } => Duration::from_micros(lock(deck).now),
         }
     }
 
     fn wait_until(&self, at: Duration) -> impl Future<Output = ()> + Send + 'static {
-        let timer: BoxFuture<'static, ()> = match &self.0.0.mode {
+        let timer: BoxFuture<'static, ()> = match &self.0.mode {
             Mode::Record { .. } => Box::pin(tokio::time::sleep(at.saturating_sub(self.now()))),
             Mode::Replay { deck, .. } => {
                 let at = u64::try_from(at.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
@@ -867,7 +855,7 @@ impl rig_core::session::Clock for LinkClock {
                     waiter,
                 });
                 Box::pin(Timer {
-                    links: self.0.clone(),
+                    links: self.clone(),
                     deck: deck.clone(),
                     id,
                 })
@@ -912,17 +900,13 @@ impl Drop for Timer {
     }
 }
 
-/// The sockets of a cassette session's links: a websocket backend.
-#[derive(Clone)]
-pub struct LinkSockets(Links);
-
-impl WebSocketClientExt for LinkSockets {
+impl WebSocketClientExt for Links {
     async fn connect(
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
     ) -> Result<WebSocket> {
-        let links = &self.0;
+        let links = self;
         match &links.0.mode {
             Mode::Record {
                 recorder,
@@ -988,7 +972,7 @@ async fn replay(
         (index, link, reply)
     };
     let (status, headers, body) = reply;
-    let clock = links.clock();
+    let clock = links;
     // The reply comes when it came: a refusal at its time, and the socket
     // when its tape's `open` is due. Either is before a timeout at its instant.
     let refused = link.rejected_us.map(Duration::from_micros);

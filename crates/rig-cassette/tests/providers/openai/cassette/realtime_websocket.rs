@@ -35,7 +35,7 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
         "realtime_websocket/two_voice_turns_a_cut_and_a_tool_call",
         REALTIME_SOCKET_RULES,
         |config, links| async move {
-            let told = session(config, links.clone(), links.sockets()).await;
+            let told = session(config, links.clone(), links.clone()).await;
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(
                 told.session

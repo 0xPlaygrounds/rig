@@ -46,7 +46,7 @@ async fn two_turns_and_an_orderly_close() {
             // A failure here names its step only: an error's text and an id are
             // the wire's, and the record command keeps this test's output.
             let session = model.responses_websocket();
-            let session = session.connect_on(&links.sockets(), links.clock()).await;
+            let session = session.connect_on(&links.clone(), links.clone()).await;
             let Ok(mut session) = session else {
                 panic!("the socket did not open");
             };

@@ -409,7 +409,7 @@ pub(super) const RESPONSES_SOCKET_RULES: LinkRules = LinkRules {
 
 /// A cell that holds Responses WebSocket sessions on the cassette's links.
 /// The body gets the client and the links: it opens its sessions on
-/// `links.sockets()`, times them by `links.clock()`, and makes no HTTP call.
+/// the links, which are their backend and their clock, and makes no HTTP call.
 /// The body sets `store: false` on its model: the rules refuse a create without it.
 pub(super) async fn with_openai_links_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
@@ -634,7 +634,7 @@ pub(super) const GPT_LIVE_SOCKET_RULES: LinkRules = LinkRules {
 
 /// A cell that holds a live voice session on the cassette's links, under a
 /// voice wire's `rules`. The body gets the configuration and the links: it
-/// opens its session on `links.sockets()`, times it by `links.clock()`, and
+/// opens its session on the links, which are its backend and its clock, and
 /// makes no HTTP call.
 pub(super) async fn with_openai_voice_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,

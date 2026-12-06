@@ -39,7 +39,7 @@ async fn two_voice_turns_a_cut_and_a_tool_call() {
         "gpt_live_websocket/two_voice_turns_a_cut_and_a_tool_call",
         GPT_LIVE_SOCKET_RULES,
         |config, links| async move {
-            let told = session(config, links.clone(), links.sockets()).await;
+            let told = session(config, links.clone(), links.clone()).await;
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(
                 told.session

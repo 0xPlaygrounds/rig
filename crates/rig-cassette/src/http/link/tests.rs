@@ -282,7 +282,6 @@ async fn dial_within(links: &Links, timeout: Option<Duration>) -> Result<WebSock
     let request = Request::get("ws://replay.invalid/v1/socket")
         .header("authorization", format!("Bearer {CANARY}"));
     links
-        .sockets()
         .connect(
             request.body(NoBody).expect("request"),
             ConnectOptions::new().with_timeout(timeout),
@@ -297,7 +296,7 @@ fn text(text: impl Into<String>) -> Frame {
 /// Dial, send each of `sends` in turn, then read to the stream's end or its
 /// first error. Returns how each send went, what was read, and the clock at each read.
 async fn talk(links: Links, sends: Vec<Frame>) -> (Vec<bool>, Vec<Frame>, Vec<u64>) {
-    let clock = links.clock();
+    let clock = links.clone();
     let mut socket = dial(&links).await.expect("the dial is accepted");
     let mut sent = Vec::new();
     for frame in sends {
@@ -673,8 +672,8 @@ async fn finish_fails_while_an_entry_is_unplayed() {
 #[tokio::test]
 async fn the_driver_makes_one_thing_happen_at_a_time_in_virtual_time() {
     let cell = Cell::tape(WHOLE).await;
-    let (links, clock) = (cell.links.clone(), cell.links.clock());
-    let micros = |clock: &LinkClock| u64::try_from(clock.now().as_micros()).expect("microseconds");
+    let (links, clock) = (cell.links.clone(), cell.links.clone());
+    let micros = |clock: &Links| u64::try_from(clock.now().as_micros()).expect("microseconds");
     let started = Instant::now();
     let order = cell.links.drive(async move {
         let mut order = Vec::new();
@@ -727,7 +726,7 @@ async fn the_driver_makes_one_thing_happen_at_a_time_in_virtual_time() {
 async fn a_body_with_nothing_left_to_happen_stalls_and_a_poll_outside_the_driver_is_undriven() {
     let cell = Cell::tape(WHOLE).await;
     // A timer that was dropped is not a happening: nothing moves the clock.
-    let clock = cell.links.clock();
+    let clock = cell.links.clone();
     drop(clock.wait_until(Duration::from_secs(300)));
     let stalled = cell.links.try_drive(std::future::pending::<()>()).await;
     assert!(
@@ -759,10 +758,7 @@ async fn a_body_with_nothing_left_to_happen_stalls_and_a_poll_outside_the_driver
     );
 
     // A timer cannot fail: outside the driver it completes at once, and the fault is kept.
-    cell.links
-        .clock()
-        .wait_until(Duration::from_secs(300))
-        .await;
+    cell.links.wait_until(Duration::from_secs(300)).await;
     let fault = cell
         .cassette
         .try_finish()
@@ -800,7 +796,7 @@ async fn a_dial_the_tape_opens_after_the_connect_timeout_times_out() {
         let dialled = cell.links.drive(async move {
             let dialled = dial_within(&links, within).await.map(drop);
             let dialled = dialled.map_err(|error| error.to_string());
-            (dialled, links.clock().now())
+            (dialled, links.now())
         });
         // An entry goes before a timer at the same instant.
         let (dialled, now) = dialled.await;
@@ -823,7 +819,7 @@ async fn a_dial_with_the_longest_timeout_opens_after_the_clock_moved() {
     let cell = Cell::tape(WHOLE).await;
     let links = cell.links.clone();
     let opened = cell.links.drive(async move {
-        links.clock().wait_until(Duration::from_micros(1)).await;
+        links.wait_until(Duration::from_micros(1)).await;
         dial_within(&links, Some(Duration::MAX)).await.is_ok()
     });
     let opened = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(opened)).await;
@@ -948,7 +944,7 @@ async fn a_dial_matches_only_a_link_and_an_http_request_never_does() {
     // A dial that matches nothing is reported without its request line.
     let request = Request::get(format!("ws://replay.invalid/v1/{OPAQUE}?{OPAQUE}=1"));
     let request = request.body(NoBody).expect("request");
-    let sockets = cell.links.sockets();
+    let sockets = cell.links.clone();
     let missed = sockets.connect(request, ConnectOptions::new()).await;
     let missed = missed.err().map(|error| error.to_string());
     let kept = cell.cassette.try_finish().await;
@@ -1244,7 +1240,7 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         let links = cell.links.clone();
         let replayed = cell.links.drive(async move {
             let refused = dial_within(&links, within).await.err().expect("no socket");
-            (refused, links.clock().now())
+            (refused, links.now())
         });
         let (refused, now) = replayed.await;
         let recorded = matches!(&refused, Error::InvalidStatusCodeWithDetails { status, body, .. }
@@ -1560,7 +1556,7 @@ async fn a_header_that_is_not_text_refuses_the_recording() {
         };
         let request = Request::get("ws://replay.invalid/v1/socket").header("cookie", cookie);
         let request = request.body(NoBody).expect("request");
-        let sockets = cell.links.sockets();
+        let sockets = cell.links.clone();
         let dialled = cell
             .links
             .drive(async move { sockets.connect(request, ConnectOptions::new()).await.err() })
@@ -1705,7 +1701,7 @@ async fn swept(place: &str, fails: bool) -> String {
         })),
         _ => text(ask(1)),
     };
-    let sockets = cell.links.sockets();
+    let sockets = cell.links.clone();
     let told = cell.links.drive(async move {
         let mut socket = match sockets.connect(request, ConnectOptions::new()).await {
             Ok(socket) => socket,
@@ -1755,7 +1751,7 @@ async fn a_failed_or_refused_recording_writes_and_says_nothing_of_the_wire_or_th
     let request = Request::get(format!("ws://replay.invalid/v1/socket?{CANARY}=1"))
         .header("authorization", format!("Bearer {CANARY}"));
     let request = request.body(NoBody).expect("request");
-    let sockets = cell.links.sockets();
+    let sockets = cell.links.clone();
     let dialled = sockets.connect(request, ConnectOptions::new()).await;
     let refused = dialled.err().map(|error| error.to_string());
     assert!(
@@ -1880,7 +1876,7 @@ async fn a_credential_learned_after_the_dial_may_not_be_its_querys_name() {
     let (cell, _) = Cell::recording(vec![Ok(told), Ok(Frame::Close(None))]).await;
     let request = Request::get(format!("ws://replay.invalid/v1/socket?{OPAQUE}=1"));
     let request = request.body(NoBody).expect("request");
-    let sockets = cell.links.sockets();
+    let sockets = cell.links.clone();
     let talked = cell.links.drive(async move {
         let dialled = sockets.connect(request, ConnectOptions::new()).await;
         let mut socket = dialled.expect("the dial is accepted");
@@ -1972,7 +1968,7 @@ async fn placed(place: &'static str, fails: bool) -> String {
             reason: or("up close", "bye"),
         })),
     ];
-    let sockets = cell.links.sockets();
+    let sockets = cell.links.clone();
     let talked = cell.links.drive(async move {
         let dialled = sockets.connect(request, ConnectOptions::new()).await;
         let mut socket = dialled.expect("the dial is accepted");
@@ -2032,7 +2028,7 @@ async fn a_refusal_made_when_the_session_finishes_is_searched_too() {
     let request = Request::get("ws://replay.invalid/v1/socket");
     let request = request.header("authorization", "Bearer undeclared");
     let request = request.body(NoBody).expect("request");
-    let sockets = cell.links.sockets();
+    let sockets = cell.links.clone();
     let dialled = cell
         .links
         .drive(async move { sockets.connect(request, ConnectOptions::new()).await });

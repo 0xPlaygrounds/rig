@@ -198,8 +198,8 @@ link: the dial is the interaction, and its reply holds the tape of every
 message both ways (`crates/rig-cassette/README.md`, "Links"). Its wrapper
 takes the provider's `LinkRules`, hands the body the cassette's links, and
 runs the body inside `links.drive(..)`, as `with_openai_links_cassette` does.
-The body opens its sessions on `links.sockets()`, gives them `links.clock()`,
-keeps every session and wait in its one future, and makes no HTTP call.
+The body opens its sessions on the links, which are their websocket backend
+and their clock, keeps every session and wait in its one future, and makes no HTTP call.
 Record one like any fixture:
 
 ```bash

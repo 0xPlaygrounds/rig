@@ -21,7 +21,7 @@ use rig::link::{Ordered, Protocol};
 use rig::live::{LiveEvent, LiveLane, LiveRequest, LiveSetup, ReplyStatus, Voice};
 use rig::session::{Clock, Session};
 use rig::ws_client::{ConnectOptions, Frame, WebSocket, WebSocketClientExt};
-use rig_cassette::http::link::{Like, LinkRules, LinkSockets, Links};
+use rig_cassette::http::link::{Like, LinkRules, Links};
 use rig_cassette::http::{CassetteError, ProviderCassette};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -181,7 +181,7 @@ where
             Mode = Ordered,
         >,
 {
-    let clock = links.clock();
+    let clock = links.clone();
     let factor = i32::try_from(M::INPUT.rate / 8_000).expect("a small factor");
     let frame = (M::INPUT.rate as usize / 10) * 2;
     let frames = |name: &str| -> VecDeque<Vec<u8>> {
@@ -368,7 +368,7 @@ pub enum Fault {
 /// A session's sockets, made wrong by a [`Fault`]. It counts what the session read.
 #[derive(Clone)]
 pub struct Wrong {
-    backend: LinkSockets,
+    backend: Links,
     fault: Fault,
     reads: Arc<AtomicUsize>,
     /// Which of the session's dials is made wrong, from 0, and how many it
@@ -458,7 +458,7 @@ pub async fn wrong_on<S: Future>(
     fault: Fault,
     session: impl FnOnce(Wrong) -> S,
 ) -> (usize, Option<CassetteError>) {
-    let (backend, reads) = (links.sockets(), Arc::default());
+    let (backend, reads) = (links.clone(), Arc::default());
     let wrong = Wrong {
         backend,
         fault,
@@ -606,7 +606,7 @@ where
     use rig::rig_webrtc::{Audio, Codec, Microphone, Speaker};
     use std::task::Poll;
     const SAMPLES: usize = 160;
-    let clock = links.clock();
+    let clock = links.clone();
     let frames = |name: &str| -> VecDeque<Vec<u8>> {
         let frames = clip(name);
         let frames = frames.chunks(SAMPLES).map(|frame| Law::Mu.encode(frame));

@@ -260,7 +260,7 @@ once, and the cell runs inside the driver:
 
 ```rust,ignore
 let links = cassette.links(RULES, live_backend);
-let (sockets, clock) = (links.sockets(), links.clock());
+let (sockets, clock) = (links.clone(), links.clone());
 links.drive(async move { /* sessions on `sockets`, timed by `clock` */ }).await;
 cassette.finish().await;
 ```
@@ -409,7 +409,7 @@ only an equal float. So `1.0` is not `1`, `1e2` is not `100` and `-0` is not
 `0`, while `-0`, `0.0` and `-0.0` are equal, as are two decimals that decode to
 one float.
 
-No rule reads a recorded time. Replay time is virtual: `Links::clock()` is a
+No rule reads a recorded time. Replay time is virtual: `Links` is a
 `rig_core::session::Clock` that only `Links::drive` moves. The driver polls
 the body, and when it is pending and nothing woke it, makes the earliest
 thing happen: a tape's next deliverable entry, or the clock's earliest timer,

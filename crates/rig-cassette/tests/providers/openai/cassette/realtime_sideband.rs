@@ -68,7 +68,7 @@ async fn a_call_set_up_and_answered_from_an_attached_socket() {
         REALTIME_CALL_RULES,
         EXCHANGE,
         |config, links| async move {
-            let told = session(config, links.clone(), links.sockets()).await;
+            let told = session(config, links.clone(), links.clone()).await;
             // One tool call is counted: the one the attached session answered.
             assert_two_turns_a_cut_and_a_tool(&told);
             assert!(

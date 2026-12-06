@@ -469,7 +469,7 @@ pub(super) const GEMINI_LIVE_SOCKET_RULES: rig_cassette::http::link::LinkRules =
 
 /// A cell that holds a Gemini Live session on the cassette's links. The
 /// body gets the configuration and the links: it opens its session on
-/// `links.sockets()`, times it by `links.clock()`, and makes no HTTP call.
+/// the links, which are its backend and its clock, and makes no HTTP call.
 pub(super) async fn with_gemini_voice_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
     F: FnOnce(GeminiConfig, rig_cassette::http::link::Links) -> Fut,
