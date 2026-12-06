@@ -548,3 +548,29 @@ fn silence_after_a_cut_of_a_reply_that_never_sounded_is_not_counted_as_held_back
     assert!(bench.told().ends_with(&[ended]));
     assert_eq!(bench.session.machine().held(), 0);
 }
+
+#[test]
+fn a_second_start_a_format_of_no_rate_and_a_frame_of_no_bytes_change_nothing() {
+    let started = json!({"type": "session.started", "session": {"id": "live_1"}});
+    // The session is ready once, however often the provider says it started.
+    let mut bench = ready();
+    bench.read([started.clone()]);
+    assert_eq!(bench.told(), []);
+    // A frame of no bytes is no silence: it does not end a reply that was cut.
+    bench.read(stream(1, true));
+    bench.ask(LiveRequest::Cut {
+        reply: 1,
+        played: Duration::ZERO,
+    });
+    bench.read([json!({"type": "session.output_audio.delta", "delta": ""})]);
+    let told = bench.told();
+    let ends = |event: &LiveEvent| matches!(event, LiveEvent::ReplyEnded { .. });
+    assert!(!told.iter().any(ends), "{told:?}");
+    // A track decoded to a format of no rate still has replies longer than a frame.
+    let (machine, _) = GptLive::for_call(setup(true), AudioFormat::pcm16(0));
+    let mut bench = Bench::open(machine);
+    bench.read([started]);
+    track(3, 900).into_iter().for_each(|frame| bench.ask(frame));
+    let told = bench.told();
+    assert_eq!((audio(&told).len(), told.iter().any(ends)), (3, false));
+}

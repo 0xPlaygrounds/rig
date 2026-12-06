@@ -206,8 +206,7 @@ impl<W: LiveWire> Machine for GptLive<W> {
         };
         let event = parse(&frame)?;
         match text(&event, "/type") {
-            "session.started" => {
-                self.ready = true;
+            "session.started" if !std::mem::replace(&mut self.ready, true) => {
                 let session =
                     Some(text(&event, "/session/id").to_owned()).filter(|id| !id.is_empty());
                 let model = text(&event, "/session/model").to_owned();
@@ -291,6 +290,10 @@ impl<W: LiveWire> GptLive<W> {
         data: bytes::Bytes,
         out: &mut Tx<W, LiveEvent>,
     ) -> Result<(), ProviderError> {
+        // A frame of no bytes is neither sound nor silence.
+        if data.is_empty() {
+            return Ok(());
+        }
         // In its events the provider's silence is zeros.
         let hush = if W::AUDIO == AudioRoute::Track {
             HUSH
@@ -303,8 +306,8 @@ impl<W: LiveWire> GptLive<W> {
             _ => true,
         };
         let silent = data.chunks(2).all(quiet);
-        // One second of silence ends a reply.
-        let second = u64::from(self.replies.format.rate).saturating_mul(2);
+        // One second of silence ends a reply. A format of no rate is taken as one of one sample.
+        let second = u64::from(self.replies.format.rate.max(1)).saturating_mul(2);
         let reply = match (self.replies.open(), silent) {
             (None, true) => return Ok(()),
             (Some(reply), true) => reply,
