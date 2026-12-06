@@ -64,17 +64,43 @@ fn message(kind: &str) -> String {
 
 /// A tape entry: `open`, `close`, `close:<code>:<reason>`, or a text message.
 fn entry((dir, us, what): &(Dir, u64, &str)) -> Entry {
-    let mut entry = Entry::at(*dir, *us);
-    match what.splitn(3, ':').collect::<Vec<_>>().as_slice() {
-        ["open"] => entry.open = Some(Open {}),
-        ["close"] => entry.close = Some(Closed::default()),
+    let what = match what.splitn(3, ':').collect::<Vec<_>>().as_slice() {
+        ["open"] => What::Open { open: Open {} },
+        ["close"] => What::Close {
+            close: Closed::Bare {},
+        },
         ["close", code, reason] => {
-            let (code, reason) = (code.parse().ok(), Some((*reason).to_owned()));
-            entry.close = Some(Closed { code, reason });
+            let (code, reason) = (code.parse().expect("a code"), (*reason).to_owned());
+            let close = Closed::Status { code, reason };
+            What::Close { close }
         }
-        _ => entry.text = Some((*what).to_owned()),
+        _ => What::Text {
+            text: (*what).to_owned(),
+            media: Vec::new(),
+            binary: false,
+        },
+    };
+    let (dir, us) = (*dir, *us);
+    Entry { dir, us, what }
+}
+
+/// The tape of an accepted link.
+fn entries(link: &Link) -> &[Entry] {
+    match &link.dial {
+        Dial::Accepted { tape } => tape,
+        Dial::Rejected { .. } => &[],
     }
-    entry
+}
+
+/// The text an entry holds: a message, or a close's reason.
+fn said(entry: &Entry) -> Option<String> {
+    match &entry.what {
+        What::Text { text, .. }
+        | What::Close {
+            close: Closed::Status { reason: text, .. },
+        } => Some(text.clone()),
+        _ => None,
+    }
 }
 
 fn dialled(link: Option<Link>, status: u16, body: Option<&str>) -> CassetteInteraction {
@@ -163,8 +189,7 @@ impl Cell {
         let tape = entries.iter().map(entry).collect();
         let link = Link {
             v: FORMAT,
-            tape,
-            rejected_us: None,
+            dial: Dial::Accepted { tape },
         };
         Self::replaying(&[dialled(Some(link), 101, None)]).await
     }
@@ -871,8 +896,7 @@ async fn a_dial_matches_only_a_link_and_an_http_request_never_does() {
     let rejected = dialled(
         Some(Link {
             v: FORMAT,
-            tape: Vec::new(),
-            rejected_us: Some(0),
+            dial: Dial::Rejected { rejected_us: 0 },
         }),
         401,
         Some("no"),
@@ -974,25 +998,14 @@ async fn get_plain(cell: &Cell) -> u16 {
 async fn a_reader_refuses_a_link_it_cannot_play() {
     let link = |entries: &[(Dir, u64, &str)]| Link {
         v: FORMAT,
-        tape: entries.iter().map(entry).collect(),
-        rejected_us: None,
+        dial: Dial::Accepted {
+            tape: entries.iter().map(entry).collect(),
+        },
     };
     // Each breaks one rule only: the tape's closes stay as they were.
-    let (mut two_keys, mut no_key) = (link(WHOLE), link(WHOLE));
-    two_keys.tape[2].open = Some(Open {});
-    no_key.tape[2].text = None;
-    let mut half_status = link(WHOLE);
-    half_status.tape[5].close = Some(Closed {
-        code: Some(1000),
-        reason: None,
-    });
     let refused = [
         Link {
             v: 2,
-            ..link(WHOLE)
-        },
-        Link {
-            rejected_us: Some(0),
             ..link(WHOLE)
         },
         link(&[]),
@@ -1009,9 +1022,6 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
             (Up, 2_700, r#"{"type":"note"}"#),
             WHOLE[5],
         ]),
-        two_keys,
-        no_key,
-        half_status,
     ];
     assert!(link(WHOLE).check().is_ok());
     for link in refused {
@@ -1048,6 +1058,13 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         ("code: 1000", "code: null"),
         ("reason: bye", "reason: null"),
         ("    v: 1", "    v: 1\n    rejected_us: null"),
+        // An entry holds one payload, a close both halves of a status or neither, a
+        // mark only a text, and a link its tape or its refusal.
+        ("open: {}", "open: {}\n      text: x"),
+        ("\n      open: {}", ""),
+        ("\n        reason: bye", ""),
+        ("reason: bye", "reason: bye\n      binary: true"),
+        ("    v: 1", "    v: 1\n    rejected_us: 0"),
     ];
     for (known, with_unknown) in unknown {
         let changed = yaml.replacen(known, with_unknown, 1);
@@ -1147,8 +1164,7 @@ async fn a_whole_recording_becomes_a_tape_that_replays_itself() {
         .first()
         .and_then(|dial| dial.then.link.clone())
         .expect("a link");
-    let kinds: Vec<_> = link
-        .tape
+    let kinds: Vec<_> = entries(&link)
         .iter()
         .map(|entry| (entry.dir, entry.kind()))
         .collect();
@@ -1166,17 +1182,20 @@ async fn a_whole_recording_becomes_a_tape_that_replays_itself() {
         kinds, expected,
         "no ping, and one tape in the order the session saw"
     );
-    assert!(link.tape.windows(2).all(|pair| pair[0].us <= pair[1].us));
     assert!(
-        link.tape[0].us >= 5_000,
+        entries(&link)
+            .windows(2)
+            .all(|pair| pair[0].us <= pair[1].us)
+    );
+    assert!(
+        entries(&link)[0].us >= 5_000,
         "counted from the driver's start, not from the dial"
     );
     // An `up` close keeps its reason under these rules, and a `down` close does not.
-    let reasons: Vec<_> = link
-        .tape
+    let closes = entries(&link)
         .iter()
-        .filter_map(|entry| entry.close.clone()?.reason)
-        .collect();
+        .filter(|entry| entry.kind() == "close");
+    let reasons: Vec<_> = closes.filter_map(said).collect();
     assert!(
         matches!(reasons.as_slice(), [kept, dropped] if kept.starts_with("done ") && dropped.is_empty()),
         "{reasons:?}"
@@ -1275,8 +1294,8 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
     held.sort_unstable();
     assert_eq!(held, kept, "{yaml}");
     assert!(
-        matches!(&then.link, Some(Link { v: FORMAT, tape, rejected_us: Some(us) })
-            if tape.is_empty() && *us >= 5_000),
+        matches!(&then.link, Some(Link { v: FORMAT, dial: Dial::Rejected { rejected_us } })
+            if *rejected_us >= 5_000),
         "{:?}",
         then.link
     );
@@ -1533,10 +1552,8 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
     let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
     let recorded = try_parse_cassette_interactions(dir.path(), &yaml).expect("it parses");
     let link = recorded.into_iter().find_map(|dial| dial.then.link);
-    let held = link.iter().flat_map(|link| &link.tape);
-    let held: Vec<_> = held
-        .filter_map(|entry| entry.text.clone().or_else(|| entry.close.clone()?.reason))
-        .collect();
+    let held = link.iter().flat_map(entries);
+    let held: Vec<_> = held.filter_map(said).collect();
     assert_eq!(held.first().cloned().map(text), Some(kept));
     assert_eq!(held.last().map(String::as_str), Some(""), "{held:?}");
 }
@@ -1866,8 +1883,9 @@ fn a_fixture_whose_send_names_a_credential_is_not_in_scrubbed_form() {
     let tape = [(Down, 0, "open"), (Up, 1, note), (Down, 2, "close")];
     let link = Link {
         v: FORMAT,
-        tape: tape.iter().map(entry).collect(),
-        rejected_us: None,
+        dial: Dial::Accepted {
+            tape: tape.iter().map(entry).collect(),
+        },
     };
     let yaml = serialize_cassette_interactions(&[dialled(Some(link), 101, None)]);
     let failures = cassette_safety_failures(std::path::Path::new("x.yaml"), &yaml);
@@ -2228,8 +2246,9 @@ async fn a_document_the_decode_cannot_hold_is_refused_and_a_fragment_is_text() {
         for (tape, held) in [(&tape, "check"), (&closing, "check close")] {
             let checked = Link {
                 v: FORMAT,
-                tape: tape.iter().map(entry).collect(),
-                rejected_us: None,
+                dial: Dial::Accepted {
+                    tape: tape.iter().map(entry).collect(),
+                },
             }
             .check();
             if checked.is_ok() != kept {
@@ -2285,8 +2304,9 @@ fn the_player_reads_a_burst_in_linear_work() {
 fn a_handshake_header_name_is_refused_only_beside_a_link() {
     let link = Link {
         v: FORMAT,
-        tape: WHOLE.iter().map(entry).collect(),
-        rejected_us: None,
+        dial: Dial::Accepted {
+            tape: WHOLE.iter().map(entry).collect(),
+        },
     };
     let said = Some("the reply names Sec-WebSocket-Accept");
     // Once for the fixture, however many links it holds.

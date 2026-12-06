@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::{Dir, Entry, LinkRules, Message, held};
+use super::{Dir, Entry, LinkRules, Message, What};
 use crate::http::{CassetteError, LinkEntry};
 use crate::scrub::{Scrubber, canonical_json};
 
@@ -58,16 +58,14 @@ impl Player {
         rules: LinkRules,
         scrubber: Scrubber,
     ) -> Self {
-        let json = tape
-            .iter()
-            .map(|entry| canonical_json(entry.text.as_deref()?));
+        let json = tape.iter().map(|entry| canonical_json(entry.text()?));
         let json: Vec<Option<Value>> = json.collect();
         let mut next = tape.len();
         let mut cause = Vec::from_iter(tape.iter().zip(&json).enumerate().rev().map(
             |(at, (entry, json))| {
                 let json = json.as_ref();
                 let marked = json.is_some_and(|json| rules.causes.iter().any(|like| like.is(json)));
-                if entry.dir == Dir::Up && (marked || entry.close.is_some()) {
+                if entry.dir == Dir::Up && (marked || entry.kind() == "close") {
                     next = at;
                 }
                 next
@@ -156,28 +154,31 @@ impl Player {
                 gap_us,
             });
         }
-        let differs = match sent {
-            Sent::Other(_) => None,
-            Sent::Close(close) => {
+        let differs = match (sent, &recorded.what) {
+            (Sent::Close(close), What::Close { close: recorded }) => {
                 // Held as the recorder held it, by the same rule, then compared.
                 let status = close
                     .as_ref()
                     .map(|(code, reason)| (*code, reason.as_str()));
                 let held = (self.rules.classify)(Dir::Up, &Message::Close(status))
                     .and_then(|layout| super::held_close(layout, &mut self.scrubber, status).ok());
-                (held.as_ref() != recorded.close.as_ref()).then(String::new)
+                (held.as_ref() != Some(recorded)).then(String::new)
             }
             // Described and held as the recording was when written, then
             // compared. Text the gate refuses is held by no tape, and differs
             // from any entry.
-            Sent::Text(text) => match self
-                .described(&text)
-                .and_then(|(json, media)| Ok((held(&mut self.scrubber, &text, json)?, media)))
-            {
+            (
+                Sent::Text(text),
+                What::Text {
+                    text: recorded,
+                    media: held,
+                    ..
+                },
+            ) => match self.described(&text).and_then(|(json, media)| {
+                Ok((super::held(&mut self.scrubber, &text, json)?, media))
+            }) {
                 Err(_) => Some(String::new()),
                 Ok((sent, media)) => {
-                    let held = &recorded.media;
-                    let recorded = recorded.text.as_deref().unwrap_or_default();
                     // A refused document has no canonical form, and is never compared as text.
                     // Text that is no document is `None`, and equals only the same text.
                     let canonical = rig_core::json_utils::canonical;
@@ -194,11 +195,13 @@ impl Player {
                             let media = placed(held) != placed(&media);
                             text.or_else(|| media.then(|| "/media".to_owned()))
                         }
-                        (Ok(None), Ok(None)) if recorded == sent => None,
+                        (Ok(None), Ok(None)) if *recorded == sent => None,
                         _ => Some(String::new()),
                     }
                 }
             },
+            // The kinds agree, and no tape holds another.
+            _ => None,
         };
         if let Some(pointer) = differs {
             let at = self.place(at);

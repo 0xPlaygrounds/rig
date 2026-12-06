@@ -56,20 +56,21 @@ pub const MAX_LINK_FIXTURE: usize = 262_144;
 
 /// A link as the reply to the request that opened it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Link {
     pub(crate) v: u32,
-    /// An accepted dial's messages, from the connection's opening.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) tape: Vec<Entry>,
-    /// The dial was refused: the reply beside this is the refusal, which
-    /// came at this many microseconds since [`Links::drive`] began.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) rejected_us: Option<u64>,
+    #[serde(flatten)]
+    pub(crate) dial: Dial,
+}
+
+/// How a link's dial went. A key its case does not name is refused, and a null.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Dial {
+    /// Refused: the reply beside the link is the refusal, which came at this
+    /// many microseconds since [`Links::drive`] began.
+    Rejected { rejected_us: u64 },
+    /// Accepted: the connection's messages, from its opening.
+    Accepted { tape: Vec<Entry> },
 }
 
 /// Which way a tape entry went.
@@ -92,93 +93,66 @@ impl Dir {
 }
 
 /// One event of a connection: its direction, its time in whole microseconds
-/// since [`Links::drive`] began, and exactly one of `open`, `text`, `close`,
-/// `end`. A `text` may also hold `media` and `binary`.
+/// since [`Links::drive`] began, and what it was.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
     pub(crate) dir: Dir,
     pub(crate) us: u64,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) open: Option<Open>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) text: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(crate) close: Option<Closed>,
+    #[serde(flatten)]
+    pub(crate) what: What,
+}
+
+/// What an entry holds: exactly one of `open`, `text`, `close` and `end`. A
+/// key its case does not name is refused, and a null.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum What {
+    /// The connection opened.
+    Open { open: Open },
+    /// A text message.
+    Text {
+        text: String,
+        /// What each media field of `text` held, in place of its payload.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<Media>,
+        /// The transport carried `text` as a binary message.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary: bool,
+    },
+    /// A close frame.
+    Close { close: Closed },
     /// The stream ended with no close frame, after this side's close.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) end: Option<Open>,
-    /// What each media field of `text` held, in place of its payload.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) media: Vec<Media>,
-    /// The transport carried `text` as a binary message.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) binary: bool,
+    End { end: Open },
 }
 
-/// The value of a key that is there: a null is refused, not read as no key.
-fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
-    from: D,
-) -> std::result::Result<Option<T>, D::Error> {
-    match Option::deserialize(from)? {
-        None => Err(serde::de::Error::custom("a key of a tape holds no null")),
-        present => Ok(present),
-    }
-}
-
-/// The connection opened.
+/// The `{}` of an `open` and of an `end`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Open {}
 
-/// A close: `{}` with no status, or its code and reason.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct Closed {
-    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    pub(crate) code: Option<u16>,
-    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    pub(crate) reason: Option<String>,
+/// A close: its code and reason, or `{}` with no status.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Closed {
+    Status { code: u16, reason: String },
+    Bare {},
 }
 
 impl Entry {
-    /// An entry with no payload yet.
-    pub(crate) fn at(dir: Dir, us: u64) -> Self {
-        let (open, text, close, end) = (None, None, None, None);
-        let (media, binary) = (Vec::new(), false);
-        Self {
-            dir,
-            us,
-            open,
-            text,
-            close,
-            end,
-            media,
-            binary,
+    fn kind(&self) -> &'static str {
+        match self.what {
+            What::Open { .. } => "open",
+            What::Text { .. } => "text",
+            What::Close { .. } => "close",
+            What::End { .. } => "end",
         }
     }
 
-    fn kind(&self) -> &'static str {
-        let text_only = self.text.is_some() || (self.media.is_empty() && !self.binary);
-        match (&self.open, &self.text, &self.close, &self.end) {
-            _ if !text_only => "invalid",
-            (Some(_), None, None, None) => "open",
-            (None, Some(_), None, None) => "text",
-            (None, None, Some(_), None) => "close",
-            (None, None, None, Some(_)) => "end",
-            _ => "invalid",
+    /// The text of a message.
+    pub(crate) fn text(&self) -> Option<&str> {
+        match &self.what {
+            What::Text { text, .. } => Some(text),
+            What::Open { .. } | What::Close { .. } | What::End { .. } => None,
         }
     }
 
@@ -186,21 +160,19 @@ impl Entry {
     /// the decode refuses, as recording does, a media descriptor that does
     /// not fit it, or a payload nobody declared.
     fn check_text(&self) -> std::result::Result<(), String> {
-        let Some(text) = &self.text else {
+        let What::Text { text, media, .. } = &self.what else {
             return Ok(());
         };
         let message = document(text).map_err(|why| format!("a document with a {why}"))?;
         let Some(message) = message else {
-            let plain = self.media.is_empty() && !media::payload(text);
+            let plain = media.is_empty() && !media::payload(text);
             return plain
                 .then_some(())
                 .ok_or_else(|| "text that is not JSON holds media or a payload".to_owned());
         };
-        self.media
-            .iter()
-            .try_for_each(|item| item.check(&message))?;
-        let mut places = self.media.iter().map(|item| &item.at);
-        if places.any(|at| self.media.iter().filter(|item| item.at == *at).count() > 1) {
+        media.iter().try_for_each(|item| item.check(&message))?;
+        let mut places = media.iter().map(|item| &item.at);
+        if places.any(|at| media.iter().filter(|item| item.at == *at).count() > 1) {
             return Err("two media descriptors name one field".to_owned());
         }
         match media::undeclared(&message) {
@@ -211,9 +183,9 @@ impl Entry {
 }
 
 impl Link {
-    /// Why this link cannot be replayed or committed: an unknown format, an
-    /// entry with no payload key or two, a tape that does not begin with
-    /// the connection's `open` or holds another, a time that goes back,
+    /// Why this link cannot be replayed or committed: an unknown format, a tape
+    /// that does not begin with the connection's `open` or holds another, a
+    /// time that goes back,
     /// closes other than at most one `up` and exactly one `down` (an `end`
     /// stands for the `down` one, as the last entry and only after the `up`
     /// one), an entry after its own side's close, media that does not fit
@@ -223,20 +195,13 @@ impl Link {
         if self.v != FORMAT {
             return Err(format!("link format {} is not {FORMAT}", self.v));
         }
-        if self.rejected_us.is_some() {
-            let empty = self.tape.is_empty();
-            return empty
-                .then_some(())
-                .ok_or_else(|| "a rejected link holds a tape".to_owned());
-        }
+        let tape = match &self.dial {
+            Dial::Rejected { .. } => return Ok(()),
+            Dial::Accepted { tape } => tape,
+        };
         let (mut last, mut closes) = (0, [0_usize; 2]);
-        for (index, entry) in self.tape.iter().enumerate() {
-            let opens = entry.kind() == "open";
-            if entry.kind() == "invalid" {
-                return Err(format!(
-                    "entry {index} does not hold exactly one payload key"
-                ));
-            }
+        for (index, entry) in tape.iter().enumerate() {
+            let opens = matches!(entry.what, What::Open { .. });
             if opens != (index == 0) || (opens && entry.dir != Dir::Down) {
                 return Err(format!(
                     "entry {index}: entry 0, and only it, is the `down` `open`"
@@ -249,39 +214,41 @@ impl Link {
                 let whose = ["this side's", "the peer's"][usize::from(entry.dir == Dir::Down)];
                 return Err(format!("entry {index} comes after {whose} close"));
             }
-            if let Some(close) = &entry.close {
-                if close.code.is_some() != close.reason.is_some() {
-                    return Err(format!(
-                        "entry {index}: a close holds a code and a reason, or neither"
-                    ));
+            match &entry.what {
+                What::Close { close } => {
+                    // Read as recording holds a reason.
+                    let reason = match close {
+                        Closed::Status { reason, .. } => reason.as_str(),
+                        Closed::Bare {} => "",
+                    };
+                    let json = document(reason)
+                        .map_err(|why| format!("entry {index}: a close reason with a {why}"))?;
+                    if json.map_or_else(|| media::payload(reason), |json| media::undeclared(&json))
+                    {
+                        return Err(format!("entry {index}: a close reason holds a payload"));
+                    }
+                    closes[usize::from(entry.dir == Dir::Down)] += 1;
                 }
-                // Read as recording holds a reason.
-                let reason = close.reason.as_deref().unwrap_or_default();
-                let json = document(reason)
-                    .map_err(|why| format!("entry {index}: a close reason with a {why}"))?;
-                if json.map_or_else(|| media::payload(reason), |json| media::undeclared(&json)) {
-                    return Err(format!("entry {index}: a close reason holds a payload"));
+                What::End { .. } => {
+                    let last = index + 1 == tape.len();
+                    if !(last && entry.dir == Dir::Down && closes == [1, 0]) {
+                        return Err(format!(
+                            "entry {index}: an `end` is the last entry, `down`, after this side's close"
+                        ));
+                    }
+                    closes[1] += 1;
                 }
-                closes[usize::from(entry.dir == Dir::Down)] += 1;
-            }
-            if entry.end.is_some() {
-                let last = index + 1 == self.tape.len();
-                if !(last && entry.dir == Dir::Down && closes == [1, 0]) {
-                    return Err(format!(
-                        "entry {index}: an `end` is the last entry, `down`, after this side's close"
-                    ));
+                What::Text { binary: true, .. } if entry.dir != Dir::Down => {
+                    return Err(format!("entry {index}: only a `down` text is `binary`"));
                 }
-                closes[1] += 1;
-            }
-            if entry.binary && entry.dir != Dir::Down {
-                return Err(format!("entry {index}: only a `down` text is `binary`"));
+                What::Text { .. } | What::Open { .. } => {}
             }
             entry
                 .check_text()
                 .map_err(|why| format!("entry {index}: {why}"))?;
             last = entry.us;
         }
-        match (self.tape.is_empty(), closes) {
+        match (tape.is_empty(), closes) {
             (false, [0 | 1, 1]) => Ok(()),
             _ => Err(
                 "a tape holds its `open`, at most one `up` close and exactly one `down` close or `end`"
@@ -295,14 +262,18 @@ impl Link {
     /// send by what the link's sends name alone, the scrub replay repeats on one.
     pub(crate) fn scrub(&mut self, scrubber: &mut Scrubber) {
         let mut sends = Scrubber::default();
-        for entry in &mut self.tape {
+        let Dial::Accepted { tape } = &mut self.dial else {
+            return;
+        };
+        for entry in tape {
             let up = entry.dir == Dir::Up;
             let scrubber = if up { &mut sends } else { &mut *scrubber };
-            if let Some(text) = &mut entry.text {
+            if let What::Text { text, .. }
+            | What::Close {
+                close: Closed::Status { reason: text, .. },
+            } = &mut entry.what
+            {
                 *text = scrubbed(scrubber, text, decode_json(text).ok());
-            }
-            if let Some(reason) = entry.close.as_mut().and_then(|close| close.reason.as_mut()) {
-                *reason = scrubbed(scrubber, reason, decode_json(reason).ok());
             }
         }
     }
@@ -352,15 +323,15 @@ fn held_close(
     scrubber: &mut Scrubber,
     close: Option<(u16, &str)>,
 ) -> std::result::Result<Closed, &'static str> {
-    let reason = close
-        .map(|(_, reason)| held(scrubber, reason, document(reason)?))
-        .transpose()?;
-    let reason = reason.map(|reason| match layout {
+    let Some((code, reason)) = close else {
+        return Ok(Closed::Bare {});
+    };
+    let reason = held(scrubber, reason, document(reason)?)?;
+    let reason = match layout {
         Layout::Whole => reason,
         Layout::Fields(_) => String::new(),
-    });
-    let code = close.map(|(code, _)| code);
-    Ok(Closed { code, reason })
+    };
+    Ok(Closed::Status { code, reason })
 }
 
 /// The kind of a frame, as a refusal names it.
@@ -466,7 +437,7 @@ fn capture(
     (scrubber, sends): (&Mutex<Scrubber>, Option<&Mutex<Scrubber>>),
     dir: Dir,
     frame: &Frame,
-) -> std::result::Result<Option<Entry>, &'static str> {
+) -> std::result::Result<Option<What>, &'static str> {
     let layout = |message: &Message<'_>| {
         if dir == Dir::Up && !(rules.before_send)(message) {
             return Err("before_send");
@@ -486,11 +457,8 @@ fn capture(
                 .map(|close| (close.code, close.reason.as_str()));
             let layout = layout(&Message::Close(status))?;
             let held = |by| held_close(layout, &mut lock(by), status);
-            let close = Some(sends.map_or(held(scrubber), held)?);
-            return Ok(Some(Entry {
-                close,
-                ..Entry::at(dir, 0)
-            }));
+            let close = sends.map_or(held(scrubber), held)?;
+            return Ok(Some(What::Close { close }));
         }
         Frame::Text(text) => (text.as_str(), false),
     };
@@ -502,12 +470,11 @@ fn capture(
         (Layout::Fields(_), None) => return Err("layout"),
     };
     let held = |by| held(&mut lock(by), text, json.clone());
-    let held = sends.map_or(held(scrubber), held)?;
-    Ok(Some(Entry {
-        text: Some(held),
+    let text = sends.map_or(held(scrubber), held)?;
+    Ok(Some(What::Text {
+        text,
         media,
         binary,
-        ..Entry::at(dir, 0)
     }))
 }
 
@@ -948,7 +915,8 @@ async fn replay(
         let body = String::from_utf8_lossy(body).into_owned();
         let reply = (reply.status, reply.headers.clone(), body);
         // An `end` is a tape's only where the wire's rules keep one.
-        let ends = link.tape.last().is_some_and(|last| last.end.is_some());
+        let ended = |tape: &Vec<Entry>| tape.last().is_some_and(|last| last.kind() == "end");
+        let ends = matches!(&link.dial, Dial::Accepted { tape } if ended(tape));
         if ends && (links.0.rules.classify)(Dir::Down, &Message::End).is_none() {
             let ended = "the tape ends with an `end`, which this wire's rules do not keep";
             return Err(missed(&mut state, ended.to_owned()));
@@ -959,7 +927,10 @@ async fn replay(
     let clock = links;
     // The reply comes when it came: a refusal at its time, and the socket
     // when its tape's `open` is due. Either is before a timeout at its instant.
-    let refused = link.rejected_us.map(Duration::from_micros);
+    let (refused, tape) = match link.dial {
+        Dial::Rejected { rejected_us } => (Some(Duration::from_micros(rejected_us)), Vec::new()),
+        Dial::Accepted { tape } => (None, tape),
+    };
     let refused = refused.map(|at| clock.wait_until(at));
     let dialled = async {
         if let Some(refused) = refused {
@@ -969,7 +940,7 @@ async fn replay(
         let slot = {
             let mut deck = lock(deck);
             let place = (links.0.path.clone(), index);
-            let player = Player::new(place, link.tape, links.0.rules, scrubber);
+            let player = Player::new(place, tape, links.0.rules, scrubber);
             deck.players.push((player, None));
             deck.players.len() - 1
         };
@@ -1079,12 +1050,14 @@ impl Stream for Taped {
                     return Poll::Pending;
                 }
             };
-            if entry.end.is_some() {
-                return Poll::Ready(None);
-            }
-            let frame = match (entry.text, entry.close) {
-                (Some(text), _) => match media::rebuild(&text, &entry.media) {
-                    Ok(text) if entry.binary => Frame::Binary(text.into()),
+            let frame = match entry.what {
+                What::End { .. } => return Poll::Ready(None),
+                What::Text {
+                    text,
+                    media,
+                    binary,
+                } => match media::rebuild(&text, &media) {
+                    Ok(text) if binary => Frame::Binary(text.into()),
                     Ok(text) => Frame::Text(text),
                     Err(why) => {
                         let why = format!("entry {}: {why}", player.taken.saturating_sub(1));
@@ -1092,19 +1065,14 @@ impl Stream for Taped {
                         return Poll::Ready(Some(Err(failed)));
                     }
                 },
-                (
-                    None,
-                    Some(Closed {
-                        code: Some(code),
-                        reason,
-                    }),
-                ) => {
-                    let reason = reason.unwrap_or_default();
-                    Frame::Close(Some(CloseFrame { code, reason }))
-                }
-                (None, Some(_)) => Frame::Close(None),
+                What::Close {
+                    close: Closed::Status { code, reason },
+                } => Frame::Close(Some(CloseFrame { code, reason })),
+                What::Close {
+                    close: Closed::Bare {},
+                } => Frame::Close(None),
                 // The connection's `open`: the dial reads it.
-                (None, None) => Frame::Pong(Default::default()),
+                What::Open { .. } => Frame::Pong(Default::default()),
             };
             Poll::Ready(Some(Ok(frame)))
         })
@@ -1195,11 +1163,9 @@ async fn record(
                     body,
                     headers,
                 }) if readable(headers) => {
-                    let rejected = Link {
-                        v: FORMAT,
-                        tape: Vec::new(),
-                        rejected_us: Some(since(*zero.get_or_init(Instant::now))),
-                    };
+                    let rejected_us = since(*zero.get_or_init(Instant::now));
+                    let (v, dial) = (FORMAT, Dial::Rejected { rejected_us });
+                    let rejected = Link { v, dial };
                     // Its body is captured as an HTTP reply's is: scrubbed, or withheld.
                     let (none, text) = (RequestBodyRef::Bytes(b""), header_pairs(headers));
                     let mut scrubber = lock(&recorder.scrubber);
@@ -1237,10 +1203,7 @@ async fn record(
         sends,
         held: Mutex::default(),
     });
-    let open = Entry {
-        open: Some(Open {}),
-        ..Entry::at(Dir::Down, 0)
-    };
+    let open = What::Open { open: Open {} };
     taping.hold(Dir::Down, "open", Ok(Some(open)));
     let sink = Box::pin(Recording {
         half: socket.sink,
@@ -1342,16 +1305,16 @@ impl Taping {
         &self,
         dir: Dir,
         kind: &'static str,
-        captured: std::result::Result<Option<Entry>, &'static str>,
+        captured: std::result::Result<Option<What>, &'static str>,
     ) {
         let mut held = lock(&self.held);
         let place = (self.number, Some(held.reached));
         match captured {
             Ok(None) => return,
-            Ok(Some(entry)) => {
+            Ok(Some(what)) => {
                 let us = since(self.zero);
                 self.recorder.mark(place.0, place.1, &[dir.name(), kind]);
-                held.tape.push(Entry { us, ..entry });
+                held.tape.push(Entry { dir, us, what });
             }
             Err(rule) => {
                 let refused = [dir.name(), kind, "refused by", rule];
@@ -1364,9 +1327,9 @@ impl Taping {
 
     /// The stream ended: hold `end` unless the peer's close was read or an
     /// `end` is held, in which case the tape is whole without it.
-    fn end(&self, end: std::result::Result<Option<Entry>, &'static str>) {
+    fn end(&self, end: std::result::Result<Option<What>, &'static str>) {
         let closed = |entry: &Entry| {
-            entry.dir == Dir::Down && (entry.close.is_some() || entry.end.is_some())
+            entry.dir == Dir::Down && matches!(entry.what, What::Close { .. } | What::End { .. })
         };
         if !lock(&self.held).tape.iter().any(closed) {
             self.hold(Dir::Down, "end", end);
@@ -1374,7 +1337,7 @@ impl Taping {
     }
 
     /// Capture `frame` through the rules, before it is forwarded or read on.
-    fn capture(&self, dir: Dir, frame: &Frame) -> std::result::Result<Option<Entry>, &'static str> {
+    fn capture(&self, dir: Dir, frame: &Frame) -> std::result::Result<Option<What>, &'static str> {
         let sends = (dir == Dir::Up).then_some(&self.sends);
         capture(&self.rules, (&self.recorder.scrubber, sends), dir, frame)
     }
@@ -1395,11 +1358,8 @@ impl Drop for Taping {
     fn drop(&mut self) {
         let Held { tape, refused, .. } = std::mem::take(&mut *lock(&self.held));
         let mut interaction = self.accepted.clone();
-        let link = Link {
-            v: FORMAT,
-            tape,
-            rejected_us: None,
-        };
+        let (v, dial) = (FORMAT, Dial::Accepted { tape });
+        let link = Link { v, dial };
         match link.check() {
             Ok(()) if !refused => {
                 interaction.then.link = Some(link);
@@ -1477,10 +1437,7 @@ impl Stream for Recording<Pin<Box<dyn Stream<Item = Result<Frame>> + Send>>> {
             // of its own where the rules keep one.
             None => {
                 let ended = (self.taping.rules.classify)(Dir::Down, &Message::End);
-                let end = Entry {
-                    end: Some(Open {}),
-                    ..Entry::at(Dir::Down, 0)
-                };
+                let end = What::End { end: Open {} };
                 self.taping.end(ended.map(|_| Some(end)).ok_or("classify"));
             }
         };

@@ -41,17 +41,31 @@ fn sound(audio: &[u8]) -> String {
 fn held(dir: Dir, frame: &Frame) -> std::result::Result<Option<Entry>, &'static str> {
     let sends = Mutex::default();
     let sends = (dir == Up).then_some(&sends);
-    capture(&VOICE, (&Mutex::default(), sends), dir, frame)
+    let what = capture(&VOICE, (&Mutex::default(), sends), dir, frame);
+    what.map(|what| what.map(|what| Entry { dir, us: 0, what }))
+}
+
+/// The text, the media and the mark of a text entry.
+fn message(entry: &mut Entry) -> (&mut String, &mut Vec<media::Media>, &mut bool) {
+    match &mut entry.what {
+        What::Text {
+            text,
+            media,
+            binary,
+        } => (text, media, binary),
+        _ => panic!("the entry is no text"),
+    }
 }
 
 #[test]
 fn a_media_field_is_held_as_its_descriptor_and_a_payload_nobody_declared_is_refused() {
     let (loud, quiet) = (vec![7_u8; 4_801], vec![0_u8; 960]);
     let parts = json!({"type": "sound", "parts": [{"data": STANDARD.encode(&loud)}, {"data": STANDARD.encode(&quiet)}]});
-    let entry = held(Up, &text(parts.to_string()))
+    let mut entry = held(Up, &text(parts.to_string()))
         .expect("kept")
         .expect("an entry");
-    let facts = entry.media.iter();
+    let (left, media, _) = message(&mut entry);
+    let facts = media.iter();
     let facts = facts.map(|item| (item.at.as_str(), item.bytes, item.zero));
     let facts: Vec<_> = facts.collect();
     assert_eq!(
@@ -61,8 +75,7 @@ fn a_media_field_is_held_as_its_descriptor_and_a_payload_nobody_declared_is_refu
             ("/parts/1/data", 960, true)
         ]
     );
-    let left = entry.text.as_deref();
-    let left: Option<Value> = left.and_then(|text| serde_json::from_str(text).ok());
+    let left: Option<Value> = serde_json::from_str(left).ok();
     let emptied = json!({"type": "sound", "parts": [{"data": ""}, {"data": ""}]});
     assert_eq!(
         left,
@@ -93,8 +106,7 @@ fn a_media_field_is_held_as_its_descriptor_and_a_payload_nobody_declared_is_refu
         let refused = held(Down, &text(hidden.to_string())).err();
         assert_eq!(refused, Some("payload"), "{hidden}");
     }
-    let mut plain = Entry::at(Down, 0);
-    plain.text = Some(echoed);
+    let plain = super::entry(&(Down, 0, &echoed));
     assert!(
         plain.check_text().is_err(),
         "a committed text is read the same way"
@@ -123,8 +135,9 @@ fn a_send_that_holds_media_is_held_by_the_links_own_scrubber() {
         json!({"type": "sound", "audio": STANDARD.encode([7_u8; 960]), "said": "quiet-canary-9"});
     let (both, sent) = ((&session, Some(&sends)), text(sent.to_string()));
     let entry = capture(&VOICE, both, Up, &sent);
-    let held = entry.map(|entry| entry.map(|entry| (entry.media.len(), entry.text)));
-    assert!(matches!(held, Ok(Some((1, Some(kept)))) if kept.contains("quiet-canary-9")));
+    assert!(
+        matches!(entry, Ok(Some(What::Text { text, media, .. })) if media.len() == 1 && text.contains("quiet-canary-9"))
+    );
 }
 
 #[test]
@@ -132,11 +145,11 @@ fn a_descriptor_is_rebuilt_to_its_length_and_its_silence() {
     for bytes in [0, 1, 2, 3, 4, 959, 960, 4_800, 4_801] {
         for zero in [true, false] {
             let audio = vec![if zero { 0 } else { 9 }; bytes];
-            let entry = held(Down, &text(sound(&audio)))
+            let mut entry = held(Down, &text(sound(&audio)))
                 .expect("kept")
                 .expect("an entry");
-            let text = entry.text.as_deref().expect("text");
-            let rebuilt = media::rebuild(text, &entry.media).expect("it rebuilds");
+            let (text, media, _) = message(&mut entry);
+            let rebuilt = media::rebuild(text, media).expect("it rebuilds");
             let rebuilt: Value = serde_json::from_str(&rebuilt).expect("JSON");
             let field = rebuilt
                 .get("audio")
@@ -157,8 +170,9 @@ fn a_descriptor_is_rebuilt_to_its_length_and_its_silence() {
 fn link(tape: &[Entry]) -> Link {
     Link {
         v: FORMAT,
-        tape: tape.to_vec(),
-        rejected_us: None,
+        dial: Dial::Accepted {
+            tape: tape.to_vec(),
+        },
     }
 }
 
@@ -166,8 +180,9 @@ fn link(tape: &[Entry]) -> Link {
 fn a_reader_refuses_media_that_does_not_fit_and_an_end_out_of_place() {
     let entry = |dir, what: &str| super::entry(&(dir, 0, what));
     let end = |dir| Entry {
-        end: Some(Open {}),
-        ..Entry::at(dir, 0)
+        dir,
+        us: 0,
+        what: What::End { end: Open {} },
     };
     let heard = held(Down, &text(sound(&[5; 30])))
         .expect("kept")
@@ -211,22 +226,21 @@ fn a_reader_refuses_media_that_does_not_fit_and_an_end_out_of_place() {
     refused(&after, "after the peer's close");
     // A descriptor names an empty field of its own message.
     let mut moved = heard.clone();
-    moved
-        .media
-        .iter_mut()
-        .for_each(|item| item.at = "/type".to_owned());
+    let places = message(&mut moved).1.iter_mut();
+    places.for_each(|item| item.at = "/type".to_owned());
     refused(
         &[entry(Down, "open"), moved, entry(Down, "close")],
         "media descriptor",
     );
     let mut twice = heard.clone();
-    twice.media.extend(heard.media.clone());
+    let again = message(&mut twice).1.clone();
+    message(&mut twice).1.extend(again);
     refused(
         &[entry(Down, "open"), twice, entry(Down, "close")],
         "two media descriptors",
     );
     let mut kept = heard.clone();
-    kept.text = Some(sound(&[5; 30]));
+    *message(&mut kept).0 = sound(&[5; 30]);
     refused(
         &[entry(Down, "open"), kept, entry(Down, "close")],
         "media descriptor",
@@ -241,18 +255,15 @@ fn a_reader_refuses_media_that_does_not_fit_and_an_end_out_of_place() {
         "payload",
     );
     let mut binary = entry(Up, &sound(&[]));
-    binary.binary = true;
+    *message(&mut binary).2 = true;
     refused(
         &[entry(Down, "open"), binary, entry(Down, "close")],
         "binary",
     );
-    let mut marked = entry(Down, "close");
-    marked.binary = true;
-    refused(&[entry(Down, "open"), marked], "exactly one payload key");
     // No bytes that are not silence is nothing a recorder writes.
     let mut empty = entry(Down, &sound(&[]));
     let (at, bytes, zero) = ("/audio".to_owned(), 0, false);
-    empty.media = vec![media::Media { at, bytes, zero }];
+    *message(&mut empty).1 = vec![media::Media { at, bytes, zero }];
     refused(
         &[entry(Down, "open"), empty, entry(Down, "close")],
         "media descriptor",
