@@ -256,20 +256,8 @@ async fn an_opened_socket_has_the_settings_of_a_folded_link() {
     assert_eq!((socket.get_config().write_buffer_size, no_delay), (0, true));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        use std::os::fd::AsRawFd;
-        let (mut unsent, mut size): (libc::c_int, libc::socklen_t) = (0, 4);
-        let (level, option) = (libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT);
-        // SAFETY: the descriptor is the live socket's, and `unsent` is a C int of `size` bytes.
-        let read = unsafe {
-            libc::getsockopt(
-                tcp.as_raw_fd(),
-                level,
-                option,
-                (&raw mut unsent).cast(),
-                &raw mut size,
-            )
-        };
-        assert_eq!((read, unsent), (0, 4 * 1024));
+        let unsent = socket2::SockRef::from(tcp).tcp_notsent_lowat();
+        assert_eq!(unsent.ok(), Some(4 * 1024));
     }
 }
 

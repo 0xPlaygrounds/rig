@@ -101,23 +101,7 @@ async fn handshake(
 /// only while it holds fewer unsent bytes than that.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn bound_unsent(socket: &tokio::net::TcpStream) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let (unsent, size): (libc::c_int, libc::socklen_t) = (4 * 1024, 4);
-    let (level, option) = (libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT);
-    // SAFETY: the descriptor is the live socket's, and `unsent` is a C int of `size` bytes.
-    let set = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            level,
-            option,
-            (&raw const unsent).cast(),
-            size,
-        )
-    };
-    match set {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
-    }
+    socket2::SockRef::from(socket).set_tcp_notsent_lowat(4 * 1024)
 }
 
 /// Convert a tungstenite failure to a transport error, preserving the status,
