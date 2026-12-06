@@ -553,9 +553,9 @@ fn collect_texts(value: &Value, texts: &mut Vec<String>) {
 }
 
 /// `text` as JSON with no repeated key, read twice: for a repeat, then to a
-/// value. A repeat fails where it is read, in a complete document or not.
-/// Text the parser cannot hold, such as a number out of range or nesting past
-/// its limit, is `Invalid`, also when a key repeats after that.
+/// value. `DuplicateKey` is a repeat where it is read, in a complete document
+/// or not. `Invalid` is any other failure, a document the parser cannot hold
+/// included. A link tells those apart by syntax first, in `link::document`.
 pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
     use serde::de::DeserializeSeed;
     #[cfg(test)]

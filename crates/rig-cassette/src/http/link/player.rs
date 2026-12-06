@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::{Dir, Entry, LinkRules, Message, held};
 use crate::http::{CassetteError, LinkEntry};
-use crate::scrub::{Scrubber, canonical_json, decode_json};
+use crate::scrub::{Scrubber, canonical_json};
 
 #[cfg(test)]
 thread_local!(pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
@@ -169,17 +169,16 @@ impl Player {
             }
             // Held as the recording was when written, then compared. Text the
             // gate refuses is held by no tape, and differs from any entry.
-            Sent::Text(text) => match held(&mut self.scrubber, &text, decode_json(&text).ok()) {
+            Sent::Text(text) => match super::document(&text)
+                .and_then(|json| held(&mut self.scrubber, &text, json))
+            {
                 Err(_) => Some(String::new()),
                 Ok(sent) => {
                     let recorded = recorded.text.as_deref().unwrap_or_default();
-                    // A duplicate key has no canonical form, and is never compared as text.
-                    // Text that is not JSON is `None`, and equals only the same text.
-                    let json = |text: &str| match crate::scrub::decode_json(text) {
-                        Ok(value) => Ok(Some(rig_core::json_utils::canonical(value))),
-                        Err(crate::scrub::JsonFailure::DuplicateKey) => Err(()),
-                        Err(crate::scrub::JsonFailure::Invalid) => Ok(None),
-                    };
+                    // A refused document has no canonical form, and is never compared as text.
+                    // Text that is no document is `None`, and equals only the same text.
+                    let canonical = rig_core::json_utils::canonical;
+                    let json = |text| super::document(text).map(|json| json.map(canonical));
                     match (json(recorded), json(&sent)) {
                         (Ok(Some(recorded)), Ok(Some(sent))) => {
                             difference(&recorded, &sent, String::new())

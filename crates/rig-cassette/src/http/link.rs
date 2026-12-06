@@ -381,11 +381,7 @@ fn capture(
         }
         Frame::Text(text) => text,
     };
-    let json = match decode_json(text) {
-        Ok(json) => Some(json),
-        Err(crate::scrub::JsonFailure::DuplicateKey) => return Err("duplicate key"),
-        Err(crate::scrub::JsonFailure::Invalid) => None,
-    };
+    let json = document(text)?;
     let message = json.as_ref().map_or(Message::Text(text), Message::Json);
     match (layout(&message)?, &json) {
         (Layout::Whole, _) => {}
@@ -394,6 +390,21 @@ fn capture(
     }
     let held = held(&mut lock(scrubber), text, json)?;
     Ok(Some(entry(Some(held), None)))
+}
+
+/// What a text message is to a link: `None`, plain text, unless it is one
+/// complete JSON document by a syntax check that builds no value and has no
+/// limit. A document is then decoded, and one that repeats a key or that the
+/// decode cannot hold is refused, by the name of which.
+fn document(text: &str) -> std::result::Result<Option<Value>, &'static str> {
+    let mut syntax = serde_json::Deserializer::from_str(text);
+    let whole = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut syntax);
+    match decode_json(text) {
+        _ if whole.is_err() || syntax.end().is_err() => Ok(None),
+        Ok(json) => Ok(Some(json)),
+        Err(crate::scrub::JsonFailure::DuplicateKey) => Err("duplicate key"),
+        Err(crate::scrub::JsonFailure::Invalid) => Err("json limit"),
+    }
 }
 
 /// Refuse what `kept` does not list at `at`: a field with its type, or a list or object over none.
