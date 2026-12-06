@@ -1662,6 +1662,30 @@ impl Scrubber {
         self.scrub_json_in(key, value, context);
     }
 
+    /// Whether a value this scrubber learned as a secret is anywhere in
+    /// `value`: in a key, a string or a number at any depth, as it is or
+    /// percent-decoded, or in the JSON a string holds.
+    #[cfg(any(feature = "http", test))]
+    pub(crate) fn finds(&self, value: &Value) -> bool {
+        let known = |text: &str| {
+            let mut learned = self.learned.iter();
+            learned.any(|secret| secret_occurs(text.as_bytes(), &secret.value))
+        };
+        let has = |text: &str| {
+            let mut decoded = url::form_urlencoded::parse(text.as_bytes());
+            known(text) || decoded.any(|(name, value)| known(&name) || known(&value))
+        };
+        match value {
+            Value::String(text) => {
+                has(text) || decode_json(text).is_ok_and(|json| self.finds(&json))
+            }
+            Value::Object(map) => map.iter().any(|(key, field)| has(key) || self.finds(field)),
+            Value::Array(items) => items.iter().any(|item| self.finds(item)),
+            Value::Number(number) => has(&number.to_string()),
+            Value::Bool(_) | Value::Null => false,
+        }
+    }
+
     fn scrub_json_in(&mut self, key: Option<&str>, value: &mut Value, context: JsonContext) {
         let key_lower = key.map(str::to_ascii_lowercase);
         let cassette = self.purpose == Purpose::Cassette;

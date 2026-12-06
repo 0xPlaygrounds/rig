@@ -1682,6 +1682,137 @@ async fn a_credential_learned_after_the_dial_may_not_be_its_querys_name() {
     );
 }
 
+/// One recording with [`OPAQUE`] in one place, which a later message names a password
+/// or, for `json key`, holds in a URL: every file written, and what the engine said.
+async fn placed(place: &'static str, fails: bool) -> String {
+    let or = |here: &str, plain: &str| if place == here { OPAQUE } else { plain }.to_owned();
+    let told = match place {
+        "json key" => {
+            json!({"type": "told", "at": format!("https://account:{OPAQUE}@example.invalid/"), OPAQUE: 1})
+        }
+        _ => json!({"type": "told", "password": OPAQUE, "said": or("received value", "x")}),
+    };
+    let bye = CloseFrame {
+        code: 1000,
+        reason: or("down close", ""),
+    };
+    let (cell, _) = Cell::recording(vec![
+        Ok(text(told.to_string())),
+        Ok(Frame::Close(Some(bye))),
+    ])
+    .await;
+    let recorder = cell.cassette.direct_recorder().expect("a direct recording");
+    let uri = format!(
+        "https://upstream.invalid/v1/{}?{}={}",
+        or("http path", "items"),
+        or("http query name", "page"),
+        or("http query value", "1")
+    );
+    let sent = json!({or("http body key", "k"): or("http body value", "v")}).to_string();
+    let reply = json!({or("http reply key", "k"): or("http reply value", "v")}).to_string();
+    recorder.record_http_interaction(
+        crate::http::DirectHttpRequest {
+            method: &or("http method", "POST"),
+            uri: &uri,
+            headers: [(
+                or("http header name", "x-plain"),
+                or("http header value", "1"),
+            )],
+            body: sent.as_bytes(),
+        },
+        crate::http::DirectHttpResponse {
+            status: 200,
+            headers: [(
+                or("http reply header name", "x-reply"),
+                or("http reply header value", "1"),
+            )],
+            body: reply.as_bytes(),
+        },
+    );
+    // What only the engine says: a refusal made before the secret was known, and a mark's word.
+    if place == "a refusal" {
+        recorder.refuse(format!("the request POST /v1/{OPAQUE} got no reply"));
+    }
+    if place == "a mark" {
+        recorder.mark(9, None, &[OPAQUE]);
+    }
+    let dial = format!(
+        "ws://replay.invalid/v1/{}?{}={}",
+        or("dial path", "socket"),
+        or("dial query name", "a"),
+        or("dial query value", "1")
+    );
+    let request = Request::get(dial).header(
+        or("dial header name", "x-tenant"),
+        or("dial header value", "1"),
+    );
+    let request = request.body(NoBody).expect("request");
+    let sends = [
+        text(json!({"type": "note", or("sent key", "said"): or("sent value", "x")}).to_string()),
+        text(format!("plain {}", or("plain text", "words"))),
+        Frame::Close(Some(CloseFrame {
+            code: 1000,
+            reason: or("up close", "bye"),
+        })),
+    ];
+    let sockets = cell.links.sockets();
+    let talked = cell.links.drive(async move {
+        let dialled = sockets.connect(request, ConnectOptions::new()).await;
+        let mut socket = dialled.expect("the dial is accepted");
+        for frame in sends {
+            socket.sink.send(frame).await.expect("sent");
+        }
+        socket.stream.count().await
+    });
+    assert_eq!(talked.await, 2, "{place}");
+    let Cell { dir, cassette, .. } = cell;
+    let finished = match fails {
+        true => {
+            let failed = cassette.finish_after_test_result(Ok(Err("the test failed")));
+            format!("{:?}", failed.await)
+        }
+        false => match cassette.try_finish().await {
+            Err(refused) => format!("{refused} {refused:?}"),
+            Ok(()) => "accepted".to_owned(),
+        },
+    };
+    format!("{finished}\n{}", written(dir.path()))
+}
+
+/// The last check knows no position: what the scrubber learned as a secret
+/// is in no file the session writes and nothing it says, wherever it was put.
+#[tokio::test]
+async fn a_secret_the_session_learned_is_in_nothing_it_writes_wherever_it_was_put() {
+    let places = "json key|http query name|http method|http path|http query value|http header name\
+        |http header value|http body key|http body value|http reply header name\
+        |http reply header value|http reply key|http reply value|dial path|dial query name\
+        |dial query value|dial header name|dial header value|sent key|sent value|plain text\
+        |up close|received value|down close|a refusal|a mark";
+    let mut found = Vec::new();
+    for place in places.split('|') {
+        for fails in [true, false] {
+            let all = placed(place, fails).await;
+            let refused = all.contains("a secret the session learned is in what it would write");
+            let named = ["json key", "http query name"].contains(&place) && !fails;
+            if all.contains(OPAQUE) || (named && !refused) {
+                found.push(format!("{place}, a failed test {fails}:\n{all}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n\n"));
+}
+
+/// The last check reads a secret where it is escaped in JSON a string holds, or percent-encoded.
+#[test]
+fn the_last_check_finds_a_secret_escaped_or_percent_encoded() {
+    let mut scrubber = Scrubber::default();
+    scrubber.learn_header("authorization", r"Bearer back\slash/secret-7731");
+    let key = json!({"text": json!({r"back\slash/secret-7731": 1}).to_string()});
+    let path = json!(["/v1/back%5Cslash%2Fsecret-7731/items"]);
+    assert!(scrubber.finds(&key) && scrubber.finds(&path));
+    assert!(!scrubber.finds(&json!({"text": "back slash", "n": 7731})));
+}
+
 /// The rules and the gate are given the one value a message was decoded to.
 #[test]
 fn a_captured_message_is_decoded_once() {

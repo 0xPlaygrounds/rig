@@ -282,6 +282,12 @@ that ended with no close from the peer, and one still open five seconds
 after the test ended. While recording, the session gets a transport error
 by its kind and without its text.
 
+When a session that dialled a link finishes, every value its scrubber learned
+as a secret is searched for in the fixture it would write: in every key, name,
+string and number, as written, percent-decoded, and inside the JSON a string
+holds. One that survives refuses the recording, and only the marks are kept.
+The marks and each refusal's text pass the same search.
+
 Text of a message or of a close reason is held only after the scrubber read
 the whole of it, so a credential one field names is removed from every
 field. A failed test or a refused recording that dialled a link keeps no

@@ -592,10 +592,23 @@ impl DirectRecorder {
     /// scrubber too late, or never, is in none of them.
     fn attempt(&self) -> Option<String> {
         let exchanges = self.recorded_yaml();
-        match self.linked() {
-            true => Some(crate::lock(&self.marks).join("\n")),
-            false => exchanges.map(|yaml| scrub_cassette_contents(&yaml)),
+        if !self.linked() {
+            return exchanges.map(|yaml| scrub_cassette_contents(&yaml));
         }
+        let marks = crate::lock(&self.marks).join("\n");
+        (!self.learned_in(&marks)).then_some(marks)
+    }
+
+    /// The last check of a session that dialled a link, on each text it
+    /// would write or say: whether a value its scrubber learned as a secret
+    /// is anywhere in it. A fixture is searched as written, and in every key,
+    /// string and number it parses to, its base64 bodies decoded.
+    fn learned_in(&self, written: &str) -> bool {
+        let mut all = json!([written]);
+        if let Ok(fixture) = try_parse_cassette_interactions(Path::new(""), written) {
+            all = json!([written, fixture, decoded_base64_body_texts(written)]);
+        }
+        crate::lock(&self.scrubber).finds(&all)
     }
 
     /// Whether the session dialled a link. A dial is marked before anything
@@ -623,8 +636,15 @@ impl DirectRecorder {
         Some(serialize_cassette_interactions(&interactions))
     }
 
+    /// Why the recording is refused so far. For a session that dialled a
+    /// link, a refusal that fails [`Self::learned_in`] is withheld.
     fn refusals(&self) -> Vec<String> {
-        crate::lock(&self.refusals).clone()
+        let refusals = crate::lock(&self.refusals).clone();
+        let withheld = |why: String| match self.linked() && self.learned_in(&why) {
+            true => LEARNED.to_owned(),
+            false => why,
+        };
+        refusals.into_iter().map(withheld).collect()
     }
 }
 
@@ -1140,6 +1160,9 @@ impl ProviderCassette {
                 };
                 refusals.extend(recording_refusals(provider, &yaml, expected, linked));
                 refusals.extend(link::named(&recorder).map(str::to_owned));
+                if linked && recorder.learned_in(&scrub_cassette_contents(&yaml)) {
+                    refusals.push(LEARNED.to_owned());
+                }
                 let recorded = crate::lock(&recorder.interactions);
                 if !replays_links && recorded.iter().any(|(_, held)| held.then.link.is_some()) {
                     refusals.push(format!(
@@ -2908,6 +2931,8 @@ pub fn cassette_stored_state(provider: &str, contents: &str) -> Vec<String> {
     }
     stored
 }
+
+const LEARNED: &str = "a secret the session learned is in what it would write";
 
 /// Why a finished recording must not become a fixture: each reply that is an
 /// account failure the session did not declare, and each response it stored
