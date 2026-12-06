@@ -1211,10 +1211,7 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         ..Live::default()
     };
     // Of the live reply's headers the fixture holds the allowlisted ones, and replay returns those.
-    let kept = [
-        r#"x-request-id: "req_live""#,
-        r#"content-type: "text/plain""#,
-    ];
+    let kept = [("content-type", "text/plain"), ("x-request-id", "req_live")];
     let dir = assert_fs::TempDir::new().expect("scratch directory");
     let cell = Cell::start(dir, CassetteMode::Record, live).await;
     let cell = cell.expect("recording starts");
@@ -1248,8 +1245,10 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         if let Error::InvalidStatusCodeWithDetails { headers, .. } = &refused {
             let replayed = headers
                 .iter()
-                .map(|(name, value)| format!("{name}: {value:?}"));
-            assert_eq!(replayed.collect::<Vec<_>>(), kept);
+                .map(|(name, value)| (name.as_str(), value.to_str().expect("text")));
+            let mut replayed: Vec<_> = replayed.collect();
+            replayed.sort_unstable();
+            assert_eq!(replayed, kept);
         }
         assert_eq!(now < Duration::from_micros(5_000), timed_out, "{now:?}");
         assert!(cell.cassette.try_finish().await.is_ok());
@@ -1260,11 +1259,10 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         .map(|dial| dial.then.clone())
         .expect("a dial");
     assert_eq!((then.status, then.body.as_deref()), (401, Some("no")));
-    let held = then
-        .header
-        .iter()
-        .map(|it| format!("{}: {:?}", it.name, it.value));
-    assert_eq!(held.collect::<Vec<_>>(), kept, "{yaml}");
+    let held = then.header.iter().map(|it| (&*it.name, &*it.value));
+    let mut held: Vec<_> = held.collect();
+    held.sort_unstable();
+    assert_eq!(held, kept, "{yaml}");
     assert!(
         matches!(&then.link, Some(Link { v: FORMAT, tape, rejected_us: Some(us) })
             if tape.is_empty() && *us >= 5_000),
@@ -1764,6 +1762,32 @@ async fn a_credential_one_part_names_leaves_every_part_of_the_fixture() {
     let (sent, ..) = cell.links.drive(talk(links, sends())).await;
     assert_eq!(sent, [true; 2]);
     assert!(cell.cassette.try_finish().await.is_ok());
+}
+
+/// A value sent before a later message named it a credential refuses the recording:
+/// replay scrubs a send with what the session knew by then, and could not match it redacted.
+#[tokio::test]
+async fn a_credential_named_after_it_was_sent_refuses_the_recording() {
+    let bye = CloseFrame {
+        code: 1000,
+        reason: r#"{"password":"quiet-canary-9"}"#.to_owned(),
+    };
+    let (cell, _) = Cell::recording(vec![Ok(Frame::Close(Some(bye)))]).await;
+    let sends = vec![
+        text(r#"{"type":"note","said":"quiet-canary-9"}"#),
+        Frame::Close(None),
+    ];
+    let links = cell.links.clone();
+    let (sent, ..) = cell.links.drive(talk(links, sends)).await;
+    assert_eq!(sent, [true; 2]);
+    let Cell { dir, cassette, .. } = cell;
+    let refused = cassette.try_finish().await.expect_err("a late secret");
+    let all = format!("{refused} {refused:?}\n{}", written(dir.path()));
+    assert!(
+        all.contains("a secret the session learned") && !all.contains("quiet-canary"),
+        "{all}"
+    );
+    assert!(!dir.path().join("links.yaml").exists());
 }
 
 /// A dial's method and query names are written as they are: a credential a
