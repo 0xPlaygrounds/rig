@@ -1732,7 +1732,7 @@ impl Scrubber {
             texts.push(decode_form_component(&form.replace('+', "%2B")));
             texts.push(decode_form_component(&form));
             texts.push(unescaped(&text));
-            let runs = text.split(|c: char| !c.is_ascii_digit() && !"+-.eE".contains(c));
+            let runs = text.split(|c| !matches!(c, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'));
             let number = |run: &str| Some(run.parse::<serde_json::Number>().ok()?.to_string());
             texts.extend(runs.filter_map(number));
             read.insert(text);
