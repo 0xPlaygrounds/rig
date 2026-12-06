@@ -296,7 +296,7 @@ impl<W: LiveWire> Realtime<W> {
     /// Send the results that may go: those of calls whose reply ended. The
     /// reply is asked to go on once none of that reply's calls is left.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
-        while let Some(due) = self.replies.due(true) {
+        while let Some(due) = self.replies.due() {
             let item =
                 json!({"type": "function_call_output", "call_id": due.call, "output": due.output});
             send(

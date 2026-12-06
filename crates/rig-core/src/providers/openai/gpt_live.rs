@@ -358,17 +358,13 @@ impl<W: LiveWire> GptLive<W> {
                 Ok(None) => {}
                 Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
             },
-            LiveRequest::ToolResult { call, output } => {
-                if let Err(unknown) = self.replies.answer(&call, output) {
-                    out.emit(LiveEvent::Error(unknown))?;
-                }
-                while let Some(due) = self.replies.due(false) {
-                    send(
-                        out,
-                        json!({"type": "session.commentary.append", "delegation_id": due.call, "content": due.output}),
-                    )?;
-                }
-            }
+            LiveRequest::ToolResult { call, output } => match self.replies.take(&call) {
+                Ok(_) => send(
+                    out,
+                    json!({"type": "session.commentary.append", "delegation_id": call, "content": output}),
+                )?,
+                Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
+            },
             LiveRequest::Close if self.ready => {
                 send(out, json!({"type": "session.close"}))?;
                 self.closing.get_or_insert(now.saturating_add(CLOSE_WAIT));

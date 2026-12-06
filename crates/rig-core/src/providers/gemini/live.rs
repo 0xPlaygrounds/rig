@@ -278,24 +278,21 @@ impl GeminiLive {
                 Ok(None) => {}
                 Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
             },
-            LiveRequest::ToolResult { call, output } => {
-                if let Err(unknown) = self.replies.answer(&call, output) {
-                    out.emit(LiveEvent::Error(unknown))?;
-                }
-                while let Some(due) = self.replies.due(false) {
+            LiveRequest::ToolResult { call, output } => match self.replies.take(&call) {
+                Ok(name) => {
                     // The provider takes an object: other output is wrapped as one.
-                    let response = match serde_json::from_str::<Value>(&due.output) {
+                    let response = match serde_json::from_str::<Value>(&output) {
                         Ok(object @ Value::Object(_)) => object,
-                        _ => json!({"output": due.output}),
+                        Ok(_) | Err(_) => json!({"output": output}),
                     };
-                    let answered =
-                        json!([{"id": due.call, "name": due.name, "response": response}]);
+                    let answered = json!([{"id": call, "name": name, "response": response}]);
                     send(
                         out,
                         json!({"toolResponse": {"functionResponses": answered}}),
                     )?;
                 }
-            }
+                Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
+            },
             LiveRequest::Close => out.close(None),
         }
         Ok(ControlFlow::Continue(()))

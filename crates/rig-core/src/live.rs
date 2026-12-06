@@ -535,7 +535,6 @@ impl Reply {
 /// A tool result that may be sent.
 pub(crate) struct Due {
     pub(crate) call: String,
-    pub(crate) name: String,
     pub(crate) output: String,
     /// No other call of its reply waits.
     pub(crate) last: bool,
@@ -810,35 +809,37 @@ impl Replies {
             .for_each(|call| call.answer = Owed::Done);
     }
 
-    /// Give the call `id` its result, to be taken by [`Self::due`].
-    pub(crate) fn answer(&mut self, id: &str, output: String) -> Result<(), LiveError> {
+    /// The call `id`, which waits for its result, now as `answer`.
+    fn settle(&mut self, id: &str, answer: Owed) -> Result<&Call, LiveError> {
         let mut calls = self.kept.iter_mut().flat_map(|reply| &mut reply.calls);
         let waiting = calls.find(|call| call.id == id && matches!(call.answer, Owed::Waiting));
         let call = waiting.ok_or_else(|| LiveError::UnknownCall(id.to_owned()))?;
-        call.answer = Owed::Given(output);
-        Ok(())
+        call.answer = answer;
+        Ok(call)
     }
 
-    /// The next result to send: one that was given, and with `ended` only
-    /// one whose reply ended.
-    pub(crate) fn due(&mut self, ended: bool) -> Option<Due> {
-        let replies = self.kept.iter_mut();
-        replies
-            .filter(|reply| reply.ended() || !ended)
-            .find_map(|reply| {
-                let given = |call: &&mut Call| matches!(call.answer, Owed::Given(_));
-                let call = reply.calls.iter_mut().find(given)?;
-                let Owed::Given(output) = std::mem::replace(&mut call.answer, Owed::Done) else {
-                    return None;
-                };
-                let (call, name) = (call.id.clone(), call.name.clone());
-                Some(Due {
-                    call,
-                    name,
-                    output,
-                    last: !reply.waits(),
-                })
-            })
+    /// Give the call `id` its result, to be taken by [`Self::due`].
+    pub(crate) fn answer(&mut self, id: &str, output: String) -> Result<(), LiveError> {
+        self.settle(id, Owed::Given(output)).map(drop)
+    }
+
+    /// The call `id` is answered as this is called: the name of its tool.
+    pub(crate) fn take(&mut self, id: &str) -> Result<&str, LiveError> {
+        self.settle(id, Owed::Done).map(|call| &*call.name)
+    }
+
+    /// The next result to send: one that was given, of a reply that ended.
+    pub(crate) fn due(&mut self) -> Option<Due> {
+        let mut ended = self.kept.iter_mut().filter(|reply| reply.ended());
+        ended.find_map(|reply| {
+            let given = |call: &&mut Call| matches!(call.answer, Owed::Given(_));
+            let call = reply.calls.iter_mut().find(given)?;
+            let Owed::Given(output) = std::mem::replace(&mut call.answer, Owed::Done) else {
+                return None;
+            };
+            let (call, last) = (call.id.clone(), !reply.waits());
+            Some(Due { call, output, last })
+        })
     }
 
     /// How many chunks of audio were held back.

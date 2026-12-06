@@ -269,14 +269,11 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     assert_eq!(answer(&mut replies, "x"), unknown("x"), "answered once");
     // Its result waits for its own reply's end, not another's.
     assert_eq!(end(&mut replies, second), Some(ReplyStatus::Completed));
-    assert!(replies.due(true).is_none());
+    assert!(replies.due().is_none());
     assert_eq!(end(&mut replies, first), Some(ReplyStatus::Completed));
-    let due = replies.due(true).expect("the result");
-    assert_eq!(
-        (due.call.as_str(), due.name.as_str(), due.last),
-        ("x", "weather", true)
-    );
-    assert!(replies.due(false).is_none(), "sent once");
+    let due = replies.due().expect("the result");
+    assert_eq!((due.call.as_str(), due.last), ("x", true));
+    assert!(replies.due().is_none(), "sent once");
     assert_eq!(
         call(&mut replies, first, "late", ""),
         Some(false),
@@ -293,10 +290,6 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     assert_eq!(replies.cut(third, Duration::ZERO), Ok(Some(Vec::new())));
     assert_eq!(answer(&mut replies, "c2"), unknown("c2"));
     assert_eq!(answer(&mut replies, "c3"), unknown("c3"));
-    assert!(
-        replies.due(false).is_none(),
-        "a cut reply's result is not sent"
-    );
     assert_eq!(
         call(&mut replies, third, "c4", ""),
         Some(false),
@@ -313,9 +306,11 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     assert_eq!(replies.cut(waiting, Duration::ZERO), Ok(Some(Vec::new())));
     assert_eq!(replies.start().ok(), Some(10), "the second made room");
     assert_eq!(end(&mut replies, third), Some(ReplyStatus::Cut));
+    assert!(replies.due().is_none(), "a cut reply's result is not sent");
     assert_eq!(replies.start().ok(), Some(11), "the third did");
     assert!(replies.start().is_err(), "the rest are open or wait");
-    assert_eq!(answer(&mut replies, "w"), Ok(()), "a waiting call was kept");
+    assert_eq!(replies.take("w"), Ok(""), "a waiting call was kept");
+    assert_eq!(replies.take("w"), unknown("w").map(|()| ""), "taken once");
     // One reply makes at most 32 calls.
     let made = (0..=CALLS).map(|made| call(&mut replies, 11, &format!("n{made}"), ""));
     let made: Vec<_> = made.collect();
