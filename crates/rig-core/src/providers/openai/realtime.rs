@@ -6,7 +6,8 @@
 //!
 //! The provider detects the person's turns unless
 //! [`manual_turns`](Realtime::manual_turns) is set or the setup's extra
-//! fields turn detection off: the setup as sent decides. A cut cancels a
+//! fields turn detection off: the setup as sent decides, and then the
+//! session as the provider describes it. A cut cancels a
 //! reply the provider is still generating unless the provider reported the
 //! person over it and interrupts replies itself. Where audio is in the
 //! events it then truncates what the provider keeps of the reply to what
@@ -261,8 +262,13 @@ impl<W: LiveWire> Realtime<W> {
         send(out, json!({"type": "session.update", "session": session}))
     }
 
-    /// The session is set up, as `event` describes it.
+    /// The session is set up, as `event` describes it. A later description
+    /// is read for who ends the turns: an attached socket may change that.
     fn set_up(&mut self, event: &Value, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
+        let described = |session: &&Value| session.pointer("/audio/input/turn_detection").is_some();
+        if let Some(session) = event.get("session").filter(described) {
+            self.detects(session);
+        }
         if std::mem::replace(&mut self.ready, true) {
             return Ok(());
         }

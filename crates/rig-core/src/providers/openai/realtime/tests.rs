@@ -718,6 +718,21 @@ fn a_cut_on_a_call_clears_what_the_provider_plays_and_what_is_in_flight_is_held_
         kinds(sent.get(2..).unwrap_or_default()),
         ["output_audio_buffer.clear"; 2]
     );
+
+    // An attached socket told the provider to leave interruption to the app: now a cut cancels.
+    let kept = json!({"audio": {"input": {"turn_detection": {"type": "server_vad", "interrupt_response": false}}}});
+    bench.read([
+        json!({"type": "session.updated", "session": kept}),
+        created("e"),
+        buffer("started", "e"),
+        json!({"type": "input_audio_buffer.speech_started"}),
+    ]);
+    bench.ask(cut(5));
+    let sent = bench.sent();
+    assert_eq!(
+        kinds(sent.get(4..).unwrap_or_default()),
+        ["response.cancel", "output_audio_buffer.clear"]
+    );
 }
 
 #[test]

@@ -9,20 +9,18 @@
 //! [`LiveSocket`] is one WebSocket with audio inside the events,
 //! [`LiveChannel`] a channel of events beside media tracks, and
 //! [`LiveSideband`] a second socket attached to a session whose audio is on
-//! another connection.
-//!
-//! On a channel the app reads the track itself and hands each decoded frame
-//! to the machine as [`LiveRequest::Track`]. A track names no reply, so the
-//! machine places a frame by what the events said before it was handed
-//! over, and a frame it can place in no reply is held back and counted.
-//! The events and the track are two orderings: a frame read before the
-//! event that begins its reply is held back, and one still on its way when
-//! the next reply begins is placed in that one. Stop the lane the track is
-//! read on when a reply is cut, so that the edge drops what it holds.
+//! another connection. On a channel the app reads the track itself and
+//! hands each decoded frame to the machine as [`LiveRequest::Track`]. A
+//! track names no reply, so the machine places a frame by what the events
+//! said before it was handed over, and holds back and counts one it can
+//! place in no reply. Nothing orders the events and the track: a frame
+//! still on its way when the next reply begins is placed in that one, so
+//! stop the lane the track is read on when a reply is cut.
 //!
 //! A request made before [`LiveEvent::Ready`] is refused with
 //! [`LiveError::NotReady`], so that the setup is the first frame a machine
-//! sends. Only [`LiveRequest::Close`] is carried out then, on the link.
+//! sends. Two are not refused then: [`LiveRequest::Close`] is carried out,
+//! on the link, and a track's frame is held back.
 //!
 //! ```
 //! use rig_core::live::{AudioFormat, LiveRequest};
