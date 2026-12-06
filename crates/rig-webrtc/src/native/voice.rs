@@ -14,8 +14,8 @@ use crate::{Audio, Heard, Published, Sent, Subscribed};
 
 /// The end of a track's session: the connection's close ends it in order,
 /// and a close with a status, which a peer connection cannot carry, fails it.
-/// A session with a frame waiting to be sent is not asked: the link refuses
-/// the frame first, and the session fails with `Error::Closed`.
+/// A session that offers a frame to the ended link is not asked: the link
+/// refuses the frame first, and the session fails with `Error::Closed`.
 fn ended<P: rig_core::link::Protocol, C>(input: Input<C, P>) -> Turn {
     match input {
         Input::Closed(None) => Ok(ControlFlow::Break(())),
