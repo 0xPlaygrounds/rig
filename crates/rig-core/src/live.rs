@@ -556,7 +556,7 @@ fn too_many(what: &str) -> ProviderError {
 /// ended with no call waiting. Where there is none, or a reply makes a
 /// thirty-third call, the session fails.
 pub(crate) struct Replies {
-    format: AudioFormat,
+    pub(crate) format: AudioFormat,
     count: u64,
     kept: VecDeque<Reply>,
     held: u64,

@@ -102,7 +102,6 @@ impl OpenAIConfig {
 pub struct GptLive<W = LiveSocket> {
     setup: Option<LiveSetup>,
     ready: bool,
-    format: AudioFormat,
     replies: Replies,
     /// Bytes of silence since the reply in progress last sounded, or since
     /// it began, and whether it has sounded.
@@ -138,7 +137,6 @@ impl<W: LiveWire> GptLive<W> {
         Self {
             setup,
             ready: false,
-            format,
             replies: Replies::new(format),
             quiet: 0,
             sounded: false,
@@ -306,7 +304,7 @@ impl<W: LiveWire> GptLive<W> {
         };
         let silent = data.chunks(2).all(quiet);
         // One second of silence ends a reply.
-        let second = u64::from(self.format.rate).saturating_mul(2);
+        let second = u64::from(self.replies.format.rate).saturating_mul(2);
         let reply = match (self.replies.open(), silent) {
             (None, true) => return Ok(()),
             (Some(reply), true) => reply,
