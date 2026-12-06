@@ -41,7 +41,7 @@ use super::{
     unplayed_matching_index,
 };
 use crate::lock;
-use crate::scrub::{Scrubber, decode_json};
+use crate::scrub::{RequestBodyRef, Scrubber, decode_json, header_pairs};
 
 mod player;
 use player::{Due, Player, Sent};
@@ -821,6 +821,14 @@ async fn replay(
             return Err(Error::permanent(std::io::Error::other(diagnostic)));
         };
         interaction.consumed = true;
+        if interaction.when.withheld.is_some() || interaction.reply.withheld.is_some() {
+            // Refused as an HTTP exchange recorded without a body is.
+            let diagnostic = format!("interaction {index}, a dial, was recorded without a body");
+            state.misses.push(ReplayMiss {
+                diagnostic: diagnostic.clone(),
+            });
+            return Err(Error::permanent(std::io::Error::other(diagnostic)));
+        }
         let reply = &interaction.reply;
         let body = match &reply.body {
             ReplayBody::Whole(body) => String::from_utf8_lossy(body).into_owned(),
@@ -1001,7 +1009,7 @@ async fn record(
     let mut named = named.chain([request.method().to_string()]);
     let named = {
         let mut scrubber = lock(&recorder.scrubber);
-        scrubber.learn_request(uri.as_str(), crate::scrub::header_pairs(request.headers()));
+        scrubber.learn_request(uri.as_str(), header_pairs(request.headers()));
         named.any(|name| scrubber.scrub_text(&name) != name)
     };
     if named {
@@ -1037,7 +1045,7 @@ async fn record(
     };
     if let Some((headers, body)) = replied {
         let mut scrubber = lock(&recorder.scrubber);
-        scrubber.learn_request("", crate::scrub::header_pairs(headers));
+        scrubber.learn_request("", header_pairs(headers));
         scrubber.learn_body(body);
     }
     let socket = match dialled {
@@ -1054,7 +1062,19 @@ async fn record(
                         tape: Vec::new(),
                         rejected_us: Some(since(*zero.get_or_init(Instant::now))),
                     };
-                    recorder.keep(number, reply(*status, headers, body, Some(rejected)));
+                    // Its body is captured as an HTTP reply's is: scrubbed, or withheld.
+                    let (none, text) = (RequestBodyRef::Bytes(b""), header_pairs(headers));
+                    let mut scrubber = lock(&recorder.scrubber);
+                    let raw = Some(body.as_bytes());
+                    let prepared = scrubber.prepare_exchange_with_headers("", [], none, text, raw);
+                    let withheld = prepared.response_withheld().cloned();
+                    let body = prepared.response_body.map(|it| scrubber.scrub_prepared(it));
+                    let body = String::from_utf8_lossy(body.as_deref().unwrap_or_default());
+                    let mut kept = reply(*status, headers, &body, Some(rejected));
+                    if withheld.is_some() {
+                        (kept.then.body, kept.then.withheld) = (None, withheld);
+                    }
+                    recorder.keep(number, kept);
                 }
                 Err(Error::InvalidStatusCodeWithDetails { .. }) | Ok(_) => {
                     recorder.refuse(UNREADABLE.to_owned());
