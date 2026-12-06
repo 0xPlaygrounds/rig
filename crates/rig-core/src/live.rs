@@ -21,7 +21,9 @@
 //! A request made before [`LiveEvent::Ready`] is refused with
 //! [`LiveError::NotReady`], so that the setup is the first frame a machine
 //! sends. Two are not refused then: [`LiveRequest::Close`] is carried out,
-//! on the link, and a track's frame is held back.
+//! on the link, and on a wire whose audio is on a track a
+//! [`LiveRequest::Track`] frame is taken and placed in no reply. On any
+//! other wire that frame is refused like the rest.
 //!
 //! ```
 //! use rig_core::live::{AudioFormat, LiveRequest};
@@ -421,7 +423,8 @@ pub enum LiveError {
     /// A cut of a reply that never began or is no longer kept.
     #[error("no reply {0} is kept")]
     UnknownReply(u64),
-    /// A request made before [`LiveEvent::Ready`]. It was not carried out.
+    /// A request made before [`LiveEvent::Ready`], other than a close or a
+    /// frame of a wire's track. It was not carried out.
     #[error("the session is not ready")]
     NotReady,
     /// The request cannot be made on this wire or of this provider.

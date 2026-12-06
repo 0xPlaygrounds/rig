@@ -318,7 +318,8 @@ let mut session = Session::open(Realtime::new(setup), &Sockets::new(backend), co
 while session.turn(&clock).await?.is_continue() {
     while let Some(event) = session.event() {
         match event {
-            // A request before `Ready` is refused: the setup is the first frame.
+            // A request before `Ready` is refused, all but a close and a
+            // call's track frame: the setup is the first frame.
             LiveEvent::Ready { .. } => {
                 drop(session.command(clock.now(), LiveRequest::Text("Say hello.".into()))?);
             }
@@ -388,8 +389,9 @@ On a Realtime call a reply ends when the provider stopped playing it, and a
 tool result goes then. A cut has the provider drop what it has not played
 (`output_audio_buffer.clear`), and the cut's `played` is not sent: the
 provider knows what it played, so it truncates its own record, and where it
-did is told as `Truncated` for a reply the app cut. A reply that completed
-with its audio cleared by the provider ends as `Cut`.
+did is told as `Truncated` for a reply that was cut. A reply whose audio the
+provider cleared before it ended is cut from then: it ends as `Cut`, and its
+tool calls take no result.
 
 A server can attach a second connection to a Realtime call by the id of the
 offer's answer: `Session::open(Realtime::sideband(setup), &sockets,
