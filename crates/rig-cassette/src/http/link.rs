@@ -207,10 +207,10 @@ impl Link {
     pub(crate) fn scrub(&mut self, scrubber: &mut Scrubber) {
         for entry in &mut self.tape {
             if let Some(text) = &mut entry.text {
-                *text = scrubbed(scrubber, text, decode_json(text).ok());
+                *text = scrubbed(scrubber, text, document(text).ok().flatten());
             }
             if let Some(reason) = entry.close.as_mut().and_then(|close| close.reason.as_mut()) {
-                *reason = scrubbed(scrubber, reason, decode_json(reason).ok());
+                *reason = scrubbed(scrubber, reason, document(reason).ok().flatten());
             }
         }
     }
@@ -254,7 +254,7 @@ fn held_close(
     close: Option<(u16, &str)>,
 ) -> std::result::Result<Closed, &'static str> {
     let reason = close
-        .map(|(_, reason)| held(scrubber, reason, decode_json(reason).ok()))
+        .map(|(_, reason)| held(scrubber, reason, document(reason).ok().flatten()))
         .transpose()?;
     let reason = reason.map(|reason| match layout {
         Layout::Whole => reason,
@@ -392,12 +392,13 @@ fn capture(
     Ok(Some(entry(Some(held), None)))
 }
 
-/// What a text message is to a link: `None`, plain text, unless it is one
-/// complete JSON document by a syntax check that builds no value and has no
-/// limit. A document is then decoded, and one that repeats a key or that the
-/// decode cannot hold is refused, by the name of which. It cannot hold a key
-/// that begins as serde_json's private markers do: `Value` reads that object
-/// as what the key's string spells.
+/// What a text message or a close reason is to a link, and the module's only
+/// decode: `None`, plain text, unless it is one complete JSON document by a
+/// syntax check that builds no value and has no limit. A document is then
+/// decoded, and one that repeats a key or that the decode cannot hold is
+/// refused, by the name of which. It cannot hold a key that begins as
+/// serde_json's private markers do, anywhere: `Value` reads an object whose
+/// first key is one its features enable as what that key's string spells.
 fn document(text: &str) -> std::result::Result<Option<Value>, &'static str> {
     let mut syntax = serde_json::Deserializer::from_str(text);
     let whole = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut syntax);

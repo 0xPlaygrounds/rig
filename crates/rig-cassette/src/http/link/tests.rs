@@ -68,7 +68,7 @@ fn entry((dir, us, what): &(Dir, u64, &str)) -> Entry {
         text: None,
         close: None,
     };
-    match what.split(':').collect::<Vec<_>>().as_slice() {
+    match what.splitn(3, ':').collect::<Vec<_>>().as_slice() {
         ["open"] => entry.open = Some(Open {}),
         ["close"] => entry.close = Some(Closed::default()),
         ["close", code, reason] => {
@@ -444,6 +444,30 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
         .await;
     assert_eq!(sent, [true, true]);
     assert!(cell.cassette.try_finish().await.is_ok());
+    // A reason under serde_json's private marker key is not the JSON its string holds:
+    // it matches no taped reason that spells that JSON, and is recorded as written.
+    let reason = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#.to_owned();
+    let marked = Frame::Close(Some(CloseFrame { code: 1000, reason }));
+    let inner = [
+        (Down, 0, "open"),
+        (Up, 10, r#"close:1000:{"a":1}"#),
+        (Down, 20, "close"),
+    ];
+    let (sent, fault) = super::tests::fault(&inner, vec![(0, marked.clone())]).await;
+    assert_eq!(sent, [false]);
+    assert!(
+        matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 1),
+        "{fault}"
+    );
+    let (cell, _) = Cell::recording(peer()).await;
+    let talked = talk(cell.links.clone(), vec![marked]);
+    assert_eq!(cell.links.drive(talked).await.0, [true]);
+    assert!(cell.cassette.try_finish().await.is_ok());
+    let written = written(cell.dir.path());
+    assert!(
+        written.contains(r#"reason: '{"$serde_json::private::RawValue":"{\"a\":1}"}'"#),
+        "{written}"
+    );
     // Plain text is not the JSON string that spells it.
     let (sent, fault) = super::tests::fault(&tape, vec![(0, text(r#""plain""#))]).await;
     assert_eq!(sent, [false]);
@@ -1956,6 +1980,7 @@ async fn a_document_the_decode_cannot_hold_is_refused_and_a_fragment_is_text() {
             false,
         ),
         (r#"{ "$serde_json::private::Number" : "1"}"#, false),
+        (r#"{"\u0024serde_json::private::RawValue":"1"}"#, false),
         (r#"{"t":"$serde_json::private::RawValue"}"#, true),
         (r#"["$serde_json::private::RawValue",":"]"#, true),
         (r#"{"a":1,"a":2"#, true),
