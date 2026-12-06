@@ -23,6 +23,7 @@ use super::{
     completion::{Agent, AgentConfig},
     engine::{DriveItem, UnaryTurnSource, drive_agent},
     hook::{AgentHook, HookContext},
+    steering::{SteeringHandle, SteeringQueue},
     telemetry::acquire_agent_span,
 };
 use crate::run::{AgentRun, response::PromptResponse, spec::UnhandledInvalidToolCall};
@@ -49,7 +50,6 @@ use super::UNKNOWN_AGENT_NAME;
 ///
 /// `O` is what `.await` recovers: `()` for the raw [`PromptResponse`], or a
 /// [`TypedOutput`](super::TypedOutput) for a [`TypedRun`](super::TypedRun).
-#[derive(Clone)]
 #[must_use = "a run does nothing until awaited or driven"]
 pub struct AgentRunner<O = ()> {
     /// Run-local configuration; overrides never mutate the source agent.
@@ -67,6 +67,52 @@ pub struct AgentRunner<O = ()> {
     pub(crate) ordered: bool,
     pub(crate) error_usage: Option<Arc<Mutex<Usage>>>,
     pub(crate) output: O,
+    /// This run's steering queue, shared with the handles its host keeps.
+    pub(crate) steering: SteeringQueue,
+}
+
+/// A clone drives its own run, so it mints its own steering queue: a clone's
+/// steering cannot reach the original's run, and the original's cannot reach
+/// the clone's. `clone_for_attempt` is the sharing form, for retries of the
+/// same run.
+impl<O: Clone> Clone for AgentRunner<O> {
+    fn clone(&self) -> Self {
+        let Self {
+            config,
+            origin,
+            chat_history,
+            tool_server_handle,
+            tool_context,
+            concurrency,
+            ordered,
+            error_usage,
+            output,
+            ..
+        } = self;
+        Self {
+            config: config.clone(),
+            origin: origin.clone(),
+            chat_history: chat_history.clone(),
+            tool_server_handle: tool_server_handle.clone(),
+            tool_context: tool_context.clone(),
+            concurrency: *concurrency,
+            ordered: *ordered,
+            error_usage: error_usage.clone(),
+            output: output.clone(),
+            steering: SteeringQueue::new(),
+        }
+    }
+}
+
+impl<O: Clone> AgentRunner<O> {
+    /// A clone that shares this run's steering queue, for driving the run
+    /// again as one more attempt of it: a typed run's retries. Publicly,
+    /// a clone gets a fresh queue instead.
+    pub(crate) fn clone_for_attempt(&self) -> Self {
+        let mut attempt = self.clone();
+        attempt.steering = self.steering.shared();
+        attempt
+    }
 }
 
 /// Where a run starts. A prompt builds a fresh [`AgentRun`]; a persisted run
@@ -101,6 +147,7 @@ impl AgentRunner {
             ordered: false,
             error_usage: None,
             output: (),
+            steering: SteeringQueue::new(),
         }
     }
 
@@ -127,6 +174,42 @@ impl AgentRunner {
 }
 
 impl<O> AgentRunner<O> {
+    /// Return a cloneable handle for steering this run from another task.
+    ///
+    /// Give the run at least two calls of model budget when it may be
+    /// steered: the first is its prompt's own, and a second is what answers a
+    /// steered message. Under the default budget of one
+    /// ([`max_turns`](Self::max_turns) unset,
+    /// [`effective_max_turns`](crate::run::RunSpec::effective_max_turns)) no
+    /// steer can ever be delivered: the run accepts the message but settles
+    /// without answering it, and the engine warns once at run start when a
+    /// sender holds a handle. The sender learns the fate from the
+    /// [`DroppedAtBudget`](crate::agent::SteerOutcome::DroppedAtBudget)
+    /// receipt.
+    ///
+    /// Obtain the handle before moving the runner into `run`, `stream`,
+    /// `run_channel` or the `.await` of a typed run. Each runner, and each
+    /// public clone of one, owns an independent queue, so steering cannot
+    /// pass between concurrent runs; the attempts that retry a typed run
+    /// share theirs, so what a failed attempt did not answer reaches the
+    /// attempt that retries. An attempt that settles closes the queue, so a
+    /// retry that follows a settled attempt, one whose output failed to
+    /// parse, accepts no steering. A queued message is committed to the run's
+    /// history as a user message at the model call that answers it, after any
+    /// running tool batch has settled, and a run that would finish with a
+    /// message waiting continues within its model-call budget: a run that
+    /// settles at its limit accepts the message but never delivers it, and it
+    /// reaches neither the response's `messages` nor the run the sender
+    /// keeps. Every steered message is reported once through
+    /// [`take_receipts`](crate::agent::SteeringHandle::take_receipts), and
+    /// [`retract`](crate::agent::SteeringHandle::retract) takes a still-queued
+    /// message back by its [`SteerTicket`](crate::agent::SteerTicket). Once
+    /// the run settles, [`steer`](crate::agent::SteeringHandle::steer) returns
+    /// [`RunClosed`](crate::agent::SteeringError::RunClosed).
+    pub fn steering_handle(&self) -> SteeringHandle {
+        self.steering.handle()
+    }
+
     /// Append a hook to the stack (on top of any the agent already carries).
     /// Hooks run in registration order; how their results compose is
     /// event-dependent (model selections and `ToolCall`/`ToolResult` rewrites
@@ -447,6 +530,7 @@ impl<O> AgentRunner<O> {
             ordered,
             error_usage,
             output: replaced,
+            steering,
         } = self;
         let runner = AgentRunner {
             config,
@@ -458,6 +542,7 @@ impl<O> AgentRunner<O> {
             ordered,
             error_usage,
             output,
+            steering,
         };
         (runner, replaced)
     }
@@ -581,6 +666,8 @@ mod entry_tests;
 mod ignore_tests;
 #[cfg(test)]
 mod settled_tests;
+#[cfg(test)]
+mod steering_tests;
 #[cfg(test)]
 mod tests;
 

@@ -1478,15 +1478,21 @@ macro_rules! text_from {
 
 text_from!(String, &String, &str);
 
-/// `From<String>` impls that forward into a content type's `text` constructor.
+/// `From<&str>`/`From<&String>`/`From<String>` impls that forward into a
+/// content type's `text` constructor.
 macro_rules! text_content_from_string {
     ($($ty:ident),+ $(,)?) => {$(
-        impl From<String> for $ty {
-            fn from(text: String) -> Self {
+        text_content_from_string!(@ty $ty, String);
+        text_content_from_string!(@ty $ty, &str);
+        text_content_from_string!(@ty $ty, &String);
+    )+};
+    (@ty $ty:ident, $src:ty) => {
+        impl From<$src> for $ty {
+            fn from(text: $src) -> Self {
                 $ty::text(text)
             }
         }
-    )+};
+    };
 }
 
 text_content_from_string!(ToolResultContent, AssistantContent, UserContent);

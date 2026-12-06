@@ -22,6 +22,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `agent_prompt_chaining` (bin of `agent`) | Demonstrates prompt chaining with two agents in sequence. |
 | `agent_routing` (bin of `agent`) | Demonstrates routing one prompt into different follow-up prompts. |
 | `agent_run_stepping` | Drives the agent loop by hand with the sans-IO [`AgentRun`] state machine. |
+| `agent_steering` | Demonstrates steering a running agent: a message typed mid-run is delivered at the next model call through a run-scoped `SteeringHandle`. |
 | `agent_stream_chat` | Demonstrates a streamed run over prior conversation history (`prompt(..).history(..).stream()`). |
 | `agent_tool_call_streaming` | Streams tool-call arguments as they arrive on a raw completion stream and an agent run: each call's start names its tool, fragments render through `parse_partial_arguments`, a hook can stop mid-call, and a summary checks the joined fragments against each call's end. Takes a provider argument. |
 | `agent_with_agent_tool` | See source. |

@@ -19,7 +19,7 @@ use rig_core::structured_output;
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use tracing_futures::Instrument;
 
-use super::{Agent, runner::AgentRunner};
+use super::{Agent, runner::AgentRunner, steering::SteerOutcome};
 use crate::{
     completion::{Message, StructuredOutputError, Usage},
     run::response::{CompletionCall, PromptResponse},
@@ -153,8 +153,10 @@ where
                     retries - attempt
                 );
             }
-            let (result, attempt_usage) =
-                runner.clone().run_with_error_usage(ambient.clone()).await;
+            let (result, attempt_usage) = runner
+                .clone_for_attempt()
+                .run_with_error_usage(ambient.clone())
+                .await;
             // An attempt that finished no call is not a call that reported nothing.
             if attempt_usage != Usage::default() {
                 usage += attempt_usage;
@@ -182,6 +184,16 @@ where
                 }
             }
         }
+
+        // Every attempt failed: no attempt is left to deliver what the
+        // run's shared steering queue holds, so it resolves as the last
+        // attempt ended, run-failed or cancelled; the last driver drop
+        // would otherwise read as a mid-flight abandonment.
+        let outcome = match last_error.as_ref() {
+            Some(StructuredOutputError::Prompt(error)) => SteerOutcome::for_run_error(error),
+            _ => SteerOutcome::DroppedRunFailed,
+        };
+        runner.steering.fail_final(outcome);
 
         Err(last_error.unwrap_or(StructuredOutputError::EmptyResponse))
     }

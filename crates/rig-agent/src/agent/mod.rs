@@ -56,6 +56,7 @@ mod engine;
 pub mod hook;
 mod memory;
 pub mod runner;
+pub mod steering;
 mod streaming;
 mod telemetry;
 mod tool;
@@ -88,6 +89,9 @@ pub use rig_core::completion::ModelRef;
 pub use rig_core::completion::ResponseIdentity;
 pub use rig_core::message::Text;
 pub use runner::AgentRunner;
+pub use steering::{
+    RetractOutcome, SteerOutcome, SteerReceipt, SteerTicket, SteeringError, SteeringHandle,
+};
 pub use streaming::{
     MultiTurnStreamItem, RUN_EVENTS_CAPACITY, RunEvents, StreamToStdoutError, StreamingResult,
     stream_to_stdout,

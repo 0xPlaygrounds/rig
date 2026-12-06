@@ -62,6 +62,9 @@ const _: fn() = || {
     fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     assert_send_sync_static::<Agent>();
     assert_send_sync_static::<AgentRunner>();
+    assert_send_sync_static::<agent::SteeringHandle>();
+    assert_send_sync_static::<agent::SteerTicket>();
+    assert_send_sync_static::<agent::SteerReceipt>();
     assert_send_sync_static::<ModelHandle>();
     assert_send_sync_static::<agent::MultiTurnStreamItem>();
     assert_send_sync_static::<agent::RunEvents>();
