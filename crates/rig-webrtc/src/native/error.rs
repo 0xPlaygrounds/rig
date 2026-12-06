@@ -49,7 +49,8 @@ pub enum Error {
     /// A message of this many bytes, larger than the peer takes in one
     /// message or than the data channel's buffer has room for when it is
     /// ready. It fails the data channel's session only; that session owns
-    /// the connection, so its end closes it and the tracks end in order.
+    /// the connection, so its end closes it. The tracks end in order, but
+    /// for a published one with a frame waiting, which ends as [`Error::Closed`].
     #[error("webrtc: a message of {0} bytes does not fit the data channel")]
     TooLarge(usize),
     /// The peer opened the data channel unordered or partially reliable. A
