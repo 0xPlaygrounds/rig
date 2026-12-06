@@ -1497,6 +1497,10 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // The message itself is over no field when it holds nothing, and is not refused for it.
+    let listed = |mut value: Value| super::described(&mut value, &[]).is_ok();
+    let empty = [json!({}), json!([]), json!({"a": {}}), json!([[]])].map(listed);
+    assert_eq!(empty, [true, true, false, false]);
 
     // A layout's listed fields are kept, and a close reason outside its rule is written as ''.
     let (cell, _) = Cell::recording(peer()).await;

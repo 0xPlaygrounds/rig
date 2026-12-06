@@ -399,7 +399,8 @@ pub enum Layout {
     Whole,
     /// These fields only, each by its JSON pointer (an array index is `*`, so
     /// no key may be) and type. A field, a list or an object outside the list
-    /// refuses the message. A close keeps its code, with `''` for its reason.
+    /// refuses the message; the message itself, a list or object that holds
+    /// nothing, does not. A close keeps its code, with `''` for its reason.
     Fields(&'static [(&'static str, Kind)]),
 }
 
@@ -527,8 +528,9 @@ fn described(
 }
 
 /// Refuse what `kept` does not list at `at`: a field with its type, or a
-/// list or object over none. `at` is the place twice: as the layout names it,
-/// a list's step `*`, and as the message has it.
+/// list or object over none that is not the message itself. `at` is the
+/// place twice: as the layout names it, a list's step `*`, and as the message
+/// has it.
 fn fields(
     value: &mut Value,
     at: &mut (String, String),

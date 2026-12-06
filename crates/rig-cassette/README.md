@@ -281,10 +281,11 @@ refuses the recording, and on replay it matches no entry.
 `false`. `LinkRules::classify` names the layout a message is held by:
 `Layout::Whole`, or `Layout::Fields` with the fields kept, by JSON pointer
 and type. A kind with no layout, a field, a list or an object outside its
-layout, a message with a duplicate key, a binary message from this side or
-one from the peer that is not UTF-8, a ping or pong from this side, a payload
-no layout declared as media, and text the committed-fixture check refuses
-after scrubbing each refuse the recording. What this side sends is then not forwarded. What
+layout (but not the message itself, as an empty list or object), a message
+with a duplicate key, a binary message from this side or one from the peer
+that is not UTF-8, a ping or pong from this side, a payload no layout declared
+as media, and text the committed-fixture check refuses after scrubbing each
+refuse the recording. What this side sends is then not forwarded. What
 the peer sent still reaches the session, which reads it, and the recording is
 refused. So do a transport error on a read or a write, a dial dropped before
 its reply, a dial whose method or a query's name is a credential (checked
