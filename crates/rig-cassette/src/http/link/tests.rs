@@ -388,6 +388,12 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
             format!(r#"{{"type":"ask","n":1,"keep":false,{extra}}}"#),
             "",
         ),
+        // serde_json's private marker key is not read as the JSON its string holds.
+        (
+            r#"{"$serde_json::private::RawValue":"{\"type\":\"ask\",\"n\":1,\"keep\":false}"}"#
+                .to_owned(),
+            "",
+        ),
     ] {
         let (sent, fault) = fault(WHOLE, vec![(0, text(changed))]).await;
         assert_eq!(sent, [false]);
@@ -1944,6 +1950,14 @@ async fn a_document_the_decode_cannot_hold_is_refused_and_a_fragment_is_text() {
         (r#"{"n":1e400,"a":1,"a":2}"#, false),
         (&*deep, false),
         (r#"{"t":"\ud800"}"#, false),
+        (r#"{"$serde_json::private::RawValue":"{\"n\":1}"}"#, false),
+        (
+            r#"{"a":[{"b":1,"$serde_json::private::RawValue":"1"}]}"#,
+            false,
+        ),
+        (r#"{ "$serde_json::private::Number" : "1"}"#, false),
+        (r#"{"t":"$serde_json::private::RawValue"}"#, true),
+        (r#"["$serde_json::private::RawValue",":"]"#, true),
         (r#"{"a":1,"a":2"#, true),
         ("some words", true),
         (r#"{"a":1} x"#, true),

@@ -313,8 +313,11 @@ field. A failed test or a refused recording that dialled a link keeps no
 exchange at all, HTTP ones included: its attempt file holds one line for the
 dial and one for each entry reached, with the exchange's number, the entry's
 number, direction and kind, and the engine's name for what refused it
-(`before_send`, `classify`, `layout`, `duplicate key`, `binary`, `control`,
-`unsafe`, `transport error`). Its messages name no request line. A replay
+(`before_send`, `classify`, `layout`, `duplicate key`, `json limit`, `binary`,
+`control`, `unsafe`, `transport error`). A JSON message with a key that begins
+`$serde_json::private::`, at any depth, is refused as `json limit`, since the
+decoder would read that object as the JSON its string holds. The same text as
+a string value is kept. Its messages name no request line. A replay
 that fails names entries, directions, kinds and, for a mismatch, the JSON
 pointer of the first difference by the recording's keys, and no value.
 
