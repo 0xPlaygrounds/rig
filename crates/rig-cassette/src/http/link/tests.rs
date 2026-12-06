@@ -443,8 +443,8 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
         .await;
     assert_eq!(sent, [true, true]);
     assert!(cell.cassette.try_finish().await.is_ok());
-    // Text under serde_json's private marker key is not the JSON its string holds, as a reason,
-    // in a string value or in plain text: it matches no entry that spells that JSON.
+    // Text under serde_json's private marker key is not the JSON its string holds, in a string
+    // value or in plain text: it matches no entry that spells that JSON. A reason is refused.
     let reason = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#.to_owned();
     let marked = Frame::Close(Some(CloseFrame { code: 1000, reason }));
     let inner = r#"{\"$serde_json::private::RawValue\":\"{\\\"created\\\":999}\"}"#;
@@ -469,11 +469,11 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
     }
     let (cell, _) = Cell::recording(peer()).await;
     let talked = talk(cell.links.clone(), vec![marked]);
-    assert_eq!(cell.links.drive(talked).await.0, [true]);
-    assert!(cell.cassette.try_finish().await.is_ok());
+    assert_eq!(cell.links.drive(talked).await.0, [false]);
+    assert!(cell.cassette.try_finish().await.is_err());
     let written = written(cell.dir.path());
     assert!(
-        written.contains(r#"reason: '{"$serde_json::private::RawValue":"{\"a\":1}"}'"#),
+        written.contains("up close refused by json limit"),
         "{written}"
     );
     // Plain text is not the JSON string that spells it.
@@ -1443,6 +1443,12 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
             peer(),
             up("close", "classify"),
         ),
+        // A close reason that repeats a key is refused as a message is, whatever its last value.
+        (
+            vec![status(1000, r#"{"x":"marker","x":"c=IN IP4 192.0.2.1"}"#)],
+            peer(),
+            up("close", "duplicate key"),
+        ),
         (
             vec![],
             vec![
@@ -2185,16 +2191,36 @@ async fn a_document_the_decode_cannot_hold_is_refused_and_a_fragment_is_text() {
                 wrong.push(format!("{dir:?} {case}: {sent:?} {forwarded} {finished:?}"));
             }
         }
-        let tape = [(Down, 0, "open"), (Up, 10, case), (Down, 20, "close")];
-        // A tape holds no document recording refuses.
-        let checked = Link {
-            v: FORMAT,
-            tape: tape.iter().map(entry).collect(),
-            rejected_us: None,
+        // A close reason is held as a message's text is.
+        let reason = case.to_owned();
+        let close = Frame::Close(Some(CloseFrame { code: 1000, reason }));
+        let (mut cell, live) = Cell::recording(peer()).await;
+        cell.links = cell.cassette.links(ANY, live.clone());
+        let (sent, ..) = cell
+            .links
+            .drive(talk(cell.links.clone(), vec![close]))
+            .await;
+        let Cell {
+            dir: at, cassette, ..
+        } = cell;
+        let finished = cassette.try_finish().await;
+        if sent != [kept] || (finished.is_ok() && written(at.path()).contains(case)) != kept {
+            wrong.push(format!("close {case}: {sent:?} {finished:?}"));
         }
-        .check();
-        if checked.is_ok() != kept {
-            wrong.push(format!("check {case}: {checked:?}"));
+        let tape = [(Down, 0, "open"), (Up, 10, case), (Down, 20, "close")];
+        let closed = format!("close:1000:{case}");
+        let closing = [(Down, 0, "open"), (Up, 10, &*closed), (Down, 20, "close")];
+        // A tape holds no document recording refuses, as a message or as a close reason.
+        for (tape, held) in [(&tape, "check"), (&closing, "check close")] {
+            let checked = Link {
+                v: FORMAT,
+                tape: tape.iter().map(entry).collect(),
+                rejected_us: None,
+            }
+            .check();
+            if checked.is_ok() != kept {
+                wrong.push(format!("{held} {case}: {checked:?}"));
+            }
         }
         if !kept {
             continue;

@@ -330,8 +330,8 @@ number, direction and kind, and the engine's name for what refused it
 `$serde_json::private::`, at any depth, is not JSON to the scrubber or to a
 comparison: serde_json reads an object whose first key is one of those
 markers as the JSON its string holds, and which ones depends on its features.
-A link message that is such a document is refused as `json limit`. A close
-reason, a string value, an SSE `data` field and a body of no JSON media type
+A link message or close reason that is such a document is refused as `json limit`,
+and one that repeats a key as `duplicate key`. A string value, an SSE `data` field and a body of no JSON media type
 are scrubbed and compared as the text they are; where the body or `data` field
 also repeats a key the body is withheld, as any that repeats one is. A body of a JSON
 or JSON lines media type is withheld, and so is the whole of a multipart body
@@ -365,7 +365,7 @@ the gate refuses a run of 512 or more characters of the base64 alphabet
 under any layout: in a string or a key, alone or inside a longer string, also
 when it is wrapped into lines, and in text that is not JSON. The
 committed-fixture check refuses a tape that holds one, in a message or a
-close reason, and a tape with a message recording refuses as a document: one
+close reason, and a tape with a message or a close reason recording refuses as a document: one
 that repeats a key or that the decode cannot hold. That is a backstop,
 not a proof: a shorter fragment in a field kept by `Layout::Whole` passes it,
 so a wrapper gives every kind that can hold audio a `Layout::Fields`, and

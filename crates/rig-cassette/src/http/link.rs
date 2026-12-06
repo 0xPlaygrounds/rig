@@ -256,7 +256,8 @@ impl Link {
                 }
                 // Read as recording holds a reason.
                 let reason = close.reason.as_deref().unwrap_or_default();
-                let json = decode_json(reason).ok();
+                let json = document(reason)
+                    .map_err(|why| format!("entry {index}: a close reason with a {why}"))?;
                 if json.map_or_else(|| media::payload(reason), |json| media::undeclared(&json)) {
                     return Err(format!("entry {index}: a close reason holds a payload"));
                 }
@@ -351,7 +352,7 @@ fn held_close(
     close: Option<(u16, &str)>,
 ) -> std::result::Result<Closed, &'static str> {
     let reason = close
-        .map(|(_, reason)| held(scrubber, reason, decode_json(reason).ok()))
+        .map(|(_, reason)| held(scrubber, reason, document(reason)?))
         .transpose()?;
     let reason = reason.map(|reason| match layout {
         Layout::Whole => reason,
