@@ -1929,6 +1929,34 @@ fn a_captured_message_is_decoded_once() {
     assert_eq!(crate::scrub::DECODES.get() - before, 1);
 }
 
+/// A burst of `down` entries is replayed in work that grows with its length,
+/// counted in the entries the player looks at.
+#[test]
+fn the_player_reads_a_burst_in_linear_work() {
+    let work = |burst: usize| {
+        let mut tape = vec![(Up, 0, ask(1))];
+        tape.extend((0..burst).map(|_| (Down, 1, message("told"))));
+        tape.push((Up, 2, "close".to_owned()));
+        let tape = tape.iter().map(|(dir, us, what)| entry(&(*dir, *us, what)));
+        let place = (std::path::PathBuf::new(), 0);
+        let mut player = Player::new(place, tape.collect(), RULES, Scrubber::default());
+        player::STEPS.set(0);
+        let asked = player.send(Sent::Text(ask(1))).is_ok();
+        let read = |_: &usize| {
+            let due = matches!(player.due(), Due::At(..));
+            player.release();
+            due && matches!(player.take(), Ok(Some(_)))
+        };
+        let read = (0..burst).filter(read).count();
+        let closed = player.send(Sent::Close(None)).is_ok();
+        assert!(asked && closed && read == burst && player.unplayed().is_empty());
+        player::STEPS.get()
+    };
+    let (short, long) = (work(500), work(2_000));
+    println!("500 entries: {short} steps; 2,000 entries: {long} steps");
+    assert!(long <= 5 * short, "{short} steps, then {long}");
+}
+
 /// The handshake's header names are refused in a fixture that holds a link,
 /// and are text like any other in one that holds none.
 #[test]

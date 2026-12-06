@@ -9,6 +9,9 @@ use super::{Dir, Entry, LinkRules, Message, held};
 use crate::http::{CassetteError, LinkEntry};
 use crate::scrub::{Scrubber, canonical_json, decode_json};
 
+#[cfg(test)]
+thread_local!(pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// What the session handed to the taped socket.
 pub(crate) enum Sent {
     Text(String),
@@ -35,6 +38,9 @@ pub(crate) struct Player {
     tape: Vec<Entry>,
     /// Each `text` entry as canonical JSON, when it is JSON.
     json: Vec<Option<Value>>,
+    /// For each entry, the first `up` entry at or after it that is a cause
+    /// of what follows it: a close always is, and a message the rules mark.
+    cause: Vec<usize>,
     rules: LinkRules,
     scrubber: Scrubber,
     /// The entries before it that are `up` were matched.
@@ -55,8 +61,22 @@ impl Player {
         let json = tape
             .iter()
             .map(|entry| canonical_json(entry.text.as_deref()?));
+        let json: Vec<Option<Value>> = json.collect();
+        let mut next = tape.len();
+        let mut cause = Vec::from_iter(tape.iter().zip(&json).enumerate().rev().map(
+            |(at, (entry, json))| {
+                let json = json.as_ref();
+                let marked = json.is_some_and(|json| rules.causes.iter().any(|like| like.is(json)));
+                if entry.dir == Dir::Up && (marked || entry.close.is_some()) {
+                    next = at;
+                }
+                next
+            },
+        ));
+        cause.reverse();
         Self {
-            json: json.collect(),
+            json,
+            cause,
             path,
             interaction,
             tape,
@@ -80,19 +100,11 @@ impl Player {
 
     /// The first entry at or after `from` that goes `dir`.
     fn next(&self, dir: Dir, from: usize) -> Option<usize> {
-        (from..self.tape.len()).find(|index| self.tape.get(*index).is_some_and(|e| e.dir == dir))
-    }
-
-    /// Whether the `up` entry is a cause of what follows it: a close always
-    /// is, and a message when the rules mark it.
-    fn causes(&self, entry: usize) -> bool {
-        let json = self.json.get(entry).and_then(Option::as_ref);
-        let marked = json.is_some_and(|json| self.rules.causes.iter().any(|like| like.is(json)));
-        marked
-            || self
-                .tape
-                .get(entry)
-                .is_some_and(|entry| entry.close.is_some())
+        (from..self.tape.len()).find(|index| {
+            #[cfg(test)]
+            STEPS.set(STEPS.get() + 1);
+            self.tape.get(*index).is_some_and(|e| e.dir == dir)
+        })
     }
 
     /// R1 and R6: the session hands over its next message. It is the next
@@ -192,9 +204,8 @@ impl Player {
         let Some(waits) = self.next(Dir::Down, self.released) else {
             return Due::Done;
         };
-        let unsent = (self.sent..waits).filter(|index| self.next(Dir::Up, *index) == Some(*index));
-        match unsent.into_iter().find(|index| self.causes(*index)) {
-            Some(by) => Due::Blocked { waits, by },
+        match self.cause.get(self.sent).filter(|by| **by < waits) {
+            Some(by) => Due::Blocked { waits, by: *by },
             None => Due::At(waits, self.tape.get(waits).map_or(0, |entry| entry.us)),
         }
     }
