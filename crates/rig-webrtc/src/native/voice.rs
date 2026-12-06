@@ -50,13 +50,19 @@ impl Machine for Microphone {
 }
 
 /// A [`Speaker`]'s one request: stop the lane being read, so that the edge
-/// drops the frames it holds. What arrives afterwards is read again.
+/// drops the frames it holds. What arrives afterwards is read again. With
+/// no frame read since the last one it asks nothing: the edge holds none.
 #[derive(Clone, Copy, Debug)]
 pub struct Hush;
 
 /// Emits each frame read from the subscribed track.
 #[derive(Default)]
-pub struct Speaker(u64);
+pub struct Speaker {
+    /// How many lanes were stopped: the next frames come on the lane of that number.
+    stopped: u64,
+    /// Whether a frame was read since the last stop.
+    read: bool,
+}
 
 impl Machine for Speaker {
     type Link = Subscribed;
@@ -70,13 +76,20 @@ impl Machine for Speaker {
         out: &mut Tx<Subscribed, Audio>,
     ) -> Turn {
         match input {
-            Input::Frame(_, frame) => out.emit(frame)?,
-            Input::Command(Hush) => {
-                out.stop(Heard(self.0), 0)?;
-                self.0 = self.0.saturating_add(1);
+            Input::Frame(_, frame) => {
+                self.read = true;
+                out.emit(frame)?;
             }
+            Input::Command(Hush) if std::mem::take(&mut self.read) => {
+                out.stop(Heard(self.stopped), 0)?;
+                self.stopped = self.stopped.saturating_add(1);
+            }
+            Input::Command(Hush) => {}
             other => return ended(other),
         }
         Ok(ControlFlow::Continue(()))
     }
 }
+
+#[cfg(test)]
+mod tests;

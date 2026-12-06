@@ -15059,7 +15059,6 @@ version = "0.47.2"
 dependencies = [
  "futures",
  "opus-pure",
- "reqwest 0.13.5",
  "rig-core",
  "str0m",
  "thiserror 2.0.21",

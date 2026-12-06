@@ -33,7 +33,6 @@ rig-core = { path = "../rig-core", version = "0.47.2", default-features = false,
 futures = { workspace = true }
 web-time = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-reqwest = { workspace = true, features = ["multipart", "rustls"] }
 
 [features]
 # Opus encoding and decoding, through the pure-Rust `opus-pure`. Without it
