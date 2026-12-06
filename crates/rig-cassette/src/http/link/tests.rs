@@ -1876,6 +1876,26 @@ fn the_last_check_finds_a_secret_escaped_or_percent_encoded() {
     assert!(!scrubber.finds(&json!({"text": "back slash", "n": 7731})));
 }
 
+/// The sentence said in place of a withheld refusal passes the last check
+/// itself: one that spells a learned secret is said as a mark too short to.
+#[tokio::test]
+async fn the_sentence_said_for_a_withheld_refusal_spells_no_learned_secret() {
+    let at = "https://account:the%20session@example.invalid/";
+    let told = text(json!({"type": "told", "at": at, "the session": 1}).to_string());
+    let (cell, _) = Cell::recording(vec![Ok(told), Ok(Frame::Close(None))]).await;
+    let links = cell.links.clone();
+    let talked = cell.links.drive(async move {
+        let mut socket = dial(&links).await.expect("the dial is accepted");
+        let closed = socket.sink.send(Frame::Close(None)).await.is_ok();
+        (closed, socket.stream.count().await)
+    });
+    assert_eq!(talked.await, (true, 2));
+    let Cell { dir, cassette, .. } = cell;
+    let refused = cassette.try_finish().await.expect_err("a refusal");
+    let all = format!("{refused} {refused:?}\n{}", written(dir.path()));
+    assert!(all.contains("??") && !all.contains("the session"), "{all}");
+}
+
 /// The rules and the gate are given the one value a message was decoded to.
 #[test]
 fn a_captured_message_is_decoded_once() {

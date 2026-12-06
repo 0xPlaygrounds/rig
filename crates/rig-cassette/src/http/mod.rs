@@ -638,12 +638,14 @@ impl DirectRecorder {
 
     /// Why the recording is refused: the recorder's own reasons, then `more`.
     /// For a session that dialled a link, a refusal that fails
-    /// [`Self::learned_in`] is withheld.
+    /// [`Self::learned_in`] is withheld: [`LEARNED`] is said for it, or
+    /// [`WITHHELD`] when that sentence fails the check too.
     fn refusals(&self, more: Vec<String>) -> Vec<String> {
         let refusals = crate::lock(&self.refusals).clone();
-        let withheld = |why: String| match self.linked() && self.learned_in(&why) {
-            true => LEARNED.to_owned(),
-            false => why,
+        let withheld = |why: String| {
+            let clean = |said: &&str| !(self.linked() && self.learned_in(said));
+            let said = [why.as_str(), LEARNED].into_iter().find(clean);
+            said.unwrap_or(WITHHELD).to_owned()
         };
         refusals.into_iter().chain(more).map(withheld).collect()
     }
@@ -2928,6 +2930,10 @@ pub fn cassette_stored_state(provider: &str, contents: &str) -> Vec<String> {
 }
 
 const LEARNED: &str = "a secret the session learned is in what it would write";
+
+/// Said for [`LEARNED`] when a learned secret is in that sentence. It is
+/// shorter than any value the scrubber learns.
+const WITHHELD: &str = "??";
 
 /// Why a finished recording must not become a fixture: each reply that is an
 /// account failure the session did not declare, and each response it stored
