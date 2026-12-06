@@ -389,9 +389,9 @@ impl<W: LiveWire> Machine for Realtime<W> {
             "response.output_audio.delta" if W::AUDIO == AudioRoute::Events => {
                 let data = decode(text(&event, "/delta"))?;
                 // Audio names its own reply: a late chunk is not the next
-                // reply's. Reply 0 is none, and audio that names none is held back.
-                let reply = reply(&self.replies).unwrap_or_default();
-                if let Some(chunk) = self.replies.audio(reply, part, data) {
+                // reply's, and audio that names none is held back.
+                let reply = reply(&self.replies);
+                if let Some(chunk) = self.replies.audio(reply, Some(part), data) {
                     out.emit(LiveEvent::Audio(chunk))?;
                 }
             }
@@ -494,12 +494,11 @@ impl<W: LiveWire> Realtime<W> {
         }
         match command {
             LiveRequest::Track(data) => {
-                // A frame is of the reply the provider said it plays. Reply 0 is none:
-                // a frame handed over outside any reply, or before the session is
-                // ready, is held back.
+                // A frame is of the reply the provider said it plays: one handed over
+                // outside any reply, or before the session is ready, is held back.
                 let playing = self.playing.as_ref().filter(|_| self.ready);
-                let reply = playing.map_or(0, |playing| playing.0);
-                if let Some(chunk) = self.replies.track(reply, data) {
+                let reply = playing.map(|playing| playing.0);
+                if let Some(chunk) = self.replies.audio(reply, None, data) {
                     out.emit(LiveEvent::Audio(chunk))?;
                 }
             }

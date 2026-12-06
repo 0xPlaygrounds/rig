@@ -489,7 +489,8 @@ struct Call {
 
 struct Reply {
     number: u64,
-    key: String,
+    /// The provider's name for it, where it gave one.
+    key: Option<String>,
     stage: Stage,
     parts: Vec<Part>,
     calls: Vec<Call>,
@@ -586,7 +587,7 @@ impl Replies {
             .ok_or_else(|| too_many("replies"))?;
         self.kept.push_back(Reply {
             number: self.count,
-            key: String::new(),
+            key: None,
             stage: Stage::Open,
             parts: Vec::new(),
             calls: Vec::new(),
@@ -594,30 +595,33 @@ impl Replies {
         Ok(self.count)
     }
 
-    /// Begin the reply the provider knows as `key`. `None` for one already kept.
+    /// Begin the reply the provider knows as `key`. `None` for one already
+    /// kept, and for no name.
     pub(crate) fn named(&mut self, key: &str) -> Result<Option<u64>, ProviderError> {
-        if self.of(key).is_some() {
+        if key.is_empty() || self.of(key).is_some() {
             return Ok(None);
         }
         let number = self.start()?;
         if let Some(reply) = self.kept.back_mut() {
-            key.clone_into(&mut reply.key);
+            reply.key = Some(key.to_owned());
         }
         Ok(Some(number))
     }
 
+    fn keyed(&self, key: &str) -> Option<&Reply> {
+        let mut kept = self.kept.iter();
+        kept.find(|reply| reply.key.as_deref() == Some(key))
+    }
+
     /// The reply the provider knows as `key`, ended or not.
     pub(crate) fn of(&self, key: &str) -> Option<u64> {
-        let named = self.kept.iter().find(|reply| reply.key == key);
-        named.map(|reply| reply.number)
+        self.keyed(key).map(|reply| reply.number)
     }
 
     /// The reply the provider knows as `key`, while it has not ended.
     pub(crate) fn saying(&self, key: &str) -> Option<u64> {
-        let named = self.kept.iter().find(|reply| reply.key == key);
-        named
-            .filter(|reply| !reply.ended())
-            .map(|reply| reply.number)
+        let named = self.keyed(key).filter(|reply| !reply.ended());
+        named.map(|reply| reply.number)
     }
 
     /// The newest reply, while it has not ended.
@@ -626,30 +630,33 @@ impl Replies {
         newest.map(|reply| reply.number)
     }
 
-    /// Place `data`, of the part `item` and `index`, in `reply`. `None`,
-    /// and counted as held, unless the reply is open.
+    /// Place `data` in `reply`: in the part `part` names by its item and
+    /// index, or in the newest part where it names none. `None`, and counted
+    /// as held, unless the reply is open.
     pub(crate) fn audio(
         &mut self,
-        reply: u64,
-        (item, index): (&str, u64),
+        reply: Option<u64>,
+        part: Option<(&str, u64)>,
         data: Bytes,
     ) -> Option<AudioChunk> {
         let format = self.format;
         let open = |reply: &&mut Reply| matches!(reply.stage, Stage::Open);
-        let Some(placed) = self.reply(reply).filter(open) else {
+        let Some(placed) = reply.and_then(|reply| self.reply(reply)).filter(open) else {
             self.held = self.held.saturating_add(1);
             return None;
         };
         let (at, bytes) = (format.duration(placed.bytes()), data.len() as u64);
-        let same = |part: &&mut Part| part.item == item && part.index == index;
+        let same =
+            |newest: &&mut Part| part.is_none_or(|named| (&*newest.item, newest.index) == named);
         match placed.parts.last_mut().filter(same) {
-            Some(part) => part.bytes = part.bytes.saturating_add(bytes),
-            None => placed.parts.push(Part {
-                item: item.to_owned(),
-                index,
-                bytes,
-            }),
+            Some(newest) => newest.bytes = newest.bytes.saturating_add(bytes),
+            None => {
+                let (item, index) = part.unwrap_or_default();
+                let item = item.to_owned();
+                placed.parts.push(Part { item, index, bytes });
+            }
         }
+        let reply = placed.number;
         Some(AudioChunk {
             reply,
             at,
@@ -673,14 +680,6 @@ impl Replies {
             }
             _ => reply.parts.push(Part { item, index, bytes }),
         }
-    }
-
-    /// Place `data`, read from a track, in the newest part of `reply`.
-    pub(crate) fn track(&mut self, reply: u64, data: Bytes) -> Option<AudioChunk> {
-        let newest = self.reply(reply).and_then(|reply| reply.parts.last());
-        let (item, index) =
-            newest.map_or_else(Default::default, |part| (part.item.clone(), part.index));
-        self.audio(reply, (&item, index), data)
     }
 
     /// Cut `reply` where the person heard it to: at `played`, or at the end

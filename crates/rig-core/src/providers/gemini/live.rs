@@ -233,7 +233,7 @@ impl Machine for GeminiLive {
                 continue;
             };
             let (data, reply) = (decode(data)?, self.reply(out)?);
-            if let Some(chunk) = self.replies.audio(reply, ("", 0), data) {
+            if let Some(chunk) = self.replies.audio(Some(reply), None, data) {
                 out.emit(LiveEvent::Audio(chunk))?;
             }
         }

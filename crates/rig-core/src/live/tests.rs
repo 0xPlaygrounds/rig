@@ -185,8 +185,13 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
     let second = replies.named("b").expect("room");
     assert_eq!((first, second), (Some(1), Some(2)));
     assert_eq!(replies.named("a").ok(), Some(None), "a reply begins once");
+    assert_eq!(
+        (replies.named("").ok(), replies.of("")),
+        (Some(None), None),
+        "no name is no reply's"
+    );
     let place = |replies: &mut Replies, reply, item| {
-        let chunk = replies.audio(reply, (item, 0), vec![1; 4_800].into());
+        let chunk = replies.audio(Some(reply), Some((item, 0)), vec![1; 4_800].into());
         chunk.map(|chunk| (chunk.reply, chunk.at.as_millis()))
     };
     // A chunk of the first reply that comes after the second began is still the first's.

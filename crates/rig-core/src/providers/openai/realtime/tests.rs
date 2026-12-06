@@ -1130,3 +1130,17 @@ fn a_sideband_sets_what_its_setup_holds_steers_the_call_and_refuses_what_is_the_
         Some(&json!("c1"))
     );
 }
+
+#[test]
+fn a_reply_the_provider_does_not_name_is_not_begun_and_no_unnamed_event_is_its() {
+    let mut bench = ready(false);
+    let said = json!({"type": "response.output_audio_transcript.delta", "delta": "whose"});
+    let sound = json!({"type": "response.output_audio.delta", "delta": encode(&[1; 480])});
+    bench.read([
+        json!({"type": "response.created", "response": {}}),
+        said,
+        sound,
+    ]);
+    assert_eq!(bench.told(), []);
+    assert_eq!(bench.session.machine().held(), 1);
+}
