@@ -748,8 +748,7 @@ impl Replies {
     /// Note the call `id` of `reply`. Whether it is to be announced: an open
     /// reply made it, and no kept reply made a call of that id before.
     pub(crate) fn call(&mut self, reply: u64, id: &str, name: &str) -> Result<bool, ProviderError> {
-        let mut calls = self.kept.iter().flat_map(|reply| &reply.calls);
-        let known = calls.any(|call| call.id == id);
+        let known = self.made(id);
         let open = |reply: &&mut Reply| !known && matches!(reply.stage, Stage::Open);
         let Some(reply) = self.reply(reply).filter(open) else {
             return Ok(false);
@@ -763,6 +762,12 @@ impl Replies {
             answer: Owed::Waiting,
         });
         Ok(true)
+    }
+
+    /// Whether a kept reply made a call of the id `id`.
+    pub(crate) fn made(&self, id: &str) -> bool {
+        let mut calls = self.kept.iter().flat_map(|reply| &reply.calls);
+        calls.any(|call| call.id == id)
     }
 
     /// Take back the call `id`: it waits for no result.

@@ -282,9 +282,13 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
     // A turn that completed with its call unanswered takes no result either.
     bench.read([calls("c3"), content(json!({"turnComplete": true}))]);
     bench.ask(result("c3"));
+    // A call named again after its turn begins no reply.
+    bench.read([calls("c3")]);
     let told = bench.told();
     let called = |event: &&LiveEvent| matches!(event, LiveEvent::ToolCall { .. });
     assert_eq!(told.iter().filter(called).count(), 3, "{told:?}");
+    let began = |event: &&LiveEvent| matches!(event, LiveEvent::ReplyStarted { .. });
+    assert_eq!(told.iter().filter(began).count(), 2, "{told:?}");
     let unknown = |event: &LiveEvent| match event {
         LiveEvent::Error(LiveError::UnknownCall(call)) => Some(call.clone()),
         _ => None,

@@ -226,9 +226,13 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 })?;
             }
             "session.delegation.created" if text(&event, "/delegation/target") == "client" => {
+                let call = text(&event, "/delegation/id");
+                // A delegation named again is no new one, and begins no reply.
+                if self.replies.made(call) {
+                    return Ok(ControlFlow::Continue(()));
+                }
                 // A reply that was cut delegates nothing: the next one does.
                 let reply = self.speaking(true, out)?;
-                let call = text(&event, "/delegation/id");
                 if self.replies.call(reply, call, "")? {
                     out.emit(LiveEvent::ToolCall {
                         reply,

@@ -199,6 +199,10 @@ impl Machine for GeminiLive {
             let (id, name) = (text(call, "/id"), text(call, "/name"));
             // No arguments are told as none.
             let arguments = call.get("args").map(Value::to_string).unwrap_or_default();
+            // A call named again is no new one, and begins no reply.
+            if self.replies.made(id) {
+                continue;
+            }
             let reply = self.reply(out)?;
             if self.replies.call(reply, id, name)? {
                 out.emit(LiveEvent::ToolCall {

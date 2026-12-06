@@ -254,7 +254,8 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
         reply: 2,
         played: Duration::ZERO,
     });
-    bench.read([created("d3")]);
+    // A delegation named again is no new one: the cut reply goes on, and so does its hold.
+    bench.read([vec![created("d2")], stream(1, true), vec![created("d3")]].concat());
     let cut = LiveEvent::ReplyEnded {
         reply: 2,
         status: ReplyStatus::Cut,
