@@ -411,6 +411,28 @@ fn each_terminal_event_ends_the_turn_and_decides_the_chain() {
     }
 }
 
+/// A terminal event that names no response ends its own turn, whatever the
+/// turn before it left: no id is not an id a trailing done can match.
+#[test]
+fn a_done_that_names_no_response_ends_the_turn_after_one_that_named_none() {
+    let done = json!({"type": "response.done", "response": {"status": "completed"}});
+    let completed = json!({"type": "response.completed", "response": {"status": "completed"}});
+    for first in [completed, done.clone()] {
+        let (mut session, link) = turns(None);
+        let clock = Manual::default();
+        for terminal in [&first, &done] {
+            assert!(ask(&mut session, Duration::ZERO, "ping").is_ok());
+            read(&mut session, &link, &clock, [terminal.clone()]);
+            assert!(!session.machine().in_flight(), "{first} then {terminal}");
+        }
+        let told = std::iter::from_fn(|| session.event());
+        assert_eq!(told.filter(|told| told.reply.is_some()).count(), 2);
+        // With no turn in flight it is told, and is no turn's reply.
+        read(&mut session, &link, &clock, [done.clone()]);
+        assert!(session.event().is_some_and(|told| told.reply.is_none()));
+    }
+}
+
 /// The event timeout is the machine's deadline: it runs from the create or
 /// the last event read, only while a turn is in flight, and its tick fails
 /// the session and drops the link.
