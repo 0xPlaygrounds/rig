@@ -986,7 +986,7 @@ async fn record(
         named.any(|name| scrubber.scrub_text(&name) != name)
     };
     if named {
-        return refused("a credential of a dial is its method or a query's name");
+        return refused(NAMED);
     }
     recorder.exchange_opened();
     let dialling = Dialling(recorder, number);
@@ -1067,6 +1067,25 @@ async fn record(
         sink,
         stream,
     })
+}
+
+const NAMED: &str = "a credential of a dial is its method or a query's name";
+
+/// [`NAMED`], when it is so of a kept dial by what the scrubber knows once
+/// the pass is over: a dial is checked before any message taught it.
+pub(super) fn named(recorder: &DirectRecorder) -> Option<&'static str> {
+    let named: Vec<_> = {
+        let kept = lock(&recorder.interactions);
+        let dials = kept.iter().filter(|(_, kept)| kept.then.link.is_some());
+        let names = dials.flat_map(|(_, dial)| {
+            let names = dial.when.query_param.iter().map(|pair| pair.name.clone());
+            names.chain([dial.when.method.clone()])
+        });
+        names.collect()
+    };
+    let mut scrubber = lock(&recorder.scrubber);
+    let named = named.iter().any(|name| scrubber.scrub_text(name) != *name);
+    named.then_some(NAMED)
 }
 
 const UNREADABLE: &str = "a header of a dial or of its reply is not UTF-8";

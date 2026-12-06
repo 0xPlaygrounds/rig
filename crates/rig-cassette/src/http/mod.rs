@@ -1130,6 +1130,7 @@ impl ProviderCassette {
                     });
                 };
                 refusals.extend(recording_refusals(provider, &yaml, expected, linked));
+                refusals.extend(link::named(&recorder).map(str::to_owned));
                 let recorded = crate::lock(&recorder.interactions);
                 if !replays_links && recorded.iter().any(|(_, held)| held.then.link.is_some()) {
                     refusals.push(format!(

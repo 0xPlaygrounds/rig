@@ -1633,6 +1633,31 @@ async fn a_credential_one_part_names_leaves_every_part_of_the_fixture() {
     assert!(cell.cassette.try_finish().await.is_ok());
 }
 
+/// A dial's method and query names are written as they are: a credential a
+/// later message names refuses the recording when it is one of them.
+#[tokio::test]
+async fn a_credential_learned_after_the_dial_may_not_be_its_querys_name() {
+    let told = text(json!({"type": "told", "password": OPAQUE}).to_string());
+    let (cell, _) = Cell::recording(vec![Ok(told), Ok(Frame::Close(None))]).await;
+    let request = Request::get(format!("ws://replay.invalid/v1/socket?{OPAQUE}=1"));
+    let request = request.body(NoBody).expect("request");
+    let sockets = cell.links.sockets();
+    let talked = cell.links.drive(async move {
+        let dialled = sockets.connect(request, ConnectOptions::new()).await;
+        let mut socket = dialled.expect("the dial is accepted");
+        let closed = socket.sink.send(Frame::Close(None)).await.is_ok();
+        (closed, socket.stream.count().await)
+    });
+    assert_eq!(talked.await, (true, 2));
+    let Cell { dir, cassette, .. } = cell;
+    let refused = cassette.try_finish().await.expect_err("a named credential");
+    let all = format!("{refused} {refused:?}\n{}", written(dir.path()));
+    assert!(
+        all.contains("a query's name") && !all.contains(OPAQUE),
+        "{all}"
+    );
+}
+
 /// The handshake's header names are refused in a fixture that holds a link,
 /// and are text like any other in one that holds none.
 #[test]
