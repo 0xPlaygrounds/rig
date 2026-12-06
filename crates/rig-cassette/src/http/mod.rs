@@ -2797,14 +2797,16 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
 pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<String> {
     let mut failures = Vec::new();
 
-    // A header or a query may hold a pattern's `=`, `:` and space percent-encoded.
     let lower = contents.to_ascii_lowercase();
-    let lower = lower.replace("%3d", "=").replace("%3a", ":");
-    let lower = lower.replace("%20", " ");
-    for pattern in FORBIDDEN_CASSETTE_PATTERNS {
-        if lower.contains(pattern) {
-            failures.push(format!("{} contains {pattern:?}", cassette_path.display()));
-        }
+    // A header or a query may hold a description's `=`, `:` and space percent-encoded.
+    let decoded = lower.replace("%3d", "=").replace("%3a", ":");
+    let decoded = decoded.replace("%20", " ");
+    let found = (FORBIDDEN_CASSETTE_PATTERNS.iter()).filter(|pattern| lower.contains(**pattern));
+    let described = (SESSION_DESCRIPTION_PATTERNS.iter())
+        .filter(|pattern| decoded.contains(**pattern))
+        .chain(origin_address(&decoded).then_some(&"o="));
+    for pattern in found.chain(described) {
+        failures.push(format!("{} contains {pattern:?}", cassette_path.display()));
     }
 
     // Distinct key-shaped tokens of each kind, named, never echoed.
@@ -3145,9 +3147,14 @@ const FORBIDDEN_CASSETTE_PATTERNS: &[&str] = &[
     "credential=",
     "signedheaders=",
     "x-amz-credential",
-    // What a session description holds of one connection: an ICE user
-    // fragment and password, as its line or as a field of any spelling, a
-    // certificate's fingerprint, a media key, and this side's addresses.
+    "x-amz-signature",
+    "x-amz-security-token",
+];
+
+/// What a session description holds of one connection: an ICE user fragment
+/// and password, as its line or as a field of any spelling, a certificate's
+/// fingerprint, a media key, and this side's addresses.
+const SESSION_DESCRIPTION_PATTERNS: &[&str] = &[
     "ice-ufrag",
     "ice_ufrag",
     "iceufrag",
@@ -3159,9 +3166,23 @@ const FORBIDDEN_CASSETTE_PATTERNS: &[&str] = &[
     "a=candidate:",
     "c=in ip4 ",
     "c=in ip6 ",
-    "x-amz-signature",
-    "x-amz-security-token",
 ];
+
+/// Whether lowercased `text` holds a session description's origin line with
+/// an address: `o=`, a user, the session's two numbers, then the family.
+fn origin_address(text: &str) -> bool {
+    [" in ip4 ", " in ip6 "].iter().any(|family| {
+        text.match_indices(family).any(|(at, _)| {
+            let mut fields = text.get(..at).unwrap_or_default().rsplit(' ');
+            let mut number = || {
+                (fields.next()).is_some_and(|field| {
+                    !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            };
+            number() && number() && fields.next().is_some_and(|user| user.contains("o="))
+        })
+    })
+}
 
 const RECORDED_REQUEST_HEADERS: &[&str] = &[
     "accept",

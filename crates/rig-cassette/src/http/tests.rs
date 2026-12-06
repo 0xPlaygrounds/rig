@@ -1090,6 +1090,12 @@ fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them(
     assert!(!refused(
         "v=0 a=mid:0 a=sendrecv \"system_fingerprint\": \"fp_1\" 100%3done"
     ));
+    // The rules a fixture had before read the text as it is, so an encoded label is not one.
+    assert!(!refused("credential%3D"));
+    assert!(!refused("bearer%20example"));
+    assert!(refused("credential=") && refused("bearer example"));
+    // An address is an origin's only after its session's numbers.
+    assert!(!refused("ports 1 2 3 in ip4 networks, o=x in ip6 too"));
     for credential in [
         "a=ice-ufrag:Ab1+",
         "a=ice-pwd:0123456789abcdef012345",
@@ -1099,6 +1105,8 @@ fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them(
         "a=candidate:1 1 udp 1 192.0.2.1 9 typ host",
         "c=IN IP4 192.0.2.1",
         "c=IN IP6 2001:db8::1",
+        "o=- 1 1 IN IP4 192.0.2.1",
+        "o%3D-%201%201%20IN%20IP6%202001%3Adb8%3A%3A1",
         "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:abcd",
         // The same as a field of a message, in any spelling of its name.
         "\"ice_ufrag\": \"Ab1+\"",
