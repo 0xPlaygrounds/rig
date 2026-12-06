@@ -5,9 +5,20 @@
 //! of them. This module names no provider.
 //!
 //! A machine is a pure [`Machine`]: a [`Session`](crate::session::Session)
-//! runs it on a link. [`LiveSocket`] is the wire of one WebSocket, with
-//! audio inside the events; a wire with a media track beside its events
-//! implements [`LiveWire`] with `IN_BAND = false`.
+//! runs it on a link. A [`LiveWire`] says where the audio travels:
+//! [`LiveSocket`] is one WebSocket with audio inside the events,
+//! [`LiveChannel`] a channel of events beside media tracks, and
+//! [`LiveSideband`] a second socket attached to a session whose audio is on
+//! another connection.
+//!
+//! On a channel the app reads the track itself and hands each decoded frame
+//! to the machine as [`LiveRequest::Track`]. A track names no reply, so the
+//! machine places a frame by what the events said before it was handed
+//! over, and a frame it can place in no reply is held back and counted.
+//! The events and the track are two orderings: a frame read before the
+//! event that begins its reply is held back, and one still on its way when
+//! the next reply begins is placed in that one. Stop the lane the track is
+//! read on when a reply is cut, so that the edge drops what it holds.
 //!
 //! A request made before [`LiveEvent::Ready`] is refused with
 //! [`LiveError::NotReady`], so that the setup is the first frame a machine
@@ -54,11 +65,71 @@ impl Lane for LiveLane {
     const MAIN: Self = Self::Control;
 }
 
+/// Where a wire's audio travels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioRoute {
+    /// Inside the events.
+    Events,
+    /// On media tracks beside the events: the app reads and writes them.
+    Track,
+    /// On another connection: this wire observes and steers.
+    Elsewhere,
+}
+
 /// A wire that carries a live provider's JSON events as text.
 pub trait LiveWire: Protocol<Up = String, Down = String, Lane = LiveLane, Mode = Ordered> {
-    /// Whether audio travels inside the events. Otherwise it is on a media
-    /// track beside them, and the machine never sees it.
-    const IN_BAND: bool;
+    /// Where the audio of a session on this wire travels.
+    const AUDIO: AudioRoute;
+}
+
+/// The events on a channel that has media tracks beside it, such as the
+/// data channel of a peer connection. It has no dial: its opening is the
+/// connection's.
+pub struct LiveChannel;
+
+/// A socket attached to a session that another connection carries. Its
+/// dial is the handshake request.
+pub struct LiveSideband;
+
+impl Protocol for LiveChannel {
+    type Dial = std::convert::Infallible;
+    type Up = String;
+    type Down = String;
+    type Lane = LiveLane;
+    type Mode = Ordered;
+
+    fn size(frame: &String) -> usize {
+        frame.len()
+    }
+}
+
+impl Protocol for LiveSideband {
+    type Dial = Request<NoBody>;
+    type Up = String;
+    type Down = String;
+    type Lane = LiveLane;
+    type Mode = Ordered;
+
+    fn size(frame: &String) -> usize {
+        frame.len()
+    }
+}
+
+impl LiveWire for LiveChannel {
+    const AUDIO: AudioRoute = AudioRoute::Track;
+}
+
+impl LiveWire for LiveSideband {
+    const AUDIO: AudioRoute = AudioRoute::Elsewhere;
+}
+
+/// The answer to a session description offered to a provider.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    /// The SDP answer.
+    pub sdp: String,
+    /// The id the answering side gave the connection, if it gave one.
+    pub id: Option<String>,
 }
 
 /// The events on one WebSocket, with audio inside them. Its dial is the
@@ -78,7 +149,7 @@ impl Protocol for LiveSocket {
 }
 
 impl LiveWire for LiveSocket {
-    const IN_BAND: bool = true;
+    const AUDIO: AudioRoute = AudioRoute::Events;
 }
 
 /// How long a microphone frame may wait in the session before it is dropped.
@@ -146,6 +217,11 @@ pub enum LiveRequest {
     /// Microphone samples in the machine's [`Voice::INPUT`] format. They may
     /// be dropped if they wait longer than [`MIC_STALE`].
     Audio(Bytes),
+    /// A frame read from the wire's media track, decoded to the format the
+    /// machine was built with. The machine places it in the reply the
+    /// provider is playing, or holds it back. Only a wire whose audio is on
+    /// a track takes it.
+    Track(Bytes),
     /// The microphone's audio ended for now. A machine whose provider
     /// decides the turns alone sends nothing for it.
     EndOfSpeech,
@@ -291,8 +367,8 @@ pub enum LiveError {
     Unsupported(&'static str),
 }
 
-/// A provider's live machine: any of them runs an app written against
-/// [`LiveRequest`] and [`LiveEvent`].
+/// A provider's live machine on a wire with audio in its events: any of
+/// them runs an app written against [`LiveRequest`] and [`LiveEvent`].
 pub trait Voice: Machine<Command = LiveRequest, Event = LiveEvent> {
     /// The format of the microphone audio it takes.
     const INPUT: AudioFormat;
@@ -324,7 +400,7 @@ struct Part {
 }
 
 /// What became of a tool call's result.
-enum Answer {
+enum Owed {
     Waiting,
     /// Given, and not yet sent.
     Given(String),
@@ -335,7 +411,7 @@ enum Answer {
 struct Call {
     id: String,
     name: String,
-    answer: Answer,
+    answer: Owed,
 }
 
 struct Reply {
@@ -353,13 +429,13 @@ impl Reply {
 
     /// Whether a call of this reply still waits for its result or to be sent.
     fn waits(&self) -> bool {
-        let done = |call: &Call| matches!(call.answer, Answer::Done);
+        let done = |call: &Call| matches!(call.answer, Owed::Done);
         !self.calls.iter().all(done)
     }
 
     fn retire(&mut self) {
         let calls = self.calls.iter_mut();
-        calls.for_each(|call| call.answer = Answer::Done);
+        calls.for_each(|call| call.answer = Owed::Done);
     }
 
     /// Each part with the bytes of this reply's audio before it.
@@ -597,7 +673,7 @@ impl Replies {
         reply.calls.push(Call {
             id: id.to_owned(),
             name: name.to_owned(),
-            answer: Answer::Waiting,
+            answer: Owed::Waiting,
         });
         Ok(true)
     }
@@ -607,15 +683,15 @@ impl Replies {
         let calls = self.kept.iter_mut().flat_map(|reply| &mut reply.calls);
         calls
             .filter(|call| call.id == id)
-            .for_each(|call| call.answer = Answer::Done);
+            .for_each(|call| call.answer = Owed::Done);
     }
 
     /// Give the call `id` its result, to be taken by [`Self::due`].
     pub(crate) fn answer(&mut self, id: &str, output: String) -> Result<(), LiveError> {
         let mut calls = self.kept.iter_mut().flat_map(|reply| &mut reply.calls);
-        let waiting = calls.find(|call| call.id == id && matches!(call.answer, Answer::Waiting));
+        let waiting = calls.find(|call| call.id == id && matches!(call.answer, Owed::Waiting));
         let call = waiting.ok_or_else(|| LiveError::UnknownCall(id.to_owned()))?;
-        call.answer = Answer::Given(output);
+        call.answer = Owed::Given(output);
         Ok(())
     }
 
@@ -626,10 +702,9 @@ impl Replies {
         replies
             .filter(|reply| reply.ended() || !ended)
             .find_map(|reply| {
-                let given = |call: &&mut Call| matches!(call.answer, Answer::Given(_));
+                let given = |call: &&mut Call| matches!(call.answer, Owed::Given(_));
                 let call = reply.calls.iter_mut().find(given)?;
-                let Answer::Given(output) = std::mem::replace(&mut call.answer, Answer::Done)
-                else {
+                let Owed::Given(output) = std::mem::replace(&mut call.answer, Owed::Done) else {
                     return None;
                 };
                 let (call, name) = (call.id.clone(), call.name.clone());

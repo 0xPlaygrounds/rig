@@ -1,14 +1,26 @@
 //! OpenAI Realtime as a live voice machine. [`Realtime`] speaks the
-//! Realtime API's JSON events over any [`LiveWire`]: a WebSocket, where
-//! audio is inside the events, or a wire with a media track beside them.
+//! Realtime API's JSON events over a [`LiveWire`]: a WebSocket with audio
+//! inside the events ([`Realtime::new`]), the data channel of a call whose
+//! audio is on tracks ([`Realtime::for_call`]), or a socket attached to
+//! such a call ([`Realtime::sideband`]).
 //!
 //! The provider detects the person's turns unless
 //! [`manual_turns`](Realtime::manual_turns) is set or the setup's extra
 //! fields turn detection off: the setup as sent decides. A cut cancels a
-//! reply in progress unless the provider reported the person over it and
-//! interrupts replies itself. Where audio is in the events it then
-//! truncates what the provider keeps of the reply to what was heard; on a
-//! wire with a track it has the provider clear its buffer.
+//! reply the provider is still generating unless the provider reported the
+//! person over it and interrupts replies itself. Where audio is in the
+//! events it then truncates what the provider keeps of the reply to what
+//! was heard. On a call the provider paces the track and knows what it
+//! played: the cut has it clear its buffer when that reply is the one it
+//! plays, and it truncates its own record.
+//!
+//! On a call the setup travels with the offer, so the machine sends none,
+//! and a reply ends when the provider stopped playing it, or at the
+//! provider's `response.done` when it plays none of it. A tool result goes
+//! then. A sideband sends the fields its setup holds when it opens, hears
+//! nothing and plays nothing: it takes text, tool results and a close, and
+//! refuses audio, the end of speech and a cut. A tool result any connection
+//! gave settles the call on every other.
 //!
 //! ```no_run
 //! use rig_core::link::socket::Sockets;
@@ -31,11 +43,12 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::OpenAIConfig;
-use crate::error::EncodeError;
-use crate::http_client::{NoBody, Request};
+use crate::error::{EncodeError, ProviderError};
+use crate::http_client::{HttpClientExt, MultipartForm, NoBody, Request};
 use crate::live::{
-    AudioFormat, LiveError, LiveEvent, LiveLane, LiveRequest, LiveSetup, LiveSocket, LiveWire,
-    MIC_STALE, Replies, ReplyStatus, Voice, closed, decode, encode, merged, parse, text, unready,
+    Answer, AudioFormat, AudioRoute, LiveChannel, LiveError, LiveEvent, LiveLane, LiveRequest,
+    LiveSetup, LiveSideband, LiveSocket, LiveWire, MIC_STALE, Replies, ReplyStatus, Voice, closed,
+    decode, encode, merged, parse, text, unready,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -54,6 +67,58 @@ impl OpenAIConfig {
             .uri(url.as_str());
         Ok(self.headers_in_session(request, None).body(NoBody)?)
     }
+
+    /// The handshake request of a socket attached to the Realtime call `call`.
+    pub fn realtime_sideband(&self, call: &str) -> Result<Request<NoBody>, EncodeError> {
+        let url = crate::ws_client::websocket_url(&self.base_url, "realtime")
+            .map_err(EncodeError::request)?;
+        let mut url = url::Url::parse(&url).map_err(EncodeError::request)?;
+        url.query_pairs_mut().append_pair("call_id", call);
+        let request = Request::builder()
+            .method(http::Method::GET)
+            .uri(url.as_str());
+        Ok(self.headers_in_session(request, None).body(NoBody)?)
+    }
+
+    /// The request that begins a Realtime call, without its body: `POST`
+    /// to the calls endpoint, authenticated.
+    pub fn realtime_calls(&self) -> Result<Request<NoBody>, EncodeError> {
+        let url = format!("{}/realtime/calls", self.base_url.trim_end_matches('/'));
+        let request = Request::builder().method(http::Method::POST).uri(url);
+        Ok(self.headers_in_session(request, None).body(NoBody)?)
+    }
+
+    /// Begin a Realtime call: offer the session description `offer` with
+    /// `session`, the setup [`Realtime::for_call`] returned, and take the
+    /// answer. Its id is the call's, which a sideband attaches by.
+    ///
+    /// # Errors
+    ///
+    /// The provider's refusal, with its status and body, or the transport's.
+    pub async fn realtime_call<H: HttpClientExt>(
+        &self,
+        http: &H,
+        session: &Value,
+        offer: String,
+    ) -> Result<Answer, ProviderError> {
+        let (parts, NoBody) = self.realtime_calls()?.into_parts();
+        let form = MultipartForm::new()
+            .text("sdp", offer)
+            .text("session", session.to_string());
+        let sent = http.send_multipart(Request::from_parts(parts, form)).await;
+        let (reply, body) = sent
+            .map_err(ProviderError::from_transport_error)?
+            .into_parts();
+        let body = body.await.map_err(ProviderError::from_transport_error)?;
+        let sdp = String::from_utf8_lossy(&body).into_owned();
+        if !reply.status.is_success() {
+            return Err(ProviderError::from_http_response(reply.status, sdp));
+        }
+        let location = reply.headers.get(http::header::LOCATION);
+        let id = location.and_then(|value| value.to_str().ok()?.rsplit('/').next());
+        let id = id.filter(|id| !id.is_empty()).map(str::to_owned);
+        Ok(Answer { sdp, id })
+    }
 }
 
 /// The OpenAI Realtime machine.
@@ -66,6 +131,12 @@ pub struct Realtime<W = LiveSocket> {
     replies: Replies,
     /// The provider heard the person over the reply in progress, and cancels it itself.
     interrupting: bool,
+    /// The reply the provider plays on its track, and the status its
+    /// generation ended with, once it has.
+    playing: Option<(u64, Option<String>)>,
+    /// The part of a reply's audio the provider last began: the reply, its
+    /// item and its index. A track's frames of that reply are of that part.
+    voiced: (u64, String, u64),
     wire: PhantomData<fn() -> W>,
 }
 
@@ -74,40 +145,78 @@ impl Realtime {
     /// once it is created.
     #[must_use]
     pub fn new(setup: LiveSetup) -> Self {
-        Self::on_wire(setup)
-    }
-}
-
-impl<W> Realtime<W> {
-    /// [`Realtime::new`] for the wire `W`.
-    #[must_use]
-    pub fn on_wire(setup: LiveSetup) -> Self {
-        Self {
-            setup: Some(setup),
-            manual: false,
-            ready: false,
-            interrupts: false,
-            replies: Replies::new(FORMAT),
-            interrupting: false,
-            wire: PhantomData,
-        }
+        Self::on_wire(Some(setup), FORMAT)
     }
 
     /// The app ends the person's turns with [`LiveRequest::EndOfSpeech`]:
-    /// the setup asks for no turn detection.
+    /// the setup asks for no turn detection. On a call or a sideband the
+    /// setup's extra fields say so.
     #[must_use]
     pub fn manual_turns(mut self) -> Self {
         self.manual = true;
         self
     }
 
-    /// How many chunks of audio came for a reply after it was cut.
+    /// A machine for the data channel of a call, and the session the
+    /// call's offer carries: give it to
+    /// [`realtime_call`](OpenAIConfig::realtime_call). The machine sends no
+    /// setup. `heard` is the format the app decodes the call's track to.
+    #[must_use]
+    pub fn for_call(setup: LiveSetup, heard: AudioFormat) -> (Realtime<LiveChannel>, Value) {
+        let mut machine = Realtime::on_wire(None, heard);
+        let model = json!({"model": setup.model});
+        let session = merged(machine.session(setup), Some(model));
+        machine.detects(&session);
+        (machine, session)
+    }
+
+    /// A machine for a socket attached to a call. When it opens it sends
+    /// the instructions, the voice, the tools and the extra fields `setup`
+    /// holds, and leaves what `setup` leaves empty as the call has it.
+    #[must_use]
+    pub fn sideband(setup: LiveSetup) -> Realtime<LiveSideband> {
+        Realtime::on_wire(Some(setup), FORMAT)
+    }
+}
+
+impl<W: LiveWire> Realtime<W> {
+    fn on_wire(setup: Option<LiveSetup>, format: AudioFormat) -> Self {
+        Self {
+            setup,
+            manual: false,
+            ready: false,
+            interrupts: false,
+            replies: Replies::new(format),
+            interrupting: false,
+            playing: None,
+            voiced: (0, String::new(), 0),
+            wire: PhantomData,
+        }
+    }
+
+    /// How many chunks of audio were held back: those that came for a
+    /// reply after it was cut or ended, and those of a track that were
+    /// handed over while the provider played no reply.
     #[must_use]
     pub fn held(&self) -> u64 {
         self.replies.held()
     }
 
-    fn session(&self, setup: LiveSetup, in_band: bool) -> Value {
+    fn session(&self, setup: LiveSetup) -> Value {
+        let voice = setup.voice.map(|voice| json!({"output": {"voice": voice}}));
+        let tools = setup.tools.iter().map(|tool| {
+            json!({"type": "function", "name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
+        });
+        let tools: Vec<_> = tools.collect();
+        // A sideband changes only what its setup holds: the call keeps the rest.
+        if W::AUDIO == AudioRoute::Elsewhere {
+            let instructions = Some(json!({"instructions": setup.instructions}));
+            let instructions = instructions.filter(|_| !setup.instructions.is_empty());
+            let tools = (!tools.is_empty()).then(|| json!({"tools": tools}));
+            let voice = voice.map(|voice| json!({"audio": voice}));
+            let session = merged(json!({"type": "realtime"}), instructions);
+            return merged(merged(merged(session, tools), voice), setup.extra);
+        }
         let detection = match self.manual {
             true => Value::Null,
             false => json!({"type": "server_vad"}),
@@ -116,21 +225,71 @@ impl<W> Realtime<W> {
         let audio = json!({"input": {"turn_detection": detection, "transcription": transcription}, "output": {}});
         // A track's codec is its offer's: the format is named only where audio is in the events.
         let format = json!({"type": "audio/pcm", "rate": FORMAT.rate});
-        let formats =
-            in_band.then(|| json!({"input": {"format": format}, "output": {"format": format}}));
-        let voice = setup.voice.map(|voice| json!({"output": {"voice": voice}}));
+        let formats = (W::AUDIO == AudioRoute::Events)
+            .then(|| json!({"input": {"format": format}, "output": {"format": format}}));
         let audio = merged(merged(audio, formats), voice);
-        let tools = setup.tools.iter().map(|tool| {
-            json!({"type": "function", "name": &*tool.name, "description": tool.description, "parameters": tool.parameters})
-        });
         let session = json!({
             "type": "realtime",
             "output_modalities": ["audio"],
             "instructions": setup.instructions,
             "audio": audio,
-            "tools": tools.collect::<Vec<_>>(),
+            "tools": tools,
         });
         merged(session, setup.extra)
+    }
+
+    /// Read from `session`, the setup as it is sent, who ends the turns
+    /// and whether the provider cancels a reply the person speaks over.
+    fn detects(&mut self, session: &Value) {
+        let detection = session.pointer("/audio/input/turn_detection");
+        let detection = detection.filter(|detection| !detection.is_null());
+        self.manual = detection.is_none();
+        let kept = Some(&Value::Bool(false));
+        self.interrupts = detection.is_some_and(|set| set.get("interrupt_response") != kept);
+    }
+
+    /// Queue the setup, if the machine still holds it.
+    fn configure(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
+        let Some(setup) = self.setup.take() else {
+            return Ok(());
+        };
+        let session = self.session(setup);
+        // A sideband's setup says nothing of the turns: they are the call's.
+        if W::AUDIO != AudioRoute::Elsewhere {
+            self.detects(&session);
+        }
+        send(out, json!({"type": "session.update", "session": session}))
+    }
+
+    /// The session is set up, as `event` describes it.
+    fn set_up(&mut self, event: &Value, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
+        if std::mem::replace(&mut self.ready, true) {
+            return Ok(());
+        }
+        let session = Some(text(event, "/session/id").to_owned()).filter(|id| !id.is_empty());
+        let model = text(event, "/session/model").to_owned();
+        out.emit(LiveEvent::Ready { session, model })
+    }
+
+    /// End `reply` with the provider's `status`, or as cut when its audio
+    /// was cleared, and send the results that waited for its end.
+    fn finish(
+        &mut self,
+        reply: u64,
+        status: &str,
+        cleared: bool,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Result<(), ProviderError> {
+        // A reply the provider cancelled takes no result for its calls.
+        if let Some(cut) = self.replies.end(reply, status == "cancelled") {
+            let status = match status {
+                "completed" if !cut && !cleared => ReplyStatus::Completed,
+                "completed" | "cancelled" => ReplyStatus::Cut,
+                other => ReplyStatus::Other(other.to_owned()),
+            };
+            out.emit(LiveEvent::ReplyEnded { reply, status })?;
+        }
+        self.answer(out)
     }
 
     /// Send the results that may go: those of calls whose reply ended. The
@@ -167,7 +326,7 @@ fn send<P: LiveWire>(out: &mut Tx<P, LiveEvent>, event: Value) -> Result<(), cra
     out.send(LiveLane::Control, event.to_string())
 }
 
-impl<W: LiveWire> Voice for Realtime<W> {
+impl Voice for Realtime {
     const INPUT: AudioFormat = FORMAT;
     const OUTPUT: AudioFormat = FORMAT;
 }
@@ -188,7 +347,14 @@ impl<W: LiveWire> Machine for Realtime<W> {
             Input::Command(command) => return self.ask(now, command, out),
             Input::Closed(close) => return closed(close, out),
             Input::Failed(error) => return Err(error),
-            Input::Opened(_) | Input::Lane(..) | Input::Datagram(_) | Input::Tick => {
+            Input::Opened(_) => {
+                // An attached socket is told of no session: its setup opens it.
+                if W::AUDIO == AudioRoute::Elsewhere {
+                    self.configure(out)?;
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            Input::Lane(..) | Input::Datagram(_) | Input::Tick => {
                 return Ok(ControlFlow::Continue(()));
             }
         };
@@ -198,25 +364,8 @@ impl<W: LiveWire> Machine for Realtime<W> {
         let index = event.get("content_index").and_then(Value::as_u64);
         let part = (text(&event, "/item_id"), index.unwrap_or_default());
         match text(&event, "/type") {
-            "session.created" => {
-                if let Some(setup) = self.setup.take() {
-                    let session = self.session(setup, W::IN_BAND);
-                    // The turns are detected as the setup that is sent says.
-                    let detection = session.pointer("/audio/input/turn_detection");
-                    let detection = detection.filter(|detection| !detection.is_null());
-                    self.manual = detection.is_none();
-                    let kept = Some(&Value::Bool(false));
-                    self.interrupts =
-                        detection.is_some_and(|set| set.get("interrupt_response") != kept);
-                    send(out, json!({"type": "session.update", "session": session}))?;
-                }
-            }
-            "session.updated" if !std::mem::replace(&mut self.ready, true) => {
-                let session =
-                    Some(text(&event, "/session/id").to_owned()).filter(|id| !id.is_empty());
-                let model = text(&event, "/session/model").to_owned();
-                out.emit(LiveEvent::Ready { session, model })?;
-            }
+            "session.created" => self.configure(out)?,
+            "session.updated" if self.setup.is_none() => self.set_up(&event, out)?,
             "input_audio_buffer.speech_started" => {
                 self.interrupting = self.interrupts && self.replies.open().is_some();
                 out.emit(LiveEvent::PersonStarted)?;
@@ -265,16 +414,43 @@ impl<W: LiveWire> Machine for Realtime<W> {
                     return Ok(ControlFlow::Continue(()));
                 };
                 let status = text(&event, "/response/status");
-                // A reply the provider cancelled takes no result for its calls.
-                if let Some(cut) = self.replies.end(reply, status == "cancelled") {
-                    let status = match status {
-                        "completed" if !cut => ReplyStatus::Completed,
-                        "completed" | "cancelled" => ReplyStatus::Cut,
-                        other => ReplyStatus::Other(other.to_owned()),
-                    };
-                    out.emit(LiveEvent::ReplyEnded { reply, status })?;
+                // What the provider still plays of it is the reply's: it ends when that stops.
+                match &mut self.playing {
+                    Some((playing, done)) if *playing == reply && status != "cancelled" => {
+                        *done = Some(status.to_owned());
+                    }
+                    _ => self.finish(reply, status, false, out)?,
                 }
-                self.answer(out)?;
+            }
+            "response.content_part.added" if text(&event, "/part/type") == "audio" => {
+                if let Some(reply) = reply(&self.replies) {
+                    self.voiced = (reply, part.0.to_owned(), part.1);
+                }
+            }
+            "output_audio_buffer.started" if W::AUDIO == AudioRoute::Track => {
+                let reply = self.replies.saying(text(&event, "/response_id"));
+                let before = self.playing.take_if(|playing| Some(playing.0) != reply);
+                // The reply played before this one ends here if its stop never came.
+                if let Some((before, Some(status))) = before {
+                    self.finish(before, &status, false, out)?;
+                }
+                self.playing = self.playing.take().or(reply.map(|reply| (reply, None)));
+            }
+            kind @ ("output_audio_buffer.stopped" | "output_audio_buffer.cleared") => {
+                let named = self.replies.of(text(&event, "/response_id"));
+                let stopped = |playing: &(u64, Option<String>)| Some(playing.0) == named;
+                // A stop that names another reply than the one playing is late: that one goes on.
+                if let Some((reply, Some(status))) =
+                    self.playing.take_if(|playing| stopped(playing))
+                {
+                    self.finish(reply, &status, kind.ends_with("cleared"), out)?;
+                }
+            }
+            "conversation.item.added" | "conversation.item.done"
+                if text(&event, "/item/type") == "function_call_output" =>
+            {
+                // Whichever connection gave the result, the call waits for none.
+                self.replies.cancel(text(&event, "/item/call_id"));
             }
             "conversation.item.truncated" => {
                 let end = event.get("audio_end_ms").and_then(Value::as_u64);
@@ -293,13 +469,45 @@ impl<W: LiveWire> Machine for Realtime<W> {
 
 impl<W: LiveWire> Realtime<W> {
     fn ask(&mut self, now: Duration, command: LiveRequest, out: &mut Tx<W, LiveEvent>) -> Turn {
-        if !self.ready {
-            return unready(&command, out);
-        }
+        let command = match command {
+            // A track sounds from the connection's start: what is read
+            // before the session is ready is no reply's.
+            LiveRequest::Track(early) if !self.ready && W::AUDIO == AudioRoute::Track => {
+                let _held = self.replies.audio(0, ("", 0), early);
+                return Ok(ControlFlow::Continue(()));
+            }
+            command if !self.ready => return unready(&command, out),
+            command => command,
+        };
         match command {
-            LiveRequest::Audio(_) if !W::IN_BAND => {
+            LiveRequest::Audio(_) | LiveRequest::EndOfSpeech | LiveRequest::Cut { .. }
+                if W::AUDIO == AudioRoute::Elsewhere =>
+            {
+                let why =
+                    "a sideband hears and plays nothing: audio, turns and cuts are the call's";
+                out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
+            }
+            LiveRequest::Audio(_) if W::AUDIO == AudioRoute::Track => {
                 let why = "this wire carries the microphone on its media track";
                 out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
+            }
+            LiveRequest::Track(_) if W::AUDIO != AudioRoute::Track => {
+                let why = "this wire has no media track";
+                out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
+            }
+            LiveRequest::Track(data) => {
+                // A frame is of the reply the provider said it plays. Reply 0
+                // is none: a frame handed over outside any reply is held back.
+                let reply = self.playing.as_ref().map_or(0, |playing| playing.0);
+                let (of, item, index) = &self.voiced;
+                let part = if *of == reply {
+                    (item.as_str(), *index)
+                } else {
+                    ("", 0)
+                };
+                if let Some(chunk) = self.replies.audio(reply, part, data) {
+                    out.emit(LiveEvent::Audio(chunk))?;
+                }
             }
             LiveRequest::Audio(samples) => {
                 let append =
@@ -314,10 +522,9 @@ impl<W: LiveWire> Realtime<W> {
             LiveRequest::EndOfSpeech if !self.manual => {}
             LiveRequest::EndOfSpeech => {
                 // After the appends before it, where they share a wire with it.
-                let lane = if W::IN_BAND {
-                    LiveLane::Audio
-                } else {
-                    LiveLane::Control
+                let lane = match W::AUDIO {
+                    AudioRoute::Events => LiveLane::Audio,
+                    AudioRoute::Track | AudioRoute::Elsewhere => LiveLane::Control,
                 };
                 out.send(
                     lane,
@@ -335,7 +542,11 @@ impl<W: LiveWire> Realtime<W> {
                 send(out, json!({"type": "response.create"}))?;
             }
             LiveRequest::Cut { reply, played } => {
-                let open = self.replies.open() == Some(reply);
+                let playing = self.playing.as_ref().filter(|playing| playing.0 == reply);
+                // The provider generates a reply until its `response.done`.
+                let generating = self.replies.open() == Some(reply)
+                    && playing.is_none_or(|playing| playing.1.is_none());
+                let playing = playing.is_some();
                 let unheard = match self.replies.cut(reply, played) {
                     Ok(Some(unheard)) => unheard,
                     Ok(None) => return Ok(ControlFlow::Continue(())),
@@ -345,16 +556,18 @@ impl<W: LiveWire> Realtime<W> {
                     }
                 };
                 // A reply the provider is cancelling itself takes no cancel.
-                if open && !self.interrupting {
+                if generating && !self.interrupting {
                     send(out, json!({"type": "response.cancel"}))?;
                 }
-                // The provider paces a track itself, and drops what it has not sent.
-                if !W::IN_BAND {
+                let in_events = W::AUDIO == AudioRoute::Events;
+                // The provider paces a track itself: it drops what it has
+                // not sent of the reply it plays, and no other reply's.
+                if playing {
                     send(out, json!({"type": "output_audio_buffer.clear"}))?;
-                } else if unheard.is_empty() {
+                } else if !in_events || unheard.is_empty() {
                     out.emit(LiveEvent::NotTruncated { reply })?;
                 }
-                for (item, index, heard) in unheard.into_iter().filter(|_| W::IN_BAND) {
+                for (item, index, heard) in unheard.into_iter().filter(|_| in_events) {
                     let end = u64::try_from(heard.as_millis()).unwrap_or(u64::MAX);
                     send(
                         out,

@@ -30,8 +30,8 @@ use super::GeminiConfig;
 use crate::error::EncodeError;
 use crate::http_client::{NoBody, Request};
 use crate::live::{
-    AudioFormat, LiveEvent, LiveLane, LiveRequest, LiveSetup, LiveSocket, MIC_STALE, Replies,
-    ReplyStatus, Voice, closed, decode, encode, merged, parse, text, unready,
+    AudioFormat, LiveError, LiveEvent, LiveLane, LiveRequest, LiveSetup, LiveSocket, MIC_STALE,
+    Replies, ReplyStatus, Voice, closed, decode, encode, merged, parse, text, unready,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -280,6 +280,10 @@ impl GeminiLive {
                     chunk.to_string(),
                     now.saturating_add(MIC_STALE),
                 )?;
+            }
+            LiveRequest::Track(_) => {
+                let why = "this wire has no media track";
+                out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
             }
             // After the audio before it, on its lane.
             LiveRequest::EndOfSpeech => {

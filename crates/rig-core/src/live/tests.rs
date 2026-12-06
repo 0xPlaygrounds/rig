@@ -5,13 +5,13 @@ use crate::session::{Clock, Session};
 use std::task::Poll;
 
 /// A voice machine on a folded memory link that opened: one socket.
-pub(crate) struct Bench<M: Voice> {
+pub(crate) struct Bench<M: Machine> {
     pub(crate) session: Session<M>,
     pub(crate) link: Memory<M::Link>,
     pub(crate) clock: Manual,
 }
 
-impl<M: Voice> Bench<M>
+impl<M: Machine<Command = LiveRequest, Event = LiveEvent>> Bench<M>
 where
     M::Link: Protocol<Up = String, Down = String, Lane = LiveLane, Mode = Ordered>,
 {
