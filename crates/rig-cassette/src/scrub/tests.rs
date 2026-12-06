@@ -1756,6 +1756,7 @@ fn uninspectable_captures_retain_only_metadata_for_both_purposes() {
     let secret = "uninspectable-arbitrary-material";
     let malformed = format!("{{\"message\":\"{secret}\"");
     let partial_sse = format!("data: {secret}\n");
+    let marked_sse = "data: {\"$serde_json::private::Number\":\"1\",\"a\":1,\"a\":2}\n\n";
     let multipart = format!(
         "--sample\r\nContent-Disposition: form-data; name=\"file\"\r\nAuthorization Bearer {secret}\r\n\r\nhello\r\n--sample--\r\n"
     );
@@ -1772,6 +1773,7 @@ fn uninspectable_captures_retain_only_metadata_for_both_purposes() {
                 b"\xff\x00private-container",
             ),
             ("text/event-stream", None, partial_sse.as_bytes()),
+            ("text/event-stream", None, marked_sse.as_bytes()),
             (
                 "application/jsonl",
                 None,
@@ -2713,6 +2715,51 @@ fn unique_json_preserves_scalar_types_and_rejects_nested_duplicates() {
         assert_eq!(decode_json(source), Err(JsonFailure::DuplicateKey));
     }
     assert_eq!(decode_json("{not JSON}"), Err(JsonFailure::Invalid));
+    // A private marker key is no JSON at any depth or escaping; as a string value it is text.
+    let marked = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#;
+    let (deep, escaped) = (format!("[[[{marked}]]]"), marked.replace('$', "\\u0024"));
+    for source in [marked, &*deep, &*escaped] {
+        assert_eq!(decode_json(source), Err(JsonFailure::Invalid), "{source}");
+    }
+    assert_eq!(decode_json(&json!(marked).to_string()), Ok(json!(marked)));
+}
+
+#[test]
+fn decode_json_answers_as_the_unmarked_decode_does_but_for_a_marker_key_it_would_read() {
+    use JsonFailure::{DuplicateKey, Invalid};
+    // `M` is a marker. `+`: a key is one. Then the answer's initial, `?` by feature.
+    let rows = r#"
+-O {"a":["M",":"],"b":"\"M\":","\"M":1}
+-O {"t":0.7,"n":-0}
+-? {"n":1e400}
++I {"M":"1"}
++I {"M":1}
++I {"a":"\\","M":"1"}
++I {"M":"1"} x
++I {"M":"1"
++D {"M":"1","a":1,"a":2}
++D {"a":1,"a":2,"M":"1"}
++D [{"x":{"M":"1","a":1,"a":2}}]
++D [{"x":{"a":1,"a":2}},{"M":"1"}]
++D [{"M":"1"},{"a":1,"a":2}
+"#;
+    for (code, text) in rows.lines().filter_map(|row| row.split_once(' ')) {
+        let text = &text.replace('M', "$serde_json::private::RawValue");
+        let (mut repeat, mut walk) = (false, serde_json::Deserializer::from_str(text));
+        let walked = serde::de::DeserializeSeed::deserialize(UniqueJson(&mut repeat), &mut walk);
+        let unmarked = match walked {
+            Ok(()) if walk.end().is_ok() => serde_json::from_str(text).map_err(|_| Invalid),
+            _ if repeat => Err(DuplicateKey),
+            _ => Err(Invalid),
+        };
+        let law = unmarked.and_then(|json| code.starts_with('-').then_some(json).ok_or(Invalid));
+        assert_eq!(decode_json(text), law, "{text}");
+        let answer = law.map_or_else(|failure| format!("{failure:?}"), |_| "Ok".to_owned());
+        assert!(
+            answer.starts_with(code.trim_matches(['+', '-', '?'])),
+            "{text}"
+        );
+    }
 }
 
 #[cfg(feature = "http")]
@@ -3505,4 +3552,136 @@ fn cassettes_scrub_quoted_team_ids_and_refuse_unscrubbed_ones() {
             "{kept}"
         );
     }
+}
+
+/// The last check reads each distinct text once, and at most `SEARCH` bytes
+/// for each byte it is given: a string past that is found, not searched on.
+#[test]
+fn the_last_check_reads_a_bounded_number_of_bytes() {
+    let mut scrubber = Scrubber::default();
+    scrubber.learn_header("authorization", "Bearer opaque-sweep-7731");
+    let mut nested = json!({"k": 1}).to_string();
+    for _ in 0..12 {
+        nested = json!(nested).to_string();
+    }
+    let mut quoted = String::from("harmless");
+    for _ in 0..30 {
+        quoted = format!("%22{}%22", quoted.replace('%', "%25"));
+    }
+    // Thirty percent layers beside thirty of escapes: each pair of depths is a distinct text.
+    let grid = format!(r"%{}41\u005c{}u0041", "25".repeat(29), "u005c".repeat(29));
+    for (text, found) in [(nested, false), (quoted, false), (grid, true)] {
+        READ.set(0);
+        assert_eq!(scrubber.finds(&json!([text])), found, "{text}");
+        let (read, given) = (READ.get(), text.len() + 1);
+        println!("given {given} bytes: read {read}");
+        assert!(read <= SEARCH * given, "{text}");
+    }
+}
+
+/// A string holding JSON that repeats a key is read like any other text:
+/// the secret inside is found, and a clean one is not refused.
+#[test]
+fn the_last_check_reads_json_in_a_string_that_repeats_a_key() {
+    let mut scrubber = Scrubber::default();
+    scrubber.learn_header("authorization", "Bearer canary-7731");
+    let payload = r#"{"a":1,"a":2,"k":"canary\u002d7731"}"#;
+    assert!(scrubber.finds(&json!({"type": "told", "payload": payload})));
+    let clean = [
+        r#"{"a":1,"a":2}"#,
+        r#"{"a":1,"b":{"a":2}}"#,
+        "[DONE",
+        r#"{"loc"#,
+        r#""said" she"#,
+    ];
+    assert!(!scrubber.finds(&json!(clean)));
+}
+
+/// The last check reads a JSON escape wherever it is written: in JSON a
+/// parser refuses, in a fragment, and in a number written with an exponent.
+#[test]
+fn the_last_check_reads_escapes_in_text_that_is_not_json() {
+    let mut scrubber = Scrubber::default();
+    scrubber.learn_header("authorization", "Bearer canary-7731");
+    scrubber.learn_header("authorization", "Bearer 12345678");
+    let escaped = r#""canary\u002d7731""#;
+    let deep = format!("{}{escaped}{}", "[".repeat(160), "]".repeat(160));
+    let told = |payload: &str| json!({"type": "told", "payload": payload}).to_string();
+    for (found, message) in [
+        (true, told(&format!(r#"{{"k":{escaped},"n":1e400}}"#))),
+        (true, told(&format!(r#"{{"k":{escaped},"s":"\ud800"}}"#))),
+        (
+            true,
+            told(&format!(
+                r#"{{"k":{}{escaped}{}}}"#,
+                "[".repeat(129),
+                "]".repeat(129)
+            )),
+        ),
+        (true, json!({"type": "told", &deep: 1}).to_string()),
+        (true, told(&format!(r#"{{"k":{escaped}"#))),
+        (true, told(r#"{"n":1.2345678e7}"#)),
+        (false, told(r#"{"a":1,"a":2"#)),
+        (
+            false,
+            told(r#"{"k":"canary\u002e7731","s":"\ud800\q","n":[1e400,1.2345679e7]}"#),
+        ),
+    ] {
+        assert_eq!(scrubber.finds(&json!([message])), found, "{message}");
+    }
+}
+
+/// The last check finds a learned value under every spelling of at most four
+/// layers, each some or all characters escaped (a `%` or not), a form value
+/// or a JSON string.
+#[test]
+fn the_last_check_finds_a_secret_under_any_four_layers() {
+    let layer = |text: String, kind: usize| -> String {
+        let escaped = |some: &str| {
+            let escape = |c: char| {
+                c.is_ascii() && !c.is_alphanumeric() && (some.is_empty() || some.contains(c))
+            };
+            let spell = |c: char| {
+                if escape(c) {
+                    format!("%{:02x}", u32::from(c))
+                } else {
+                    c.to_string()
+                }
+            };
+            text.chars().map(spell).collect()
+        };
+        match kind {
+            0 => escaped(""),
+            1 => escaped("%-=\"\\/"),
+            4 => escaped("-=\"\\/"),
+            2 => url::form_urlencoded::Serializer::new(String::new())
+                .append_key_only(&text)
+                .finish(),
+            _ => json!(text).to_string(),
+        }
+    };
+    let secrets = ["left+right-secret", "a b+c=d", r"back\slash/secret-7731"];
+    let mut scrubber = Scrubber::default();
+    for secret in secrets {
+        scrubber.learn_header("authorization", &format!("Bearer {secret}"));
+    }
+    let mut missed = Vec::new();
+    for (layers, kinds) in
+        (0..=4).flat_map(|layers| (0..5_usize.pow(layers)).map(move |kinds| (layers, kinds)))
+    {
+        let spelled = |text: &str| {
+            (0..layers).fold(text.to_owned(), |text, at| {
+                layer(text, kinds / 5_usize.pow(at) % 5)
+            })
+        };
+        for text in secrets.map(spelled) {
+            if !scrubber.finds(&json!({&text: 1})) || !scrubber.finds(&json!([text])) {
+                missed.push(text);
+            }
+        }
+        // The same layers over a value nobody learned are clean, so no bound answered.
+        let clean = spelled("left right+secret=");
+        assert!(!scrubber.finds(&json!([clean])), "{clean}");
+    }
+    assert_eq!(missed, [""; 0]);
 }

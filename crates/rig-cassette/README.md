@@ -269,8 +269,14 @@ Call `drive` once for a cassette session: time zero is the first call's start.
 
 Recording dials the real upstream origin with `live_backend` and copies each
 message to the tape as the session hands it over or reads it: a message it
-sends is held once the live socket took it. The rules and the capture read
-one parse of each message; the session's last scrub parses what is held again.
+sends is held once the live socket took it. The rules and the capture share
+one checked decode of each message, which reads its text twice; the session's
+last scrub decodes what is held again. One more pass over each message comes
+first: a syntax check that builds no value and has no limit of depth or of a
+number's size. Text that is not one complete JSON document is plain text to the
+rules, a fragment that repeats a key included. A document that repeats a key,
+or that the decode cannot hold (a number out of range, nesting past its limit),
+refuses the recording, and on replay it matches no entry.
 `LinkRules::before_send` may refuse a text message or a close by returning
 `false`. `LinkRules::classify` names the layout a message is held by:
 `Layout::Whole`, or `Layout::Fields` with the fields kept, by JSON pointer
@@ -290,13 +296,23 @@ after the test ended. While recording, the session gets a transport error
 by its kind and without its text.
 
 When a session that dialled a link finishes, every value its scrubber learned
-as a secret is searched for in the fixture it would write: in every key, name,
-string and number, as written, percent-decoded, and inside the JSON a string
-holds. One that survives refuses the recording, and only the marks are kept.
-The marks and each refusal's text pass the same search. The search finds a
-value by the scrubber's own matching rules, which match a secret shorter than
-eight characters at word boundaries only and read `+` in a percent-encoded
-string as a space.
+as a secret is searched for in the fixture it would write. The fixture is read
+as written, in every key, string and number it parses to, and in each base64
+body decoded as text. Each text read gives more texts to read: itself
+percent-decoded whole, with `+` kept and with `+` read as a space, itself with
+its JSON string escapes undone, and each number in it as JSON writes it. So a
+value is found under any number of those layers, whether or not the text is
+JSON, is complete, or repeats a key. Each distinct text is read once. The
+search stops at the first value found, or when the next text would take it
+past 64 bytes read for each byte it was given. Either refuses the recording
+with the same sentence, so a refusal does not prove a secret was found: text
+with that many distinct decodings is refused unread. Only the marks are kept,
+and not those that fail the same search. Each refusal's text passes it too,
+and so does the sentence said for a withheld refusal, which becomes `??` when
+it fails. The search finds a value by the scrubber's own matching rules, which
+match a secret shorter than eight characters at word boundaries only. It does
+not find a value spelled another way: in base64 outside a fixture body, in
+hex, in another letter case, or cut short.
 
 Text of a message or of a close reason is held only after the scrubber read
 the whole of it, so a credential one field names is removed from every
@@ -304,9 +320,20 @@ field. A failed test or a refused recording that dialled a link keeps no
 exchange at all, HTTP ones included: its attempt file holds one line for the
 dial and one for each entry reached, with the exchange's number, the entry's
 number, direction and kind, and the engine's name for what refused it
-(`before_send`, `classify`, `layout`, `duplicate key`, `binary`, `control`,
-`payload`, `unsafe`, `transport error`). Its messages name no request line. A replay
-that fails names entries, directions, kinds and, for a mismatch, the JSON
+(`before_send`, `classify`, `layout`, `duplicate key`, `json limit`, `binary`,
+`control`, `payload`, `unsafe`, `transport error`). Text with an object key that begins
+`$serde_json::private::`, at any depth, is not JSON to the scrubber or to a
+comparison: serde_json reads an object whose first key is one of those
+markers as the JSON its string holds, and which ones depends on its features.
+A link message that is such a document is refused as `json limit`. A close
+reason, a string value, an SSE `data` field and a body of no JSON media type
+are scrubbed and compared as the text they are; where the body or `data` field
+also repeats a key the body is withheld, as any that repeats one is. A body of a JSON
+or JSON lines media type is withheld, and so is the whole of a multipart body
+with a part that would itself be withheld and, with the `bedrock` feature, of
+an event stream with such a payload: the fixture keeps the body's length and
+content type, and replay refuses the exchange. Its messages name no request line. A replay that fails
+names entries, directions, kinds and, for a mismatch, the JSON
 pointer of the first difference by the recording's keys, and no value.
 
 A recording that holds a link is written to its fixture only when
@@ -315,6 +342,11 @@ no key and restores the fixture if that replay fails.
 
 A rejected dial is answered at its recorded time on the link clock, so a
 connect timeout that is shorter comes first, as it does for an accepted one.
+Its body is captured as an HTTP reply's is, and so are its headers: replay
+returns the ones the response header allowlist kept, so never the live reply's
+`content-length`, `connection` or `upgrade`. One that is withheld is no reply
+to serve: replay fails that dial at once, naming no request line, and `finish`
+reports it.
 A send the gate refuses on replay matches no entry: it is a mismatch at the
 message's root.
 
@@ -360,6 +392,15 @@ timed out, and leaves its tape unplayed. On a tape:
   the nearest earlier event like the second, if there is one, was read;
 - `finish` fails with the first failure a link kept, and otherwise with
   `LinkUnplayed` while an entry was not played.
+
+A number in JSON is compared as decoded, not as written. The rest of this
+paragraph holds in a build without serde_json's `arbitrary_precision` feature.
+The decoder holds an integer or an `f64`: an integer when the number has no
+fraction or exponent and fits `u64`, or `i64` below zero; otherwise the nearest
+`f64`, which `-0` is too. An integer equals only the same integer and a float
+only an equal float. So `1.0` is not `1`, `1e2` is not `100` and `-0` is not
+`0`, while `-0`, `0.0` and `-0.0` are equal, as are two decimals that decode to
+one float.
 
 No rule reads a recorded time. Replay time is virtual: `Links::clock()` is a
 `rig_core::session::Clock` that only `Links::drive` moves. The driver polls

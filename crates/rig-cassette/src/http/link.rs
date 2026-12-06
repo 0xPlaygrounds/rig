@@ -41,7 +41,7 @@ use super::{
     unplayed_matching_index,
 };
 use crate::lock;
-use crate::scrub::{Scrubber, decode_json};
+use crate::scrub::{RequestBodyRef, Scrubber, decode_json, header_pairs};
 
 mod media;
 mod player;
@@ -188,7 +188,7 @@ impl Entry {
         let Some(text) = &self.text else {
             return Ok(());
         };
-        let Ok(message) = decode_json(text) else {
+        let Ok(Some(message)) = document(text) else {
             let plain = self.media.is_empty() && !media::payload(text);
             return plain
                 .then_some(())
@@ -359,7 +359,7 @@ fn kind(frame: &Frame) -> &'static str {
     }
 }
 
-/// One message as the rules see it, parsed once.
+/// One message as the rules see it, from the one decode the capture shares.
 pub enum Message<'a> {
     /// A text message that is JSON.
     Json(&'a Value),
@@ -476,11 +476,7 @@ fn capture(
         }
         Frame::Text(text) => (text.as_str(), false),
     };
-    let mut json = match decode_json(text) {
-        Ok(json) => Some(json),
-        Err(crate::scrub::JsonFailure::DuplicateKey) => return Err("duplicate key"),
-        Err(crate::scrub::JsonFailure::Invalid) => None,
-    };
+    let mut json = document(text)?;
     let message = json.as_ref().map_or(Message::Text(text), Message::Json);
     let media = match (layout(&message)?, &mut json) {
         (Layout::Whole, _) => Vec::new(),
@@ -494,6 +490,21 @@ fn capture(
         binary,
         ..Entry::at(dir, 0)
     }))
+}
+
+/// What a text message is to a link: `None`, plain text, unless it is one
+/// complete JSON document by a syntax check that builds no value and has no
+/// limit. A document is then decoded, and one that repeats a key or that the
+/// decode cannot hold is refused, by the name of which.
+fn document(text: &str) -> std::result::Result<Option<Value>, &'static str> {
+    let mut syntax = serde_json::Deserializer::from_str(text);
+    let whole = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut syntax);
+    match decode_json(text) {
+        _ if whole.is_err() || syntax.end().is_err() => Ok(None),
+        Ok(json) => Ok(Some(json)),
+        Err(crate::scrub::JsonFailure::DuplicateKey) => Err("duplicate key"),
+        Err(crate::scrub::JsonFailure::Invalid) => Err("json limit"),
+    }
 }
 
 /// Check `message` against the fields `kept` lists, and take each media
@@ -943,11 +954,17 @@ async fn replay(
             return Err(Error::permanent(std::io::Error::other(diagnostic)));
         };
         interaction.consumed = true;
-        let reply = &interaction.reply;
-        let body = match &reply.body {
-            ReplayBody::Whole(body) => String::from_utf8_lossy(body).into_owned(),
-            ReplayBody::Sse(_) => String::new(),
+        let (reply, asked) = (&interaction.reply, &interaction.when.withheld);
+        // A dial's reply is parsed whole, never in chunks: the other arm is no reply.
+        let (ReplayBody::Whole(body), None, None) = (&reply.body, asked, &reply.withheld) else {
+            // Refused as an HTTP exchange recorded without a body is.
+            let diagnostic = format!("interaction {index}, a dial, was recorded without a body");
+            state.misses.push(ReplayMiss {
+                diagnostic: diagnostic.clone(),
+            });
+            return Err(Error::permanent(std::io::Error::other(diagnostic)));
         };
+        let body = String::from_utf8_lossy(body).into_owned();
         (index, link, (reply.status, reply.headers.clone(), body))
     };
     let (status, headers, body) = reply;
@@ -1139,7 +1156,7 @@ async fn record(
     let mut named = named.chain([request.method().to_string()]);
     let named = {
         let mut scrubber = lock(&recorder.scrubber);
-        scrubber.learn_request(uri.as_str(), crate::scrub::header_pairs(request.headers()));
+        scrubber.learn_request(uri.as_str(), header_pairs(request.headers()));
         named.any(|name| scrubber.scrub_text(&name) != name)
     };
     if named {
@@ -1175,7 +1192,7 @@ async fn record(
     };
     if let Some((headers, body)) = replied {
         let mut scrubber = lock(&recorder.scrubber);
-        scrubber.learn_request("", crate::scrub::header_pairs(headers));
+        scrubber.learn_request("", header_pairs(headers));
         scrubber.learn_body(body);
     }
     let socket = match dialled {
@@ -1192,7 +1209,19 @@ async fn record(
                         tape: Vec::new(),
                         rejected_us: Some(since(*zero.get_or_init(Instant::now))),
                     };
-                    recorder.keep(number, reply(*status, headers, body, Some(rejected)));
+                    // Its body is captured as an HTTP reply's is: scrubbed, or withheld.
+                    let (none, text) = (RequestBodyRef::Bytes(b""), header_pairs(headers));
+                    let mut scrubber = lock(&recorder.scrubber);
+                    let raw = Some(body.as_bytes());
+                    let prepared = scrubber.prepare_exchange_with_headers("", [], none, text, raw);
+                    let withheld = prepared.response_withheld().cloned();
+                    let body = prepared.response_body.map(|it| scrubber.scrub_prepared(it));
+                    let body = String::from_utf8_lossy(body.as_deref().unwrap_or_default());
+                    let mut kept = reply(*status, headers, &body, Some(rejected));
+                    if withheld.is_some() {
+                        (kept.then.body, kept.then.withheld) = (None, withheld);
+                    }
+                    recorder.keep(number, kept);
                 }
                 Err(Error::InvalidStatusCodeWithDetails { .. }) | Ok(_) => {
                     recorder.refuse(UNREADABLE.to_owned());

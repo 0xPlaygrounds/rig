@@ -510,7 +510,55 @@ impl<'de> serde::de::Visitor<'de> for UniqueJson<'_> {
 
 #[cfg(test)]
 thread_local!(pub(crate) static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[cfg(test)]
+thread_local!(static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
+/// The bytes `Scrubber::finds` may read for each byte it is given.
+#[cfg(any(feature = "http", test))]
+const SEARCH: usize = 64;
+
+/// `text` with each JSON string escape undone, and half a surrogate pair as
+/// U+FFFD. A backslash that starts no escape is kept.
+#[cfg(any(feature = "http", test))]
+fn unescaped(text: &str) -> String {
+    let (mut units, mut rest) = (Vec::with_capacity(text.len()), text);
+    while let Some((kept, escape)) = rest.split_once('\\') {
+        units.extend(kept.encode_utf16());
+        let hex = escape.strip_prefix('u').and_then(|hex| hex.get(..4));
+        let hex = hex.filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let hex = hex.and_then(|hex| Some((u16::from_str_radix(hex, 16).ok()?, 5)));
+        let short = escape.chars().next().and_then(|c| r#""\/bfnrt"#.find(c));
+        let short = short.and_then(|at| Some((u16::from(*b"\"\\/\x08\x0c\n\r\t".get(at)?), 1)));
+        let (unit, len) = hex.or(short).unwrap_or((u16::from(b'\\'), 0));
+        units.push(unit);
+        rest = escape.get(len..).unwrap_or_default();
+    }
+    units.extend(rest.encode_utf16());
+    String::from_utf16_lossy(&units)
+}
+
+/// Every key, string and number in `value`, as text.
+#[cfg(any(feature = "http", test))]
+fn collect_texts(value: &Value, texts: &mut Vec<String>) {
+    match value {
+        Value::String(text) => texts.push(text.clone()),
+        Value::Number(number) => texts.push(number.to_string()),
+        Value::Object(map) => map.iter().for_each(|(key, field)| {
+            texts.push(key.clone());
+            collect_texts(field, texts);
+        }),
+        Value::Array(items) => items.iter().for_each(|item| collect_texts(item, texts)),
+        Value::Bool(_) | Value::Null => {}
+    }
+}
+
+/// `text` as JSON with no repeated key, read twice: for a repeat, then to a
+/// value. `DuplicateKey` is a repeat where it is read, in a complete document
+/// or not. `Invalid` is any other failure, a document the parser cannot hold
+/// included. A link tells those apart by syntax first, in `link::document`.
+/// Invariant: the answer is that of those two reads alone, but their `Ok` is
+/// `Invalid` when a key in the text begins as serde_json's private markers do:
+/// `Value` reads that object as what the key's string spells.
 pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
     use serde::de::DeserializeSeed;
     #[cfg(test)]
@@ -518,8 +566,20 @@ pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
     let mut duplicate = false;
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let checked = UniqueJson(&mut duplicate).deserialize(&mut deserializer);
+    // Asked of the text, since a number can reach a visitor under such a key. In a
+    // document, a `"` before `$` opens a string unless a backslash is before it.
+    let starts = text.match_indices('$').chain(text.match_indices('\\'));
+    let mut marks = starts.filter_map(|(at, _)| {
+        let (before, tail) = text.split_at_checked(at.checked_sub(1)?)?;
+        let open = tail.starts_with("\"$") || tail.starts_with("\"\\u0024");
+        let read = || serde_json::Deserializer::from_str(tail).into_iter::<String>();
+        let mut key = (open && !before.ends_with('\\')).then(read)?;
+        let name = key.next()?.ok()?;
+        let colon = tail.get(key.byte_offset()..)?.trim_start().starts_with(':');
+        Some(colon && name.starts_with("$serde_json::private::"))
+    });
     match checked {
-        Ok(()) if deserializer.end().is_ok() => {
+        Ok(()) if deserializer.end().is_ok() && !marks.any(|marked| marked) => {
             serde_json::from_str::<Value>(text).map_err(|_| JsonFailure::Invalid)
         }
         _ if duplicate => Err(JsonFailure::DuplicateKey),
@@ -1662,28 +1722,41 @@ impl Scrubber {
         self.scrub_json_in(key, value, context);
     }
 
-    /// Whether a value this scrubber learned as a secret is anywhere in
-    /// `value`: in a key, a string or a number at any depth, as it is or
-    /// percent-decoded, or in the JSON a string holds.
+    /// Whether a value this scrubber learned as a secret is in a key, a
+    /// string or a number of `value`, or in a text one of those decodes to:
+    /// percent-decoded whole with a `+` kept or read as a space, with its
+    /// JSON escapes undone, or a number in it written as JSON writes it, each
+    /// however many times over. Each distinct text is read once, and at most
+    /// `SEARCH` bytes for each byte given. It answers found past that.
     #[cfg(any(feature = "http", test))]
     pub(crate) fn finds(&self, value: &Value) -> bool {
-        let known = |text: &str| {
-            let mut learned = self.learned.iter();
-            learned.any(|secret| secret_occurs(text.as_bytes(), &secret.value))
-        };
-        let has = |text: &str| {
-            let mut decoded = url::form_urlencoded::parse(text.as_bytes());
-            known(text) || decoded.any(|(name, value)| known(&name) || known(&value))
-        };
-        match value {
-            Value::String(text) => {
-                has(text) || decode_json(text).is_ok_and(|json| self.finds(&json))
+        let mut texts = Vec::new();
+        collect_texts(value, &mut texts);
+        let mut left = SEARCH * texts.iter().map(|text| text.len() + 1).sum::<usize>();
+        let mut read = std::collections::HashSet::new();
+        while let Some(text) = texts.pop() {
+            if read.contains(&text) {
+                continue;
             }
-            Value::Object(map) => map.iter().any(|(key, field)| has(key) || self.finds(field)),
-            Value::Array(items) => items.iter().any(|item| self.finds(item)),
-            Value::Number(number) => has(&number.to_string()),
-            Value::Bool(_) | Value::Null => false,
+            let mut learned = self.learned.iter();
+            let known = |secret: &LearnedSecret| secret_occurs(text.as_bytes(), &secret.value);
+            if text.len() >= left || learned.any(known) {
+                return true;
+            }
+            left -= text.len() + 1;
+            #[cfg(test)]
+            READ.set(READ.get() + text.len() + 1);
+            // An escaped `&` keeps the form decoder from splitting the string.
+            let form = text.replace('&', "%26");
+            texts.push(decode_form_component(&form.replace('+', "%2B")));
+            texts.push(decode_form_component(&form));
+            texts.push(unescaped(&text));
+            let runs = text.split(|c| !matches!(c, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'));
+            let number = |run: &str| Some(run.parse::<serde_json::Number>().ok()?.to_string());
+            texts.extend(runs.filter_map(number));
+            read.insert(text);
         }
+        false
     }
 
     fn scrub_json_in(&mut self, key: Option<&str>, value: &mut Value, context: JsonContext) {

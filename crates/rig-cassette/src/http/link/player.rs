@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use super::{Dir, Entry, LinkRules, Message, held};
 use crate::http::{CassetteError, LinkEntry};
-use crate::scrub::{Scrubber, canonical_json, decode_json};
+use crate::scrub::{Scrubber, canonical_json};
+
+#[cfg(test)]
+thread_local!(pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 /// What the session handed to the taped socket.
 pub(crate) enum Sent {
@@ -35,6 +38,9 @@ pub(crate) struct Player {
     tape: Vec<Entry>,
     /// Each `text` entry as canonical JSON, when it is JSON.
     json: Vec<Option<Value>>,
+    /// For each entry, the first `up` entry at or after it that is a cause
+    /// of what follows it: a close always is, and a message the rules mark.
+    cause: Vec<usize>,
     rules: LinkRules,
     scrubber: Scrubber,
     /// The entries before it that are `up` were matched.
@@ -55,8 +61,22 @@ impl Player {
         let json = tape
             .iter()
             .map(|entry| canonical_json(entry.text.as_deref()?));
+        let json: Vec<Option<Value>> = json.collect();
+        let mut next = tape.len();
+        let mut cause = Vec::from_iter(tape.iter().zip(&json).enumerate().rev().map(
+            |(at, (entry, json))| {
+                let json = json.as_ref();
+                let marked = json.is_some_and(|json| rules.causes.iter().any(|like| like.is(json)));
+                if entry.dir == Dir::Up && (marked || entry.close.is_some()) {
+                    next = at;
+                }
+                next
+            },
+        ));
+        cause.reverse();
         Self {
-            json: json.collect(),
+            json,
+            cause,
             path,
             interaction,
             tape,
@@ -80,19 +100,11 @@ impl Player {
 
     /// The first entry at or after `from` that goes `dir`.
     fn next(&self, dir: Dir, from: usize) -> Option<usize> {
-        (from..self.tape.len()).find(|index| self.tape.get(*index).is_some_and(|e| e.dir == dir))
-    }
-
-    /// Whether the `up` entry is a cause of what follows it: a close always
-    /// is, and a message when the rules mark it.
-    fn causes(&self, entry: usize) -> bool {
-        let json = self.json.get(entry).and_then(Option::as_ref);
-        let marked = json.is_some_and(|json| self.rules.causes.iter().any(|like| like.is(json)));
-        marked
-            || self
-                .tape
-                .get(entry)
-                .is_some_and(|entry| entry.close.is_some())
+        (from..self.tape.len()).find(|index| {
+            #[cfg(test)]
+            STEPS.set(STEPS.get() + 1);
+            self.tape.get(*index).is_some_and(|e| e.dir == dir)
+        })
     }
 
     /// R1 and R6: the session hands over its next message. It is the next
@@ -158,31 +170,28 @@ impl Player {
             // Described and held as the recording was when written, then
             // compared. Text the gate refuses is held by no tape, and differs
             // from any entry.
-            Sent::Text(text) => {
-                let (json, media) = self.described(&text);
-                match held(&mut self.scrubber, &text, json) {
-                    Err(_) => Some(String::new()),
-                    Ok(sent) => {
-                        let held = &recorded.media;
-                        let recorded = recorded.text.as_deref().unwrap_or_default();
-                        // A duplicate key has no canonical form, and is never compared as text.
-                        // Text that is not JSON is `None`, and equals only the same text.
-                        let json = |text: &str| match crate::scrub::decode_json(text) {
-                            Ok(value) => Ok(Some(rig_core::json_utils::canonical(value))),
-                            Err(crate::scrub::JsonFailure::DuplicateKey) => Err(()),
-                            Err(crate::scrub::JsonFailure::Invalid) => Ok(None),
-                        };
-                        match (json(recorded), json(&sent)) {
-                            (Ok(Some(recorded)), Ok(Some(sent))) => {
-                                let text = difference(&recorded, &sent, String::new());
-                                text.or_else(|| (*held != media).then(|| "/media".to_owned()))
-                            }
-                            (Ok(None), Ok(None)) if recorded == sent => None,
-                            _ => Some(String::new()),
+            Sent::Text(text) => match self
+                .described(&text)
+                .and_then(|(json, media)| Ok((held(&mut self.scrubber, &text, json)?, media)))
+            {
+                Err(_) => Some(String::new()),
+                Ok((sent, media)) => {
+                    let held = &recorded.media;
+                    let recorded = recorded.text.as_deref().unwrap_or_default();
+                    // A refused document has no canonical form, and is never compared as text.
+                    // Text that is no document is `None`, and equals only the same text.
+                    let canonical = rig_core::json_utils::canonical;
+                    let json = |text| super::document(text).map(|json| json.map(canonical));
+                    match (json(recorded), json(&sent)) {
+                        (Ok(Some(recorded)), Ok(Some(sent))) => {
+                            let text = difference(&recorded, &sent, String::new());
+                            text.or_else(|| (*held != media).then(|| "/media".to_owned()))
                         }
+                        (Ok(None), Ok(None)) if recorded == sent => None,
+                        _ => Some(String::new()),
                     }
                 }
-            }
+            },
         };
         if let Some(pointer) = differs {
             let at = self.place(at);
@@ -194,20 +203,24 @@ impl Player {
 
     /// A sent message decoded, as the recorder would hold it: each field its
     /// layout names as media taken out and described. A message the rules
-    /// refuse is compared as it was sent.
-    fn described(&self, text: &str) -> (Option<Value>, Vec<super::Media>) {
-        let Ok(sent) = decode_json(text) else {
-            return (None, Vec::new());
+    /// refuse is compared as it was sent, and a document a link refuses is
+    /// that refusal.
+    fn described(
+        &self,
+        text: &str,
+    ) -> std::result::Result<(Option<Value>, Vec<super::Media>), &'static str> {
+        let Some(sent) = super::document(text)? else {
+            return Ok((None, Vec::new()));
         };
         let mut message = sent.clone();
         let described = match (self.rules.classify)(Dir::Up, &Message::Json(&sent)) {
             Some(super::Layout::Fields(kept)) => super::described(&mut message, kept).ok(),
             _ => None,
         };
-        match described {
+        Ok(match described {
             Some(media) => (Some(message), media),
             None => (Some(sent), Vec::new()),
-        }
+        })
     }
 
     /// R2 and R3: the next `down` entry in tape order, once every `up` entry
@@ -216,9 +229,8 @@ impl Player {
         let Some(waits) = self.next(Dir::Down, self.released) else {
             return Due::Done;
         };
-        let unsent = (self.sent..waits).filter(|index| self.next(Dir::Up, *index) == Some(*index));
-        match unsent.into_iter().find(|index| self.causes(*index)) {
-            Some(by) => Due::Blocked { waits, by },
+        match self.cause.get(self.sent).filter(|by| **by < waits) {
+            Some(by) => Due::Blocked { waits, by: *by },
             None => Due::At(waits, self.tape.get(waits).map_or(0, |entry| entry.us)),
         }
     }

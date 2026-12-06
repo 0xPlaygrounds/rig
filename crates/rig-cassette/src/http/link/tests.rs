@@ -65,7 +65,7 @@ fn message(kind: &str) -> String {
 /// A tape entry: `open`, `close`, `close:<code>:<reason>`, or a text message.
 fn entry((dir, us, what): &(Dir, u64, &str)) -> Entry {
     let mut entry = Entry::at(*dir, *us);
-    match what.split(':').collect::<Vec<_>>().as_slice() {
+    match what.splitn(3, ':').collect::<Vec<_>>().as_slice() {
         ["open"] => entry.open = Some(Open {}),
         ["close"] => entry.close = Some(Closed::default()),
         ["close", code, reason] => {
@@ -212,6 +212,8 @@ struct Live {
     cookie: Option<http::HeaderValue>,
     /// The body of a rejection, when it is not `no`.
     said: Option<String>,
+    /// The media type of the reply, when it has one.
+    media: Option<&'static str>,
 }
 
 impl WebSocketClientExt for Live {
@@ -232,17 +234,17 @@ impl WebSocketClientExt for Live {
                 .clone()
                 .map(|cookie| (http::header::SET_COOKIE, cookie)),
         );
+        let media = self.media.map(http::HeaderValue::from_static);
+        headers.extend(media.map(|media| (http::header::CONTENT_TYPE, media)));
         if self.hangs {
             return std::future::pending().await;
         }
         if self.rejects {
             tokio::time::sleep(self.slow).await;
             let refused = http::StatusCode::UNAUTHORIZED;
-            return Err(Error::non_success_with_details(
-                refused,
-                headers,
-                self.said.clone().unwrap_or_else(|| "no".to_owned()),
-            ));
+            let said = self.said.clone().unwrap_or_else(|| "no".to_owned());
+            headers.insert(http::header::CONTENT_LENGTH, said.len().into());
+            return Err(Error::non_success_with_details(refused, headers, said));
         }
         let forwarded = self.forwarded.clone();
         let sink = futures::sink::unfold(forwarded, |forwarded, frame| async move {
@@ -385,6 +387,12 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
             format!(r#"{{"type":"ask","n":1,"keep":false,{extra}}}"#),
             "",
         ),
+        // serde_json's private marker key is not read as the JSON its string holds.
+        (
+            r#"{"$serde_json::private::RawValue":"{\"type\":\"ask\",\"n\":1,\"keep\":false}"}"#
+                .to_owned(),
+            "",
+        ),
     ] {
         let (sent, fault) = fault(WHOLE, vec![(0, text(changed))]).await;
         assert_eq!(sent, [false]);
@@ -435,6 +443,39 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
         .await;
     assert_eq!(sent, [true, true]);
     assert!(cell.cassette.try_finish().await.is_ok());
+    // Text under serde_json's private marker key is not the JSON its string holds, as a reason,
+    // in a string value or in plain text: it matches no entry that spells that JSON.
+    let reason = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#.to_owned();
+    let marked = Frame::Close(Some(CloseFrame { code: 1000, reason }));
+    let inner = r#"{\"$serde_json::private::RawValue\":\"{\\\"created\\\":999}\"}"#;
+    for (taped, sent) in [
+        (r#"close:1000:{"a":1}"#.to_owned(), marked.clone()),
+        (
+            r#"{"type":"ask","arg":"{\"created\":0}","keep":false}"#.to_owned(),
+            text(format!(r#"{{"type":"ask","arg":"{inner}","keep":false}}"#)),
+        ),
+        (
+            r#"note "{\"created\":0}""#.to_owned(),
+            text(format!(r#"note "{inner}""#)),
+        ),
+    ] {
+        let tape = [(Down, 0, "open"), (Up, 10, &*taped), (Down, 20, "close")];
+        let (sent, fault) = super::tests::fault(&tape, vec![(0, sent)]).await;
+        assert_eq!(sent, [false]);
+        assert!(
+            matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 1),
+            "{fault}"
+        );
+    }
+    let (cell, _) = Cell::recording(peer()).await;
+    let talked = talk(cell.links.clone(), vec![marked]);
+    assert_eq!(cell.links.drive(talked).await.0, [true]);
+    assert!(cell.cassette.try_finish().await.is_ok());
+    let written = written(cell.dir.path());
+    assert!(
+        written.contains(r#"reason: '{"$serde_json::private::RawValue":"{\"a\":1}"}'"#),
+        "{written}"
+    );
     // Plain text is not the JSON string that spells it.
     let (sent, fault) = super::tests::fault(&tape, vec![(0, text(r#""plain""#))]).await;
     assert_eq!(sent, [false]);
@@ -1163,8 +1204,14 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
     let live = Live {
         rejects: true,
         slow: Duration::from_millis(5),
+        media: Some("text/plain"),
         ..Live::default()
     };
+    // Of the live reply's headers the fixture holds the allowlisted ones, and replay returns those.
+    let kept = [
+        r#"x-request-id: "req_live""#,
+        r#"content-type: "text/plain""#,
+    ];
     let dir = assert_fs::TempDir::new().expect("scratch directory");
     let cell = Cell::start(dir, CassetteMode::Record, live).await;
     let cell = cell.expect("recording starts");
@@ -1195,6 +1242,12 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
             if status.as_u16() == 401 && body == "no");
         let late = refused.to_string().contains("timed out connecting");
         assert_eq!((late, recorded), (timed_out, !timed_out), "{refused}");
+        if let Error::InvalidStatusCodeWithDetails { headers, .. } = &refused {
+            let replayed = headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value:?}"));
+            assert_eq!(replayed.collect::<Vec<_>>(), kept);
+        }
         assert_eq!(now < Duration::from_micros(5_000), timed_out, "{now:?}");
         assert!(cell.cassette.try_finish().await.is_ok());
     }
@@ -1204,12 +1257,69 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
         .map(|dial| dial.then.clone())
         .expect("a dial");
     assert_eq!((then.status, then.body.as_deref()), (401, Some("no")));
+    let held = then
+        .header
+        .iter()
+        .map(|it| format!("{}: {:?}", it.name, it.value));
+    assert_eq!(held.collect::<Vec<_>>(), kept, "{yaml}");
     assert!(
         matches!(&then.link, Some(Link { v: FORMAT, tape, rejected_us: Some(us) })
             if tape.is_empty() && *us >= 5_000),
         "{:?}",
         then.link
     );
+}
+
+/// A rejected dial's body is captured as an HTTP reply's is, and replay refuses a withheld one.
+#[tokio::test]
+async fn a_rejected_dials_body_is_withheld_as_an_http_replys_is_and_then_refused_in_replay() {
+    let json = "application/json";
+    let rows = [
+        (json, r#"{"a":1,"a":2}"#, false),
+        (json, r#"{"$serde_json::private::RawValue":"1"}"#, false),
+        ("application/gzip", "opaque-bytes", false),
+        (json, r#"{"error":"no"}"#, true),
+        ("text/plain", "no", true),
+        ("text/plain", "", true),
+        ("text/event-stream", "data: denied\n\n", true),
+    ];
+    let (mut recorded, mut last) = (Vec::new(), None);
+    for (media, said, _) in rows {
+        let mut live = Live::default();
+        (live.rejects, live.said, live.media) = (true, Some(said.to_owned()), Some(media));
+        let dir = assert_fs::TempDir::new().expect("scratch directory");
+        let cell = Cell::start(dir, CassetteMode::Record, live).await;
+        let cell = cell.expect("recording starts");
+        let failure = crate::http::AccountFailure::Auth;
+        cell.cassette.expect_account_failure(failure);
+        let links = cell.links.clone();
+        let dialled = cell.links.drive(async move { dial(&links).await.is_err() });
+        assert!(dialled.await);
+        let Cell { dir, cassette, .. } = cell;
+        cassette.try_finish().await.expect("the refusal is written");
+        let yaml = std::fs::read_to_string(dir.path().join("links.yaml")).expect("fixture");
+        let dials = try_parse_cassette_interactions(dir.path(), &yaml).expect("it parses");
+        last = dials.first().cloned();
+        let then = last.clone().expect("a dial").then;
+        recorded.push([
+            then.withheld.is_none(),
+            then.body.unwrap_or_default() == said,
+        ]);
+    }
+    assert_eq!(recorded, rows.map(|(_, _, kept)| [kept; 2]));
+    for withheld in [false, true] {
+        let mut rejected = last.clone().expect("the event stream's dial");
+        let summary = crate::scrub::OpaqueBody::new(12, Some("application/gzip"));
+        rejected.then.withheld = withheld.then_some(summary);
+        let cell = Cell::replaying(&[rejected]).await;
+        let links = cell.links.clone();
+        let refused = cell.links.drive(async move { dial(&links).await.err() });
+        let refused = refused.await.expect("no socket").to_string();
+        let finished = cell.cassette.try_finish().await;
+        let missed = matches!(&finished, Err(CassetteError::ReplayMismatch { .. }));
+        let seen = (refused.ends_with("message: data: denied\n\n"), missed);
+        assert_eq!(seen, (!withheld, withheld), "{refused} {finished:?}");
+    }
 }
 
 #[tokio::test]
@@ -1859,7 +1969,11 @@ async fn a_dials_reply_teaches_the_scrubber_before_a_refusal_is_said() {
     for (rejects, cookie, said) in [
         (false, cookie.clone(), None),
         (true, cookie, None),
-        (true, None, Some(body)),
+        (
+            true,
+            http::HeaderValue::from_bytes(b"\xff").ok(),
+            Some(body),
+        ),
     ] {
         let live = Live {
             rejects,
@@ -1897,9 +2011,45 @@ fn the_last_check_finds_a_secret_escaped_or_percent_encoded() {
     assert!(!scrubber.finds(&json!({"text": "back slash", "n": 7731})));
 }
 
+/// The last check reads a whole string percent-decoded, a `+` kept or read as a
+/// space, with no split at `=` or `&`, and again while a decoding changes it.
+#[test]
+fn the_last_check_reads_a_whole_string_percent_decoded() {
+    let mut scrubber = Scrubber::default();
+    for learned in ["canary-7731=", "left+right-secret", "a b+c=d"] {
+        scrubber.learn_header("authorization", &format!("Bearer {learned}"));
+    }
+    let spelled = "canary%2D7731=|left+right%2Dsecret|left%252Bright%252dsecret|a+b%2Bc=d\
+                   |left+right%2525252Dsecret";
+    let missed = spelled.split('|');
+    let missed = missed.filter(|key| !scrubber.finds(&json!({*key: 1})));
+    assert_eq!(missed.collect::<Vec<_>>(), [""; 0]);
+    assert!(!scrubber.finds(&json!(["left right-secret", "canary+7731=", "a%2Bb+c=d"])));
+}
+
+/// The sentence said in place of a withheld refusal passes the last check
+/// itself: one that spells a learned secret is said as a mark too short to.
+#[tokio::test]
+async fn the_sentence_said_for_a_withheld_refusal_spells_no_learned_secret() {
+    let at = "https://account:the%20session@example.invalid/";
+    let told = text(json!({"type": "told", "at": at, "the session": 1}).to_string());
+    let (cell, _) = Cell::recording(vec![Ok(told), Ok(Frame::Close(None))]).await;
+    let links = cell.links.clone();
+    let talked = cell.links.drive(async move {
+        let mut socket = dial(&links).await.expect("the dial is accepted");
+        let closed = socket.sink.send(Frame::Close(None)).await.is_ok();
+        (closed, socket.stream.count().await)
+    });
+    assert_eq!(talked.await, (true, 2));
+    let Cell { dir, cassette, .. } = cell;
+    let refused = cassette.try_finish().await.expect_err("a refusal");
+    let all = format!("{refused} {refused:?}\n{}", written(dir.path()));
+    assert!(all.contains("??") && !all.contains("the session"), "{all}");
+}
+
 /// The rules and the gate are given the one value a message was decoded to.
 #[test]
-fn a_captured_message_is_decoded_once() {
+fn the_rules_and_the_capture_share_one_decode_of_a_message() {
     let whole = LinkRules {
         classify: |_, _| Some(Layout::Whole),
         ..RULES
@@ -1908,6 +2058,105 @@ fn a_captured_message_is_decoded_once() {
     let held = capture(&whole, &Mutex::default(), Down, &text(r#"{"n":1}"#));
     assert!(matches!(held, Ok(Some(_))), "{held:?}");
     assert_eq!(crate::scrub::DECODES.get() - before, 1);
+}
+
+/// A whole JSON document the checked decode cannot hold is refused like a
+/// repeated key, in each direction and on replay. Text that is no document,
+/// a fragment that repeats a key included, is plain text.
+#[tokio::test]
+async fn a_document_the_decode_cannot_hold_is_refused_and_a_fragment_is_text() {
+    const ANY: LinkRules = LinkRules {
+        before_send: |_| true,
+        classify: |_, _| Some(Layout::Whole),
+        ..RULES
+    };
+    let deep = format!(r#"{}{{"a":1,"a":2}}{}"#, "[".repeat(200), "]".repeat(200));
+    let cases = [
+        (r#"{"n":1e400,"a":1,"a":2}"#, false),
+        (&*deep, false),
+        (r#"{"t":"\ud800"}"#, false),
+        (r#"{"$serde_json::private::RawValue":"{\"n\":1}"}"#, false),
+        (
+            r#"{"a":[{"b":1,"$serde_json::private::RawValue":"1"}]}"#,
+            false,
+        ),
+        (r#"{ "$serde_json::private::Number" : "1"}"#, false),
+        (r#"{"\u0024serde_json::private::RawValue":"1"}"#, false),
+        (r#"{"t":"$serde_json::private::RawValue"}"#, true),
+        (
+            r#"{"t":"{\"$serde_json::private::RawValue\":\"{\\\"a\\\":1}\"}"}"#,
+            true,
+        ),
+        (r#"["$serde_json::private::RawValue",":"]"#, true),
+        (r#"{"a":1,"a":2"#, true),
+        ("some words", true),
+        (r#"{"a":1} x"#, true),
+        (r#"{"a":1}"#, true),
+    ];
+    let mut wrong = Vec::new();
+    for (case, kept) in cases {
+        for dir in [Up, Down] {
+            let (sends, peer) = match dir {
+                Up => (vec![text(case)], peer()),
+                Down => (vec![], vec![Ok(text(case)), Ok(Frame::Close(None))]),
+            };
+            let (mut cell, live) = Cell::recording(peer).await;
+            cell.links = cell.cassette.links(ANY, live.clone());
+            let (sent, read, _) = cell.links.drive(talk(cell.links.clone(), sends)).await;
+            let forwarded = lock(&live.forwarded).contains(&text(case));
+            let Cell {
+                dir: at, cassette, ..
+            } = cell;
+            let finished = cassette.try_finish().await;
+            let recorded = finished.is_ok() && written(at.path()).contains(case);
+            let limit = written(at.path()).contains("refused by json limit");
+            let passed = match dir {
+                Up => sent == [kept] && forwarded == kept,
+                Down => read.contains(&text(case)),
+            };
+            if !passed || recorded != kept || limit == kept {
+                wrong.push(format!("{dir:?} {case}: {sent:?} {forwarded} {finished:?}"));
+            }
+        }
+        let tape = [(Down, 0, "open"), (Up, 10, case), (Down, 20, "close")];
+        let mut cell = Cell::tape(&tape).await;
+        cell.links = cell.cassette.links(ANY, Live::default());
+        let talked = talk(cell.links.clone(), vec![text(case)]);
+        let sent = cell.links.try_drive(talked).await.map(|talked| talked.0);
+        let finished = cell.cassette.try_finish().await;
+        if (sent.as_ref().ok() == Some(&vec![true]) && finished.is_ok()) != kept {
+            wrong.push(format!("replay {case}: {sent:?} {finished:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A burst of `down` entries is replayed in work that grows with its length,
+/// counted in the entries the player looks at.
+#[test]
+fn the_player_reads_a_burst_in_linear_work() {
+    let work = |burst: usize| {
+        let mut tape = vec![(Up, 0, ask(1))];
+        tape.extend((0..burst).map(|_| (Down, 1, message("told"))));
+        tape.push((Up, 2, "close".to_owned()));
+        let tape = tape.iter().map(|(dir, us, what)| entry(&(*dir, *us, what)));
+        let place = (std::path::PathBuf::new(), 0);
+        let mut player = Player::new(place, tape.collect(), RULES, Scrubber::default());
+        player::STEPS.set(0);
+        let asked = player.send(Sent::Text(ask(1))).is_ok();
+        let read = |_: &usize| {
+            let due = matches!(player.due(), Due::At(..));
+            player.release();
+            due && matches!(player.take(), Ok(Some(_)))
+        };
+        let read = (0..burst).filter(read).count();
+        let closed = player.send(Sent::Close(None)).is_ok();
+        assert!(asked && closed && read == burst && player.unplayed().is_empty());
+        player::STEPS.get()
+    };
+    let (short, long) = (work(500), work(2_000));
+    println!("500 entries: {short} steps; 2,000 entries: {long} steps");
+    assert!(long <= 5 * short, "{short} steps, then {long}");
 }
 
 /// The handshake's header names are refused in a fixture that holds a link,
