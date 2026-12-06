@@ -862,14 +862,48 @@ pub(crate) fn text<'a>(event: &'a Value, pointer: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-/// A request made before the session is ready. The setup is the first
-/// frame, so only a close is carried out, on the link; any other is refused.
-pub(crate) fn unready<P: Protocol>(command: &LiveRequest, out: &mut Tx<P, LiveEvent>) -> Turn {
-    match command {
-        LiveRequest::Close => out.close(None),
-        _ => out.emit(LiveEvent::Error(LiveError::NotReady))?,
-    }
-    Ok(ControlFlow::Continue(()))
+/// Whether a session whose audio is on `route` takes `request` now. The
+/// setup is the first frame, so before the session is `ready` only a close
+/// and a frame of the wire's own track are taken.
+pub(crate) fn admit(
+    route: AudioRoute,
+    ready: bool,
+    request: &LiveRequest,
+) -> Result<(), LiveError> {
+    use AudioRoute::{Elsewhere, Events, Track};
+    use LiveRequest::{Audio, Close, Cut, EndOfSpeech, Text, ToolResult};
+    let why = match (ready, route, request) {
+        (_, _, Close) | (_, Track, LiveRequest::Track(_)) => return Ok(()),
+        (false, _, Audio(_) | EndOfSpeech | Text(_) | Cut { .. } | ToolResult { .. })
+        | (false, Events | Elsewhere, LiveRequest::Track(_)) => return Err(LiveError::NotReady),
+        (true, _, Text(_) | ToolResult { .. })
+        | (true, Events, Audio(_))
+        | (true, Events | Track, EndOfSpeech | Cut { .. }) => return Ok(()),
+        (true, Events | Elsewhere, LiveRequest::Track(_)) => "this wire has no media track",
+        (true, Track, Audio(_)) => "this wire carries the microphone on its media track",
+        (true, Elsewhere, Audio(_) | EndOfSpeech | Cut { .. }) => {
+            "a sideband hears and plays nothing: audio, turns and cuts are the call's"
+        }
+    };
+    Err(LiveError::Unsupported(why))
+}
+
+/// Queue `event` on the control lane.
+pub(crate) fn send<W: LiveWire>(
+    out: &mut Tx<W, LiveEvent>,
+    event: Value,
+) -> Result<(), ProviderError> {
+    out.send(LiveLane::Control, event.to_string())
+}
+
+/// Queue `event`, which holds microphone audio, until [`MIC_STALE`] from `now`.
+pub(crate) fn send_mic<W: LiveWire>(
+    out: &mut Tx<W, LiveEvent>,
+    now: Duration,
+    event: Value,
+) -> Result<(), ProviderError> {
+    let stale = now.saturating_add(MIC_STALE);
+    out.send_until(LiveLane::Audio, event.to_string(), stale)
 }
 
 /// The link's close as the end of the session: a status other than a normal

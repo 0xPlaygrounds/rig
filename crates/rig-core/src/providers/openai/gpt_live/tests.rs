@@ -1,6 +1,7 @@
 use super::*;
 use crate::completion::ToolDefinition;
 use crate::live::tests::{Bench, audio};
+use crate::live::{LiveError, LiveLane};
 
 fn setup(tools: bool) -> LiveSetup {
     let name = "lookup".try_into().expect("a name");

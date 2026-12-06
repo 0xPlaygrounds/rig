@@ -30,8 +30,8 @@ use super::GeminiConfig;
 use crate::error::EncodeError;
 use crate::http_client::{NoBody, Request};
 use crate::live::{
-    AudioFormat, LiveError, LiveEvent, LiveLane, LiveRequest, LiveSetup, LiveSocket, MIC_STALE,
-    Replies, ReplyStatus, Voice, closed, decode, encode, merged, parse, text, unready,
+    AudioFormat, AudioRoute, LiveEvent, LiveLane, LiveRequest, LiveSetup, LiveSocket, Replies,
+    ReplyStatus, Voice, admit, closed, decode, encode, merged, parse, send, send_mic, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -142,11 +142,6 @@ fn setup_message(setup: LiveSetup) -> Value {
     let message = merged(message, tools);
     let message = merged(message, setup.extra);
     json!({"setup": message})
-}
-
-/// Queue `message` on the control lane.
-fn send(out: &mut Tx<LiveSocket, LiveEvent>, message: Value) -> Result<(), crate::ProviderError> {
-    out.send(LiveLane::Control, message.to_string())
 }
 
 impl Voice for GeminiLive {
@@ -271,24 +266,18 @@ impl GeminiLive {
         command: LiveRequest,
         out: &mut Tx<LiveSocket, LiveEvent>,
     ) -> Turn {
-        if !self.ready {
-            return unready(&command, out);
+        if let Err(refused) = admit(AudioRoute::Events, self.ready, &command) {
+            out.emit(LiveEvent::Error(refused))?;
+            return Ok(ControlFlow::Continue(()));
         }
         match command {
             LiveRequest::Audio(samples) => {
                 let mime = format!("audio/pcm;rate={}", Self::INPUT.rate);
                 let audio = json!({"data": encode(&samples), "mimeType": mime});
-                let chunk = json!({"realtimeInput": {"audio": audio}});
-                out.send_until(
-                    LiveLane::Audio,
-                    chunk.to_string(),
-                    now.saturating_add(MIC_STALE),
-                )?;
+                send_mic(out, now, json!({"realtimeInput": {"audio": audio}}))?;
             }
-            LiveRequest::Track(_) => {
-                let why = "this wire has no media track";
-                out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
-            }
+            // A socket has no track: the frame was refused.
+            LiveRequest::Track(_) => {}
             // After the audio before it, on its lane.
             LiveRequest::EndOfSpeech => {
                 let end = json!({"realtimeInput": {"audioStreamEnd": true}});

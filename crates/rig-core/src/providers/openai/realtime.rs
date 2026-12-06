@@ -59,8 +59,8 @@ use crate::error::{EncodeError, ProviderError};
 use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::{
     Answer, AudioFormat, AudioRoute, LiveChannel, LiveError, LiveEvent, LiveLane, LiveRequest,
-    LiveSetup, LiveSideband, LiveSocket, LiveWire, MIC_STALE, Offer, Replies, ReplyStatus, Voice,
-    closed, decode, encode, merged, parse, text, unready,
+    LiveSetup, LiveSideband, LiveSocket, LiveWire, Offer, Replies, ReplyStatus, Voice, admit,
+    closed, decode, encode, merged, parse, send, send_mic, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -331,11 +331,6 @@ pub(super) fn refused(error: Option<&Value>) -> LiveEvent {
     LiveEvent::Error(LiveError::Provider { code, message })
 }
 
-/// Queue `event` on the control lane.
-fn send<P: LiveWire>(out: &mut Tx<P, LiveEvent>, event: Value) -> Result<(), crate::ProviderError> {
-    out.send(LiveLane::Control, event.to_string())
-}
-
 impl Voice for Realtime {
     const INPUT: AudioFormat = FORMAT;
     const OUTPUT: AudioFormat = FORMAT;
@@ -493,48 +488,25 @@ impl<W: LiveWire> Machine for Realtime<W> {
 
 impl<W: LiveWire> Realtime<W> {
     fn ask(&mut self, now: Duration, command: LiveRequest, out: &mut Tx<W, LiveEvent>) -> Turn {
-        let command = match command {
-            // A track sounds from the connection's start: what is read
-            // before the session is ready is no reply's.
-            LiveRequest::Track(early) if !self.ready && W::AUDIO == AudioRoute::Track => {
-                let _held = self.replies.audio(0, ("", 0), early);
-                return Ok(ControlFlow::Continue(()));
-            }
-            command if !self.ready => return unready(&command, out),
-            command => command,
-        };
+        if let Err(refused) = admit(W::AUDIO, self.ready, &command) {
+            out.emit(LiveEvent::Error(refused))?;
+            return Ok(ControlFlow::Continue(()));
+        }
         match command {
-            LiveRequest::Audio(_) | LiveRequest::EndOfSpeech | LiveRequest::Cut { .. }
-                if W::AUDIO == AudioRoute::Elsewhere =>
-            {
-                let why =
-                    "a sideband hears and plays nothing: audio, turns and cuts are the call's";
-                out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
-            }
-            LiveRequest::Audio(_) if W::AUDIO == AudioRoute::Track => {
-                let why = "this wire carries the microphone on its media track";
-                out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
-            }
-            LiveRequest::Track(_) if W::AUDIO != AudioRoute::Track => {
-                let why = "this wire has no media track";
-                out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
-            }
             LiveRequest::Track(data) => {
-                // A frame is of the reply the provider said it plays. Reply 0
-                // is none: a frame handed over outside any reply is held back.
-                let reply = self.playing.as_ref().map_or(0, |playing| playing.0);
+                // A frame is of the reply the provider said it plays. Reply 0 is none:
+                // a frame handed over outside any reply, or before the session is
+                // ready, is held back.
+                let playing = self.playing.as_ref().filter(|_| self.ready);
+                let reply = playing.map_or(0, |playing| playing.0);
                 if let Some(chunk) = self.replies.track(reply, data) {
                     out.emit(LiveEvent::Audio(chunk))?;
                 }
             }
             LiveRequest::Audio(samples) => {
-                let append =
-                    json!({"type": "input_audio_buffer.append", "audio": encode(&samples)});
-                out.send_until(
-                    LiveLane::Audio,
-                    append.to_string(),
-                    now.saturating_add(MIC_STALE),
-                )?;
+                let audio = encode(&samples);
+                let append = json!({"type": "input_audio_buffer.append", "audio": audio});
+                send_mic(out, now, append)?;
             }
             // The provider ends the turn itself unless turns are manual.
             LiveRequest::EndOfSpeech if !self.manual => {}

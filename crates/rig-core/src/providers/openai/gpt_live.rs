@@ -46,9 +46,9 @@ use super::realtime::refused;
 use crate::error::{EncodeError, LinkError, ProviderError};
 use crate::http_client::{NoBody, Request};
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, LiveChannel, LiveError, LiveEvent, LiveLane, LiveRequest,
-    LiveSetup, LiveSocket, LiveWire, MIC_STALE, Offer, Replies, ReplyStatus, Voice, closed, decode,
-    encode, merged, parse, text, unready,
+    Answer, AudioFormat, AudioRoute, LiveChannel, LiveEvent, LiveRequest, LiveSetup, LiveSocket,
+    LiveWire, Offer, Replies, ReplyStatus, Voice, admit, closed, decode, encode, merged, parse,
+    send, send_mic, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -171,11 +171,6 @@ fn start<W: LiveWire>(setup: LiveSetup) -> Value {
     // The provider is given no tool list: with tools it delegates to the client.
     let delegation = (!setup.tools.is_empty()).then(|| json!({"delegation": {"type": "client"}}));
     merged(merged(merged(session, audio), delegation), setup.extra)
-}
-
-/// Queue `event` on the control lane.
-fn send<P: LiveWire>(out: &mut Tx<P, LiveEvent>, event: Value) -> Result<(), crate::ProviderError> {
-    out.send(LiveLane::Control, event.to_string())
 }
 
 impl Voice for GptLive {
@@ -355,36 +350,21 @@ impl<W: LiveWire> GptLive<W> {
     }
 
     fn ask(&mut self, now: Duration, command: LiveRequest, out: &mut Tx<W, LiveEvent>) -> Turn {
-        let command = match command {
-            // A track sounds from the connection's start: what is read
-            // before the session is ready is no reply's, and is not counted.
-            LiveRequest::Track(_) if !self.ready && W::AUDIO == AudioRoute::Track => {
-                return Ok(ControlFlow::Continue(()));
-            }
-            command if !self.ready => return unready(&command, out),
-            command => command,
-        };
+        if let Err(refused) = admit(W::AUDIO, self.ready, &command) {
+            out.emit(LiveEvent::Error(refused))?;
+            return Ok(ControlFlow::Continue(()));
+        }
         match command {
-            LiveRequest::Audio(_) if W::AUDIO != AudioRoute::Events => {
-                let why = "this wire carries the microphone on its media track";
-                out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
-            }
-            LiveRequest::Track(_) if W::AUDIO != AudioRoute::Track => {
-                let why = "this wire has no media track";
-                out.emit(LiveEvent::Error(LiveError::Unsupported(why)))?;
-            }
-            LiveRequest::Track(data) => self.hear(data, out)?,
+            LiveRequest::Track(data) if self.ready => self.hear(data, out)?,
             LiveRequest::Audio(samples) => {
-                let append =
-                    json!({"type": "session.input_audio.append", "audio": encode(&samples)});
-                out.send_until(
-                    LiveLane::Audio,
-                    append.to_string(),
-                    now.saturating_add(MIC_STALE),
-                )?;
+                let audio = encode(&samples);
+                let append = json!({"type": "session.input_audio.append", "audio": audio});
+                send_mic(out, now, append)?;
             }
-            // The provider decides when the person stopped.
-            LiveRequest::EndOfSpeech => {}
+            // A track sounds from the connection's start: what is read before the
+            // session is ready is no reply's, and is not counted. The provider
+            // decides when the person stopped.
+            LiveRequest::Track(_) | LiveRequest::EndOfSpeech => {}
             LiveRequest::Text(said) => {
                 let content = json!([{"type": "input_text", "text": said}]);
                 let item = json!({"type": "message", "role": "user", "content": content});
@@ -407,10 +387,12 @@ impl<W: LiveWire> GptLive<W> {
                     )?;
                 }
             }
-            LiveRequest::Close => {
+            LiveRequest::Close if self.ready => {
                 send(out, json!({"type": "session.close"}))?;
                 self.closing.get_or_insert(now.saturating_add(CLOSE_WAIT));
             }
+            // Before the session started there is none to close: the link is closed.
+            LiveRequest::Close => out.close(None),
         }
         Ok(ControlFlow::Continue(()))
     }
