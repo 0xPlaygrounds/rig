@@ -93,6 +93,14 @@ fn the_setup_is_the_first_message_with_each_field_where_the_provider_reads_it() 
         request.headers().contains_key("x-goog-api-key"),
         "the key is a header, not a query"
     );
+    // The endpoint is under the base URL's own path, and only a web base has a socket form.
+    let based = |base: &str| GeminiConfig::new("key").with_base_url(base).live_socket();
+    let proxied = based("http://proxy.example/gemini/").expect("a request");
+    assert_eq!(
+        proxied.uri().to_string(),
+        format!("ws://proxy.example/gemini{path}")
+    );
+    assert!(based("ftp://proxy.example").is_err());
 }
 
 #[test]

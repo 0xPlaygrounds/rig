@@ -35,25 +35,16 @@ use crate::live::{
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
-/// The path of the live endpoint, under the API's origin.
+/// The path of the live endpoint, under the base URL.
 const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 impl GeminiConfig {
     /// The handshake request of a Gemini Live WebSocket, with the key in its
     /// header. The model is named in the session's setup.
     pub fn live_socket(&self) -> Result<Request<NoBody>, EncodeError> {
-        let mut url = url::Url::parse(&self.base_url).map_err(EncodeError::request)?;
-        let scheme = if matches!(url.scheme(), "http" | "ws") {
-            "ws"
-        } else {
-            "wss"
-        };
-        url.set_scheme(scheme)
-            .map_err(|()| EncodeError::request("a base URL with no websocket form"))?;
-        url.set_path(PATH);
-        let request = Request::builder()
-            .method(http::Method::GET)
-            .uri(url.as_str());
+        let url =
+            crate::ws_client::websocket_url(&self.base_url, PATH).map_err(EncodeError::request)?;
+        let request = Request::builder().method(http::Method::GET).uri(url);
         let key = self.api_key.expose();
         let request =
             crate::providers::internal::credential_header(request, Self::API_KEY_HEADER, key);
