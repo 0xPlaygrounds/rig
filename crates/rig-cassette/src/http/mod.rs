@@ -2768,27 +2768,28 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     let lower = format!("{contents}\n{read}").to_ascii_lowercase();
     let links = (parsed.iter().enumerate())
         .filter_map(|(index, interaction)| Some((index, interaction.then.link.as_ref()?)));
+    let linked = links.clone().next().is_some();
+    if linked && (lower.contains("sec-websocket-key") || lower.contains("sec-websocket-accept")) {
+        failures.push(format!(
+            "{} holds a link and a websocket handshake header",
+            cassette_path.display()
+        ));
+    }
     for (index, link) in links {
-        if lower.contains("sec-websocket-key") || lower.contains("sec-websocket-accept") {
-            failures.push(format!(
-                "{} holds a link and a websocket handshake header",
-                cassette_path.display()
-            ));
-        }
         if let Err(why) = link.check() {
             failures.push(format!(
                 "{} interaction {index} holds a link that cannot be replayed: {why}",
                 cassette_path.display()
             ));
         }
-        if contents.len() > link::MAX_LINK_FIXTURE {
-            failures.push(format!(
-                "{} holds a link and is {} bytes, over {}",
-                cassette_path.display(),
-                contents.len(),
-                link::MAX_LINK_FIXTURE
-            ));
-        }
+    }
+    if linked && contents.len() > link::MAX_LINK_FIXTURE {
+        failures.push(format!(
+            "{} holds a link and is {} bytes, over {}",
+            cassette_path.display(),
+            contents.len(),
+            link::MAX_LINK_FIXTURE
+        ));
     }
 
     let decoded = decoded_base64_body_texts(&parsed);

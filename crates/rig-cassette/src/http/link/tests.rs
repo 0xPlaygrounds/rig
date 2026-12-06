@@ -2287,10 +2287,14 @@ fn a_handshake_header_name_is_refused_only_beside_a_link() {
         rejected_us: None,
     };
     let said = Some("the reply names Sec-WebSocket-Accept");
-    for (link, refused) in [(None, false), (Some(link), true)] {
-        let yaml = serialize_cassette_interactions(&[dialled(link, 200, said)]);
+    // Once for the fixture, however many links it holds.
+    for (link, refused) in [(None, 0), (Some(link), 1)] {
+        let yaml = serialize_cassette_interactions(&[
+            dialled(link.clone(), 200, said),
+            dialled(link, 200, said),
+        ]);
         let yaml = crate::http::scrub_cassette_contents(&yaml);
         let failures = cassette_safety_failures(std::path::Path::new("links.yaml"), &yaml);
-        assert_eq!(!failures.is_empty(), refused, "{failures:?}");
+        assert_eq!(failures.len(), refused, "{failures:?}");
     }
 }
