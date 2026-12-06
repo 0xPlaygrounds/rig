@@ -2713,6 +2713,13 @@ fn unique_json_preserves_scalar_types_and_rejects_nested_duplicates() {
         assert_eq!(decode_json(source), Err(JsonFailure::DuplicateKey));
     }
     assert_eq!(decode_json("{not JSON}"), Err(JsonFailure::Invalid));
+    // A private marker key is no JSON at any depth or escaping; as a string value it is text.
+    let marked = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#;
+    let (deep, escaped) = (format!("[[[{marked}]]]"), marked.replace('$', "\\u0024"));
+    for source in [marked, &*deep, &*escaped] {
+        assert_eq!(decode_json(source), Err(JsonFailure::Invalid), "{source}");
+    }
+    assert_eq!(decode_json(&json!(marked).to_string()), Ok(json!(marked)));
 }
 
 #[cfg(feature = "http")]

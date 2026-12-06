@@ -498,6 +498,10 @@ impl<'de> serde::de::Visitor<'de> for UniqueJson<'_> {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut object: A) -> Result<(), A::Error> {
         let mut keys = std::collections::BTreeSet::new();
         while let Some(name) = object.next_key::<String>()? {
+            // `Value` reads an object under such a key as what the key's string spells.
+            if name.starts_with("$serde_json::private::") {
+                return Err(serde::de::Error::custom("a private marker key"));
+            }
             if !keys.insert(name) {
                 *self.0 = true;
                 return Err(serde::de::Error::custom("duplicate JSON object key"));
@@ -555,6 +559,7 @@ fn collect_texts(value: &Value, texts: &mut Vec<String>) {
 /// `text` as JSON with no repeated key, read twice: for a repeat, then to a
 /// value. `DuplicateKey` is a repeat where it is read, in a complete document
 /// or not. `Invalid` is any other failure, a document the parser cannot hold
+/// or one with a key that begins as serde_json's private markers do
 /// included. A link tells those apart by syntax first, in `link::document`.
 pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
     use serde::de::DeserializeSeed;

@@ -396,25 +396,15 @@ fn capture(
 /// decode: `None`, plain text, unless it is one complete JSON document by a
 /// syntax check that builds no value and has no limit. A document is then
 /// decoded, and one that repeats a key or that the decode cannot hold is
-/// refused, by the name of which. It cannot hold a key that begins as
-/// serde_json's private markers do, anywhere: `Value` reads an object whose
-/// first key is one its features enable as what that key's string spells.
+/// refused, by the name of which.
 fn document(text: &str) -> std::result::Result<Option<Value>, &'static str> {
     let mut syntax = serde_json::Deserializer::from_str(text);
     let whole = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(&mut syntax);
-    let mut rest = text;
-    let mut marks = std::iter::from_fn(|| {
-        rest = rest.get(rest.find('"')?..)?;
-        let mut string = serde_json::Deserializer::from_str(rest).into_iter::<String>();
-        let name = string.next()?.ok()?;
-        rest = rest.get(string.byte_offset()..)?;
-        Some(name.starts_with("$serde_json::private::") && rest.trim_start().starts_with(':'))
-    });
     match decode_json(text) {
         _ if whole.is_err() || syntax.end().is_err() => Ok(None),
+        Ok(json) => Ok(Some(json)),
         Err(crate::scrub::JsonFailure::DuplicateKey) => Err("duplicate key"),
-        Ok(json) if !marks.any(|marked| marked) => Ok(Some(json)),
-        Ok(_) | Err(crate::scrub::JsonFailure::Invalid) => Err("json limit"),
+        Err(crate::scrub::JsonFailure::Invalid) => Err("json limit"),
     }
 }
 

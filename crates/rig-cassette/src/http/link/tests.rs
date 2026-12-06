@@ -444,21 +444,30 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
         .await;
     assert_eq!(sent, [true, true]);
     assert!(cell.cassette.try_finish().await.is_ok());
-    // A reason under serde_json's private marker key is not the JSON its string holds:
-    // it matches no taped reason that spells that JSON, and is recorded as written.
+    // Text under serde_json's private marker key is not the JSON its string holds, as a reason,
+    // in a string value or in plain text: it matches no entry that spells that JSON.
     let reason = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#.to_owned();
     let marked = Frame::Close(Some(CloseFrame { code: 1000, reason }));
-    let inner = [
-        (Down, 0, "open"),
-        (Up, 10, r#"close:1000:{"a":1}"#),
-        (Down, 20, "close"),
-    ];
-    let (sent, fault) = super::tests::fault(&inner, vec![(0, marked.clone())]).await;
-    assert_eq!(sent, [false]);
-    assert!(
-        matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 1),
-        "{fault}"
-    );
+    let inner = r#"{\"$serde_json::private::RawValue\":\"{\\\"created\\\":999}\"}"#;
+    for (taped, sent) in [
+        (r#"close:1000:{"a":1}"#.to_owned(), marked.clone()),
+        (
+            r#"{"type":"ask","arg":"{\"created\":0}","keep":false}"#.to_owned(),
+            text(format!(r#"{{"type":"ask","arg":"{inner}","keep":false}}"#)),
+        ),
+        (
+            r#"note "{\"created\":0}""#.to_owned(),
+            text(format!(r#"note "{inner}""#)),
+        ),
+    ] {
+        let tape = [(Down, 0, "open"), (Up, 10, &*taped), (Down, 20, "close")];
+        let (sent, fault) = super::tests::fault(&tape, vec![(0, sent)]).await;
+        assert_eq!(sent, [false]);
+        assert!(
+            matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 1),
+            "{fault}"
+        );
+    }
     let (cell, _) = Cell::recording(peer()).await;
     let talked = talk(cell.links.clone(), vec![marked]);
     assert_eq!(cell.links.drive(talked).await.0, [true]);
@@ -1982,6 +1991,10 @@ async fn a_document_the_decode_cannot_hold_is_refused_and_a_fragment_is_text() {
         (r#"{ "$serde_json::private::Number" : "1"}"#, false),
         (r#"{"\u0024serde_json::private::RawValue":"1"}"#, false),
         (r#"{"t":"$serde_json::private::RawValue"}"#, true),
+        (
+            r#"{"t":"{\"$serde_json::private::RawValue\":\"{\\\"a\\\":1}\"}"}"#,
+            true,
+        ),
         (r#"["$serde_json::private::RawValue",":"]"#, true),
         (r#"{"a":1,"a":2"#, true),
         ("some words", true),
