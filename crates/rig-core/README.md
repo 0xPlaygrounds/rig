@@ -385,13 +385,15 @@ let session = Session::new(machine, connection.channel.opening());
   next reply begins may be placed in that one, so stop the lane the track
   is read on when a reply is cut.
 
-On a Realtime call a reply ends when the provider stopped playing it, and a
-tool result goes then. A cut has the provider drop what it has not played
-(`output_audio_buffer.clear`), and the cut's `played` is not sent: the
+On a Realtime call a reply ends at the provider's `response.done`. Where the
+provider still plays it at a `response.done` that does not cancel it, it
+ends when that playing stops, is cleared or gives way to the next reply's. A
+tool result goes at that end. A cut has the provider drop what it has not
+played (`output_audio_buffer.clear`), and the cut's `played` is not sent: the
 provider knows what it played, so it truncates its own record, and where it
 did is told as `Truncated` for a reply that was cut. A reply whose audio the
-provider cleared before it ended is cut from then: it ends as `Cut`, and its
-tool calls take no result.
+provider cleared before it ended is cut from then: it ends as `Cut` whatever
+status the provider then reports, and its tool calls take no result.
 
 A server can attach a second connection to a Realtime call by the id of the
 offer's answer: `Session::open(Realtime::sideband(setup), &sockets,

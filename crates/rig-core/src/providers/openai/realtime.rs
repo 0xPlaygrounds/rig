@@ -20,15 +20,17 @@
 //! and one handed over outside any is held back and counted.
 //!
 //! On a call the setup travels with the offer, so the machine sends none,
-//! and a reply ends when the provider stopped playing it, or at the
-//! provider's `response.done` when it plays none of it or cancelled it. A
-//! tool result goes then. A reply whose audio the provider cleared before
-//! it ended is cut from then, as by this side: no frame is its, its calls
-//! take no result, and a cut of it does nothing. A sideband sends the
-//! fields its setup holds when it opens, hears nothing and plays nothing:
-//! once it is ready it takes text, tool results and a close, and refuses
-//! audio, the end of speech and a cut as unsupported. A tool result any
-//! connection gave settles the call on every other.
+//! and a reply ends at the provider's `response.done`. Where the provider
+//! still plays it at a `response.done` that does not cancel it, it ends
+//! when that playing stops, is cleared or gives way to the next reply's. A
+//! tool result goes at that end. A reply whose audio the provider cleared
+//! before it ended is cut from then, as by this side: no frame is its, its
+//! calls take no result, a cut of it does nothing, and it ends as cut
+//! whatever the provider then reports. A sideband sends the fields its
+//! setup holds when it opens, hears nothing and plays nothing: once it is
+//! ready it takes text, tool results and a close, and refuses audio, the
+//! end of speech and a cut as unsupported. A tool result any connection
+//! gave settles the call on every other.
 //!
 //! ```no_run
 //! use rig_core::link::socket::Sockets;
