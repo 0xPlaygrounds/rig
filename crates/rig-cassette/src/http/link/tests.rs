@@ -1780,14 +1780,53 @@ async fn a_credential_named_after_it_was_sent_refuses_the_recording() {
     let links = cell.links.clone();
     let (sent, ..) = cell.links.drive(talk(links, sends)).await;
     assert_eq!(sent, [true; 2]);
-    let Cell { dir, cassette, .. } = cell;
-    let refused = cassette.try_finish().await.expect_err("a late secret");
+    refuses_what_it_learned(cell).await;
+}
+
+async fn refuses_what_it_learned(Cell { dir, cassette, .. }: Cell) {
+    let refused = cassette.try_finish().await.expect_err("a sent secret");
     let all = format!("{refused} {refused:?}\n{}", written(dir.path()));
     assert!(
         all.contains("a secret the session learned") && !all.contains("quiet-canary"),
         "{all}"
     );
     assert!(!dir.path().join("links.yaml").exists());
+}
+
+/// So does a value the peer named a credential before the session sent it: a send is
+/// held as replay holds it, by what the dial and the link's own sends name.
+#[tokio::test]
+async fn a_credential_named_before_it_was_sent_refuses_the_recording() {
+    let told = text(json!({"type": "told", "password": "quiet-canary-9"}).to_string());
+    let (cell, _) = Cell::recording(vec![Ok(told), Ok(Frame::Close(None))]).await;
+    let links = cell.links.clone();
+    let talk = async move {
+        let mut socket = dial(&links).await.expect("the dial is accepted");
+        let mut went = socket.stream.next().await.is_some();
+        let note = text(r#"{"type":"note","said":"quiet-canary-9"}"#);
+        for frame in [note, Frame::Close(None)] {
+            went &= socket.sink.send(frame).await.is_ok();
+        }
+        while socket.stream.next().await.is_some() {}
+        went
+    };
+    assert!(cell.links.drive(talk).await);
+    refuses_what_it_learned(cell).await;
+}
+
+/// The committed-fixture check scrubs what a session sent as well as what it read.
+#[test]
+fn a_fixture_whose_send_names_a_credential_is_not_in_scrubbed_form() {
+    let note = r#"{"type":"note","password":"hunter2-hunter2"}"#;
+    let tape = [(Down, 0, "open"), (Up, 1, note), (Down, 2, "close")];
+    let link = Link {
+        v: FORMAT,
+        tape: tape.iter().map(entry).collect(),
+        rejected_us: None,
+    };
+    let yaml = serialize_cassette_interactions(&[dialled(Some(link), 101, None)]);
+    let failures = cassette_safety_failures(std::path::Path::new("x.yaml"), &yaml);
+    assert_eq!(failures, ["x.yaml is not in scrubbed cassette form"]);
 }
 
 /// A dial's method and query names are written as they are: a credential a
