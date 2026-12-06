@@ -1171,8 +1171,9 @@ async fn a_rejected_dial_is_recorded_as_the_refusal_it_was() {
     cell.cassette
         .expect_account_failure(crate::http::AccountFailure::Auth);
     let links = cell.links.clone();
+    let pause = Duration::from_millis(5);
     let late = async move {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(pause).await;
         dial(&links).await.is_err()
     };
     assert!(cell.links.drive(late).await);
