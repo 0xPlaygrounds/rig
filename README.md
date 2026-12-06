@@ -109,8 +109,9 @@ crates behind features too; [docs.rs lists every feature](https://docs.rs/crate/
 Internals: [`rig-core`](crates/rig-core) (messages, models, tools,
 providers), [`rig-derive`](crates/rig-derive) (feature `derive`),
 [`rig-http`](crates/rig-http) (transport traits),
-[`rig-reqwest`](crates/rig-reqwest) (feature `reqwest`) and
-[`rig-tungstenite`](crates/rig-tungstenite) (feature `websocket`).
+[`rig-reqwest`](crates/rig-reqwest) (feature `reqwest`),
+[`rig-tungstenite`](crates/rig-tungstenite) (feature `websocket`) and
+[`rig-webrtc`](crates/rig-webrtc) (feature `webrtc`).
 
 Coding agent: [`rig-cli`](crates/rig-cli) (feature `cli`, the library of the `rig` binary)
 and, not facade features, [`rig-harness`](crates/rig-harness),

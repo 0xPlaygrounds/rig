@@ -46,6 +46,13 @@ pub use rig_reqwest;
 #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
 pub use rig_tungstenite;
 
+/// A WebRTC peer connection as links (`rig-webrtc`), on native targets: a
+/// data channel of text messages and an audio track each way, opened with an
+/// offer exchange the caller supplies.
+#[cfg(all(feature = "webrtc", not(target_family = "wasm")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "webrtc")))]
+pub use rig_webrtc;
+
 /// Transport-agnostic HTTP contracts, plus the bundled reqwest transport type.
 pub mod http_client {
     pub use rig_core::http_client::*;

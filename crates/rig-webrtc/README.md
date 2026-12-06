@@ -1,0 +1,70 @@
+# rig-webrtc
+
+A WebRTC peer connection as [Rig](https://crates.io/crates/rig) links. One connection gives three links on rig-core's link contract: the data channel as a link of text messages, and an audio track each way as links of encoded frames. A machine written for a websocket's text frames runs on the data channel as it is, and the media beside it is two more ordinary sessions.
+
+The crate names no provider. `WebRtc::dial` makes the SDP offer and hands it to a closure of the caller's, which sends it wherever its service wants it and returns the answer. `WebRtc::accept` is the other side: it answers an offer.
+
+```rust,no_run
+use rig_core::link::Sole;
+use rig_webrtc::{Answer, Codec, Udp, WebRtc};
+
+# async fn open(post: impl AsyncFn(String) -> String) -> Result<(), Box<dyn std::error::Error>> {
+let clock = web_time::Instant::now();
+let edge = WebRtc::new(Udp::bind()?, clock).label("control").codecs([Codec::Opus, Codec::Pcmu]);
+let exchange = async |offer| Ok(Answer { sdp: post(offer).await, id: None });
+let connection = edge.dial(exchange).await?;
+
+let agreed = connection.codecs.clone();
+let control = connection.channel.opening::<Sole>();  // Opening<String, String, Sole>
+let microphone = connection.publish.opening();        // Opening<Infallible, Audio, Sent>
+let speaker = connection.subscribe.opening();         // Opening<Audio, Infallible, Heard>
+// Each goes to `Session::new(machine, opening)`, and the three are turned with `clock`.
+# Ok(())
+# }
+```
+
+Native only. The stack is [`str0m`](https://crates.io/crates/str0m), which is sans-I/O; its `aws-lc-rs` backend builds the aws-lc C library, so a C compiler and CMake are needed at build time. G.711 is in the crate with no dependency (`g711`). The `opus` feature adds an Opus encoder and decoder through the pure-Rust `opus-pure`; without it Opus is still negotiated and carried as the bytes it is.
+
+Through the facade: `rig = { features = ["webrtc"] }`, then `rig::rig_webrtc`.
+
+## What the offer exchange is
+
+The closure given to `dial` is the whole of signalling. It gets the offer as SDP text and returns an `Answer`: the SDP answer, and the id the service gave the connection if it gave one, which becomes the data channel link's request id. The HTTP request, its headers and body, and whatever session setup the service wants beside the offer are the caller's. This crate has no HTTP client, because the services it was written for put the offer in different bodies and read the answer from different places, and a helper that knew neither would be the client trait again.
+
+The offer names one audio track that goes both ways and one data channel. An answer that refuses the channel, has the track go one way only or agrees on no codec is no connection (`Error::NoTrack`), and so is an offer like that to `accept`. No packet is sent until a link is polled.
+
+## The edge's rules
+
+rig-core's `CONTRACT.md` says what a link is. A peer connection is not quite that, and this is what the edge does where the two differ.
+
+**Nothing is spawned.** The connection runs only inside the polls of its links. Whichever session is polled reads the socket, tells the stack the time and arms the one timer. The socket and the timer wake every session that waits, and so does a poll that made something ready for another session or left work behind: one poll reads at most 64 packets, and tells the stack the time first when it is due. So three sessions on three tasks, or in one `select!`, drive one connection with no task of its own.
+
+**When nobody polls, nothing happens.** No connectivity check is sent or answered, no receiver report goes out, and packets wait in the socket's buffer. This side does not count the gap against its peer: polled again after 40 seconds in which neither side was polled, it carried on. The peer does count it. A peer of this crate gives a silent side about 22 seconds and then fails with `Error::Lost`. A service has its own patience. An application that stops turning every session for that long loses the connection.
+
+**The edge's timer is the clock it was given.** `WebRtc::new` takes the clock the sessions are turned with. The stack never reads the time itself, so on rig-core's manual clock a test decides when every retransmission and every timeout happens.
+
+**The data channel owns the connection.** `Session::close` on its session closes the peer connection, and the tracks with it. A track's session closes alone and at once, and the connection stays: a track cannot be ended without a new offer. The connection's end, whoever began it, reaches each session separately as `Closed(None)`, when that session is next turned. A peer connection carries no close status: one given to a close is `Unsupported`, and none is ever read.
+
+**A close waits for the messages, a drop does not.** A close first waits until the peer acknowledged every message the channel took, then begins the transport's close and settles when the stack has handed it to the socket. What the stack writes is an RTCP BYE and DTLS's close_notify, the latter only once the DTLS handshake had finished; it closes DTLS before its SCTP shutdown can leave, so no SCTP shutdown reaches the peer. A peer that has gone leaves the close waiting, and the session's bound ends it. When the peer ended the connection first there is nothing to wait for: the close is `Ok` if every message was acknowledged by then, and `Error::Closed` if one was not. A drop of the data channel's link, of its session, or of a `Channel` that never became a link begins the same close at once and waits for nothing, so messages the peer did not acknowledge may be cut. The transport has no way to say "aborted", so **the peer cannot tell a drop from a close**. That is the exception rig-core's contract makes for a transport with no abort signal. Dropped in silence a peer keeps the session until its own timeout.
+
+**A frame is taken only when the transport can take it.** The data channel's link opens when ICE, DTLS, SCTP and the channel are up, and is ready while the channel holds 64 KiB or less that the peer has not acknowledged. Its buffer is 1 MiB, so the buffer of a channel that is ready has room for a message of up to 960 KiB. The peer has a limit of its own on one message, the `max-message-size` of its description: 64 KiB when it names none, 256 KiB for a peer of this crate. A message over either fails its own session with `Error::TooLarge`, and the connection stays. A track's link is open at once and ready once ICE and DTLS are up: before that the stack would drop media in silence, so the frames wait in the session, where they can expire. After the connection ended, a frame offered to any link is refused with `Error::Closed`.
+
+**A track is ordered, and it loses frames.** That is the case rig-core's ordering rule 2 names. A frame the network lost does not end the lane and no lane event reports it. The frame delivered after the gap has `after_loss` set, and that is the only sign. The stack holds later packets back for up to a second while it waits for a missing one.
+
+**Media nobody reads is dropped at a cap, and counted.** While the subscribed track's session is not turned, its frames wait at the edge, 500 of them unless `WebRtc::unread` says otherwise. Past that the oldest go, `Counters::unread` counts each, and the next frame kept has `after_loss` set. A session's own limits mean nothing here: they bound what a session holds, and a track cannot be told to slow down. That is for a session that may still read: once the subscribed track's link is dropped, by a close of its session too, the edge drops what it held for it and keeps no frame more. Messages of the data channel are reliable, so they are never dropped: past the cap in bytes (4 MiB, an empty message counting as one byte) the connection fails with `Error::Unread`. A packet the socket refuses is counted in `Counters::unsent` and is otherwise a lost packet.
+
+**A track has no reply boundaries, and the edge invents none.** The peer's audio is one RTP stream, silence included. What a frame belongs to is said on the data channel, and nothing orders the two. So the subscribed track's lanes count the only thing the edge knows, this side's own stops: `Heard(0)` until the session stops it, then `Heard(1)`, announced with `Opened` at its first frame. A stop cannot reach the peer. It drops what the edge holds, and a frame the edge held is never delivered under the next lane's name. Frames the peer sent before it learned of the cut, in flight or held back by the stack's reordering, do arrive, as the next lane. **After a cut, hold the next lane back until the control session reports that the peer acknowledged the cut.**
+
+**A published lane's end reaches the peer only as a talk spurt.** The machine numbers the lanes it sends on. A `finish` or a `reset` puts nothing on the wire: a packet sent is sent. The first frame taken after a change of lane carries RTP's marker bit, `Audio::spurt`: the first of a new lane, and also the first on going back to a lane that is still open, since two lanes need not share a clock. The peer cannot stop a track, so `Stopped` never comes.
+
+**The codec is settled by the offer and the answer, before any session exists.** `WebRtc::codecs` says what to offer or accept. `Connection::codecs` is what both sides agreed on, known when `dial` or `accept` returns, so a machine is built with it. Every frame names its own codec: a frame read can be of any agreed codec, and a frame sent of a codec that was not agreed fails that track's session with `Error::Codec`. `Audio::time` counts in the codec's RTP clock, 8 kHz for G.711 and 48 kHz for Opus.
+
+**There is one track each way, and the link's type says which.** The offer has one audio media line, sent and received, so `Publish` and `Subscribe` are its two directions and there is nothing else to name. A second track would be a second media line in the offer and its `mid` in the dial. Nothing here needs one.
+
+**The data channel is one ordered stream, whatever the lanes.** Every lane of its link is the one channel, so frames of two lanes leave in hand-over order. A `finish` sends nothing, since a data channel has no half-close, and a `reset` or a `stop` is `Unsupported`. So is an empty message: the stack would give it a place in the order and send nothing. A binary message that is UTF-8 is a frame; one that is not fails the connection with `Error::NotText`. The channel `dial` offers is ordered and reliable. `accept` takes the first channel its peer opens as that peer made it, and does not check that it is. Nothing orders the data channel and a track: a machine that needs "this audio, then that event" needs the service to say so.
+
+**A failure of the connection reaches every session.** A stack error, in a read, a write or the close, a socket that cannot be read, a lost peer and the two caps' failures fail every link at its next call, and the call that found the failure does not report success. A frame of a codec that was not agreed, a message too large and what is `Unsupported` fail their own session only. One thing the stack does not tell apart: when it gives up on the SCTP association it reports the same end as for the peer's close, so that loss reaches the sessions as `Closed(None)`. The session sees `ProviderError::Http`, and the `Error` of this crate is the source of the transport error inside it.
+
+## What is not here
+
+A jitter buffer, loss concealment, resampling, echo cancellation and devices are the application's. The connection uses one UDP host candidate, which is enough against a service with public addresses: there is no STUN or TURN client, no ICE over TCP, no trickle and no ICE restart. A browser has its own peer connection, so the crate does not build for wasm.

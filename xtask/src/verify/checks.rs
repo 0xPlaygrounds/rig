@@ -701,6 +701,7 @@ pub(super) fn all() -> Vec<Check> {
             "rig-tungstenite",
             "rig-tungstenite is a native websocket backend",
         ),
+        ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
         (
             "rig-acp",
             "rig-acp runs sessions as processes: it needs a native target",
