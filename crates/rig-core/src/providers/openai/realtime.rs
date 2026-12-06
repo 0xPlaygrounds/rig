@@ -68,28 +68,26 @@ use crate::session::{Input, Machine, Turn, Tx};
 const FORMAT: AudioFormat = AudioFormat::pcm16(24_000);
 
 impl OpenAIConfig {
-    /// The handshake request of a Realtime WebSocket for `model`.
-    pub fn realtime_socket(&self, model: &str) -> Result<Request<NoBody>, EncodeError> {
+    /// The handshake request of a Realtime WebSocket whose query names `value` as `name`.
+    fn realtime_ws(&self, name: &str, value: &str) -> Result<Request<NoBody>, EncodeError> {
         let url = crate::ws_client::websocket_url(&self.base_url, "realtime")
             .map_err(EncodeError::request)?;
         let mut url = url::Url::parse(&url).map_err(EncodeError::request)?;
-        url.query_pairs_mut().append_pair("model", model);
+        url.query_pairs_mut().append_pair(name, value);
         let request = Request::builder()
             .method(http::Method::GET)
             .uri(url.as_str());
         Ok(self.headers_in_session(request, None).body(NoBody)?)
     }
 
+    /// The handshake request of a Realtime WebSocket for `model`.
+    pub fn realtime_socket(&self, model: &str) -> Result<Request<NoBody>, EncodeError> {
+        self.realtime_ws("model", model)
+    }
+
     /// The handshake request of a socket attached to the Realtime call `call`.
     pub fn realtime_sideband(&self, call: &str) -> Result<Request<NoBody>, EncodeError> {
-        let url = crate::ws_client::websocket_url(&self.base_url, "realtime")
-            .map_err(EncodeError::request)?;
-        let mut url = url::Url::parse(&url).map_err(EncodeError::request)?;
-        url.query_pairs_mut().append_pair("call_id", call);
-        let request = Request::builder()
-            .method(http::Method::GET)
-            .uri(url.as_str());
-        Ok(self.headers_in_session(request, None).body(NoBody)?)
+        self.realtime_ws("call_id", call)
     }
 
     /// The request that begins a Realtime call, without its body: `POST`
