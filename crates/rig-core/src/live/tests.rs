@@ -75,6 +75,21 @@ where
         std::iter::from_fn(|| self.session.event()).collect()
     }
 
+    /// Whether `call` takes a result after `end` is read: a frame goes, or the
+    /// call is unknown. Reply 1 is cut before `end` if `cuts` has 1, after if 2.
+    pub(crate) fn owed(&mut self, call: &str, end: Vec<Value>, cuts: u8) -> bool {
+        let (played, output) = (Duration::ZERO, "{}".to_owned());
+        let cut = |bit| (cuts & bit != 0).then_some(LiveRequest::Cut { reply: 1, played });
+        cut(1).into_iter().for_each(|cut| self.ask(cut));
+        self.read(end);
+        cut(2).into_iter().for_each(|cut| self.ask(cut));
+        let (sent, call) = (self.sent().len(), call.to_owned());
+        let unknown = LiveEvent::Error(LiveError::UnknownCall(call.clone()));
+        self.ask(LiveRequest::ToolResult { call, output });
+        assert_eq!(self.told().contains(&unknown), self.sent().len() == sent);
+        self.sent().len() > sent
+    }
+
     /// Every frame the link took, in hand-over order.
     pub(crate) fn sent(&self) -> Vec<Value> {
         let sent = self.link.script().sent.clone();

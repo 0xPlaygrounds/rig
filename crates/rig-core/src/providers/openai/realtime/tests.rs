@@ -1028,38 +1028,46 @@ fn on_a_call_a_reply_ends_when_the_provider_stopped_playing_it_and_its_tool_resu
     assert_eq!(bench.sent(), [] as [Value; 0]);
 }
 
-/// A cut reply's transcript is told until the reply ends, and a reply cut
-/// after its end keeps its call: the same on a socket and on a call.
-fn after_a_cut<W: LiveWire>(mut bench: Bench<Realtime<W>>) {
+/// A cut reply's transcript is told until the reply ends. After a reply's
+/// end its call takes a result unless the provider cancelled the reply or it
+/// was cut before that end, and a cut after the end changes neither: the
+/// same on a socket and on a call.
+fn after_a_cut<W: LiveWire>(bench: impl Fn() -> Bench<Realtime<W>>) {
     let said = json!({"type": "response.output_audio_transcript.delta", "response_id": "a", "delta": "late"});
-    let called = json!({"type": "response.function_call_arguments.done", "response_id": "b", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
-    let cut = |reply| LiveRequest::Cut {
-        reply,
+    let called = json!({"type": "response.function_call_arguments.done", "response_id": "a", "call_id": "c1", "name": "get_weather", "arguments": "{}"});
+    let cut = LiveRequest::Cut {
+        reply: 1,
         played: Duration::ZERO,
     };
-    bench.read([created("a")]);
-    bench.ask(cut(1));
-    bench.read([said.clone(), done("a", "cancelled"), said]);
-    bench.read([created("b"), called, done("b", "completed")]);
-    bench.ask(cut(2));
-    let told = bench.told();
+    let mut words = bench();
+    words.read([created("a")]);
+    words.ask(cut.clone());
+    words.read([said.clone(), done("a", "cancelled"), said]);
+    let told = words.told();
     let words = |event: &&LiveEvent| matches!(event, LiveEvent::Said { reply: 1, .. });
     assert_eq!(told.iter().filter(words).count(), 1, "{told:?}");
-    let before = bench.sent().len();
-    bench.ask(LiveRequest::ToolResult {
-        call: "c1".into(),
-        output: "sunny".into(),
-    });
-    assert_eq!(bench.told(), [], "the call still waited");
-    let sent = bench.sent();
-    let result = kinds(sent.get(before..).unwrap_or_default());
-    assert_eq!(result, ["conversation.item.create", "response.create"]);
+    // The reply's end, whether it was cut before it, and whether its call then takes a result.
+    let rows = [
+        ("completed", false, true),
+        ("incomplete", false, true),
+        ("failed", false, true),
+        ("cancelled", false, false),
+        ("completed", true, false),
+        ("cancelled", true, false),
+    ];
+    for ((status, before, takes), after) in rows.iter().flat_map(|row| [(*row, 0), (*row, 2)]) {
+        let mut bench = bench();
+        bench.read([created("a"), called.clone()]);
+        let cuts = u8::from(before) | after;
+        let taken = bench.owed("c1", vec![done("a", status)], cuts);
+        assert_eq!(taken, takes, "{status} {cuts}");
+    }
 }
 
 #[test]
-fn a_cut_replys_words_are_told_until_its_end_and_a_reply_cut_after_its_end_keeps_its_calls() {
-    after_a_cut(ready(false));
-    after_a_cut(call());
+fn a_cut_replys_words_are_told_until_its_end_and_a_cut_after_an_end_changes_no_call() {
+    after_a_cut(|| ready(false));
+    after_a_cut(call);
 }
 
 #[test]

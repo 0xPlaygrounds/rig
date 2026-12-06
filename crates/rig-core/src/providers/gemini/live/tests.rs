@@ -309,4 +309,13 @@ fn a_call_takes_no_result_once_its_turn_was_interrupted_or_complete() {
         .map(|sent| text(sent, "/toolResponse/functionResponses/0/id"))
         .collect();
     assert_eq!(ids, ["c2"]);
+    // Either end of a turn retires its call, and no cut before or after it brings the call back.
+    for end in ["turnComplete", "interrupted"] {
+        for cuts in 0..4 {
+            let mut bench = ready();
+            bench.read([calls("c1")]);
+            let ended = vec![content(json!({(end): true}))];
+            assert!(!bench.owed("c1", ended, cuts), "{end} {cuts}");
+        }
+    }
 }
