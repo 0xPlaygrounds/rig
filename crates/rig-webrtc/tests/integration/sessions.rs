@@ -552,6 +552,26 @@ fn a_close_after_the_peer_ended_with_a_message_unacknowledged_is_an_error() {
 }
 
 #[test]
+fn a_track_close_waits_for_a_frame_queued_before_the_transport_is_up() {
+    let mut w = World::new();
+    w.a.mic.play(w.clock.now(), Codec::Pcmu, 1, 1);
+    let [d, e, f] = w.b.seats();
+    close(w.a.mic.session, &w.clock, &mut [&mut w.a.talk, d, e, f]).unwrap();
+    assert_eq!(heard(&w.b.ear.events()), [1]);
+}
+
+#[test]
+fn a_close_that_waits_for_a_peer_that_went_ends_as_lost() {
+    let mut w = World::new().up();
+    w.net.wires().cut = true;
+    w.a.talk.tell(w.clock.now(), Say::Text("never read".into()));
+    run(&w.clock, &mut w.a.seats(), Duration::from_secs(12));
+    assert!(w.a.talk.end.is_none());
+    let closed = close(w.a.talk.session, &w.clock, &mut [&mut w.a.mic]);
+    assert!(matches!(closed.as_ref().err().and_then(cause), Some(Error::Lost)));
+}
+
+#[test]
 fn a_packet_the_socket_refuses_is_counted_and_a_socket_that_cannot_be_read_fails_every_session() {
     let mut w = World::new().up();
     w.net.wires().refuse = true;
