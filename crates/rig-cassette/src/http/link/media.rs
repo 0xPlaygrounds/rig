@@ -40,13 +40,14 @@ impl Media {
         })
     }
 
-    /// Why this descriptor cannot be committed or replayed for `message`.
+    /// Why this descriptor cannot be committed or replayed for `message`: its
+    /// field, its ceiling, or no bytes that are not silence, which no recorder writes.
     pub(crate) fn check(&self, message: &Value) -> Result<(), String> {
         let placed = message.pointer(&self.at) == Some(&Value::String(String::new()));
-        match placed && self.bytes <= MAX_MEDIA {
+        match placed && self.bytes <= MAX_MEDIA && (self.zero || self.bytes > 0) {
             true => Ok(()),
             false => Err(format!(
-                "the media descriptor at `{}` has no empty field there, or is over {MAX_MEDIA} bytes",
+                "the media descriptor at `{}` has no empty field there, is over {MAX_MEDIA} bytes, or holds none that are not silence",
                 self.at
             )),
         }
