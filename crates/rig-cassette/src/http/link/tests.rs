@@ -467,6 +467,13 @@ async fn a_send_that_differs_from_its_entry_is_a_mismatch_naming_the_pointer() {
         .await;
     assert_eq!(sent, [true, true]);
     assert!(cell.cassette.try_finish().await.is_ok());
+    // Text that is no document is its entry's only as the same text.
+    let (sent, fault) = super::tests::fault(&tape, vec![(0, text("plain other"))]).await;
+    assert!(
+        sent == [false]
+            && matches!(&fault, CassetteError::LinkMismatch { at, .. } if at.entry == 1),
+        "{fault}"
+    );
     // Text under serde_json's private marker key is not the JSON its string holds, in a string
     // value or in plain text: it matches no entry that spells that JSON. A reason is refused.
     let reason = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#.to_owned();
