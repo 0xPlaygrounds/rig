@@ -517,6 +517,16 @@ fn a_calls_offer_carries_the_setup_and_its_channel_sends_none() {
         json!({"type": "session.updated", "session": {"model": "gpt-realtime-mini"}}),
     ]);
     assert!(matches!(bench.told().as_slice(), [LiveEvent::Ready { .. }]));
+    // On a channel that never opens a frame is nobody's and a request is refused too, and nothing waits.
+    let (unopened, _) = Realtime::for_call(setup(), AudioFormat::pcm16(8_000));
+    let never = crate::driver::Opening::new(std::future::pending());
+    let mut never = crate::session::Session::new(unopened, never);
+    for request in [frame(), LiveRequest::Text("hello".into())] {
+        assert!(never.command(Duration::ZERO, request).is_ok());
+    }
+    let waiting = never.stats().pending_reliable + never.stats().pending_expirable;
+    assert_eq!((never.machine().held(), waiting), (1, 0));
+    assert_eq!(never.event(), Some(LiveEvent::Error(LiveError::NotReady)));
     // The microphone is the track's, and a socket has no track.
     bench.ask(LiveRequest::Audio(vec![2; 480].into()));
     let mut socket = ready(false);
