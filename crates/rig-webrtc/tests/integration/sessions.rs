@@ -571,6 +571,30 @@ fn pinned_a_close_after_the_peer_acknowledged_and_ended_is_ok_apart_and_closed_i
 }
 
 #[test]
+fn pinned_a_peers_end_fails_a_session_with_a_frame_queued_before_it_reads_what_the_edge_held() {
+    for queued in [false, true] {
+        let mut w = World::new().up();
+        w.b.talk.tell(w.clock.now(), Say::Text("held".into()));
+        w.b.mic.play(w.clock.now(), Codec::Pcmu, 1, 1);
+        settle(&w.clock, &mut w.b.seats());
+        settle(&w.clock, &mut [&mut w.a.mic]);
+        assert_eq!(w.net.wires().waiting(0), 0, "the edge holds both");
+        drop(w.b);
+        if queued {
+            w.a.talk.tell(w.clock.now(), Say::Text("queued".into()));
+            w.a.ear.tell(w.clock.now(), Cut);
+        }
+        settle(&w.clock, &mut w.a.seats());
+        let got = (w.a.talk.events().concat(), heard(&w.a.ear.events()));
+        // Queued, the channel's frame is refused before a read, and the stop drops what was held.
+        let closed = !w.a.talk.ended() && matches!(w.a.talk.failure(), Error::Closed);
+        let held = (!queued).then(|| ("held".into(), vec![1]));
+        assert_eq!((closed, got), (queued, held.unwrap_or_default()));
+        assert!(w.a.ear.ended() && w.a.mic.ended());
+    }
+}
+
+#[test]
 fn a_track_close_waits_for_a_frame_queued_before_the_transport_is_up() {
     let mut w = World::new();
     w.a.mic.play(w.clock.now(), Codec::Pcmu, 1, 1);
