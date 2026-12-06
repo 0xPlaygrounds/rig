@@ -2837,18 +2837,14 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
 fn plain_view(mut view: String) -> Option<String> {
     for _ in 0..16 {
         let text = crate::scrub::unescaped(&view).replace('+', " ");
-        let mut next = String::with_capacity(text.len());
-        for (at, part) in text.split('%').enumerate() {
-            let byte = part
-                .get(..2)
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-            let byte = byte.filter(|byte| at > 0 && byte.is_ascii());
-            next.extend((at > 0 && byte.is_none()).then_some('%'));
-            next.extend(byte.map(char::from));
-            next.push_str(
-                part.get(if byte.is_some() { 2 } else { 0 }..)
-                    .unwrap_or_default(),
-            );
+        let mut parts = text.split('%');
+        let mut next = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let byte = part.get(..2).map(|hex| u8::from_str_radix(hex, 16));
+            let byte = byte.and_then(|byte| byte.ok().filter(u8::is_ascii));
+            let decoded = byte.map(char::from).zip(part.get(2..));
+            let (decoded, rest) = decoded.unwrap_or(('%', part));
+            next.push_str(&format!("{decoded}{rest}"));
         }
         let next = next.to_ascii_lowercase();
         if next == view {
