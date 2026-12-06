@@ -1,7 +1,9 @@
-//! The peer driver: one connection, run only inside the polls of its links.
+//! The peer driver: one connection, run only inside the calls of its links.
 //! Whichever link is polled reads the socket, tells the stack the time and
-//! arms the one timer; a fan-out waker wakes every link when the socket or
-//! the timer fires, or when one link's poll made something ready for another.
+//! arms the one timer, and what a send, a close or a drop has the stack write
+//! goes to the socket in that call; a fan-out waker wakes every link when the
+//! socket or the timer fires, or when one link's poll made something ready
+//! for another.
 
 use std::future::Future;
 use std::pin::Pin;

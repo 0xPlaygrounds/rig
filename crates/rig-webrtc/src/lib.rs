@@ -14,7 +14,7 @@
 //! data channel as a link of text messages, and an audio track each way as
 //! links of [`Audio`] frames. Each becomes a session with its `opening()`.
 //!
-//! Nothing is spawned. The connection runs inside the polls of its links on
+//! Nothing is spawned. The connection runs inside the calls of its links on
 //! the clock and the socket it was given, so a test drives two of them back
 //! to back in memory on a manual clock. The crate names no provider: where
 //! the offer goes and what the answer looks like is the caller's exchange.
