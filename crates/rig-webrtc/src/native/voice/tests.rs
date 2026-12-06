@@ -93,30 +93,32 @@ fn apart(seed: u64) -> (Vec<String>, usize, u64, Vec<u64>, Vec<String>) {
     assert!(speaker.command(clock.now(), Hush).is_ok());
     turns(&mut events, &mut mic, &mut speaker, 1);
     let arrive = |lane: u64, time: u64| Recv::Frame(Heard(lane), frame(time));
+    let next = |lane: u64| Recv::Lane(Heard(lane), rig_core::link::LaneEvent::Opened);
+    // What the edge took before this session read it was there at that hush: it goes with its lane.
     links
         .2
         .script()
         .inbound
-        .extend([arrive(0, 0), arrive(0, 160)]);
+        .extend([arrive(0, 0), arrive(0, 160), next(1), arrive(1, 320)]);
     links
         .0
         .script()
         .inbound
         .push_back(Recv::Frame(LiveLane::Control, "said".to_owned()));
-    turns(&mut events, &mut mic, &mut speaker, 2);
-    turns(&mut events, &mut mic, &mut speaker, 3);
+    (2..6).for_each(|round| turns(&mut events, &mut mic, &mut speaker, round));
     assert!(speaker.command(clock.now(), Hush).is_ok());
+    // So does what the edge took of the next lane before a second hush.
+    links.2.script().inbound.extend([next(2), arrive(2, 480)]);
     assert!(speaker.command(clock.now(), Hush).is_ok());
-    let next = Recv::Lane(Heard(1), rig_core::link::LaneEvent::Opened);
-    links.2.script().inbound.extend([next, arrive(1, 320)]);
-    turns(&mut events, &mut mic, &mut speaker, 4);
-    turns(&mut events, &mut mic, &mut speaker, 5);
+    (6..9).for_each(|round| turns(&mut events, &mut mic, &mut speaker, round));
+    links.2.script().inbound.extend([next(3), arrive(3, 640)]);
+    (9..12).for_each(|round| turns(&mut events, &mut mic, &mut speaker, round));
     let heard = std::iter::from_fn(|| speaker.event()).map(|frame| frame.time);
     let stops = links.2.script().ends.clone();
     assert_eq!(
         stops,
-        [(Heard(0), End::Stop(0))],
-        "a lane is stopped once, and only one that was read"
+        [0, 1, 2].map(|lane| (Heard(lane), End::Stop(0))),
+        "each hush stops one lane, at once or at the lane's first sign"
     );
     let sent = links
         .1
@@ -141,7 +143,7 @@ fn the_events_and_the_tracks_are_links_apart_in_every_order_of_their_turns() {
     let (_, _, expired, heard, told) = apart(0);
     assert_eq!(
         (expired, heard, told),
-        (10, vec![0, 160, 320], vec!["said".to_owned()])
+        (10, vec![320, 640], vec!["said".to_owned()])
     );
 }
 

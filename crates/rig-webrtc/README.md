@@ -67,7 +67,7 @@ rig-core's `CONTRACT.md` says what a link is. A peer connection is not quite tha
 
 ## The tracks of a voice app
 
-`Microphone` and `Speaker` are the two machines most apps want on the tracks. A `Microphone` session sends each `Audio` frame it is given, and drops one that waited two seconds in the session (`rig_core::live::MIC_STALE`), counted in the session's statistics. A `Speaker` session emits each frame it reads. Its one request, `Hush`, stops the lane being read, so the edge drops what it holds: send it when the person speaks over a reply. With no frame read since the last one, `Hush` asks nothing. Either session ends in order with the connection.
+`Microphone` and `Speaker` are the two machines most apps want on the tracks. A `Microphone` session sends each `Audio` frame it is given, and drops one that waited two seconds in the session (`rig_core::live::MIC_STALE`), counted in the session's statistics. A `Speaker` session emits each frame it reads. Its one request, `Hush`, stops the lane being read, so the edge drops what it holds: send it when the person speaks over a reply. A `Hush` before the next lane opened stops that lane when it opens, with what the edge held of it. Either session ends in order with the connection.
 
 The three sessions are apart: a track that takes no frame holds back the microphone and nothing on the data channel. What a frame read from the track belongs to is for the machine of the data channel to say, so an app decodes each frame and hands it to that machine (`rig_core::live::LiveRequest::Track`).
 

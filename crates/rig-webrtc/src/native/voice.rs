@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use rig_core::ProviderError;
-use rig_core::link::Lane;
+use rig_core::link::{Lane, LaneEvent};
 use rig_core::live::MIC_STALE;
 use rig_core::session::{Input, Machine, Turn, Tx};
 
@@ -50,8 +50,10 @@ impl Machine for Microphone {
 }
 
 /// A [`Speaker`]'s one request: stop the lane being read, so that the edge
-/// drops the frames it holds. What arrives afterwards is read again. With
-/// no frame read since the last one it asks nothing: the edge holds none.
+/// drops the frames it holds. What arrives afterwards is read again, as the
+/// next lane. A hush before that lane opened stops it when it opens: the
+/// edge may hold frames of it that this session has not read, and they and
+/// what arrived until then are dropped.
 #[derive(Clone, Copy, Debug)]
 pub struct Hush;
 
@@ -60,8 +62,19 @@ pub struct Hush;
 pub struct Speaker {
     /// How many lanes were stopped: the next frames come on the lane of that number.
     stopped: u64,
-    /// Whether a frame was read since the last stop.
-    read: bool,
+    /// The lane of that number has not opened yet.
+    unopened: bool,
+    /// A hush came for a lane that had not opened.
+    owed: bool,
+}
+
+impl Speaker {
+    fn stop(&mut self, out: &mut Tx<Subscribed, Audio>) -> Result<(), ProviderError> {
+        out.stop(Heard(self.stopped), 0)?;
+        self.stopped = self.stopped.saturating_add(1);
+        (self.unopened, self.owed) = (true, false);
+        Ok(())
+    }
 }
 
 impl Machine for Speaker {
@@ -76,15 +89,11 @@ impl Machine for Speaker {
         out: &mut Tx<Subscribed, Audio>,
     ) -> Turn {
         match input {
-            Input::Frame(_, frame) => {
-                self.read = true;
-                out.emit(frame)?;
-            }
-            Input::Command(Hush) if std::mem::take(&mut self.read) => {
-                out.stop(Heard(self.stopped), 0)?;
-                self.stopped = self.stopped.saturating_add(1);
-            }
-            Input::Command(Hush) => {}
+            Input::Frame(_, frame) => out.emit(frame)?,
+            Input::Lane(_, LaneEvent::Opened) if self.owed => self.stop(out)?,
+            Input::Lane(_, LaneEvent::Opened) => self.unopened = false,
+            Input::Command(Hush) if self.unopened => self.owed = true,
+            Input::Command(Hush) => self.stop(out)?,
             other => return ended(other),
         }
         Ok(ControlFlow::Continue(()))
