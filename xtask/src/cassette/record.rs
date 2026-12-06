@@ -140,6 +140,30 @@ pub(crate) fn restore_snapshot(
     }
 }
 
+/// The fixtures a run changed or was named for, as `<provider>/<path>` under
+/// `root`, and whether any of them holds a link.
+pub(crate) fn touched(
+    root: &Path,
+    provider: &str,
+    changed: &[PathBuf],
+    fixtures: &[String],
+) -> (Vec<String>, bool) {
+    let mut touched: Vec<String> = changed
+        .iter()
+        .map(|relative| format!("{provider}/{}", relative.display()))
+        .collect();
+    for fixture in fixtures {
+        if !touched.contains(fixture) {
+            touched.push(fixture.clone());
+        }
+    }
+    let holds_link = touched.iter().any(|fixture| {
+        let text = std::fs::read_to_string(root.join(fixture)).unwrap_or_default();
+        text.lines().any(|line| line == "  link:")
+    });
+    (touched, holds_link)
+}
+
 /// Whether a passing nextest log ran no test at all.
 pub(crate) fn ran_nothing(log: &str) -> bool {
     log.contains("Starting 0 tests") || log.contains(" 0 tests run")
@@ -314,7 +338,7 @@ impl Session<'_> {
             .join(format!("{}.attempt{attempt}.log", test.replace("::", "__")));
         // A run that could not even start is a failed run: it still restores
         // and writes its result row, with the reason.
-        let (mut passed, spawn_error) = match run_test(self.root, self.attempts, test, &log) {
+        let (mut passed, spawn_error) = match run_test(self.root, self.attempts, test, &log, true) {
             Ok(passed) => (passed, None),
             Err(error) => (false, Some(error)),
         };
@@ -328,13 +352,14 @@ impl Session<'_> {
         }
         // Price and report every fixture the run touched, named or not.
         let changed = changed_since(&provider_dir, &before).unwrap_or_default();
-        let mut touched: Vec<String> = changed
-            .iter()
-            .map(|relative| format!("{provider}/{}", relative.display()))
-            .collect();
-        for fixture in fixtures {
-            if !touched.contains(fixture) {
-                touched.push(fixture.clone());
+        let (touched, holds_link) = touched(self.fixture_root, provider, &changed, fixtures);
+        // A fixture that holds a link is accepted only once it replayed itself, with no key.
+        if passed && holds_link {
+            let replay = log.with_extension("replay.log");
+            passed = run_test(self.root, self.attempts, test, &replay, false).unwrap_or(false)
+                && !ran_nothing(&std::fs::read_to_string(&replay).unwrap_or_default());
+            if !passed {
+                note.push_str(&format!("; its replay failed, log {}", replay.display()));
             }
         }
         let mut restore_error = None;
@@ -411,33 +436,50 @@ fn build_tests(root: &Path) -> Result<(), String> {
     }
 }
 
-fn run_test(root: &Path, attempts: &Path, test: &str, log: &Path) -> Result<bool, String> {
+/// Run `test` once: recording, or replaying with every `*_API_KEY` taken from its environment.
+fn run_test(
+    root: &Path,
+    attempts: &Path,
+    test: &str,
+    log: &Path,
+    record: bool,
+) -> Result<bool, String> {
     if let Some(parent) = log.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let output = std::fs::File::create(log).map_err(|error| error.to_string())?;
     let errors = output.try_clone().map_err(|error| error.to_string())?;
-    let status = Command::new("cargo")
-        .args([
-            "nextest",
-            "run",
-            "--locked",
-            "-p",
-            "rig-cassette",
-            "--features",
-            "http,agent,bedrock",
-            "--test",
-            "integration",
-            "--run-ignored",
-            "all",
-            "--retries",
-            "0",
-            "-E",
-            &format!("test(={test})"),
-        ])
+    let mut command = Command::new("cargo");
+    command.args([
+        "nextest",
+        "run",
+        "--locked",
+        "-p",
+        "rig-cassette",
+        "--features",
+        "http,agent,bedrock",
+        "--test",
+        "integration",
+        "--run-ignored",
+        "all",
+        "--retries",
+        "0",
+        "-E",
+        &format!("test(={test})"),
+    ]);
+    let keys = std::env::vars_os().map(|(name, _)| name);
+    for key in keys.filter(|name| !record && name.to_string_lossy().ends_with("_API_KEY")) {
+        command.env_remove(key);
+    }
+    let status = command
         .current_dir(root)
-        .env("RIG_PROVIDER_TEST_MODE", "record")
+        .env(
+            "RIG_PROVIDER_TEST_MODE",
+            if record { "record" } else { "replay" },
+        )
         .env("RIG_CASSETTE_ATTEMPT_DIR", attempts)
+        // The engine writes a link fixture only for a runner that replays it.
+        .env("RIG_CASSETTE_LINK_REPLAY", "1")
         .env_remove("RIG_REGENERATE_GOLDEN")
         .stdout(output)
         .stderr(errors)

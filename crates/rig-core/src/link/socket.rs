@@ -1,0 +1,160 @@
+//! A websocket as a link. [`opened`] is the only place an accepted socket
+//! becomes one: a folded link whose frames are the socket's text messages,
+//! all on the main lane, with the handshake's status and headers. It sends
+//! at most one close frame for a link's close, however the close reaches it,
+//! and none once the peer's close was read.
+//!
+//! ```
+//! use rig_core::link::{Sole, socket};
+//! use rig_core::ws_client::WebSocket;
+//!
+//! fn link(socket: WebSocket) -> rig_core::driver::Opened<String, String, Sole> {
+//!     socket::opened(socket)
+//! }
+//! ```
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::task::{Context, Poll, ready};
+
+use futures::{Sink, StreamExt, future, stream};
+
+use super::{Close, Lane, Outgoing, Recv};
+use crate::driver::Opened;
+use crate::error::{LinkError, ProviderError};
+use crate::ws_client::{CloseFrame, Frame, FrameSink, WebSocket};
+
+/// What each half tells the other about the two closes.
+#[derive(Default)]
+struct Closes {
+    /// This side's close began: its close frame was made, or found not owed.
+    local: AtomicBool,
+    /// The peer's close frame was read.
+    peer: AtomicBool,
+}
+
+impl Closes {
+    /// The close frame this side owes for a close with `status`, asked once
+    /// for the status and once for the sink's close. Only the first call can
+    /// give a frame, and none is owed once the peer closed: the backend's
+    /// reply settled that. A status that cannot go is refused, never dropped,
+    /// and begins no close.
+    fn local(&self, status: Option<Close>) -> Result<Option<Frame>, ProviderError> {
+        let (began, answered) = (|| self.local.swap(true, Relaxed), self.peer.load(Relaxed));
+        let Some(Close { code, reason }) = status else {
+            return Ok((!began() && !answered).then_some(Frame::Close(None)));
+        };
+        // A control frame carries 125 bytes, two of them the code, and only
+        // these codes may be sent in one (RFC 6455 section 7.4).
+        match u16::try_from(code) {
+            Ok(code @ (1000..=1003 | 1007..=1014 | 3000..=4999))
+                if reason.len() <= 123 && !answered && !began() =>
+            {
+                Ok(Some(Frame::Close(Some(CloseFrame { code, reason }))))
+            }
+            _ => Err(LinkError::unsupported("a close status this websocket cannot carry").into()),
+        }
+    }
+}
+
+/// The sending half: text frames, and at most one close frame.
+struct Up {
+    sink: FrameSink,
+    closes: Arc<Closes>,
+    /// The close frame the sink's close found owed and has not sent yet.
+    owed: Option<Frame>,
+    shutting: bool,
+}
+
+impl Up {
+    fn sent(sent: Result<(), crate::http_client::Error>) -> Result<(), ProviderError> {
+        sent.map_err(ProviderError::from_transport_error)
+    }
+}
+
+impl Sink<Outgoing<String>> for Up {
+    type Error = ProviderError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.sink.as_mut().poll_ready(cx).map(Self::sent)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, out: Outgoing<String>) -> Result<(), Self::Error> {
+        let frame = match out {
+            Outgoing::Frame(text) => Frame::Text(text),
+            Outgoing::Close(status) => match self.closes.local(Some(status))? {
+                Some(close) => close,
+                None => return Ok(()),
+            },
+        };
+        Self::sent(self.sink.as_mut().start_send(frame))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.sink.as_mut().poll_flush(cx).map(Self::sent)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if !self.shutting {
+            (self.owed, self.shutting) = (self.closes.local(None)?, true);
+        }
+        // The peer's close, read while this one waited for room, settled it.
+        if self.owed.is_some() && !self.closes.peer.load(Relaxed) {
+            ready!(self.as_mut().poll_ready(cx))?;
+            if let Some(close) = self.owed.take() {
+                Self::sent(self.sink.as_mut().start_send(close))?;
+            }
+        }
+        self.sink.as_mut().poll_close(cx).map(Self::sent)
+    }
+}
+
+/// `socket` as a folded link of text frames on the main lane.
+///
+/// A text message is a frame, and so is a binary one that is UTF-8. Pings
+/// and pongs are dropped: the backend answers them. The peer's close frame
+/// is the link's `Closed`, with its status.
+///
+/// A close sends one close frame at most: with the status when the link was
+/// given one, and otherwise with none when its sink is closed. No frame is
+/// sent once the peer's close was read, and a status asked for then is
+/// [`LinkError::Unsupported`], as is one a close frame cannot carry.
+///
+/// The stream's end without a close frame is [`ProviderError::Truncated`]
+/// before this side's close began, and the link's end after it.
+pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
+    let closes = Arc::new(Closes::default());
+    let (read, ended) = (closes.clone(), closes.clone());
+    let frames = socket.stream.filter_map(move |frame| {
+        future::ready(match frame {
+            Ok(Frame::Text(text)) => Some(Ok(Recv::Frame(L::MAIN, text))),
+            Ok(Frame::Binary(bytes)) => Some(match String::from_utf8(bytes.into()) {
+                Ok(text) => Ok(Recv::Frame(L::MAIN, text)),
+                Err(error) => Err(ProviderError::Response(error.to_string())),
+            }),
+            Ok(Frame::Ping(_) | Frame::Pong(_)) => None,
+            Ok(Frame::Close(status)) => {
+                read.peer.store(true, Relaxed);
+                let status = status.map(|close| Close::new(close.code.into(), close.reason));
+                Some(Ok(Recv::Closed(status)))
+            }
+            Err(error) => Some(Err(ProviderError::from_transport_error(error))),
+        })
+    });
+    let cut = stream::once(future::lazy(move |_| {
+        let closing = ended.local.load(Relaxed) || ended.peer.load(Relaxed);
+        (!closing).then_some(Err(ProviderError::Truncated))
+    }));
+    let up = Up {
+        sink: socket.sink,
+        closes,
+        owed: None,
+        shutting: false,
+    };
+    let down = frames.chain(cut.filter_map(future::ready));
+    Opened::duplex(up, down).with_http(socket.status, socket.headers)
+}
+
+#[cfg(test)]
+mod tests;

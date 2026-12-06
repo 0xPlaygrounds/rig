@@ -242,6 +242,7 @@ impl Scratch {
                 body: Some("{}".into()),
                 body_encoding: BodyEncoding::Utf8,
                 withheld: None,
+                link: None,
             },
         };
         fs::write(

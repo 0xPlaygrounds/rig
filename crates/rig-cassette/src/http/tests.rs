@@ -61,6 +61,7 @@ fn cassette_response() -> CassetteResponse {
         body: None,
         body_encoding: BodyEncoding::Utf8,
         withheld: None,
+        link: None,
     }
 }
 
@@ -654,6 +655,7 @@ async fn cassette_response_preserves_non_sse_body() {
         body: Some(r#"{"ok":true}"#.to_string()),
         body_encoding: BodyEncoding::Utf8,
         withheld: None,
+        link: None,
     };
 
     assert_eq!(
@@ -673,6 +675,7 @@ async fn cassette_response_decodes_base64_body() {
         body: Some(BASE64_STANDARD.encode([0, 159, 146, 150])),
         body_encoding: BodyEncoding::Base64,
         withheld: None,
+        link: None,
     };
 
     assert_eq!(

@@ -839,24 +839,7 @@ where
 
 /// The longest wait a browser's timer takes, about 24.8 days; past it, the
 /// timer fires at once. A longer idle timeout waits indefinitely.
-const LONGEST_TIMER: Duration = Duration::from_millis(2_147_483_647);
-
-/// `next` awaited until `idle` has passed since `since`, or for as long as
-/// it takes without `idle`: past it, the reply stalled. Timed from `since`,
-/// not from this wait, so a reader that paused between frames does not move
-/// the stall; a frame already in hand still comes.
-pub(crate) async fn idle_within<F: Future>(
-    idle: Option<Duration>,
-    since: web_time::Instant,
-    next: F,
-) -> Result<F::Output, ProviderError> {
-    let Some(idle) = idle.filter(|idle| *idle <= LONGEST_TIMER) else {
-        return Ok(next.await);
-    };
-    crate::wasm_compat::timeout(idle.saturating_sub(since.elapsed()), next)
-        .await
-        .map_err(|_| ProviderError::Stalled(idle))
-}
+pub(crate) const LONGEST_TIMER: Duration = Duration::from_millis(2_147_483_647);
 
 /// A reply decoded from frames already in hand: its items, then its
 /// response or the error that ended it.
@@ -867,18 +850,13 @@ pub(crate) struct Decoded<Op: Operation> {
     pub(crate) outcome: Result<Op::Response, ProviderError>,
 }
 
-/// What the driver does with a classified frame: a known event is decoded,
-/// an unmodeled payload is warned about and delivered (aggregation never
-/// folds it into the answer), and a corrupt frame is the error that ends
-/// the reply.
+/// A classified frame for a reader beside the reply: an event, an unmodeled
+/// payload, which the reply it is fed to notes, or a corrupt frame's error.
 pub(crate) fn triage<E>(event: WireEvent<E>) -> Result<Item<E>, ProviderError> {
     match event {
         WireEvent::Known(event) => Ok(Item::Event(event)),
-        WireEvent::Unknown { event_type, value } => {
-            warn_unmodeled(&event_type, &value);
-            Ok(Item::Unknown(value))
-        }
-        WireEvent::Corrupt(error) => Err(ProviderError::from(error)),
+        WireEvent::Unknown { value, .. } => Ok(Item::Unknown(value)),
+        WireEvent::Corrupt(error) => Err(error.into()),
     }
 }
 
@@ -1128,16 +1106,6 @@ where
         cursor = Some(next);
     }
     Ok(pages)
-}
-
-/// Logs an unmodeled payload's kind and serialized size, never its content.
-/// Callers must supply a structural kind label without sensitive data.
-pub fn warn_unmodeled(kind: &str, payload: &impl serde::Serialize) {
-    tracing::warn!(
-        kind,
-        payload_bytes = crate::json_utils::json_len(payload),
-        "skipping unmodeled wire payload"
-    );
 }
 
 /// Page count after which a listing's cursors are ignored, preventing

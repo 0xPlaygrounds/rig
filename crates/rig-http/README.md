@@ -5,8 +5,8 @@ provider sends through:
 
 - `http_client`: `HttpClientExt`, the trait a transport implements; `DynHttpClient`, an erased
   client with middleware (`HttpMiddleware`); request framing, multipart forms and the error type;
-- `ws_client`: the websocket connection contract the
-  Responses WebSocket session is written against;
+- `ws_client`: the websocket contract, an accepted socket as a sink and a
+  stream of frames;
 - `wasm_compat`: the `Send`/`Sync` bounds and boxed futures that relax on
   browser wasm;
 - `runtime` (feature `tokio`, native): the tokio runtime the bundled

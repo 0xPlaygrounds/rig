@@ -215,7 +215,102 @@ client. A transport of its own, such as the Bedrock connector, hands its
 exchanges to `DirectRecorder::record_http_interaction`. A `direct_http`
 multipart request is only logged in the ledger. A websocket upgrade reaches
 the provider as a plain request: a rejected handshake is recorded like any
-reply, and an accepted one cannot be recorded.
+reply. An accepted one is a link, recorded through `ProviderCassette::links`.
+
+### Links
+
+A two-way link is recorded as the reply to the request that opened it. The
+interaction's `then` holds `link` beside the status and headers: a format
+number and one tape of the connection's messages in both directions, in the
+order the session saw them.
+
+```yaml
+when: {path: /v1/socket, method: GET}
+then:
+  status: 101
+  link:
+    v: 1
+    tape:
+    - {dir: down, us: 812004, open: {}}
+    - {dir: up, us: 812377, text: '{"type":"ask","n":1}'}
+    - {dir: down, us: 1190112, text: '{"type":"done"}'}
+    - {dir: up, us: 1190500, close: {}}
+    - {dir: down, us: 1228400, close: {code: 1000, reason: ''}}
+```
+
+An entry has `dir` (`up` from this side, `down` from the peer), `us` (whole
+microseconds since the session's one `Links::drive` began, never decreasing) and exactly one of
+`open`, `text` and `close`. Entry 0 is the connection's `open`. A tape holds
+at most one `up` close and exactly one `down` close. A rejected dial recorded
+through `Links` is `link: {v: 1, rejected: true}` beside the refusal. A reader
+refuses any other `v`, an unknown key, and a tape that breaks these rules. The
+recorder and the committed-fixture check refuse a fixture that holds a link
+and is over 262,144 bytes; replay itself reads a longer one. The peer's pings
+and pongs and the backend's reply to a peer's close are not recorded.
+
+The engine names no provider. A wire's test support writes its `LinkRules`
+once, and the cell runs inside the driver:
+
+```rust,ignore
+let links = cassette.links(RULES, live_backend);
+let (sockets, clock) = (links.sockets(), links.clock());
+links.drive(async move { /* sessions on `sockets`, timed by `clock` */ }).await;
+cassette.finish().await;
+```
+
+Call `drive` once for a cassette session: time zero is the first call's start.
+
+Recording dials the real upstream origin with `live_backend` and copies each
+message to the tape as the session hands it over or reads it: a message it
+sends is held once the live socket took it. The rules and the capture read
+one parse of each message; the session's last scrub parses what is held again.
+`LinkRules::before_send` may refuse a text message or a close, and it is then
+not forwarded. `LinkRules::classify` names the layout a message is held by:
+`Layout::Whole`, or `Layout::Fields` with the fields kept, by JSON pointer
+and type. A kind with no layout, a field, a list or an object outside its
+layout, a message with a duplicate key, a binary message and a ping or pong
+from this side each refuse the recording and are not forwarded. So do a
+transport error on a read or a write, a dial dropped before its reply, a link
+that ended with no close from the peer, and one still open five seconds after
+the test ended. A refused link that ended leaves its dial with its entries'
+numbers, directions and kinds and the rule that refused, and none of its
+payload; other interactions of the attempt are kept as HTTP attempts are. A
+link still open leaves nothing.
+
+A recording that holds a link is written to its fixture only when
+`RIG_CASSETTE_LINK_REPLAY` is set, and is refused and kept as an attempt
+otherwise. `cargo xtask cassette record` sets it, then replays the test with
+no key and restores the fixture if that replay fails.
+
+Replay returns taped sockets. A dial matches only an interaction with
+`then.link`, by the request line, and an HTTP request never matches one. A
+dial whose `open` is due after its connect timeout on the link clock fails as
+timed out, and leaves its tape unplayed. On a tape:
+
+- the k-th message the session sends is compared with the k-th `up` entry
+  after scrubbing: JSON as canonical JSON, text that is not JSON as the same
+  text, and a close by its code and the reason its layout keeps
+  (`LinkMismatch` names the JSON pointer of the first difference;
+  `LinkUnexpected` is a send the tape does not hold next, a binary message,
+  ping or pong among them);
+- `down` entries are delivered in tape order, each only after every earlier
+  send that `LinkRules::causes` marks, and every earlier close, was made;
+- a send like the first of a pair in `LinkRules::needs` is `LinkEarly` unless
+  the nearest earlier event like the second, if there is one, was read;
+- `finish` fails with the first failure a link kept, and otherwise with
+  `LinkUnplayed` while an entry was not played.
+
+No rule reads a recorded time. Replay time is virtual: `Links::clock()` is a
+`rig_core::session::Clock` that only `Links::drive` moves. The driver polls
+the body, and when it is pending and nothing woke it, makes the earliest
+thing happen: a tape's next deliverable entry, or the clock's earliest timer,
+an entry first at the same instant. When no entry can be delivered and no
+timer is left to fire it fails with `LinkStalled`, naming the entry a missing
+send holds back, if there is one. So the body holds every session and its
+waits in the one future the driver polls, and makes no HTTP call: a taped
+socket's reader or a timer polled outside it is `LinkUndriven`. A body that
+wakes itself for ever is not a stall: only a runner's own time limit, such as
+nextest's, ends it.
 
 The recorder appends every created stored response, file, cache,
 interaction, conversation and vector store to the `ledger` module's

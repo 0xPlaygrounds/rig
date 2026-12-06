@@ -7,6 +7,7 @@
 //! engine; `bedrock` adds binary Smithy event-stream scrubbing. Invalid
 //! fixtures and failed replay assertions panic in `start_at` and `finish`;
 //! `try_start_at` and `try_finish` return them as a [`CassetteError`].
+//! [`link`] records and replays two-way links, such as a WebSocket.
 //!
 //! ```
 //! use rig_cassette::http::CassetteSpec;
@@ -61,8 +62,9 @@ pub use clock::{CassetteClock, MAX_PAUSE, clock_sidecar};
 pub use snapshot::request_snapshot;
 use snapshot::{RequestSnapshots, SnapshotMode};
 mod error;
-pub use error::CassetteError;
+pub use error::{CassetteError, LinkEntry};
 pub mod ledger;
+pub mod link;
 mod proxy;
 mod shape;
 mod snapshot;
@@ -71,6 +73,8 @@ use shape::BodyMatching;
 
 const MODE_ENV: &str = "RIG_PROVIDER_TEST_MODE";
 const ATTEMPT_DIR_ENV: &str = "RIG_CASSETTE_ATTEMPT_DIR";
+/// Set by a runner that replays a recorded link fixture with no key before it accepts it.
+const LINK_REPLAY_ENV: &str = "RIG_CASSETTE_LINK_REPLAY";
 const DUMMY_API_KEY: &str = REDACTED;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -655,6 +659,8 @@ pub struct ProviderCassette {
     expected_failures: Arc<AtomicU8>,
     attempt_root: PathBuf,
     clock: CassetteClock,
+    /// Whether a recording that holds a link may be written to the fixture.
+    replays_links: bool,
 }
 
 enum CassetteServer {
@@ -934,6 +940,7 @@ impl ProviderCassette {
             expected_failures: Arc::new(AtomicU8::new(spec.expected_failures)),
             attempt_root,
             clock,
+            replays_links: std::env::var_os(LINK_REPLAY_ENV).is_some(),
         })
     }
 
@@ -1056,6 +1063,7 @@ impl ProviderCassette {
             scenario,
             attempt_root,
             clock,
+            replays_links,
             ..
         } = self;
 
@@ -1096,6 +1104,14 @@ impl ProviderCassette {
                     });
                 };
                 refusals.extend(recording_refusals(provider, &yaml, expected));
+                let recorded = crate::lock(&recorder.interactions);
+                if !replays_links && recorded.iter().any(|(_, held)| held.then.link.is_some()) {
+                    refusals.push(format!(
+                        "a link is accepted only after a replay of it with no key: record it \
+                         with `cargo xtask cassette record`, which sets {LINK_REPLAY_ENV}"
+                    ));
+                }
+                drop(recorded);
                 (yaml, refusals)
             }
         };
@@ -1127,7 +1143,7 @@ impl ProviderCassette {
     /// Finalize after a successful fallible test, preserving its failure otherwise.
     /// A failed recording is kept under [`attempt_root`], never over the fixture.
     pub async fn finish_after_test_result<E>(
-        mut self,
+        self,
         test_result: Result<Result<(), E>, PanicPayload>,
     ) -> Result<(), E> {
         match test_result {
@@ -1136,9 +1152,6 @@ impl ProviderCassette {
                 Ok(())
             }
             Ok(Err(error)) => {
-                // The test's own failure is the report; the session it left
-                // unplayed must not replace it with the drop guard's.
-                self.disarm_drop_guard();
                 self.keep_failed_attempt().await;
                 Err(error)
             }
@@ -1151,8 +1164,11 @@ impl ProviderCassette {
 
     /// Save a failed recording pass's exchanges under [`attempt_root`], so
     /// the ids it created stay recoverable. Replay sessions keep nothing.
-    async fn keep_failed_attempt(self) {
-        if !self.mode.records() {
+    async fn keep_failed_attempt(mut self) {
+        // The test's own failure is the report: the drop guard of the replay
+        // it left unplayed must not replace it.
+        if let CassetteServer::Replay(server) = &mut self.server {
+            server.checked = true;
             return;
         }
         let Self {
@@ -1168,12 +1184,6 @@ impl ProviderCassette {
             eprintln!("failed recording kept at {}", path.display());
         }
     }
-
-    fn disarm_drop_guard(&mut self) {
-        if let CassetteServer::Replay(server) = &mut self.server {
-            server.checked = true;
-        }
-    }
 }
 
 struct ReplayServer {
@@ -1183,6 +1193,8 @@ struct ReplayServer {
     task: Option<JoinHandle<()>>,
     /// `finish` asserted consumption: the drop guard has nothing to add.
     checked: bool,
+    /// The session's links: their tapes, virtual time and failures.
+    links: Arc<std::sync::Mutex<link::Deck>>,
 }
 
 impl ReplayServer {
@@ -1232,6 +1244,7 @@ impl ReplayServer {
             shutdown: Some(shutdown_tx),
             task: Some(task),
             checked: false,
+            links: Arc::default(),
         })
     }
 
@@ -1244,6 +1257,7 @@ impl ReplayServer {
     /// whatever the outcome.
     async fn check_consumed(&mut self, cassette_path: &Path) -> Result<(), CassetteError> {
         self.checked = true;
+        crate::lock(&self.links).finish(cassette_path)?;
         let state = self.state.lock().await;
         if let Some(error) = replay_mismatch(cassette_path, &state.interactions, &state.misses) {
             return Err(error);
@@ -1278,12 +1292,16 @@ impl Drop for ReplayServer {
         let Ok(state) = self.state.try_lock() else {
             return;
         };
-        let failure = replay_completion_failure_message(
-            &state.cassette_path,
-            &state.interactions,
-            &state.misses,
-        )
-        .or_else(|| {
+        let links = crate::lock(&self.links).finish(&state.cassette_path);
+        let failure = links.err().map(|error| error.to_string());
+        let failure = failure.or_else(|| {
+            replay_completion_failure_message(
+                &state.cassette_path,
+                &state.interactions,
+                &state.misses,
+            )
+        });
+        let failure = failure.or_else(|| {
             state
                 .snapshots
                 .as_ref()
@@ -1356,6 +1374,9 @@ struct CassetteResponse {
     /// and content type only; replay refuses the exchange.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     withheld: Option<crate::scrub::OpaqueBody>,
+    /// The link this reply opened or refused: the request was a dial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<link::Link>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -1384,6 +1405,8 @@ struct ReplayInteraction {
     /// `when.body` decoded.
     request_body: Option<Vec<u8>>,
     reply: ReplayReply,
+    /// The link the request dialled: only a dial matches this interaction.
+    link: Option<link::Link>,
     consumed: bool,
 }
 
@@ -1415,6 +1438,7 @@ impl ReplayInteraction {
             .map_err(|error| format!("request body does not decode: {error}"))?;
         let status = StatusCode::from_u16(then.status)
             .map_err(|error| format!("response status {}: {error}", then.status))?;
+        then.link.as_ref().map_or(Ok(()), link::Link::check)?;
         let mut headers = axum::http::HeaderMap::new();
         for header in &then.header {
             if is_hop_by_hop_header(&header.name) {
@@ -1452,6 +1476,7 @@ impl ReplayInteraction {
                 body,
                 withheld: then.withheld,
             },
+            link: then.link,
             consumed: false,
         })
     }
@@ -1589,6 +1614,7 @@ async fn replay_request(
         &state.interactions,
         |_, interaction| {
             (interaction.when.withheld.is_some() || interaction.reply.withheld.is_some())
+                && interaction.link.is_none()
                 && request_line_matches(policy, &request, &interaction.when)
         },
         |_| 0,
@@ -1839,7 +1865,8 @@ fn matching_interaction_index(
     distance: impl Fn(usize) -> usize,
 ) -> Option<usize> {
     let matches = |index: usize, interaction: &ReplayInteraction| {
-        interaction.when.withheld.is_none()
+        interaction.link.is_none()
+            && interaction.when.withheld.is_none()
             && interaction.reply.withheld.is_none()
             && match shapes {
                 Some(keys) => {
@@ -2074,6 +2101,7 @@ where
         body: recorded_body.body,
         body_encoding: recorded_body.encoding,
         withheld: None,
+        link: None,
     }
 }
 
@@ -2670,6 +2698,27 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
         ));
     }
 
+    let links = parse_cassette_interactions(cassette_path, contents)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, interaction)| Some((index, interaction.then.link?)));
+    for (index, link) in links {
+        if let Err(why) = link.check() {
+            failures.push(format!(
+                "{} interaction {index} holds a link that cannot be replayed: {why}",
+                cassette_path.display()
+            ));
+        }
+        if contents.len() > link::MAX_LINK_FIXTURE {
+            failures.push(format!(
+                "{} holds a link and is {} bytes, over {}",
+                cassette_path.display(),
+                contents.len(),
+                link::MAX_LINK_FIXTURE
+            ));
+        }
+    }
+
     let decoded = decoded_base64_body_texts(contents);
     let with_decoded = format!("{}\n{}", contents, decoded.join("\n"));
     failures.extend(artifact_safety_failures(cassette_path, &with_decoded));
@@ -3012,6 +3061,8 @@ const FORBIDDEN_CASSETTE_PATTERNS: &[&str] = &[
     "x-amz-credential",
     "x-amz-signature",
     "x-amz-security-token",
+    "sec-websocket-key",
+    "sec-websocket-accept",
 ];
 
 const RECORDED_REQUEST_HEADERS: &[&str] = &[
@@ -3140,6 +3191,9 @@ impl Scrubber {
             }
             self.scrub_request(&mut interaction.when);
             self.scrub_response(&mut interaction.then);
+            if let Some(link) = &mut interaction.then.link {
+                link.scrub(self);
+            }
         }
     }
 

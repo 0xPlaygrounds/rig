@@ -214,3 +214,180 @@ fn the_client_request_keeps_the_callers_headers() {
     // `into_client_request` supplied the handshake headers.
     assert!(request.headers().contains_key("sec-websocket-key"));
 }
+
+/// A loopback server that runs `serve` on the one socket it accepts.
+async fn serve<F, Fut>(serve: F) -> (String, tokio::task::JoinHandle<Fut::Output>)
+where
+    F: FnOnce(tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Fut + Send + 'static,
+    Fut: Future + Send,
+    Fut::Output: Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("ws://{}/socket", listener.local_addr().expect("address"));
+    let accepted = async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let socket = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("upgrade");
+        serve(socket).await
+    };
+    (url, tokio::spawn(accepted))
+}
+
+async fn connect(url: &str) -> rig_http::ws_client::WebSocket {
+    let request = Request::builder().uri(url).body(NoBody).expect("request");
+    TungsteniteClient::new()
+        .connect(request, ConnectOptions::new())
+        .await
+        .expect("the upgrade is accepted")
+}
+
+/// What a flush means on this edge: nothing waits in user space or for an
+/// acknowledgement, and on Linux the kernel holds 4 KiB unsent at most.
+#[tokio::test]
+async fn an_opened_socket_has_the_settings_of_a_folded_link() {
+    let (url, _served) = serve(|socket| async move { drop(socket) }).await;
+    let request = url.into_client_request().expect("request");
+    let (socket, _) = handshake(request, None).await.expect("the upgrade");
+    let tcp = socket.get_ref().get_ref();
+    let no_delay = tcp.nodelay().expect("the option reads");
+    assert_eq!((socket.get_config().write_buffer_size, no_delay), (0, true));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let unsent = socket2::SockRef::from(tcp).tcp_notsent_lowat();
+        assert_eq!(unsent.ok(), Some(4 * 1024));
+    }
+}
+
+#[tokio::test]
+async fn the_reply_to_a_peers_close_has_left_when_the_stream_yields_that_close() {
+    use futures::{SinkExt as _, StreamExt as _};
+    use rig_http::ws_client::Frame;
+    use tungstenite::Message;
+
+    let (replied_tx, replied) = tokio::sync::oneshot::channel();
+    let (url, served) = serve(|mut socket| async move {
+        socket.send(Message::text("one")).await.expect("text");
+        socket.send(Message::Ping("p".into())).await.expect("ping");
+        socket.close(None).await.expect("close");
+        let mut read = Vec::new();
+        while let Some(Ok(message)) = socket.next().await {
+            if message.is_close() {
+                replied_tx.send(()).expect("the test waits");
+                break;
+            }
+            read.push(message);
+        }
+        read
+    })
+    .await;
+
+    let mut socket = connect(&url).await;
+    assert_eq!(socket.status, http::StatusCode::SWITCHING_PROTOCOLS);
+    assert!(socket.headers.contains_key("sec-websocket-accept"));
+    let text = socket.stream.next().await.expect("a frame").expect("read");
+    assert_eq!(text, Frame::Text("one".to_owned()));
+    let ping = socket.stream.next().await.expect("a frame").expect("read");
+    assert_eq!(ping, Frame::Ping("p".into()));
+    let close = socket.stream.next().await.expect("a frame").expect("read");
+    assert_eq!(close, Frame::Close(None));
+    // Nothing is polled between the close being yielded and the peer reading the reply.
+    tokio::time::timeout(std::time::Duration::from_secs(5), replied)
+        .await
+        .expect("the reply was flushed before the close was yielded")
+        .expect("the server reads the reply");
+    // Closing the sink sends no second close, and the stream ends after the close.
+    socket.sink.close().await.expect("the sink's close flushes");
+    assert!(socket.stream.next().await.is_none());
+    let read = served.await.expect("server");
+    assert_eq!(
+        read,
+        vec![Message::Pong("p".into())],
+        "the ping was answered"
+    );
+}
+
+#[tokio::test]
+async fn a_close_is_a_frame_this_side_sends_and_the_sinks_close_sends_none() {
+    use futures::{SinkExt as _, StreamExt as _};
+    use rig_http::ws_client::{CloseFrame, Frame};
+    use tungstenite::Message;
+
+    let (url, served) = serve(|mut socket| async move {
+        let mut read = Vec::new();
+        while let Some(Ok(message)) = socket.next().await {
+            read.push(message);
+        }
+        read
+    })
+    .await;
+
+    let mut socket = connect(&url).await;
+    let status = CloseFrame {
+        code: 1000,
+        reason: "done".to_owned(),
+    };
+    socket
+        .sink
+        .send(Frame::Text("last".to_owned()))
+        .await
+        .expect("text");
+    socket
+        .sink
+        .send(Frame::Close(Some(status.clone())))
+        .await
+        .expect("close");
+    socket.sink.close().await.expect("the sink's close flushes");
+    let echoed = socket
+        .stream
+        .next()
+        .await
+        .expect("the peer's close")
+        .expect("read");
+    assert_eq!(echoed, Frame::Close(Some(status)));
+    assert!(socket.stream.next().await.is_none());
+    drop(socket);
+    let read = served.await.expect("server");
+    let closes = read.iter().filter(|message| message.is_close()).count();
+    assert_eq!(
+        (read.len(), closes),
+        (2, 1),
+        "one text and one close: {read:?}"
+    );
+    assert_eq!(read.first(), Some(&Message::text("last")));
+}
+
+#[tokio::test]
+async fn closing_the_sink_flushes_what_was_sent_and_starts_no_close() {
+    use futures::{SinkExt as _, StreamExt as _};
+    use rig_http::ws_client::Frame;
+
+    let (url, served) = serve(|mut socket| async move {
+        let mut read = Vec::new();
+        while let Some(Ok(message)) = socket.next().await {
+            read.push(message);
+        }
+        read
+    })
+    .await;
+    let mut socket = connect(&url).await;
+    let last = Frame::Text("last".to_owned());
+    socket.sink.send(last).await.expect("text");
+    socket.sink.close().await.expect("the sink's close flushes");
+    drop(socket);
+    let read = served.await.expect("server");
+    assert_eq!(read, vec![tungstenite::Message::text("last")]);
+}
+
+#[tokio::test]
+async fn a_peer_that_drops_the_transport_ends_the_stream_with_no_close_frame() {
+    use futures::StreamExt as _;
+
+    let (url, served) = serve(|socket| async move { drop(socket) }).await;
+    let mut socket = connect(&url).await;
+    served.await.expect("server");
+    let end = socket.stream.next().await;
+    assert!(end.is_none(), "no close frame and no error: {end:?}");
+}

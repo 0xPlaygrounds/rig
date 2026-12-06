@@ -6,6 +6,7 @@ use std::panic::AssertUnwindSafe;
 
 use crate::cassettes::{CassetteSpec, ProviderCassette};
 use futures::FutureExt;
+use rig_cassette::http::link::{Dir, Layout, Like, LinkRules, Links, Message};
 
 /// The one OpenAI configuration a recorded endpoint serves, bound — twice.
 ///
@@ -339,4 +340,88 @@ pub(super) fn stateless() -> rig::completion::ProviderOptions {
 /// A reasoning effort as typed generation options.
 pub(super) fn effort(effort: rig::completion::Effort) -> rig::completion::GenerationOptions {
     rig::completion::GenerationOptions::default().reasoning(effort)
+}
+
+/// A `response.create`, by the `type` it carries.
+const CREATE: Like = Like {
+    pointer: "/type",
+    values: &["response.create"],
+};
+
+/// The events that end a turn in this cell's recordings: with one kind
+/// missing, a turn that ended in it would tie the next create to an older
+/// turn. A turn ended by a bare `response.done` refuses the recording.
+const TERMINAL: Like = Like {
+    pointer: "/type",
+    values: &[
+        "response.completed",
+        "response.incomplete",
+        "response.failed",
+        "error",
+    ],
+};
+
+/// The events of a turn of text.
+const TEXT_TURN: &[&str] = &[
+    "response.created",
+    "response.in_progress",
+    "response.output_item.added",
+    "response.content_part.added",
+    "response.output_text.delta",
+    "response.output_text.done",
+    "response.content_part.done",
+    "response.output_item.done",
+];
+
+/// The rules of a Responses WebSocket link. A create leaves only with an
+/// explicit `store: false`. A create and the
+/// events of a turn of text are kept whole, any other kind refuses the
+/// recording, and the peer's close reason is not kept. A create causes the
+/// events after it, and needs the terminal event of the turn before it.
+pub(super) const RESPONSES_SOCKET_RULES: LinkRules = LinkRules {
+    before_send: |message| match message {
+        Message::Json(create) if create.get("store") != Some(&serde_json::Value::Bool(false)) => {
+            Err("store")
+        }
+        _ => Ok(()),
+    },
+    classify: |dir, message| {
+        let kind = |message: &serde_json::Value| {
+            let kind = message.get("type").and_then(serde_json::Value::as_str);
+            kind.map(str::to_owned).unwrap_or_default()
+        };
+        match (dir, message) {
+            (Dir::Up, Message::Json(create)) if kind(create) == "response.create" => {
+                Ok(Layout::Whole)
+            }
+            (Dir::Down, Message::Json(event))
+                if TEXT_TURN.contains(&kind(event).as_str())
+                    || TERMINAL.values.contains(&kind(event).as_str()) =>
+            {
+                Ok(Layout::Whole)
+            }
+            (Dir::Up, Message::Close(None)) => Ok(Layout::Whole),
+            (Dir::Down, Message::Close(_)) => Ok(Layout::Fields(&[])),
+            _ => Err("kind"),
+        }
+    },
+    causes: &[CREATE],
+    needs: &[(CREATE, TERMINAL)],
+};
+
+/// A cell that holds Responses WebSocket sessions on the cassette's links.
+/// The body gets the client and the links: it opens its sessions on
+/// `links.sockets()`, times them by `links.clock()`, and makes no HTTP call.
+/// The body sets `store: false` on its model: the rules refuse a create without it.
+pub(super) async fn with_openai_links_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
+where
+    F: FnOnce(OpenAiCassette, Links) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let (cassette, openai) = openai_cassette(spec).await;
+    let live = rig::rig_tungstenite::TungsteniteClient::new();
+    let links = cassette.links(RESPONSES_SOCKET_RULES, live);
+    let body = links.drive(test_body(openai, links.clone()));
+    let result = AssertUnwindSafe(body).catch_unwind().await;
+    cassette.finish_after_test(result).await;
 }

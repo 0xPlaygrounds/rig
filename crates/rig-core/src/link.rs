@@ -30,6 +30,7 @@ use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::Wire;
 
 mod fold;
+pub mod socket;
 
 /// The types of one wire.
 pub trait Protocol: 'static {
