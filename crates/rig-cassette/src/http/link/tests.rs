@@ -1801,6 +1801,32 @@ async fn a_secret_the_session_learned_is_in_nothing_it_writes_wherever_it_was_pu
     assert!(found.is_empty(), "{}", found.join("\n\n"));
 }
 
+/// What the finish itself says of a refused recording passes the last check with the rest.
+#[tokio::test]
+async fn a_refusal_made_when_the_session_finishes_is_searched_too() {
+    let live = Live {
+        rejects: true,
+        ..Live::default()
+    };
+    let dir = assert_fs::TempDir::new().expect("scratch directory");
+    let cell = Cell::start(dir, CassetteMode::Record, live).await;
+    let cell = cell.expect("recording starts");
+    let request = Request::get("ws://replay.invalid/v1/socket");
+    let request = request.header("authorization", "Bearer undeclared");
+    let request = request.body(NoBody).expect("request");
+    let sockets = cell.links.sockets();
+    let dialled = cell
+        .links
+        .drive(async move { sockets.connect(request, ConnectOptions::new()).await });
+    assert!(dialled.await.is_err());
+    let refused = cell.cassette.try_finish().await.expect_err("a failure");
+    let all = format!("{refused} {refused:?}");
+    assert!(
+        all.contains("a secret the session learned") && !all.contains("undeclared"),
+        "{all}"
+    );
+}
+
 /// The last check reads a secret where it is escaped in JSON a string holds, or percent-encoded.
 #[test]
 fn the_last_check_finds_a_secret_escaped_or_percent_encoded() {

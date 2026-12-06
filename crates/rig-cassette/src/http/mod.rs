@@ -636,15 +636,16 @@ impl DirectRecorder {
         Some(serialize_cassette_interactions(&interactions))
     }
 
-    /// Why the recording is refused so far. For a session that dialled a
-    /// link, a refusal that fails [`Self::learned_in`] is withheld.
-    fn refusals(&self) -> Vec<String> {
+    /// Why the recording is refused: the recorder's own reasons, then `more`.
+    /// For a session that dialled a link, a refusal that fails
+    /// [`Self::learned_in`] is withheld.
+    fn refusals(&self, more: Vec<String>) -> Vec<String> {
         let refusals = crate::lock(&self.refusals).clone();
         let withheld = |why: String| match self.linked() && self.learned_in(&why) {
             true => LEARNED.to_owned(),
             false => why,
         };
-        refusals.into_iter().map(withheld).collect()
+        refusals.into_iter().chain(more).map(withheld).collect()
     }
 }
 
@@ -1134,7 +1135,7 @@ impl ProviderCassette {
                 // must reach the recording before it is read.
                 let settled = recorder.settled(IN_FLIGHT_WAIT).await;
                 drop(proxy);
-                let mut refusals = recorder.refusals();
+                let mut refusals = Vec::new();
                 if !settled {
                     refusals.push(format!(
                         "{} exchanges were still under way {}s after the test ended",
@@ -1144,34 +1145,23 @@ impl ProviderCassette {
                 }
                 let yaml = recorder.recorded_yaml();
                 let (attempt, linked) = (recorder.attempt(), recorder.linked());
-                let Some(yaml) = yaml else {
-                    return Err(if refusals.is_empty() {
-                        CassetteError::EmptyRecording {
-                            path: cassette_path,
-                        }
-                    } else {
-                        CassetteError::RecordingRefused {
-                            path: cassette_path,
-                            refusals,
-                            kept_at: write_attempt(&attempt_root, provider, scenario, attempt)
-                                .await,
-                        }
-                    });
-                };
-                refusals.extend(recording_refusals(provider, &yaml, expected, linked));
-                refusals.extend(link::named(&recorder).map(str::to_owned));
-                if linked && recorder.learned_in(&scrub_cassette_contents(&yaml)) {
-                    refusals.push(LEARNED.to_owned());
+                if let Some(yaml) = &yaml {
+                    refusals.extend(recording_refusals(provider, yaml, expected, linked));
+                    refusals.extend(link::named(&recorder).map(str::to_owned));
+                    if linked && recorder.learned_in(&scrub_cassette_contents(yaml)) {
+                        refusals.push(LEARNED.to_owned());
+                    }
+                    let recorded = crate::lock(&recorder.interactions);
+                    let links = recorded.iter().any(|(_, held)| held.then.link.is_some());
+                    if !replays_links && links {
+                        refusals.push(format!(
+                            "a link is accepted only after a replay of it with no key: record it \
+                             with `cargo xtask cassette record`, which sets {LINK_REPLAY_ENV}"
+                        ));
+                    }
                 }
-                let recorded = crate::lock(&recorder.interactions);
-                if !replays_links && recorded.iter().any(|(_, held)| held.then.link.is_some()) {
-                    refusals.push(format!(
-                        "a link is accepted only after a replay of it with no key: record it \
-                         with `cargo xtask cassette record`, which sets {LINK_REPLAY_ENV}"
-                    ));
-                }
-                drop(recorded);
-                (yaml, refusals, attempt)
+                // Every refusal is searched here, once the scrubber has learned all it will.
+                (yaml, recorder.refusals(refusals), attempt)
             }
         };
 
@@ -1183,6 +1173,11 @@ impl ProviderCassette {
                 kept_at,
             });
         }
+        let Some(yaml) = yaml else {
+            return Err(CassetteError::EmptyRecording {
+                path: cassette_path,
+            });
+        };
         write_scrubbed_cassette(&cassette_path, &yaml).await?;
         clock.finish(&cassette_path).await
     }
