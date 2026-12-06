@@ -619,42 +619,24 @@ fn a_turn_the_provider_fails_gives_its_error_as_the_reply_and_the_session_goes_o
     }
 }
 
-/// A frame that is no event fails the turn in flight, as one its decoder
-/// refuses does: the error is the turn's reply at its terminal event, and
-/// the session goes on. It restarts no timeout. With no turn to fail, it
-/// fails the session.
+/// A frame that is no event fails the session, with a turn in flight or
+/// with none: it cannot be told as an event, so a caller who reads by hand
+/// would not hear of it from the turn's reply.
 #[test]
-fn a_frame_that_is_no_event_fails_the_turn_in_flight_and_not_the_session() {
-    let garbage = |link: &Memory<ResponsesSocket>| {
+fn a_frame_that_is_no_event_fails_the_session() {
+    for flying in [true, false] {
+        let (mut session, link) = turns(None);
+        let clock = Manual::default();
+        assert!(!flying || ask(&mut session, Duration::ZERO, "ping").is_ok());
         let frame = Recv::Frame(Sole, "upstream timed out".to_owned());
         link.script().inbound.push_back(frame);
-    };
-    let (mut session, link) = turns(Some(Duration::from_secs(5)));
-    let clock = Manual::default();
-    assert!(ask(&mut session, Duration::ZERO, "ping").is_ok());
-    clock.set(Duration::from_secs(1));
-    garbage(&link);
-    let turn = poll(&mut session, &clock);
-    assert!(
-        matches!(turn, Poll::Ready(Ok(ControlFlow::Continue(())))),
-        "{turn:?}"
-    );
-    assert!(session.event().is_none(), "it is no event");
-    assert_eq!(session.machine().deadline(), Some(Duration::from_secs(5)));
-    let completed = lifecycle("response.completed", "resp_1", "completed");
-    read(&mut session, &link, &clock, [completed]);
-    let reply = session.event().and_then(|told| told.reply);
-    let refused = reply.expect("the turn ended").response();
-    assert!(
-        matches!(refused, Err(ProviderError::Json(_))),
-        "{refused:?}"
-    );
-    assert!(ask(&mut session, clock.now(), "again").is_ok());
-
-    let (mut session, link) = turns(None);
-    garbage(&link);
-    let turn = poll(&mut session, &clock);
-    assert!(matches!(turn, Poll::Ready(Err(_))), "{turn:?}");
+        let turn = poll(&mut session, &clock);
+        assert!(
+            matches!(turn, Poll::Ready(Err(ProviderError::Json(_)))),
+            "{flying}: {turn:?}"
+        );
+        assert_eq!(link.links(), 0, "a failed session drops its link");
+    }
 }
 
 /// A websocket error event and a `response.failed` lifecycle event are

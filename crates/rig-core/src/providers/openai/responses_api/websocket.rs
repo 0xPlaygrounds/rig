@@ -518,20 +518,15 @@ impl ResponsesTurns {
     /// Read one message. A trailing `response.done` of a turn that already
     /// ended is dropped. Every other event is emitted and, with a turn in flight,
     /// restarts its timeout, is fed to its reply, and ends it when it is terminal.
-    /// A message that is no event fails the reply of the turn in flight and
-    /// nothing else, or the session when there is no turn.
+    /// A message that is no event fails the session: it cannot be told, and
+    /// the turn's reply alone would hide it from a caller who reads by hand.
     fn read(
         &mut self,
         now: Duration,
         payload: String,
         out: &mut Tx<ResponsesSocket, ResponsesTold>,
     ) -> Turn {
-        let parsed = parse_server_event(&payload);
-        if let (Err(refused), Some(flight)) = (&parsed, &mut self.flight) {
-            flight.feed(Err(refused.clone()));
-            return Ok(ControlFlow::Continue(()));
-        }
-        let Some(event) = parsed? else {
+        let Some(event) = parse_server_event(&payload)? else {
             return Ok(ControlFlow::Continue(()));
         };
         if let ResponsesWebSocketEvent::Done(done) = &event
@@ -840,9 +835,9 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
 
     /// Sends a completion turn and collects the final OpenAI response,
     /// normalized; its `raw` is the `Response` the turn's events rebuild.
-    /// A frame the reply's decoder refuses, or one that is no event, fails
-    /// the turn, not the session: the error is returned when the turn's
-    /// terminal event arrives, and the session then accepts a send. Dropping this call, or
+    /// A frame the reply's decoder refuses fails the turn, not the session:
+    /// the error is returned when the turn's terminal event arrives, and
+    /// the session then accepts a send. Dropping this call, or
     /// [`Self::warmup`], after its send leaves the turn in flight: no call
     /// resumes it, so read to its terminal event with [`Self::next_event`]
     /// before the next send, or close.
