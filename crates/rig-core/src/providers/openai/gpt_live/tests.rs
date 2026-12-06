@@ -501,3 +501,20 @@ fn the_offer_is_posted_as_the_sessions_transport_and_a_reply_without_an_answer_i
         .and_then(ProviderError::provider_response_status);
     assert_eq!(status, Some(http::StatusCode::BAD_REQUEST), "{refused:?}");
 }
+
+#[test]
+fn silence_after_a_cut_of_a_reply_that_never_sounded_is_not_counted_as_held_back() {
+    let mut bench = ready();
+    bench.read([json!({"type": "session.output_transcript.delta", "delta": "hi"})]);
+    bench.ask(LiveRequest::Cut {
+        reply: 1,
+        played: Duration::ZERO,
+    });
+    bench.read(stream(1, false));
+    let ended = LiveEvent::ReplyEnded {
+        reply: 1,
+        status: ReplyStatus::Cut,
+    };
+    assert!(bench.told().ends_with(&[ended]));
+    assert_eq!(bench.session.machine().held(), 0);
+}
