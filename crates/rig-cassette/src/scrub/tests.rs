@@ -1756,6 +1756,7 @@ fn uninspectable_captures_retain_only_metadata_for_both_purposes() {
     let secret = "uninspectable-arbitrary-material";
     let malformed = format!("{{\"message\":\"{secret}\"");
     let partial_sse = format!("data: {secret}\n");
+    let marked_sse = "data: {\"$serde_json::private::Number\":\"1\",\"a\":1,\"a\":2}\n\n";
     let multipart = format!(
         "--sample\r\nContent-Disposition: form-data; name=\"file\"\r\nAuthorization Bearer {secret}\r\n\r\nhello\r\n--sample--\r\n"
     );
@@ -1772,6 +1773,7 @@ fn uninspectable_captures_retain_only_metadata_for_both_purposes() {
                 b"\xff\x00private-container",
             ),
             ("text/event-stream", None, partial_sse.as_bytes()),
+            ("text/event-stream", None, marked_sse.as_bytes()),
             (
                 "application/jsonl",
                 None,
@@ -2720,6 +2722,44 @@ fn unique_json_preserves_scalar_types_and_rejects_nested_duplicates() {
         assert_eq!(decode_json(source), Err(JsonFailure::Invalid), "{source}");
     }
     assert_eq!(decode_json(&json!(marked).to_string()), Ok(json!(marked)));
+}
+
+#[test]
+fn decode_json_answers_as_the_unmarked_decode_does_but_for_a_marker_key_it_would_read() {
+    use JsonFailure::{DuplicateKey, Invalid};
+    // `M` is a marker. `+`: a key is one. Then the answer's initial, `?` by feature.
+    let rows = r#"
+-O {"a":["M",":"],"b":"\"M\":","\"M":1}
+-O {"t":0.7,"n":-0}
+-? {"n":1e400}
++I {"M":"1"}
++I {"M":1}
++I {"a":"\\","M":"1"}
++I {"M":"1"} x
++I {"M":"1"
++D {"M":"1","a":1,"a":2}
++D {"a":1,"a":2,"M":"1"}
++D [{"x":{"M":"1","a":1,"a":2}}]
++D [{"x":{"a":1,"a":2}},{"M":"1"}]
++D [{"M":"1"},{"a":1,"a":2}
+"#;
+    for (code, text) in rows.lines().filter_map(|row| row.split_once(' ')) {
+        let text = &text.replace('M', "$serde_json::private::RawValue");
+        let (mut repeat, mut walk) = (false, serde_json::Deserializer::from_str(text));
+        let walked = serde::de::DeserializeSeed::deserialize(UniqueJson(&mut repeat), &mut walk);
+        let unmarked = match walked {
+            Ok(()) if walk.end().is_ok() => serde_json::from_str(text).map_err(|_| Invalid),
+            _ if repeat => Err(DuplicateKey),
+            _ => Err(Invalid),
+        };
+        let law = unmarked.and_then(|json| code.starts_with('-').then_some(json).ok_or(Invalid));
+        assert_eq!(decode_json(text), law, "{text}");
+        let answer = law.map_or_else(|failure| format!("{failure:?}"), |_| "Ok".to_owned());
+        assert!(
+            answer.starts_with(code.trim_matches(['+', '-', '?'])),
+            "{text}"
+        );
+    }
 }
 
 #[cfg(feature = "http")]
