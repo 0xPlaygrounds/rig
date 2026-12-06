@@ -337,15 +337,19 @@ pub fn assert_two_turns_a_cut_and_a_tool(told: &Told) {
 
 /// Whether a voice message that is kept whole may be: it holds no string
 /// under a key named `audio` or `data`, and nothing under a key that names
-/// a handle or a secret.
+/// a handle, a secret, or a part of a session description.
 pub fn kept_whole(message: &Value) -> bool {
     let named =
-        |key: &str, words: [&str; 2]| words.iter().any(|word| key.to_lowercase().contains(word));
+        |key: &str, words: [&str; 4]| words.iter().any(|word| key.to_lowercase().contains(word));
+    // A model's `system_fingerprint` is no certificate's.
+    let described = |key: &str| matches!(key, "sdp" | "fingerprint" | "fingerprints");
     match message {
         Value::Array(items) => items.iter().all(kept_whole),
         Value::Object(fields) => fields.iter().all(|(key, value)| {
             let payload = matches!(key.as_str(), "audio" | "data") && value.is_string();
-            let credential = named(key, ["handle", "secret"]) && !value.is_null();
+            let credential =
+                named(key, ["handle", "secret", "candidate", "ufrag"]) || described(key);
+            let credential = credential && !value.is_null();
             !payload && !credential && kept_whole(value)
         }),
         _ => true,

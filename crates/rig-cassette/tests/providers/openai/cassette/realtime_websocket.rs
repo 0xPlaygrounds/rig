@@ -110,10 +110,15 @@ fn a_voice_message_that_holds_audio_or_a_secret_is_not_kept_whole() {
         layout(Dir::Down, done(json!({}))),
         Some(Layout::Whole)
     ));
+    let model = done(json!({"system_fingerprint": "fp_1"}));
+    assert!(matches!(layout(Dir::Down, model), Some(Layout::Whole)));
     for held in [
         json!({"output": [{"content": [{"audio": "AAAA"}]}]}),
         json!({"client_secret": {"value": "ek_1"}}),
         json!({"resume_handle": "h"}),
+        json!({"transport": {"fingerprint": "sha-256 0A:1B"}}),
+        json!({"transport": {"sdp": "v=0"}, "system_fingerprint": "fp_1"}),
+        json!({"ice_candidates": ["192.0.2.1"]}),
     ] {
         assert!(layout(Dir::Down, done(held.clone())).is_none(), "{held}");
     }
