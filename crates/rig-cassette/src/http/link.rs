@@ -802,7 +802,7 @@ async fn replay(
         None => opened.await,
         Some(within) => {
             use rig_core::session::Clock;
-            let late = std::pin::pin!(clock.wait_until(clock.now() + within));
+            let late = std::pin::pin!(clock.wait_until(clock.now().saturating_add(within)));
             match futures::future::select(std::pin::pin!(opened), late).await {
                 Either::Left((opened, _)) => opened,
                 Either::Right(_) => {

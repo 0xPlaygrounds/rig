@@ -754,6 +754,20 @@ async fn a_body_that_stalls_or_panics_is_the_failure_reported_after_the_test() {
     use futures::FutureExt;
     use std::panic::AssertUnwindSafe;
     for (stalls, expected) in [(true, "stalled waiting"), (false, "the body's own")] {
+/// `Duration::MAX` is "no timeout": the deadline does not overflow the clock.
+#[tokio::test]
+async fn a_dial_with_the_longest_timeout_opens_after_the_clock_moved() {
+    let cell = Cell::tape(WHOLE).await;
+    let links = cell.links.clone();
+    let opened = cell.links.drive(async move {
+        links.clock().wait_until(Duration::from_micros(1)).await;
+        dial_within(&links, Some(Duration::MAX)).await.is_ok()
+    });
+    let opened = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(opened)).await;
+    let _ = cell.cassette.try_finish().await;
+    assert!(matches!(opened, Ok(true)), "{opened:?}");
+}
+
         let cell = Cell::tape(WHOLE).await;
         let links = cell.links.clone();
         let body = cell.links.drive(async move {
