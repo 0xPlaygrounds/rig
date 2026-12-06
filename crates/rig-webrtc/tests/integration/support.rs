@@ -48,6 +48,15 @@ impl Wires {
         reader.into_iter().for_each(Waker::wake);
     }
 
+    /// Join the DTLS records on their way to `side` into one last datagram, and count them.
+    pub fn join(&mut self, side: usize) -> usize {
+        let dtls = |packet: &Vec<u8>| packet.first().is_some_and(|b| (20..64).contains(b));
+        let (records, rest): (Vec<_>, Vec<_>) = self.queues[side].drain(..).partition(dtls);
+        self.queues[side] = rest.into();
+        self.queues[side].push_back(records.concat());
+        records.len()
+    }
+
     /// `count` datagrams to `side` that are no protocol of a peer connection.
     pub fn junk(&mut self, side: usize, count: usize) {
         (0..count).for_each(|_| self.push(side, vec![0xff; 8]));

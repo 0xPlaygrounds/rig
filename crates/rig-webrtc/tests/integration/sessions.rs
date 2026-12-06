@@ -552,6 +552,25 @@ fn a_close_after_the_peer_ended_with_a_message_unacknowledged_is_an_error() {
 }
 
 #[test]
+fn pinned_a_close_after_the_peer_acknowledged_and_ended_is_ok_apart_and_closed_in_one_datagram() {
+    for joined in [false, true] {
+        let mut w = World::new().up();
+        w.a.talk.tell(w.clock.now(), Say::Text("read".into()));
+        settle(&w.clock, &mut w.a.seats());
+        // Only the peer is turned, so its acknowledgement waits on the wire, and its close joins it.
+        run(&w.clock, &mut w.b.seats(), Duration::from_millis(300));
+        assert_eq!(w.b.talk.events(), ["read"]);
+        drop(w.b);
+        assert!(!joined || w.net.wires().join(0) == 2, "two records");
+        settle(&w.clock, &mut w.a.seats());
+        assert!(w.a.talk.ended(), "the peer's end is an end in order");
+        let closed = close(w.a.talk.session, &w.clock, &mut []);
+        let refused = matches!(closed.as_ref().err().and_then(cause), Some(Error::Closed));
+        assert_eq!((closed.is_ok(), refused), (!joined, joined));
+    }
+}
+
+#[test]
 fn a_track_close_waits_for_a_frame_queued_before_the_transport_is_up() {
     let mut w = World::new();
     w.a.mic.play(w.clock.now(), Codec::Pcmu, 1, 1);
