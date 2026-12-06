@@ -820,19 +820,31 @@ impl From<&ProviderError> for ErrorReport {
         if let ProviderError::Relayed(report) = error {
             return (**report).clone();
         }
-        let response = error.provider_response();
-        ErrorReport {
-            kind: error.kind(),
-            retryable: error.is_retryable(),
+        let response = error.provider_response().cloned();
+        Self::of(error.kind(), error.is_retryable(), error, response)
+    }
+}
+
+impl ErrorReport {
+    /// The report of `error`, whose code, status, refusal and request id
+    /// are those of the provider's `response`.
+    fn of(
+        kind: ErrorKind,
+        retryable: bool,
+        error: &(dyn std::error::Error + 'static),
+        response: Option<ProviderResponseError>,
+    ) -> Self {
+        let from = response.as_ref();
+        Self {
+            kind,
+            retryable,
             message: error.to_string(),
-            code: response.and_then(ProviderResponseError::machine_code),
-            http_status: response
-                .and_then(|response| response.status)
-                .map(|status| status.as_u16()),
-            refusal: response.is_some_and(|response| response.refusal),
+            code: from.and_then(ProviderResponseError::machine_code),
+            http_status: from.and_then(|response| Some(response.status?.as_u16())),
+            refusal: from.is_some_and(|response| response.refusal),
             source_chain: source_chain(error),
-            request_id: response.and_then(|response| response.provider_request_id.clone()),
-            provider_response: response.cloned(),
+            request_id: from.and_then(|response| response.provider_request_id.clone()),
+            provider_response: response,
         }
     }
 }
@@ -961,28 +973,14 @@ impl From<&VectorStoreError> for ErrorReport {
                 )),
             ),
         };
-        let http_status = provider_response
-            .as_ref()
-            .and_then(|response| response.status.map(|status| status.as_u16()));
         let retryable = match error {
             VectorStoreError::Http(inner) => inner.is_transient(),
-            VectorStoreError::ExternalAPIError(..) => retryable_status(http_status),
+            VectorStoreError::ExternalAPIError(status, _) => {
+                retryable_status(Some(status.as_u16()))
+            }
             _ => false,
         };
-        let code = provider_response
-            .as_ref()
-            .and_then(|response| response.machine_code());
-        ErrorReport {
-            kind,
-            retryable,
-            message: error.to_string(),
-            code,
-            http_status,
-            refusal: provider_response.as_ref().is_some_and(|r| r.refusal),
-            source_chain: source_chain(error),
-            request_id: None,
-            provider_response,
-        }
+        Self::of(kind, retryable, error, provider_response)
     }
 }
 

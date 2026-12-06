@@ -94,6 +94,12 @@ impl<P: Protocol> Script<P> {
             false => Ok(()),
         }
     }
+
+    /// Leave a poll pending, to be woken when a test takes the script.
+    fn park<T>(&mut self, cx: &Context<'_>) -> Poll<T> {
+        self.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
 }
 
 /// A memory link, and the handle a test scripts it with.
@@ -191,10 +197,7 @@ where
             }
         }
         match pending {
-            true => {
-                script.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
+            true => script.park(cx),
             false => Poll::Ready(Ok(())),
         }
     }
@@ -212,8 +215,7 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
         let next = script.inbound.pop_front().map(Ok);
         let cut = next.is_none() && std::mem::take(&mut script.cut);
         let Some(next) = next.or(cut.then_some(Err(ProviderError::Truncated))) else {
-            script.waker = Some(cx.waker().clone());
-            return Poll::Pending;
+            return script.park(cx);
         };
         script.ended = matches!(next, Ok(Recv::Closed(_)) | Err(_));
         Poll::Ready(next)
@@ -244,10 +246,7 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
         script.sends()?;
         match script.flushes {
             true => Poll::Ready(Ok(())),
-            false => {
-                script.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
+            false => script.park(cx),
         }
     }
 
@@ -264,10 +263,7 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
                 script.closed = Some(close.cloned());
                 Poll::Ready(Ok(()))
             }
-            false => {
-                script.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
+            false => script.park(cx),
         }
     }
 }
@@ -321,10 +317,7 @@ impl<P: Protocol> futures::Sink<Outgoing<P::Up>> for Memory<P> {
                 script.closed.get_or_insert(None);
                 Poll::Ready(Ok(()))
             }
-            false => {
-                script.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
+            false => script.park(cx),
         }
     }
 }

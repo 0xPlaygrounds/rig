@@ -40,7 +40,7 @@ mod core;
 mod lanes;
 mod units;
 use self::close::{Closing, Settled};
-use self::core::{Act, Core, Dialed, Edge, Open, Phase, Reader, Resume, Ticks, Timer, Wire};
+use self::core::{Act, Core, Dialed, Edge, Open, Phase, Reader, Resume, Stage, Ticks, Timer, Wire};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use lanes::Lanes;
 use units::At;
@@ -545,7 +545,7 @@ impl<M: Machine> Session<M> {
         Self {
             machine,
             tx: Tx::default(),
-            phase: Phase::Running(Wire::Opening(opening)),
+            phase: Phase::Live(Stage::Running, Wire::Opening(opening)),
             timer: None,
             ticks: Ticks::default(),
         }

@@ -870,12 +870,10 @@ where
     type Event = (Op::End, serde_json::Value);
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        let document = match serde_json::from_str::<serde_json::Value>(&frame.as_str()) {
-            Ok(document) => document,
-            Err(error) => return WireEvent::Corrupt(error),
-        };
-        match crate::json_utils::from_value::<Op::End>(&document) {
-            Ok(end) => WireEvent::Known((end, document)),
+        let document = serde_json::from_str::<serde_json::Value>(&frame.as_str());
+        let end = |document| Ok((crate::json_utils::from_value(&document)?, document));
+        match document.and_then(end) {
+            Ok(event) => WireEvent::Known(event),
             Err(error) => WireEvent::Corrupt(error),
         }
     }

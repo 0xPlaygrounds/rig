@@ -165,46 +165,12 @@ pub(crate) fn without_messages(
     request: &crate::completion::CompletionRequest,
 ) -> crate::completion::CompletionRequest {
     use crate::completion::{CompletionRequest, Message};
-    let CompletionRequest {
-        model,
-        chat_history,
-        documents,
-        tools,
-        temperature,
-        max_tokens,
-        tool_choice,
-        additional_params,
-        output_schema,
-        record_telemetry_content,
-        accept_unknown_finish_reasons,
-        foreign_reasoning,
-        options,
-        provider_options,
-        cache_points,
-    } = request;
-    let system = chat_history
-        .first()
-        .filter(|message| matches!(&***message, Message::System { .. }));
+    let system = request.chat_history.first();
+    let system = system.filter(|message| matches!(&***message, Message::System { .. }));
+    let stand_in = std::sync::Arc::new(Message::user("check"));
     CompletionRequest {
-        model: model.clone(),
-        chat_history: system
-            .cloned()
-            .into_iter()
-            .chain([std::sync::Arc::new(Message::user("check"))])
-            .collect(),
-        documents: documents.clone(),
-        tools: tools.clone(),
-        temperature: *temperature,
-        max_tokens: *max_tokens,
-        tool_choice: tool_choice.clone(),
-        additional_params: additional_params.clone(),
-        output_schema: output_schema.clone(),
-        record_telemetry_content: *record_telemetry_content,
-        accept_unknown_finish_reasons: *accept_unknown_finish_reasons,
-        foreign_reasoning: *foreign_reasoning,
-        options: options.clone(),
-        provider_options: provider_options.clone(),
-        cache_points: cache_points.clone(),
+        chat_history: system.cloned().into_iter().chain([stand_in]).collect(),
+        ..request.clone()
     }
 }
 

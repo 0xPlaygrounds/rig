@@ -113,13 +113,9 @@ impl Closing {
 
     /// The link is gone: a status that was asked for ends as `fate` says.
     pub(crate) fn end(&mut self, fate: Fate) {
-        let status = match std::mem::take(self) {
-            Self::No => return,
-            Self::Asked { status, .. } => status,
-            Self::Ended { status } => {
-                *self = Self::Ended { status };
-                return;
-            }
+        let status = match self {
+            Self::No | Self::Ended { .. } => return,
+            Self::Asked { status, .. } => status.take(),
         };
         *self = Self::Ended {
             status: status.is_some(),

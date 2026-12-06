@@ -477,28 +477,16 @@ fn stream_call(items: &mut Items, draft: &mut Draft) {
     else {
         return;
     };
+    let part = draft.part;
     if !draft.started {
         let Ok(name) = ToolName::new(name.clone()) else {
             return;
         };
         draft.started = true;
-        emit(
-            items,
-            StreamEvent::Start {
-                part: draft.part,
-                kind: PartKind::ToolCall,
-                name: Some(name),
-            },
-        );
+        start(items, part, PartKind::ToolCall, Some(name));
     }
     if let Some(json) = arguments.unstreamed() {
-        emit(
-            items,
-            StreamEvent::Arguments {
-                part: draft.part,
-                json,
-            },
-        );
+        emit(items, StreamEvent::Arguments { part, json });
     }
 }
 
@@ -647,20 +635,17 @@ impl ReplyFold {
             return Ok(());
         }
         let draft = self.draft(index)?;
+        let part = draft.part;
         let event = match &mut draft.body {
-            Body::Text(text) => {
-                text.push_str(fragment);
-                StreamEvent::Text {
-                    part: draft.part,
-                    text: fragment.to_owned(),
-                }
+            Body::Text(body) => {
+                body.push_str(fragment);
+                let text = fragment.to_owned();
+                StreamEvent::Text { part, text }
             }
-            Body::Reasoning { text, .. } => {
-                text.push_str(fragment);
-                StreamEvent::Reasoning {
-                    part: draft.part,
-                    text: fragment.to_owned(),
-                }
+            Body::Reasoning { text: body, .. } => {
+                body.push_str(fragment);
+                let text = fragment.to_owned();
+                StreamEvent::Reasoning { part, text }
             }
             Body::Call {
                 name, arguments, ..
@@ -687,14 +672,7 @@ impl ReplyFold {
         };
         if !draft.started {
             draft.started = true;
-            emit(
-                items,
-                StreamEvent::Start {
-                    part: draft.part,
-                    kind: draft.body.kind(),
-                    name: None,
-                },
-            );
+            start(items, part, draft.body.kind(), None);
         }
         emit(items, event);
         Ok(())
@@ -840,14 +818,7 @@ impl ReplyFold {
             }
         };
         if !started {
-            emit(
-                items,
-                StreamEvent::Start {
-                    part,
-                    kind: PartKind::of(&content),
-                    name: None,
-                },
-            );
+            start(items, part, PartKind::of(&content), None);
         }
         emit(items, StreamEvent::End { part, content });
         Ok(())
@@ -1252,6 +1223,11 @@ pub(crate) type Items = std::collections::VecDeque<Result<Item<StreamEvent>, Pro
 
 fn emit(items: &mut Items, event: StreamEvent) {
     items.push_back(Ok(Item::Event(event)));
+}
+
+/// Carry the start of `part`, a tool call's with the tool it names.
+fn start(items: &mut Items, part: Part, kind: PartKind, name: Option<ToolName>) {
+    emit(items, StreamEvent::Start { part, kind, name });
 }
 
 /// Merge `delta` into `item`: each string field but `type` appends to the

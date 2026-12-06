@@ -270,7 +270,7 @@ impl Sess {
 
     fn gone(&self) -> Option<Gone> {
         match &self.phase {
-            Phase::Running(_) | Phase::Over(_) => None,
+            Phase::Live(..) => None,
             Phase::Gone(gone) => Some(*gone),
         }
     }
@@ -434,7 +434,7 @@ fn open(wire: Wire<Fake>, stuck: Option<u64>, budget: usize) -> (Sess, World) {
     let session = Sess {
         machine: Plan::default(),
         tx,
-        phase: Phase::Running(wire),
+        phase: Phase::Live(Stage::Running, wire),
         timer: None,
         ticks: Ticks::default(),
     };
@@ -1041,8 +1041,8 @@ fn state(phase: usize, closing: usize, queue: usize, timer: Option<u64>) -> (Ses
     };
     let (mut s, mut w) = open(wire(phase % 4), Some(5), 2);
     s.phase = match phase {
-        0..4 => Phase::Running(wire(phase)),
-        4..8 => Phase::Over(wire(phase - 4)),
+        0..4 => Phase::Live(Stage::Running, wire(phase)),
+        4..8 => Phase::Live(Stage::Over, wire(phase - 4)),
         8 => Phase::Gone(Gone::Settled),
         9 => Phase::Gone(Gone::Unopened),
         _ => Phase::Gone(Gone::Dropped),
@@ -1107,7 +1107,7 @@ fn every_state_keeps_the_rules_under_every_call_and_every_answer() {
                             // Before the close's bound, and past it.
                             w.now = (answers / 36) * 5;
                             let mut known = Known {
-                                ended: !matches!(s.phase, Phase::Running(_)),
+                                ended: !matches!(s.phase, Phase::Live(Stage::Running, _)),
                                 aborted: s.gone() == Some(Gone::Dropped),
                                 accepted: phase % 4 == 1,
                             };

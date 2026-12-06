@@ -53,12 +53,19 @@ pub(crate) enum Wire<E: Edge> {
 
 /// The state of a session's link. Each state holds what exists in it and no more.
 pub(crate) enum Phase<E: Edge> {
-    /// Turns step the machine and hand over.
-    Running(Wire<E>),
-    /// A turn or a command ended the session. The link is kept for a close.
-    Over(Wire<E>),
+    /// The link is held, by a session that runs or by one that is over.
+    Live(Stage, Wire<E>),
     /// The link is gone.
     Gone(Gone),
+}
+
+/// Whether a session that holds its link still runs.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    /// Turns step the machine and hand over.
+    Running,
+    /// A turn or a command ended the session. The link is kept for a close.
+    Over,
 }
 
 /// The one timer, with the time it was made for.
@@ -76,7 +83,7 @@ enum Kind {
 impl<E: Edge> Phase<E> {
     fn kind(&self) -> Kind {
         match self {
-            Self::Running(wire) | Self::Over(wire) => match wire {
+            Self::Live(_, wire) => match wire {
                 Wire::Opening(_) => Kind::Opening,
                 Wire::Plain(_) => Kind::Plain,
                 Wire::Full(_) => Kind::Full,
@@ -89,7 +96,7 @@ impl<E: Edge> Phase<E> {
     /// given open, is dropped unsettled, and one that is gone stays as it ended.
     fn left(&self) -> Gone {
         match self {
-            Self::Running(wire) | Self::Over(wire) => match wire {
+            Self::Live(_, wire) => match wire {
                 Wire::Opening(dial) if !E::accepted(dial) => Gone::Unopened,
                 Wire::Opening(_) | Wire::Plain(_) | Wire::Full(_) => Gone::Dropped,
             },
@@ -100,19 +107,21 @@ impl<E: Edge> Phase<E> {
     /// The full link, to act on, or the phase back.
     fn full(&mut self) -> Result<&mut E::Full, &mut Self> {
         match self {
-            Self::Running(Wire::Full(link)) | Self::Over(Wire::Full(link)) => Ok(link),
-            other @ (Self::Running(Wire::Opening(_) | Wire::Plain(_))
-            | Self::Over(Wire::Opening(_) | Wire::Plain(_))
-            | Self::Gone(_)) => Err(other),
+            Self::Live(_, Wire::Full(link)) => Ok(link),
+            other @ (Self::Live(_, Wire::Opening(_) | Wire::Plain(_)) | Self::Gone(_)) => {
+                Err(other)
+            }
         }
     }
 
     /// What a running session reads from, or the phase back.
     fn reader(&mut self) -> Result<Reader<'_, E>, &mut Self> {
         match self {
-            Self::Running(Wire::Plain(frames)) => Ok(Reader::Plain(frames)),
-            Self::Running(Wire::Full(link)) => Ok(Reader::Full(link)),
-            other @ (Self::Running(Wire::Opening(_)) | Self::Over(_) | Self::Gone(_)) => Err(other),
+            Self::Live(Stage::Running, Wire::Plain(frames)) => Ok(Reader::Plain(frames)),
+            Self::Live(Stage::Running, Wire::Full(link)) => Ok(Reader::Full(link)),
+            other @ (Self::Live(Stage::Running, Wire::Opening(_))
+            | Self::Live(Stage::Over, _)
+            | Self::Gone(_)) => Err(other),
         }
     }
 }
@@ -158,14 +167,7 @@ enum Why {
 pub(crate) struct Hand {
     run: Run,
     why: Why,
-    within: Within,
-}
-
-/// Whether the session a dial was taken from was running.
-#[derive(Clone, Copy)]
-enum Stage {
-    Running,
-    Over,
+    _within: Within,
 }
 
 /// What a dial is polled for.
@@ -286,11 +288,11 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
         match resume {
             // An ended session hands nothing over and checks no bound.
             Resume::Turn => match self.phase {
-                Phase::Running(_) => {
+                Phase::Live(Stage::Running, _) => {
                     let run = self.run();
                     self.top(now, run)
                 }
-                Phase::Over(_) | Phase::Gone(_) => Act::Return(Poll::Ready(BREAK)),
+                Phase::Live(Stage::Over, _) | Phase::Gone(_) => Act::Return(Poll::Ready(BREAK)),
             },
             Resume::Close => {
                 self.tx.close.ask(None);
@@ -299,7 +301,7 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
             }
             Resume::Dialed(Dialing(stage, asked), dialed) => match (asked, dialed) {
                 (Asked::Turn(run, due), Dialed::Pending(dial)) => {
-                    self.hold(stage, Wire::Opening(dial));
+                    *self.phase = Phase::Live(stage, Wire::Opening(dial));
                     self.idle(run, due)
                 }
                 (Asked::Turn(run, due), Dialed::Opened(open, meta)) => {
@@ -311,59 +313,43 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
                     self.given(now, run, due, Input::Failed(error))
                 }
                 (Asked::Close(hand), Dialed::Pending(dial)) => {
-                    self.hold(stage, Wire::Opening(dial));
-                    match self.renew(now, hand) {
-                        Ok((core, hand)) => core.frames(now, hand, Scan::START),
-                        Err(ended) => ended,
-                    }
+                    *self.phase = Phase::Live(stage, Wire::Opening(dial));
+                    self.renew(now, hand, |core, hand| core.frames(now, hand, Scan::START))
                 }
                 (Asked::Close(hand), Dialed::Opened(open, _)) => {
                     self.opened(stage, open);
-                    match self.renew(now, hand) {
-                        Ok((core, hand)) => core.frames(now, hand, Scan::START),
-                        Err(ended) => ended,
-                    }
+                    self.renew(now, hand, |core, hand| core.frames(now, hand, Scan::START))
                 }
                 (Asked::Close(_), Dialed::Failed(error)) => self.ended(Err(error)),
             },
             Resume::Read(Reading(run, due), read) => match read {
                 Poll::Pending => self.idle(run, due),
-                Poll::Ready(Ok(Recv::Frame(lane, frame))) => {
-                    self.given(now, run, due, Input::Frame(lane, frame))
+                Poll::Ready(read) => {
+                    let input = match read {
+                        Ok(Recv::Frame(lane, frame)) => Input::Frame(lane, frame),
+                        Ok(Recv::Datagram(frame)) => Input::Datagram(frame),
+                        Ok(Recv::Lane(lane, event)) => Input::Lane(lane, event),
+                        Ok(Recv::Closed(close)) => Input::Closed(close),
+                        Err(error) => Input::Failed(error),
+                    };
+                    self.given(now, run, due, input)
                 }
-                Poll::Ready(Ok(Recv::Datagram(frame))) => {
-                    self.given(now, run, due, Input::Datagram(frame))
-                }
-                Poll::Ready(Ok(Recv::Lane(lane, event))) => {
-                    self.given(now, run, due, Input::Lane(lane, event))
-                }
-                Poll::Ready(Ok(Recv::Closed(close))) => {
-                    self.given(now, run, due, Input::Closed(close))
-                }
-                Poll::Ready(Err(error)) => self.given(now, run, due, Input::Failed(error)),
             },
             Resume::Ready(Offering(hand, lane, next), ready) => match ready {
-                Poll::Pending => match self.renew(now, hand) {
-                    Ok((core, hand)) => core.frames(now, hand, next),
-                    Err(ended) => ended,
-                },
+                Poll::Pending => self.renew(now, hand, |core, hand| core.frames(now, hand, next)),
                 Poll::Ready(Err(error)) => self.ended(Err(error)),
                 // The bound is asked before the frame leaves its lane.
-                Poll::Ready(Ok(())) => match self.renew(now, hand) {
-                    Ok((core, hand)) => core.admit(now, hand, lane, next),
-                    Err(ended) => ended,
-                },
+                Poll::Ready(Ok(())) => {
+                    self.renew(now, hand, |core, hand| core.admit(now, hand, lane, next))
+                }
             },
             Resume::Sent(Handing(hand, receipt), sent) => match sent {
                 Ok(()) => {
                     self.tx.lanes.sent(receipt, now);
-                    let Hand { run, why, within } = hand;
-                    let budget = run.budget.less(Count::ONE);
-                    let run = Run { budget, ..run };
-                    match self.renew(now, Hand { run, why, within }) {
-                        Ok((core, hand)) => core.frames(now, hand, Scan::START),
-                        Err(ended) => ended,
-                    }
+                    let budget = hand.run.budget.less(Count::ONE);
+                    let run = Run { budget, ..hand.run };
+                    let hand = Hand { run, ..hand };
+                    self.renew(now, hand, |core, hand| core.frames(now, hand, Scan::START))
                 }
                 // An error is not a hand-over: the frame goes with the link.
                 Err(error) => self.ended(Err(error)),
@@ -371,26 +357,17 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
             Resume::Posted(Posting(hand, size), posted) => match posted {
                 Ok(sent) => {
                     self.tx.lanes.posted(sent, size);
-                    match self.renew(now, hand) {
-                        Ok((core, hand)) => core.datagrams(now, hand),
-                        Err(ended) => ended,
-                    }
+                    self.renew(now, hand, |core, hand| core.datagrams(now, hand))
                 }
                 Err(error) => self.ended(Err(error)),
             },
             Resume::Ended(Ending(hand), ended) => match ended {
-                Ok(()) => match self.renew(now, hand) {
-                    Ok((core, hand)) => core.ends(now, hand),
-                    Err(ended) => ended,
-                },
+                Ok(()) => self.renew(now, hand, |core, hand| core.ends(now, hand)),
                 Err(error) => self.ended(Err(error)),
             },
             // Pushed without waiting: only a close waits for a flush.
             Resume::Flushed(Flushing(hand), flushed) => match Flushed::of(flushed) {
-                Ok(flushed) => match self.renew(now, hand) {
-                    Ok((core, hand)) => core.shut(now, hand, flushed),
-                    Err(ended) => ended,
-                },
+                Ok(flushed) => self.renew(now, hand, |core, hand| core.shut(now, hand, flushed)),
                 Err(error) => self.ended(Err(error)),
             },
             Resume::Shut(Shutting(hand, flushed), shut) => match shut {
@@ -425,10 +402,9 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
                 }
             },
             Resume::Now(Stepped(run, flow)) => self.hand_over(now, run, Why::After(flow)),
-            Resume::Woken(Woken(Some(hand))) => match self.renew(now, hand) {
-                Ok((core, hand)) => core.datagrams(now, hand),
-                Err(ended) => ended,
-            },
+            Resume::Woken(Woken(Some(hand))) => {
+                self.renew(now, hand, |core, hand| core.datagrams(now, hand))
+            }
             Resume::Woken(Woken(None)) => Act::Return(Poll::Pending),
         }
     }
@@ -436,8 +412,8 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     /// Step the machine with `command` now. A command hands nothing over.
     pub(crate) fn command(mut self, now: At, command: M::Command) -> Turn {
         match self.phase {
-            Phase::Running(_) => {}
-            Phase::Over(_) | Phase::Gone(_) => return BREAK,
+            Phase::Live(Stage::Running, _) => {}
+            Phase::Live(Stage::Over, _) | Phase::Gone(_) => return BREAK,
         }
         let flow = self.stepped(now, Input::Command(command));
         self.settle(&flow, false);
@@ -462,16 +438,17 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     }
 
     /// The close's bound at the time of the event in hand: every act of a
-    /// hand-over is built with the permit this gives.
-    fn renew(self, now: At, hand: Hand) -> Result<(Self, Hand), Act<'a, M, E>> {
-        let Hand {
-            run,
-            why,
-            within: _,
-        } = hand;
+    /// hand-over is built by `then` with the permit this gives, and a bound
+    /// that is spent ends the session here.
+    fn renew(
+        self,
+        now: At,
+        hand: Hand,
+        then: impl FnOnce(Self, Hand) -> Act<'a, M, E>,
+    ) -> Act<'a, M, E> {
         match self.tx.close.check(now, self.tx.lanes.limits.stuck) {
-            Ok(within) => Ok((self, Hand { run, why, within })),
-            Err(spent) => Err(self.ended(Err(spent.into()))),
+            Ok(_within) => then(self, Hand { _within, ..hand }),
+            Err(spent) => self.ended(Err(spent.into())),
         }
     }
 
@@ -494,14 +471,14 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
             return self.ended(verdict(How::Gone { gone, owed }));
         }
         // A close past its bound is over before anything more is handed over, opened or shut down.
-        let within = match self.tx.close.check(now, self.tx.lanes.limits.stuck) {
+        let _within = match self.tx.close.check(now, self.tx.lanes.limits.stuck) {
             Ok(within) => within,
             Err(spent) => return self.ended(Err(spent.into())),
         };
         if let Err(stuck) = self.tx.lanes.keep(now, self.tx.close.asked()) {
             return self.ended(Err(stuck));
         }
-        let hand = Hand { run, why, within };
+        let hand = Hand { run, why, _within };
         match why {
             // A close opens a link that is still opening, without stepping the machine.
             Why::Owner => match self.dial() {
@@ -606,11 +583,7 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
 
     /// A hand-over that did not end the link: what its turn or its close does next.
     fn rest(mut self, now: At, hand: Hand) -> Act<'a, M, E> {
-        let Hand {
-            run,
-            why,
-            within: _,
-        } = hand;
+        let Hand { run, why, .. } = hand;
         match why {
             Why::Before => self.input(now, run),
             Why::After(flow) => {
@@ -633,7 +606,7 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
         match &ended {
             Ok(_) => {
                 match self.phase {
-                    Phase::Running(_) | Phase::Over(_) => *self.phase = Phase::Gone(Gone::Settled),
+                    Phase::Live(..) => *self.phase = Phase::Gone(Gone::Settled),
                     Phase::Gone(_) => {}
                 }
                 *self.timer = None;
@@ -778,18 +751,10 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
 
     /// The session ended: no turn steps it or hands over for it again. Its link is kept.
     fn over(&mut self) {
-        let was = std::mem::replace(self.phase, Phase::Gone(Gone::Dropped));
-        *self.phase = match was {
-            Phase::Running(wire) | Phase::Over(wire) => Phase::Over(wire),
-            Phase::Gone(gone) => Phase::Gone(gone),
-        };
-    }
-
-    fn hold(&mut self, stage: Stage, wire: Wire<E>) {
-        *self.phase = match stage {
-            Stage::Running => Phase::Running(wire),
-            Stage::Over => Phase::Over(wire),
-        };
+        match self.phase {
+            Phase::Live(stage, _) => *stage = Stage::Over,
+            Phase::Gone(_) => {}
+        }
     }
 
     fn opened(&mut self, stage: Stage, open: Open<E>) {
@@ -797,7 +762,7 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
             Open::Plain(frames) => Wire::Plain(frames),
             Open::Full(link) => Wire::Full(link),
         };
-        self.hold(stage, wire);
+        *self.phase = Phase::Live(stage, wire);
     }
 
     /// The dial, moved out to be polled, or the core back when the link is
@@ -806,11 +771,8 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     fn dial(self) -> Result<(E::Dial, Stage), Self> {
         let left = self.phase.left();
         match std::mem::replace(self.phase, Phase::Gone(left)) {
-            Phase::Running(Wire::Opening(dial)) => Ok((dial, Stage::Running)),
-            Phase::Over(Wire::Opening(dial)) => Ok((dial, Stage::Over)),
-            other @ (Phase::Running(Wire::Plain(_) | Wire::Full(_))
-            | Phase::Over(Wire::Plain(_) | Wire::Full(_))
-            | Phase::Gone(_)) => {
+            Phase::Live(stage, Wire::Opening(dial)) => Ok((dial, stage)),
+            other @ (Phase::Live(_, Wire::Plain(_) | Wire::Full(_)) | Phase::Gone(_)) => {
                 *self.phase = other;
                 Err(self)
             }
@@ -820,43 +782,17 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     /// The full link, to act on, and the queues to read, or the core back.
     #[allow(clippy::type_complexity)]
     fn full(self) -> Result<(&'a mut E::Full, &'a Tx<M::Link, M::Event>), Self> {
-        let Self {
-            machine,
-            tx,
-            phase,
-            timer,
-            ticks,
-        } = self;
-        match phase.full() {
-            Ok(link) => Ok((link, tx)),
-            Err(phase) => Err(Self {
-                machine,
-                tx,
-                phase,
-                timer,
-                ticks,
-            }),
+        match self.phase.full() {
+            Ok(link) => Ok((link, self.tx)),
+            Err(phase) => Err(Self { phase, ..self }),
         }
     }
 
     /// What a running session reads from, or the core back.
     fn reader(self) -> Result<Reader<'a, E>, Self> {
-        let Self {
-            machine,
-            tx,
-            phase,
-            timer,
-            ticks,
-        } = self;
-        match phase.reader() {
+        match self.phase.reader() {
             Ok(reader) => Ok(reader),
-            Err(phase) => Err(Self {
-                machine,
-                tx,
-                phase,
-                timer,
-                ticks,
-            }),
+            Err(phase) => Err(Self { phase, ..self }),
         }
     }
 }
