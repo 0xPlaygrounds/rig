@@ -11,6 +11,7 @@ its module (`kernel_only::...`), so select one with
 `cargo nextest run -p <package> -E 'test(/^<suite>::/)'` or a `cargo test
 --test integration <suite>::` name filter. rig-core's `websocket_off_runtime`
 stays a binary of its own: it asserts the calling thread has no tokio runtime.
+So does `check_allocation`: it installs a counting allocator for its process.
 Tests that start a nested Cargo build are `#[ignore]`d and run only by their
 `guard-*` check (`cargo xtask verify --check guard-facade-features`).
 
