@@ -271,7 +271,8 @@ impl Link<Audio, Infallible, Heard> for Subscribe {
             // The peer cannot be told. What the edge holds is dropped, and
             // what arrives from here on is the next lane's.
             End::Stop(_) if lane == this.lane => {
-                (this.lane, this.announced) = (Heard(lane.0.saturating_add(1)), false);
+                let next = lane.0.checked_add(1).ok_or(Error::Lanes)?;
+                (this.lane, this.announced) = (Heard(next), false);
                 this.shared.with(|peer| peer.stack.state.discard());
                 Ok(())
             }
@@ -290,3 +291,6 @@ impl Link<Audio, Infallible, Heard> for Subscribe {
         self.shared.poll(cx, |_| Poll::Ready(Ok(())))
     }
 }
+
+#[cfg(test)]
+mod tests;

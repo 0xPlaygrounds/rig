@@ -70,8 +70,9 @@ pub struct Speaker {
 
 impl Speaker {
     fn stop(&mut self, out: &mut Tx<Subscribed, Audio>) -> Result<(), ProviderError> {
+        let next = self.stopped.checked_add(1).ok_or(crate::Error::Lanes)?;
         out.stop(Heard(self.stopped), 0)?;
-        self.stopped = self.stopped.saturating_add(1);
+        self.stopped = next;
         (self.unopened, self.owed) = (true, false);
         Ok(())
     }

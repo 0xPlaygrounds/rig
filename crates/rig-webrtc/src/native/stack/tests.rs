@@ -35,7 +35,7 @@ impl Socket for Kept {
 
 /// A stack that answered the offer of a second one, so it has a peer to
 /// check, with what its socket was given and the time it was made.
-fn answered() -> (Stack, Arc<Mutex<Vec<Vec<u8>>>>, Instant) {
+pub(crate) fn answered() -> (Stack, Arc<Mutex<Vec<Vec<u8>>>>, Instant) {
     let now = Instant::now();
     let (here, there) = (
         "10.0.0.1:4000".parse().unwrap(),

@@ -51,6 +51,14 @@ pub enum Error {
     /// ready. It fails its own session only.
     #[error("webrtc: a message of {0} bytes does not fit the data channel")]
     TooLarge(usize),
+    /// The clock gave a time the platform cannot represent. The connection
+    /// cannot keep time from there on.
+    #[error("webrtc: the clock is past the last time the platform can represent")]
+    Clock,
+    /// The subscribed track was stopped as often as it has lanes. It fails
+    /// its own session only.
+    #[error("webrtc: the track has no lane left")]
+    Lanes,
 }
 
 impl Error {

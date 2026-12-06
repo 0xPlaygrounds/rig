@@ -107,11 +107,15 @@ impl Peer {
     }
 
     /// The clock's time as the stack counts it. It never goes back, and a
-    /// time the platform cannot represent leaves it where it was.
-    fn now(&mut self) -> Instant {
-        let now = self.base.checked_add(self.time.now());
-        self.latest = now.map_or(self.latest, |now| now.max(self.latest));
-        self.latest
+    /// time the platform cannot represent fails the connection: no deadline
+    /// could be met from there on.
+    fn now(&mut self) -> Result<Instant, Error> {
+        let Some(now) = self.base.checked_add(self.time.now()) else {
+            self.stack.state.fail(Error::Clock);
+            return Err(Error::Clock);
+        };
+        self.latest = now.max(self.latest);
+        Ok(self.latest)
     }
 
     /// Run the connection as far as it goes without waiting: tell the stack
@@ -123,7 +127,7 @@ impl Peer {
         let fan = Waker::from(self.fan.clone());
         let mut cx = Context::from_waker(&fan);
         for _ in 0..BUDGET {
-            let now = self.now();
+            let now = self.now()?;
             let due = self.stack.alive() && self.stack.deadline() <= now;
             if due {
                 self.stack.tick(now)?;
@@ -218,7 +222,7 @@ impl Peer {
             return Err(unknown);
         };
         let rate = Frequency::new(frame.codec.clock_rate()).ok_or(unknown)?;
-        let (now, time) = (self.now(), MediaTime::new(frame.time, rate));
+        let (now, time) = (self.now()?, MediaTime::new(frame.time, rate));
         let wrote = self.stack.act(|rtc| match rtc.writer(mid) {
             Some(writer) => {
                 let writer = writer.start_of_talkspurt(first || frame.spurt);

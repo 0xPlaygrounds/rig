@@ -148,6 +148,22 @@ fn the_events_and_the_tracks_are_links_apart_in_every_order_of_their_turns() {
 }
 
 #[test]
+fn a_speaker_with_no_lane_left_fails_at_the_hush_that_needs_the_next() {
+    let (clock, link) = (Manual::default(), Memory::<Subscribed>::default());
+    let last = Speaker {
+        stopped: u64::MAX,
+        ..Speaker::default()
+    };
+    let opened = Recv::Lane(Heard(u64::MAX), LaneEvent::Opened);
+    link.script().inbound.push_back(opened);
+    let mut speaker = Session::from_opened(last, link.ordered());
+    (0..2).for_each(|_| drop(turn(&mut speaker, &clock)));
+    assert!(speaker.command(clock.now(), Hush).is_err());
+    let _flushed = turn(&mut speaker, &clock);
+    assert!(link.script().ends.is_empty(), "no stop was queued");
+}
+
+#[test]
 fn a_track_ends_with_the_connection_and_a_status_it_cannot_carry_fails_it() {
     let clock = Manual::default();
     let over = |close: Option<rig_core::link::Close>| {
