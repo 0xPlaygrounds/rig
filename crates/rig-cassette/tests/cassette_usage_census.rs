@@ -73,6 +73,14 @@ const NOT_COMPLETIONS: &[(&str, &str)] = &[
     ("/audio/", "speech and transcription"),
     ("/files", "file upload"),
     (
+        "/realtime/calls",
+        "the offer exchange of a Realtime call: the dial of a link, with no completion",
+    ),
+    (
+        "/live/sessions",
+        "the offer exchange of a GPT Live session: the dial of a link, with no completion",
+    ),
+    (
         "/systemone",
         "TypeSafe Jev evaluation: answers, not a completion; its usage is checked by its own cassette",
     ),

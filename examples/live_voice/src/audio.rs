@@ -126,8 +126,7 @@ impl Sink {
 #[cfg(feature = "devices")]
 mod devices {
     use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex, MutexGuard};
 
     use anyhow::{Context, Result, anyhow};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -147,7 +146,7 @@ mod devices {
     }
 
     impl Device {
-        fn shared(&self) -> Result<std::sync::MutexGuard<'_, Shared>> {
+        fn shared(&self) -> Result<MutexGuard<'_, Shared>> {
             let shared = self.shared.lock();
             let shared = shared.map_err(|_| anyhow!("the audio thread panicked"))?;
             match &shared.failed {
@@ -172,7 +171,7 @@ mod devices {
         /// Wait until the speaker played what it was given.
         pub fn drain(&self) -> Result<()> {
             while !self.shared()?.samples.is_empty() {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Ok(())
         }
