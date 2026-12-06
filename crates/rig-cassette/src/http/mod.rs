@@ -2758,10 +2758,10 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
         ));
     }
 
-    let lower = contents.to_ascii_lowercase();
     let parsed = parse_cassette_interactions(cassette_path, contents);
     // The text the reader yields, in which a YAML escape of the file is the character it names.
     let read = serialize_cassette_interactions(&parsed);
+    let lower = format!("{contents}\n{read}").to_ascii_lowercase();
     let links = parsed
         .into_iter()
         .enumerate()

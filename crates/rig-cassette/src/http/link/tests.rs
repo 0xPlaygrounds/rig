@@ -1057,6 +1057,18 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         );
     }
 
+    // A handshake header beside a link is refused in any YAML spelling of its name.
+    for name in [
+        "x-request-id",
+        "sec-websocket-key",
+        r#""sec-websocket-\x61ccept""#,
+    ] {
+        let named = yaml.replacen("x-request-id", name, 1);
+        let failures = cassette_safety_failures(std::path::Path::new("links.yaml"), &named);
+        let refused = failures.iter().any(|why| why.contains("handshake header"));
+        assert_eq!(refused, name != "x-request-id", "{name}");
+    }
+
     // A fixture that holds a link has a size limit.
     let long = "x".repeat(MAX_LINK_FIXTURE);
     let padded = [WHOLE[0], (Up, 900, long.as_str()), WHOLE[4], WHOLE[5]];
