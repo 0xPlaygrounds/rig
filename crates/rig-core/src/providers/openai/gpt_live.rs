@@ -326,10 +326,10 @@ impl<W: LiveWire> GptLive<W> {
         };
         self.sounded |= !silent;
         // Silence before a reply first sounds is counted, and is not the reply's audio.
-        if self.sounded || cut {
-            if let Some(chunk) = self.replies.audio(reply, ("", 0), data) {
-                out.emit(LiveEvent::Audio(chunk))?;
-            }
+        if (self.sounded || cut)
+            && let Some(chunk) = self.replies.audio(reply, ("", 0), data)
+        {
+            out.emit(LiveEvent::Audio(chunk))?;
         }
         if (cut && silent) || self.quiet >= second {
             self.end(reply, out)?;
