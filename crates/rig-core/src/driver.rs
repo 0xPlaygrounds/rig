@@ -170,7 +170,20 @@ pub(crate) fn without_messages(
     let stand_in = std::sync::Arc::new(Message::user("check"));
     CompletionRequest {
         chat_history: system.cloned().into_iter().chain([stand_in]).collect(),
-        ..request.clone()
+        model: request.model.clone(),
+        documents: request.documents.clone(),
+        tools: request.tools.clone(),
+        temperature: request.temperature,
+        max_tokens: request.max_tokens,
+        tool_choice: request.tool_choice.clone(),
+        additional_params: request.additional_params.clone(),
+        output_schema: request.output_schema.clone(),
+        record_telemetry_content: request.record_telemetry_content,
+        accept_unknown_finish_reasons: request.accept_unknown_finish_reasons,
+        foreign_reasoning: request.foreign_reasoning,
+        options: request.options.clone(),
+        provider_options: request.provider_options.clone(),
+        cache_points: request.cache_points.clone(),
     }
 }
 
