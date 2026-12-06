@@ -1943,8 +1943,10 @@ async fn a_document_the_decode_cannot_hold_is_refused_and_a_fragment_is_text() {
     let cases = [
         (r#"{"n":1e400,"a":1,"a":2}"#, false),
         (&*deep, false),
+        (r#"{"t":"\ud800"}"#, false),
         (r#"{"a":1,"a":2"#, true),
         ("some words", true),
+        (r#"{"a":1} x"#, true),
         (r#"{"a":1}"#, true),
     ];
     let mut wrong = Vec::new();
