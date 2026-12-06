@@ -458,6 +458,21 @@ async fn once_a_link_is_refused_the_attempt_holds_no_payload_of_any_link() {
     );
 }
 
+#[tokio::test]
+async fn a_stream_read_again_after_it_ended_holds_one_end() {
+    let (cell, live) = Cell::recording(vec![]).await;
+    let links = cell.cassette.links(VOICE, live);
+    let ended = links.drive(async {
+        let mut socket = dial(&links).await.expect("the dial is accepted");
+        let closed = socket.sink.send(Frame::Close(None)).await.is_ok();
+        let read = (socket.stream.next().await, socket.stream.next().await);
+        closed && matches!(read, (None, None))
+    });
+    assert!(ended.await);
+    let kept = cell.cassette.try_finish().await;
+    kept.expect("one `end` is a whole tape");
+}
+
 #[test]
 fn a_rebuild_that_leaves_a_field_off_its_descriptors_length_is_refused() {
     let at = |bytes| Media {

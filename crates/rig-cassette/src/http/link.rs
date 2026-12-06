@@ -216,7 +216,7 @@ impl Link {
     /// the connection's `open` or holds another, a time that goes back,
     /// closes other than at most one `up` and exactly one `down` (an `end`
     /// stands for the `down` one, as the last entry and only after the `up`
-    /// one), a `down` entry after the peer's close, media that does not fit
+    /// one), an entry after its own side's close, media that does not fit
     /// its message, a document recording refuses, or an undeclared payload
     /// in a message or a close reason.
     pub(crate) fn check(&self) -> std::result::Result<(), String> {
@@ -245,8 +245,9 @@ impl Link {
             if entry.us < last {
                 return Err(format!("entry {index} goes back in time"));
             }
-            if entry.dir == Dir::Down && closes[1] > 0 {
-                return Err(format!("entry {index} comes after the peer's close"));
+            if closes[usize::from(entry.dir == Dir::Down)] > 0 {
+                let whose = ["this side's", "the peer's"][usize::from(entry.dir == Dir::Down)];
+                return Err(format!("entry {index} comes after {whose} close"));
             }
             if let Some(close) = &entry.close {
                 if close.code.is_some() != close.reason.is_some() {
@@ -1361,10 +1362,12 @@ impl Taping {
         held.reached += 1;
     }
 
-    /// The stream ended: hold `end` unless the peer's close was read, in
-    /// which case the tape is whole without it.
+    /// The stream ended: hold `end` unless the peer's close was read or an
+    /// `end` is held, in which case the tape is whole without it.
     fn end(&self, end: std::result::Result<Option<Entry>, &'static str>) {
-        let closed = |entry: &Entry| entry.dir == Dir::Down && entry.close.is_some();
+        let closed = |entry: &Entry| {
+            entry.dir == Dir::Down && (entry.close.is_some() || entry.end.is_some())
+        };
         if !lock(&self.held).tape.iter().any(closed) {
             self.hold(Dir::Down, "end", end);
         }

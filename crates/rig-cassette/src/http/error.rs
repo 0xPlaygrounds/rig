@@ -366,7 +366,8 @@ pub struct LinkEntry {
     pub entry: usize,
     /// `up` or `down`.
     pub dir: &'static str,
-    /// `open`, `text` or `close`.
+    /// `open`, `text`, `close` or `end`; `none` for an entry the tape does
+    /// not hold, and `invalid` for one that is none of those.
     pub kind: &'static str,
 }
 

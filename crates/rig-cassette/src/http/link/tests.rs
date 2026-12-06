@@ -1003,6 +1003,12 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         link(&WHOLE[..5]),
         link(&[WHOLE[0], WHOLE[4], WHOLE[4], WHOLE[5]]),
         link(&[WHOLE[0], WHOLE[5], WHOLE[5]]),
+        link(&[
+            WHOLE[0],
+            WHOLE[4],
+            (Up, 2_700, r#"{"type":"note"}"#),
+            WHOLE[5],
+        ]),
         two_keys,
         no_key,
         half_status,
