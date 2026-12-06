@@ -621,7 +621,7 @@ impl<T> WireEvent<T> {
     }
 }
 
-/// Where a decoder writes one reply. The `'id` brand ties it to one decode
+/// Where a decoder writes one reply. Its `'id` borrows tie it to one decode
 /// step: a writer cannot be kept past the step that received it.
 ///
 /// ```compile_fail
@@ -638,18 +638,13 @@ impl<T> WireEvent<T> {
 pub struct Out<'id, Op: Operation> {
     pub(crate) state: &'id mut State<Op>,
     pub(crate) items: &'id mut reply::Items<Op>,
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
 }
 
 impl<'id, Op: Operation> Out<'id, Op> {
     /// The writer of one decode step: it holds the reply's state and the
     /// step's output exclusively, so nothing else writes either meanwhile.
     pub(crate) fn new(state: &'id mut State<Op>, items: &'id mut reply::Items<Op>) -> Self {
-        Self {
-            state,
-            items,
-            brand: std::marker::PhantomData,
-        }
+        Self { state, items }
     }
 
     /// End the reply with the response its origin already folded.
@@ -790,7 +785,7 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// The decoder's classified event, which the reassembler reads too.
     type Event: WasmCompatSend + 'static;
     /// The decoder for one of its replies. Each step lends it a writer
-    /// branded with that step.
+    /// that lasts that step.
     type Decoder: Decoder<Self::Op, Self::Frame, Event = Self::Event> + WasmCompatSend + 'static;
     /// What rebuilds a reply's provider document from its events when the
     /// transport reports no whole document, as for a stream. The driver
