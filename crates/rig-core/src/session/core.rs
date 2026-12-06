@@ -493,9 +493,6 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     /// ones, each lane offered on its own, up to the poll's budget. Only a
     /// full link is handed anything.
     fn frames(self, now: At, hand: Hand, scan: Scan) -> Act<'a, M, E> {
-        if self.phase.kind() != Kind::Full {
-            return self.shut(now, hand, None);
-        }
         let spent = hand.run.budget.is_zero();
         let offer = self.tx.lanes.offer(scan).filter(|_| !spent);
         match offer {
@@ -542,12 +539,8 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
 
     /// The lane ends of a hand-over, then its flush.
     fn ends(self, now: At, hand: Hand) -> Act<'a, M, E> {
-        let end = match self.phase.kind() {
-            Kind::Full => self.tx.lanes.next_end(),
-            Kind::Opening | Kind::Plain | Kind::Gone => None,
-        };
         match self.full() {
-            Ok((link, _)) => match end {
+            Ok((link, tx)) => match tx.lanes.next_end() {
                 Some((lane, how)) => Act::End(link, lane, how, Ending(hand)),
                 None => Act::Flush(link, Flushing(hand)),
             },
@@ -779,9 +772,9 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
         }
     }
 
-    /// The full link, to act on, and the queues to read, or the core back.
+    /// The full link, to act on, and the queues, or the core back.
     #[allow(clippy::type_complexity)]
-    fn full(self) -> Result<(&'a mut E::Full, &'a Tx<M::Link, M::Event>), Self> {
+    fn full(self) -> Result<(&'a mut E::Full, &'a mut Tx<M::Link, M::Event>), Self> {
         match self.phase.full() {
             Ok(link) => Ok((link, self.tx)),
             Err(phase) => Err(Self { phase, ..self }),
