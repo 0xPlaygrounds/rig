@@ -452,7 +452,7 @@ impl<W: LiveWire> Machine for Realtime<W> {
                 if W::AUDIO == AudioRoute::Track =>
             {
                 let id = text(&event, "/response_id");
-                let cleared = Some(id).filter(|_| kind.ends_with("cleared"));
+                let cleared = kind.ends_with("cleared").then_some(id);
                 // A reply the provider cleared before its end is cut, whoever asked and
                 // whether or not it plays. It has not ended, so it is kept and the cut is taken.
                 if let Some(reply) = cleared.and_then(|id| self.replies.saying(id)) {
