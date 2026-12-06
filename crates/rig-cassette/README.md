@@ -345,6 +345,10 @@ timed out, and leaves its tape unplayed. On a tape:
 - `finish` fails with the first failure a link kept, and otherwise with
   `LinkUnplayed` while an entry was not played.
 
+A number in JSON is compared as decoded, not as written: an integer that fits
+`i64` or `u64` exactly, and any other as the `f64` nearest it. So two decimals
+that decode to one float are equal, and `1.0` is not `1`.
+
 No rule reads a recorded time. Replay time is virtual: `Links::clock()` is a
 `rig_core::session::Clock` that only `Links::drive` moves. The driver polls
 the body, and when it is pending and nothing woke it, makes the earliest
