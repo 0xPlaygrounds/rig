@@ -2186,6 +2186,19 @@ async fn a_document_the_decode_cannot_hold_is_refused_and_a_fragment_is_text() {
             }
         }
         let tape = [(Down, 0, "open"), (Up, 10, case), (Down, 20, "close")];
+        // A tape holds no document recording refuses.
+        let checked = Link {
+            v: FORMAT,
+            tape: tape.iter().map(entry).collect(),
+            rejected_us: None,
+        }
+        .check();
+        if checked.is_ok() != kept {
+            wrong.push(format!("check {case}: {checked:?}"));
+        }
+        if !kept {
+            continue;
+        }
         let mut cell = Cell::tape(&tape).await;
         cell.links = cell.cassette.links(ANY, Live::default());
         let talked = talk(cell.links.clone(), vec![text(case)]);

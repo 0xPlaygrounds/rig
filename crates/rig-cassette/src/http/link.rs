@@ -182,13 +182,15 @@ impl Entry {
         }
     }
 
-    /// Why this entry's `text` cannot be committed or replayed: a media
-    /// descriptor that does not fit it, or a payload nobody declared.
+    /// Why this entry's `text` cannot be committed or replayed: a document
+    /// the decode refuses, as recording does, a media descriptor that does
+    /// not fit it, or a payload nobody declared.
     fn check_text(&self) -> std::result::Result<(), String> {
         let Some(text) = &self.text else {
             return Ok(());
         };
-        let Ok(Some(message)) = document(text) else {
+        let message = document(text).map_err(|why| format!("a document with a {why}"))?;
+        let Some(message) = message else {
             let plain = self.media.is_empty() && !media::payload(text);
             return plain
                 .then_some(())
@@ -215,7 +217,8 @@ impl Link {
     /// closes other than at most one `up` and exactly one `down` (an `end`
     /// stands for the `down` one, as the last entry and only after the `up`
     /// one), a `down` entry after the peer's close, media that does not fit
-    /// its message, or an undeclared payload.
+    /// its message, a document recording refuses, or an undeclared payload
+    /// in a message or a close reason.
     pub(crate) fn check(&self) -> std::result::Result<(), String> {
         if self.v != FORMAT {
             return Err(format!("link format {} is not {FORMAT}", self.v));
@@ -250,6 +253,12 @@ impl Link {
                     return Err(format!(
                         "entry {index}: a close holds a code and a reason, or neither"
                     ));
+                }
+                // Read as recording holds a reason.
+                let reason = close.reason.as_deref().unwrap_or_default();
+                let json = decode_json(reason).ok();
+                if json.map_or_else(|| media::payload(reason), |json| media::undeclared(&json)) {
+                    return Err(format!("entry {index}: a close reason holds a payload"));
                 }
                 closes[usize::from(entry.dir == Dir::Down)] += 1;
             }

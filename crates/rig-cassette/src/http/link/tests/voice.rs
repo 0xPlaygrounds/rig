@@ -249,6 +249,19 @@ fn a_reader_refuses_media_that_does_not_fit_and_an_end_out_of_place() {
     let mut marked = entry(Down, "close");
     marked.binary = true;
     refused(&[entry(Down, "open"), marked], "exactly one payload key");
+    // A document the decode refuses is no plain text, whatever its escapes hide.
+    let escaped = format!(r#"{{"a":"x","a":"{}"}}"#, r"\u0041".repeat(512));
+    refused(
+        &[entry(Down, "open"), entry(Down, &escaped), entry(Down, "close")],
+        "duplicate key",
+    );
+    // A close reason holds no payload either, as text or inside a document.
+    for reason in ["A".repeat(512), json!({"why": "A".repeat(512)}).to_string()] {
+        let close = entry(Down, &format!("close:1000:{reason}"));
+        refused(&[entry(Down, "open"), close], "payload");
+    }
+    let said = entry(Down, "close:1000:{\"why\": \"done\"}");
+    assert_eq!(link(&[entry(Down, "open"), said]).check(), Ok(()));
 
     assert!(HEARD.is(&json!({"ready": {}})) && !HEARD.is(&json!({"type": "ready"})));
 }
