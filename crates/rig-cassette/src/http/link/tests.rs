@@ -1291,6 +1291,19 @@ async fn a_refused_or_incomplete_recording_leaves_structure_and_no_payload() {
             peer(),
             up("text", "unsafe"),
         ),
+        // And as a field of one, or an address of this side.
+        (
+            vec![text(r#"{"type":"note","ice_pwd":"marker"}"#)],
+            peer(),
+            up("text", "unsafe"),
+        ),
+        (
+            vec![text(
+                r#"{"type":"note","said":"marker a=candidate:1 1 udp 1 192.0.2.1 9 typ host"}"#,
+            )],
+            peer(),
+            up("text", "unsafe"),
+        ),
         (
             vec![strict(json!({"extra": "marker"}))],
             peer(),

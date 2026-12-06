@@ -1086,15 +1086,28 @@ then:
 #[test]
 fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them() {
     let refused = |text: &str| !artifact_safety_failures(Path::new("f.yaml"), text).is_empty();
-    // A description with no credential in it is not what the rule is for.
+    // A description with none of them, and a model's fingerprint, are not what the rule is for.
     assert!(!refused(
-        "v=0 a=mid:0 a=sendrecv a=candidate:1 1 udp 1 192.0.2.1 9 typ host"
+        "v=0 a=mid:0 a=sendrecv \"system_fingerprint\": \"fp_1\" 100%3done"
     ));
     for credential in [
         "a=ice-ufrag:Ab1+",
         "a=ice-pwd:0123456789abcdef012345",
         "a=fingerprint:sha-256 0A:1B",
         "A=ICE-PWD:0123456789abcdef012345",
+        // This side's addresses and a media key are a description's too.
+        "a=candidate:1 1 udp 1 192.0.2.1 9 typ host",
+        "c=IN IP4 192.0.2.1",
+        "c=IN IP6 2001:db8::1",
+        "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:abcd",
+        // The same as a field of a message, in any spelling of its name.
+        "\"ice_ufrag\": \"Ab1+\"",
+        "\"icePwd\": \"0123456789abcdef012345\"",
+        "\"ice-pwd\": \"0123456789abcdef012345\"",
+        // And percent-encoded, as a header or a query holds it.
+        "a%3Dfingerprint%3Asha-256%200A",
+        "a%3dcandidate%3a1%201%20udp",
+        "c%3DIN%20IP4%20192.0.2.1",
     ] {
         let header = format!("header:\n- name: x-request-id\n  value: '{credential}'\n");
         assert!(refused(&header), "{credential} in a header");

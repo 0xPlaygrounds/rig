@@ -2793,7 +2793,10 @@ pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
 pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<String> {
     let mut failures = Vec::new();
 
+    // A header or a query may hold a pattern's `=`, `:` and space percent-encoded.
     let lower = contents.to_ascii_lowercase();
+    let lower = lower.replace("%3d", "=").replace("%3a", ":");
+    let lower = lower.replace("%20", " ");
     for pattern in FORBIDDEN_CASSETTE_PATTERNS {
         if lower.contains(pattern) {
             failures.push(format!("{} contains {pattern:?}", cassette_path.display()));
@@ -3134,11 +3137,20 @@ const FORBIDDEN_CASSETTE_PATTERNS: &[&str] = &[
     "credential=",
     "signedheaders=",
     "x-amz-credential",
-    // The credentials of a session description: an ICE user fragment and
-    // password, and a certificate's fingerprint.
-    "a=ice-ufrag:",
-    "a=ice-pwd:",
+    // What a session description holds of one connection: an ICE user
+    // fragment and password, as its line or as a field of any spelling, a
+    // certificate's fingerprint, a media key, and this side's addresses.
+    "ice-ufrag",
+    "ice_ufrag",
+    "iceufrag",
+    "ice-pwd",
+    "ice_pwd",
+    "icepwd",
     "a=fingerprint:",
+    "a=crypto:",
+    "a=candidate:",
+    "c=in ip4 ",
+    "c=in ip6 ",
     "x-amz-signature",
     "x-amz-security-token",
 ];
