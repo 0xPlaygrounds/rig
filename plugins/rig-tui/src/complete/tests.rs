@@ -6,7 +6,17 @@ use crate::{CompletionKind, CompletionSource, InputContext};
 
 /// Whether a completion list is open.
 fn open(app: &App) -> bool {
-    app.world().resource::<TuiView>().completion.is_some()
+    let view = app.world().resource::<TuiView>();
+    view.completion.open().is_some()
+}
+
+/// The texts of the open completion list's items.
+fn items(app: &App) -> Vec<String> {
+    let open = app.world().resource::<TuiView>().completion.open();
+    open.into_iter()
+        .flat_map(|c| &c.items)
+        .map(|i| i.text.clone())
+        .collect()
 }
 
 #[test]
@@ -69,11 +79,6 @@ fn at_completes_the_paths_of_the_project_root() {
     app.insert_resource(ProjectRoot(root.clone()));
     type_text(&mut app, "@only_in");
     let started = std::time::Instant::now();
-    let items = |app: &App| {
-        let completion = app.world().resource::<TuiView>().completion.as_ref();
-        let items = completion.into_iter().flat_map(|open| &open.items);
-        items.map(|item| item.text.clone()).collect::<Vec<_>>()
-    };
     while items(&app).is_empty() && started.elapsed() < std::time::Duration::from_secs(10) {
         app.update();
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -101,12 +106,7 @@ fn at_completes_the_paths_of_the_shown_agents_work_dir() {
         app.update();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let completion = app.world().resource::<TuiView>().completion.as_ref();
-    let items: Vec<&str> = (completion.into_iter())
-        .flat_map(|open| &open.items)
-        .map(|item| item.text.as_str())
-        .collect();
-    assert_eq!(items, ["only_in_dir.rs"]);
+    assert_eq!(items(&app), ["only_in_dir.rs"]);
     std::fs::remove_dir_all(&root).ok();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -123,11 +123,6 @@ fn a_file_made_while_at_is_typed_is_listed_without_waiting() {
         app.add_plugins(rig_harness::watch::WatchPlugin);
     });
     app.insert_resource(ProjectRoot(root.clone()));
-    let items = |app: &App| {
-        let completion = app.world().resource::<TuiView>().completion.as_ref();
-        let items = completion.into_iter().flat_map(|open| &open.items);
-        items.map(|item| item.text.clone()).collect::<Vec<_>>()
-    };
     let run_until = |app: &mut App, done: &dyn Fn(&App) -> bool| {
         let started = Instant::now();
         while !done(app) && started.elapsed() < Duration::from_secs(10) {
@@ -138,7 +133,7 @@ fn a_file_made_while_at_is_typed_is_listed_without_waiting() {
     type_text(&mut app, "@b_new");
     let walked = |app: &App| {
         let index = app.world().resource::<FileIndex>();
-        index.paths.iter().any(|path| path == "src/a.rs")
+        index.paths().iter().any(|path| path == "src/a.rs")
     };
     run_until(&mut app, &walked);
     // The watch's first look, and the walk it asks for, settle.
@@ -176,7 +171,7 @@ fn at_keeps_its_paths_through_a_failed_listing() {
     };
     let listed = |app: &App| {
         let index = app.world().resource::<FileIndex>();
-        index.paths.iter().any(|path| path == "a.rs")
+        index.paths().iter().any(|path| path == "a.rs")
     };
     type_text(&mut app, "@a");
     let started = Instant::now();
@@ -215,7 +210,7 @@ fn at_keeps_its_paths_through_a_failed_walk() {
     app.insert_resource(ProjectRoot(root.clone()));
     let listed = |app: &App| {
         let index = app.world().resource::<FileIndex>();
-        index.paths.iter().any(|path| path == "a.rs")
+        index.paths().iter().any(|path| path == "a.rs")
     };
     type_text(&mut app, "@a");
     let started = Instant::now();
@@ -227,7 +222,8 @@ fn at_keeps_its_paths_through_a_failed_walk() {
     mode(0o000).ok();
     // Whoever may read it anyway (root) sees no failure.
     let locked = std::fs::read_dir(&root).is_err();
-    let watch = app.world().resource::<FileIndex>().watch;
+    let index = app.world().resource::<FileIndex>();
+    let watch = index.0.as_ref().map(|state| state.watch);
     if let Some(watch) = watch {
         let event = WatchEvent::Changed(vec![root.join("a.rs")]);
         app.world_mut().write_message(FileChanges { watch, event });
@@ -413,4 +409,119 @@ fn a_refused_command_put_back_opens_no_list_until_the_text_changes() {
     press(&mut app, "backspace");
     assert_eq!(typed_text(&app), "/new");
     assert!(open(&app));
+}
+
+/// Creates a scratch dir with `files`, sets `ProjectRoot`, and seeds an in-flight walk.
+fn seed_walk(
+    app: &mut App,
+    tag: &str,
+    files: &[&str],
+    cached: &[&str],
+) -> (std::path::PathBuf, Entity, Entity) {
+    let root = scratch(tag);
+    for f in files {
+        assert!(std::fs::write(root.join(f), "").is_ok());
+    }
+    app.insert_resource(ProjectRoot(root.clone()));
+    let watch = app.world_mut().spawn_empty().id();
+    let walk = app.world_mut().spawn_empty().id();
+    let paths = std::sync::Arc::new(cached.iter().map(|s| (*s).into()).collect());
+    let indexed = super::IndexedRoot {
+        root: root.clone(),
+        watch,
+        paths,
+        walk: Some(walk),
+        fresh: true,
+    };
+    app.world_mut().resource_mut::<super::FileIndex>().0 = Some(indexed);
+    (root, watch, walk)
+}
+
+#[test]
+fn at_completion_walks_new_root_after_root_switch_mid_walk() {
+    use std::time::{Duration, Instant};
+
+    let (mut app, agent) = view_app();
+    let (root_a, _, stale_walk) = seed_walk(&mut app, "complete-switch-a", &["a.rs"], &[]);
+    let root_b = scratch("complete-switch-b");
+    assert!(std::fs::write(root_b.join("b.rs"), "").is_ok());
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(WorkDir(root_b.clone()));
+    type_text(&mut app, "@b");
+    if let Ok(mut e) = app.world_mut().get_entity_mut(stale_walk) {
+        let stale = std::sync::Arc::new(vec!["a.rs".into()]);
+        e.insert(super::WalkedPaths(Some(stale)));
+    }
+    let started = Instant::now();
+    while items(&app).is_empty() && started.elapsed() < Duration::from_secs(10) {
+        app.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let found = items(&app);
+    assert!(std::fs::remove_dir_all(&root_a).is_ok());
+    assert!(std::fs::remove_dir_all(&root_b).is_ok());
+    assert_eq!(found, ["b.rs"]);
+}
+
+#[test]
+fn at_completion_replaces_stale_items_when_work_dir_switches_while_open() {
+    use std::time::{Duration, Instant};
+
+    let (mut app, agent) = view_app();
+    let root_a = scratch("complete-open-switch-a");
+    let root_b = scratch("complete-open-switch-b");
+    assert!(std::fs::write(root_a.join("a.rs"), "").is_ok());
+    assert!(std::fs::write(root_b.join("b.rs"), "").is_ok());
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(WorkDir(root_a.clone()));
+    type_text(&mut app, "@");
+    let started = Instant::now();
+    while items(&app) != ["a.rs"] && started.elapsed() < Duration::from_secs(10) {
+        app.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(items(&app), ["a.rs"]);
+
+    // Switch WorkDir from root_a to root_b with no keypress while `@` is open.
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(WorkDir(root_b.clone()));
+    app.update();
+    assert!(
+        !items(&app).iter().any(|p| p == "a.rs"),
+        "stale root A candidates remained: {:?}",
+        items(&app)
+    );
+    let started = Instant::now();
+    while items(&app) != ["b.rs"] && started.elapsed() < Duration::from_secs(10) {
+        app.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let found = items(&app);
+    assert!(std::fs::remove_dir_all(&root_a).is_ok());
+    assert!(std::fs::remove_dir_all(&root_b).is_ok());
+    assert_eq!(found, ["b.rs"]);
+}
+
+#[test]
+fn at_completion_shows_walked_paths_even_when_file_changes_trigger_rewalk() {
+    use super::WalkedPaths;
+    use rig_harness::watch::{FileChanges, WatchEvent};
+
+    let (mut app, _) = view_app();
+    let (root, watch, walk) =
+        seed_walk(&mut app, "complete-busy-repo", &["a.rs", "b.rs"], &["a.rs"]);
+    type_text(&mut app, "@");
+    let event = WatchEvent::Changed(vec![root.join("b.rs")]);
+    app.world_mut().write_message(FileChanges { watch, event });
+    let paths = std::sync::Arc::new(vec!["a.rs".into(), "b.rs".into()]);
+    app.world_mut()
+        .entity_mut(walk)
+        .insert(WalkedPaths(Some(paths)));
+    app.update();
+    let found = items(&app);
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+    assert!(found.iter().any(|p| p == "b.rs"), "{found:?}");
 }

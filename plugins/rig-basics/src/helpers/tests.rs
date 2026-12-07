@@ -418,7 +418,7 @@ fn the_exit_counts_a_child_whose_end_is_not_in_as_unknown() {
         };
         let mut late = vec![Heard::Spent(spent)];
         if ended {
-            late.push(Heard::Known);
+            late.push(Heard::Ended { known: true });
         }
         let unsettled = app.world().resource::<Reported>().unsettled.clone();
         unsettled.fetch_add(1, Ordering::SeqCst);
@@ -637,4 +637,20 @@ fn a_helper_runs_in_a_base_reached_through_a_symlink() {
     let child = lent.child(&job);
     std::fs::remove_file(&link).ok();
     assert_eq!(child.err(), None);
+}
+
+#[test]
+fn tasks_and_chain_refuse_top_level_dir_and_tools() {
+    let (mut app, wakes, dir) = helped(
+        "top-scoped",
+        &[
+            json!({ "tasks": [{ "task": "one" }], "tools": ["read"] }),
+            json!({ "chain": [{ "task": "two" }], "dir": "sub" }),
+        ],
+    );
+    for at in [0, 1] {
+        let refused = output(&mut app, &wakes, at);
+        assert!(refused.contains("`dir` and `tools`"), "{refused}");
+    }
+    assert!(!dir.join("args").exists(), "no helper started");
 }

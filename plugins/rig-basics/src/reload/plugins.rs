@@ -103,14 +103,6 @@ enum Node {
     Part(usize),
 }
 
-impl Node {
-    /// Whether it is of the status line's parts, which apply at once and
-    /// are never among the changes of plugins.
-    fn setting(&self) -> bool {
-        matches!(self, Node::Parts | Node::Part(_))
-    }
-}
-
 /// The label of the branch of the status line's parts.
 const PARTS: &str = "Status line parts";
 
@@ -175,14 +167,15 @@ impl Tree {
     fn part(&self, node: &Node) -> Option<&Part> {
         match node {
             Node::Part(part) => self.parts.get(*part),
-            _ => None,
+            Node::Branch { .. } | Node::Plugin(_) | Node::Parts => None,
         }
     }
 
     /// Whether settings.toml has each node on: a plugin's own choice, a
     /// branch out of `[plugins] off`.
     fn on(&self) -> Vec<bool> {
-        (self.nodes.iter())
+        self.nodes
+            .iter()
             .map(|(node, _)| match node {
                 Node::Branch { name, .. } => !self.before.off.contains(name),
                 Node::Plugin(_) => self.row(node).is_some_and(|row| row.on),
@@ -194,18 +187,18 @@ impl Tree {
 
     /// rig's defaults: each plugin's default, every branch and part on.
     fn defaults(&self) -> Vec<bool> {
-        (self.nodes.iter())
-            .map(|(node, _)| match node {
-                Node::Plugin(_) => self.row(node).is_some_and(|row| row.default),
-                _ => true,
-            })
+        self.nodes
+            .iter()
+            .map(|(node, _)| self.row(node).is_none_or(|row| row.default))
             .collect()
     }
 
     /// How many plugins and branches `on` changes.
     fn changed(&self, on: &[bool]) -> usize {
         (self.nodes.iter().zip(self.on()).zip(on))
-            .filter(|(((node, _), was), now)| !node.setting() && was != *now)
+            .filter(|(((node, _), was), now)| {
+                !matches!(node, Node::Parts | Node::Part(_)) && was != *now
+            })
             .count()
     }
 
@@ -403,8 +396,8 @@ fn plugins(
             return;
         }
     };
-    let home = home.map_or_else(Home::from_env, |home| home.0.clone());
-    let read = SettingsFile::read(&home.settings())
+    let settings = settings_path(home.as_deref());
+    let read = SettingsFile::read(&settings)
         .and_then(|file| config::plugins(&file).map(|chosen| (file, chosen)));
     let (file, chosen) = match read {
         Ok(read) => read,
@@ -420,7 +413,7 @@ fn plugins(
                 args.agent,
                 format!(
                     "{} does not read, so /plugins cannot tell which plugins are on: {why}\n{fix}",
-                    home.settings().display()
+                    settings.display()
                 ),
             ));
             return;
@@ -445,13 +438,13 @@ fn plugins(
     if defaults {
         let on = tree.defaults();
         #[cfg(feature = "tui")]
-        let hides = !status.hidden(&home.settings()).is_empty();
+        let hides = !status.hidden(&settings).is_empty();
         #[cfg(not(feature = "tui"))]
-        let hides = !hidden_in(&home.settings()).is_empty();
+        let hides = !hidden_in(&settings).is_empty();
         if tree.changed(&on) == 0 && !hides {
             notices.write(Notice::info(
                 args.agent,
-                format!("{} already runs rig's defaults.", home.settings().display()),
+                format!("{} already runs rig's defaults.", settings.display()),
             ));
             return;
         }
@@ -467,7 +460,7 @@ fn plugins(
             if hides {
                 commands.push(format!(
                     "  delete the `hide` line under [status] in {}",
-                    home.settings().display()
+                    settings.display()
                 ));
             }
             notices.write(Notice::error(
@@ -482,15 +475,15 @@ fn plugins(
         }
         #[cfg(feature = "tui")]
         if hides {
-            status.show_all(&home.settings(), args.agent, &mut notices);
+            status.show_all(&settings, args.agent, &mut notices);
         }
         #[cfg(not(feature = "tui"))]
         if hides {
-            let hidden = hidden_in(&home.settings());
+            let hidden = hidden_in(&settings);
             let changes: Vec<(&str, bool)> =
                 hidden.iter().map(|name| (name.as_str(), true)).collect();
-            let written = write_hide(&home.settings(), &changes);
-            notices.write(shown_again(&home.settings(), &hidden, args.agent, written));
+            let written = write_hide(&settings, &changes);
+            notices.write(shown_again(&settings, &hidden, args.agent, written));
         }
         if tree.changed(&on) == 0 {
             return;
@@ -875,20 +868,18 @@ impl Reload {
     }
 }
 
-/// An area's title, from its module name: `coding_tools` is `Coding tools`.
-fn title(area: &str) -> String {
-    let words = area.replace('_', " ");
-    let mut chars = words.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 /// Where a plugin of `krate` sits in the tree, for its preview: the crate,
 /// and the area's title and branch name when it has one.
 fn place(krate: &str, plugin: &str) -> String {
     match config::area(plugin) {
-        Some(area) => format!("{} · {krate}/{area}", title(area)),
+        Some(area) => {
+            let words = area.replace('_', " ");
+            let mut chars = words.chars();
+            let title: String = chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            });
+            format!("{title} · {krate}/{area}")
+        }
         None => krate.to_owned(),
     }
 }
@@ -1133,6 +1124,29 @@ fn unhighlighted(
     }
 }
 
+/// The `settings.toml` path from `home`, or the environment's home.
+fn settings_path(home: Option<&RigHome>) -> std::path::PathBuf {
+    home.map_or_else(Home::from_env, |h| h.0.clone()).settings()
+}
+
+/// Applies status-line part ticks immediately and reports write errors.
+#[cfg(feature = "tui")]
+fn apply_status(
+    home: Option<&RigHome>,
+    list: &PluginsPicker,
+    on: &[bool],
+    status: &mut parts::Status,
+    notices: &mut MessageWriter<Notice>,
+) {
+    let path = settings_path(home);
+    if let Err(why) = status.apply(&path, &list.tree, on) {
+        notices.write(Notice::error(
+            list.agent,
+            format!("{} is unchanged: {why}", path.display()),
+        ));
+    }
+}
+
 /// Draws `+ on`, `- off` and the count of changes on each list as the
 /// user ticks, and shows or hides the status line's parts ticked at once,
 /// then ticks each part as shown; a part that cannot be written is ticked
@@ -1151,24 +1165,14 @@ fn mark(
         let on = ticks(list.tree.nodes.len(), &ticked.0);
         #[cfg(feature = "tui")]
         {
-            let path = (home.as_ref())
-                .map_or_else(Home::from_env, |home| home.0.clone())
-                .settings();
-            if let Err(why) = status.apply(&path, &list.tree, &on) {
-                notices.write(Notice::error(
-                    list.agent,
-                    format!("{} is unchanged: {why}", path.display()),
-                ));
-            }
+            apply_status(home.as_deref(), list, &on, &mut status, &mut notices);
             // A branch switch leaves its parts' own ticks behind: the list
             // opens again with each part ticked as shown.
             let running = status.as_running(&list.tree, &on);
             if running != on {
-                let on = running;
-                let at =
-                    (highlights.get(entity)).map_or(shown.selected, |highlighted| highlighted.0);
+                let at = highlights.get(entity).map_or(shown.selected, |h| h.0);
                 commands.entity(entity).try_despawn();
-                self::list(&mut commands, list.tree.clone(), &on, list.agent, at);
+                self::list(&mut commands, list.tree.clone(), &running, list.agent, at);
                 continue;
             }
         }
@@ -1214,28 +1218,17 @@ fn leave(
         (None, None) => return,
     };
     #[cfg(feature = "tui")]
-    {
-        let path = (home.as_ref())
-            .map_or_else(Home::from_env, |home| home.0.clone())
-            .settings();
-        if let Err(why) = status.apply(&path, &list.tree, &on) {
-            notices.write(Notice::error(
-                list.agent,
-                format!("{} is unchanged: {why}", path.display()),
-            ));
-        }
-    }
+    apply_status(home.as_deref(), list, &on, &mut status, &mut notices);
     if list.tree.changed(&on) == 0 {
         return;
     }
-    let at = highlighted.map_or(shown.selected, |highlighted| highlighted.0);
-    let reload = Reload::here(&slash_commands);
+    let at = highlighted.map_or(shown.selected, |h| h.0);
     ask(
         &mut commands,
         (list.tree.clone(), on),
         list.agent,
         at,
-        reload,
+        Reload::here(&slash_commands),
     );
 }
 
@@ -1264,6 +1257,29 @@ fn turned<'a>(
             .collect(),
         branches.map(|(branch, _)| *branch).collect(),
     )
+}
+
+/// Formats the plugins and branches turned on/off with `verb` and `sep`.
+fn turned_lines(
+    (tree, after): (&Tree, Option<&Plugins>),
+    changes: &[(&str, bool)],
+    (verb, sep): (&str, &str),
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (word, want) in [("on", true), ("off", false)] {
+        let (plugins, branches) = turned((tree, after), changes, want);
+        if !plugins.is_empty() {
+            lines.push(format!("{verb} {word}{sep}{}", plugins.join(", ")));
+        }
+        if !branches.is_empty() {
+            let back = if want { "back on" } else { "off" };
+            lines.push(format!(
+                "{verb} {back} the branches{sep}{}",
+                branches.join(", ")
+            ));
+        }
+    }
+    lines
 }
 
 /// What `trial` takes away beyond the changes themselves, in `tree` with
@@ -1339,17 +1355,7 @@ fn ask(
     reload: Reload,
 ) {
     let trial = tree.trial(&on);
-    let mut lines = Vec::new();
-    for (word, want) in [("on", true), ("off", false)] {
-        let (plugins, branches) = turned((&tree, trial.after()), &trial.changes, want);
-        if !plugins.is_empty() {
-            lines.push(format!("Turn {word}: {}", plugins.join(", ")));
-        }
-        if !branches.is_empty() {
-            let back = if want { "back on" } else { "off" };
-            lines.push(format!("Turn {back} the branches: {}", branches.join(", ")));
-        }
-    }
+    let mut lines = turned_lines((&tree, trial.after()), &trial.changes, ("Turn", ": "));
     let answers: Vec<Leave> = match (&trial.after, reload) {
         (Err(why), _) => {
             lines.push(format!(
@@ -1437,9 +1443,7 @@ fn answer(
     }
     let trial = tree.trial(on);
     let changes = &trial.changes;
-    let path = home
-        .map_or_else(Home::from_env, |home| home.0.clone())
-        .settings();
+    let path = settings_path(home.as_deref());
     let edited = config::edit(&path, |file| {
         config::turn(file, changes).map(|changed| (changed, ()))
     });
@@ -1450,20 +1454,7 @@ fn answer(
         ));
         return;
     }
-    let mut said = Vec::new();
-    for (word, want) in [("on", true), ("off", false)] {
-        let (plugins, branches) = turned((tree, trial.after()), changes, want);
-        if !plugins.is_empty() {
-            said.push(format!("turned {word} {}", plugins.join(", ")));
-        }
-        if !branches.is_empty() {
-            let back = if want { "back on" } else { "off" };
-            said.push(format!(
-                "turned {back} the branches {}",
-                branches.join(", ")
-            ));
-        }
-    }
+    let said = turned_lines((tree, trial.after()), changes, ("turned", " "));
     let then = match (leave, status) {
         (Leave::Reload, Some(mut status)) => match status.ask(*agent, Rebuild::Build) {
             Ok(()) => "Reloading once no turn runs.",

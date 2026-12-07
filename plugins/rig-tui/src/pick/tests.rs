@@ -721,6 +721,32 @@ fn a_superseded_question_keeps_the_users_ticks() {
 }
 
 #[test]
+fn a_superseded_question_adding_a_checked_choice_answers_it_on_enter() {
+    let (mut app, agent) = view_app();
+    app.init_resource::<Answered>().add_observer(record_answers);
+    let old_ask = Ask::new("Approve?")
+        .multiple()
+        .with(Choice::new("0", "read a.rs"))
+        .with(Choice::new("1", "read b.rs"));
+    let old = app
+        .world_mut()
+        .spawn((old_ask.clone(), ForAgent(agent)))
+        .id();
+    app.update();
+    let new_ask = old_ask.with(Choice::new("2", "write c.rs").checked());
+    let new = app.world_mut().spawn((new_ask, ForAgent(agent))).id();
+    app.world_mut()
+        .entity_mut(old)
+        .insert(rig_ecs::stage::SupersededBy(new));
+    app.update();
+    press(&mut app, "enter");
+    assert_eq!(
+        app.world().resource::<Answered>().0,
+        [("Approve?".to_owned(), Some(Answer::choices(["2"])))]
+    );
+}
+
+#[test]
 fn a_pickers_preview_is_drawn_beside_its_list() {
     use rig_core::completion::Message;
     use rig_harness::pick::PickPreview;

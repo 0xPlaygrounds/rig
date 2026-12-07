@@ -3019,3 +3019,18 @@ fn plugins_defaults_without_pickers_says_what_to_run_instead() {
     let after = std::fs::read_to_string(home.settings()).unwrap_or_default();
     assert_eq!(after, changed);
 }
+
+#[test]
+fn stopped_clears_pending_unanswered_and_keeps_pending_answer() {
+    let mut run = Run::default();
+    run.turn_ended(TurnEnd::Unanswered);
+    run.turn_ended(TurnEnd::Stopped(None));
+    assert_eq!(run.settled(), None);
+    assert_eq!(run.failed, None);
+
+    let mut run = Run::default();
+    run.turn_ended(TurnEnd::Answered("done".to_owned()));
+    run.turn_ended(TurnEnd::Stopped(Some("interrupted".to_owned())));
+    assert_eq!(run.settled().as_deref(), Some("done"));
+    assert_eq!(run.failed, None);
+}

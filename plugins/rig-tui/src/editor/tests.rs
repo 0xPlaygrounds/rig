@@ -163,3 +163,19 @@ fn a_history_entry_with_a_carriage_return_is_walked_like_any_other() {
     editor.down(&history);
     assert_eq!(editor.text(), "draft");
 }
+
+#[test]
+fn drop_question_is_a_no_op_when_not_answering() {
+    let mut editor = Editor::default();
+    editor.set("keep me");
+    editor.drop_question();
+    assert_eq!(editor.text(), "keep me");
+
+    let history = ["earlier".to_owned()];
+    editor.home();
+    editor.up(&history);
+    assert_eq!(editor.text(), "earlier");
+    editor.drop_question();
+    editor.down(&history);
+    assert_eq!(editor.text(), "keep me");
+}

@@ -137,21 +137,16 @@ pub struct TuiPlugins;
 
 impl Plugin for TuiPlugins {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<TuiPlugin>() {
-            app.add_plugins(TuiPlugin);
+        fn add<P: Plugin + Default>(app: &mut App) {
+            if !app.is_plugin_added::<P>() {
+                app.add_plugins(P::default());
+            }
         }
-        if !app.is_plugin_added::<status::StatusLinePlugin>() {
-            app.add_plugins(status::StatusLinePlugin);
-        }
-        if !app.is_plugin_added::<hints::KeyHintsPlugin>() {
-            app.add_plugins(hints::KeyHintsPlugin);
-        }
-        if !app.is_plugin_added::<title::TerminalTitlePlugin>() {
-            app.add_plugins(title::TerminalTitlePlugin);
-        }
-        if !app.is_plugin_added::<sticky::StickyPromptPlugin>() {
-            app.add_plugins(sticky::StickyPromptPlugin);
-        }
+        add::<TuiPlugin>(app);
+        add::<status::StatusLinePlugin>(app);
+        add::<hints::KeyHintsPlugin>(app);
+        add::<title::TerminalTitlePlugin>(app);
+        add::<sticky::StickyPromptPlugin>(app);
     }
 
     // Each part is added once, so it is no harm to add this again.
@@ -403,22 +398,16 @@ pub fn add_view(app: &mut App) {
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BuildFailedLooks;
 
-/// The look of a failed build's note, which the model reads too.
-fn build_failed(entry: &EntryRender) -> Vec<ratatui::text::Line<'static>> {
-    use ratatui::style::Style;
-    let mut lines = vec![ratatui::text::Line::styled(
-        "✗ build failed (noted for the agent)",
-        Style::new().red().bold(),
-    )];
-    lines.extend(text_rows(&entry.text, Style::new().red().dim()));
-    lines
-}
-
 /// Draws the notes of failed builds.
 fn render_build_failed(mut batch: ResMut<RenderBatch>) {
+    use ratatui::style::Style;
     for (entry, output) in batch.entries_mut(BUILD_ORIGIN) {
-        output.lines = build_failed(entry)
-            .into_iter()
+        let header = ratatui::text::Line::styled(
+            "✗ build failed (noted for the agent)",
+            Style::new().red().bold(),
+        );
+        output.lines = std::iter::once(header)
+            .chain(text_rows(&entry.text, Style::new().red().dim()))
             .map(LookLine::from)
             .collect();
     }

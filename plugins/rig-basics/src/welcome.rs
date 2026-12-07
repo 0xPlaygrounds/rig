@@ -89,20 +89,18 @@ fn welcome(
     };
     let value = serde_json::to_value(&says).unwrap_or_default();
     // Read first: a conversation only borrowed mutably is not changed.
-    let current = placed.filter(|id| {
+    let current = placed.and_then(|id| {
         conversation
-            .aside(*id)
-            .is_some_and(|aside| aside.kind == WELCOME)
+            .aside(id)
+            .filter(|aside| aside.kind == WELCOME)
+            .map(|aside| (id, aside.value == value))
     });
-    if current
-        .and_then(|id| conversation.aside(id))
-        .is_some_and(|aside| aside.value == value)
-    {
+    if current.is_some_and(|(_, same)| same) {
         return;
     }
     let aside = Aside::new(WELCOME, Author::plugin(PLUGIN), value).unsaved();
     match current {
-        Some(id) => {
+        Some((id, _)) => {
             conversation.replace_aside(id, aside);
         }
         None => *placed = Some(conversation.add_aside(aside)),

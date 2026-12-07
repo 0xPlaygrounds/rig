@@ -55,14 +55,7 @@ fn a_question_shows_its_body_choices_and_typed_answer() {
     };
     let mut choosing = PickerInput {
         filter: "allow".to_owned(),
-        selected: 0,
-        ticked: Vec::new(),
-        scroll: 0,
-        draft: None,
-        more: false,
-        touched: false,
-        picked: None,
-        open: Vec::new(),
+        ..PickerInput::default()
     };
     // What is typed filters the choices and is an answer of its own.
     assert_eq!(

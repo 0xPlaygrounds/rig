@@ -76,15 +76,19 @@ struct TitleSettings {
     mark_nonce_env: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    Unset,
+    Running,
+    Idle { failed: bool },
+}
+
 /// What the terminal was told last.
 #[derive(Resource)]
 struct Told {
-    /// Whether a turn runs: `C` was written and its `D` not yet.
-    running: Option<bool>,
+    prompt: Prompt,
     /// The title's state, once one was written.
     title: Option<&'static str>,
-    /// Whether the last turn that ended failed.
-    failed: bool,
     /// The options each mark ends with: `;nonce=…` when
     /// [`TitleSettings::mark_nonce_env`] names a set variable.
     options: String,
@@ -97,9 +101,8 @@ impl FromWorld for Told {
             .and_then(|settings| settings.mark_nonce_env.as_deref())
             .and_then(|name| std::env::var(name).ok());
         Self {
-            running: None,
+            prompt: Prompt::Unset,
             title: None,
-            failed: false,
             options: nonce
                 .map(|nonce| format!(";nonce={nonce}"))
                 .unwrap_or_default(),
@@ -115,19 +118,19 @@ impl Told {
 
     /// A turn starts.
     fn start(&mut self) -> String {
-        self.running = Some(true);
+        self.prompt = Prompt::Running;
         self.mark("C") + &self.mark("S;activity=busy")
     }
 
     /// The turn ended. A terminal moves a cursor not at a line's start to
     /// the next line for `A`, which may scroll the screen, so `A` goes at
     /// the start of the cursor's line and the cursor goes back after.
-    fn idle(&mut self) -> String {
-        let end = match self.running {
-            Some(true) => self.mark(if self.failed { "D;1" } else { "D;0" }),
-            Some(false) | None => String::new(),
+    fn idle(&mut self, failed: bool) -> String {
+        let end = match self.prompt {
+            Prompt::Running => self.mark(if failed { "D;1" } else { "D;0" }),
+            Prompt::Unset | Prompt::Idle { .. } => String::new(),
         };
-        self.running = Some(false);
+        self.prompt = Prompt::Idle { failed };
         let prompt = self.mark("A") + &self.mark("B");
         end + "\x1b7\r" + &prompt + "\x1b8" + &self.mark("S;activity=reading")
     }
@@ -144,15 +147,16 @@ fn turn_started(
     let Ok(&TurnOf(agent)) = turns.get(turn.entity) else {
         return;
     };
-    if !subagents.contains(agent) && told.running != Some(true) {
+    if !subagents.contains(agent) && told.prompt != Prompt::Running {
         out.write(TerminalWrite(told.start().into_bytes()));
     }
 }
 
-/// Such a turn ended: `D`, then the prompt.
+/// Such a turn ended: `D`, then the prompt, once no other root turn runs.
 fn turn_ended(
     settled: On<Add<Settled>>,
     turns: Query<(&ForAgent, &TurnOutcome)>,
+    active: Query<(Entity, &TurnOf), Without<Settled>>,
     subagents: Query<(), With<SpawnedBy>>,
     mut told: ResMut<Told>,
     mut out: MessageWriter<TerminalWrite>,
@@ -160,12 +164,12 @@ fn turn_ended(
     let Ok((&ForAgent(agent), outcome)) = turns.get(settled.entity) else {
         return;
     };
-    if !subagents.contains(agent) && told.running == Some(true) {
-        told.failed = match outcome {
-            TurnOutcome::Failed(_) => true,
-            TurnOutcome::Answered(_) | TurnOutcome::Stopped(_) => false,
-        };
-        out.write(TerminalWrite(told.idle().into_bytes()));
+    let more = active
+        .iter()
+        .any(|(entity, turn)| entity != settled.entity && !subagents.contains(turn.0));
+    if !subagents.contains(agent) && told.prompt == Prompt::Running && !more {
+        let failed = matches!(outcome, TurnOutcome::Failed(_));
+        out.write(TerminalWrite(told.idle(failed).into_bytes()));
     }
 }
 
@@ -180,15 +184,16 @@ fn tell_state(
     mut out: MessageWriter<TerminalWrite>,
 ) {
     let running = turns.iter().any(|turn| !subagents.contains(turn.0));
-    if told.running.is_none() || told.running == Some(true) && !running {
-        told.failed = false;
-        out.write(TerminalWrite(told.idle().into_bytes()));
+    if running && told.prompt != Prompt::Running {
+        out.write(TerminalWrite(told.start().into_bytes()));
+    } else if told.prompt == Prompt::Unset || (told.prompt == Prompt::Running && !running) {
+        out.write(TerminalWrite(told.idle(false).into_bytes()));
     }
     let state = if !pickers.is_empty() || !asks.is_empty() {
         "needs you"
     } else if running {
         "working"
-    } else if told.failed {
+    } else if told.prompt == (Prompt::Idle { failed: true }) {
         "error"
     } else {
         "idle"

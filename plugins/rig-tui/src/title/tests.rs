@@ -187,3 +187,30 @@ fn added_before_the_view_it_tells_the_terminal() {
     app.finish();
     assert!(app.world().contains_resource::<super::Told>());
 }
+
+#[test]
+fn concurrent_root_turns_stay_busy_until_the_last_ends_and_report_its_failure() {
+    let (mut app, a) = titled_app();
+    let b =
+        spawn(app.world_mut(), Origin::Root, AgentSpec::default()).unwrap_or(Entity::PLACEHOLDER);
+    app.insert_resource(TuiTestScreen::new(40, 10));
+    let mut seen = 0;
+    app.update();
+    told(&mut app, &mut seen);
+    let ta = app.world_mut().spawn(TurnOf(a)).id();
+    let tb = app.world_mut().spawn(TurnOf(b)).id();
+    app.update();
+    let want = [&BUSY[..], &["2;rig · working"]].concat();
+    assert_eq!(told(&mut app, &mut seen), want);
+    app.world_mut()
+        .entity_mut(ta)
+        .insert(TurnOutcome::Answered(Message::assistant("ok")));
+    app.update();
+    assert!(told(&mut app, &mut seen).is_empty());
+    app.world_mut()
+        .entity_mut(tb)
+        .insert(TurnOutcome::Failed("boom".to_owned()));
+    app.update();
+    let end = [&["133;D;1"], &IDLE[..], &["2;rig · error"]].concat();
+    assert_eq!(told(&mut app, &mut seen), end);
+}

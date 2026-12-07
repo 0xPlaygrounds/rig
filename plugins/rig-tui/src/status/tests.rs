@@ -63,23 +63,31 @@ fn text(pieces: &[Piece], gap: &str) -> String {
     texts.join(gap)
 }
 
+fn piece(keep: u8, text: &'static str, min: usize) -> Piece {
+    Piece {
+        keep,
+        min,
+        line: Line::from(text),
+    }
+}
+
 fn left() -> Vec<Piece> {
     vec![
-        Piece::new(2, Span::from("my session")),
-        Piece::new(ALWAYS, Span::from("deepseek/deepseek-flash")),
-        Piece::new(12, Span::from("reasoning default")),
-        Piece::new(ALWAYS, Span::from("thinking… (Esc stops)")),
-        Piece::new(15, Span::from("2 subagents working")),
+        piece(2, "my session", 0),
+        piece(ALWAYS, "deepseek/deepseek-flash", 0),
+        piece(12, "reasoning default", 0),
+        piece(ALWAYS, "thinking… (Esc stops)", 0),
+        piece(15, "2 subagents working", 0),
     ]
 }
 
 /// Tokens, cache reads, cost and context.
 fn meter() -> Vec<Piece> {
     vec![
-        Piece::new(4, Span::from("↑5.4k ↓1.2k")),
-        Piece::new(1, Span::from("cache 27k")),
-        Piece::new(3, Span::from("$0.012")),
-        Piece::new(5, Span::from("ctx 30k/1M (3%)")),
+        piece(4, "↑5.4k ↓1.2k", 0),
+        piece(1, "cache 27k", 0),
+        piece(3, "$0.012", 0),
+        piece(5, "ctx 30k/1M (3%)", 0),
     ]
 }
 
@@ -100,9 +108,9 @@ fn the_meter_shrinks_before_the_status() {
 fn cache_and_a_long_session_name_go_before_what_the_session_spends() {
     // The resumed dogfood session: a long name must not hide the spending.
     let mut left = vec![
-        Piece::new(2, Span::from("stats refactor")),
-        Piece::new(ALWAYS, Span::from("model")),
-        Piece::new(ALWAYS, Span::from("idle")),
+        piece(2, "stats refactor", 0),
+        piece(ALWAYS, "model", 0),
+        piece(ALWAYS, "idle", 0),
     ];
     let mut right = meter();
     // "model  idle" is 11 wide; the gap 2; tokens, cost and context 34.
@@ -117,13 +125,13 @@ fn cache_and_a_long_session_name_go_before_what_the_session_spends() {
 
 #[test]
 fn a_piece_that_shrinks_is_cut_before_it_goes() {
-    let goal = || Piece::new(20, Span::from("goal: ship the parser")).shrinking_to(8);
-    let mut left = vec![Piece::new(ALWAYS, Span::from("model")), goal()];
+    let goal = || piece(20, "goal: ship the parser", 8);
+    let mut left = vec![piece(ALWAYS, "model", 0), goal()];
     // "model  " is 7 wide; the goal is cut to the 13 columns left.
     fit(&mut left, &mut Vec::new(), 20);
     assert_eq!(text(&left, "  "), "model  goal: ship t…");
     // Never below its least; then it goes.
-    let mut left = vec![Piece::new(ALWAYS, Span::from("model")), goal()];
+    let mut left = vec![piece(ALWAYS, "model", 0), goal()];
     fit(&mut left, &mut Vec::new(), 14);
     assert_eq!(text(&left, "  "), "model");
 }

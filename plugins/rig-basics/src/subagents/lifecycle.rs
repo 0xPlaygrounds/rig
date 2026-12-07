@@ -17,23 +17,41 @@ use rig_harness::prelude::*;
 const NO_ANSWER: &str = "No answer will come for this request; send a `message` to carry it on.";
 
 pub(super) fn add(app: &mut App) {
-    app.add_observer(name_subagent)
-        .add_observer(brief_subagent)
-        .add_observer(|added: On<Add<Peers>>, mut commands: Commands| {
-            brief_peer(added.entity, &mut commands);
-        })
-        .add_observer(|set: On<Insert<ToolAccess>>, mut commands: Commands| {
-            brief_peer(set.entity, &mut commands);
-        })
-        .add_observer(brief_environment)
-        .add_observer(work_on_turn_start)
-        .add_observer(step_on_turn_end)
-        .add_observer(report_when_finished)
-        .add_observer(settle_report::<Started>)
-        .add_observer(settle_report::<Outcome>)
-        .add_observer(end_waits)
-        .add_observer(end_waits_on_turn_end)
-        .add_systems(PostStartup, report_after_restore);
+    app.add_observer(
+        |inserted: On<Insert<AgentTitle>>, titles: Query<&AgentTitle>, mut commands: Commands| {
+            if let Ok(AgentTitle(title)) = titles.get(inserted.entity) {
+                commands
+                    .entity(inserted.entity)
+                    .insert(Name::new(title.clone()));
+            }
+        },
+    )
+    .add_observer(|added: On<Add<Subtask>>, mut commands: Commands| {
+        commands.spawn(role(added.entity, 0, "subagent_role", SUBAGENT_ROLE));
+    })
+    .add_observer(|added: On<Add<Peers>>, mut commands: Commands| {
+        brief_peer(added.entity, &mut commands);
+    })
+    .add_observer(|set: On<Insert<ToolAccess>>, mut commands: Commands| {
+        brief_peer(set.entity, &mut commands);
+    })
+    .add_observer(brief_environment)
+    .add_observer(
+        |started: On<Add<ActiveTurn>>,
+         spawned: Query<(), With<Subtask>>,
+         mut commands: Commands| {
+            if spawned.contains(started.entity) {
+                commands.entity(started.entity).insert(Lifecycle::Working);
+            }
+        },
+    )
+    .add_observer(step_on_turn_end)
+    .add_observer(report_when_finished)
+    .add_observer(settle_report::<Started>)
+    .add_observer(settle_report::<Outcome>)
+    .add_observer(end_waits)
+    .add_observer(end_waits_on_turn_end)
+    .add_systems(PostStartup, report_after_restore);
 }
 
 /// An agent as the subagent tools see it.
@@ -211,27 +229,8 @@ impl Agents<'_, '_> {
     }
 }
 
-/// Names an agent by its title, such as a subagent or a helper when it is
-/// spawned or restored.
-fn name_subagent(
-    inserted: On<Insert<AgentTitle>>,
-    titles: Query<&AgentTitle>,
-    mut commands: Commands,
-) {
-    if let Ok(AgentTitle(title)) = titles.get(inserted.entity) {
-        let name = Name::new(title.clone());
-        commands.entity(inserted.entity).insert(name);
-    }
-}
-
-/// Gives a subagent its role as a prompt section of its own when it is
-/// spawned or restored, so the text follows the build: it is not saved.
-fn brief_subagent(added: On<Add<Subtask>>, mut commands: Commands) {
-    commands.spawn(role(added.entity, 0, "subagent_role", SUBAGENT_ROLE));
-}
-
-/// Tells `agent`, a subagent with [`Peers`], about them, as
-/// [`brief_subagent`] does, while it has `message` and `wait` to reach them:
+/// Tells `agent`, a subagent with [`Peers`], about them, as the subagent role
+/// does, while it has `message` and `wait` to reach them:
 /// again whenever its access is set, as when a restore inserts the saved one
 /// after its other components, or the kernel keeps it within its parent's.
 /// Decided as the commands apply, so two calls in one flush give one role.
@@ -283,17 +282,6 @@ fn brief_environment(
 fn role(agent: Entity, after: i32, tag: &'static str, text: &str) -> impl Bundle {
     let section = PromptSection::new(PromptSection::ORDER_ROLE + after, tag, text);
     (Name::new(tag), section, SectionOf(agent))
-}
-
-/// A subagent whose turn starts is [`Lifecycle::Working`].
-fn work_on_turn_start(
-    started: On<Add<ActiveTurn>>,
-    spawned: Query<(), With<Subtask>>,
-    mut commands: Commands,
-) {
-    if spawned.contains(started.entity) {
-        commands.entity(started.entity).insert(Lifecycle::Working);
-    }
 }
 
 /// On a [`Lifecycle::Finished`] subagent a stop reached, not one a plugin

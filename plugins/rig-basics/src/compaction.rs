@@ -73,11 +73,37 @@ impl Plugin for CompactionPlugin {
                     recover_from_overflow.in_set(ReviewSystems::Act),
                 ),
             )
-            .add_systems(Update, stale_after_edits)
+            .add_systems(
+                Update,
+                |mut changed: MessageReader<ConversationChanged>, mut commands: Commands| {
+                    for ConversationChanged { agent, change } in changed.read() {
+                        if matches!(change.change, Change::Splice { .. } | Change::Reset { .. })
+                            && change.by != Some(summary_author())
+                        {
+                            commands
+                                .entity(*agent)
+                                .try_insert_if_new(ContextStale::default());
+                        }
+                    }
+                },
+            )
             .add_observer(on_delivered)
             .add_observer(take_summary)
             .add_observer(follow_successor::<Summarizing>)
-            .add_observer(provided_by_compaction);
+            .add_observer(
+                |added: On<Add<Summarizing>>,
+                 me: Option<Res<PluginEntity<CompactionPlugin>>>,
+                 mut commands: Commands| {
+                    commands
+                        .entity(added.entity)
+                        .try_insert_if_new(Recovery::default());
+                    if let Some(me) = me {
+                        commands
+                            .entity(added.entity)
+                            .try_insert_if_new(ProvidedBy(me.entity()));
+                    }
+                },
+            );
         #[cfg(feature = "tui")]
         tui::add(app);
     }
@@ -578,19 +604,6 @@ fn on_compact(
     }
 }
 
-/// Marks an agent's context measure stale ([`ContextStale`]) once its conversation is edited
-/// rather than added to, as pi recounts after an edit.
-fn stale_after_edits(mut changed: MessageReader<ConversationChanged>, mut commands: Commands) {
-    for ConversationChanged { agent, change } in changed.read() {
-        let edit = matches!(change.change, Change::Splice { .. } | Change::Reset { .. });
-        if edit && change.by != Some(summary_author()) {
-            commands
-                .entity(*agent)
-                .try_insert_if_new(ContextStale::default());
-        }
-    }
-}
-
 /// After the model refused a turn's request as too long, or the window cut a reply short (it
 /// stopped at a limit having written less than its request asked for, [`Asked`]), compacts and
 /// sends the request again, once ([`Tried`]), as pi does; the reply cut short is dropped, its
@@ -741,23 +754,6 @@ fn supersede(
     commands
         .spawn(successor)
         .add_related::<SupersededBy>(&[call]);
-}
-
-/// Marks each summary call as this plugin's, and as one the kernel retries on a count of its own
-/// ([`Recovery`]): a retry carries its count, and a call sent again any other way starts afresh.
-fn provided_by_compaction(
-    added: On<Add<Summarizing>>,
-    me: Option<Res<PluginEntity<CompactionPlugin>>>,
-    mut commands: Commands,
-) {
-    commands
-        .entity(added.entity)
-        .try_insert_if_new(Recovery::default());
-    if let Some(me) = me {
-        commands
-            .entity(added.entity)
-            .try_insert_if_new(ProvidedBy(me.entity()));
-    }
 }
 
 /// On a summary call whose text was read from its reply, so a reviewer's edit stays.

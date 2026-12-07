@@ -110,9 +110,9 @@ pub struct PickerInput {
     pub(crate) ticked: Vec<usize>,
     /// The body's first row shown, which drawing keeps within the body.
     pub(crate) scroll: usize,
-    /// For a question answered in the input, what was typed there before,
-    /// which comes back once it is answered.
-    pub(crate) draft: Option<String>,
+    /// Whether this question is answered in the input rather than over the
+    /// transcript.
+    pub(crate) in_input: bool,
     /// Whether what the selected choice says beyond its label is shown in
     /// place of the body.
     pub(crate) more: bool,
@@ -130,7 +130,7 @@ impl PickerInput {
     /// Whether it is a question answered in the input rather than over the
     /// transcript.
     pub fn in_input(&self) -> bool {
-        self.draft.is_some()
+        self.in_input
     }
 }
 
@@ -481,8 +481,10 @@ fn carried(choosing: PickerInput, old: &Ask, new: &Ask) -> PickerInput {
         other => other.copied(),
     };
     let selected = row.and_then(|row| new_rows.iter().position(|known| *known == row));
+    let ticked: Vec<usize> = ticked.map(|(index, _)| index).collect();
     PickerInput {
-        ticked: ticked.map(|(index, _)| index).collect(),
+        touched: choosing.touched || !ticked.is_empty(),
+        ticked,
         selected: selected.unwrap_or_default(),
         ..choosing
     }
@@ -509,7 +511,7 @@ pub(crate) fn queue_choices(
 ) {
     // A question taken away while in the input, never closed, takes its
     // answer with it and gives back the draft, as one refused does.
-    if showing.iter().all(|(_, shown)| shown.draft.is_none())
+    if showing.iter().all(|(_, shown)| !shown.in_input())
         && let Ok(mut main) = input.single_mut()
         && main.answering()
     {
@@ -600,16 +602,15 @@ fn refill(state: &mut PickerInput, shown: &Listing<'_>) {
         Row::Typed => None,
     };
     let picked = state.picked.as_ref();
-    let by = |same: &dyn Fn((usize, &Item<'_>), &(usize, String, String)) -> bool| {
-        picked.and_then(|picked| {
+    let find = |pred: fn((usize, &Item<'_>), &(usize, String, String)) -> bool| {
+        picked.and_then(|p| {
             rows.iter()
-                .position(|row| item(row).is_some_and(|item| same(item, picked)))
+                .position(|row| item(row).is_some_and(|it| pred(it, p)))
         })
     };
-    let found =
-        by(&|(index, item), (at, id, label)| index == *at && item.id == id && item.label == label)
-            .or_else(|| by(&|(_, item), (_, id, _)| !id.is_empty() && item.id == id))
-            .or_else(|| by(&|(_, item), (_, _, label)| item.label == label));
+    let found = find(|(i, it), (at, id, l)| i == *at && it.id == id && it.label == l)
+        .or_else(|| find(|(_, it), (_, id, _)| !id.is_empty() && it.id == id))
+        .or_else(|| find(|(_, it), (_, _, l)| it.label == l));
     let selected = found.unwrap_or(state.selected);
     state.selected = selected.min(rows.len().saturating_sub(1));
     state.ticked.retain(|index| *index < shown.items.len());
@@ -625,9 +626,8 @@ pub(crate) fn show_first(
     commands: &mut Commands,
 ) {
     for (entity, shown) in showing {
-        if let Some(draft) = &shown.draft {
-            input.take_answer();
-            input.set(draft.clone());
+        if shown.in_input() {
+            input.drop_question();
         }
         commands
             .entity(entity)
@@ -635,7 +635,10 @@ pub(crate) fn show_first(
     }
     let first = view.queue.iter().find_map(|&entity| {
         let shown = choices.shown(entity)?;
-        let draft = shown.edit.map(|initial| input.answer(initial));
+        let in_input = shown.edit.is_some();
+        if let Some(initial) = shown.edit {
+            input.answer(initial);
+        }
         let items = shown.items.iter().enumerate();
         let ticked: Vec<usize> = items
             .filter(|(_, item)| shown.multiple && item.checked)
@@ -644,7 +647,7 @@ pub(crate) fn show_first(
         let selected = shown.selected.min(shown.items.len().saturating_sub(1));
         // Noted at once, so a picker filled again before its first frame
         // finds the item it opened on, not the row at that index.
-        let item = shown.items.get(selected).filter(|_| draft.is_none());
+        let item = shown.items.get(selected).filter(|_| !in_input);
         let picked = item.map(|item| (selected, item.id.to_owned(), item.label.to_owned()));
         let mut state = PickerInput {
             filter: String::new(),
@@ -652,7 +655,7 @@ pub(crate) fn show_first(
             touched: !ticked.is_empty(),
             ticked,
             scroll: 0,
-            draft,
+            in_input,
             more: false,
             picked,
             // The branches above the item selected at first are open.
@@ -686,7 +689,7 @@ pub(crate) fn mark_highlighted(
     mut commands: Commands,
 ) {
     for (entity, mut state, highlighted, ticked) in &mut showing {
-        let Some(shown) = choices.shown(entity).filter(|_| state.draft.is_none()) else {
+        let Some(shown) = choices.shown(entity).filter(|_| !state.in_input()) else {
             continue;
         };
         if shown.multiple && ticked.is_none_or(|ticked| ticked.0 != state.ticked) {
@@ -743,13 +746,13 @@ pub(crate) fn choice_key(
         KeyCode::Down if shift => choosing.scroll = choosing.scroll.saturating_add(1),
         KeyCode::Esc => return Some(None),
         KeyCode::Char('c') if control => return Some(None),
-        KeyCode::Char(_) if control || key.modifiers.contains(KeyModifiers::ALT) => {}
-        KeyCode::Char(character) => {
-            choosing.filter.push(character);
-            choosing.selected = shown.found_row(choosing, &shown.rows(choosing));
-        }
-        KeyCode::Backspace => {
-            choosing.filter.pop();
+        KeyCode::Char(_) if control || alt => {}
+        KeyCode::Char(_) | KeyCode::Backspace => {
+            if let KeyCode::Char(c) = key.code {
+                choosing.filter.push(c);
+            } else {
+                choosing.filter.pop();
+            }
             choosing.selected = shown.found_row(choosing, &shown.rows(choosing));
         }
         KeyCode::Up => choosing.selected = choosing.selected.saturating_sub(1),
@@ -881,9 +884,9 @@ fn answer(choosing: &PickerInput, shown: &Listing<'_>, rows: &[Row]) -> Option<O
 
 /// Whether `said`, joined and in lower case, holds every word of `lower`.
 fn holds(lower: &str, said: &[Option<&str>]) -> bool {
-    let said = said.iter().flatten().copied().collect::<Vec<_>>();
-    let said = said.join("\n").to_lowercase();
-    lower.split_whitespace().all(|word| said.contains(word))
+    let joined: String = said.iter().flatten().flat_map(|s| [s, "\n"]).collect();
+    let joined = joined.to_lowercase();
+    lower.split_whitespace().all(|word| joined.contains(word))
 }
 
 /// Marks the transcript pane that draws a picker's conversation preview.

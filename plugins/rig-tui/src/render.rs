@@ -15,7 +15,6 @@ use crossterm::cursor::MoveTo;
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::backend::Backend;
-use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -401,8 +400,10 @@ impl<'a> ShownConversation<'a> {
 
 /// The asides of `conversation`, in the order put.
 fn asides(conversation: &conversation::Conversation) -> Vec<ShownAside<'_>> {
-    let asides = conversation.asides();
-    asides.map(|(id, aside)| ShownAside { id, aside }).collect()
+    conversation
+        .asides()
+        .map(|(id, aside)| ShownAside { id, aside })
+        .collect()
 }
 
 /// An effect not settled yet, a tool or model call or any other, as
@@ -696,8 +697,10 @@ pub(crate) fn lay_out_transcript(
             Some(TranscriptSlot::Top) => 0,
             Some(TranscriptSlot::After(index)) => index + 1,
             Some(TranscriptSlot::Inside(index, item)) => {
-                let inside = look.inside.entry(index).or_default();
-                inside.push((item, Inside::Notice(at, notice)));
+                look.inside
+                    .entry(index)
+                    .or_default()
+                    .push((item, Inside::Notice(at, notice)));
                 continue;
             }
         };
@@ -705,8 +708,7 @@ pub(crate) fn lay_out_transcript(
             after.push((at, notice));
         }
     }
-    let drawn = shown.asides.iter();
-    for aside in drawn {
+    for aside in &shown.asides {
         let archived = aside
             .aside
             .after
@@ -717,8 +719,10 @@ pub(crate) fn lay_out_transcript(
             TranscriptSlot::After(index) => entries.of_live(index).map(|at| at + 1),
             TranscriptSlot::Inside(index, item) => {
                 if let Some(index) = entries.of_live(index) {
-                    let inside = look.inside.entry(index).or_default();
-                    inside.push((item, Inside::Aside(aside)));
+                    look.inside
+                        .entry(index)
+                        .or_default()
+                        .push((item, Inside::Aside(aside)));
                 }
                 continue;
             }
@@ -782,7 +786,14 @@ pub(crate) fn lay_out_transcript(
         }
         let stands_for = entries.get(index).map_or(0, |entry| entry.stands_for);
         if stands_for > 0 {
-            extra.extend([LookLine::default(), compacted_line(stands_for).into()]);
+            let text = match stands_for {
+                1 => "── 1 message above was compacted ──".to_owned(),
+                n => format!("── {n} messages above were compacted ──"),
+            };
+            extra.extend([
+                LookLine::default(),
+                Line::styled(text, Style::new().dim()).into(),
+            ]);
         }
         if !extra.is_empty() {
             parts.push(Part::rows(&extra, &marks, wrap_width));
@@ -790,16 +801,6 @@ pub(crate) fn lay_out_transcript(
         parts.push(Part::Message(index));
     }
     parts
-}
-
-/// The dim line between the `count` archived entries an entry stands for
-/// and that entry.
-fn compacted_line(count: usize) -> Line<'static> {
-    let text = match count {
-        1 => "── 1 message above was compacted ──".to_owned(),
-        count => format!("── {count} messages above were compacted ──"),
-    };
-    Line::styled(text, Style::new().dim())
 }
 
 /// `rows`, the first being row `first` of the transcript, with the rows of
@@ -1051,8 +1052,10 @@ pub(crate) fn render(
         return Ok(());
     }
     let repaint: Vec<Rect> = repaints.read().map(|repaint| repaint.0).collect();
-    let picker = showing.iter().find(|(_, choosing, _)| !choosing.in_input());
-    let picker = picker.map(|(entity, ..)| entity);
+    let picker = showing
+        .iter()
+        .find(|(_, c, _)| !c.in_input())
+        .map(|(e, ..)| e);
     // The panels at the sides, then the boxes over the screen, then those
     // within another, those within the picker over it.
     let layer = |panel: &TuiPanel| match panel.placement {
@@ -1061,23 +1064,33 @@ pub(crate) fn render(
         Placement::Within { .. } => 2,
         _ => 0,
     };
-    let keyed = state.editor().and_then(|editor| {
-        let found = panels.get(editor).ok();
-        found.map(|(.., canvas)| canvas.area())
-    });
+    let keyed = state
+        .editor()
+        .and_then(|e| panels.get(e).ok())
+        .map(|(.., c)| c.area());
     let mut panels: Vec<_> = panels.iter().collect();
     let order = |entity| panel::spawn_order(ticks.this_run(), &spawns, entity);
     panels.sort_by_key(|(entity, panel, _)| (layer(panel), order(*entity)));
     let (under, over_picker): (Vec<_>, Vec<_>) = panels
         .into_iter()
         .partition(|(_, panel, _)| layer(panel) < 3);
-    let edit = showing.iter().find(|(_, choosing, _)| choosing.in_input());
-    let edit = edit.and_then(|(entity, ..)| choices.shown(entity));
-    let cursor = carets.iter().find_map(|caret| caret.0);
-    let cursor = cursor.map(|at| MoveTo(at.x, at.y));
+    let edit = showing
+        .iter()
+        .find(|(_, c, _)| c.in_input())
+        .and_then(|(e, ..)| choices.shown(e));
+    let cursor = carets
+        .iter()
+        .find_map(|caret| caret.0)
+        .map(|at| MoveTo(at.x, at.y));
     // Copying it once is drawing's own bookkeeping, not a change to redraw for.
     let selection = view.bypass_change_detection().selection.as_mut();
-    let released = selection.is_some_and(|selection| std::mem::take(&mut selection.up));
+    let released = selection.is_some_and(|selection| {
+        let pending = selection.phase == super::selection::Drag::CopyPending;
+        if pending {
+            selection.phase = super::selection::Drag::Done(None);
+        }
+        pending
+    });
     let mut copied = None;
     let mut areas = TuiFrame::default();
     let draw_frame = |frame: &mut Frame| {
@@ -1104,7 +1117,7 @@ pub(crate) fn render(
             Some((choices.shown(picker)?, choosing, preview))
         });
         let mut over = body.into_iter().collect::<Vec<_>>();
-        match (shown, &view.completion, keyed) {
+        match (shown, view.completion.open(), keyed) {
             (Some((shown, mut choosing, preview)), ..) => {
                 let preview = preview.zip(frame_layout.picker);
                 let choosing = choosing.bypass_change_detection();
@@ -1120,7 +1133,10 @@ pub(crate) fn render(
         }
         overlays.extend(over);
         if theme.plain {
-            strip_colors(frame.buffer_mut());
+            for cell in &mut frame.buffer_mut().content {
+                (cell.fg, cell.bg, cell.underline_color) =
+                    (Color::Reset, Color::Reset, Color::Reset);
+            }
         }
         if let Some(selection) = view.selection.filter(|drag| drag.from != drag.to) {
             let text = selection.mark(frame.buffer_mut());
@@ -1135,11 +1151,18 @@ pub(crate) fn render(
     let drawn = match (tui.as_deref_mut(), test.as_mut()) {
         (Some(tui), _) => {
             tui.begin_frame()?;
-            let drawn = tui.terminal.draw(draw_frame);
-            let drawn = drawn.map(|completed| cells_in(completed.buffer, &repaint));
-            let drawn = drawn.and_then(|cells| {
-                let cells = cells.iter().map(|(x, y, cell)| (*x, *y, cell));
-                tui.terminal.backend_mut().draw(cells)
+            let cells = tui.terminal.draw(draw_frame).map(|completed| {
+                let buf = completed.buffer;
+                repaint
+                    .iter()
+                    .flat_map(|area| area.intersection(buf.area).positions())
+                    .filter_map(|at| Some((at.x, at.y, buf.cell(at)?.clone())))
+                    .collect::<Vec<_>>()
+            });
+            let drawn = cells.and_then(|cells| {
+                tui.terminal
+                    .backend_mut()
+                    .draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)))
             });
             tui.end_frame(cursor.filter(|_| drawn.is_ok()))?;
             drawn
@@ -1156,7 +1179,7 @@ pub(crate) fn render(
     // frame, which this change to the view asks for.
     if let Some(text) = copied.filter(|text| !text.is_empty()) {
         if let Some(selection) = view.selection.as_mut() {
-            selection.copied = Some(text.lines().count());
+            selection.phase = super::selection::Drag::Done(Some(text.lines().count()));
         }
         if let Some(wake) = wake.as_deref() {
             wake.wake();
@@ -1165,15 +1188,6 @@ pub(crate) fn render(
     }
     drawn?;
     Ok(())
-}
-
-/// The cells of `buffer` in `areas`, clipped to it, to write again.
-fn cells_in(buffer: &Buffer, areas: &[Rect]) -> Vec<(u16, u16, Cell)> {
-    let areas = areas.iter().map(|area| area.intersection(buffer.area));
-    let positions = areas.flat_map(|area| area.positions());
-    positions
-        .filter_map(|at| Some((at.x, at.y, buffer.cell(at)?.clone())))
-        .collect()
 }
 
 /// Whether a selection moves through `item`: all but a decoration's rows,
@@ -1396,26 +1410,20 @@ fn draw_choice(
         keys.push("→ shows more");
     }
     let title = theme.raised(shown.title);
+    let hint_width = boxed.map_or(popup.width, |(.., row)| row.width);
+    let hint = keys_hint(
+        &keys,
+        (enter, esc),
+        usize::from(hint_width.saturating_sub(2)),
+    );
     match boxed {
         Some((.., row)) => {
-            let keys = keys_hint(
-                &keys,
-                (enter, esc),
-                usize::from(row.width.saturating_sub(2)),
-            );
-            let keys = Line::from(format!("{keys} ")).dim().right_aligned();
+            let line = Line::from(format!("{hint} ")).dim().right_aligned();
             let surface = Style::new().bg(theme.raised_surface);
-            frame.render_widget(Paragraph::new(keys).style(surface), row);
+            frame.render_widget(Paragraph::new(line).style(surface), row);
             frame.render_widget(title, popup);
         }
-        None => {
-            let keys = keys_hint(
-                &keys,
-                (enter, esc),
-                usize::from(popup.width.saturating_sub(2)),
-            );
-            frame.render_widget(with_keys(title, &keys), popup);
-        }
+        None => frame.render_widget(with_keys(title, &hint), popup),
     }
     let [body_area, _, typed, list] = Layout::vertical([
         Constraint::Length(u16::try_from(body_height).unwrap_or(u16::MAX)),
@@ -1481,16 +1489,6 @@ fn draw_choice(
         &mut state,
     );
     boxed.map_or(popup, |(whole, ..)| whole)
-}
-
-/// Every cell of `buffer` in the terminal's own colors, keeping its bold,
-/// underline and the like, for a [`plain`](Theme::plain) theme.
-fn strip_colors(buffer: &mut Buffer) {
-    for cell in &mut buffer.content {
-        cell.fg = Color::Reset;
-        cell.bg = Color::Reset;
-        cell.underline_color = Color::Reset;
-    }
 }
 
 /// A picker's keys, `keys` then Enter's and Esc's, in at most `width`

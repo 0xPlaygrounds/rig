@@ -50,7 +50,15 @@ impl Plugin for EffectLogPlugin {
                 Persist,
                 (describe_tools, write_effects).chain().in_set(WriteLogs),
             )
-            .add_observer(describe_model);
+            .add_observer(
+                |connected: On<Insert<Connection>>,
+                 agents: Query<&Connection>,
+                 mut log: ResMut<EffectLogFile>| {
+                    if let Ok(connection) = agents.get(connected.entity) {
+                        log.header.describe([connection.handler.0.descriptor()]);
+                    }
+                },
+            );
         #[cfg(feature = "tui")]
         if app.runs_front(rig_tui::FRONT) {
             app.add_systems(Update, read_past.run_if(resource_added::<SessionRestored>))
@@ -157,17 +165,6 @@ fn describe_tools(mut log: ResMut<EffectLogFile>, tools: Query<&ToolDef, Changed
             tool.parameters.clone(),
         )
     }));
-}
-
-/// Describes each model an agent connects to in the log's header.
-fn describe_model(
-    connected: On<Insert<Connection>>,
-    agents: Query<&Connection>,
-    mut log: ResMut<EffectLogFile>,
-) {
-    if let Ok(connection) = agents.get(connected.entity) {
-        log.header.describe([connection.handler.0.descriptor()]);
-    }
 }
 
 /// Writes the effects settled since the last frame, in id order. A failure

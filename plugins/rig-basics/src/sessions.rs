@@ -80,8 +80,15 @@ impl Plugin for SessionsPlugin {
                     update_meta.run_if(
                         on_message::<ConversationChanged>
                             .or_eager(resource_changed::<SessionTitle>)
-                            .or_eager(labels_changed)
-                            .or_eager(models_changed)
+                            .or_eager(
+                                |labels: Query<(), Changed<ResumeLabel>>,
+                                 mut removed: RemovedComponents<ResumeLabel>| {
+                                    removed.read().count() > 0 || !labels.is_empty()
+                                },
+                            )
+                            .or_eager(|models: Query<(), (With<Agent>, Changed<ModelChoice>)>| {
+                                !models.is_empty()
+                            })
                             .or_eager(resource_changed::<ListedValues>)
                             .or_eager(resource_exists_and_changed::<CurrentAgent>),
                     ),
@@ -188,14 +195,6 @@ pub struct NameSession {
 #[derive(Resource, Default, PartialEq)]
 struct Listed(SessionTitle, SessionMeta);
 
-/// What the session in `paths`, kept in `store`, is listed as, and its
-/// listing.
-fn listed(paths: &SessionPaths, store: &SessionStore) -> Option<Listed> {
-    let title = SessionTitle::read(paths, &*store.0)?;
-    let meta = SessionMeta::read(&*store.0).unwrap_or_default();
-    Some(Listed(title, SessionMeta { updated: 0, ..meta }))
-}
-
 /// The values of the session plugins list (rig-harness's
 /// `saved_as(..).listed()`), by key, as last read: copied into the
 /// listing whenever one changes.
@@ -222,7 +221,10 @@ fn read_listed(
     if types.is_empty() {
         return;
     }
-    let main = world.run_system_cached(main_of).ok().flatten();
+    let main = world
+        .run_system_cached(|agents: MainAgentQuery| main_agent(&agents))
+        .ok()
+        .flatten();
     let mut agents = world.query_filtered::<(Entity, &AgentId, Has<SpawnedBy>), With<Agent>>();
     let mut agents: Vec<_> = agents.iter(world).collect();
     agents.sort_by_key(|&(entity, id, spawned)| (Some(entity) != main, spawned, &id.0));
@@ -302,29 +304,12 @@ fn restore_title(
     let (Some(paths), Some(store)) = (paths, store) else {
         return;
     };
-    if let Some(listed) = listed(&paths, &store) {
+    if let Some(read) = SessionTitle::read(&paths, &*store.0) {
+        let meta = SessionMeta::read(&*store.0).unwrap_or_default();
         // Not a change: nothing to write back.
-        *title.bypass_change_detection() = listed.0.clone();
-        *listed_now = listed;
+        *title.bypass_change_detection() = read.clone();
+        *listed_now = Listed(read, SessionMeta { updated: 0, ..meta });
     }
-}
-
-/// The main agent ([`main_agent`]).
-fn main_of(agents: MainAgentQuery) -> Option<Entity> {
-    main_agent(&agents)
-}
-
-/// Whether a [`ResumeLabel`] changed, came or went.
-fn labels_changed(
-    labels: Query<(), Changed<ResumeLabel>>,
-    mut removed: RemovedComponents<ResumeLabel>,
-) -> bool {
-    removed.read().count() > 0 || !labels.is_empty()
-}
-
-/// Whether an agent's model changed.
-fn models_changed(models: Query<(), (With<Agent>, Changed<ModelChoice>)>) -> bool {
-    !models.is_empty()
 }
 
 /// Rewrites the session's listing when a conversation changed, and
@@ -615,24 +600,19 @@ fn on_switch_session(
     };
     let target = match &switch.session {
         None => None,
-        Some(id) => match checked(id, &home.0, &paths.0) {
+        Some(name_or_id) => match home.0.find(name_or_id) {
+            Ok(id) if home.0.session(&id).path() == paths.0.path() => {
+                notices.write(Notice::error(None, "That is this session."));
+                return;
+            }
             Ok(id) => Some(id),
             Err(why) => {
-                notices.write(Notice::error(None, why));
+                notices.write(Notice::error(None, format!("{why}.")));
                 return;
             }
         },
     };
     commands.trigger(Exit(ExitReason::Switch(target)));
-}
-
-/// The saved session other than the running one that `name_or_id` names.
-fn checked(name_or_id: &str, home: &Home, current: &SessionDir) -> Result<SessionId, String> {
-    let id = home.find(name_or_id).map_err(|why| format!("{why}."))?;
-    if home.session(&id).path() == current.path() {
-        return Err("That is this session.".to_owned());
-    }
-    Ok(id)
 }
 
 #[cfg(test)]

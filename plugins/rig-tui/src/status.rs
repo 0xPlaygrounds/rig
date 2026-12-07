@@ -255,7 +255,15 @@ impl Plugin for StatusLinePlugin {
         if !app.is_plugin_added::<crate::TuiViewPlugin>() {
             return;
         }
-        app.add_observer(line_under_input);
+        app.add_observer(
+            |added: On<Add<MainEditor>>,
+             lines: Query<(), With<StatusLine>>,
+             mut commands: Commands| {
+                if !lines.contains(added.entity) {
+                    commands.entity(added.entity).insert(StatusLine::default());
+                }
+            },
+        );
         // An editor spawned before this plugin finished gets it here.
         let world = app.world_mut();
         let inputs: Vec<Entity> = world
@@ -318,11 +326,6 @@ impl StatusParts {
         self.0
             .sort_by_key(|part| (part.side == Side::Right, part.order, part.name));
     }
-
-    /// Whether a part has `name`.
-    fn has(&self, name: &str) -> bool {
-        self.0.iter().any(|part| part.name == name)
-    }
 }
 
 /// Declaring the status line parts a plugin draws.
@@ -354,20 +357,9 @@ fn note_drawn(
         .filter(|app| app.is_changed())
         .map(|app| &app.0);
     for item in items.iter().chain(app).flat_map(StatusItems::iter) {
-        if !parts.has(item.name) {
+        if !parts.0.iter().any(|part| part.name == item.name) {
             parts.note(item, None);
         }
-    }
-}
-
-/// Puts the shown agent's status line on each main editor as it appears.
-fn line_under_input(
-    added: On<Add<MainEditor>>,
-    lines: Query<(), With<StatusLine>>,
-    mut commands: Commands,
-) {
-    if !lines.contains(added.entity) {
-        commands.entity(added.entity).insert(StatusLine::default());
     }
 }
 
@@ -375,7 +367,7 @@ fn line_under_input(
 /// those of its running turn and the app's, by place, fit to its panel's
 /// width; with no agent, `no agent` where its model would be. It draws in
 /// one row of its [`TuiPanel`]. On an [`Editor`] it is
-/// drawn by the editor instead, in its bottom row while nothing is typed,
+/// drawn by the editor instead, in its bottom row,
 /// as the [`StatusLinePlugin`] puts the shown agent's on the main editor.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[require(TuiPanel = TuiPanel::new(Placement::Bottom(Constraint::Length(1))))]
@@ -450,18 +442,6 @@ struct Piece {
 }
 
 impl Piece {
-    fn new(keep: u8, line: impl Into<Line<'static>>) -> Self {
-        let line = line.into();
-        Self { keep, min: 0, line }
-    }
-
-    /// The same piece, cut down to no fewer than `min` columns before it
-    /// goes.
-    fn shrinking_to(mut self, min: usize) -> Self {
-        self.min = min;
-        self
-    }
-
     fn width(&self) -> usize {
         self.line.width()
     }
@@ -502,21 +482,18 @@ const LEFT_GAP: &str = "  ";
 /// The gap between the pieces on the right.
 const RIGHT_GAP: &str = " ";
 
-/// The width of `pieces` joined by `gap`.
-fn joined_width(pieces: &[Piece], gap: &str) -> usize {
-    let gaps = pieces.len().saturating_sub(1) * gap.len();
-    pieces.iter().map(Piece::width).sum::<usize>() + gaps
-}
-
 /// Cuts, then drops, the pieces on the `left` and on the `right`
 /// with the lowest `keep` until both fit `width` with a gap between them:
 /// one that may shrink is cut to its `min` before it goes. What keeps
 /// `u8::MAX` stays, cut where it may; past that the line is cut at the
 /// edge.
 fn fit(left: &mut Vec<Piece>, right: &mut Vec<Piece>, width: usize) {
+    let span = |pieces: &[Piece], gap: &str| {
+        pieces.iter().map(Piece::width).sum::<usize>() + pieces.len().saturating_sub(1) * gap.len()
+    };
     loop {
         let separator = if right.is_empty() { 0 } else { LEFT_GAP.len() };
-        let used = joined_width(left, LEFT_GAP) + separator + joined_width(right, RIGHT_GAP);
+        let used = span(left, LEFT_GAP) + separator + span(right, RIGHT_GAP);
         let Some(over) = used.checked_sub(width).filter(|over| *over > 0) else {
             return;
         };
@@ -591,7 +568,11 @@ fn pieces<'a>(items: impl IntoIterator<Item = &'a StatusItem>) -> (Vec<Piece>, V
             Some(line) => line.clone(),
             None => Line::from(Span::styled(item.text.clone(), style)),
         };
-        Piece::new(item.keep, line).shrinking_to(usize::from(item.min_width))
+        Piece {
+            keep: item.keep,
+            min: usize::from(item.min_width),
+            line,
+        }
     };
     let (left, right): (Vec<_>, Vec<_>) =
         items.into_iter().partition(|item| item.side == Side::Left);

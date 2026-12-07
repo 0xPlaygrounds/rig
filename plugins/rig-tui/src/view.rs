@@ -18,12 +18,11 @@ use rig_core::conversation::CallRef;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::complete::Completion;
+use super::complete::CompletionState;
 use super::editor::{Editor, MainEditor};
 use super::jsonl::{self, Kept};
 use super::keys::KeyPress;
 use super::pane::{PaneState, TranscriptPane, TranscriptSource};
-use super::pick::PickerInput;
 use super::selection::Selection;
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, NoticeLevel};
 use rig_ecs::inbox::Recalled;
@@ -55,16 +54,11 @@ pub struct ShowAgent {
 /// The terminal view's state. Never saved and never read by the core.
 #[derive(Resource, Default)]
 pub(crate) struct TuiView {
-    /// The open completion list.
-    pub(crate) completion: Option<Completion>,
-    /// Where the token starts whose completion was closed with Esc.
-    pub(crate) dismissed: Option<usize>,
+    /// Completion popup or dismissal state for the main editor.
+    pub(crate) completion: CompletionState,
     /// Text was pasted into the main input since the completion last
     /// followed it: the word the paste ends in opens no list.
     pub(crate) pasted: bool,
-    /// The input's text when a paste closed the list: no list opens until
-    /// the text changes.
-    pub(crate) paste_dismissed: Option<String>,
     /// The pickers and questions to show, in the order they came; the
     /// first is shown over the transcript and takes the keys.
     pub(crate) queue: Vec<Entity>,
@@ -702,16 +696,12 @@ pub(crate) fn keep_notices(
 pub(crate) fn keep_draft(
     reason: Option<Res<ExitReason>>,
     data: Option<Res<PluginData>>,
-    (input, showing): (Query<&Editor, With<MainEditor>>, Query<&PickerInput>),
+    input: Query<&Editor, With<MainEditor>>,
 ) {
     let (Some(reason), Some(data)) = (reason, data) else {
         return;
     };
-    let draft = showing
-        .iter()
-        .find_map(|choosing| choosing.draft.as_deref());
-    let typed = input.single().ok().map(Editor::unsent);
-    let text = draft.or(typed).unwrap_or_default();
+    let text = input.single().ok().map(Editor::unsent).unwrap_or_default();
     if *reason != ExitReason::Reload || text.is_empty() {
         return;
     }
@@ -753,7 +743,7 @@ pub(crate) fn on_focus(
     for (_, mut state) in following {
         state.scroll.follow();
     }
-    view.completion = None;
+    let _ = view.completion.take_open();
 }
 
 /// Scrolls the pane a [`ScrollTo`] names to its item, which the next frame
@@ -809,9 +799,10 @@ const BACK: &str = "Your message is back in the input: press Enter to send it ag
 /// What the view says of a refused command: why, and that Enter sends it
 /// to the model, when the agent has one connected to send it to.
 pub(crate) fn refused_notice(why: &str, connected: bool) -> String {
-    match connected {
-        true => format!("{why} Enter sends it to the model as it is."),
-        false => why.to_owned(),
+    if connected {
+        format!("{why} Enter sends it to the model as it is.")
+    } else {
+        why.to_owned()
     }
 }
 
@@ -825,11 +816,14 @@ pub(crate) fn recall_messages(
     agents: Query<(&AgentId, &Conversation, Has<Connection>)>,
     shown: Res<ShownAgent>,
     (mut view, mut notices): (ResMut<TuiView>, ResMut<Notices>),
-    (mut input, showing): (Query<&mut Editor, With<MainEditor>>, Query<&PickerInput>),
+    mut input: Query<&mut Editor, With<MainEditor>>,
 ) {
     waiting.extend(recalled.read().cloned());
     waiting.retain(|recalled| agents.contains(recalled.agent));
-    if showing.iter().any(|choosing| choosing.draft.is_some()) {
+    let Ok(mut input) = input.single_mut() else {
+        return;
+    };
+    if input.answering() {
         return;
     }
     let (now, later) = waiting
@@ -838,31 +832,23 @@ pub(crate) fn recall_messages(
     *waiting = later;
     let mut back = Vec::new();
     for recalled in now {
-        if let Some(why) = &recalled.why {
-            let agent = agents.get(recalled.agent).ok();
-            let connected = agent.is_some_and(|(.., connected)| connected);
-            let text = refused_notice(why, connected);
-            notices.keep(ShownNotice {
-                agent: agent.map(|(id, ..)| id.clone()),
-                at: agent.and_then(|(id, conversation, _)| anchor(id, conversation)),
-                level: NoticeLevel::Error,
-                text,
-            });
-            view.refused = Some(recalled.text.clone());
-        } else {
-            let agent = agents.get(recalled.agent).ok();
-            notices.keep(ShownNotice {
-                agent: agent.map(|(id, ..)| id.clone()),
-                at: agent.and_then(|(id, conversation, _)| anchor(id, conversation)),
-                level: NoticeLevel::Info,
-                text: BACK.to_owned(),
-            });
-        }
+        let agent = agents.get(recalled.agent).ok();
+        let (level, text) = match &recalled.why {
+            Some(why) => {
+                view.refused = Some(recalled.text.clone());
+                let connected = agent.is_some_and(|(.., connected)| connected);
+                (NoticeLevel::Error, refused_notice(why, connected))
+            }
+            None => (NoticeLevel::Info, BACK.to_owned()),
+        };
+        notices.keep(ShownNotice {
+            agent: agent.map(|(id, ..)| id.clone()),
+            at: agent.and_then(|(id, conversation, _)| anchor(id, conversation)),
+            level,
+            text,
+        });
         back.push(recalled.text);
     }
-    let Ok(mut input) = input.single_mut() else {
-        return;
-    };
     if back.is_empty() {
         return;
     }

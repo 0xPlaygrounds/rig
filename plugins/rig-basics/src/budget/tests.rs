@@ -488,3 +488,11 @@ fn calls_stopped_before_anything_streamed_reach_the_budget() {
         .trigger(Deliver::new(agent, "Go on.", DeliveryMode::Steer));
     run_until(&mut app, &wakes, |world| streaming(world, agent, None));
 }
+
+#[test]
+fn tokens_accepts_lowercase_m_suffix() {
+    assert_eq!(tokens("2m"), Some(2_000_000));
+    assert_eq!(tokens("2M"), Some(2_000_000));
+    assert_eq!(tokens("500k"), Some(500_000));
+    assert_eq!(tokens("500K"), Some(500_000));
+}
