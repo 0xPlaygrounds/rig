@@ -108,16 +108,20 @@ fn every_call_of_every_link_answers_with_the_connections_failure() {
     assert!(!channel.holds());
 }
 
+/// A channel that shut before its opening looked fails the opening, even
+/// when the same drive saw it open first.
 #[test]
 fn a_channel_that_shut_before_it_opened_fails_its_opening() {
-    let (stack, ..) = answered();
-    let shared = Shared::new(Peer::new(Box::new(Manual::default()), |_| stack));
-    shared.with(|peer| peer.stack.state.shut = true);
-    let mut opening = Channel::new(shared, None).opening::<rig_core::link::Sole>();
-    let opened = Pin::new(&mut opening).poll(&mut Context::from_waker(Waker::noop()));
-    assert!(
-        matches!(&opened, Poll::Ready(Err(error)) if format!("{error:?}").contains("Closed")),
-        "{:?}",
-        opened.map(|opened| opened.map(drop))
-    );
+    for open in [false, true] {
+        let (stack, ..) = answered();
+        let shared = Shared::new(Peer::new(Box::new(Manual::default()), |_| stack));
+        shared.with(|peer| (peer.stack.state.open, peer.stack.state.shut) = (open, true));
+        let mut opening = Channel::new(shared, None).opening::<rig_core::link::Sole>();
+        let opened = Pin::new(&mut opening).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(&opened, Poll::Ready(Err(error)) if format!("{error:?}").contains("Closed")),
+            "open {open}: {:?}",
+            opened.map(|opened| opened.map(drop))
+        );
+    }
 }
