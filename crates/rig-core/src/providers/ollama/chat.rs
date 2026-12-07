@@ -27,6 +27,7 @@ use crate::message::{
 };
 use crate::operation::Completion;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::wire::document::slot;
 use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
 
 use super::streaming::ChatDecoder;
@@ -329,13 +330,7 @@ fn call_item(call: &ToolCall, replay: Replay<'_>, ids: &WireIds) -> Value {
         Replay::Rebuild => Map::new(),
     };
     item.insert("id".to_owned(), Value::String(ids.spell(&call.id)));
-    let function = item
-        .entry("function")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !function.is_object() {
-        *function = Value::Object(Map::new());
-    }
-    if let Value::Object(function) = function {
+    if let Value::Object(function) = slot(&mut item, "function", Value::Object) {
         function.insert("name".to_owned(), Value::from(call.function.name.as_str()));
         function.insert(
             "arguments".to_owned(),

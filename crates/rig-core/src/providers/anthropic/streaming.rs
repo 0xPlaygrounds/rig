@@ -23,6 +23,7 @@ use crate::message::{DocumentRange, Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire;
+use crate::wire::document::list;
 use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
 /// Recognized Messages event tags; any other tag classifies as unknown.
@@ -195,25 +196,24 @@ fn finish_of(reason: &str, details: Option<&Value>) -> (Option<FinishReason>, Op
 fn citation_of(citation: &Value) -> Option<WireCitation> {
     let number = |key: &str| citation.u64(key).and_then(|n| u32::try_from(n).ok());
     let range = |start: &str, end: &str| Some(number(start)?..number(end)?);
+    let document = |within| SourceLocation::Document {
+        index: number("document_index"),
+        id: citation.str("file_id").map(str::to_owned),
+        within,
+    };
     let location = match citation.str("type")? {
-        "char_location" => SourceLocation::Document {
-            index: number("document_index"),
-            id: citation.str("file_id").map(str::to_owned),
-            within: citation
+        "char_location" => document(
+            citation
                 .u64("start_char_index")
                 .zip(citation.u64("end_char_index"))
                 .map(|(start, end)| DocumentRange::Chars(start..end)),
-        },
-        "page_location" => SourceLocation::Document {
-            index: number("document_index"),
-            id: citation.str("file_id").map(str::to_owned),
-            within: range("start_page_number", "end_page_number").map(DocumentRange::Pages),
-        },
-        "content_block_location" => SourceLocation::Document {
-            index: number("document_index"),
-            id: citation.str("file_id").map(str::to_owned),
-            within: range("start_block_index", "end_block_index").map(DocumentRange::Blocks),
-        },
+        ),
+        "page_location" => {
+            document(range("start_page_number", "end_page_number").map(DocumentRange::Pages))
+        }
+        "content_block_location" => {
+            document(range("start_block_index", "end_block_index").map(DocumentRange::Blocks))
+        }
         "search_result_location" => SourceLocation::SearchResult {
             index: number("search_result_index")?,
             source: citation.str("source")?.to_owned(),
@@ -247,14 +247,47 @@ enum Kind {
     Opaque,
 }
 
-/// Only a repeated envelope establishes replay context. Compare complete
-/// starts because a gateway may reuse both wire indexes and tool ids.
-fn replayed_start(
-    previous: &[Map<String, Value>],
-    block: &Map<String, Value>,
+/// What a reconnecting gateway replays of a reply under way, tracked alike
+/// by the decoder and the reassembler. Only a repeated envelope establishes
+/// replay context; a start equal to one already taken at its index is then
+/// a replay, skipped with its deltas until its stop.
+#[derive(Debug, Default)]
+struct Replays {
+    /// Every accepted start at each wire index. Complete starts are compared
+    /// because a gateway may reuse both wire indexes and tool ids.
+    started: BTreeMap<usize, Vec<Map<String, Value>>>,
     reconnecting: bool,
-) -> bool {
-    reconnecting && previous.contains(block)
+    /// Closed blocks a reconnecting gateway is replaying.
+    replayed: BTreeSet<usize>,
+    message_started: bool,
+}
+
+impl Replays {
+    /// Note a `message_start` that has a message body. Whether it is the
+    /// first, the envelope that owns the reply metadata.
+    fn message_start(&mut self) -> bool {
+        self.reconnecting |= self.message_started;
+        !std::mem::replace(&mut self.message_started, true)
+    }
+
+    /// Whether `block`, started at an `index` with no block open, is a new
+    /// block to take rather than a replay to skip.
+    fn takes(&mut self, index: usize, block: &Map<String, Value>) -> bool {
+        let previous = self.started.get(&index);
+        if self.reconnecting && previous.is_some_and(|previous| previous.contains(block)) {
+            self.replayed.insert(index);
+            return false;
+        }
+        self.accept(index, block);
+        true
+    }
+
+    /// Note `block` as a start taken at `index`, which ends replay context.
+    fn accept(&mut self, index: usize, block: &Map<String, Value>) {
+        self.replayed.remove(&index);
+        self.reconnecting = false;
+        self.started.entry(index).or_default().push(block.clone());
+    }
 }
 
 /// Decodes Messages replies, a whole message or a stream of events.
@@ -264,13 +297,7 @@ fn replayed_start(
 pub struct MessagesDecoder {
     /// Each open block's kind and the input JSON streamed to it.
     open: BTreeMap<usize, (Kind, String)>,
-    /// Every accepted start at each wire index, for identifying reconnect replays.
-    started: BTreeMap<usize, Vec<Map<String, Value>>>,
-    reconnecting: bool,
-    /// Closed blocks replayed by a reconnecting gateway.
-    replayed: BTreeSet<usize>,
-    /// The first valid envelope owns the reply metadata.
-    message_started: bool,
+    replays: Replays,
     /// Whether a block other than a leading `fallback` marker opened.
     opened: bool,
     /// Whether the dialect takes thinking back without a signature.
@@ -291,10 +318,7 @@ impl MessagesDecoder {
     pub fn new(quirks: super::wire::Quirks) -> Self {
         Self {
             open: BTreeMap::new(),
-            started: BTreeMap::new(),
-            reconnecting: false,
-            replayed: BTreeSet::new(),
-            message_started: false,
+            replays: Replays::default(),
             opened: false,
             unsigned_thinking: quirks.unsigned_thinking,
             cache_ttl_pricing: quirks.cache_ttl_pricing,
@@ -312,20 +336,9 @@ impl MessagesDecoder {
         block: Map<String, Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        if self.open.contains_key(&index) {
+        if self.open.contains_key(&index) || !self.replays.takes(index, &block) {
             return Ok(());
         }
-        if self
-            .started
-            .get(&index)
-            .is_some_and(|previous| replayed_start(previous, &block, self.reconnecting))
-        {
-            self.replayed.insert(index);
-            return Ok(());
-        }
-        self.replayed.remove(&index);
-        self.reconnecting = false;
-        self.started.entry(index).or_default().push(block.clone());
         let block = Value::Object(block);
         let kind = block.str("type").unwrap_or_default();
         // A leading `fallback` names the model that took over; one after
@@ -399,7 +412,7 @@ impl MessagesDecoder {
         delta: &Map<String, Value>,
         out: &mut Out<'_, Completion>,
     ) -> Result<(), ProviderError> {
-        if self.replayed.contains(&index) {
+        if self.replays.replayed.contains(&index) {
             return Ok(());
         }
         let kind = delta
@@ -414,7 +427,7 @@ impl MessagesDecoder {
         };
         // A gateway that skips `content_block_start` still streams the
         // block's text, so the first delta opens it.
-        if !self.started.contains_key(&index) {
+        if !self.replays.started.contains_key(&index) {
             let opened = match kind {
                 "text_delta" => Some(json!({"type": "text", "text": ""})),
                 "thinking_delta" => Some(json!({"type": "thinking", "thinking": ""})),
@@ -445,13 +458,8 @@ impl MessagesDecoder {
                 let citation = delta.get("citation").cloned().unwrap_or_default();
                 let cited = citation_of(&citation);
                 out.edit(index, |item| {
-                    if let Some(item) = item.as_object_mut() {
-                        match item.get_mut("citations") {
-                            Some(Value::Array(citations)) => citations.push(citation),
-                            _ => {
-                                item.insert("citations".to_owned(), Value::Array(vec![citation]));
-                            }
-                        }
+                    if let Some(citations) = list(item, "citations") {
+                        citations.push(citation);
                     }
                 })?;
                 if let Some(cited) = cited {
@@ -475,7 +483,7 @@ impl MessagesDecoder {
     /// object `input`, set from what streamed. A hosted item whose input is
     /// not an object never completed.
     fn stop(&mut self, index: usize, out: &mut Out<'_, Completion>) -> Result<(), ProviderError> {
-        if self.replayed.remove(&index) {
+        if self.replays.replayed.remove(&index) {
             return Ok(());
         }
         let Some((kind, json)) = self.open.remove(&index) else {
@@ -677,14 +685,9 @@ impl Decoder<Completion> for MessagesDecoder {
             // A `message_start` without a message body (a Bedrock-compatible
             // gateway sends one) is a no-op.
             "message_start" => {
-                if self.message_started && event.fields.get("message").is_some_and(Value::is_object)
+                if let Some(message) = event.fields.get("message").filter(|m| m.is_object())
+                    && self.replays.message_start()
                 {
-                    self.reconnecting = true;
-                }
-                if !self.message_started
-                    && let Some(message) = event.fields.get("message").filter(|m| m.is_object())
-                {
-                    self.message_started = true;
                     self.metadata(message);
                     self.report(&mut out);
                 }

@@ -64,6 +64,15 @@ pub(crate) fn slot<'a, T: Default>(
     slot
 }
 
+/// The list at `key` of `item`, made empty when it is absent or not a
+/// list. `None` when `item` is not an object.
+pub(crate) fn list<'a>(
+    item: &'a mut serde_json::Value,
+    key: &str,
+) -> Option<&'a mut Vec<serde_json::Value>> {
+    slot(item.as_object_mut()?, key, serde_json::Value::Array).as_array_mut()
+}
+
 /// The reassembler of a wire whose decoders record `raw` themselves, which
 /// only an operation with [`Free`] events can: it records
 /// nothing.

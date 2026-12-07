@@ -26,11 +26,8 @@ pub struct Message {
     /// The input JSON streamed to each block not yet stopped.
     inputs: BTreeMap<usize, String>,
     closed: BTreeSet<usize>,
-    starts: BTreeMap<usize, Vec<Map<String, Value>>>,
     positions: BTreeMap<usize, usize>,
-    reconnecting: bool,
-    replayed: BTreeSet<usize>,
-    message_started: bool,
+    replays: super::Replays,
 }
 
 impl Message {
@@ -87,11 +84,8 @@ impl Message {
         };
         if kind == "citations_delta" {
             let citation = delta.get("citation").cloned().unwrap_or_default();
-            match block.get_mut("citations") {
-                Some(Value::Array(citations)) => citations.push(citation),
-                _ => {
-                    block.insert("citations".to_owned(), Value::Array(vec![citation]));
-                }
+            if let Value::Array(citations) = slot(block, "citations", Value::Array) {
+                citations.push(citation);
             }
             return;
         }
@@ -162,14 +156,9 @@ impl Reassemble<MessagesEvent> for Message {
                 }
             }
             "message_start" => {
-                if self.message_started && event.fields.get("message").is_some_and(Value::is_object)
+                if let Some(Value::Object(start)) = event.fields.get("message")
+                    && self.replays.message_start()
                 {
-                    self.reconnecting = true;
-                }
-                if !self.message_started
-                    && let Some(Value::Object(start)) = event.fields.get("message")
-                {
-                    self.message_started = true;
                     let message = self.message();
                     for (key, value) in start {
                         keep(message, key, value);
@@ -177,36 +166,32 @@ impl Reassemble<MessagesEvent> for Message {
                 }
             }
             "content_block_start" => {
+                // Only a closed index can be replayed. A block still open
+                // keeps its first start, as the decoder's does.
                 if let (Ok(index), Ok(block)) = (event.index(), event.item("content_block")) {
                     if self.closed.contains(&index) {
-                        if self.starts.get(&index).is_some_and(|previous| {
-                            super::replayed_start(previous, block, self.reconnecting)
-                        }) {
-                            self.replayed.insert(index);
+                        if !self.replays.takes(index, block) {
                             return;
                         }
                         self.closed.remove(&index);
-                        self.replayed.remove(&index);
-                        self.reconnecting = false;
-                        self.starts.entry(index).or_default().push(block.clone());
-                        self.place(index, block.clone());
-                    } else if self.block(index).is_none() {
-                        self.reconnecting = false;
-                        self.starts.entry(index).or_default().push(block.clone());
-                        self.place(index, block.clone());
+                    } else if self.block(index).is_some() {
+                        return;
+                    } else {
+                        self.replays.accept(index, block);
                     }
+                    self.place(index, block.clone());
                 }
             }
             "content_block_delta" => {
                 if let (Ok(index), Ok(delta)) = (event.index(), event.item("delta"))
-                    && !self.replayed.contains(&index)
+                    && !self.replays.replayed.contains(&index)
                 {
                     self.delta(index, delta);
                 }
             }
             "content_block_stop" => {
                 if let Ok(index) = event.index()
-                    && !self.replayed.remove(&index)
+                    && !self.replays.replayed.remove(&index)
                 {
                     self.settle(index);
                     self.closed.insert(index);

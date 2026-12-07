@@ -7,11 +7,12 @@ use super::completion::usage_of;
 use crate::error::{EncodeError, ProviderError};
 use crate::json_utils::Lenient;
 use crate::operation::Transcription;
+use crate::providers::internal::{object, trace_json_to};
 use crate::transcription;
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
 const TRANSCRIPTION_PREAMBLE: &str =
-    "Translate the provided audio exactly. Do not add additional information.";
+    "Transcribe the provided audio exactly. Do not add additional information.";
 
 /// Encode audio as inline base64, followed by the request's prompt, with a
 /// transcription system instruction naming the output language when one is
@@ -37,8 +38,14 @@ fn transcription_body(
     let mime_type = mime_guess::from_path(Path::new(&request.filename))
         .first()
         .map_or_else(|| "audio/mpeg".to_string(), |mime| mime.to_string());
-    let mut parts =
-        vec![json!({ "inlineData": { "mimeType": mime_type, "data": null }, "thought": false })];
+    // The audio moves in: `json!` would copy it.
+    let mut parts = vec![object! {
+        "inlineData": object! {
+            "mimeType": mime_type,
+            "data": BASE64_STANDARD.encode(request.data),
+        },
+        "thought": false,
+    }];
     parts.extend(
         request
             .prompt
@@ -48,28 +55,14 @@ fn transcription_body(
     instruction.extend(request.language.map(|language| {
         json!({ "text": format!("Use {language} as the output language."), "thought": false })
     }));
-    let mut body = json!({
-        "contents": [{
-            "parts": parts,
-            "role": "user",
-        }],
+    let body = object! {
+        "contents": vec![object! { "parts": parts, "role": "user" }],
         "generationConfig": generation_config,
-        "safetySettings": null,
-        "toolConfig": null,
-        "systemInstruction": {
-            "parts": instruction,
-            "role": "model",
-        },
-    });
-    // The audio moves in: `json!` would copy it.
-    let data = body.pointer_mut("/contents/0/parts/0/inlineData/data");
-    *data.ok_or_else(|| EncodeError::request("the body has no slot for the audio"))? =
-        Value::String(BASE64_STANDARD.encode(request.data));
-    tracing::trace!(
-        target: "rig::transcription",
-        "Sending completion request to Gemini API {}",
-        serde_json::to_string_pretty(&body)?
-    );
+        "safetySettings": Value::Null,
+        "toolConfig": Value::Null,
+        "systemInstruction": json!({ "parts": instruction, "role": "model" }),
+    };
+    trace_json_to!("rig::transcription", "Gemini transcription request", &body);
     Ok(serde_json::to_vec(&body)?)
 }
 

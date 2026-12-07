@@ -403,3 +403,25 @@ fn a_huge_block_index_sizes_nothing() {
         Some(&json!([{"type": "text", "text": "hi"}]))
     );
 }
+
+/// A block left open when a whole `message` replaced the document starts
+/// again after a repeated envelope: its index never closed, so the start is
+/// the block's own, not a replay to skip with its deltas.
+#[test]
+fn a_block_restarted_after_a_whole_message_is_kept() {
+    let usage = json!({"input_tokens": 1, "output_tokens": 1});
+    let block = json!({"type": "text", "text": ""});
+    let document = rebuilt(&[
+        message_start("claude-x", usage.clone()),
+        start(0, block.clone()),
+        json!({"type": "message", "role": "assistant", "content": []}),
+        message_start("claude-x", usage),
+        start(0, block),
+        delta(0, json!({"type": "text_delta", "text": "hi"})),
+        stop(0),
+    ]);
+    assert_eq!(
+        document.pointer("/content"),
+        Some(&json!([{"type": "text", "text": "hi"}]))
+    );
+}

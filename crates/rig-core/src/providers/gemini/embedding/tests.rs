@@ -1,6 +1,7 @@
 use super::*;
 use crate::providers::gemini::{GeminiConfig, PROVIDER_NAME};
 use crate::wire::WireFrame;
+use serde_json::Value;
 
 #[test]
 fn test_embedding_values_deserializes_without_empty_values_field() {

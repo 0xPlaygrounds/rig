@@ -1,0 +1,14 @@
+{
+  "interactions": [
+    {
+      "index": 0,
+      "changes": [
+        {
+          "path": "/systemInstruction/parts/0/text",
+          "recorded": "Translate the provided audio exactly. Do not add additional information.",
+          "sent": "Transcribe the provided audio exactly. Do not add additional information."
+        }
+      ]
+    }
+  ]
+}

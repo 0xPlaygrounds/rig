@@ -576,6 +576,27 @@ fn extras_refuse_another_api() {
     assert!(result.is_err());
 }
 
+/// A reply of another shape is refused, never read as stating nothing: a
+/// parent of another type, a list where a string belongs, candidates keyed
+/// by index in an object, a null candidate, and a mistyped field in a
+/// candidate after the first.
+#[test]
+fn extras_refuse_a_mistyped_parent_or_field() {
+    let api = Api::from_static(GENERATE_CONTENT);
+    for raw in [
+        json!({"modelVersion": []}),
+        json!({"candidates": {"0": {"finishMessage": "x"}}}),
+        json!({"candidates": [null]}),
+        json!({"candidates": [{}, {"finishMessage": []}]}),
+        json!({"usageMetadata": "x"}),
+        json!({"usageMetadata": {"serviceTier": 7}}),
+    ] {
+        assert!(GeminiExtras::from_reply(&api, &raw).is_err(), "{raw}");
+    }
+    let api = Api::from_static(INTERACTIONS);
+    assert!(GeminiExtras::from_reply(&api, &json!({"usage": "x"})).is_err());
+}
+
 /// Each `GeminiOptions` field setter equals its nested GenerateContent form,
 /// as a value and as the JSON it serializes to.
 #[test]
