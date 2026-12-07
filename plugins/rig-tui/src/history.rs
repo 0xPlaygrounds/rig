@@ -66,17 +66,13 @@ impl PromptHistory {
         let file = Kept(files.clone(), HISTORY_FILE);
         let text = files.read_file(HISTORY_FILE).unwrap_or_default();
         let text = String::from_utf8_lossy(&text);
-        let saved: Vec<String> = (text.lines())
+        let mut entries: Vec<String> = (text.lines())
             .filter_map(|line| serde_json::from_str::<String>(line).ok())
             .collect();
-        let mut seen = HashSet::new();
-        let mut entries: Vec<String> = (saved.iter().rev())
-            .filter(|prompt| seen.insert(*prompt))
-            .cloned()
-            .collect();
-        entries.reverse();
+        let saved_len = entries.len();
+        dedup_last(&mut entries);
         // Only repeats make it rewrite the file; lines it cannot read go then.
-        if saved.len() > 2 * entries.len()
+        if saved_len > 2 * entries.len()
             && let Err(failure) = jsonl::write(&file, &entries)
         {
             warn!("could not trim {file}: {failure}");
@@ -98,6 +94,8 @@ impl PromptHistory {
                 *prompt = rewritten;
             }
         }
+        dedup_last(&mut self.entries);
+        dedup_last(&mut self.unsaved);
     }
 
     /// Puts `prompts`, in order, as the newest, moving any already there,
@@ -114,6 +112,14 @@ impl PromptHistory {
         self.entries.retain(|entry| *entry != prompt);
         self.entries.push(prompt);
     }
+}
+
+/// Keeps only the last occurrence of each distinct prompt, preserving order.
+fn dedup_last(entries: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    entries.reverse();
+    entries.retain(|entry| seen.insert(entry.clone()));
+    entries.reverse();
 }
 
 /// Loads the history kept in the project's [`PluginData`], before any
@@ -178,10 +184,10 @@ pub(crate) fn record(
     mut editors: Query<&mut Editor>,
     mut history: ResMut<PromptHistory>,
 ) {
-    let mut kept = Vec::new();
-    for mut editor in &mut editors {
-        kept.extend(editor.bypass_change_detection().take_dropped());
-    }
+    let kept: Vec<_> = editors
+        .iter_mut()
+        .flat_map(|mut editor| editor.bypass_change_detection().take_dropped())
+        .collect();
     // An editor's sends are among the messages too: each is recorded once,
     // in its place among what the editor dropped.
     let mut by_editors: Vec<&String> = kept
@@ -189,11 +195,12 @@ pub(crate) fn record(
         .filter(|(_, sent)| *sent)
         .map(|(text, _)| text)
         .collect();
-    let others = sent.read().filter(|Sent(text)| {
+    let others = sent.read().filter_map(|Sent(text)| {
         let at = by_editors.iter().position(|sent| *sent == text);
-        at.map(|at| by_editors.swap_remove(at)).is_none()
+        at.map(|at| by_editors.swap_remove(at))
+            .is_none()
+            .then_some(text)
     });
-    let others: Vec<&String> = others.map(|Sent(text)| text).collect();
     for text in kept.iter().map(|(text, _)| text).chain(others) {
         let text = text.trim();
         if text.is_empty() {
@@ -205,18 +212,23 @@ pub(crate) fn record(
 }
 
 /// Adds the prompts recorded since the last save that are still kept to
-/// the file.
+/// the file. Pending prompts stay queued when the write fails, so a later
+/// save retries them against the current filter.
 pub(crate) fn save(mut history: ResMut<PromptHistory>) {
     if history.unsaved.is_empty() {
         return;
     }
-    let unsaved = std::mem::take(&mut history.unsaved);
-    let kept = unsaved.iter().filter(|text| history.entries.contains(text));
-    if let Some(file) = &history.file
-        && let Err(failure) = jsonl::append(&Kept(file.clone(), HISTORY_FILE), kept)
-    {
-        warn!("could not save the prompt history: {failure}");
+    if let Some(file) = history.file.clone() {
+        let kept = history
+            .unsaved
+            .iter()
+            .filter(|text| history.entries.contains(text));
+        if let Err(failure) = jsonl::append(&Kept(file, HISTORY_FILE), kept) {
+            warn!("could not save the prompt history: {failure}");
+            return;
+        }
     }
+    history.unsaved.clear();
 }
 
 #[cfg(test)]

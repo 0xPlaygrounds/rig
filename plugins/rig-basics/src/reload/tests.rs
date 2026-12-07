@@ -159,3 +159,21 @@ fn without_the_update_plugin_reload_runs_and_update_is_no_command() {
     app.update();
     assert_eq!(*app.world().resource::<ReloadStatus>(), ReloadStatus::Idle);
 }
+
+#[test]
+fn a_ready_reload_refusal_does_not_advertise_esc_cancel() {
+    let (mut app, agent) = app_in_a_turn(ReloadPlugin);
+    app.world_mut().insert_resource(ReloadStatus::Ready);
+    notices(app.world_mut());
+
+    app.world_mut().trigger(RunCommand::new(agent, "reload"));
+    app.update();
+    let refused = notices(app.world_mut());
+    assert_eq!(*app.world().resource::<ReloadStatus>(), ReloadStatus::Ready);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let message = refused.first().map_or("", String::as_str);
+    assert!(
+        !message.contains("Esc") && !message.contains("cancel"),
+        "Ready refusal must not promise cancellation: {message}"
+    );
+}

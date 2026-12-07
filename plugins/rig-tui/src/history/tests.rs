@@ -361,3 +361,74 @@ fn every_prompt_typed_is_kept_and_saved() {
     assert_eq!(world.resource::<PromptHistory>().entries, typed);
     assert_eq!(PromptHistory::load(files).entries, typed);
 }
+
+#[test]
+fn rewriting_history_deduplicates_entries_by_last_occurrence() {
+    let files: Arc<dyn Files> = Arc::new(MemoryStore::default());
+    let mut history = PromptHistory {
+        entries: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
+        file: Some(files.clone()),
+        unsaved: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
+    };
+    history.rewrite(|prompt| prompt.contains("sk-").then(|| "use ‹SECRET›".to_owned()));
+    assert_eq!(history.entries, ["middle", "use ‹SECRET›"]);
+
+    let mut world = World::new();
+    world.insert_resource(history);
+    world.run_system_once(save).ok();
+    assert_eq!(
+        PromptHistory::load(files).entries,
+        ["middle", "use ‹SECRET›"]
+    );
+}
+
+#[test]
+fn a_failed_save_retains_pending_entries_for_retry() {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlakyFiles {
+        inner: MemoryStore,
+        fail_append: AtomicBool,
+    }
+
+    impl Files for FlakyFiles {
+        fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            self.inner.write_file(name, bytes)
+        }
+        fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            if self.fail_append.load(Ordering::SeqCst) {
+                return Err(io::Error::other("disk unavailable"));
+            }
+            self.inner.append_file(name, bytes)
+        }
+        fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
+            self.inner.read_file(name)
+        }
+        fn remove_file(&self, name: &str) -> io::Result<()> {
+            self.inner.remove_file(name)
+        }
+        fn files(&self) -> io::Result<Vec<String>> {
+            self.inner.files()
+        }
+    }
+
+    let flaky = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: AtomicBool::new(true),
+    });
+    let files: Arc<dyn Files> = flaky.clone();
+    let mut world = World::new();
+    world.insert_resource(PromptHistory {
+        entries: vec!["keep me".into()],
+        file: Some(files.clone()),
+        unsaved: vec!["keep me".into()],
+    });
+
+    world.run_system_once(save).ok();
+    assert!(files.read_file(HISTORY_FILE).is_err());
+
+    flaky.fail_append.store(false, Ordering::SeqCst);
+    world.run_system_once(save).ok();
+    assert_eq!(PromptHistory::load(files).entries, ["keep me"]);
+}
