@@ -163,7 +163,7 @@ impl<O> AgentRunner<O> {
         + rig_core::wasm_compat::WasmCompatSync
         + 'static,
     ) -> Self {
-        self.config.memory = Some(super::memory::Memory::new(store));
+        self.config.memory = Some(Arc::new(store));
         self
     }
 
@@ -281,14 +281,11 @@ impl<O> AgentRunner<O> {
         mut self,
         params: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
-        let params = serde_json::Value::Object(params);
-        self.config.spec_mut().additional_params =
-            Some(match self.config.spec_mut().additional_params.take() {
-                Some(baseline) if baseline.is_object() => {
-                    crate::json_utils::merge(baseline, params)
-                }
-                _ => params,
-            });
+        let spec = self.config.spec_mut();
+        spec.additional_params = crate::run::patch::overlay_params(
+            spec.additional_params.take(),
+            Some(serde_json::Value::Object(params)),
+        );
         self
     }
 

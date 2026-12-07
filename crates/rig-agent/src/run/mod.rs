@@ -989,10 +989,8 @@ impl AgentRun {
                         .collect()
                 });
                 // A turn past the malformed-call limit never enters history.
-                if let Some(slots) = &slots {
-                    self.count_malformed_tool_calls(slots)?;
-                }
                 if let Some(slots) = slots {
+                    self.count_malformed_tool_calls(&slots)?;
                     self.history.commit(assistant_turn(head, items.clone()));
                     // Output retries are budgeted per finalization attempt, not per run.
                     self.output_retries = 0;
@@ -1468,18 +1466,10 @@ impl AgentRun {
     fn advance_resolution(&mut self) -> Result<ModelTurnOutcome, PromptError> {
         let mut resolving =
             self.take_resolving("internal: advance_resolution outside of tool-call resolution")?;
-        while let Some(item) = resolving.turn.items.get(resolving.next_index) {
-            match item {
-                AssistantContent::ToolCall(tool_call)
-                    if !resolving
-                        .turn
-                        .policy
-                        .allows(tool_call.function.name.as_str()) =>
-                {
-                    break;
-                }
-                _ => resolving.next_index += 1,
-            }
+        while resolving.next_index < resolving.turn.items.len()
+            && pending_invalid_call(&resolving).is_none()
+        {
+            resolving.next_index += 1;
         }
 
         if resolving.next_index < resolving.turn.items.len() {

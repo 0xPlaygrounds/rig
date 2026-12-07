@@ -365,13 +365,7 @@ impl StreamedTurnAssembler {
                     self.pending_invalid = Some(tool_call.clone());
                     return Ok(StreamedTurnEvent::InvalidToolCall(invalid));
                 }
-                self.ended_calls.push(EndedCall {
-                    call: tool_call.clone(),
-                    ignored: false,
-                });
-                Ok(StreamedTurnEvent::EmitToolCall {
-                    call: tool_call.clone(),
-                })
+                Ok(self.end_call(tool_call.clone()))
             }
             StreamEvent::Start { .. } | StreamEvent::End { .. } => {
                 Ok(StreamedTurnEvent::EmitIngested)
@@ -392,11 +386,7 @@ impl StreamedTurnAssembler {
                 if let Ok(tool_name) = ToolName::new(tool_name.clone()) {
                     tool_call.function.name = tool_name;
                 }
-                self.ended_calls.push(EndedCall {
-                    call: tool_call.clone(),
-                    ignored: false,
-                });
-                Some(StreamedTurnEvent::EmitToolCall { call: tool_call })
+                Some(self.end_call(tool_call))
             }
             StreamedResolution::TurnAbandoned => None,
             StreamedResolution::Ignored => {
@@ -417,11 +407,16 @@ impl StreamedTurnAssembler {
     /// call is returned to forward like any ended call.
     pub fn keep_pending_cut_off(&mut self) -> Option<StreamedTurnEvent> {
         let tool_call = self.pending_invalid.take()?;
+        Some(self.end_call(tool_call))
+    }
+
+    /// Records `call` as ended and returns the event that forwards it.
+    fn end_call(&mut self, call: ToolCall) -> StreamedTurnEvent {
         self.ended_calls.push(EndedCall {
-            call: tool_call.clone(),
+            call: call.clone(),
             ignored: false,
         });
-        Some(StreamedTurnEvent::EmitToolCall { call: tool_call })
+        StreamedTurnEvent::EmitToolCall { call }
     }
 
     /// Snapshot of the turn so far, for diagnostics and rollback messages:
