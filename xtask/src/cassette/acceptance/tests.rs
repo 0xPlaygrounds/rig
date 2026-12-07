@@ -117,8 +117,11 @@ fn the_index_round_trips() {
             fact: fact("multipart[file,model]"),
         }],
     };
-    assert_eq!(parse(&render(&index)), Ok(index));
+    let rendered = render(&index);
+    assert_eq!(parse(&rendered), Ok(index));
     assert!(parse("facts = [\n  { provider = \"x\" },\n]\n").is_err());
+    let no_comma = rendered.replacen(", encoder", " encoder", 1);
+    assert!(parse(&no_comma).is_err(), "invalid TOML is refused");
 }
 
 #[test]

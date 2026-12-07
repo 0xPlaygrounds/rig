@@ -263,10 +263,9 @@ pub(super) fn run(root: &Path, metadata: &Value, plan: &[Check], keep_going: boo
             start.elapsed().as_secs_f64()
         );
         let check_start = Instant::now();
-        let mut outcome = Ok(());
-        for step in &check.steps {
+        let outcome = check.steps.iter().try_for_each(|step| {
             println!("STEP {} {}", step.program, step.args.join(" "));
-            outcome = if step.program.starts_with('@') {
+            if step.program.starts_with('@') {
                 internal(root, target, step)
             } else if command(root, step, target).status()?.success() {
                 Ok(())
@@ -275,11 +274,8 @@ pub(super) fn run(root: &Path, metadata: &Value, plan: &[Check], keep_going: boo
                     "required check {} failed: {} {:?}",
                     check.id, step.program, step.args
                 )))
-            };
-            if outcome.is_err() {
-                break;
             }
-        }
+        });
         match outcome {
             Ok(()) => println!(
                 "PASS {}: {:.1}s",

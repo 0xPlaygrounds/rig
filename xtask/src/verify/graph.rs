@@ -46,29 +46,13 @@ pub(super) struct Package {
 }
 
 impl Package {
-    /// Every feature the package declares, `default` excluded.
+    /// Every feature the package declares, `default` excluded. Cargo
+    /// metadata lists an optional dependency's implicit feature too.
     pub(super) fn feature_names(&self) -> impl Iterator<Item = &str> {
         self.features
             .keys()
             .map(String::as_str)
             .filter(|f| *f != "default")
-            .chain(
-                // Optional dependencies not named by any `dep:` entry are
-                // implicit features of the same name.
-                self.deps
-                    .iter()
-                    .filter(|d| d.optional && d.kind == Kind::Normal)
-                    .filter(|d| !self.mentions_dep(&d.local))
-                    .map(|d| d.local.as_str()),
-            )
-    }
-
-    fn mentions_dep(&self, local: &str) -> bool {
-        let explicit = format!("dep:{local}");
-        self.features
-            .values()
-            .flatten()
-            .any(|item| *item == explicit)
     }
 }
 
@@ -227,11 +211,8 @@ impl Graph {
         match features {
             Features::All => {
                 if let Some(package) = self.packages.get(root) {
-                    for f in package.features.keys().map(String::as_str) {
-                        state.queue.push_back(Event::Feature(root, f.to_owned()));
-                    }
-                    for f in package.feature_names() {
-                        state.queue.push_back(Event::Feature(root, f.to_owned()));
+                    for f in package.features.keys() {
+                        state.queue.push_back(Event::Feature(root, f.clone()));
                     }
                 }
             }

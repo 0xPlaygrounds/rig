@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::owner::{Owner, owners};
 
@@ -322,7 +321,7 @@ struct Session<'a> {
 impl Session<'_> {
     /// One attempt of one owning test; `Err` when it did not record.
     fn record_one(&self, provider: &str, test: &str, fixtures: &[String]) -> Result<(), String> {
-        let ledger = std::fs::read_to_string(self.ledger_path).unwrap_or_default();
+        let ledger = read_ledger(self.ledger_path)?;
         let Some(attempt) = next_attempt(&ledger, test, self.options.cap) else {
             return Err(format!(
                 "its attempts reach the cap of {}",
@@ -362,12 +361,18 @@ impl Session<'_> {
         if let Some(error) = &spawn_error {
             note.push_str(&format!("; could not run: {error}"));
         }
-        if passed && ran_nothing(&std::fs::read_to_string(&log).unwrap_or_default()) {
+        // An unreadable log is no proof that a test ran.
+        let ran = |log: &Path| std::fs::read_to_string(log).is_ok_and(|log| !ran_nothing(&log));
+        if passed && !ran(&log) {
             passed = false;
-            note.push_str("; no test ran");
+            note.push_str("; its log shows no test ran");
         }
         // Price and report every fixture the run touched, named or not.
-        let changed = changed_since(&provider_dir, &before).unwrap_or_default();
+        let changed = changed_since(&provider_dir, &before).unwrap_or_else(|error| {
+            passed = false;
+            note.push_str(&format!("; the fixtures could not be inspected: {error}"));
+            Vec::new()
+        });
         let (touched, holds_link) = touched(self.fixture_root, provider, &changed, fixtures);
         if let Err(error) = &holds_link {
             passed = false;
@@ -377,7 +382,7 @@ impl Session<'_> {
         if passed && holds_link == Ok(true) {
             let replay = log.with_extension("replay.log");
             passed = run_test(self.root, self.attempts, test, &replay, false).unwrap_or(false)
-                && !ran_nothing(&std::fs::read_to_string(&replay).unwrap_or_default());
+                && ran(&replay);
             if !passed {
                 note.push_str(&format!("; its replay failed, log {}", replay.display()));
             }
@@ -430,23 +435,18 @@ impl Session<'_> {
     }
 }
 
+/// The attempt ledger at `path`, empty when none exists yet.
+fn read_ledger(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        ledger => ledger.map_err(|error| format!("{}: {error}", path.display())),
+    }
+}
+
 /// Build the cassette integration test binary without running it, so a
 /// compile error spends no attempt.
 fn build_tests(root: &Path) -> Result<(), String> {
-    let status = Command::new("cargo")
-        .args([
-            "nextest",
-            "run",
-            "--no-run",
-            "--locked",
-            "-p",
-            "rig-cassette",
-            "--features",
-            "http,agent,bedrock",
-            "--test",
-            "integration",
-        ])
-        .current_dir(root)
+    let status = super::nextest(root, &["--no-run", "--test", "integration"])
         .status()
         .map_err(|error| format!("cargo nextest: {error}"))?;
     if status.success() {
@@ -469,30 +469,24 @@ fn run_test(
     }
     let output = std::fs::File::create(log).map_err(|error| error.to_string())?;
     let errors = output.try_clone().map_err(|error| error.to_string())?;
-    let mut command = Command::new("cargo");
-    command.args([
-        "nextest",
-        "run",
-        "--locked",
-        "-p",
-        "rig-cassette",
-        "--features",
-        "http,agent,bedrock",
-        "--test",
-        "integration",
-        "--run-ignored",
-        "all",
-        "--retries",
-        "0",
-        "-E",
-        &format!("test(={test})"),
-    ]);
+    let mut command = super::nextest(
+        root,
+        &[
+            "--test",
+            "integration",
+            "--run-ignored",
+            "all",
+            "--retries",
+            "0",
+            "-E",
+            &format!("test(={test})"),
+        ],
+    );
     let keys = std::env::vars_os().map(|(name, _)| name);
     for key in keys.filter(|name| !record && name.to_string_lossy().ends_with("_API_KEY")) {
         command.env_remove(key);
     }
     let status = command
-        .current_dir(root)
         .env(
             "RIG_PROVIDER_TEST_MODE",
             if record { "record" } else { "replay" },

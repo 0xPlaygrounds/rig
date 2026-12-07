@@ -293,13 +293,12 @@ fn facade_guard_covers_every_feature(
         .ok_or_else(|| "the workspace has no `rig` package".to_string())?;
     // `default` is what the guard's other rows already build.
     let exempt = ["default"];
-    let mut missing: Vec<&str> = facade
+    let missing: Vec<&str> = facade
         .features
-        .keys()
+        .iter()
         .map(String::as_str)
         .filter(|feature| !exempt.contains(feature) && !guard.contains(*feature))
         .collect();
-    missing.sort_unstable();
     if missing.is_empty() {
         return Ok(Vec::new());
     }
@@ -336,7 +335,7 @@ fn docs_rs_documents_every_feature(
         .map(str::to_owned)
         .collect();
     let all_features = field(docs_rs, "all-features").as_bool().unwrap_or(false);
-    let features: BTreeSet<&str> = facade.features.keys().map(String::as_str).collect();
+    let features: BTreeSet<&str> = facade.features.iter().map(String::as_str).collect();
     let excluded: BTreeSet<&str> = DOCS_RS_EXCLUDED.iter().map(|(name, _)| *name).collect();
     Ok(docs_rs_gaps(
         &features,
@@ -484,7 +483,7 @@ fn package_listing(workspace: &Path, name: &str) -> Result<Vec<String>, String> 
 struct Package {
     root: std::path::PathBuf,
     dependencies: Vec<Dependency>,
-    features: BTreeMap<String, Vec<String>>,
+    features: BTreeSet<String>,
 }
 
 struct Dependency {
@@ -567,23 +566,7 @@ fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
             .collect();
         let features = field(package, "features")
             .as_object()
-            .map(|features| {
-                features
-                    .iter()
-                    .map(|(feature, enables)| {
-                        let enables = enables
-                            .as_array()
-                            .map(|entries| {
-                                entries
-                                    .iter()
-                                    .filter_map(|entry| entry.as_str().map(str::to_owned))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        (feature.clone(), enables)
-                    })
-                    .collect()
-            })
+            .map(|features| features.keys().cloned().collect())
             .unwrap_or_default();
         packages.insert(
             name,

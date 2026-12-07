@@ -890,11 +890,6 @@ fn runtime_turns_come_from_folds(sources: &[Source]) -> Result<(), String> {
     Ok(())
 }
 
-/// Provider files that still read provider items directly. Each family
-/// moves its encoder onto `AssistantContent::replay` and deletes its entry;
-/// the list only shrinks.
-const PENDING_REPLAY_ADOPTION: &[&str] = &[];
-
 /// The encoder roots whose provider-item reads go through `replay`.
 const ENCODER_ROOTS: &[&str] = &[
     "/rig-core/src/providers/",
@@ -925,26 +920,9 @@ fn encoders_read_provider_items_only_through_replay(sources: &[Source]) -> Resul
             offenders.push(path.as_str());
         }
     }
-    let unlisted: Vec<&&str> = offenders
-        .iter()
-        .filter(|path| {
-            !PENDING_REPLAY_ADOPTION
-                .iter()
-                .any(|entry| path.ends_with(entry))
-        })
-        .collect();
-    if !unlisted.is_empty() {
+    if !offenders.is_empty() {
         return Err(format!(
-            "encoders read provider items directly instead of through `replay`: {unlisted:?}"
-        ));
-    }
-    let stale: Vec<&&str> = PENDING_REPLAY_ADOPTION
-        .iter()
-        .filter(|entry| !offenders.iter().any(|path| path.ends_with(*entry)))
-        .collect();
-    if !stale.is_empty() {
-        return Err(format!(
-            "these files no longer read provider items; delete their entries: {stale:?}"
+            "encoders read provider items directly instead of through `replay`: {offenders:?}"
         ));
     }
     Ok(())

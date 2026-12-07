@@ -184,6 +184,21 @@ fn a_run_that_ran_no_test_is_not_a_recording() {
 }
 
 #[test]
+fn only_a_missing_ledger_reads_as_empty() {
+    let dir = std::env::temp_dir().join(format!("xtask-ledger-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger = dir.join("recordings.tsv");
+    assert_eq!(read_ledger(&ledger), Ok(String::new()));
+    std::fs::write(&ledger, [0xff, 0xfe]).unwrap();
+    assert!(
+        read_ledger(&ledger).is_err(),
+        "an unreadable ledger restarts no count"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_restore_puts_originals_back_even_when_keeping_a_copy_fails() {
     let dir = std::env::temp_dir().join(format!("xtask-restore-kept-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

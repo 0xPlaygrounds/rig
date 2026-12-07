@@ -217,6 +217,14 @@ fn a_review_sync_cannot_read_is_an_error() {
             .is_err_and(|error| error.contains("which copies anthropic/claude-x-2")),
         "a copy of a copy is refused"
     );
+    let unnamed = json!({"anthropic": {"models": {
+        "claude-x-9": {"from": 42, "source": "https://example.com/m"}
+    }}});
+    assert!(
+        generate(&models_dev(), &unnamed)
+            .is_err_and(|error| error.contains("claude-x-9: `from` is not")),
+        "a `from` that names no row does not exempt a retired model"
+    );
 }
 
 #[test]

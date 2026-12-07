@@ -418,6 +418,31 @@ fn failed_required_command_stops_later_checks() {
 }
 
 #[test]
+fn a_step_that_cannot_spawn_fails_only_its_check_when_keeping_going() {
+    let repo = Repo::new();
+    let metadata = serde_json::json!({"target_directory": repo.0.join("target")});
+    std::fs::create_dir_all(repo.0.join("target")).unwrap();
+    let tool = repo.0.join("tool");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    let mut permissions = std::fs::metadata(&tool).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&tool, permissions).unwrap();
+    let vanished = Check {
+        id: "vanished".into(),
+        reason: "test".into(),
+        steps: vec![Step::new(tool.to_str().unwrap(), &[])],
+    };
+    let plan = [
+        fake_check("first", "rm tool"),
+        vanished,
+        fake_check("later", "touch target/later"),
+    ];
+    let error = execute::run(&repo.0, &metadata, &plan, true).unwrap_err();
+    assert_eq!(error.to_string(), "failed checks: vanished");
+    assert!(repo.0.join("target/later").exists());
+}
+
+#[test]
 fn missing_prerequisite_stops_before_any_check() {
     let repo = Repo::new();
     let metadata = serde_json::json!({"target_directory": repo.0.join("target")});

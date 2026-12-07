@@ -592,16 +592,15 @@ fn read_rows(document: &Value) -> Result<Rows, String> {
 fn validate_review(review: &Rows) -> Result<(), String> {
     for (vendor, models) in review {
         for (id, row) in models {
-            let from = row.get("from").and_then(Value::as_str);
-            let copied = from
-                .and_then(|from| from.split_once('/'))
-                .and_then(|(from_vendor, from_id)| review.get(from_vendor)?.get(from_id));
-            if let (Some(from), Some(copied)) = (from, copied)
-                && let Some(origin) = copied.get("from").and_then(Value::as_str)
+            let from = copies(row).map_err(|error| format!("{REVIEW}: {vendor}/{id}: {error}"))?;
+            if let Some((from_vendor, from_id)) = from
+                && let Some(origin) = review
+                    .get(from_vendor)
+                    .and_then(|models| models.get(from_id)?.get("from")?.as_str())
             {
                 return Err(format!(
-                    "{REVIEW}: {vendor}/{id}: `from` names {from}, which copies {origin}; name \
-                     that one"
+                    "{REVIEW}: {vendor}/{id}: `from` names {from_vendor}/{from_id}, which copies \
+                     {origin}; name that one"
                 ));
             }
             for key in row.keys() {
@@ -662,37 +661,39 @@ fn apply(rows: &mut Rows, review: &Rows) -> Result<(), String> {
         })
     };
     for (vendor, id, reviewed) in reviewed_rows(false).chain(reviewed_rows(true)) {
-        {
-            let base = match reviewed.get("from").and_then(Value::as_str) {
-                Some(from) => {
-                    let (from_vendor, from_id) = from
-                        .split_once('/')
-                        .ok_or_else(|| format!("{vendor}/{id}: `from` is not vendor/id"))?;
-                    rows.get(from_vendor)
-                        .and_then(|models| models.get(from_id))
-                        .cloned()
-                        .ok_or_else(|| format!("{vendor}/{id}: no row {from} to start from"))?
-                }
-                None => rows
-                    .get(vendor)
-                    .and_then(|models| models.get(id))
-                    .cloned()
-                    .unwrap_or_default(),
-            };
-            let mut row = Value::Object(base);
-            let mut over = reviewed.clone();
-            for key in REVIEW_KEYS {
-                over.retain(|candidate, _| candidate != key);
-            }
-            merge(&mut row, Value::Object(over));
-            if let Value::Object(row) = row {
-                rows.entry(vendor.clone())
-                    .or_default()
-                    .insert(id.clone(), row);
-            }
-        }
+        let mut row = match copies(reviewed).map_err(|error| format!("{vendor}/{id}: {error}"))? {
+            Some((from_vendor, from_id)) => rows
+                .get(from_vendor)
+                .and_then(|models| models.get(from_id))
+                .cloned()
+                .ok_or_else(|| {
+                    format!("{vendor}/{id}: no row {from_vendor}/{from_id} to start from")
+                })?,
+            None => rows
+                .get(vendor)
+                .and_then(|models| models.get(id))
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let mut over = reviewed.clone();
+        over.retain(|key, _| !REVIEW_KEYS.contains(&key.as_str()));
+        merge(&mut row, over);
+        rows.entry(vendor.clone())
+            .or_default()
+            .insert(id.clone(), row);
     }
     Ok(())
+}
+
+/// The row a reviewed row copies with `from`, as `(vendor, id)`.
+fn copies(row: &Map<String, Value>) -> Result<Option<(&str, &str)>, String> {
+    row.get("from")
+        .map(|from| {
+            from.as_str()
+                .and_then(|from| from.split_once('/'))
+                .ok_or_else(|| format!("`from` is not \"vendor/id\": {from}"))
+        })
+        .transpose()
 }
 
 /// Give each row of a [`SERVERS`] vendor whose `canonical_model_id` is
@@ -943,19 +944,14 @@ fn unread_below(value: &Value, at: &str, unread: &mut Vec<String>) {
 
 /// Deep-merge `over` into `base`: objects key by key, anything else
 /// replaces.
-fn merge(base: &mut Value, over: Value) {
-    match (base, over) {
-        (Value::Object(base), Value::Object(over)) => {
-            for (key, value) in over {
-                match base.get_mut(&key) {
-                    Some(slot) => merge(slot, value),
-                    None => {
-                        base.insert(key, value);
-                    }
-                }
+fn merge(base: &mut Map<String, Value>, over: Map<String, Value>) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(Value::Object(slot)), Value::Object(value)) => merge(slot, value),
+            (_, value) => {
+                base.insert(key, value);
             }
         }
-        (base, over) => *base = over,
     }
 }
 
