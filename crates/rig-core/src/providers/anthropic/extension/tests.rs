@@ -13,7 +13,9 @@ use crate::providers::anthropic::completion::{
     CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6,
     CLAUDE_SONNET_5_5,
 };
-use crate::providers::anthropic::wire::{AnthropicConfig, Dialect, MINIMAX, Messages, ZAI};
+use crate::providers::anthropic::wire::{
+    AnthropicConfig, Dialect, MINIMAX, Messages, ZAI, compatible,
+};
 use crate::wire::{Body, Mode, Operation, Wire, WireFrame};
 
 fn wire(model: &str) -> Messages {
@@ -496,16 +498,54 @@ fn refusals_are_the_same_after_a_serde_round_trip() {
 }
 
 /// The rules are Anthropic's dialect's: another Messages-format provider
-/// sends the same fields of its own entry.
+/// sends the same fields of its own entry, for a model id Anthropic's own
+/// API refuses both on.
 #[test]
 fn another_messages_dialect_has_no_anthropic_refusal() {
-    let options = serde_json::from_value(json!({
-        "minimax": {"anthropic.messages": {"top_k": 40, "speed": "fast"}},
-    }))
-    .expect("an object of sections");
-    let request = CompletionRequest::new("hi").provider_options(options);
-    let gateway = AnthropicConfig::with_key(&MINIMAX, "sk-test").completion("MiniMax-M2.7");
-    let body = sent_on(&gateway, request).expect("nothing is refused");
-    assert_eq!(body["top_k"], 40);
-    assert_eq!(body["speed"], "fast");
+    use crate::completion::CheckError;
+    const CUSTOM: Dialect = compatible("custom", "https://custom.invalid", "CUSTOM_API_KEY", None);
+    let fields = json!({"top_k": 40, "speed": "fast"});
+    let request = |provider: &str| {
+        let options = serde_json::from_value(json!({provider: {"*": fields}}))
+            .expect("an object of sections");
+        CompletionRequest::new("hi").provider_options(options)
+    };
+
+    let anthropic = crate::driver::Model::new(
+        wire(CLAUDE_SONNET_5_5),
+        crate::test_utils::RecordingHttpClient::new("{}"),
+    );
+    let Err(CheckError::Unsupported(listed)) = anthropic.check(&request("anthropic")) else {
+        panic!("Anthropic refuses both fields");
+    };
+    let listed: Vec<_> = listed.iter().map(|refusal| &*refusal.option).collect();
+    assert_eq!(listed, ["anthropic.*.top_k", "anthropic.*.speed"]);
+
+    for dialect in [&MINIMAX, &CUSTOM] {
+        let gateway = AnthropicConfig::with_key(dialect, "sk-test").completion(CLAUDE_SONNET_5_5);
+        let body = sent_on(&gateway, request(dialect.name)).expect("nothing is refused");
+        assert_eq!(body["top_k"], 40, "{}", dialect.name);
+        assert_eq!(body["speed"], "fast", "{}", dialect.name);
+    }
+}
+
+/// A dated snapshot is ruled as the model it is a snapshot of, before and
+/// after serde.
+#[test]
+fn fast_mode_is_ruled_by_the_model_a_snapshot_names() {
+    let fast = with(
+        CompletionRequest::new("hi"),
+        &AnthropicOptions::default().speed(Speed::Fast),
+    );
+    let value = serde_json::to_value(&fast).expect("the request serializes");
+    let back: CompletionRequest = serde_json::from_value(value).expect("it reads back");
+    for request in [fast, back] {
+        let body = sent_on(&wire("claude-opus-5-5-20260101"), request.clone())
+            .expect("Opus 5.5 offers fast mode");
+        assert_eq!(body["speed"], "fast");
+        assert_eq!(
+            refused(sent_on(&wire("claude-sonnet-5-5-20260101"), request)),
+            "anthropic.*.speed"
+        );
+    }
 }

@@ -358,11 +358,22 @@ fn a_caller_names_only_the_marker() {
     // Two calls for one provider compose, and a section setter keeps the
     // fields set before it.
     let composed = CompletionRequest::new("hi")
-        .provider_option::<OpenAiExt>(|o| o.shared(|s| s.store(true)).shared(|s| s.store(false)))
+        .provider_option::<OpenAiExt>(|o| {
+            o.shared(|s| s.prompt_cache_key("k"))
+                .shared(|s| s.store(false))
+        })
         .provider_option::<OpenAiExt>(|o| {
             o.responses(|r| r.reasoning_summary(ReasoningSummary::Detailed))
         });
-    assert_eq!(options(composed), both);
+    assert_eq!(
+        options(composed),
+        json!({
+            "openai": {
+                "*": {"prompt_cache_key": "k", "store": false},
+                "openai.responses": detailed,
+            },
+        })
+    );
 
     let gateway = CompletionRequest::new("hi")
         .provider_option::<GatewayExt>(|o| o.chat(|c| c.logprobs(true)));

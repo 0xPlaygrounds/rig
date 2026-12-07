@@ -324,7 +324,9 @@ impl<O> AgentRunner<O> {
     /// Unlike [`AgentBuilder::provider_options`](crate::agent::AgentBuilder::provider_options),
     /// it merges rather than replaces, so calls apply in order without
     /// loss: a section set by an earlier [`Self::provider_option`] is kept
-    /// unless `options` holds the same section.
+    /// unless `options` holds the same section. An entry whose options did
+    /// not serialize stays failed under the overlay, the earlier one when
+    /// both sides hold one.
     pub fn provider_options(mut self, options: rig_core::completion::ProviderOptions) -> Self {
         self.config.spec_mut().provider_options =
             self.config.spec.provider_options.clone().overlay(&options);

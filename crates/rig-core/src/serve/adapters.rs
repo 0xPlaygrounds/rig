@@ -149,7 +149,8 @@ impl Serve for ModelAdapter<Completion> {
     /// built at all, which sending reports, or for another family. The
     /// check reads no messages but the system prompt, so the answer for
     /// the last request is kept for the next that differs only in its
-    /// messages.
+    /// messages. Provider options whose keys come in another order are
+    /// checked again, since a wire may list its refusals in that order.
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
         let EffectKind::Completion { request, .. } = kind else {
             return Vec::new();
@@ -158,6 +159,9 @@ impl Serve for ModelAdapter<Completion> {
         if let Ok(last) = self.checked.lock()
             && let Some((last, refused)) = last.as_ref()
             && *last == checked
+            && last
+                .provider_options
+                .eq_with_order(&checked.provider_options)
         {
             return refused.clone();
         }

@@ -323,6 +323,19 @@ impl ProviderOptions {
         self
     }
 
+    /// Whether `other` is equal and lists every object's keys in the same
+    /// order. Equality alone ignores key order, which a wire's refusals can
+    /// follow when `serde_json` keeps insertion order.
+    pub(crate) fn eq_with_order(&self, other: &Self) -> bool {
+        self == other
+            && self.0.values().zip(other.0.values()).all(|entries| {
+                let (Entry::Sections(a), Entry::Sections(b)) = entries else {
+                    return true;
+                };
+                same_key_order(a, b)
+            })
+    }
+
     /// The sections of `provider`'s entry.
     pub(crate) fn sections(&self, provider: &str) -> Option<&Map<String, Value>> {
         self.0.get(provider).and_then(Entry::sections)
@@ -365,6 +378,23 @@ fn non_empty_sections(sections: Map<String, Value>) -> Option<Map<String, Value>
         .filter(|(_, section)| !section.as_object().is_some_and(Map::is_empty))
         .map(|(name, section)| section.is_object().then_some((name, section)))
         .collect()
+}
+
+/// Whether two equal objects list their keys in the same order, at every
+/// depth.
+fn same_key_order(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    a.iter()
+        .zip(b)
+        .all(|((a_key, a), (b_key, b))| a_key == b_key && same_value_order(a, b))
+}
+
+/// [`same_key_order`] for each object two equal values hold.
+fn same_value_order(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => same_key_order(a, b),
+        (Value::Array(a), Value::Array(b)) => a.iter().zip(b).all(|(a, b)| same_value_order(a, b)),
+        _ => true,
+    }
 }
 
 impl fmt::Debug for Entry {

@@ -601,8 +601,9 @@ fn overlay_is_associative_with_the_empty_options_as_identity() {
         .unwrap_or_else(|error| panic!("{error}"));
     let replaced = provider_options(&options(9));
     let failed = ProviderOptions::new().set::<BrokenExt>(|o| o);
+    let scalar = ProviderOptions::new().set::<ScalarExt>(|o| o);
     let empty = ProviderOptions::new();
-    let all = [&shared, &route, &other, &replaced, &failed, &empty];
+    let all = [&shared, &route, &other, &replaced, &failed, &scalar, &empty];
     for a in all {
         assert_eq!(&a.clone().overlay(&empty), a);
         assert_eq!(&empty.clone().overlay(a), a);
@@ -626,6 +627,10 @@ fn overlay_is_associative_with_the_empty_options_as_identity() {
         assert_eq!(sticky.failure().map(ToString::to_string), message);
         assert_eq!(sticky.get::<Fake>(), None);
     }
+    // Of two failures for one provider, the earlier is kept.
+    assert_ne!(failed, scalar);
+    assert_eq!(failed.clone().overlay(&scalar), failed);
+    assert_eq!(scalar.clone().overlay(&failed), scalar);
 
     let through_serde = |options: &ProviderOptions| -> ProviderOptions {
         let value = serde_json::to_value(options).unwrap_or_else(|error| panic!("{error}"));
@@ -811,6 +816,19 @@ impl ProviderExtension for BrokenExt {
     type Extras = FakeExtras;
 }
 
+/// Options that serialize to a number, not to sections: another failure
+/// for the provider [`BrokenExt`] fails.
+#[derive(Default, Serialize)]
+struct Scalar(u32);
+
+struct ScalarExt;
+
+impl ProviderExtension for ScalarExt {
+    const PROVIDER: &'static str = "fake";
+    type Options = Scalar;
+    type Extras = FakeExtras;
+}
+
 #[test]
 fn options_that_do_not_serialize_fail_the_encode_not_the_setter() {
     assert!(matches!(
@@ -929,6 +947,26 @@ fn overlay_keeps_a_failed_entry_where_a_write_replaces_it() {
         assert_eq!(left.failure().map(ToString::to_string), message);
         assert_eq!(left.get::<Fake>(), None);
     }
+    // Of two failures for one provider, the earlier is kept, whichever
+    // error it holds.
+    let scalar = ProviderOptions::new().set::<ScalarExt>(|o| o);
+    let not_sections = scalar.failure().map(ToString::to_string);
+    assert_eq!(
+        message.as_deref(),
+        Some("fake options do not serialize: broken on purpose")
+    );
+    assert_eq!(
+        not_sections.as_deref(),
+        Some("fake options must serialize to an object of sections, each an object")
+    );
+    let earlier = failed.clone().overlay(&scalar);
+    assert_eq!(earlier.failure().map(ToString::to_string), message);
+    let later = scalar.clone().overlay(&failed);
+    assert_eq!(later.failure().map(ToString::to_string), not_sections);
+    assert_eq!(
+        failed.clone().overlay(&good).overlay(&scalar),
+        failed.clone().overlay(&good.clone().overlay(&scalar))
+    );
     // The write that recovers does not make the overlay forget.
     let recovered = failed.clone().set::<Fake>(top_k(1));
     assert_eq!(recovered, good);

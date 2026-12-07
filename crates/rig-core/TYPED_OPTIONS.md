@@ -811,20 +811,20 @@ section only one call writes is kept.
 ```rust
 // One closure, two `.responses(...)` edits: both fields are sent.
 // "openai.responses": {"reasoning": {"summary": "detailed"}, "truncation": "auto"}
-request.provider_option::<OpenAiExt>(|o| {
+let edited = CompletionRequest::new("hi").provider_option::<OpenAiExt>(|o| {
     o.responses(|r| r.reasoning_summary(ReasoningSummary::Detailed))
         .responses(|r| r.truncation(Truncation::Auto))
-})
+});
 
 // Two calls that write one section: the later section is sent, and the
 // shared section beside it is kept.
 // "*": {"store": false}, "openai.responses": {"truncation": "auto"}
-request
+let replaced = CompletionRequest::new("hi")
     .provider_option::<OpenAiExt>(|o| {
         o.shared(|s| s.store(false))
             .responses(|r| r.reasoning_summary(ReasoningSummary::Detailed))
     })
-    .provider_option::<OpenAiExt>(|o| o.responses(|r| r.truncation(Truncation::Auto)))
+    .provider_option::<OpenAiExt>(|o| o.responses(|r| r.truncation(Truncation::Auto)));
 ```
 
 Options or a nested section built ahead of the call are passed by a closure
@@ -892,7 +892,8 @@ explicit which route sends it:
 - Azure `AzureOptions`: OpenAI's Chat fields on `ChatOptions`
   (`.chat(..)`);
 - Venice `VeniceOptions`: the `venice_parameters` entries on
-  `VeniceParameters` (`.venice_parameters(..)`);
+  `VeniceParameters`, which `.venice_parameters(parameters)` takes by
+  value, built with its own setters, not as a closure over a section;
 - Z.AI, Moonshot and MiniMax: every field on its route section
   (`.chat(..)`, and MiniMax's `.messages(..)`).
 

@@ -221,6 +221,19 @@ impl crate::completion::ReplayTarget for Echo {
         crate::test_utils::refuse_options(fields)
     }
 
+    /// `alpha` and `omega`, in the order `fields` lists them.
+    fn refused_fields(
+        &self,
+        _request: &crate::completion::CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        fields
+            .keys()
+            .filter_map(|key| ["alpha", "omega"].into_iter().find(|name| name == key))
+            .map(|name| (name, "the echo wire has no such field".to_owned()))
+            .collect()
+    }
+
     fn api(&self) -> crate::message::Api {
         crate::message::Api::from_static("echo.chat")
     }
@@ -808,6 +821,62 @@ async fn the_driver_records_the_folded_responses_metadata() {
         !capture.values_of("gen_ai.usage.output_tokens").is_empty(),
         "expected usage on the span"
     );
+}
+
+/// The adapter keeps its last answer only for provider options that list
+/// their keys in the same order: a wire may refuse in that order, and two
+/// options that differ only in it are equal.
+#[test]
+fn a_served_check_is_kept_only_for_options_in_the_same_key_order() {
+    use crate::completion::ProviderOptions;
+    use crate::effect::EffectKind;
+    use crate::serve::{Serve, adapters::ModelAdapter};
+
+    let options = |shared: serde_json::Value| -> ProviderOptions {
+        serde_json::from_value(json!({"echo": {"*": shared}})).expect("an object of sections")
+    };
+    let model = || Model::new(Echo::unary(), RecordingHttpClient::new(UNARY_BODY));
+    let left_out = |adapter: &ModelAdapter<Completion>, options: &ProviderOptions| {
+        let kind = EffectKind::Completion {
+            request: prompt().provider_options(options.clone()).into(),
+            stream: false,
+        };
+        let refused = adapter.check(&kind);
+        let names = refused.iter().map(|refusal| refusal.option.to_string());
+        names.collect::<Vec<_>>()
+    };
+    let fresh =
+        |options: &ProviderOptions| left_out(&ModelAdapter::new("echo/echo-1", model()), options);
+
+    let forward = options(json!({"alpha": 1, "omega": 2}));
+    let reversed = options(json!({"omega": 2, "alpha": 1}));
+    assert_eq!(forward, reversed);
+    // Without `serde_json/preserve_order` both list their keys sorted.
+    let ordered =
+        serde_json::Map::from_iter([("b".to_owned(), json!(0)), ("a".to_owned(), json!(0))])
+            .keys()
+            .next()
+            .is_some_and(|first| first == "b");
+    assert_eq!(forward.eq_with_order(&reversed), !ordered);
+    assert!(forward.eq_with_order(&forward.clone()));
+
+    let adapter = ModelAdapter::new("echo/echo-1", model());
+    assert_eq!(
+        left_out(&adapter, &forward),
+        ["echo.*.alpha", "echo.*.omega"]
+    );
+    let after = left_out(&adapter, &reversed);
+    assert_eq!(after, fresh(&reversed));
+    if ordered {
+        assert_eq!(after, ["echo.*.omega", "echo.*.alpha"]);
+    }
+    assert_eq!(left_out(&adapter, &forward), fresh(&forward));
+    // Options that change are checked again.
+    assert_eq!(
+        left_out(&adapter, &options(json!({"omega": 2}))),
+        ["echo.*.omega"]
+    );
+    assert!(left_out(&adapter, &ProviderOptions::new()).is_empty());
 }
 
 #[test]
