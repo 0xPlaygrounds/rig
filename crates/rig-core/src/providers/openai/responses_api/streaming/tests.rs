@@ -1541,6 +1541,20 @@ fn response_incomplete_is_incomplete_whatever_its_status_says() {
     }
 }
 
+/// `response.completed` is a completed turn whatever its `status` says, as
+/// the rebuilt document records it.
+#[test]
+fn response_completed_is_completed_whatever_its_status_says() {
+    let mut response = sample_response("in_progress");
+    response["output"] = json!([message("msg_1", "done")]);
+    let events = [
+        item_done(0, 1, message("msg_1", "done")),
+        json!({"type": "response.completed", "sequence_number": 2, "response": response}),
+    ];
+    let decoded = decode(Mode::Streaming, frames(&events));
+    assert_eq!(decoded.stop(), crate::message::StopReason::Stop);
+}
+
 /// The compact shape of a decoded stream's events: each event's part and
 /// payload.
 fn call_events(decoded: &Decoded<Completion>) -> Vec<String> {

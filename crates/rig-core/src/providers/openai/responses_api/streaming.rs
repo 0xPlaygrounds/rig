@@ -67,6 +67,17 @@ pub(crate) fn is_lifecycle_event(kind: &str) -> bool {
     )
 }
 
+/// The status a terminal lifecycle event of `kind` states by its kind,
+/// whatever its `response` body says.
+fn terminal_status(kind: &str) -> Option<&'static str> {
+    match kind {
+        "response.completed" => Some("completed"),
+        "response.incomplete" => Some("incomplete"),
+        "response.failed" => Some("failed"),
+        _ => None,
+    }
+}
+
 /// A classified Responses payload.
 #[derive(Debug)]
 pub enum ResponsesEvent {
@@ -970,18 +981,18 @@ impl Decoder<Completion> for ResponsesDecoder {
                 raw,
             } => match kind.as_str() {
                 // `response.incomplete` is a genuine terminal that keeps the
-                // partial output and usage. It is incomplete whatever its
-                // `status` says, where pi reads a missing status as a stop.
+                // partial output and usage. Each terminal has the status its
+                // event names whatever its body says, as the document does.
                 "response.completed" | "response.incomplete" => {
                     let mut response = frame
                         .as_object_mut()
                         .and_then(|frame| remove_preserving_order(frame, "response"))
                         .filter(Value::is_object)
                         .unwrap_or_else(|| json!({}));
-                    if let (true, Some(fields)) =
-                        (kind == "response.incomplete", response.as_object_mut())
+                    if let (Some(status), Some(fields)) =
+                        (terminal_status(&kind), response.as_object_mut())
                     {
-                        fields.insert("status".to_owned(), json!("incomplete"));
+                        fields.insert("status".to_owned(), json!(status));
                     }
                     self.finish(response, out)
                 }

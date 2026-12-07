@@ -68,18 +68,12 @@ impl Response {
                 keep(&mut self.beside, key, value);
             }
         }
-        let status = match kind {
-            "response.completed" => Some("completed"),
-            "response.incomplete" => Some("incomplete"),
-            "response.failed" => Some("failed"),
-            _ => None,
-        };
         let mut response = frame
             .get("response")
             .filter(|response| response.is_object())
             .cloned()
             .unwrap_or_else(|| json!({}));
-        if let Some(status) = status {
+        if let Some(status) = super::terminal_status(kind) {
             self.terminal = true;
             if let Some(fields) = response.as_object_mut() {
                 fields.insert("status".to_owned(), json!(status));
