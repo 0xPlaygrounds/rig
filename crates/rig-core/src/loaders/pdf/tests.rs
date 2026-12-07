@@ -124,7 +124,8 @@ fn test_pdf_loader_bytes_multi() {
 }
 
 /// A whole read is decided by its first unreadable page, so page text is
-/// extracted on demand: asking for the first page's result reads no other.
+/// extracted on demand: asking for the first page's result reads no other,
+/// and a whole read extracts nothing past the page that failed.
 #[test]
 fn a_whole_read_stops_at_the_first_unreadable_page() {
     let mut doc = lopdf::Document::load(fixture_path("pages.pdf")).unwrap();
@@ -143,4 +144,19 @@ fn a_whole_read_stops_at_the_first_unreadable_page() {
     assert!(matches!(pages.next(), Some((0, Err(_)))));
     assert!(matches!(pages.next(), Some((1, Ok(text))) if text == "Page\n2\n"));
     assert!(super::all_text(&doc).is_err());
+
+    assert_eq!(doc.get_pages().len(), 3);
+    let extracted = std::cell::Cell::new(0);
+    let counting = |page| {
+        extracted.set(extracted.get() + 1);
+        doc.extract_text(&[page])
+    };
+
+    let mut pages = super::page_texts_with(&doc, counting);
+    assert!(matches!(pages.next(), Some((0, Err(_)))));
+    assert_eq!(extracted.get(), 1);
+
+    extracted.set(0);
+    assert!(super::all_text_with(&doc, counting).is_err());
+    assert_eq!(extracted.get(), 1);
 }
