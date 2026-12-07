@@ -71,18 +71,15 @@ impl Activity {
             Self::Action {
                 action,
                 parameter,
-                result: None,
-            } => json!({ "type": "action", "action": action, "parameter": parameter }),
-            Self::Action {
-                action,
-                parameter,
-                result: Some(result),
-            } => json!({
-                "type": "action",
-                "action": action,
-                "parameter": parameter,
-                "result": result,
-            }),
+                result,
+            } => {
+                let mut json =
+                    json!({ "type": "action", "action": action, "parameter": parameter });
+                if let (Some(result), Some(fields)) = (result, json.as_object_mut()) {
+                    fields.insert("result".to_owned(), json!(result));
+                }
+                json
+            }
         }
     }
 

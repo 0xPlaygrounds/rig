@@ -100,8 +100,8 @@ impl Harness {
     /// Delivers `text` to the agent `to` as a request from `author`, queued
     /// behind its current work when it is busy, and returns the request's
     /// id: `author.request` when given, a new one otherwise. A request id
-    /// already sent is not delivered again, so it doubles as an idempotency
-    /// key.
+    /// already sent is not delivered again until its reply is read, so it
+    /// doubles as an idempotency key until then.
     pub async fn send(
         &self,
         to: AgentId,

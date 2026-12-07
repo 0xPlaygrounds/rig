@@ -207,11 +207,7 @@ impl Api {
         let Some(issue_id) = found.get("id").and_then(Value::as_str) else {
             return Err(ApiError::Reply(format!("no issue {issue}")));
         };
-        let identifier = found
-            .get("identifier")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        Ok((issue_id.to_owned(), identifier))
+        Ok((issue_id.to_owned(), text(found, "/identifier")))
     }
 
     /// Creates an agent session on the issue with id `issue_id`, reading any
@@ -239,10 +235,7 @@ impl Api {
         };
         Ok(Session {
             id: id.to_owned(),
-            url: session
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            url: text(session, "/url"),
             issue: identifier,
             issue_id: Some(issue_id.to_owned()),
             initial_prompts: initial_prompts(session),
@@ -271,23 +264,11 @@ impl Api {
         };
         Ok(Session {
             id: id.to_owned(),
-            url: session
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            issue: session
-                .pointer("/issue/identifier")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            issue_id: session
-                .pointer("/issue/id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            url: text(session, "/url"),
+            issue: text(session, "/issue/identifier"),
+            issue_id: text(session, "/issue/id"),
             initial_prompts: initial_prompts(session),
-            answered_at: session
-                .pointer("/answers/nodes/0/createdAt")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            answered_at: text(session, "/answers/nodes/0/createdAt"),
         })
     }
 
@@ -405,10 +386,7 @@ impl Api {
         Ok(IssueState {
             viewer: viewer.to_owned(),
             delegated: found.get("delegate").is_some_and(Value::is_object),
-            state: found
-                .pointer("/state/type")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            state: text(found, "/state/type"),
             started,
         })
     }
@@ -461,19 +439,34 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
-    /// A prompt node as the attach query reads it.
-    fn read(node: &Value) -> Option<Self> {
-        let text = |at: &str| node.pointer(at).and_then(Value::as_str).map(str::to_owned);
-        let prompt = text("/content/__typename").as_deref() == Some("AgentActivityPromptContent");
+    /// The activity `node` with the body `prompt`; `None` when it has no id.
+    pub(crate) fn of(node: &Value, prompt: Option<String>) -> Option<Self> {
         Some(Self {
-            id: text("/id")?,
-            created_at: text("/createdAt")?,
-            prompt: prompt.then(|| text("/content/body").unwrap_or_default()),
-            stop: text("/signal").as_deref() == Some("stop"),
-            by: text("/user/name"),
+            id: text(node, "/id")?,
+            created_at: text(node, "/createdAt").unwrap_or_default(),
+            prompt,
+            stop: text(node, "/signal").as_deref() == Some("stop"),
+            by: text(node, "/user/name"),
             from_app: (node.pointer("/user/app").and_then(Value::as_bool)).unwrap_or(false),
         })
     }
+
+    /// A prompt node as the attach query reads it, which names when it was
+    /// created.
+    fn read(node: &Value) -> Option<Self> {
+        node.pointer("/createdAt")?.as_str()?;
+        let typename = text(node, "/content/__typename");
+        let prompt = typename.as_deref() == Some("AgentActivityPromptContent");
+        Self::of(
+            node,
+            prompt.then(|| text(node, "/content/body").unwrap_or_default()),
+        )
+    }
+}
+
+/// The string at the JSON pointer `at` in `value`.
+pub(crate) fn text(value: &Value, at: &str) -> Option<String> {
+    value.pointer(at).and_then(Value::as_str).map(str::to_owned)
 }
 
 /// What claiming an issue needs to know.

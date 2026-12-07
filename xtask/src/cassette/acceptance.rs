@@ -494,81 +494,70 @@ pub(crate) fn render(index: &Index) -> String {
     out
 }
 
+/// `text` as a TOML basic string, which may hold no raw control character.
 fn quote(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' | '"' => write!(out, "\\{c}"),
+            c if c.is_control() => write!(out, "\\u{:04X}", u32::from(c)),
+            c => write!(out, "{c}"),
+        }
+        .ok();
+    }
+    out.push('"');
+    out
 }
 
 /// Parse an index written by [`render`].
 pub(crate) fn parse(text: &str) -> Result<Index, String> {
-    let mut index = Index::default();
-    let mut section = None;
-    for (number, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line == "]" {
-            continue;
-        }
-        if let Some(name) = line.strip_suffix(" = [") {
-            section = Some(name.to_owned());
-            continue;
-        }
-        let at = |reason: &str| format!("{INDEX} line {}: {reason}: {line}", number + 1);
-        let fields = inline_table(line).ok_or_else(|| at("not an inline table"))?;
-        let field = |name: &str| {
-            fields
-                .get(name)
-                .cloned()
-                .ok_or_else(|| at(&format!("no `{name}`")))
-        };
-        let fact = || -> Result<Fact, String> {
-            Ok(Fact {
+    let mut table: toml::Table = text.parse().map_err(|error| format!("{INDEX}: {error}"))?;
+    let mut rows = |name: &str| match table.remove(name) {
+        None => Ok(Vec::new()),
+        Some(toml::Value::Array(rows)) => Ok(rows),
+        Some(_) => Err(format!("{INDEX}: `{name}` is not an array")),
+    };
+    let (facts, unrecorded) = (rows("facts")?, rows("unrecorded")?);
+    if let Some(key) = table.keys().next() {
+        return Err(format!(
+            "{INDEX}: `{key}` is outside `facts` and `unrecorded`"
+        ));
+    }
+    let facts = facts.iter().enumerate().map(|(number, row)| {
+        let field = |name| string("facts", number, row, name);
+        Ok(Entry {
+            provider: field("provider")?,
+            encoder: field("encoder")?,
+            fact: Fact {
                 path: field("path")?,
                 object: field("fact")?,
-            })
-        };
-        match section.as_deref() {
-            Some("facts") => index.facts.push(Entry {
-                provider: field("provider")?,
-                encoder: field("encoder")?,
-                fact: fact()?,
-                recording: field("recording")?,
-            }),
-            Some("unrecorded") => index.unrecorded.push(Pin {
-                recording: field("recording")?,
-                fixture: field("fixture")?,
-                fact: fact()?,
-            }),
-            _ => return Err(at("outside `facts` and `unrecorded`")),
-        }
-    }
-    Ok(index)
+            },
+            recording: field("recording")?,
+        })
+    });
+    let unrecorded = unrecorded.iter().enumerate().map(|(number, row)| {
+        let field = |name| string("unrecorded", number, row, name);
+        Ok(Pin {
+            recording: field("recording")?,
+            fixture: field("fixture")?,
+            fact: Fact {
+                path: field("path")?,
+                object: field("fact")?,
+            },
+        })
+    });
+    Ok(Index {
+        facts: facts.collect::<Result<_, String>>()?,
+        unrecorded: unrecorded.collect::<Result<_, String>>()?,
+    })
 }
 
-/// The string fields of `{ key = "value", ... },`.
-fn inline_table(line: &str) -> Option<BTreeMap<String, String>> {
-    let body = line
-        .strip_suffix(',')
-        .unwrap_or(line)
-        .strip_prefix('{')?
-        .strip_suffix('}')?;
-    let mut fields = BTreeMap::new();
-    let mut rest = body.trim_start();
-    while !rest.is_empty() {
-        let (key, after) = rest.split_once('=')?;
-        let after = after.trim_start().strip_prefix('"')?;
-        let mut value = String::new();
-        let mut chars = after.char_indices();
-        let end = loop {
-            match chars.next()? {
-                (_, '\\') => value.push(chars.next()?.1),
-                (offset, '"') => break offset,
-                (_, ch) => value.push(ch),
-            }
-        };
-        fields.insert(key.trim().to_owned(), value);
-        rest = after.get(end + 1..)?.trim_start();
-        rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
-    }
-    Some(fields)
+/// The string field `name` of row `number` of `section`.
+fn string(section: &str, number: usize, row: &toml::Value, name: &str) -> Result<String, String> {
+    row.get(name)
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{INDEX}: {section} row {}: no `{name}`", number + 1))
 }
 
 #[cfg(test)]

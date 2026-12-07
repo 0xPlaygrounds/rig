@@ -569,18 +569,14 @@ fn listing(home: &Home) -> Result<String> {
         let own = chosen.own.iter().any(|plugin| plugin == built_in.plugin);
         let default = if built_in.on { "on" } else { "off" };
         let mut about = built_in.about.to_owned();
-        if !built_in.available() {
-            about.push_str(&format!(
-                " (default {default}; builds on {} only)",
-                built_in.targets.join(" and ")
-            ));
+        let note = if !built_in.available() {
+            format!("; builds on {} only", built_in.targets.join(" and "))
         } else if own != built_in.on {
-            about.push_str(&format!(
-                " (default {default}; set by RIG_HOME/settings.toml)"
-            ));
+            "; set by RIG_HOME/settings.toml".to_owned()
         } else {
-            about.push_str(&format!(" (default {default})"));
-        }
+            String::new()
+        };
+        about.push_str(&format!(" (default {default}{note})"));
         rigs.push((built_in.krate, built_in.plugin, about));
     }
     let yours: Vec<_> = (chosen.extra.iter())

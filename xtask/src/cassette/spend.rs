@@ -71,7 +71,8 @@ struct Response {
 }
 
 /// Input and output tokens a reply reports, from the last frame that
-/// carries usage.
+/// carries usage. A later frame that reports only output, as Anthropic's
+/// `message_delta` does, gives the output total.
 pub(crate) fn usage(body: &str) -> Option<(u64, u64)> {
     let trimmed = body.trim_start();
     let frames: Vec<Value> = if trimmed.starts_with('{') {
@@ -83,6 +84,7 @@ pub(crate) fn usage(body: &str) -> Option<(u64, u64)> {
             .collect()
     };
     let count = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64);
+    let mut later_output = None;
     frames.iter().rev().find_map(|frame| {
         if let (Some(input), Some(output)) = (
             count(frame, "prompt_eval_count"),
@@ -124,9 +126,12 @@ pub(crate) fn usage(body: &str) -> Option<(u64, u64)> {
             let short_write = cache_write.saturating_sub(hour_write);
             return Some((
                 input + cache_read + (short_write * 5).div_ceil(4) + hour_write * 2,
-                count(usage, "output_tokens").unwrap_or(0),
+                later_output
+                    .or_else(|| count(usage, "output_tokens"))
+                    .unwrap_or(0),
             ));
         }
+        later_output = later_output.or_else(|| count(usage, "output_tokens"));
         count(usage, "promptTokenCount").map(|input| {
             (
                 input,

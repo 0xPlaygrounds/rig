@@ -344,15 +344,11 @@ impl Read {
     /// Takes out the servers of the names a client gave, which do not
     /// start: each name and the file it is in.
     fn give_way(&mut self, clients: &HashSet<String>) -> Vec<(String, Scope)> {
-        let mut gone = Vec::new();
-        self.servers.retain(|name, configured| {
-            let kept = !clients.contains(name);
-            if !kept {
-                gone.push((name.clone(), configured.scope));
-            }
-            kept
-        });
-        gone
+        let gone = self
+            .servers
+            .extract_if(.., |name, _| clients.contains(name));
+        gone.map(|(name, configured)| (name, configured.scope))
+            .collect()
     }
 }
 
@@ -1284,14 +1280,14 @@ impl Servers<'_, '_> {
     /// user's file, or the project's, and starts it.
     fn add<'a>(&mut self, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
         let usage = "/mcp add [--user|--project] <name> <command…|url>";
-        let (scope, name) = match words.next().ok_or_else(|| format!("Use {usage}."))? {
-            "--user" => (Scope::User, words.next()),
-            "--project" => (Scope::Project, words.next()),
-            name => (Scope::User, Some(name)),
+        let mut next = || words.next().ok_or_else(|| format!("Use {usage}."));
+        let (scope, name) = match next()? {
+            "--user" => (Scope::User, next()?),
+            "--project" => (Scope::Project, next()?),
+            name => (Scope::User, name),
         };
-        let name = name.ok_or_else(|| format!("Use {usage}."))?;
         config::check_name(name)?;
-        let target = words.next().ok_or_else(|| format!("Use {usage}."))?;
+        let target = next()?;
         let args: Vec<&str> = words.collect();
         let web = target.starts_with("http://") || target.starts_with("https://");
         let written = match (web, args.is_empty()) {
@@ -1315,15 +1311,10 @@ impl Servers<'_, '_> {
     /// file's server of that name, if any.
     fn remove<'a>(&mut self, mut words: impl Iterator<Item = &'a str>) -> Result<String, String> {
         let usage = "/mcp remove [--user|--project] <name>";
-        let (scope, name) = match words.next().ok_or_else(|| format!("Use {usage}."))? {
-            "--user" => (
-                Some(Scope::User),
-                words.next().ok_or_else(|| format!("Use {usage}."))?,
-            ),
-            "--project" => (
-                Some(Scope::Project),
-                words.next().ok_or_else(|| format!("Use {usage}."))?,
-            ),
+        let mut next = || words.next().ok_or_else(|| format!("Use {usage}."));
+        let (scope, name) = match next()? {
+            "--user" => (Some(Scope::User), next()?),
+            "--project" => (Some(Scope::Project), next()?),
             name => (None, name),
         };
         if words.next().is_some() {

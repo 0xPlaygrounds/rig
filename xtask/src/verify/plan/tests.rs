@@ -250,6 +250,10 @@ fn a_file_library_code_compiles_in_changes_that_package_and_its_dependents() {
     let tests = packages(&plan, "tests");
     assert_eq!(tests.get("rig-test-support"), Some(&Features::All));
     assert!(tests.contains_key("rig-cassette"), "{tests:?}");
+    // A read names a path, not a string prefix of one.
+    let sibling = planned(&["tests/data/red_square.png.orig"]);
+    let tests = packages(&sibling, "tests");
+    assert!(!tests.contains_key("rig-test-support"), "{tests:?}");
 }
 
 fn lock_plan(lockfiles: Result<(String, String)>) -> (Plan, Vec<String>) {

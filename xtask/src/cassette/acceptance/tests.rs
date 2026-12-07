@@ -111,14 +111,24 @@ fn the_index_round_trips() {
             },
             recording: "gemini/a \"b\".yaml#2".into(),
         }],
-        unrecorded: vec![Pin {
-            recording: "openai/t.yaml#0".into(),
-            fixture: "fedcba9876543210".into(),
-            fact: fact("multipart[file,model]"),
-        }],
+        unrecorded: vec![
+            Pin {
+                recording: "openai/t.yaml#0".into(),
+                fixture: "fedcba9876543210".into(),
+                fact: fact("multipart[file,model]"),
+            },
+            Pin {
+                recording: "openai/c.yaml#0".into(),
+                fixture: "0123456789abcdef".into(),
+                fact: fact("{\"a\u{1}\\b\nc\u{7f}\":str}"),
+            },
+        ],
     };
-    assert_eq!(parse(&render(&index)), Ok(index));
+    let rendered = render(&index);
+    assert_eq!(parse(&rendered), Ok(index));
     assert!(parse("facts = [\n  { provider = \"x\" },\n]\n").is_err());
+    let no_comma = rendered.replacen(", encoder", " encoder", 1);
+    assert!(parse(&no_comma).is_err(), "invalid TOML is refused");
 }
 
 #[test]

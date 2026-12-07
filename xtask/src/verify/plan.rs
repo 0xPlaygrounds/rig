@@ -244,7 +244,10 @@ pub(crate) fn plan(
         if matches!(path.as_str(), "Cargo.lock" | "Cargo.toml") || inert(path) {
             continue;
         }
-        for read in reads.iter().filter(|r| path.starts_with(r.prefix.as_str())) {
+        for read in reads
+            .iter()
+            .filter(|r| Path::new(path).starts_with(&r.prefix))
+        {
             if read.embedded {
                 changed.insert(read.package);
             } else {

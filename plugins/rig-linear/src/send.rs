@@ -262,7 +262,6 @@ pub(crate) async fn run(
     for news in unanswered {
         told.send(news).await.ok();
     }
-    sender.pacer.pace().await;
     sender
         .send(Job::Activity(Activity::Note(WORKING.to_owned())))
         .await;
@@ -272,11 +271,15 @@ pub(crate) async fn run(
     if let Some(plan) = config.plan.clone()
         && matches!(config.target, Target::Issue(_))
     {
-        sender.pacer.pace().await;
         sender.send(Job::Plan(plan)).await;
     }
-    if config.claim {
-        sender.claim().await;
+    if config.claim
+        && let Err(why) = sender.claim().await
+    {
+        warn!(
+            "Linear: the issue was not claimed: {}",
+            sender.redactor.text(&why.to_string())
+        );
     }
     sender.serve(jobs, config.heartbeat, &told).await;
 }
@@ -524,29 +527,19 @@ impl Connected {
 
     /// Delegates the session's issue to the app when it has no delegate,
     /// and moves it to its team's first `started` state unless it is
-    /// started, completed or canceled. A failure warns.
-    async fn claim(&mut self) {
+    /// started, completed or canceled, each request again after each 429
+    /// up to [`RETRIES`] times.
+    async fn claim(&mut self) -> Result<(), ApiError> {
         let Some(issue) = self.session.issue_id.clone() else {
-            return;
+            return Ok(());
         };
-        self.pacer.pace().await;
-        let state = self.api.issue_state(&issue).await;
-        self.pacer.mark();
-        let claimed = match state.map(|state| state.claim()) {
-            Ok(Some(input)) => {
-                self.pacer.pace().await;
-                let updated = self.api.update_issue(&issue, input).await;
-                self.pacer.mark();
-                updated
+        let api = &self.api;
+        let state = paced_retry(&mut self.pacer, || api.issue_state(&issue)).await?;
+        match state.claim() {
+            Some(input) => {
+                paced_retry(&mut self.pacer, || api.update_issue(&issue, input.clone())).await
             }
-            Ok(None) => Ok(()),
-            Err(why) => Err(why),
-        };
-        if let Err(why) = claimed {
-            warn!(
-                "Linear: the issue was not claimed: {}",
-                self.redactor.text(&why.to_string())
-            );
+            None => Ok(()),
         }
     }
 
@@ -561,60 +554,49 @@ impl Connected {
     /// Sends `job`, again after each 429 up to [`RETRIES`] times; warns
     /// when it fails.
     async fn send(&mut self, job: Job) {
-        let job = match job {
-            Job::Activity(activity) => Job::Activity(self.redactor.activity(activity)),
-            Job::Links(mut links) => {
-                for link in &mut links {
-                    link.label = self.redactor.text(&link.label);
-                    link.url = self.redactor.text(&link.url);
+        let (api, session, redactor) = (&self.api, self.session.id.as_str(), &self.redactor);
+        let sent = match job {
+            Job::Activity(activity) => {
+                let activity = redactor.activity(activity);
+                let sent =
+                    paced_retry(&mut self.pacer, || api.create_activity(session, &activity)).await;
+                if sent.is_ok() {
+                    self.ended = activity.outcome().is_some();
+                    if let Activity::Action {
+                        action, parameter, ..
+                    } = &activity
+                    {
+                        self.last_action = Some(head(&format!("{action} {parameter}"), 200));
+                    }
                 }
-                Job::Links(links)
+                sent
             }
             Job::Plan(mut plan) => {
-                self.redactor.json(&mut plan);
-                Job::Plan(plan)
+                redactor.json(&mut plan);
+                paced_retry(&mut self.pacer, || {
+                    api.update_session(session, Some(&plan), &[])
+                })
+                .await
             }
-            job => job,
+            Job::Links(mut links) => {
+                for link in &mut links {
+                    link.label = redactor.text(&link.label);
+                    link.url = redactor.text(&link.url);
+                }
+                paced_retry(&mut self.pacer, || {
+                    api.update_session(session, None, &links)
+                })
+                .await
+            }
+            // `serve` ends at a close before it sends anything.
+            Job::Close(_) => return,
         };
-        let mut tries = 0;
-        loop {
-            let sent = match &job {
-                Job::Activity(activity) => {
-                    self.api.create_activity(&self.session.id, activity).await
-                }
-                Job::Plan(plan) => {
-                    self.api
-                        .update_session(&self.session.id, Some(plan), &[])
-                        .await
-                }
-                Job::Links(links) => self.api.update_session(&self.session.id, None, links).await,
-                Job::Close(_) => Ok(()),
-            };
-            self.pacer.mark();
-            self.last_write = self.pacer.last;
-            match sent {
-                Err(ApiError::RateLimited(wait)) if tries < RETRIES => {
-                    tries += 1;
-                    tokio::time::sleep(retry_delay(wait, self.pacer.spacing)).await;
-                }
-                Err(why) => {
-                    warn!(
-                        "Linear: a request failed: {}",
-                        self.redactor.text(&why.to_string())
-                    );
-                    return;
-                }
-                Ok(()) => break,
-            }
-        }
-        if let Job::Activity(activity) = &job {
-            self.ended = activity.outcome().is_some();
-            if let Activity::Action {
-                action, parameter, ..
-            } = activity
-            {
-                self.last_action = Some(head(&format!("{action} {parameter}"), 200));
-            }
+        self.last_write = self.pacer.last;
+        if let Err(why) = sent {
+            warn!(
+                "Linear: a request failed: {}",
+                self.redactor.text(&why.to_string())
+            );
         }
     }
 }
