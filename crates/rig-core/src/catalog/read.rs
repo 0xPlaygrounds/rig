@@ -228,16 +228,8 @@ impl Catalog {
                         None
                     }
                 };
-                if let Some(format) = row.as_ref().and_then(Row::format)
-                    && ProviderId::new(provider.vendor(), format).is_none()
-                {
-                    problems.push((
-                        format!("{path}.rig.format"),
-                        invalid(&format!(
-                            "`{}` speaks no {format} endpoint in this build",
-                            provider.vendor()
-                        )),
-                    ));
+                if let Some((key, why)) = row.as_ref().and_then(|row| unserved(provider, row)) {
+                    problems.push((format!("{path}.{key}"), invalid(&why)));
                 }
                 if base.exact(provider.vendor(), id).is_none() {
                     let missing: Vec<&'static str> = NEW_MODEL_NEEDS
@@ -312,27 +304,8 @@ impl Catalog {
                         continue;
                     }
                 };
-                if let Some(format) = row.format()
-                    && ProviderId::new(provider.vendor(), format).is_none()
-                {
-                    let reason = format!(
-                        "`rig.format`: `{}` speaks no {format} endpoint in this build",
-                        provider.vendor()
-                    );
-                    skip(path, SkipReason::Invalid(reason));
-                    continue;
-                }
-                // The rule `cargo xtask catalog sync` applies through its
-                // `OWN_APIS`, here by registration.
-                if row.sdk_format() == Some(Format::Gemini)
-                    && ProviderId::new(provider.vendor(), Format::Gemini).is_none()
-                {
-                    let reason = format!(
-                        "`provider.npm`: `{}` serves the model on Google's API, which this \
-                         build reaches only at Gemini itself",
-                        provider.vendor()
-                    );
-                    skip(path, SkipReason::Invalid(reason));
+                if let Some((key, why)) = unserved(provider, &row) {
+                    skip(path, SkipReason::Invalid(format!("`{key}`: {why}")));
                     continue;
                 }
                 catalog.put(provider, &id, row, Row::overlay);
@@ -340,6 +313,29 @@ impl Catalog {
         }
         Ok((catalog, skipped))
     }
+}
+
+/// The row key that names a protocol family `provider`'s vendor has no
+/// endpoint for in this build, and why it does not.
+fn unserved(provider: ProviderId, row: &Row) -> Option<(&'static str, String)> {
+    let vendor = provider.vendor();
+    if let Some(format) = row.format()
+        && ProviderId::new(vendor, format).is_none()
+    {
+        let why = format!("`{vendor}` speaks no {format} endpoint in this build");
+        return Some(("rig.format", why));
+    }
+    // The rule `cargo xtask catalog sync` applies through its `OWN_APIS`,
+    // here by registration.
+    let google = row.sdk_format() == Some(Format::Gemini)
+        && ProviderId::new(vendor, Format::Gemini).is_none();
+    google.then(|| {
+        let why = format!(
+            "`{vendor}` serves the model on Google's API, which this build reaches only at \
+             Gemini itself"
+        );
+        ("provider.npm", why)
+    })
 }
 
 fn invalid(message: &str) -> OverrideErrorKind {

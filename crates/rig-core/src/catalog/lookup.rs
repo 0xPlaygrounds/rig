@@ -70,8 +70,8 @@ const SUGGESTIONS: usize = 5;
 /// The listed ids `model` may be a dated snapshot of, longest first: each
 /// prefix of `model` that is followed by `-20` and two more digits.
 pub(super) fn snapshot_bases(model: &str) -> impl Iterator<Item = &str> {
-    let mut bases: Vec<&str> = model
-        .match_indices("-20")
+    model
+        .rmatch_indices("-20")
         .filter(|(at, _)| {
             model
                 .get(at + 3..at + 5)
@@ -79,9 +79,6 @@ pub(super) fn snapshot_bases(model: &str) -> impl Iterator<Item = &str> {
         })
         .filter_map(|(at, _)| model.get(..at))
         .filter(|base| !base.is_empty())
-        .collect();
-    bases.reverse();
-    bases.into_iter()
 }
 
 /// Up to [`SUGGESTIONS`] references from `candidates` close to `reference`,
