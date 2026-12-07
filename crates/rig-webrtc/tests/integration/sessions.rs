@@ -168,24 +168,24 @@ fn a_lost_frame_is_marked_on_the_next_one_and_the_track_goes_on() {
 
 #[test]
 fn media_nobody_reads_is_capped_counted_and_marked() {
-    let mut w = World::with(|a, b| (a, b.unread(3, 1 << 20))).up();
-    w.a.mic.play(w.clock.now(), Codec::Pcmu, 1, 8);
-    let [a, b, c] = w.a.seats();
-    settle(&w.clock, &mut [a, b, c, &mut w.b.talk]);
-    assert_eq!(w.b.counters.unread(), 5);
+    // A cap of none is taken as one.
+    for (cap, first) in [(3, 6), (0, 8)] {
+        let mut w = World::with(|a, b| (a, b.unread(cap, 1 << 20))).up();
+        w.a.mic.play(w.clock.now(), Codec::Pcmu, 1, 8);
+        let [a, b, c] = w.a.seats();
+        settle(&w.clock, &mut [a, b, c, &mut w.b.talk]);
+        assert_eq!(w.b.counters.unread(), u64::from(first) - 1);
 
-    w.settle();
-    let kept = w.b.ear.events();
-    assert_eq!(heard(&kept), [6, 7, 8]);
-    assert!(
-        kept.iter()
-            .map(|(_, frame)| frame.after_loss)
-            .eq([true, false, false])
-    );
-    assert!(
-        w.b.talk.end.is_none(),
-        "the session that was turned went on"
-    );
+        w.settle();
+        let kept = w.b.ear.events();
+        assert_eq!(heard(&kept), Vec::from_iter(first..=8));
+        let marked = kept.iter().map(|(_, frame)| frame.after_loss);
+        assert!(marked.eq((first..=8).map(|frame| frame == first)));
+        assert!(
+            w.b.talk.end.is_none(),
+            "the session that was turned went on"
+        );
+    }
 }
 
 #[test]
@@ -635,6 +635,27 @@ fn a_close_with_a_frame_queued_after_the_peers_end_is_refused_at_once_and_reads_
         Some(Error::Closed)
     ));
     assert_eq!(w.clock.now(), at);
+}
+
+#[test]
+fn pinned_a_channel_that_opened_and_ended_before_its_link_was_polled_opens_and_reads_what_it_held()
+{
+    let mut w = World::new();
+    w.b.talk.tell(w.clock.now(), Say::Text("held".into()));
+    // This side's channel is opened and ended by the turns of its tracks alone.
+    for _ in 0..100 {
+        let seats: &mut [&mut dyn Turns] = &mut [&mut w.a.mic, &mut w.a.ear, &mut w.b.talk];
+        run(&w.clock, seats, Duration::from_millis(50));
+        if w.b.talk.session.machine().opened && w.net.wires().waiting(0) == 0 {
+            break;
+        }
+    }
+    drop(w.b);
+    settle(&w.clock, &mut [&mut w.a.mic, &mut w.a.ear]);
+    assert!(w.a.mic.ended() && !w.a.talk.session.machine().opened);
+    settle(&w.clock, &mut [&mut w.a.talk]);
+    assert!(w.a.talk.session.machine().opened && w.a.talk.ended());
+    assert_eq!(w.a.talk.events(), ["held"]);
 }
 
 #[test]

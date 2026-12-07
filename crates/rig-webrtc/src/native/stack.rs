@@ -65,8 +65,6 @@ pub(crate) struct State {
     bytes: usize,
     /// Frames of the track its link has not taken.
     pub(crate) audio: VecDeque<Audio>,
-    /// The frames before the next one read were dropped here.
-    gap: bool,
     /// The subscribed track's link is gone: no frame is kept for it.
     deaf: bool,
     /// How many unread frames and unread bytes of messages are kept.
@@ -90,7 +88,6 @@ impl State {
             messages: VecDeque::new(),
             bytes: 0,
             audio: VecDeque::new(),
-            gap: false,
             deaf: false,
             caps: (frames.max(1), bytes.max(1)),
             news: 0,
@@ -125,7 +122,6 @@ impl State {
     /// Drop every frame held: this side stopped listening to them.
     pub(crate) fn discard(&mut self) {
         self.audio.clear();
-        self.gap = false;
     }
 
     /// Drop every frame held and keep none from here on: nobody can read them.
@@ -161,7 +157,7 @@ impl State {
                 let Some(codec) = Codec::of(data.params.spec().codec) else {
                     return;
                 };
-                let after_loss = !data.contiguous || std::mem::take(&mut self.gap);
+                let after_loss = !data.contiguous;
                 let spurt = data.audio_start_of_talk_spurt;
                 let (time, data) = (data.time.numer(), data.data.to_vec());
                 self.audio.push_back(Audio {
@@ -171,12 +167,12 @@ impl State {
                     after_loss,
                     spurt,
                 });
-                while self.audio.len() > self.caps.0 {
+                // The cap is one or more and a frame is one more: the oldest goes, and one is left.
+                if self.audio.len() > self.caps.0 {
                     self.audio.pop_front();
                     self.counters.0.unread.fetch_add(1, Relaxed);
-                    match self.audio.front_mut() {
-                        Some(next) => next.after_loss = true,
-                        None => self.gap = true,
+                    if let Some(next) = self.audio.front_mut() {
+                        next.after_loss = true;
                     }
                 }
             }
