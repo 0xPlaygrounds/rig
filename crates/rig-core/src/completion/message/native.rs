@@ -152,24 +152,22 @@ impl<'de> Deserialize<'de> for Fingerprint {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
 impl Fingerprint {
     /// The fingerprint of `value`'s JSON bytes, keys sorted and whole
     /// numbers as integers.
     pub fn of(value: &impl Serialize) -> Self {
-        let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
         // Message types always serialize; a failure would only leave a
         // fingerprint no native item matches, which replays canonically.
-        if let Ok(value) = serde_json::to_value(value) {
-            let _ = serde_json::to_writer(&mut hash, &Canonical(&value));
-        }
-        Self(hash.0)
+        serde_json::to_value(value).map_or(Self(FNV_OFFSET), |v| Self::of_canonical(&Canonical(&v)))
     }
 
     /// The fingerprint of `value` hashed exactly as it serializes: every
     /// JSON object inside must already be canonical (wrapped in
     /// [`Canonical`], or with sorted keys and no floats).
     pub(crate) fn of_canonical(value: &impl Serialize) -> Self {
-        let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+        let mut hash = Fnv(FNV_OFFSET);
         let _ = serde_json::to_writer(&mut hash, value);
         Self(hash.0)
     }
