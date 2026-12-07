@@ -144,9 +144,9 @@ where
             },
         ) = self.replace_output(());
         let mut usage = Usage::default();
-        let mut last_error = None;
+        let mut attempt = 0;
 
-        for attempt in 0..=retries {
+        loop {
             if retries > 0 {
                 tracing::debug!(
                     "Attempting to extract structured output. Retries left: {}",
@@ -171,19 +171,13 @@ where
                 Err(err) => Err(StructuredOutputError::Prompt(err)),
             };
             match outcome {
-                Ok(response) => return Ok(response),
-                Err(err) => {
-                    if attempt < retries {
-                        tracing::warn!(
-                            "Attempt {attempt} to extract structured output failed: {err:?}. Retrying..."
-                        );
-                    }
-                    last_error = Some(err);
-                }
+                Err(err) if attempt < retries => tracing::warn!(
+                    "Attempt {attempt} to extract structured output failed: {err:?}. Retrying..."
+                ),
+                outcome => return outcome,
             }
+            attempt += 1;
         }
-
-        Err(last_error.unwrap_or(StructuredOutputError::EmptyResponse))
     }
 }
 
@@ -202,27 +196,26 @@ fn recover_output<T: DeserializeOwned>(
                 .map_err(|error| deserialization_error(&output, error))
         }
         OutputSource::OutputTool => {
-            let submissions = response.output_tool_calls();
             // A whole JSON answer is the run's output too: the protocol accepts
             // schema-valid text, and a model that rejects forced tool choice
             // answers in native structured output instead of calling the tool.
-            if submissions == 0
-                && let Ok(value) = serde_json::from_str::<T>(output.trim())
-            {
-                return Ok(value);
+            match response.output_tool_calls() {
+                0 => serde_json::from_str(output.trim()).map_err(|_| {
+                    tracing::warn!(
+                        "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
+                    );
+                    StructuredOutputError::EmptyResponse
+                }),
+                submissions => {
+                    if submissions > 1 {
+                        tracing::warn!(
+                            "Multiple submit calls detected, using the first one. Providers / agents should only ensure one submit call."
+                        );
+                    }
+                    serde_json::from_str(&output)
+                        .map_err(|error| deserialization_error(&output, error))
+                }
             }
-            if submissions == 0 {
-                tracing::warn!(
-                    "The submit tool was not called. If this happens more than once, please ensure the model you are using is powerful enough to reliably call tools."
-                );
-                return Err(StructuredOutputError::EmptyResponse);
-            }
-            if submissions > 1 {
-                tracing::warn!(
-                    "Multiple submit calls detected, using the first one. Providers / agents should only ensure one submit call."
-                );
-            }
-            serde_json::from_str(&output).map_err(|error| deserialization_error(&output, error))
         }
     }
 }

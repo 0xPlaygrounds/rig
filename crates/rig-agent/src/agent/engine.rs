@@ -1047,21 +1047,19 @@ impl TurnSource for StreamingTurnSource {
                             // No hook resolved it: the run's policy, as the
                             // unary surface applies it (`Ignore` drops the call
                             // and goes on; `Fail` fails the run).
-                            let resolved = match hook_action {
+                            let action = hook_action.or_else(|| {
+                                match run.unhandled_invalid_tool_call() {
+                                    UnhandledInvalidToolCall::Fail => {
+                                        Some(InvalidToolCallAction::fail())
+                                    }
+                                    UnhandledInvalidToolCall::Ignore => None,
+                                }
+                            });
+                            let resolved = match action {
                                 Some(action) => {
                                     run.resolve_streamed_invalid_tool_call(&partial, &invalid, action)
                                 }
-                                None => match run.unhandled_invalid_tool_call() {
-                                    UnhandledInvalidToolCall::Fail => run
-                                        .resolve_streamed_invalid_tool_call(
-                                            &partial,
-                                            &invalid,
-                                            InvalidToolCallAction::fail(),
-                                        ),
-                                    UnhandledInvalidToolCall::Ignore => {
-                                        run.ignore_streamed_invalid_tool_call()
-                                    }
-                                },
+                                None => run.ignore_streamed_invalid_tool_call(),
                             };
                             let resolution = resolved?;
 

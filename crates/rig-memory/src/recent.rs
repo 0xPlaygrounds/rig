@@ -56,17 +56,14 @@ impl TokenBudget {
 
 impl Recent for TokenBudget {
     fn start(&self, messages: &[Arc<Message>]) -> usize {
-        let mut budget = self.max_tokens;
-        let mut start = messages.len();
-        for (index, message) in messages.iter().enumerate().rev() {
-            let cost = message_estimate(message);
-            if cost > budget {
-                break;
-            }
-            budget -= cost;
-            start = index;
-        }
-        start
+        let fits = messages
+            .iter()
+            .rev()
+            .scan(self.max_tokens, |left, message| {
+                *left = left.checked_sub(message_estimate(message))?;
+                Some(())
+            });
+        messages.len() - fits.count()
     }
 }
 

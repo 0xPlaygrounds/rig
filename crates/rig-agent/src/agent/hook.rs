@@ -689,21 +689,23 @@ impl DispatchAction {
     }
 }
 
+/// The name and JSON arguments of a tool-call effect.
+fn tool_call(kind: &EffectKind) -> Option<(&str, &str)> {
+    match kind {
+        EffectKind::ToolCall { name, args } => Some((name, args)),
+        _ => None,
+    }
+}
+
 impl<'a> DispatchEvent<'a> {
     /// The tool name, for a tool-call effect.
     pub fn tool_name(&self) -> Option<&'a str> {
-        match self.kind {
-            EffectKind::ToolCall { name, .. } => Some(name),
-            _ => None,
-        }
+        tool_call(self.kind).map(|(name, _)| name)
     }
 
     /// The JSON arguments (after earlier patches), for a tool-call effect.
     pub fn tool_args(&self) -> Option<&'a str> {
-        match self.kind {
-            EffectKind::ToolCall { args, .. } => Some(args),
-            _ => None,
-        }
+        tool_call(self.kind).map(|(_, args)| args)
     }
 
     /// The dispatch context, for a tool-call effect.
@@ -800,18 +802,12 @@ impl<'a> OutcomeEvent<'a> {
 
     /// The tool name, for a tool-call effect.
     pub fn tool_name(&self) -> Option<&'a str> {
-        match self.kind {
-            EffectKind::ToolCall { name, .. } => Some(name),
-            _ => None,
-        }
+        tool_call(self.kind).map(|(name, _)| name)
     }
 
     /// The effective JSON arguments, for a tool-call effect.
     pub fn tool_args(&self) -> Option<&'a str> {
-        match self.kind {
-            EffectKind::ToolCall { args, .. } => Some(args),
-            _ => None,
-        }
+        tool_call(self.kind).map(|(_, args)| args)
     }
 }
 

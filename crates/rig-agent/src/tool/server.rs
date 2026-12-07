@@ -46,6 +46,7 @@ struct RetrievalIndex {
     handler: rig_core::serve::ErasedHandler,
 }
 
+#[derive(Default)]
 struct ToolServerState {
     /// The registry's label, the owner segment of every key it mints.
     owner: String,
@@ -260,12 +261,7 @@ impl ToolServer {
             .unwrap_or_else(|| format!("tools#{}", NEXT_REGISTRY.fetch_add(1, Ordering::Relaxed)));
         let handle = ToolServerHandle(Arc::new(RwLock::new(ToolServerState {
             owner,
-            retrieval_indexes: Vec::new(),
-            toolset: ToolSet::default(),
-            managed_generations: HashMap::new(),
-            bindings: HashMap::new(),
-            tables: Vec::new(),
-            next_generation: 0,
+            ..Default::default()
         })));
         handle.extend(self);
         handle

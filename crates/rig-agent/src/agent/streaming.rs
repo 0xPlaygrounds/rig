@@ -422,31 +422,38 @@ pub enum StreamToStdoutError {
 pub async fn stream_to_stdout(
     stream: &mut StreamingResult,
 ) -> Result<PromptResponse, StreamToStdoutError> {
-    let mut stdout = std::io::stdout();
-    write!(stdout, "Response: ")?;
+    stream_to(&mut std::io::stdout(), stream).await
+}
+
+/// [`stream_to_stdout`], written to `out` instead of stdout.
+pub(crate) async fn stream_to(
+    out: &mut impl Write,
+    stream: &mut StreamingResult,
+) -> Result<PromptResponse, StreamToStdoutError> {
+    write!(out, "Response: ")?;
     while let Some(content) = stream.next().await {
         match content? {
             MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
                 text,
                 ..
             })) => {
-                write!(stdout, "{text}")?;
-                stdout.flush()?;
+                write!(out, "{text}")?;
+                out.flush()?;
             }
             MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::End {
                 content: AssistantContent::Reasoning(reasoning),
                 ..
             })) => {
-                write!(stdout, "{}", reasoning.text)?;
-                stdout.flush()?;
+                write!(out, "{}", reasoning.text)?;
+                out.flush()?;
             }
             MultiTurnStreamItem::FinalResponse(response) => return Ok(response),
             MultiTurnStreamItem::ModelTurnRetried { turn } => {
                 write!(
-                    stdout,
+                    out,
                     "\n[model turn {turn} rejected; retry requested]\nResponse: "
                 )?;
-                stdout.flush()?;
+                out.flush()?;
             }
             _ => {}
         }

@@ -419,37 +419,21 @@ fn torn_whole(store: &dyn Store, log: &str) -> Option<u64> {
 /// The names of the logs a restore skips: those retired, and the agents
 /// they spawned, all the way down.
 pub(crate) fn retired(logs: &[Folded]) -> HashSet<String> {
-    let logs = logs.iter().map(|log| {
-        let parent = log.header.parent.as_deref();
-        (log.name.as_str(), parent, log.retired)
-    });
-    skipped(logs).into_iter().map(str::to_owned).collect()
-}
-
-/// Of `logs`, each a log's name, its agent's parent and whether it was
-/// retired: those retired, and the agents they spawned, all the way down.
-pub(crate) fn skipped<'a>(
-    logs: impl Iterator<Item = (&'a str, Option<&'a str>, bool)>,
-) -> HashSet<&'a str> {
-    let logs: Vec<_> = logs.collect();
     let parents: HashMap<&str, Option<&str>> = logs
         .iter()
-        .map(|&(name, parent, _)| (name, parent))
+        .map(|log| (log.name.as_str(), log.header.parent.as_deref()))
         .collect();
     let gone: HashSet<&str> = logs
         .iter()
-        .filter(|&&(_, _, retired)| retired)
-        .map(|&(name, ..)| name)
+        .filter(|log| log.retired)
+        .map(|log| log.name.as_str())
         .collect();
-    let mut skipped = HashSet::new();
-    for &(name, ..) in &logs {
+    let skipped = logs.iter().map(|log| log.name.as_str()).filter(|name| {
         // Parents come from the logs' headers; the bound stops a corrupt store's loop.
-        let up = std::iter::successors(Some(name), |id| parents.get(id).copied().flatten());
-        if up.take(logs.len() + 1).any(|id| gone.contains(id)) {
-            skipped.insert(name);
-        }
-    }
-    skipped
+        let up = std::iter::successors(Some(*name), |id| parents.get(id).copied().flatten());
+        up.take(logs.len() + 1).any(|id| gone.contains(id))
+    });
+    skipped.map(str::to_owned).collect()
 }
 
 /// Where each log of `folded` ends.

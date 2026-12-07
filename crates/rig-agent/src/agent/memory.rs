@@ -23,13 +23,14 @@ use rig_memory::{AsyncStore, SessionError, load_async, save_async};
 
 /// An agent's store, behind the one box per load and save its `dyn`
 /// boundary costs.
-#[derive(Clone)]
-pub(crate) struct Memory(Arc<dyn Persist>);
+pub(crate) type Memory = Arc<dyn Persist>;
 
 /// [`load_async`] and [`save_async`] of one store type, erased.
-trait Persist: WasmCompatSend + WasmCompatSync {
+pub(crate) trait Persist: WasmCompatSend + WasmCompatSync {
+    /// The conversation the log `log` holds; an empty one when there is none.
     fn load<'a>(&'a self, log: &'a str) -> WasmBoxedFuture<'a, Result<Conversation, SessionError>>;
 
+    /// Appends the unsaved changes of `conversation` to the log `log`.
     fn save<'a>(
         &'a self,
         log: &'a str,
@@ -48,26 +49,6 @@ impl<S: AsyncStore + WasmCompatSend + WasmCompatSync> Persist for S {
         conversation: &'a mut Conversation,
     ) -> WasmBoxedFuture<'a, Result<(), SessionError>> {
         Box::pin(save_async(self, log, conversation))
-    }
-}
-
-impl Memory {
-    pub(crate) fn new(store: impl AsyncStore + WasmCompatSend + WasmCompatSync + 'static) -> Self {
-        Self(Arc::new(store))
-    }
-
-    /// The conversation the log `log` holds; an empty one when there is none.
-    pub(crate) async fn load(&self, log: &str) -> Result<Conversation, SessionError> {
-        self.0.load(log).await
-    }
-
-    /// Appends the unsaved changes of `conversation` to the log `log`.
-    pub(crate) async fn save(
-        &self,
-        log: &str,
-        conversation: &mut Conversation,
-    ) -> Result<(), SessionError> {
-        self.0.save(log, conversation).await
     }
 }
 

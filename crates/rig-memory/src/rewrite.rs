@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::blobs::{BLOBS, blob_names, named_blobs, put_blob, read_blob, store_change};
-use crate::format::{Body, Header, LogLines, LogRewrite, Meta, parse, write_change, write_meta};
+use crate::format::{Body, Header, LogLines, LogRewrite, Meta, Out, parse, write};
 use crate::session::{Fold, Folded, fold_lines, read_header, read_logs};
 use crate::writer::{refused, set_aside_tail};
 use crate::{Files, MemoryStore, SessionError, Stamp, Store};
@@ -503,7 +503,8 @@ pub(crate) fn map_record(
                 key,
                 value: Some(value),
             };
-            write_meta(&mut line, stamp, &state).map_err(|failure| failure.to_string())?;
+            write(&mut line, stamp, None, Out::Meta(&state))
+                .map_err(|failure| failure.to_string())?;
         }
         Body::Meta(_) => return Ok(None),
         Body::Change(mut recorded) => {
@@ -519,7 +520,7 @@ pub(crate) fn map_record(
             let stored = store_change(&recorded.change, put)
                 .map_err(|failure| format!("storing an image failed: {failure}"))?;
             let change = stored.as_ref().unwrap_or(&recorded.change);
-            write_change(&mut line, stamp, recorded.by.as_ref(), change)
+            write(&mut line, stamp, recorded.by.as_ref(), Out::Change(change))
                 .map_err(|failure| failure.to_string())?;
         }
     }
@@ -652,7 +653,8 @@ pub fn rewrite(
         header.lineage = Lineage::fresh();
         header.rewrites.push(LogRewrite { t, by: by.clone() });
         let mut bytes = Vec::with_capacity(mapped.body.len() + 256);
-        write_meta(&mut bytes, stamp, &Meta::Header(header)).map_err(io::Error::from)?;
+        write(&mut bytes, stamp, None, Out::Meta(&Meta::Header(header)))
+            .map_err(io::Error::from)?;
         bytes.extend_from_slice(&mapped.body);
         let new = LogLines::parse(bytes);
         if fold_lines(name, &new, Fold::WHOLE, &blob)?.is_none() {

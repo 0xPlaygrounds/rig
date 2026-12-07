@@ -412,7 +412,7 @@ impl AgentBuilder {
         + rig_core::wasm_compat::WasmCompatSync
         + 'static,
     ) -> Self {
-        self.config.memory = Some(super::memory::Memory::new(store));
+        self.config.memory = Some(Arc::new(store));
         self
     }
 
