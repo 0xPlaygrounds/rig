@@ -56,7 +56,7 @@ mod engine;
 pub mod hook;
 mod memory;
 pub mod runner;
-mod streaming;
+pub(crate) mod streaming;
 mod telemetry;
 mod tool;
 mod typed;

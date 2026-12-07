@@ -422,7 +422,14 @@ pub enum StreamToStdoutError {
 pub async fn stream_to_stdout(
     stream: &mut StreamingResult,
 ) -> Result<PromptResponse, StreamToStdoutError> {
-    let mut stdout = std::io::stdout();
+    stream_to(&mut std::io::stdout(), stream).await
+}
+
+/// [`stream_to_stdout`], written to `stdout`.
+pub(crate) async fn stream_to(
+    stdout: &mut impl Write,
+    stream: &mut StreamingResult,
+) -> Result<PromptResponse, StreamToStdoutError> {
     write!(stdout, "Response: ")?;
     while let Some(content) = stream.next().await {
         match content? {

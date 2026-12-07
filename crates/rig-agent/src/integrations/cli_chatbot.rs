@@ -7,14 +7,10 @@
 //! }
 //! ```
 
-use futures::StreamExt;
 use rig_core::message::Message;
 use std::io::{self, Write};
 
-use crate::{
-    agent::{Agent, MultiTurnStreamItem, PromptResponse, StreamToStdoutError},
-    streaming::{Item, StreamEvent},
-};
+use crate::agent::{Agent, PromptResponse, StreamToStdoutError, streaming::stream_to};
 
 /// A terminal chat loop over an [`Agent`] that streams each answer as it is
 /// produced; see [`ChatBot::run`].
@@ -83,7 +79,7 @@ impl ChatBot {
                     println!();
                     println!("========================== Response ============================");
 
-                    let response = self.request(input, &history).await?;
+                    let response = self.request(&mut stdout, input, &history).await?;
 
                     println!("================================================================");
                     println!();
@@ -102,9 +98,11 @@ impl ChatBot {
         Ok(())
     }
 
-    /// Stream one answer's text to stdout and return the run's response.
+    /// Stream one answer to `out` ([`stream_to_stdout`](crate::agent::stream_to_stdout))
+    /// and return the run's response.
     async fn request(
         &self,
+        out: &mut impl Write,
         prompt: &str,
         history: &[Message],
     ) -> Result<PromptResponse, StreamToStdoutError> {
@@ -115,20 +113,9 @@ impl ChatBot {
             .max_turns(self.max_turns)
             .stream();
 
-        while let Some(chunk) = response_stream.next().await {
-            match chunk? {
-                MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
-                    text,
-                    ..
-                })) => print!("{text}"),
-                MultiTurnStreamItem::FinalResponse(response) => {
-                    println!();
-                    return Ok(response);
-                }
-                _ => {}
-            }
-        }
-        Err(StreamToStdoutError::Incomplete)
+        let response = stream_to(out, &mut response_stream).await?;
+        writeln!(out)?;
+        Ok(response)
     }
 }
 
