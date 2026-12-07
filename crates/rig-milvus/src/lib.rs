@@ -20,7 +20,10 @@ use rig_core::{
     wasm_compat::WasmCompatSend,
 };
 use rig_reqwest::from_reqwest;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 
 /// Vector store backed by a [Milvus](https://milvus.io/) collection.
 ///
@@ -61,16 +64,35 @@ struct SearchRequest<'a> {
     #[serde(skip_serializing_if = "String::is_empty")]
     filter: String,
     anns_field: &'a str,
-    limit: usize,
+    limit: u64,
     output_fields: Vec<&'a str>,
 }
 
-/// Milvus search response envelope, generic over the row shape.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SearchResult<Row> {
+/// Milvus response envelope. `code` is zero on success, and otherwise
+/// `message` explains the failure.
+#[derive(Debug, Deserialize)]
+struct Envelope {
     code: i64,
-    data: Vec<Row>,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    data: serde_json::Value,
+}
+
+/// Decodes the data of an HTTP 200 body. A non-zero Milvus code is an error
+/// carrying the service's message.
+fn decode<T: DeserializeOwned>(body: &str) -> Result<T, VectorStoreError> {
+    let Envelope {
+        code,
+        message,
+        data,
+    } = serde_json::from_str(body)?;
+    if code != 0 {
+        let message = format!("Milvus code {code}: {message}");
+        return Err(VectorStoreError::ExternalAPIError(StatusCode::OK, message));
+    }
+
+    Ok(serde_json::from_value(data)?)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -160,43 +182,44 @@ impl MilvusVectorStore {
             data,
             filter,
             anns_field: "embedding",
-            limit: req.samples() as usize,
+            limit: req.samples(),
             output_fields,
         }
     }
 
-    /// Embeds the query and posts it to the search endpoint, returning the
-    /// decoded body. Any non-200 status is returned as an error with its body.
-    async fn search<T: for<'a> Deserialize<'a>>(
+    /// Posts a body to the `operation` entity endpoint and decodes the response
+    /// data. A non-200 status is an error carrying the response body.
+    async fn post_entity<T: DeserializeOwned>(
         &self,
-        req: &VectorSearchRequest<Filter>,
-        id_only: bool,
+        operation: &str,
+        body: &impl Serialize,
     ) -> Result<T, VectorStoreError> {
-        let embedding = self.model.embed_text(req.query()).await?;
-        let url = format!(
-            "{base_url}/v2/vectordb/entities/search",
-            base_url = self.base_url
-        );
-
-        let body = self.create_search_request(embedding.vec, req, id_only);
-
-        let mut client = self.client.post(url);
+        let url = format!("{}/v2/vectordb/entities/{operation}", self.base_url);
+        let mut request = self.client.post(url).body(serde_json::to_string(body)?);
         if let Some(ref token) = self.token {
-            client = client.header("Authorization", format!("Bearer {token}"));
+            request = request.header("Authorization", format!("Bearer {token}"));
         }
 
-        let body = serde_json::to_string(&body)?;
-
-        let res = client.body(body).send().await.map_err(from_reqwest)?;
-
-        if res.status() != StatusCode::OK {
-            let status = res.status();
-            let text = res.text().await.map_err(from_reqwest)?;
-
+        let res = request.send().await.map_err(from_reqwest)?;
+        let status = res.status();
+        let text = res.text().await.map_err(from_reqwest)?;
+        if status != StatusCode::OK {
             return Err(VectorStoreError::ExternalAPIError(status, text));
         }
 
-        Ok(res.json().await.map_err(from_reqwest)?)
+        decode(&text)
+    }
+
+    /// Embeds the query and returns the rows the search endpoint reports.
+    async fn search<Row: DeserializeOwned>(
+        &self,
+        req: &VectorSearchRequest<Filter>,
+        id_only: bool,
+    ) -> Result<Vec<Row>, VectorStoreError> {
+        let embedding = self.model.embed_text(req.query()).await?;
+        let body = self.create_search_request(embedding.vec, req, id_only);
+
+        self.post_entity("search", &body).await
     }
 }
 
@@ -205,11 +228,6 @@ impl InsertDocuments for MilvusVectorStore {
         &self,
         documents: Vec<(Doc, Vec<Embedding>)>,
     ) -> Result<(), VectorStoreError> {
-        let url = format!(
-            "{base_url}/v2/vectordb/entities/insert",
-            base_url = self.base_url
-        );
-
         let data =
             rig_core::vector_store::flatten_embedded(documents, |json_document, embedding| {
                 Ok(CreateRecord {
@@ -219,23 +237,8 @@ impl InsertDocuments for MilvusVectorStore {
                 })
             })?;
 
-        let mut client = self.client.post(url);
-        if let Some(ref token) = self.token {
-            client = client.header("Authorization", format!("Bearer {token}"));
-        }
-
-        let insert_request = self.create_insert_request(data);
-
-        let body = serde_json::to_string(&insert_request)?;
-
-        let res = client.body(body).send().await.map_err(from_reqwest)?;
-
-        if res.status() != StatusCode::OK {
-            let status = res.status();
-            let text = res.text().await.map_err(from_reqwest)?;
-
-            return Err(VectorStoreError::ExternalAPIError(status, text));
-        }
+        self.post_entity::<IgnoredAny>("insert", &self.create_insert_request(data))
+            .await?;
 
         Ok(())
     }
@@ -249,10 +252,9 @@ impl VectorStoreIndex for MilvusVectorStore {
         &self,
         req: VectorSearchRequest<Filter>,
     ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let json: SearchResult<SearchResultData<T>> = self.search(&req, false).await?;
+        let rows: Vec<SearchResultData<T>> = self.search(&req, false).await?;
 
-        let res = json
-            .data
+        let res = rows
             .into_iter()
             .map(|x| VectorSearchResult {
                 score: x.distance,
@@ -269,10 +271,9 @@ impl VectorStoreIndex for MilvusVectorStore {
         &self,
         req: VectorSearchRequest<Filter>,
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let json: SearchResult<SearchResultDataOnlyId> = self.search(&req, true).await?;
+        let rows: Vec<SearchResultDataOnlyId> = self.search(&req, true).await?;
 
-        let res = json
-            .data
+        let res = rows
             .into_iter()
             .map(|x| VectorSearchIdResult {
                 score: x.distance,
@@ -283,3 +284,6 @@ impl VectorStoreIndex for MilvusVectorStore {
         Ok(res)
     }
 }
+
+#[cfg(test)]
+mod tests;

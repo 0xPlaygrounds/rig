@@ -154,7 +154,7 @@ pub(crate) fn expand_rig_tool(
     // Generated locals must not shadow the original function, even in a nested scope.
     let arguments_ident = format_ident!("args", span = Span::mixed_site());
     let context_ident = format_ident!("_context", span = Span::mixed_site());
-    let mut context: Option<(&syn::PatType, syn::Ident)> = None;
+    let mut context: Option<&syn::Ident> = None;
 
     for arg in input_fn.sig.inputs.iter() {
         let syn::FnArg::Typed(pat_type) = arg else {
@@ -180,7 +180,7 @@ pub(crate) fn expand_rig_tool(
                     "the `ToolContext` parameter must be a plain identifier",
                 ));
             };
-            context = Some((pat_type, param_ident.ident.clone()));
+            context = Some(&param_ident.ident);
             call_arguments.push(quote! { #context_ident });
             continue;
         }
@@ -204,55 +204,38 @@ pub(crate) fn expand_rig_tool(
 
     // Validate `params(...)` and `required(...)` names against the actual
     // parameter list so a typo cannot silently alter the advertised schema.
-    let model_names: Vec<String> = model_params
-        .iter()
-        .map(|param| param.ident.to_string())
-        .collect();
-    let context_name = context.as_ref().map(|(_, ident)| ident.to_string());
-
-    let validate_name = |ident: &syn::Ident| -> syn::Result<()> {
-        let name = ident.to_string();
-        if Some(&name) == context_name.as_ref() {
+    let model_param = |ident: &syn::Ident| -> syn::Result<&ModelParam> {
+        if context == Some(ident) {
             return Err(syn::Error::new_spanned(
                 ident,
                 "`ToolContext` is host-only and cannot be listed in `params(...)` or `required(...)`",
             ));
         }
-        if !model_names.contains(&name) {
-            return Err(syn::Error::new_spanned(
-                ident,
-                format!("`{name}` does not match any parameter of `{fn_name_str}`"),
-            ));
-        }
-        Ok(())
+        model_params
+            .iter()
+            .find(|param| param.ident == ident)
+            .ok_or_else(|| {
+                syn::Error::new_spanned(
+                    ident,
+                    format!("`{ident}` does not match any parameter of `{fn_name_str}`"),
+                )
+            })
     };
 
     for (ident, _) in &args.param_descriptions {
-        validate_name(ident)?;
+        model_param(ident)?;
     }
-    if let Some(required) = &args.required {
-        for ident in required {
-            validate_name(ident)?;
-            // Reject required Option fields because serde and schemars would
-            // otherwise treat the field as optional despite the directive.
-            if model_params
-                .iter()
-                .any(|param| param.optional && param.ident == ident)
-            {
-                return Err(syn::Error::new_spanned(
-                    ident,
-                    "an `Option` parameter cannot be listed in `required(...)`; \
-                     drop the `Option` or omit it",
-                ));
-            }
+    for ident in args.required.iter().flatten() {
+        // Reject required Option fields because serde and schemars would
+        // otherwise treat the field as optional despite the directive.
+        if model_param(ident)?.optional {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "an `Option` parameter cannot be listed in `required(...)`; \
+                 drop the `Option` or omit it",
+            ));
         }
     }
-
-    // Requiredness must agree between the schema and deserializer.
-    let explicit_required: Option<Vec<String>> = args
-        .required
-        .as_ref()
-        .map(|list| list.iter().map(std::string::ToString::to_string).collect());
 
     let field_tokens: Vec<TokenStream> = model_params
         .iter()
@@ -270,9 +253,10 @@ pub(crate) fn expand_rig_tool(
                 quote! { #[schemars(description = #default_desc)] }
             };
 
-            let is_required = match &explicit_required {
+            // Requiredness must agree between the schema and deserializer.
+            let is_required = match &args.required {
                 None => !param.optional,
-                Some(required) => required.contains(&name),
+                Some(required) => required.contains(ident),
             };
             // Optional schema fields need matching deserialization defaults;
             // missing Default implementations must fail at compile time.

@@ -12,17 +12,17 @@ pub use types::{
 };
 
 use reqwest::Client;
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use tracing::instrument;
 use types::ApiResponse;
 
-/// Reads a response body, logs it, and unwraps the API envelope. `what` names
-/// the operation in log and error messages.
-async fn unwrap_api<T: DeserializeOwned>(
-    response: reqwest::Response,
+/// Sends a request, logs the response body, and unwraps the API envelope.
+/// `what` names the operation in log and error messages.
+async fn execute<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
     what: &str,
 ) -> Result<T, VectorizeError> {
-    let response_text = response.text().await?;
+    let response_text = request.send().await?.text().await?;
     tracing::debug!("Raw Vectorize {} response: {}", what, response_text);
 
     parse_api(&response_text, what)
@@ -86,95 +86,69 @@ impl VectorizeClient {
         )
     }
 
+    /// Posts a JSON body to an index endpoint with the bearer token.
+    /// `operation` names the call in log and error messages.
+    async fn post<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        body: &impl Serialize,
+        operation: &str,
+    ) -> Result<T, VectorizeError> {
+        let request = self
+            .http_client
+            .post(format!("{}/{endpoint}", self.index_url()))
+            .bearer_auth(&self.api_token)
+            .json(body);
+
+        execute(request, operation).await
+    }
+
     /// Runs a similarity query against the index.
     #[instrument(skip(self, request), fields(index = %self.index_name, top_k = request.top_k))]
     pub async fn query(&self, request: QueryRequest) -> Result<QueryResult, VectorizeError> {
-        let url = format!("{}/query", self.index_url());
-
         tracing::debug!("Sending query request to Vectorize");
 
-        let response = self
-            .http_client
-            .post(&url)
-            .bearer_auth(&self.api_token)
-            .json(&request)
-            .send()
-            .await?;
-
-        unwrap_api(response, "query").await
+        self.post("query", &request, "query").await
     }
 
     /// Inserts vectors, replacing any sharing an existing identifier. The API
     /// accepts up to five thousand vectors per request.
     #[instrument(skip(self, request), fields(index = %self.index_name, count = request.vectors.len()))]
     pub async fn upsert(&self, request: UpsertRequest) -> Result<UpsertResult, VectorizeError> {
-        let url = format!("{}/upsert", self.index_url());
-
         tracing::debug!(
             "Sending upsert request to Vectorize with {} vectors",
             request.vectors.len()
         );
 
-        let response = self
-            .http_client
-            .post(&url)
-            .bearer_auth(&self.api_token)
-            .json(&request)
-            .send()
-            .await?;
-
-        unwrap_api(response, "upsert").await
+        self.post("upsert", &request, "upsert").await
     }
 
     /// Deletes the identified vectors. The API accepts up to a thousand
     /// identifiers per request.
     #[instrument(skip(self, ids), fields(index = %self.index_name, count = ids.len()))]
     pub async fn delete_by_ids(&self, ids: Vec<String>) -> Result<DeleteResult, VectorizeError> {
-        let url = format!("{}/delete_by_ids", self.index_url());
+        self.post("delete_by_ids", &DeleteByIdsRequest { ids }, "delete")
+            .await
+    }
 
-        let request = DeleteByIdsRequest { ids };
-
-        let response = self
-            .http_client
-            .post(&url)
+    /// Builds the list request. Absent parameters are omitted and present
+    /// ones are percent-encoded.
+    fn list_request(&self, limit: Option<u32>, cursor: Option<&str>) -> reqwest::RequestBuilder {
+        self.http_client
+            .get(format!("{}/list", self.index_url()))
+            .query(&(("count", limit), ("cursor", cursor)))
             .bearer_auth(&self.api_token)
-            .json(&request)
-            .send()
-            .await?;
-
-        unwrap_api(response, "delete").await
     }
 
     /// Lists one page of vector identifiers, at most `limit` of them. The
-    /// response cursor requests the following page. `cursor` is placed in the
-    /// query string without escaping.
+    /// response cursor requests the following page.
     #[instrument(skip(self), fields(index = %self.index_name))]
     pub async fn list_vectors(
         &self,
         limit: Option<u32>,
         cursor: Option<&str>,
     ) -> Result<ListVectorsResult, VectorizeError> {
-        let mut url = format!("{}/list", self.index_url());
-
-        let mut query_params = Vec::new();
-        if let Some(limit) = limit {
-            query_params.push(format!("count={limit}"));
-        }
-        if let Some(cursor) = cursor {
-            query_params.push(format!("cursor={cursor}"));
-        }
-        if !query_params.is_empty() {
-            url = format!("{}?{}", url, query_params.join("&"));
-        }
-
-        let response = self
-            .http_client
-            .get(&url)
-            .bearer_auth(&self.api_token)
-            .send()
-            .await?;
-
-        unwrap_api(response, "list").await
+        execute(self.list_request(limit, cursor), "list").await
     }
 }
 

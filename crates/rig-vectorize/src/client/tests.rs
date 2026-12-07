@@ -1,4 +1,4 @@
-use super::{VectorizeError, parse_api};
+use super::{VectorizeClient, VectorizeError, parse_api};
 
 #[test]
 fn parse_api_unwraps_successful_envelope() {
@@ -32,4 +32,26 @@ fn parse_api_errors_on_missing_result() {
         }
         other => panic!("expected ApiError, got {other:?}"),
     }
+}
+
+#[test]
+fn list_request_keeps_a_cursor_as_one_parameter() {
+    let client = VectorizeClient::new("account", "index", "token");
+    let cursor = "a&b=c+d";
+
+    let request = client
+        .list_request(Some(5), Some(cursor))
+        .build()
+        .expect("list request");
+    let pairs: Vec<(String, String)> = request.url().query_pairs().into_owned().collect();
+    assert_eq!(
+        pairs,
+        [
+            ("count".to_string(), "5".to_string()),
+            ("cursor".to_string(), cursor.to_string())
+        ]
+    );
+
+    let bare = client.list_request(None, None).build().expect("bare list");
+    assert_eq!(bare.url().query(), None);
 }
