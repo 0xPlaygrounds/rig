@@ -152,9 +152,9 @@ pub(crate) const fn effort_wire(effort: Effort, allow_max: bool) -> &'static str
     }
 }
 
-/// Sums `input` and `output` tokens when both are reported.
+/// Sums `input` and `output` tokens when both are reported and fit in `u64`.
 pub(crate) fn sum_io(input: Option<u64>, output: Option<u64>) -> Option<u64> {
-    input.zip(output).map(|(input, output)| input + output)
+    input?.checked_add(output?)
 }
 
 /// The harness task's ends of the channels wired into [`Running`].
@@ -444,3 +444,6 @@ impl Stderr {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -56,6 +56,8 @@ pub struct PromptHistory {
     pub file: Option<Arc<dyn Files>>,
     /// The prompts recorded since the last save.
     unsaved: Vec<String>,
+    /// Whether the last append failed and may have left a partial line on disk.
+    append_failed: bool,
 }
 
 impl PromptHistory {
@@ -81,13 +83,16 @@ impl PromptHistory {
             entries,
             file: Some(files),
             unsaved: Vec::new(),
+            append_failed: false,
         }
     }
 
     /// Rewrites each prompt, those still to be saved too, that `rewrite`
     /// returns a new text for, such as one with its secrets redacted: a
     /// filter between [`HistorySystems::Record`] and [`HistorySystems::Save`]
-    /// that changes prompts instead of leaving them out.
+    /// that changes prompts instead of leaving them out. Any prompts that
+    /// become equal after rewriting are deduplicated by their last
+    /// occurrence.
     pub fn rewrite(&mut self, rewrite: impl Fn(&str) -> Option<String>) {
         for prompt in self.entries.iter_mut().chain(&mut self.unsaved) {
             if let Some(rewritten) = rewrite(prompt) {
@@ -116,10 +121,16 @@ impl PromptHistory {
 
 /// Keeps only the last occurrence of each distinct prompt, preserving order.
 fn dedup_last(entries: &mut Vec<String>) {
-    let mut seen = HashSet::new();
-    entries.reverse();
-    entries.retain(|entry| seen.insert(entry.clone()));
-    entries.reverse();
+    let keep: Vec<bool> = {
+        let mut seen = HashSet::with_capacity(entries.len());
+        entries
+            .iter()
+            .rev()
+            .map(|entry| seen.insert(entry.as_str()))
+            .collect()
+    };
+    let mut keep = keep.into_iter().rev();
+    entries.retain(|_| keep.next().unwrap_or(false));
 }
 
 /// Loads the history kept in the project's [`PluginData`], before any
@@ -219,13 +230,24 @@ pub(crate) fn save(mut history: ResMut<PromptHistory>) {
         return;
     }
     if let Some(file) = history.file.clone() {
-        let kept = history
+        let kept: Vec<&String> = history
             .unsaved
             .iter()
-            .filter(|text| history.entries.contains(text));
-        if let Err(failure) = jsonl::append(&Kept(file, HISTORY_FILE), kept) {
-            warn!("could not save the prompt history: {failure}");
-            return;
+            .filter(|text| history.entries.contains(text))
+            .collect();
+        if !kept.is_empty() {
+            let target = Kept(file, HISTORY_FILE);
+            let result = if history.append_failed {
+                jsonl::append_from_new_line(&target, kept)
+            } else {
+                jsonl::append(&target, kept)
+            };
+            if let Err(failure) = result {
+                history.bypass_change_detection().append_failed = true;
+                warn!("could not save the prompt history: {failure}");
+                return;
+            }
+            history.append_failed = false;
         }
     }
     history.unsaved.clear();

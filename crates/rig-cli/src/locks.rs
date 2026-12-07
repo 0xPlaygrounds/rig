@@ -32,8 +32,9 @@ impl Drop for Run {
     }
 }
 
-/// Kills reload-kept process groups, removes held builds, and removes `run`
-/// unless a failed run left a log. Call only with `run`'s lock held or free.
+/// Best-effort cleanup for `run`: kills reload-kept process groups, removes
+/// held builds, and removes `run` unless a failed run left a log, ignoring
+/// individual errors. Call only with `run`'s lock held or free.
 fn clean_run(run: &RunDir) {
     run.kill_left_groups().ok();
     fs::remove_dir_all(builds(run)).ok();
