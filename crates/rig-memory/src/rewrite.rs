@@ -1,7 +1,7 @@
 //! Rewriting a session's saved history in place ([`rewrite`]) through a
 //! [`Rewrite`]: [`Strings`] maps every string, [`Messages`] only messages.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::blobs::{BLOBS, blob_names, named_blobs, put_blob, read_blob, store_change};
-use crate::format::{Body, Header, LogLines, LogRewrite, Meta, parse, write_change, write_meta};
+use crate::format::{Body, Header, LogLines, LogRewrite, Meta, Out, parse, write};
 use crate::session::{Fold, Folded, fold_lines, read_header, read_logs};
 use crate::writer::{refused, set_aside_tail};
 use crate::{Files, MemoryStore, SessionError, Stamp, Store};
@@ -161,27 +161,14 @@ pub fn map_strings(value: &mut Value, f: &dyn Fn(&mut String) -> bool) -> bool {
             .iter_mut()
             .fold(false, |changed, item| map_strings(item, f) | changed),
         Value::Object(map) => {
-            let mut changed = map
-                .values_mut()
-                .fold(false, |changed, item| map_strings(item, f) | changed);
-            let renamed: Vec<(String, String)> = map
-                .keys()
-                .filter_map(|key| {
-                    let mut new = key.clone();
-                    f(&mut new).then(|| (key.clone(), new))
+            let mut changed = false;
+            *map = std::mem::take(map)
+                .into_iter()
+                .map(|(mut key, mut item)| {
+                    changed |= map_strings(&mut item, f) | f(&mut key);
+                    (key, item)
                 })
                 .collect();
-            if !renamed.is_empty() {
-                let renamed: HashMap<String, String> = renamed.into_iter().collect();
-                *map = std::mem::take(map)
-                    .into_iter()
-                    .map(|(key, item)| match renamed.get(&key) {
-                        Some(new) => (new.clone(), item),
-                        None => (key, item),
-                    })
-                    .collect();
-                changed = true;
-            }
             changed
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
@@ -503,7 +490,8 @@ pub(crate) fn map_record(
                 key,
                 value: Some(value),
             };
-            write_meta(&mut line, stamp, &state).map_err(|failure| failure.to_string())?;
+            write(&mut line, stamp, None, Out::Meta(&state))
+                .map_err(|failure| failure.to_string())?;
         }
         Body::Meta(_) => return Ok(None),
         Body::Change(mut recorded) => {
@@ -519,7 +507,7 @@ pub(crate) fn map_record(
             let stored = store_change(&recorded.change, put)
                 .map_err(|failure| format!("storing an image failed: {failure}"))?;
             let change = stored.as_ref().unwrap_or(&recorded.change);
-            write_change(&mut line, stamp, recorded.by.as_ref(), change)
+            write(&mut line, stamp, recorded.by.as_ref(), Out::Change(change))
                 .map_err(|failure| failure.to_string())?;
         }
     }
@@ -652,7 +640,8 @@ pub fn rewrite(
         header.lineage = Lineage::fresh();
         header.rewrites.push(LogRewrite { t, by: by.clone() });
         let mut bytes = Vec::with_capacity(mapped.body.len() + 256);
-        write_meta(&mut bytes, stamp, &Meta::Header(header)).map_err(io::Error::from)?;
+        write(&mut bytes, stamp, None, Out::Meta(&Meta::Header(header)))
+            .map_err(io::Error::from)?;
         bytes.extend_from_slice(&mapped.body);
         let new = LogLines::parse(bytes);
         if fold_lines(name, &new, Fold::WHOLE, &blob)?.is_none() {

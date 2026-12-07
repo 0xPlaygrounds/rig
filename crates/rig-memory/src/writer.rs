@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rig_core::conversation::{Change, ChangeRecord, Conversation, Lineage, MessageId};
+use rig_core::conversation::{Author, Change, ChangeRecord, Conversation, Lineage, MessageId};
 use serde_json::Value;
 
 use crate::blobs::{PutBlob, put_blob, read_blob, store_change};
 use crate::fork::turn_cut;
-use crate::format::{Header, LogLines, Meta, SESSION, write_change, write_meta};
+use crate::format::{Header, LogLines, Meta, Out, SESSION, write};
 use crate::session::{
     End, Fold, Folded, ends, fold_all, fold_lines, log_lines, read_header, read_logs, repairs,
     retired, session_of,
@@ -39,6 +39,22 @@ pub(crate) struct Log {
     /// Its bytes in the store, so a write is refused once another writer
     /// changed it.
     len: u64,
+}
+
+impl Log {
+    /// A log that goes on after `folded`, `len` bytes in the store.
+    fn continuing(folded: &Folded, len: u64, depth: usize) -> Self {
+        Self {
+            depth,
+            next_seq: folded.next_seq,
+            started: true,
+            state: folded.state.clone(),
+            lineage: folded.header.lineage,
+            changes: folded.conversation.revision(),
+            len,
+            ..Self::default()
+        }
+    }
 }
 
 /// The records of every log, before and after they are written.
@@ -73,16 +89,7 @@ impl Book {
                 parents.get(parent).copied().flatten()
             });
             let known = ancestors.take_while(|parent| parents.contains_key(parent));
-            let kept = Log {
-                depth: known.take(folded.len()).count(),
-                next_seq: log.next_seq,
-                started: true,
-                state: log.state.clone(),
-                lineage: log.header.lineage,
-                changes: log.conversation.revision(),
-                len: log.len,
-                ..Log::default()
-            };
+            let kept = Log::continuing(log, log.len, known.take(folded.len()).count());
             book.logs.insert(log.name.clone(), kept);
             book.next_n = book.next_n.max(log.next_n);
         }
@@ -119,43 +126,39 @@ impl Book {
         if !self.logs.contains_key(name) {
             let depth = |parent| self.logs.get(parent).map_or(0, |log: &Log| log.depth + 1);
             let header = Header::new(name, parent);
-            let mut log = Log {
+            let log = Log {
                 depth: parent.map_or(0, depth),
                 lineage: header.lineage,
                 ..Log::default()
             };
             let header = Meta::Header(header);
-            let stamp = Stamp {
-                n: self.next_n,
-                seq: 0,
-                t: now_ms(),
-            };
-            if let Err(failure) = write_meta(&mut log.pending, stamp, &header) {
-                self.failure = Some(failure.to_string());
+            self.logs.insert(name.to_owned(), log);
+            if !self.append(name, now_ms(), None, Out::Meta(&header)) {
+                self.logs.remove(name);
                 return None;
             }
-            log.next_seq += 1;
-            self.next_n += 1;
-            self.logs.insert(name.to_owned(), log);
         }
         self.logs.get_mut(name)
     }
 
     /// Queues `meta` for the log `name`; whether it was queued.
     fn meta(&mut self, name: &str, meta: &Meta) -> bool {
-        if self.opened(name, None).is_none() {
-            return false;
-        }
-        let n = self.next_n;
+        self.opened(name, None).is_some() && self.append(name, now_ms(), None, Out::Meta(meta))
+    }
+
+    /// Queues the next record of the log `name`, made at `t`: `body` by
+    /// `by`. Whether it was queued: a record that is not stops the logging.
+    fn append(&mut self, name: &str, t: u64, by: Option<&Author>, body: Out<'_>) -> bool {
         let Some(log) = self.logs.get_mut(name) else {
+            self.failure = Some("no log".to_owned());
             return false;
         };
         let stamp = Stamp {
-            n,
+            n: self.next_n,
             seq: log.next_seq,
-            t: now_ms(),
+            t,
         };
-        match write_meta(&mut log.pending, stamp, meta) {
+        match write(&mut log.pending, stamp, by, body) {
             Ok(()) => {
                 log.next_seq += 1;
                 self.next_n += 1;
@@ -204,8 +207,7 @@ impl Book {
         }
         let mut queued = Vec::with_capacity(changes.len());
         for recorded in stamp_all(changes) {
-            if let Err(failure) = self.queue(put, name, &recorded) {
-                self.failure = Some(failure);
+            if !self.queue(put, name, &recorded) {
                 break;
             }
             queued.push(recorded);
@@ -219,28 +221,20 @@ impl Book {
         queued
     }
 
-    /// Queues `recorded`, its images stored as blobs, for the log `name`.
-    fn queue(
-        &mut self,
-        put: &mut PutBlob<'_>,
-        name: &str,
-        recorded: &ChangeRecord,
-    ) -> Result<(), String> {
-        let stored = store_change(&recorded.change, put)
-            .map_err(|failure| format!("storing an image failed: {failure}"))?;
-        let change = stored.as_ref().unwrap_or(&recorded.change);
-        let n = self.next_n;
-        let log = self.logs.get_mut(name).ok_or("no log")?;
-        let stamp = Stamp {
-            n,
-            seq: log.next_seq,
-            t: recorded.at.unwrap_or_default(),
-        };
-        write_change(&mut log.pending, stamp, recorded.by.as_ref(), change)
-            .map_err(|failure| failure.to_string())?;
-        log.next_seq += 1;
-        self.next_n += 1;
-        Ok(())
+    /// Queues `recorded`, its images stored as blobs, for the log `name`;
+    /// whether it was queued.
+    fn queue(&mut self, put: &mut PutBlob<'_>, name: &str, recorded: &ChangeRecord) -> bool {
+        match store_change(&recorded.change, put) {
+            Ok(stored) => {
+                let change = Out::Change(stored.as_ref().unwrap_or(&recorded.change));
+                let at = recorded.at.unwrap_or_default();
+                self.append(name, at, recorded.by.as_ref(), change)
+            }
+            Err(failure) => {
+                self.failure = Some(format!("storing an image failed: {failure}"));
+                false
+            }
+        }
     }
 
     /// Queues the saved value `key` of the log `name` when it changed;
@@ -316,7 +310,7 @@ impl Book {
                 ..stamp
             };
             let header = Meta::Header(Header::new(to, None));
-            write_meta(&mut bytes, stamp, &header).map_err(io::Error::from)?;
+            write(&mut bytes, stamp, None, Out::Meta(&header)).map_err(io::Error::from)?;
             let start = usize::try_from(start).unwrap_or(usize::MAX);
             bytes.extend_from_slice(lines.prefix(cut).get(start..).unwrap_or_default());
         } else if through.is_some() {
@@ -337,15 +331,7 @@ impl Book {
         let folded = fold_lines(to, &copy, Fold::WHOLE, &read)?
             .ok_or_else(|| refuse(format!("the copy of the log `{from}` is empty")))?;
         refused(to, store.append_log(to, 0, copy.prefix(u64::MAX)))?;
-        let log = Log {
-            next_seq: folded.next_seq,
-            started: true,
-            state: folded.state.clone(),
-            lineage: folded.header.lineage,
-            changes: folded.conversation.revision(),
-            len: copy.len(),
-            ..Log::default()
-        };
+        let log = Log::continuing(&folded, copy.len(), 0);
         self.logs.insert(to.to_owned(), log);
         Ok(folded)
     }

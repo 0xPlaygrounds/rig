@@ -432,8 +432,8 @@ pub(crate) fn format_file_operations(read_files: &[String], modified_files: &[St
     ];
     let mut text = String::new();
     for (tag, files) in lists {
-        let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        let files: Vec<&str> = files.into_iter().filter(|path| is_listed(path)).collect();
+        let files = files.iter().map(String::as_str);
+        let files: Vec<&str> = files.filter(|path| is_listed(path)).collect();
         if !files.is_empty() {
             text.push_str(&format!("\n\n<{tag}>\n{}\n</{tag}>", files.join("\n")));
         }
@@ -719,12 +719,8 @@ pub fn summarization_request(
     let request = CompletionRequest::new(Message::user(prompt))
         .preamble(system.to_owned())
         .options(options);
-    let most = match max_output {
-        Some(exact) => Some(exact),
-        None => spec
-            .output_limit()
-            .map(|most| clamp_max_tokens(spec, input, u64::from(most))),
-    };
+    let fitted = |most| clamp_max_tokens(spec, input, u64::from(most));
+    let most = max_output.or_else(|| spec.output_limit().map(fitted));
     Ok(match most {
         Some(most) => request.max_tokens(most),
         None => request,

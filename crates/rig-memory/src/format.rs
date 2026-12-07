@@ -347,28 +347,13 @@ struct Line<'a> {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Out<'a> {
+pub(crate) enum Out<'a> {
     Meta(&'a Meta),
     Change(&'a Change),
 }
 
-/// Writes a meta record line, newline included, to `out`.
-pub(crate) fn write_meta(out: &mut Vec<u8>, stamp: Stamp, meta: &Meta) -> serde_json::Result<()> {
-    write(out, stamp, None, Out::Meta(meta))
-}
-
-/// Writes a change line, newline included, to `out`.
-pub(crate) fn write_change(
-    out: &mut Vec<u8>,
-    stamp: Stamp,
-    by: Option<&Author>,
-    change: &Change,
-) -> serde_json::Result<()> {
-    write(out, stamp, by, Out::Change(change))
-}
-
-/// Writes a line, newline included, to `out`.
-fn write(
+/// Writes a line, `body` by `by`, newline included, to `out`.
+pub(crate) fn write(
     out: &mut Vec<u8>,
     stamp: Stamp,
     by: Option<&Author>,
