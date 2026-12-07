@@ -330,6 +330,7 @@ before each thing it asks of the edge.
 | The link's `Closed` is read | the hand-over before the read; nothing after the step | what the step given `Closed` returns, and the session is over | kept if the step returned `Ok`: ended by the peer. Dropped if it returned an error | what was taken before the read; an abort for an error |
 | A read fails | the hand-over before the read; nothing after the step | what the step given `Failed` returns, and the session is over | dropped, before the step | an abort, after what was taken before |
 | The edge fails in a hand-over: readiness, a send, a lane end, a datagram, a flush, the shutdown, a status it refuses | what went before the error | the error | dropped | what was taken, then an abort |
+| The edge refuses at readiness and `Link::holds` says it has a frame, a datagram or a lane event to read, in a turn's hand-over with no close asked for and no step that returned `Break` | what went before the refusal, and nothing after it | the turn goes on: to its input before a read, `Continue` after a step | open | what was taken |
 | A lane is stuck, with no close begun | nothing in that hand-over | `Stuck` | dropped (never opened, if the dial was pending) | an abort |
 | A check of the close's bound finds it spent | nothing more: a hand-over in progress stops before its next act, and the next hand-over, of a turn or of `Session::close`, ends at once. An act asked inside the bound keeps its answer: a shutdown's `Ok` settles the close | `CloseTimedOut` | dropped (never opened, if the dial was pending) | what the close had sent, then an abort |
 
@@ -349,6 +350,11 @@ What follows from the table:
   kept, so what was queued is handed over by `Session::close`. After `Failed`, a failed step (one given
   `Closed` too) or an abort the link is dropped, and it is abandoned.
 - A completed dial and a stream that ended or failed are not polled again, by a later close either.
+- An edge that learns of its connection's end before its session read what came before it refuses at
+  readiness and holds those reads. A session that reads again is given them first, one a turn, and the edge
+  refuses again at each hand-over: the session ends with the refusal at the first one that finds nothing
+  held. A close, and a step that returned `Break`, read no more: there the refusal ends the session at once.
+  A folded link learns of its end by reading it and a plain reply is offered nothing, so neither ever holds.
 
 Once a step called `Tx::close` the link is not read (turn rule 5). Two things follow:
 

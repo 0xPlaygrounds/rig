@@ -251,6 +251,14 @@ pub trait Link<D, U, L: Lane = Sole>: WasmCompatSend + 'static {
         lane: L,
     ) -> Poll<Result<(), ProviderError>>;
 
+    /// Whether `poll_recv` has a frame, a datagram or a lane event to give
+    /// now. Asked when `poll_ready` refused: an edge that learns of its
+    /// connection's end before its session read what came before it says
+    /// so, and a session that reads again reads that first.
+    fn holds(&self) -> bool {
+        false
+    }
+
     /// Take one frame after `Ready`. Taken is committed to the transport,
     /// not delivered. An error is not a hand-over, and fails the link.
     fn start_send(self: Pin<&mut Self>, lane: L, frame: U) -> Result<(), ProviderError>;

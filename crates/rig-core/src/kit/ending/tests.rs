@@ -254,6 +254,7 @@ where
                 self.memory.script().blocked.retain(|held| *held != lane);
             }
             (Op::Breaks, _) => self.memory.script().broken = true,
+            (Op::Ends, _) => self.memory.script().gone = self.kind.lanes(),
             (Op::Settles(settles), _) => self.memory.script().settles = settles,
             (Op::Flushes(flushes), _) => self.memory.script().flushes = flushes,
             (Op::Opens(opens), _) => {
@@ -939,4 +940,63 @@ fn a_turn_that_is_pending_holds_one_timer_for_the_earliest_time_it_must_look_aga
     };
     both(Op::Command(waits));
     assert_eq!(both(Op::Turn), [13 * sec]);
+}
+
+#[test]
+fn a_refusal_at_readiness_waits_for_what_an_edge_that_knows_of_its_end_still_holds() {
+    let says = Do {
+        reliable: 1,
+        ..Do::default()
+    };
+    let held = [Op::Deliver(Do::default()), Op::Deliver(Do::default())];
+    let begun = [Op::Turn, Op::Command(says), held[0], held[1], Op::Ends];
+    // A session that reads is told both frames in order, then ends with the refusal of its own.
+    let clock = Manual::capped(READS);
+    let ops = [&begun[..], &[Op::Turn; 3]].concat();
+    let (real, model, calls) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
+    let told = [Went::Continue, Went::Continue];
+    assert_eq!(
+        calls,
+        [&told[..], &[Went::Continue, Went::Failed, Went::Break]].concat()
+    );
+    assert_eq!(
+        real.seen,
+        [Saw::Opened, Saw::Command, Saw::Frame, Saw::Frame]
+    );
+    assert_eq!(
+        (model.seen, real.edge()),
+        (real.seen, (Vec::new(), 0, None))
+    );
+    // A close reads nothing: it has the refusal at once, whatever its bound.
+    for stuck in [Limits::default().stuck, None] {
+        let (clock, setup) = (Manual::capped(READS), Setup::open(Kind::Lanes));
+        let (mut real, mut model, _) = pinned::<Wire>(Setup { stuck, ..setup }, &clock, &begun);
+        assert_eq!((real.close(), model.close()), (Went::Failed, Went::Failed));
+        assert_eq!(
+            (real.seen, clock.now()),
+            (vec![Saw::Opened, Saw::Command], std::time::Duration::ZERO)
+        );
+    }
+    // A step that ends the session reads no more either: its hand-over has the refusal.
+    let last = Do {
+        flow: Flow::Break,
+        ..Do::default()
+    };
+    let clock = Manual::capped(READS);
+    let ops = [
+        Op::Turn,
+        Op::Command(says),
+        Op::Deliver(last),
+        held[0],
+        Op::Ends,
+        Op::Turn,
+    ];
+    let (real, _, calls) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
+    assert_eq!((calls.last(), real.seen.len()), (Some(&Went::Failed), 3));
+    // A folded link learns of its end by reading it: nothing changes for it.
+    let clock = Manual::capped(READS);
+    let ops = [&begun[..], &[Op::Turn; 2]].concat();
+    let (real, _, calls) = pinned::<Wire>(Setup::open(Kind::Folded), &clock, &ops);
+    assert_eq!(calls.get(2..), Some(&[Went::Continue, Went::Continue][..]));
+    assert_eq!(real.edge(), (vec![(false, false)], 0, None));
 }

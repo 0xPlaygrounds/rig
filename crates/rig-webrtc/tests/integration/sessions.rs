@@ -591,27 +591,50 @@ fn pinned_a_close_after_the_peer_acknowledged_and_ended_is_ok_apart_and_closed_i
 }
 
 #[test]
-fn pinned_a_peers_end_fails_a_session_with_a_frame_queued_before_it_reads_what_the_edge_held() {
+fn a_peers_end_reaches_a_session_with_a_frame_queued_after_what_the_edge_held() {
     for queued in [false, true] {
         let mut w = World::new().up();
         w.b.talk.tell(w.clock.now(), Say::Text("held".into()));
+        w.b.talk.tell(w.clock.now(), Say::Text("too".into()));
         w.b.mic.play(w.clock.now(), Codec::Pcmu, 1, 1);
         settle(&w.clock, &mut w.b.seats());
         settle(&w.clock, &mut [&mut w.a.mic]);
-        assert_eq!(w.net.wires().waiting(0), 0, "the edge holds both");
+        assert_eq!(w.net.wires().waiting(0), 0, "the edge holds all three");
         drop(w.b);
         if queued {
             w.a.talk.tell(w.clock.now(), Say::Text("queued".into()));
             w.a.ear.tell(w.clock.now(), Cut);
         }
         settle(&w.clock, &mut w.a.seats());
-        let got = (w.a.talk.events().concat(), heard(&w.a.ear.events()));
-        // Queued, the channel's frame is refused before a read, and the stop drops what was held.
+        let got = (w.a.talk.events(), heard(&w.a.ear.events()));
+        // Queued, the channel's session is told what was held, in order, and then has its
+        // frame's refusal; the stop drops what the track held.
         let closed = !w.a.talk.ended() && matches!(w.a.talk.failure(), Error::Closed);
-        let held = (!queued).then(|| ("held".into(), vec![1]));
-        assert_eq!((closed, got), (queued, held.unwrap_or_default()));
+        let frames = if queued { vec![] } else { vec![1] };
+        assert_eq!(
+            (closed, got),
+            (queued, (vec!["held".into(), "too".into()], frames))
+        );
         assert!(w.a.ear.ended() && w.a.mic.ended());
     }
+}
+
+#[test]
+fn a_close_with_a_frame_queued_after_the_peers_end_is_refused_at_once_and_reads_nothing() {
+    let mut w = World::new().up();
+    w.b.talk.tell(w.clock.now(), Say::Text("held".into()));
+    settle(&w.clock, &mut w.b.seats());
+    drop(w.b);
+    settle(&w.clock, &mut [&mut w.a.mic]);
+    assert!(w.a.mic.ended(), "this side knows of the end");
+    w.a.talk.tell(w.clock.now(), Say::Text("queued".into()));
+    let at = w.clock.now();
+    let refused = close(w.a.talk.session, &w.clock, &mut [&mut w.a.mic]).err();
+    assert!(matches!(
+        refused.as_ref().and_then(cause),
+        Some(Error::Closed)
+    ));
+    assert_eq!(w.clock.now(), at);
 }
 
 #[test]

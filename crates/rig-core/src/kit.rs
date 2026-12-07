@@ -45,6 +45,9 @@ pub struct Script<P: Protocol> {
     /// Whether the sending side failed: readiness, a lane end, a flush and a
     /// close each return [`ProviderError::Truncated`].
     pub broken: bool,
+    /// Whether the connection ended and the edge knows: a link with real
+    /// lanes refuses at readiness, and holds what `inbound` has before its end.
+    pub gone: bool,
     /// Whether the next read, once `inbound` is empty, fails with
     /// [`ProviderError::Truncated`]. It fails once.
     pub cut: bool,
@@ -120,6 +123,7 @@ impl<P: Protocol> Default for Memory<P> {
             flushes: true,
             settles: true,
             broken: false,
+            gone: false,
             cut: false,
             refuses: false,
             overread: false,
@@ -226,7 +230,16 @@ impl<P: Protocol> Link<P::Down, P::Up, P::Lane> for Memory<P> {
         cx: &mut Context<'_>,
         lane: P::Lane,
     ) -> Poll<Result<(), ProviderError>> {
+        if self.own().gone {
+            return Poll::Ready(Err(ProviderError::Truncated));
+        }
         self.ready(cx, lane)
+    }
+
+    fn holds(&self) -> bool {
+        let script = self.own();
+        let held = |next: &Recv<_, _>| !matches!(next, Recv::Closed(_));
+        script.gone && script.inbound.front().is_some_and(held)
     }
 
     fn start_send(self: Pin<&mut Self>, lane: P::Lane, frame: P::Up) -> Result<(), ProviderError> {

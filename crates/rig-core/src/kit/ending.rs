@@ -145,6 +145,9 @@ pub enum Op {
     Unblock(bool),
     /// The edge's sending side fails.
     Breaks,
+    /// The connection ends and a link with real lanes knows at once: it
+    /// refuses at readiness, and holds what the peer sent and was not read.
+    Ends,
     /// Whether the edge's shutdown settles, from now.
     Settles(bool),
     /// Whether the edge's flush returns, from now.
@@ -281,6 +284,7 @@ pub struct Model {
     timer: Option<Duration>,
     cut: bool,
     broken: bool,
+    gone: bool,
     settles: bool,
     flushes: bool,
     /// A folded link's sink, whether it holds a frame its flush has not
@@ -325,6 +329,7 @@ impl Model {
             timer: None,
             cut: setup.once == Some(false),
             broken: false,
+            gone: false,
             settles: true,
             flushes: true,
             sink: Sink::Open,
@@ -398,6 +403,7 @@ impl Model {
             Op::Block(side) => self.lane(side).blocked = true,
             Op::Unblock(side) => self.lane(side).blocked = false,
             Op::Breaks => self.broken = true,
+            Op::Ends => self.gone = self.setup.kind.lanes(),
             Op::Settles(settles) => self.settles = settles,
             Op::Flushes(flushes) => self.flushes = flushes,
             Op::Opens(opens) => self.setup.opens = self.setup.opens.or(Some(opens)),
@@ -615,6 +621,7 @@ impl Model {
         }
         let last = matches!(saw, Saw::Closed(_) | Saw::Failed);
         let mut flow = self.step(saw, plan);
+        self.over = flow != Went::Continue;
         if flow != Went::Failed
             && !last
             && self.pending()
@@ -681,6 +688,11 @@ impl Model {
             // offered only inside the budget: past it, it waits for the next poll.
             let queued = self.lanes.iter().any(|lane| !lane.queue.is_empty());
             let offered = queued && *budget > 0;
+            if self.gone && offered {
+                // A session that reads again reads what the edge holds first: the refusal comes back.
+                let held = matches!(self.inbound.front(), Some(Peer::Frame(_) | Peer::Stray));
+                return (closing || self.over || !held).then_some(Went::Failed);
+            }
             match self.sink {
                 Sink::Shutting { .. } | Sink::Closed if offered => return Some(Went::Unsupported),
                 Sink::Open if self.broken => {
@@ -993,7 +1005,7 @@ pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
     // A link that opens is, one time in three, given to the session already open.
     let accepted = setup.opens == Some(true) && next(3) == 0;
     let setup = Setup { accepted, ..setup };
-    let op = |next: &mut dyn FnMut(u64) -> u64, owner: bool| match next(44) {
+    let op = |next: &mut dyn FnMut(u64) -> u64, owner: bool| match next(45) {
         0..=9 if owner => Op::Turn,
         10..=15 if owner => Op::Command(plan(next, 10)),
         16 if owner => Op::Abort,
@@ -1011,6 +1023,7 @@ pub fn sequence(seed: u64, len: usize) -> (Setup, Vec<Op>, Vec<Op>) {
         38 => Op::Advance(unit / 2),
         39 => Op::Advance(unit),
         40 | 41 => Op::Flushes(false),
+        42 => Op::Ends,
         _ => Op::Flushes(true),
     };
     let ops = (0..len).map(|_| op(&mut next, true)).collect();

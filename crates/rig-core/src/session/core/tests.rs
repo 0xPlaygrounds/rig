@@ -332,7 +332,7 @@ fn drive(s: &mut Sess, w: &mut World, mut resume: Resume<Plan, Fake>) -> Out {
                     true => Poll::Pending,
                     false => Poll::Ready(Ok(())),
                 };
-                Resume::Ready(then, ready)
+                Resume::Ready(then, ready, false)
             }
             Act::Send(_, _, frame, then) => {
                 w.trace.push((w.now, Did::Send));

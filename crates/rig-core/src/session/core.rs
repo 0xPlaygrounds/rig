@@ -258,7 +258,8 @@ pub(crate) enum Resume<M: Machine, E: Edge> {
     Close,
     Dialed(Dialing, Dialed<E>),
     Read(Reading, Polled<Recv<DownOf<M>, LaneOf<M>>>),
-    Ready(Offering<LaneOf<M>>, Polled<()>),
+    /// The readiness, and whether the edge that refused holds something to read.
+    Ready(Offering<LaneOf<M>>, Polled<()>, bool),
     Sent(Handing<LaneOf<M>>, Result<(), ProviderError>),
     Posted(Posting, Result<Sent, ProviderError>),
     Ended(Ending, Result<(), ProviderError>),
@@ -335,8 +336,10 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
                     self.given(now, run, due, input)
                 }
             },
-            Resume::Ready(Offering(hand, lane, next), ready) => match ready {
+            Resume::Ready(Offering(hand, lane, next), ready, held) => match ready {
                 Poll::Pending => self.renew(now, hand, |core, hand| core.frames(now, hand, next)),
+                // A session that reads again reads what the edge holds first: the refusal comes back.
+                Poll::Ready(Err(_)) if held && self.reads(hand.why) => self.rest(now, hand),
                 Poll::Ready(Err(error)) => self.ended(Err(error)),
                 // The bound is asked before the frame leaves its lane.
                 Poll::Ready(Ok(())) => {
@@ -450,6 +453,11 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
             Ok(_within) => then(self, Hand { _within, ..hand }),
             Err(spent) => self.ended(Err(spent.into())),
         }
+    }
+
+    /// Whether the session reads after a hand-over: not in a close, nor once a step ended it.
+    fn reads(&self, why: Why) -> bool {
+        !self.tx.close.asked() && !matches!(why, Why::After(ControlFlow::Break(())))
     }
 
     /// The top of a turn: a hand-over when anything waits, then an input.

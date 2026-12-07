@@ -720,7 +720,9 @@ impl<M: Machine> Session<M> {
                     Resume::Read(then, link.link().poll_recv(cx))
                 }
                 Act::Ready(link, lane, then) => {
-                    Resume::Ready(then, link.link().poll_ready(cx, lane))
+                    let ready = link.link().poll_ready(cx, lane);
+                    let held = matches!(ready, Poll::Ready(Err(_))) && link.link().holds();
+                    Resume::Ready(then, ready, held)
                 }
                 Act::Send(link, lane, frame, then) => {
                     Resume::Sent(then, link.link().start_send(lane, frame.taken()))

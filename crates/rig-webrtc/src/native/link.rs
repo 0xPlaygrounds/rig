@@ -108,6 +108,14 @@ impl<L: Lane> Link<String, String, L> for ChannelLink<L> {
         })
     }
 
+    /// The messages read before the connection's end are the session's before that end is.
+    fn holds(&self) -> bool {
+        self.0.shared.with(|peer| {
+            let state = &peer.stack.state;
+            state.failed.is_none() && !state.messages.is_empty()
+        })
+    }
+
     fn start_send(self: Pin<&mut Self>, lane: L, frame: String) -> Result<(), ProviderError> {
         self.0.shared.sound()?;
         // The stack gives an empty message its place in the order and sends nothing.
