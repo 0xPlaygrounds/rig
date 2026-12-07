@@ -332,15 +332,9 @@ fn forward(mut pipe: impl Read, tag: Tag, lines: &Sender<OutputLine>) {
             }
         };
         pending.extend_from_slice(buffer.get(..read).unwrap_or_default());
-        let mut start = 0;
-        while let Some(end) = pending.get(start..).and_then(piece_end) {
-            let piece = pending.get(start..start + end).unwrap_or_default();
-            if lines.send(tag(piece.to_vec())).is_err() {
-                return;
-            }
-            start += end;
+        if !drain_pieces(&mut pending, tag, lines) {
+            return;
         }
-        pending.drain(..start);
     }
     if !pending.is_empty() {
         lines.send(tag(pending)).ok();
@@ -410,17 +404,26 @@ fn forward_both(
                 }
                 continue;
             }
-            let mut start = 0;
-            while let Some(end) = pending.get(start..).and_then(piece_end) {
-                let piece = pending.get(start..start + end).unwrap_or_default();
-                if lines.send(tag(piece.to_vec())).is_err() {
-                    return;
-                }
-                start += end;
+            if !drain_pieces(pending, *tag, lines) {
+                return;
             }
-            pending.drain(..start);
         }
     }
+}
+
+/// Sends each whole piece at the start of `pending` ([`piece_end`]) on,
+/// tagged, and keeps the rest; whether the receiver is still there.
+fn drain_pieces(pending: &mut Vec<u8>, tag: Tag, lines: &Sender<OutputLine>) -> bool {
+    let mut start = 0;
+    while let Some(end) = pending.get(start..).and_then(piece_end) {
+        let piece = pending.get(start..start + end).unwrap_or_default();
+        if lines.send(tag(piece.to_vec())).is_err() {
+            return false;
+        }
+        start += end;
+    }
+    pending.drain(..start);
+    true
 }
 
 /// The last piece of a pipe whose read failed: `pending`, the line it was
@@ -801,7 +804,7 @@ impl Process {
         let running = self.group.running();
         self.group.0.store(0, Ordering::SeqCst);
         #[cfg(unix)]
-        if running || ledger().listed.contains(&self.child.id()) {
+        if running || ledger().groups.contains_key(&self.child.id()) {
             kill_group_of(self.child.id());
         }
         #[cfg(not(unix))]
@@ -901,7 +904,7 @@ fn stop_groups(ids: Vec<u32>) {
     signal_listed(&ids, Signal::Terminate);
     let grace = {
         let mut ledger = ledger();
-        ledger.stopping.extend(&ids);
+        ledger.mark_stopping(&ids, true);
         ledger.grace(&ids)
     };
     let later = ids.clone();
@@ -920,17 +923,14 @@ fn stop_groups(ids: Vec<u32>) {
 /// they were.
 fn killed(ids: &[u32]) {
     signal_listed(ids, Signal::Kill);
-    let mut ledger = ledger();
-    for id in ids {
-        ledger.stopping.remove(id);
-    }
+    ledger().mark_stopping(ids, false);
 }
 
 /// Sends `signal` to each of the groups `ids` the ledger still lists: one
 /// it took off is empty or killed, and its id may name another group.
 fn signal_listed(ids: &[u32], signal: Signal) {
     let ledger = ledger();
-    for id in ids.iter().filter(|id| ledger.listed.contains(id)) {
+    for id in ids.iter().filter(|id| ledger.groups.contains_key(id)) {
         #[cfg(unix)]
         signal_group(*id, signal);
         #[cfg(not(unix))]
@@ -1022,27 +1022,27 @@ pub const LEDGER_VARIABLE: &str = "RIG_PROCESS_LEDGER";
 const SWEEP: Duration = Duration::from_secs(1);
 
 /// The groups the agent owns. A group is listed from its start until it is
-/// killed or found empty; `left` holds the listed ones whose leader exited
-/// with members still in them, checked every [`SWEEP`].
+/// killed or found empty.
 struct Ledger {
-    /// The file [`record_groups`] mirrors `listed` in.
+    /// The file [`record_groups`] mirrors the listed groups in.
     path: Option<PathBuf>,
-    listed: BTreeSet<u32>,
-    left: BTreeSet<u32>,
-    /// Groups asked to stop and killed after their grace if they still
-    /// run ([`stop_groups`]).
-    stopping: BTreeSet<u32>,
-    /// The grace of each listed group ([`Spawn::grace`]).
-    graces: BTreeMap<u32, Duration>,
+    groups: BTreeMap<u32, Listed>,
     sweeping: bool,
+}
+
+/// A listed group: its grace ([`Spawn::grace`]), whether its leader exited
+/// with members still in it, which is checked every [`SWEEP`], and whether
+/// it was asked to stop, to be killed after its grace ([`stop_groups`]).
+#[derive(Default)]
+struct Listed {
+    grace: Duration,
+    left: bool,
+    stopping: bool,
 }
 
 static LEDGER: Mutex<Ledger> = Mutex::new(Ledger {
     path: None,
-    listed: BTreeSet::new(),
-    left: BTreeSet::new(),
-    stopping: BTreeSet::new(),
-    graces: BTreeMap::new(),
+    groups: BTreeMap::new(),
     sweeping: false,
 });
 
@@ -1053,8 +1053,21 @@ fn ledger() -> MutexGuard<'static, Ledger> {
 impl Ledger {
     /// The longest grace of the groups `ids`, at least [`STOP_GRACE`].
     fn grace(&self, ids: &[u32]) -> Duration {
-        let graces = ids.iter().filter_map(|id| self.graces.get(id)).copied();
+        let graces = ids.iter().filter_map(|id| Some(self.groups.get(id)?.grace));
         graces.fold(STOP_GRACE, Duration::max)
+    }
+
+    /// The listed groups `pick` picks.
+    fn ids(&self, pick: impl Fn(&Listed) -> bool) -> Vec<u32> {
+        let picked = self.groups.iter().filter(|(_, group)| pick(group));
+        picked.map(|(&id, _)| id).collect()
+    }
+
+    /// Marks those of `ids` listed as asked to stop, or no more.
+    fn mark_stopping(&mut self, ids: &[u32], stopping: bool) {
+        for (_, group) in self.groups.iter_mut().filter(|(id, _)| ids.contains(id)) {
+            group.stopping = stopping;
+        }
     }
 
     /// Mirrors the list in the file, if one is kept; a file that cannot be
@@ -1063,7 +1076,7 @@ impl Ledger {
         let Some(path) = &self.path else {
             return;
         };
-        let text: String = self.listed.iter().map(|id| format!("{id}\n")).collect();
+        let text: String = self.groups.keys().map(|id| format!("{id}\n")).collect();
         let written = path.with_extension("tmp");
         std::fs::write(&written, text)
             .and_then(|()| std::fs::rename(&written, path))
@@ -1073,8 +1086,7 @@ impl Ledger {
     /// Lists `id` as a group left behind by its leader, and checks it
     /// from now on until it is empty.
     fn keep_left(&mut self, id: u32) {
-        self.listed.insert(id);
-        self.left.insert(id);
+        self.groups.entry(id).or_default().left = true;
         if !std::mem::replace(&mut self.sweeping, true) {
             let swept = thread::Builder::new()
                 .name("rig-process-sweep".to_owned())
@@ -1111,10 +1123,7 @@ pub fn record_groups(path: impl Into<PathBuf>, adopted: impl IntoIterator<Item =
 /// kills it as it is dropped. A job started with `setsid` is in a session
 /// of its own and is not owned. A blocking call.
 pub fn end_left() {
-    let ids: Vec<u32> = {
-        let ledger = ledger();
-        ledger.left.union(&ledger.stopping).copied().collect()
-    };
+    let ids = ledger().ids(|group| group.left || group.stopping);
     end(&ids);
 }
 
@@ -1123,7 +1132,7 @@ pub fn end_left() {
 /// stop (`SIGTERM`), waits at most [`STOP_GRACE`] for them to empty, then
 /// kills what is left (`SIGKILL`). A blocking call.
 pub fn end_stopping() {
-    let ids: Vec<u32> = ledger().stopping.iter().copied().collect();
+    let ids = ledger().ids(|group| group.stopping);
     end(&ids);
 }
 
@@ -1152,8 +1161,9 @@ fn ledger_path() -> Option<PathBuf> {
 /// gives it.
 fn list(id: u32, grace: Duration) {
     let mut ledger = ledger();
-    ledger.graces.insert(id, grace);
-    if ledger.listed.insert(id) {
+    let fresh = !ledger.groups.contains_key(&id);
+    ledger.groups.entry(id).or_default().grace = grace;
+    if fresh {
         ledger.write();
     }
 }
@@ -1161,10 +1171,7 @@ fn list(id: u32, grace: Duration) {
 /// Takes the group `id` off the list.
 fn unlist(id: u32) {
     let mut ledger = ledger();
-    ledger.left.remove(&id);
-    ledger.stopping.remove(&id);
-    ledger.graces.remove(&id);
-    if ledger.listed.remove(&id) {
+    if ledger.groups.remove(&id).is_some() {
         ledger.write();
     }
 }
@@ -1186,22 +1193,14 @@ fn sweep() {
     loop {
         thread::sleep(SWEEP);
         let mut ledger = ledger();
-        let empty: Vec<u32> = ledger
-            .left
-            .iter()
-            .copied()
-            .filter(|&id| !has_members(id))
-            .collect();
-        for id in &empty {
-            ledger.left.remove(id);
-            ledger.listed.remove(id);
-            ledger.stopping.remove(id);
-            ledger.graces.remove(id);
-        }
-        if !empty.is_empty() {
+        let before = ledger.groups.len();
+        ledger
+            .groups
+            .retain(|&id, group| !group.left || has_members(id));
+        if ledger.groups.len() != before {
             ledger.write();
         }
-        if ledger.left.is_empty() {
+        if !ledger.groups.values().any(|group| group.left) {
             ledger.sweeping = false;
             return;
         }
