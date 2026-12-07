@@ -376,6 +376,106 @@ async fn an_expired_shared_prefix_cache_is_replaced() {
     assert!(stuck.leases().is_empty());
 }
 
+/// A request extension a test puts on a request to find it again.
+#[derive(Clone)]
+struct Marker;
+
+/// Lets its [`CacheServer`] answer, keeping each request's HTTP version and
+/// whether it carried a [`Marker`]. With a `refusal`, a cache create fails
+/// while opening with that body under a 400. With `at_opening`, an error a
+/// reply would yield as its first frame fails the opening instead.
+#[derive(Clone, Default)]
+struct Phased {
+    server: CacheServer,
+    refusal: Option<&'static str>,
+    at_opening: bool,
+    seen: Arc<Mutex<Vec<(http::Version, bool)>>>,
+}
+
+impl Phased {
+    /// A caching model over this transport, two calls in: the second made
+    /// `cachedContents/cache-1`, unless creates are refused, and read it.
+    async fn warmed(
+        &self,
+        book: &CacheBook,
+    ) -> crate::driver::Model<
+        super::super::completion::GenerateContent,
+        crate::client::gemini_caching::Caching<Self>,
+    > {
+        use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
+
+        let wire = GenerateContent::new(GeminiConfig::new("test-key"), "gemini-2.5-flash");
+        let model = crate::driver::Model::new(wire, self.clone()).caching(book);
+        for n in [0, 1] {
+            model.call(ask(n)).await.expect("the call answers");
+        }
+        model
+    }
+}
+
+/// A question on a preamble long enough to cache.
+fn ask(n: u64) -> crate::completion::CompletionRequest {
+    crate::completion::CompletionRequest::new(format!("question {n}")).preamble("x".repeat(8192))
+}
+
+impl crate::driver::Transport<super::super::completion::GenerateContent> for Phased {
+    fn send(
+        &self,
+        payload: crate::wire::Encoded,
+        exchange: crate::driver::Exchange,
+    ) -> crate::driver::Opening<crate::wire::WireFrame> {
+        use crate::driver::Opening;
+        use crate::error::ProviderError;
+        use futures::StreamExt;
+
+        let request = &payload.request;
+        let marked = request.extensions().get::<Marker>().is_some();
+        crate::lock(&self.seen).push((request.version(), marked));
+        if let Some(body) = self.refusal
+            && request.uri().path().ends_with("/cachedContents")
+        {
+            let status = http::StatusCode::BAD_REQUEST;
+            return Opening::failed(ProviderError::from_http_response(status, body));
+        }
+        let opening = self.server.send(payload, exchange);
+        if !self.at_opening {
+            return opening;
+        }
+        Opening::new(async move {
+            let mut opened = opening.await?;
+            match opened.frames.next_frame().await {
+                Some(Err(error)) => Err(error),
+                first => Ok(opened.map_frames(|rest| futures::stream::iter(first).chain(rest))),
+            }
+        })
+    }
+}
+
+/// A refused create records the provider's own message, also when the
+/// transport reports the refusal while opening.
+#[tokio::test]
+async fn a_create_refused_while_opening_keeps_the_providers_message() {
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let transport = Phased {
+        refusal: Some(r#"{"error":{"code":400,"message":"the content is too small"}}"#),
+        ..Phased::default()
+    };
+    transport.warmed(&book).await;
+
+    let failures: Vec<_> = (book.events().into_iter())
+        .filter_map(|event| match event {
+            CacheEvent::CreateFailed {
+                status, message, ..
+            } => Some((status, message)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        [(Some(400), "the content is too small".to_owned())]
+    );
+}
+
 /// A late 403, retire or extend for an old cache leaves the replacement
 /// that took its digest as it is. The old cache stays the book's to delete:
 /// it may still be alive on the server, so closing the book deletes it too.

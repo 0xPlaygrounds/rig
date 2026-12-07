@@ -131,76 +131,42 @@ fn with_body(payload: &Encoded, bytes: Vec<u8>) -> Result<Encoded, ProviderError
     })
 }
 
-/// A `cachedContents` reply: its status (when it failed) and its body.
-struct Reply {
-    status: Option<u16>,
-    body: String,
-    error: Option<String>,
+/// Whether the provider said the cache `error` is about is gone.
+fn gone(error: &ProviderError) -> bool {
+    use http::StatusCode;
+    let status = error.provider_response_status();
+    matches!(status, Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND))
 }
 
 impl<T> Caching<T>
 where
     T: Transport<GenerateContent>,
 {
-    /// Send one `cachedContents` request through the inner transport.
-    async fn resource(&self, method: http::Method, path: &str, body: Option<Vec<u8>>) -> Reply {
+    /// Send one `cachedContents` request through the inner transport. Returns
+    /// the reply's body.
+    async fn resource(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<String, ProviderError> {
         let request = self
             .config
             .request(method, path)
             .header("Content-Type", "application/json")
-            .body(Body::Bytes(body.unwrap_or_default()));
-        let request = match request {
-            Ok(request) => request,
-            Err(error) => {
-                return Reply {
-                    status: None,
-                    body: String::new(),
-                    error: Some(error.to_string()),
-                };
-            }
-        };
+            .body(Body::Bytes(body.unwrap_or_default()))
+            .map_err(ProviderError::request)?;
         let exchange = Exchange {
             mode: Mode::Unary,
             extensions: http::Extensions::new(),
         };
-        let opened = match self
-            .inner
-            .send(Encoded::new(request, Framing::Whole), exchange)
-            .await
-        {
-            Ok(opened) => opened,
-            Err(error) => {
-                return Reply {
-                    status: error.provider_response_status().map(|s| s.as_u16()),
-                    body: String::new(),
-                    error: Some(error.to_string()),
-                };
-            }
-        };
-        let mut frames = opened.frames;
+        let request = Encoded::new(request, Framing::Whole);
+        let mut frames = self.inner.send(request, exchange).await?.frames;
         let mut body = String::new();
         while let Some(frame) = frames.next_frame().await {
-            match frame {
-                Ok(frame) => body.push_str(&frame.as_str()),
-                Err(error) => {
-                    return Reply {
-                        status: error
-                            .provider_response_status()
-                            .map(|status| status.as_u16()),
-                        body: error
-                            .provider_response_body()
-                            .unwrap_or_default()
-                            .to_owned(),
-                        error: Some(error.to_string()),
-                    };
-                }
-            }
+            body.push_str(&frame?.as_str());
         }
-        Reply {
-            status: None,
-            body,
-            error: None,
-        }
+        Ok(body)
     }
 
     async fn delete(&self, lease: &Lease) {
@@ -210,8 +176,10 @@ where
             tracing::warn!(target: "gemini.cache", name = %lease.name, "cache delete timed out");
             return;
         };
-        if reply.error.is_some() && reply.status != Some(403) && reply.status != Some(404) {
-            let status = reply.status.unwrap_or_default();
+        if let Err(error) = reply
+            && !gone(&error)
+        {
+            let status = error.provider_response_status().map_or(0, |s| s.as_u16());
             tracing::warn!(target: "gemini.cache", name = %lease.name, status, "cache delete failed");
             return;
         }
@@ -228,8 +196,8 @@ where
                 Some(body),
             )
             .await;
-        if reply.error.is_some() {
-            if matches!(reply.status, Some(403 | 404)) && self.book.owns(lease) {
+        if let Err(error) = reply {
+            if gone(&error) && self.book.owns(lease) {
                 self.book.lost(lease);
             }
             return self.book.owns(lease);
@@ -273,23 +241,27 @@ where
         let reply = self
             .resource(http::Method::POST, "/v1beta/cachedContents", Some(body))
             .await;
-        if reply.error.is_some() {
-            #[derive(Deserialize)]
-            struct Envelope {
-                error: ErrorBody,
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                #[derive(Deserialize)]
+                struct Envelope {
+                    error: ErrorBody,
+                }
+                #[derive(Deserialize)]
+                struct ErrorBody {
+                    message: String,
+                }
+                let message = error
+                    .provider_response_body()
+                    .and_then(|body| known(classify_untyped_line::<Envelope>(body.as_bytes())))
+                    .map_or_else(|| error.to_string(), |envelope| envelope.error.message);
+                let status = error.provider_response_status().map(|s| s.as_u16());
+                self.book
+                    .create_failed(&plan.line, plan.coverable, status, message);
+                return None;
             }
-            #[derive(Deserialize)]
-            struct ErrorBody {
-                message: String,
-            }
-            let message = known(classify_untyped_line::<Envelope>(reply.body.as_bytes()))
-                .map(|envelope| envelope.error.message)
-                .or(reply.error)
-                .unwrap_or_default();
-            self.book
-                .create_failed(&plan.line, plan.coverable, reply.status, message);
-            return None;
-        }
+        };
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Resource {
@@ -303,7 +275,7 @@ where
             #[serde(default)]
             total_token_count: u64,
         }
-        let resource = known(classify_untyped_line::<Resource>(reply.body.as_bytes()))?;
+        let resource = known(classify_untyped_line::<Resource>(reply.as_bytes()))?;
         let tokens = resource
             .usage_metadata
             .map_or(0, |usage| usage.total_token_count);
