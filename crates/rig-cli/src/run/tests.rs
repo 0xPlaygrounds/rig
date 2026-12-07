@@ -1513,9 +1513,10 @@ cp {newer} \"$RIG_HOME/bin/newer\" && mv \"$RIG_HOME/bin/newer\" \"$RIG_HOME/bin
 
 /// Runs `home`'s staged build, a ready trial running `then`, as a one-shot
 /// session while `good.tmp` is a directory, which makes a promote fail.
-/// Returns how long the run took, and what it ended with.
+/// Returns how long the run took, and the agent's exit code if the run ended
+/// without a launcher error.
 #[cfg(unix)]
-fn promote_blocked(home: &Home, then: &str) -> (Duration, Result<()>) {
+fn promote_blocked(home: &Home, then: &str) -> (Duration, Result<ExitCode>) {
     let started = std::time::Instant::now();
     let ended = locks::hold_run(home).and_then(|run| {
         fs::create_dir_all(home.bin().join("good.tmp").join("x"))?;
@@ -1547,21 +1548,33 @@ echo trial >/dev/null
             claimed,
             running,
         )
-        .map(drop)
+        .map(|ended| ended.code)
     });
     (started.elapsed(), ended)
 }
 
-/// A promote that fails while the ready trial runs is retried, so the
-/// trial becomes good once the obstruction is gone and the run ends well.
+/// A promote that fails while the ready trial runs is retried before the
+/// agent exits, so the live child observes `good` become the trial once the
+/// obstruction is gone and the run ends cleanly.
 #[cfg(unix)]
 #[test]
 fn a_failed_promote_is_retried_while_the_agent_runs() {
     let home = builds("promote-retry", "", "exit 0");
-    let (_, ended) = promote_blocked(&home, "sleep 1\nrm -rf \"$RIG_HOME/bin/good.tmp\"\nsleep 1");
+    let (_, ended) = promote_blocked(
+        &home,
+        "sleep 1
+rm -rf \"$RIG_HOME/bin/good.tmp\"
+i=0
+while [ $i -lt 50 ]; do
+    grep -q 'echo trial' \"$RIG_HOME/bin/good\" && exit 0
+    sleep 0.1
+    i=$((i + 1))
+done
+exit 1",
+    );
     let good = fs::read_to_string(home.good()).unwrap_or_default();
     fs::remove_dir_all(home.root()).ok();
-    assert!(ended.is_ok(), "{:?}", ended.err());
+    assert_eq!(ended.as_ref().ok(), Some(&ExitCode::SUCCESS), "{ended:?}");
     assert!(good.contains("echo trial"), "{good}");
 }
 
