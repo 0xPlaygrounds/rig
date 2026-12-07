@@ -1498,30 +1498,23 @@ fn merge_provider_tools_into_additional_params(
         return additional_params;
     }
 
-    let mut provider_tools_json = provider_tools
-        .into_iter()
-        .map(|ProviderToolDefinition { kind, mut config }| {
-            // Force the provider tool type from the strongly-typed field.
-            config.insert("type".to_string(), serde_json::Value::String(kind));
-            serde_json::Value::Object(config)
-        })
-        .collect::<Vec<_>>();
-
     let mut params_map = match additional_params {
+        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
         Some(serde_json::Value::Object(map)) => map,
-        Some(serde_json::Value::Bool(stream)) => {
-            let mut map = serde_json::Map::new();
-            map.insert("stream".to_string(), serde_json::Value::Bool(stream));
-            map
-        }
-        _ => serde_json::Map::new(),
+        Some(other) => return Some(other),
     };
 
     let mut merged_tools = match remove_preserving_order(&mut params_map, "tools") {
         Some(serde_json::Value::Array(existing)) => existing,
         _ => Vec::new(),
     };
-    merged_tools.append(&mut provider_tools_json);
+    merged_tools.extend(provider_tools.into_iter().map(
+        |ProviderToolDefinition { kind, mut config }| {
+            // Force the provider tool type from the strongly-typed field.
+            config.insert("type".to_string(), serde_json::Value::String(kind));
+            serde_json::Value::Object(config)
+        },
+    ));
     params_map.insert("tools".to_string(), serde_json::Value::Array(merged_tools));
     Some(serde_json::Value::Object(params_map))
 }
