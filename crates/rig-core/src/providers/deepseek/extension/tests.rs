@@ -30,13 +30,13 @@ fn empty_options_change_nothing() {
     );
 }
 
-/// The shared empty options serialize to an object with no section, and
-/// are stored by value under the provider they name.
+/// The shared empty options serialize to an object with no section, so
+/// setting them leaves no provider entry.
 #[test]
 fn no_options_serialize_to_an_empty_object() {
     assert_eq!(
-        serde_json::to_value(NoOptions::<DeepSeekExt>::new()).ok(),
-        Some(serde_json::json!({}))
+        serde_json::to_value(NoOptions::<DeepSeekExt>::new()).expect("NoOptions serializes"),
+        serde_json::json!({})
     );
     let options = ProviderOptions::new().set(NoOptions::<DeepSeekExt>::new());
     assert!(options.is_empty());

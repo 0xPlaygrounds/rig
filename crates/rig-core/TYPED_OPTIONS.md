@@ -831,9 +831,8 @@ them, they come from `CompletionRequest::cache_points`.
 
 **One spelling per field.** A field that belongs to a section or a nested
 block is set on that section's builder only; the top-level `Options` type
-has no setter that forwards to it. The section a field is set on names
-the route that sends it, so a field cannot be set where its route would
-skip it unseen:
+has no setter that forwards to it. The section a field is set on makes
+explicit which route sends it:
 - Gemini `GeminiOptions`: the `generationConfig` entries go on
   `GenerationConfig`, through
   `.generate_content(GenerateContentOptions::new().generation_config(..))`;
