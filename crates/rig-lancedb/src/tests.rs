@@ -241,3 +241,20 @@ async fn insert_refuses_documents_the_table_cannot_hold() -> anyhow::Result<()> 
         .await?;
     Ok(())
 }
+
+/// The list predicates render their values alike, or fail as a whole.
+#[test]
+fn list_predicates_share_one_rendering_of_their_values() -> anyhow::Result<()> {
+    use crate::LanceDBFilter as F;
+    let values = || vec![serde_json::json!("it's"), serde_json::json!(2)];
+    let any = F::array_has_any("k", values()).into_inner()?;
+    anyhow::ensure!(any == "array_has_any(k, ARRAY['it''s',2])", "{any}");
+    let all = F::array_has_all("k", values()).into_inner()?;
+    anyhow::ensure!(all == "array_has_all(k, ARRAY['it''s',2])", "{all}");
+    let one_of = F::in_values("k", values()).into_inner()?;
+    anyhow::ensure!(one_of == "k IN ('it''s',2)", "{one_of}");
+    anyhow::ensure!(F::in_values("k", Vec::new()).into_inner()? == "k IN ()");
+    let unescapable = vec![serde_json::json!(1), serde_json::json!({})];
+    anyhow::ensure!(F::array_has_all("k", unescapable).into_inner().is_err());
+    Ok(())
+}

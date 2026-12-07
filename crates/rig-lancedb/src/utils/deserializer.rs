@@ -236,21 +236,17 @@ where
             "Can't cast array: {column:?} to list array"
         ))));
     };
-    let indexes = run_array
+    let lengths = run_array
         .run_ends()
         .sliced_values()
-        .map(Into::into)
-        .collect::<Vec<i64>>();
+        .scan(0_i64, |previous, end| {
+            let end: i64 = end.into();
+            Some(end - std::mem::replace(previous, end))
+        });
 
-    let mut prev = vec![0];
-    prev.extend(indexes.clone());
-
-    Ok(prev
-        .iter()
-        .zip(indexes)
-        .map(|(prev, cur)| cur - prev)
+    Ok(lengths
         .zip(type_matcher(&run_array.values_slice())?)
-        .flat_map(|(n, value)| vec![value; n as usize])
+        .flat_map(|(n, value)| std::iter::repeat_n(value, n as usize))
         .collect())
 }
 
