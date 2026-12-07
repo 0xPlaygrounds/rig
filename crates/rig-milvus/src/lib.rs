@@ -20,10 +20,7 @@ use rig_core::{
     wasm_compat::WasmCompatSend,
 };
 use rig_reqwest::from_reqwest;
-use serde::{
-    Deserialize, Serialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Vector store backed by a [Milvus](https://milvus.io/) collection.
 ///
@@ -68,31 +65,43 @@ struct SearchRequest<'a> {
     output_fields: Vec<&'a str>,
 }
 
-/// Milvus response envelope. `code` is zero on success, and otherwise
-/// `message` explains the failure.
+/// Status fields of the Milvus response envelope. `code` is 0 or 200 on
+/// success, depending on the Milvus release, and otherwise `message` explains
+/// the failure.
 #[derive(Debug, Deserialize)]
-struct Envelope {
+struct Status {
     code: i64,
     #[serde(default)]
-    message: String,
-    #[serde(default)]
-    data: serde_json::Value,
+    message: Option<String>,
 }
 
-/// Decodes the data of an HTTP 200 body. A non-zero Milvus code is an error
-/// carrying the service's message.
-fn decode<T: DeserializeOwned>(body: &str) -> Result<T, VectorStoreError> {
-    let Envelope {
-        code,
-        message,
-        data,
-    } = serde_json::from_str(body)?;
-    if code != 0 {
-        let message = format!("Milvus code {code}: {message}");
-        return Err(VectorStoreError::ExternalAPIError(StatusCode::OK, message));
+/// Rows of a search response envelope.
+#[derive(Debug, Deserialize)]
+struct SearchData<T> {
+    data: Vec<T>,
+}
+
+/// Checks the status of an HTTP 200 body, ignoring its data. A failing Milvus
+/// code is an error carrying the code and any message from the service.
+fn check_status(body: &str) -> Result<(), VectorStoreError> {
+    let Status { code, message } = serde_json::from_str(body)?;
+    if matches!(code, 0 | 200) {
+        return Ok(());
     }
 
-    Ok(serde_json::from_value(data)?)
+    let message = match message.filter(|message| !message.is_empty()) {
+        Some(message) => format!("Milvus code {code}: {message}"),
+        None => format!("Milvus code {code}"),
+    };
+    Err(VectorStoreError::ExternalAPIError(StatusCode::OK, message))
+}
+
+/// Decodes the rows of an HTTP 200 search body after checking its status.
+/// Missing or null data is an error.
+fn decode_rows<T: DeserializeOwned>(body: &str) -> Result<Vec<T>, VectorStoreError> {
+    check_status(body)?;
+
+    Ok(serde_json::from_str::<SearchData<T>>(body)?.data)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -187,13 +196,13 @@ impl MilvusVectorStore {
         }
     }
 
-    /// Posts a body to the `operation` entity endpoint and decodes the response
-    /// data. A non-200 status is an error carrying the response body.
-    async fn post_entity<T: DeserializeOwned>(
+    /// Posts a body to the `operation` entity endpoint and returns the response
+    /// body. A non-200 status is an error carrying the response body.
+    async fn post_entity(
         &self,
         operation: &str,
         body: &impl Serialize,
-    ) -> Result<T, VectorStoreError> {
+    ) -> Result<String, VectorStoreError> {
         let url = format!("{}/v2/vectordb/entities/{operation}", self.base_url);
         let mut request = self.client.post(url).body(serde_json::to_string(body)?);
         if let Some(ref token) = self.token {
@@ -207,7 +216,7 @@ impl MilvusVectorStore {
             return Err(VectorStoreError::ExternalAPIError(status, text));
         }
 
-        decode(&text)
+        Ok(text)
     }
 
     /// Embeds the query and returns the rows the search endpoint reports.
@@ -219,7 +228,7 @@ impl MilvusVectorStore {
         let embedding = self.model.embed_text(req.query()).await?;
         let body = self.create_search_request(embedding.vec, req, id_only);
 
-        self.post_entity("search", &body).await
+        decode_rows(&self.post_entity("search", &body).await?)
     }
 }
 
@@ -237,10 +246,11 @@ impl InsertDocuments for MilvusVectorStore {
                 })
             })?;
 
-        self.post_entity::<IgnoredAny>("insert", &self.create_insert_request(data))
+        let body = self
+            .post_entity("insert", &self.create_insert_request(data))
             .await?;
 
-        Ok(())
+        check_status(&body)
     }
 }
 

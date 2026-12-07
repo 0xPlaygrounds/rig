@@ -52,6 +52,19 @@ fn list_request_keeps_a_cursor_as_one_parameter() {
         ]
     );
 
+    let count_only = client
+        .list_request(Some(5), None)
+        .build()
+        .expect("count-only list");
+    assert_eq!(count_only.url().query(), Some("count=5"));
+
+    let cursor_only = client
+        .list_request(None, Some(cursor))
+        .build()
+        .expect("cursor-only list");
+    let pairs: Vec<(String, String)> = cursor_only.url().query_pairs().into_owned().collect();
+    assert_eq!(pairs, [("cursor".to_string(), cursor.to_string())]);
+
     let bare = client.list_request(None, None).build().expect("bare list");
     assert_eq!(bare.url().query(), None);
 }

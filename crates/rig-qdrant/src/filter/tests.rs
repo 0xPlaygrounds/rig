@@ -21,17 +21,31 @@ fn malformed_clauses_are_errors_not_unfiltered_searches() {
 }
 
 #[test]
+fn leaves_that_also_name_a_clause_are_errors() {
+    for clause in ["must", "should", "must_not"] {
+        for leaf in ["key", "is_empty"] {
+            let mixed = filter(json!({ leaf: "tenant", clause: true })).interpret();
+            assert!(
+                matches!(&mixed, Err(FilterError::TypeError(_))),
+                "{leaf} with {clause}: {mixed:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn clauses_land_in_their_own_lists() {
     let leaf = QdrantFilter::eq("a", json!("x"));
+    let leaves = |count: usize| vec![leaf.clone().into_inner(); count];
     let interpreted = filter(json!({
-        "must": [leaf.clone().into_inner()],
-        "should": [leaf.clone().into_inner(), leaf.clone().into_inner()],
-        "must_not": [],
+        "must": leaves(1),
+        "should": leaves(2),
+        "must_not": leaves(3),
     }))
     .interpret();
 
     let lens = interpreted.map(|f| f.map(|f| (f.must.len(), f.should.len(), f.must_not.len())));
-    assert!(matches!(lens, Ok(Some((1, 2, 0)))), "{lens:?}");
+    assert!(matches!(lens, Ok(Some((1, 2, 3)))), "{lens:?}");
     assert!(matches!(
         filter(json!({ "must": [] })).interpret(),
         Ok(None)

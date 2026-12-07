@@ -272,6 +272,14 @@ impl QdrantFilter {
 
             fn to_filter(value: serde_json::Value) -> Result<Option<Filter>, FilterError> {
                 if value.get("key").or(value.get("is_empty")).is_some() {
+                    // A leaf that also names a clause has no single reading.
+                    if ["must", "should", "must_not"]
+                        .iter()
+                        .any(|clause| value.get(clause).is_some())
+                    {
+                        return Err(FilterError::TypeError(value.to_string()));
+                    }
+
                     return Ok(Some(Filter {
                         must: vec![to_condition(value)?],
                         ..Default::default()
