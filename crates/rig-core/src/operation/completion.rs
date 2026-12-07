@@ -377,8 +377,6 @@ struct Arguments {
     /// How many bytes of `text` the stream has carried.
     streamed: usize,
     overflowed: bool,
-    /// Whether any fragment carried a non-blank byte.
-    substantive: bool,
     /// Arguments the provider announced when the call opened, used only
     /// when no fragment arrives.
     announced: Option<serde_json::Value>,
@@ -390,7 +388,6 @@ const MAX_TOOL_INPUT_BYTES: usize = 32 * 1024 * 1024;
 impl Arguments {
     /// Whether this fragment was the first to pass the accumulation bound.
     fn push(&mut self, fragment: &str) -> bool {
-        self.substantive |= !fragment.trim().is_empty();
         // Some OpenAI-compatible gateways send a literal `null` before the
         // real fragments; a non-blank fragment supersedes it.
         if self.text.trim() == "null" && !fragment.trim().is_empty() {
@@ -726,9 +723,10 @@ impl ReplyFold {
         }
         if closing == Closing::Incomplete && matches!(draft.body, Body::Call { .. }) {
             self.held.push((index, draft));
-            return Ok(());
+        } else {
+            self.settle(items, notes, index, draft, (closing, false));
         }
-        self.settle(items, notes, index, draft, (closing, false))
+        Ok(())
     }
 
     /// Make the closed `draft` at `index` a block of the reply.
@@ -739,7 +737,7 @@ impl ReplyFold {
         index: usize,
         draft: Draft,
         (closing, unfinished): (Closing, bool),
-    ) -> Result<(), ProviderError> {
+    ) {
         self.ended.insert(index, draft.part.index());
         let Draft {
             part,
@@ -758,7 +756,7 @@ impl ReplyFold {
         let content = match body {
             Body::Text(text) => {
                 if text.is_empty() && item.is_null() {
-                    return Ok(());
+                    return;
                 }
                 // Resolved at close: a provider may cite a text before its
                 // last fragment arrives.
@@ -772,7 +770,7 @@ impl ReplyFold {
             }
             Body::Reasoning { text, redacted } => {
                 if text.is_empty() && !redacted && item.is_null() {
-                    return Ok(());
+                    return;
                 }
                 let reasoning = Reasoning {
                     text,
@@ -796,7 +794,7 @@ impl ReplyFold {
                         "the provider closed a tool call without a name; nothing can answer it",
                         index,
                     ));
-                    return Ok(());
+                    return;
                 };
                 let function = arguments.function(name);
                 let (id, item) = self.distinct_call_id(notes, id, item);
@@ -814,14 +812,13 @@ impl ReplyFold {
                     emit(items, fragment);
                 }
                 emit(items, StreamEvent::End { part, content });
-                return Ok(());
+                return;
             }
         };
         if !started {
             start(items, part, PartKind::of(&content), None);
         }
         emit(items, StreamEvent::End { part, content });
-        Ok(())
     }
 
     /// `block` holding `item` as its native, with where it keeps its blob,
@@ -1004,9 +1001,7 @@ impl ReplyFold {
         for (index, mut draft, how) in closing {
             // A call streams what it has not yet, as when it closes.
             stream_call(items, &mut draft);
-            if let Err(error) = self.settle(items, notes, index, draft, how) {
-                items.push_back(Err(error));
-            }
+            self.settle(items, notes, index, draft, how);
         }
     }
 

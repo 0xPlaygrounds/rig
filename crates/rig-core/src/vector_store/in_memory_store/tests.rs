@@ -650,9 +650,9 @@ fn lsh_finds_the_exact_top_results_on_a_small_set() -> anyhow::Result<()> {
 
     let ids =
         |store: &InMemoryVectorStore<String>, query: &Embedding| -> anyhow::Result<Vec<String>> {
-            Ok(super::ranked(store.vector_search(query, 5, None, None)?)
-                .into_iter()
-                .map(|item| item.1.clone())
+            let ranking = store.vector_search(query, 5, None, None)?;
+            Ok((ranking.into_sorted_vec().into_iter())
+                .map(|Reverse(item)| item.1.clone())
                 .collect())
         };
     for center in &centers {
@@ -711,4 +711,35 @@ async fn lsh_with_zero_tables_scores_every_document() -> anyhow::Result<()> {
     ids.sort();
     anyhow::ensure!(ids == ["a", "b", "c", "d"], "{ids:?}");
     Ok(())
+}
+
+/// A sample count the target cannot index is refused, never wrapped to a
+/// smaller count that returns fewer documents than the store holds.
+#[tokio::test]
+async fn a_sample_count_is_never_truncated() {
+    use crate::test_utils::MockEmbeddings;
+    use crate::vector_store::VectorStoreIndex;
+    use crate::vector_store::request::VectorSearchRequest;
+
+    let (doc, embeddings) = product(1.5);
+    let index = InMemoryVectorStore::from_documents_with_ids([("a", doc, embeddings)])
+        .index(MockEmbeddings::model());
+    let samples = u64::from(u32::MAX) + 1;
+    let request = || {
+        VectorSearchRequest::builder()
+            .query("q")
+            .samples(samples)
+            .build()
+    };
+    let ids = index.top_n_ids(request()).await;
+    let docs = index.top_n::<Product>(request()).await;
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        use crate::vector_store::VectorStoreError::SamplesOutOfRange;
+        assert!(matches!(ids, Err(SamplesOutOfRange { requested, .. }) if requested == samples));
+        assert!(matches!(docs, Err(SamplesOutOfRange { requested, .. }) if requested == samples));
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    assert_eq!((ids.unwrap().len(), docs.unwrap().len()), (1, 1));
 }

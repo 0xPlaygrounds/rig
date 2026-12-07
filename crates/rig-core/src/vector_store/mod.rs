@@ -57,19 +57,13 @@ pub enum VectorStoreError {
     #[error("Json error: {0}")]
     JsonError(#[from] serde_json::Error),
 
-    #[cfg(not(target_family = "wasm"))]
     /// Backend-specific datastore error.
     #[error("Datastore error: {0}")]
-    DatastoreError(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
+    DatastoreError(#[from] crate::http_client::BoxError),
 
     /// Filter construction or translation failed.
     #[error("Filter error: {0}")]
     FilterError(#[from] FilterError),
-
-    #[cfg(target_family = "wasm")]
-    /// Backend-specific datastore error.
-    #[error("Datastore error: {0}")]
-    DatastoreError(#[from] Box<dyn std::error::Error + 'static>),
 
     /// A document was missing an ID required by the backend.
     #[error("Missing Id: {0}")]
@@ -104,14 +98,9 @@ impl VectorStoreError {
     ///
     /// Handles the wasm/non-wasm trait-bound split in one place; use as
     /// `.map_err(VectorStoreError::datastore)`.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn datastore(e: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::DatastoreError(Box::new(e))
-    }
-
-    /// Wraps a backend error as [`VectorStoreError::DatastoreError`].
-    #[cfg(target_family = "wasm")]
-    pub fn datastore(e: impl std::error::Error + 'static) -> Self {
+    pub fn datastore(
+        e: impl std::error::Error + WasmCompatSend + WasmCompatSync + 'static,
+    ) -> Self {
         Self::DatastoreError(Box::new(e))
     }
 }

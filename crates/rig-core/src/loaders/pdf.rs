@@ -103,23 +103,37 @@ impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
     }
 }
 
-/// Extract each page's text, paired with its zero-based page number.
-fn page_texts(doc: &Document) -> Vec<(usize, Result<String, PdfLoaderError>)> {
-    doc.page_iter()
-        .enumerate()
-        .map(|(page_no, _)| {
-            (
-                page_no,
-                doc.extract_text(&[page_no as u32 + 1])
-                    .map_err(PdfLoaderError::PdfError),
-            )
-        })
-        .collect()
+/// Each page's text, extracted on demand and paired with its zero-based page number.
+fn page_texts(
+    doc: &Document,
+) -> impl Iterator<Item = (usize, Result<String, PdfLoaderError>)> + '_ {
+    page_texts_with(doc, |page| doc.extract_text(&[page]))
 }
 
-/// Concatenate the text of every page, failing on the first unreadable page.
+/// [`page_texts`] with the per-page extraction, given a one-based page number, supplied.
+fn page_texts_with<'a>(
+    doc: &'a Document,
+    mut extract: impl FnMut(u32) -> Result<String, LopdfError> + 'a,
+) -> impl Iterator<Item = (usize, Result<String, PdfLoaderError>)> + 'a {
+    doc.page_iter().enumerate().map(move |(page_no, _)| {
+        let text = extract(page_no as u32 + 1);
+        (page_no, text.map_err(PdfLoaderError::PdfError))
+    })
+}
+
+/// Concatenate the text of every page, stopping at the first unreadable page.
 fn all_text(doc: &Document) -> Result<String, PdfLoaderError> {
-    page_texts(doc).into_iter().map(|(_, text)| text).collect()
+    all_text_with(doc, |page| doc.extract_text(&[page]))
+}
+
+/// [`all_text`] with the per-page extraction, given a one-based page number, supplied.
+fn all_text_with(
+    doc: &Document,
+    extract: impl FnMut(u32) -> Result<String, LopdfError>,
+) -> Result<String, PdfLoaderError> {
+    page_texts_with(doc, extract)
+        .map(|(_, text)| text)
+        .collect()
 }
 
 #[allow(private_bounds)] // `Loadable` deliberately seals which states expose these methods
@@ -198,7 +212,7 @@ impl<'a> PdfFileLoader<'a, Document> {
         PdfFileLoader {
             iterator: Box::new(
                 self.iterator
-                    .flat_map(|doc| page_texts(&doc).into_iter().map(|(_, text)| text)),
+                    .flat_map(|doc| page_texts(&doc).map(|(_, text)| text).collect::<Vec<_>>()),
             ),
         }
     }
@@ -231,7 +245,10 @@ impl<'a> PdfFileLoader<'a, (PathBuf, Document)> {
     /// ```
     pub fn by_page(self) -> PdfFileLoader<'a, ByPage> {
         PdfFileLoader {
-            iterator: Box::new(self.iterator.map(|(path, doc)| (path, page_texts(&doc)))),
+            iterator: Box::new(
+                self.iterator
+                    .map(|(path, doc)| (path, page_texts(&doc).collect())),
+            ),
         }
     }
 }
