@@ -266,7 +266,10 @@ impl PreparedExchange {
         value: &str,
     ) -> String {
         if self.request_withheld().is_some() {
-            protocol_header(name, value).unwrap_or_else(|| REDACTED.to_owned())
+            protocol_header(name, value).map_or_else(
+                || REDACTED.to_owned(),
+                |filtered| scrubber.scrub_header_value(name, &filtered),
+            )
         } else {
             scrubber.scrub_header_value(name, value)
         }
@@ -633,8 +636,11 @@ fn capture_format(raw: &[u8], headers: &[(&str, &str)], is_part: bool) -> BodyFo
                                 .to_ascii_lowercase()
                                 .starts_with("multipart/")
                         });
+                        if nested {
+                            return None;
+                        }
                         let prepared = PreparedBody::new(&slice.part.body, &headers, true);
-                        (!nested && !matches!(prepared.format, BodyFormat::Opaque))
+                        (!matches!(prepared.format, BodyFormat::Opaque))
                             .then_some((slice, prepared))
                     })
                     .collect::<Option<Vec<_>>>()?;

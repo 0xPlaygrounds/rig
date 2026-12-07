@@ -2458,3 +2458,32 @@ async fn timed_out_accepted_dial_does_not_leak_active_player() {
     assert_eq!(cell.links.now(), Duration::from_micros(1_000));
     let _ = cell.cassette.try_finish().await;
 }
+
+#[test]
+fn cancelled_player_stops_delivering_and_keeps_unplayed_entries() {
+    let told = message("told");
+    let tape = [
+        (Down, 0, "open"),
+        (Down, 10, told.as_str()),
+        (Down, 20, "close"),
+    ];
+    let mut player = Player::new(
+        0,
+        tape.iter().map(entry).collect(),
+        RULES,
+        Scrubber::default(),
+    );
+    assert_eq!(player.due(), Due::At(0, 0));
+    player.release();
+    assert!(matches!(player.take(), Ok(Some(_))));
+
+    player.cancel();
+    assert_eq!(player.due(), Due::Done);
+    assert_eq!(player.take(), Err(()));
+    let unplayed: Vec<_> = player
+        .unplayed()
+        .into_iter()
+        .map(|place| place.entry)
+        .collect();
+    assert_eq!(unplayed, vec![1, 2]);
+}

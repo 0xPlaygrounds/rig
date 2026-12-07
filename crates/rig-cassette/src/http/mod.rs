@@ -2358,12 +2358,7 @@ fn parse_upstream_base(
         url: real_base_url.to_owned(),
         source,
     })?;
-    let path = url.path().trim_end_matches('/');
-    let path = if path == "/" {
-        String::new()
-    } else {
-        path.to_owned()
-    };
+    let path = url.path().trim_end_matches('/').to_owned();
     Ok((url.origin().ascii_serialization(), path))
 }
 

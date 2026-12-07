@@ -109,10 +109,11 @@ impl CassetteClock {
     pub fn now(&self) -> u64 {
         match &self.state.mode {
             ClockMode::Record(readings) => {
+                let mut readings = crate::lock(readings);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_secs());
-                crate::lock(readings).push(now);
+                readings.push(now);
                 now
             }
             ClockMode::Replay { readings, next } => {

@@ -42,6 +42,8 @@ pub(crate) struct Player {
     released: usize,
     /// The `down` entries before it were read.
     pub(crate) taken: usize,
+    /// Stopped delivering entries (e.g. a timed-out dial).
+    cancelled: bool,
 }
 
 impl Player {
@@ -75,6 +77,7 @@ impl Player {
             sent: 0,
             released: 0,
             taken: 0,
+            cancelled: false,
         }
     }
 
@@ -176,6 +179,9 @@ impl Player {
     /// R2 and R3: the next `down` entry in tape order, once every `up` entry
     /// before it that is a cause was matched.
     pub(crate) fn due(&self) -> Due {
+        if self.cancelled {
+            return Due::Done;
+        }
         let Some(waits) = self.next(Dir::Down, self.released) else {
             return Due::Done;
         };
@@ -195,12 +201,15 @@ impl Player {
     /// Stop delivering entries (e.g. a timed-out dial) while keeping all
     /// untaken entries visible to [`Self::unplayed`].
     pub(crate) fn cancel(&mut self) {
-        self.released = self.tape.len();
+        self.cancelled = true;
     }
 
     /// Read the next readable `down` entry. `Ok(None)` is the stream's end,
     /// after the last one; `Err` is an entry that was not released yet.
     pub(crate) fn take(&mut self) -> Result<Option<Entry>, ()> {
+        if self.cancelled {
+            return Err(());
+        }
         let Some(next) = self.next(Dir::Down, self.taken) else {
             return Ok(None);
         };
