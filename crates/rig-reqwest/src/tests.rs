@@ -320,17 +320,25 @@ async fn a_text_part_keeps_its_filename_and_content_type() {
         socket.write_all(reply).await.expect("a reply");
         String::from_utf8_lossy(&request).into_owned()
     });
-    let part = Part::text("notes", "hello")
-        .filename("notes.txt")
-        .content_type("text/plain".parse().expect("a MIME type"));
-    let form = multipart_form(MultipartForm::new().part(part)).expect("a form");
-    reqwest::Client::new()
+    let typed = Part::text("metadata", "{}")
+        .filename("metadata.json")
+        .content_type("application/json".parse().expect("a MIME type"));
+    let plain = Part::text("note", "hello");
+    let form = multipart_form(MultipartForm::new().part(typed).part(plain)).expect("a form");
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a client")
         .post(url)
         .multipart(form)
         .send()
         .await
         .expect("sent");
     let request = received.await.expect("the server ran").to_ascii_lowercase();
-    assert!(request.contains("filename=\"notes.txt\""), "{request}");
-    assert!(request.contains("content-type: text/plain"), "{request}");
+    assert!(request.contains("filename=\"metadata.json\""), "{request}");
+    assert!(
+        request.contains("content-type: application/json"),
+        "{request}"
+    );
+    assert!(request.contains("name=\"note\"\r\n\r\nhello"), "{request}");
 }

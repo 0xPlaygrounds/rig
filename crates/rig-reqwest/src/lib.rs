@@ -393,6 +393,11 @@ pub fn multipart_form(value: MultipartForm) -> Result<reqwest::multipart::Form> 
     for part in value.into_parts() {
         let (name, content, filename, content_type) = part.into_pieces();
         let mut req_part = match content {
+            // reqwest's WASM form sends a text part as `text/plain` whatever its MIME type,
+            // so a typed text part goes as bytes there.
+            PartContent::Text(text) if cfg!(target_family = "wasm") && content_type.is_some() => {
+                reqwest::multipart::Part::bytes(text.into_bytes())
+            }
             PartContent::Text(text) => reqwest::multipart::Part::text(text),
             // A `Bytes` body is the same reusable part `Part::bytes` makes, uncopied.
             PartContent::Binary(bytes) => reqwest::multipart::Part::stream(bytes),

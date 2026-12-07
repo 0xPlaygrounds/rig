@@ -94,15 +94,23 @@ fn a_name_no_tool_has_refuses_the_run_once_the_start_is_over() {
 /// agent loop never runs with every tool.
 #[test]
 fn a_taken_refusal_never_starts_the_run() {
+    /// The refusal the front took.
+    #[derive(Resource, Default)]
+    struct Taken(Option<String>);
     let (mut app, held) = app(Front::new("view").on_terminal(), true, Some("shel"));
-    let take = |mut start: ResMut<RunStart>| {
-        start.take_refusal();
+    let take = |mut start: ResMut<RunStart>, mut taken: ResMut<Taken>| {
+        if let Some(why) = start.take_refusal() {
+            taken.0 = Some(why);
+        }
     };
-    app.add_systems(Update, take.after(RunStartSystems));
+    app.init_resource::<Taken>()
+        .add_systems(Update, take.after(RunStartSystems));
     app.world_mut().despawn(held);
     for _ in 0..3 {
         app.update();
     }
+    assert!(app.world().resource::<Taken>().0.is_some());
+    assert!(app.should_exit().is_none());
     assert!(!app.world().resource::<RunStart>().is_over());
     assert_eq!(app.world().resource::<Passes>().0, 0);
 }
