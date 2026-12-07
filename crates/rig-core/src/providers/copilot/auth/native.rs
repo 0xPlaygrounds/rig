@@ -123,9 +123,12 @@ impl Authenticator {
         );
 
         let deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(
+            .checked_add(std::time::Duration::from_secs(
                 device.expires_in.unwrap_or(DEVICE_CODE_TIMEOUT_SECONDS),
-            );
+            ))
+            .ok_or_else(|| {
+                AuthError::Message("GitHub's device code expiry is out of range".into())
+            })?;
         let mut interval = normalize_poll_interval_seconds(device.interval);
 
         while std::time::Instant::now() < deadline {
@@ -152,7 +155,9 @@ impl Authenticator {
                 response.error.as_deref(),
                 response.error_description.as_deref(),
             )?;
-            crate::wasm_compat::sleep(std::time::Duration::from_secs(interval)).await;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            crate::wasm_compat::sleep(std::time::Duration::from_secs(interval).min(remaining))
+                .await;
         }
 
         Err(AuthError::Message(
