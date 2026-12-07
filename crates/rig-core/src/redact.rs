@@ -293,46 +293,77 @@ fn settled(input: &str) -> usize {
 /// Every string in `value` redacted as [`text`] redacts it, and one that
 /// holds JSON, such as a provider's raw tool-call arguments, as that JSON
 /// too: an escape such as `\n` would hide where a secret starts. Whether
-/// any was. Object keys are left as they are; the string under a key named
-/// as a secret is redacted whole, as [`Kind::Assigned`] is in text.
+/// any was. Object keys are left as they are, but those of JSON a string
+/// holds, which are text of that string; the string under a key named as a
+/// secret is redacted whole, as [`Kind::Assigned`] is in text.
 pub fn json(value: &mut Value) -> bool {
     json_with(value, &mut |_| REDACTED.to_owned())
 }
 
 /// [`json`], each secret replaced by what `replace` gives for it.
 fn json_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String) -> bool {
+    value_with(value, replace, false)
+}
+
+/// [`json_with`], the object keys redacted too when `keys` says so.
+fn value_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String, keys: bool) -> bool {
     match value {
         Value::String(string) => {
-            // The JSON first: a secret that runs to the end of its string,
+            // JSON is redacted as the value it reads as, keys and all, and
+            // written back: a secret that runs to the end of its string,
             // such as a cut-off private key, then ends with that string and
-            // not with the JSON around it.
-            let mut changed = false;
+            // not with the JSON around it. Only what does not read as JSON
+            // is redacted as text.
             if string.trim_start().starts_with(['{', '['])
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
-                && json_with(&mut inner, replace)
             {
-                *string = inner.to_string();
-                changed = true;
+                let changed = value_with(&mut inner, replace, true);
+                if changed {
+                    *string = inner.to_string();
+                }
+                return changed;
             }
-            if let Cow::Owned(redacted) = text_with(string, &mut *replace) {
-                *string = redacted;
-                changed = true;
+            match text_with(string, &mut *replace) {
+                Cow::Owned(redacted) => {
+                    *string = redacted;
+                    true
+                }
+                Cow::Borrowed(_) => false,
             }
-            changed
         }
         Value::Array(items) => items
             .iter_mut()
-            .fold(false, |any, item| json_with(item, replace) | any),
-        Value::Object(fields) => fields.iter_mut().fold(false, |any, (key, field)| {
-            let changed = match field {
-                Value::String(value) if secret_named(key) && plausible(value) => {
-                    *value = replace(value);
-                    true
-                }
-                field => json_with(field, replace),
-            };
-            changed | any
-        }),
+            .fold(false, |any, item| value_with(item, replace, keys) | any),
+        Value::Object(fields) => {
+            let mut any = false;
+            for (key, field) in fields.iter_mut() {
+                any |= match field {
+                    Value::String(value) if secret_named(key) && plausible(value) => {
+                        *value = replace(value);
+                        true
+                    }
+                    field => value_with(field, replace, keys),
+                };
+            }
+            if keys {
+                // A key is redacted as the string it is, so a secret cut
+                // off in it ends with the key.
+                let mut redacted = false;
+                let renamed = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(key, field)| match text_with(&key, &mut *replace) {
+                        Cow::Owned(key) => {
+                            redacted = true;
+                            (key, field)
+                        }
+                        Cow::Borrowed(_) => (key, field),
+                    })
+                    .collect();
+                *fields = renamed;
+                any |= redacted;
+            }
+            any
+        }
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }

@@ -354,3 +354,18 @@ fn the_cheap_test_passes_every_listed_shape_and_name() {
         assert!(may_be_secret(format!("MY_{name}").as_bytes()), "{name}");
     }
 }
+
+/// A private key cut off inside a key of JSON a string holds is redacted
+/// within that key, so the JSON stays JSON and the rest of it is kept.
+#[test]
+fn json_keeps_embedded_json_whole_around_a_cut_off_private_key_in_a_key() {
+    let mut value = json!(r#"{"-----BEGIN PRIVATE KEY-----":"x","n":1}"#);
+    assert!(json(&mut value));
+    let text = value.as_str().expect("still a string");
+    assert!(!text.contains("-----BEGIN"), "{text}");
+    let inner: Value = serde_json::from_str(text).expect("still JSON");
+    assert_eq!(inner, json!({"[REDACTED]": "x", "n": 1}));
+    // A key of the value itself, not of JSON in a string, is left as it is.
+    let mut keyed = json!({"-----BEGIN PRIVATE KEY-----": "x"});
+    assert!(!json(&mut keyed));
+}
