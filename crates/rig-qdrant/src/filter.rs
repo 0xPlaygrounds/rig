@@ -271,58 +271,43 @@ impl QdrantFilter {
             }
 
             fn to_filter(value: serde_json::Value) -> Result<Option<Filter>, FilterError> {
-                let mut filter = Filter::default();
-
                 if value.get("key").or(value.get("is_empty")).is_some() {
-                    let condition = to_condition(value)?;
-                    filter.must.push(condition);
-                    Ok(Some(filter))
-                } else {
-                    if let Some(must) = value.get("must")
-                        && let Some(arr) = must.as_array()
+                    // A leaf that also names a clause has no single reading.
+                    if ["must", "should", "must_not"]
+                        .iter()
+                        .any(|clause| value.get(clause).is_some())
                     {
-                        let conditions: Vec<Condition> = arr
-                            .iter()
-                            .cloned()
-                            .map(to_condition)
-                            .collect::<Result<_, _>>()?;
-                        filter.must.extend(conditions);
+                        return Err(FilterError::TypeError(value.to_string()));
                     }
 
-                    if let Some(should) = value.get("should")
-                        && let Some(arr) = should.as_array()
-                    {
-                        let conditions: Vec<Condition> = arr
-                            .iter()
-                            .cloned()
-                            .map(to_condition)
-                            .collect::<Result<_, _>>()?;
-                        filter.should.extend(conditions);
-                    }
-
-                    if let Some(must_not) = value.get("must_not")
-                        && let Some(arr) = must_not.as_array()
-                    {
-                        let conditions: Vec<Condition> = arr
-                            .iter()
-                            .cloned()
-                            .map(to_condition)
-                            .collect::<Result<_, _>>()?;
-                        filter.must_not.extend(conditions);
-                    }
-
-                    if filter.must.is_empty()
-                        && filter.should.is_empty()
-                        && filter.must_not.is_empty()
-                    {
-                        Ok(None)
-                    } else {
-                        Ok(Some(filter))
-                    }
+                    return Ok(Some(Filter {
+                        must: vec![to_condition(value)?],
+                        ..Default::default()
+                    }));
                 }
+
+                let conditions = |key: &str| match value.get(key) {
+                    None => Ok(Vec::new()),
+                    Some(Array(arr)) => arr.iter().cloned().map(to_condition).collect(),
+                    Some(_) => Err(FilterError::Must(key.into(), "be an array".into())),
+                };
+                let filter = Filter {
+                    must: conditions("must")?,
+                    should: conditions("should")?,
+                    must_not: conditions("must_not")?,
+                    ..Default::default()
+                };
+
+                let empty = filter.must.is_empty()
+                    && filter.should.is_empty()
+                    && filter.must_not.is_empty();
+                Ok((!empty).then_some(filter))
             }
 
             to_filter(value)
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

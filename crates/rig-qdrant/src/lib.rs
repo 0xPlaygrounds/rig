@@ -10,8 +10,7 @@ pub use filter::QdrantFilter;
 use qdrant_client::{
     Payload, Qdrant,
     qdrant::{
-        Filter, PointId, PointStruct, Query, QueryPoints, UpsertPointsBuilder,
-        point_id::PointIdOptions,
+        PointId, PointStruct, Query, QueryPoints, UpsertPointsBuilder, point_id::PointIdOptions,
     },
 };
 use rig_core::{
@@ -61,21 +60,6 @@ impl QdrantVectorStore {
         Ok(embedding.vec.iter().map(|&x| x as f32).collect())
     }
 
-    fn prepare_query_params(
-        &self,
-        query: Option<Query>,
-        limit: usize,
-        threshold: Option<f64>,
-        filter: Option<Filter>,
-    ) -> QueryPoints {
-        let mut params = self.query_params.clone();
-        params.query = query;
-        params.limit = Some(limit as u64);
-        params.score_threshold = threshold.map(|x| x as f32);
-        params.filter = filter;
-        params
-    }
-
     /// Runs the search and returns scored points. A query preset in
     /// `query_params` takes precedence over embedding the request text.
     async fn run_query(
@@ -83,10 +67,8 @@ impl QdrantVectorStore {
         req: &VectorSearchRequest<QdrantFilter>,
     ) -> Result<Vec<qdrant_client::qdrant::ScoredPoint>, VectorStoreError> {
         let query = match self.query_params.query {
-            Some(ref q) => Some(q.clone()),
-            None => Some(Query::new_nearest(
-                self.generate_query_vector(req.query()).await?,
-            )),
+            Some(ref q) => q.clone(),
+            None => Query::new_nearest(self.generate_query_vector(req.query()).await?),
         };
 
         let filter = req
@@ -96,8 +78,13 @@ impl QdrantVectorStore {
             .transpose()?
             .flatten();
 
-        let params =
-            self.prepare_query_params(query, req.samples() as usize, req.threshold(), filter);
+        let params = QueryPoints {
+            query: Some(query),
+            limit: Some(req.samples()),
+            score_threshold: req.threshold().map(|x| x as f32),
+            filter,
+            ..self.query_params.clone()
+        };
 
         Ok(self
             .client

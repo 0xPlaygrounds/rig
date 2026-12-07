@@ -17,7 +17,7 @@ rig-core = { path = "../rig-core", version = "0.47.2", default-features = false 
 # so the TLS backend is its own `rustls`/`native-tls` feature's choice. Without one
 # of them, `reqwest` has no TLS backend and every HTTPS call to the Cloudflare API
 # fails the handshake at runtime.
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["json", "query"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

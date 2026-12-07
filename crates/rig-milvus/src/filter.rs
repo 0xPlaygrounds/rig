@@ -161,22 +161,14 @@ impl Filter {
 
     /// Matches fields equal to one of `values`.
     pub fn in_values(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        let values_str = values
-            .into_iter()
-            .map(MilvusValue::escaped)
-            .collect::<Vec<_>>()
-            .join(", ");
-        Self(format!("{key} in [{values_str}]"))
+        let values = MilvusValue::Array(values).escaped();
+        Self(format!("{key} in {values}"))
     }
 
     /// Matches fields equal to none of `values`.
     pub fn not_in(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        let values_str = values
-            .into_iter()
-            .map(MilvusValue::escaped)
-            .collect::<Vec<_>>()
-            .join(", ");
-        Self(format!("{key} not in [{values_str}]"))
+        let values = MilvusValue::Array(values).escaped();
+        Self(format!("{key} not in {values}"))
     }
 
     /// Matches fields against a Milvus `LIKE` pattern.
@@ -191,22 +183,14 @@ impl Filter {
 
     /// Matches array fields containing every one of `values`.
     pub fn array_contains_all(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        let values_str = values
-            .into_iter()
-            .map(MilvusValue::escaped)
-            .collect::<Vec<_>>()
-            .join(", ");
-        Self(format!("array_contains_all({key}, [{values_str}])"))
+        let values = MilvusValue::Array(values).escaped();
+        Self(format!("array_contains_all({key}, {values})"))
     }
 
     /// Matches array fields containing at least one of `values`.
     pub fn array_contains_any(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        let values_str = values
-            .into_iter()
-            .map(MilvusValue::escaped)
-            .collect::<Vec<_>>()
-            .join(", ");
-        Self(format!("array_contains_any({key}, [{values_str}])"))
+        let values = MilvusValue::Array(values).escaped();
+        Self(format!("array_contains_any({key}, {values})"))
     }
 
     /// Matches array fields with exactly `length` elements.
