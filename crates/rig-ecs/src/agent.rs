@@ -701,18 +701,24 @@ impl From<ToolCall> for PartialCall {
 /// use rig_ecs::prelude::StopCause;
 ///
 /// let agent = World::new().spawn_empty().id();
-/// let stop = StopTurn { entity: agent, cause: StopCause::User, below: true, carries: false };
+/// let stop = StopTurn { entity: agent, cause: StopCause::User };
 /// ```
 #[derive(EntityEvent, Reflect, Clone, Debug)]
 #[reflect(opaque, Event, Clone, Debug)]
 pub struct StopTurn {
     entity: Entity,
     pub(crate) cause: StopCause,
-    /// Whether the stop reaches the agents below the agent.
-    pub(crate) below: bool,
-    /// Whether what the agent accepted meanwhile carries the turn on
-    /// instead ([`Self::plugin_done`]).
-    pub(crate) carries: bool,
+    pub(crate) scope: StopScope,
+}
+
+/// How far a [`StopTurn`] reaches.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StopScope {
+    /// The agent's turn and those of the agents below it.
+    Tree,
+    /// The agent's own turn; with `carry_on`, what the agent accepted
+    /// meanwhile carries it on instead ([`StopTurn::plugin_done`]).
+    Alone { carry_on: bool },
 }
 
 impl StopTurn {
@@ -722,8 +728,7 @@ impl StopTurn {
         Self {
             entity: agent,
             cause: StopCause::User,
-            below: true,
-            carries: false,
+            scope: StopScope::Tree,
         }
     }
 
@@ -738,8 +743,7 @@ impl StopTurn {
                 by: by.to_owned(),
                 why: why.to_owned(),
             },
-            below: true,
-            carries: false,
+            scope: StopScope::Tree,
         }
     }
 
@@ -756,7 +760,7 @@ impl StopTurn {
     /// ```
     pub fn plugin_alone(agent: Entity, by: &str, why: &str) -> Self {
         Self {
-            below: false,
+            scope: StopScope::Alone { carry_on: false },
             ..Self::plugin(agent, by, why)
         }
     }
@@ -770,8 +774,8 @@ impl StopTurn {
     /// or stopped, it ends as [`plugin_alone`](Self::plugin_alone).
     pub fn plugin_done(agent: Entity, by: &str, why: &str) -> Self {
         Self {
-            carries: true,
-            ..Self::plugin_alone(agent, by, why)
+            scope: StopScope::Alone { carry_on: true },
+            ..Self::plugin(agent, by, why)
         }
     }
 }

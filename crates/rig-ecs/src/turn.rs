@@ -55,8 +55,8 @@ use web_time::Instant;
 
 use super::agent::{
     ActiveTurn, Agent, AgentId, CacheKey, CallOf, Calls, ContextStale, Conversation, EffectParent,
-    LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess,
-    Turn, TurnOf, TurnOutcome,
+    LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopScope, StopTurn, SystemPrompt,
+    ToolAccess, Turn, TurnOf, TurnOutcome,
 };
 use super::inbox::{
     DeliveryMode, Inboxes, Incoming, Unanswered, carry_on, deliver, keep_on_the_way,
@@ -562,48 +562,45 @@ pub(crate) fn on_stop_turn(
     ending: Query<&TurnOutcome>,
     mut stopper: Stopper,
 ) {
-    let root = interrupt.event_target();
-    // A plugin's own turn that is done goes on with what was sent meanwhile,
-    // unless it is failed or stopped already.
-    if interrupt.carries
-        && let Ok((_, mut conversation, active)) = stopper.agents.get_mut(root)
-        && !ending
-            .get(active.turn())
-            .is_ok_and(TurnOutcome::is_stopping)
-        && let Some(next) = carry_on(inboxes.of(root))
-    {
-        let (turn, connection) = (active.turn(), connections.get(root).ok());
-        let into = (Some(turn), &mut stopper.commands);
-        let notices = &mut stopper.notices;
-        deliver(root, connection, next, &mut conversation, notices, into);
-        spawn_turn_call(&mut stopper.commands, turn, root);
+    let (root, cause) = (interrupt.event_target(), &interrupt.cause);
+    if let StopScope::Alone { carry_on: carries } = interrupt.scope {
+        // A plugin's own turn that is done goes on with what was sent
+        // meanwhile, unless it is failed or stopped already.
+        if carries
+            && let Ok((_, mut conversation, active)) = stopper.agents.get_mut(root)
+            && !ending
+                .get(active.turn())
+                .is_ok_and(TurnOutcome::is_stopping)
+            && let Some(next) = carry_on(inboxes.of(root))
+        {
+            let (turn, connection) = (active.turn(), connections.get(root).ok());
+            let into = (Some(turn), &mut stopper.commands);
+            let notices = &mut stopper.notices;
+            deliver(root, connection, next, &mut conversation, notices, into);
+            spawn_turn_call(&mut stopper.commands, turn, root);
+        } else if stopper.stop(root, cause.clone(), true) {
+            // A plugin ending one turn alone stops no agent: nothing to tell.
+            let _ = stopper.log.flush();
+        }
         return;
     }
-    let below = interrupt
-        .below
-        .then(|| spawned.iter_descendants::<Spawned>(root))
-        .into_iter()
-        .flatten();
+    let below = spawned.iter_descendants::<Spawned>(root);
     let reached: Vec<(Entity, bool)> = std::iter::once(root)
         .chain(below)
         .map(|agent| (agent, stopper.agents.contains(agent)))
         .collect();
-    let cause = &interrupt.cause;
-    // A plugin ending one turn alone stops no agent: nothing to tell. Each
-    // running agent's cause is queued before anything a `StopReached`
+    // Each running agent's cause is queued before anything a `StopReached`
     // observer stops can queue its own; a turn another stop is still
     // settling keeps that stop's cause if it reached below.
-    let running = reached.iter().filter(|&&(_, running)| running);
-    for &(agent, _) in running.filter(|_| interrupt.below) {
+    for &(agent, _) in reached.iter().filter(|&&(_, running)| running) {
         let reaching = Reaching(cause.clone());
         stopper.commands.entity(agent).try_insert_if_new(reaching);
     }
     let mut stopped = false;
     for &(agent, _) in &reached {
-        stopped |= stopper.stop(agent, cause.clone(), !interrupt.below);
+        stopped |= stopper.stop(agent, cause.clone(), false);
     }
-    let idle = reached.iter().filter(|&&(_, running)| !running);
-    for &(agent, _) in idle.filter(|_| interrupt.below) {
+    for &(agent, _) in reached.iter().filter(|&&(_, running)| !running) {
         stopper.commands.trigger(StopReached {
             entity: agent,
             cause: cause.clone(),
@@ -611,10 +608,7 @@ pub(crate) fn on_stop_turn(
         });
     }
     let agents = reached.iter().map(|&(agent, _)| agent);
-    for requests in requests
-        .iter_many(agents.filter(|_| interrupt.below))
-        .flatten()
-    {
+    for requests in requests.iter_many(agents).flatten() {
         requests.end(&mut stopper.commands);
     }
     // A failed write stops the logging, which the frame's log write shows;
@@ -1475,16 +1469,8 @@ pub(crate) fn stream_partials(
             if let Some(&CallOf(turn)) = of.filter(|_| turn_call) {
                 commands.entity(turn).try_insert_if_new(FirstStreamed(at));
             }
-            written.note(&event);
-            if let Some(partial) = partial.as_mut() {
-                partial.follow(&event);
-            }
-            let agent = agent.map(|agent| agent.0);
-            deltas.write(StreamDelta {
-                effect,
-                agent,
-                event,
-            });
+            let into = (&mut written, partial.as_deref_mut(), &mut deltas);
+            emit_delta((effect, agent), event, into);
         }
         if let Some(first) = first {
             commands.entity(effect).try_insert(first);
@@ -1501,8 +1487,9 @@ pub(crate) fn stream_partials(
 /// left it, so
 /// an answer a plugin gave in place, one a reviewer edited, and a failure
 /// a reviewer took over all count. When nothing streamed, the whole reply
-/// comes as a stream would have written it ([`reply_events`]); else only
-/// its text, in parts after the streamed ones ([`text_events`]). Text that
+/// comes as a stream would have written it, each part of its `choice`
+/// whole at its own position; else only its text parts that are not
+/// empty, at the positions after the streamed ones. Text that
 /// streamed, even part of it, is never written again, and a superseded
 /// call gets nothing. Not when a Review system failed, as nothing settles
 /// then. The call's feed goes, so a cancelled handler's late
@@ -1531,21 +1518,14 @@ pub(crate) fn write_unstreamed(
         let Some(reply) = outcome.completion().filter(|_| !written.text) else {
             continue;
         };
-        let missing = match written.parts {
-            0 => reply_events(reply),
-            after => text_events(reply, after),
-        };
-        for event in missing {
-            written.note(&event);
-            if let Some(partial) = partial.as_mut() {
-                partial.follow(&event);
-            }
-            let agent = agent.map(|agent| agent.0);
-            deltas.write(StreamDelta {
-                effect,
-                agent,
-                event,
-            });
+        let after = written.parts;
+        let parts = reply.choice.iter().filter(|content| {
+            after == 0 || matches!(content, AssistantContent::Text(text) if !text.text.is_empty())
+        });
+        let parts = (after..).zip(parts);
+        for event in parts.flat_map(|(at, content)| StreamEvent::whole(Part::new(at), content)) {
+            let into = (&mut written, partial.as_deref_mut(), &mut deltas);
+            emit_delta((effect, agent), event, into);
         }
         written.text = true;
         commands
@@ -1555,26 +1535,27 @@ pub(crate) fn write_unstreamed(
     }
 }
 
-/// The events a stream of `reply` would have written: each part of its
-/// `choice`, whole, at its own position.
-fn reply_events(reply: &CompletionResponse) -> Vec<StreamEvent> {
-    let parts = (0..).zip(&reply.choice);
-    parts
-        .flat_map(|(at, content)| StreamEvent::whole(Part::new(at), content))
-        .collect()
-}
-
-/// The text parts of `reply` that are not empty, whole, at the positions
-/// from `after` on, past the parts that streamed.
-fn text_events(reply: &CompletionResponse, after: u32) -> Vec<StreamEvent> {
-    let texts = reply
-        .choice
-        .iter()
-        .filter(|content| matches!(content, AssistantContent::Text(text) if !text.text.is_empty()));
-    (after..)
-        .zip(texts)
-        .flat_map(|(at, content)| StreamEvent::whole(Part::new(at), content))
-        .collect()
+/// Writes `event`, of the model call `effect` for `agent`, as a
+/// [`StreamDelta`], counted as `written` and followed by its `partial`.
+fn emit_delta(
+    (effect, agent): (Entity, Option<&ForAgent>),
+    event: StreamEvent,
+    (written, partial, deltas): (
+        &mut Written,
+        Option<&mut Partial>,
+        &mut MessageWriter<StreamDelta>,
+    ),
+) {
+    written.note(&event);
+    if let Some(partial) = partial {
+        partial.follow(&event);
+    }
+    let agent = agent.map(|agent| agent.0);
+    deltas.write(StreamDelta {
+        effect,
+        agent,
+        event,
+    });
 }
 
 /// Puts the [`RetryPolicy`]'s [`RetryVerdict`] on each model call whose
