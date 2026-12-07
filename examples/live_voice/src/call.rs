@@ -27,22 +27,23 @@ use crate::audio::{Sink, Source};
 /// A track frame of G.711: 20 ms at 8 kHz.
 const FRAME: usize = 160;
 
-/// What one wait gave: events, each with whether the attached socket told
-/// it, frames read from the track, and whether the call is over.
-type Woke = (Vec<(bool, LiveEvent)>, Vec<Audio>, bool);
+/// What ended one wait: the clock, or a turn of one of the sessions.
+enum Woke {
+    Tick,
+    Control,
+    Sideband,
+    Speaker,
+    Mic,
+}
 
 /// A machine that speaks the live vocabulary on some wire.
 pub trait Live: Machine<Command = LiveRequest, Event = LiveEvent> {}
 
 impl<M: Machine<Command = LiveRequest, Event = LiveEvent>> Live for M {}
 
-/// What a session told, and whether it is over.
-fn told<M: Live>(
-    session: &mut Session<M>,
-    turned: rig::session::Turn,
-) -> Result<(Vec<LiveEvent>, bool)> {
-    let over = turned?.is_break();
-    Ok((std::iter::from_fn(|| session.event()).collect(), over))
+/// What a session told and its owner has not taken.
+fn told<M: Machine>(session: &mut Session<M>) -> Vec<M::Event> {
+    std::iter::from_fn(|| session.event()).collect()
 }
 
 /// Ask `request` of a session that goes on.
@@ -103,57 +104,35 @@ where
     loop {
         let mut tick = std::pin::pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
         // Whichever session is polled drives the connection: all are, every time.
-        let (events, heard, over) = poll_fn(|cx| -> Poll<Result<Woke>> {
+        let (woke, turned) = poll_fn(|cx| {
             if tick.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Ok((Vec::new(), Vec::new(), false)));
+                return Poll::Ready((Woke::Tick, Ok(ControlFlow::Continue(()))));
             }
             if let Poll::Ready(turned) = control.poll_turn(cx, &clock) {
-                let told = told(&mut control, turned);
-                return Poll::Ready(told.map(|(told, over)| {
-                    (
-                        told.into_iter().map(|event| (false, event)).collect(),
-                        Vec::new(),
-                        over,
-                    )
-                }));
+                return Poll::Ready((Woke::Control, turned));
             }
-            if let Some(Poll::Ready(turned)) =
-                sideband.as_mut().map(|side| side.poll_turn(cx, &clock))
-            {
-                let Some(side) = sideband.as_mut() else {
-                    return Poll::Pending;
-                };
-                let (events, ended) = match told(side, turned) {
-                    Ok(told) => told,
-                    Err(error) => return Poll::Ready(Err(error)),
-                };
-                if ended {
-                    sideband = None;
-                }
-                return Poll::Ready(Ok((
-                    events.into_iter().map(|event| (true, event)).collect(),
-                    Vec::new(),
-                    false,
-                )));
+            let side = sideband.as_mut().map(|side| side.poll_turn(cx, &clock));
+            if let Some(Poll::Ready(turned)) = side {
+                return Poll::Ready((Woke::Sideband, turned));
             }
             if let Poll::Ready(turned) = speaker.poll_turn(cx, &clock) {
-                let heard = std::iter::from_fn(|| speaker.event()).collect();
-                return Poll::Ready(
-                    turned
-                        .map(|turned| (Vec::new(), heard, turned.is_break()))
-                        .map_err(Into::into),
-                );
+                return Poll::Ready((Woke::Speaker, turned));
             }
             // The sent track tells nothing: a turn of it wakes the loop, and its end is the call's.
-            match mic.poll_turn(cx, &clock) {
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
-                Poll::Ready(Ok(turned)) => {
-                    Poll::Ready(Ok((Vec::new(), Vec::new(), turned.is_break())))
-                }
-                Poll::Pending => Poll::Pending,
-            }
+            mic.poll_turn(cx, &clock).map(|turned| (Woke::Mic, turned))
         })
-        .await?;
+        .await;
+        let (ended, attached) = (turned?.is_break(), matches!(woke, Woke::Sideband));
+        let (events, heard) = match woke {
+            Woke::Control => (told(&mut control), Vec::new()),
+            Woke::Sideband => (sideband.as_mut().map(told).unwrap_or_default(), Vec::new()),
+            Woke::Speaker => (Vec::new(), told(&mut speaker)),
+            Woke::Tick | Woke::Mic => (Vec::new(), Vec::new()),
+        };
+        // The attached session's end is its own: any other's is the call's.
+        if ended && attached {
+            sideband = None;
+        }
         let now = clock.now();
         if now >= deadline {
             bail!("the call did not end within 90 seconds");
@@ -189,8 +168,9 @@ where
                 .collect();
             ask(&mut control, now, LiveRequest::Track(pcm.into()))?;
         }
-        let placed = std::iter::from_fn(|| control.event()).map(|event| (false, event));
-        for (attached, event) in events.into_iter().chain(placed.collect::<Vec<_>>()) {
+        let events = events.into_iter().map(|event| (attached, event));
+        let placed = told(&mut control).into_iter().map(|event| (false, event));
+        for (attached, event) in events.chain(placed) {
             let who = if attached { "sideband " } else { "" };
             match event {
                 LiveEvent::Ready { session, model } if attached => {
@@ -248,7 +228,7 @@ where
                 _ => {}
             }
         }
-        if over {
+        if ended && !attached {
             break;
         }
         // The person speaks only once the attached session is ready: one that ended before is the call's failure.
