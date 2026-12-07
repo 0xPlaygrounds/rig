@@ -148,7 +148,7 @@ impl Cell {
     ) -> std::result::Result<Self, CassetteError> {
         let (fixture, attempts) = (dir.path().join("links.yaml"), dir.path().join("attempts"));
         let upstream = "https://upstream.invalid/v1";
-        let cassette = ProviderCassette::try_start_with_attempts(
+        let mut cassette = ProviderCassette::try_start_with_attempts(
             RecordVia::Direct,
             "example",
             spec,
@@ -158,10 +158,7 @@ impl Cell {
             attempts,
         )
         .await?;
-        let cassette = ProviderCassette {
-            replays_links: true,
-            ..cassette
-        };
+        cassette.set_replays_links(true);
         let links = cassette.links(RULES, live);
         Ok(Self {
             dir,
@@ -1269,7 +1266,7 @@ async fn a_whole_recording_becomes_a_tape_that_replays_itself() {
 #[tokio::test]
 async fn a_recorded_link_is_not_published_outside_the_replay_gate() {
     let (mut cell, _) = Cell::recording(peer()).await;
-    cell.cassette.replays_links = false;
+    cell.cassette.set_replays_links(false);
     let links = cell.links.clone();
     let sends = vec![text(ask(1)), Frame::Close(None)];
     cell.links.drive(talk(links, sends)).await;
@@ -1762,7 +1759,7 @@ async fn swept(place: &str, fails: bool) -> String {
     };
     let cell = Cell::start(dir, CassetteMode::Record, live).await;
     let mut cell = cell.expect("recording starts");
-    cell.cassette.replays_links = fails;
+    cell.cassette.set_replays_links(fails);
     let uri = match place {
         "query" => format!("ws://replay.invalid/v1/socket?{OPAQUE}=1"),
         "path" | "rejected path" => format!("ws://replay.invalid/v1/{OPAQUE}"),
@@ -2429,4 +2426,64 @@ fn a_handshake_header_name_is_refused_only_beside_a_link() {
         let failures = cassette_safety_failures(std::path::Path::new("links.yaml"), &yaml);
         assert_eq!(failures.len(), refused, "{failures:?}");
     }
+}
+
+#[tokio::test]
+async fn timed_out_accepted_dial_does_not_leak_active_player() {
+    let tape = [
+        (Down, 5_000, "open"),
+        (Down, 5_100, &message("told")),
+        (Down, 5_200, "close"),
+    ];
+    let cell = Cell::tape(&tape).await;
+    let links = cell.links.clone();
+    let result = cell
+        .links
+        .try_drive(async move {
+            let timed_out = dial_within(&links, Some(Duration::from_micros(1_000))).await;
+            assert!(timed_out.is_err());
+            std::future::pending::<()>().await;
+        })
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CassetteError::Link {
+                fault: LinkFault::Stalled(None),
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(cell.links.now(), Duration::from_micros(1_000));
+    let _ = cell.cassette.try_finish().await;
+}
+
+#[test]
+fn cancelled_player_stops_delivering_and_keeps_unplayed_entries() {
+    let told = message("told");
+    let tape = [
+        (Down, 0, "open"),
+        (Down, 10, told.as_str()),
+        (Down, 20, "close"),
+    ];
+    let mut player = Player::new(
+        0,
+        tape.iter().map(entry).collect(),
+        RULES,
+        Scrubber::default(),
+    );
+    assert_eq!(player.due(), Due::At(0, 0));
+    player.release();
+    assert!(matches!(player.take(), Ok(Some(_))));
+
+    player.cancel();
+    assert_eq!(player.due(), Due::Done);
+    assert_eq!(player.take(), Err(()));
+    let unplayed: Vec<_> = player
+        .unplayed()
+        .into_iter()
+        .map(|place| place.entry)
+        .collect();
+    assert_eq!(unplayed, vec![1, 2]);
 }

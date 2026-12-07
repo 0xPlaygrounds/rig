@@ -556,3 +556,14 @@ fn shared_messages_are_written_as_unshared_ones() {
         );
     }
 }
+
+#[test]
+fn read_outcomes_rejects_malformed_header_lines() {
+    for bad in [
+        "{\"header\":\"garbage\"}\n",
+        "{\"header\":{},\"unknown\":1}\n",
+    ] {
+        let err = read_outcomes_from(bad.as_bytes()).expect_err("malformed header line must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{bad}: {err}");
+    }
+}

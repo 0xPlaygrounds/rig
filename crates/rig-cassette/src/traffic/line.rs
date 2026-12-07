@@ -111,13 +111,7 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
         }
         (RequestBody::Bytes(_), Some(bytes)) if bytes.is_empty() => {}
         (RequestBody::Bytes(_), Some(bytes)) => {
-            let body = if std::str::from_utf8(bytes).is_err() {
-                request_metadata
-                    .as_ref()
-                    .map_or_else(|| body(bytes), OpaqueBody::value)
-            } else {
-                body(bytes)
-            };
+            let body = body_value(bytes, request_metadata.as_ref());
             match (&exchange.serving, body) {
                 (Some(serving), Value::Object(full)) => {
                     let chain = format!("{}\n{}", serving.handler.as_str(), exchange.uri);
@@ -127,17 +121,17 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
                         .iter()
                         .enumerate()
                         .filter_map(|(at, (after, base))| {
-                            delta(*after, base, &full).map(|delta| (at, delta))
+                            Delta::of(*after, base, &full).map(|delta| (at, delta))
                         })
-                        .max_by_key(|(at, delta)| (kept(delta), Reverse(*at)));
+                        .max_by_key(|(at, delta)| (delta.kept(), Reverse(*at)));
                     match best {
                         Some((at, delta)) => {
                             // A body that extends its base whole continues
                             // that conversation, so it takes the base's place.
-                            if heads.get(at).is_some_and(|(_, base)| extends(base, &delta)) {
+                            if heads.get(at).is_some_and(|(_, base)| delta.extends(base)) {
                                 heads.remove(at);
                             }
-                            request.extend(delta);
+                            delta.write_into(&mut request);
                         }
                         None => {
                             request.insert("body".into(), Value::Object(full.clone()));
@@ -180,14 +174,7 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
                 response.insert("body".into(), response_metadata.value());
             } else {
                 let bytes = scrubber.scrub_prepared(prepared);
-                response.insert(
-                    "body".into(),
-                    if std::str::from_utf8(&bytes).is_err() {
-                        response_metadata.value()
-                    } else {
-                        body(&bytes)
-                    },
-                );
+                response.insert("body".into(), body_value(&bytes, Some(&response_metadata)));
             }
         }
         line.insert("response".into(), Value::Object(response));
@@ -229,111 +216,86 @@ pub(super) fn line(exchange: &Exchange, pid: u32, bases: &mut Bases) -> Value {
 /// starts with the base's first `n` items as `n`; and `body`, every other
 /// field and those arrays' tails. A reader rebuilds `full` from the base's
 /// fields in their order, those in `keep` or `body`, then `body`'s new ones.
-/// `None` when nothing is kept, or when that rebuild would not give back
-/// `full` exactly, key order included.
-fn delta(
+struct Delta {
     after: u64,
-    base: &Map<String, Value>,
-    full: &Map<String, Value>,
-) -> Option<Map<String, Value>> {
-    let mut keep = Map::new();
-    let mut body = Map::new();
-    for (key, value) in full {
-        match (base.get(key), value) {
-            (Some(was), _) if was == value => {
-                keep.insert(key.clone(), json!(true));
-            }
-            (Some(Value::Array(was)), Value::Array(items)) => {
-                let kept = was
-                    .iter()
-                    .zip(items)
-                    .take_while(|(was, item)| was == item)
-                    .count();
-                if kept > 0 {
-                    keep.insert(key.clone(), json!(kept));
-                    body.insert(
-                        key.clone(),
-                        Value::Array(items.iter().skip(kept).cloned().collect()),
-                    );
-                } else {
+    keep: Map<String, Value>,
+    body: Map<String, Value>,
+}
+
+impl Delta {
+    /// Returns `None` when nothing is kept, or when rebuilding would not give
+    /// back `full` with the same key order and serialized text.
+    fn of(after: u64, base: &Map<String, Value>, full: &Map<String, Value>) -> Option<Self> {
+        let rebuilt_keys = base
+            .keys()
+            .filter(|key| full.contains_key(*key))
+            .chain(full.keys().filter(|key| !base.contains_key(*key)));
+        if !rebuilt_keys.eq(full.keys()) {
+            return None;
+        }
+        let mut keep = Map::new();
+        let mut body = Map::new();
+        for (key, value) in full {
+            match (base.get(key), value) {
+                (Some(was), _) if same_json(was, value) => {
+                    keep.insert(key.clone(), json!(true));
+                }
+                (Some(Value::Array(was)), Value::Array(items)) => {
+                    let kept = was
+                        .iter()
+                        .zip(items)
+                        .take_while(|(was, item)| same_json(was, item))
+                        .count();
+                    if kept > 0 {
+                        keep.insert(key.clone(), json!(kept));
+                        body.insert(
+                            key.clone(),
+                            Value::Array(items.iter().skip(kept).cloned().collect()),
+                        );
+                    } else {
+                        body.insert(key.clone(), value.clone());
+                    }
+                }
+                _ => {
                     body.insert(key.clone(), value.clone());
                 }
             }
-            _ => {
-                body.insert(key.clone(), value.clone());
-            }
         }
+        (!keep.is_empty()).then_some(Self { after, keep, body })
     }
-    // Compared as text: maps compare equal whatever their key order.
-    let exact = rebuilt(base, &keep, &body).is_some_and(|rebuilt| same_text(&rebuilt, full));
-    if keep.is_empty() || !exact {
-        return None;
+
+    /// How much of its base this delta keeps: each whole field counts one,
+    /// each array the items it keeps.
+    fn kept(&self) -> u64 {
+        self.keep
+            .values()
+            .map(|kept| kept.as_u64().unwrap_or(1))
+            .sum()
     }
-    let mut delta = Map::new();
-    delta.insert("after".into(), json!(after));
-    delta.insert("keep".into(), Value::Object(keep));
-    delta.insert("body".into(), Value::Object(body));
-    Some(delta)
-}
 
-/// How much of its base `delta` keeps: each field kept whole counts one,
-/// each array the items it keeps.
-fn kept(delta: &Map<String, Value>) -> u64 {
-    keep_of(delta)
-        .values()
-        .map(|kept| kept.as_u64().unwrap_or(1))
-        .sum()
-}
-
-/// Whether `delta` keeps all of `base`: every field whole or, for an
-/// array, every item.
-fn extends(base: &Map<String, Value>, delta: &Map<String, Value>) -> bool {
-    let keep = keep_of(delta);
-    base.iter()
-        .all(|(key, value)| match (keep.get(key), value) {
-            (Some(Value::Bool(true)), _) => true,
-            (Some(kept), Value::Array(items)) => kept.as_u64() == u64::try_from(items.len()).ok(),
-            _ => false,
-        })
-}
-
-fn keep_of(delta: &Map<String, Value>) -> Map<String, Value> {
-    delta
-        .get("keep")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// The body a reader rebuilds from `base`, `keep` and `body` (see
-/// [`delta`]); `None` when they do not fit together.
-fn rebuilt(
-    base: &Map<String, Value>,
-    keep: &Map<String, Value>,
-    body: &Map<String, Value>,
-) -> Option<Map<String, Value>> {
-    let mut full = Map::new();
-    let keys = base
-        .keys()
-        .filter(|key| keep.contains_key(*key) || body.contains_key(*key))
-        .chain(body.keys().filter(|key| !base.contains_key(*key)));
-    for key in keys {
-        let value = match (keep.get(key), base.get(key), body.get(key)) {
-            (Some(Value::Bool(true)), Some(was), _) => was.clone(),
-            (Some(Value::Number(kept)), Some(Value::Array(was)), Some(Value::Array(tail))) => {
-                let kept = usize::try_from(kept.as_u64()?).ok()?;
-                Value::Array(was.iter().take(kept).chain(tail).cloned().collect())
-            }
-            (None, _, Some(value)) => value.clone(),
-            _ => return None,
-        };
-        full.insert(key.clone(), value);
+    /// Whether this delta keeps all of `base`: every field whole or, for an
+    /// array, every item.
+    fn extends(&self, base: &Map<String, Value>) -> bool {
+        base.iter()
+            .all(|(key, value)| match (self.keep.get(key), value) {
+                (Some(Value::Bool(true)), _) => true,
+                (Some(kept), Value::Array(items)) => {
+                    kept.as_u64() == u64::try_from(items.len()).ok()
+                }
+                _ => false,
+            })
     }
-    Some(full)
+
+    fn write_into(self, dst: &mut Map<String, Value>) {
+        dst.insert("after".into(), json!(self.after));
+        dst.insert("keep".into(), Value::Object(self.keep));
+        dst.insert("body".into(), Value::Object(self.body));
+    }
 }
 
-fn same_text(left: &Map<String, Value>, right: &Map<String, Value>) -> bool {
-    serde_json::to_string(left).ok() == serde_json::to_string(right).ok()
+/// Exact serialized equality: `Map::eq` ignores key order even with `preserve_order`.
+fn same_json(left: &Value, right: &Value) -> bool {
+    left == right && serde_json::to_string(left).ok() == serde_json::to_string(right).ok()
 }
 
 fn ms(at: Duration) -> u64 {
@@ -362,11 +324,14 @@ fn headers(headers: &HeaderMap, mut render: impl FnMut(&str, &str) -> String) ->
     Value::Object(out)
 }
 
-/// A prepared body as JSON, text, or its size when it is opaque.
-fn body(bytes: &[u8]) -> Value {
+/// A prepared body as JSON, text, or its size/content-type metadata when opaque.
+fn body_value(bytes: &[u8], metadata: Option<&OpaqueBody>) -> Value {
     match std::str::from_utf8(bytes) {
         Ok(text) => serde_json::from_str(text).unwrap_or_else(|_| json!(text)),
-        Err(_) => OpaqueBody::new(bytes.len(), None).value(),
+        Err(_) => metadata.map_or_else(
+            || OpaqueBody::new(bytes.len(), None).value(),
+            OpaqueBody::value,
+        ),
     }
 }
 
@@ -385,9 +350,10 @@ fn parts(scrubber: &mut Scrubber, form: &MultipartForm) -> Value {
                 out.insert(name, json!(value));
             }
             let value = match part.content() {
-                PartContent::Text(text) => {
-                    body(scrubber.scrub_part_value(part.name(), text).as_bytes())
-                }
+                PartContent::Text(text) => body_value(
+                    scrubber.scrub_part_value(part.name(), text).as_bytes(),
+                    None,
+                ),
                 PartContent::Binary(bytes) => OpaqueBody::new(bytes.len(), None).value(),
             };
             out.insert("value".into(), value);

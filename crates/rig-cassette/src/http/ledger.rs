@@ -410,7 +410,9 @@ fn delete_url(kind: ResourceKind, origin: &str, path: &str, id: &str) -> String 
             let version = path
                 .split('/')
                 .find(|segment| {
-                    segment.starts_with('v') && segment[1..].starts_with(char::is_numeric)
+                    segment
+                        .strip_prefix('v')
+                        .is_some_and(|rest| rest.starts_with(char::is_numeric))
                 })
                 .unwrap_or("v1beta");
             format!("{origin}/{version}/{id}")
@@ -475,40 +477,36 @@ pub struct CleanupReport {
     pub no_credential: usize,
 }
 
-/// The resources the ledger at `path` holds that no earlier pass deleted or
+/// The resources the ledger at `path` holds that no later pass deleted or
 /// found gone, in creation order.
 pub fn outstanding(path: &Path) -> Vec<CreatedResource> {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let entries: Vec<LedgerEntry> = contents
+    let mut live: Vec<CreatedResource> = Vec::new();
+    for entry in contents
         .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let settled: std::collections::BTreeSet<&str> = entries
-        .iter()
-        .filter_map(|entry| match entry {
+        .filter_map(|line| serde_json::from_str::<LedgerEntry>(line).ok())
+    {
+        match entry {
+            LedgerEntry::Created(resource)
+                if !live
+                    .iter()
+                    .any(|held| held.delete_url == resource.delete_url) =>
+            {
+                live.push(resource);
+            }
             LedgerEntry::Cleanup {
                 delete_url,
                 outcome: CleanupOutcome::Deleted | CleanupOutcome::Gone,
                 ..
-            } => Some(delete_url.as_str()),
-            _ => None,
-        })
-        .collect();
-    let mut seen = std::collections::BTreeSet::new();
-    entries
-        .iter()
-        .filter_map(|entry| match entry {
-            LedgerEntry::Created(resource)
-                if !settled.contains(resource.delete_url.as_str())
-                    && seen.insert(resource.delete_url.clone()) =>
-            {
-                Some(resource.clone())
+            } => {
+                live.retain(|held| held.delete_url != delete_url);
             }
-            _ => None,
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    live
 }
 
 /// Delete every outstanding resource in the ledger at `path`, appending each

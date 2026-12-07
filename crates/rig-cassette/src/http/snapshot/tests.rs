@@ -8,6 +8,7 @@
 )]
 
 use super::*;
+use crate::fnv1a64;
 use crate::http::{
     BodyEncoding, CassetteInteraction, CassetteMode, CassetteRequest, CassetteResponse,
     CassetteSpec, NameValue, ProviderCassette, RecordVia, serialize_cassette_interactions,

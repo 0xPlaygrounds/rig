@@ -1,6 +1,12 @@
 use super::*;
 use serde_json::json;
 
+impl Scrubber {
+    fn learn_url(&mut self, uri: &str) {
+        self.learn_url_from(uri, SecretSource::Wire);
+    }
+}
+
 #[test]
 fn credentials_are_learned_from_each_wire_representation() {
     let mut scrubber = Scrubber::new(Purpose::Traffic);
@@ -3684,4 +3690,126 @@ fn the_last_check_finds_a_secret_under_any_four_layers() {
         assert!(!scrubber.finds(&json!([clean])), "{clean}");
     }
     assert_eq!(missed, [""; 0]);
+}
+
+#[test]
+fn multibyte_utf8_delimiter_before_team_uuid_is_scrubbed() {
+    let uuid = "12345678-1234-1234-1234-123456789abc";
+    let mut scrubber = Scrubber::default();
+    for text in [
+        format!("Your account\u{2014}team {uuid}"),
+        format!("\u{201c}team {uuid}"),
+    ] {
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(
+            !scrubbed.contains(uuid),
+            "team UUID leaked after multi-byte UTF-8 delimiter: {scrubbed}"
+        );
+    }
+}
+
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn withheld_response_protocol_headers_still_scrub_learned_secrets() {
+    let canary = "canarycredential987";
+    let content_type = format!("application/{canary}");
+    let reply = br#"{"ok":true}"#;
+    for unreadable_header in [true, false] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {canary}").parse().expect("header"),
+        );
+        headers.insert("content-type", "application/json".parse().expect("type"));
+        let request = if unreadable_header {
+            headers.insert(
+                "x-api-key",
+                rig_core::http_client::HeaderValue::from_bytes(b"\xffunreadable-secret")
+                    .expect("header"),
+            );
+            b"{}".as_slice()
+        } else {
+            b"{\"truncated\":".as_slice()
+        };
+        let captured = capture_scrub_case_with_header_map(
+            "",
+            &headers,
+            request,
+            reply,
+            false,
+            None,
+            &[("content-type", content_type.as_str())],
+        )
+        .await;
+        assert!(
+            !captured.fixture.to_string().contains(canary),
+            "serialized recording leaked canary: {}",
+            captured.fixture
+        );
+        assert!(
+            !captured.traffic.to_string().contains(canary),
+            "traffic log leaked canary: {}",
+            captured.traffic
+        );
+        assert!(
+            captured
+                .fixture
+                .pointer("/then/body")
+                .is_none_or(Value::is_null)
+        );
+        assert_eq!(
+            captured.fixture.pointer("/then/withheld/bytes"),
+            Some(&json!(reply.len()))
+        );
+        assert_eq!(
+            captured.traffic.pointer("/response/body/bytes"),
+            Some(&json!(reply.len()))
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_multipart_short_circuits_without_recursing_while_flat_multipart_passes() {
+    let depth = 3_000;
+    let mut nested = Vec::with_capacity(depth * 128);
+    for level in 0..depth {
+        let next_type = if level + 1 == depth {
+            "application/json".to_owned()
+        } else {
+            format!("multipart/form-data; boundary=b{}", level + 1)
+        };
+        nested.extend_from_slice(
+            format!(
+                "--b{level}\r\nContent-Disposition: form-data; name=\"p\"\r\nContent-Type: {next_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    nested.extend_from_slice(br#"{"secret":"leaf-canary-987"}"#);
+    for level in (0..depth).rev() {
+        nested.extend_from_slice(format!("\r\n--b{level}--\r\n").as_bytes());
+    }
+
+    let mut scrubber = Scrubber::new(Purpose::Cassette);
+    let prepared = scrubber.prepare_exchange(
+        "",
+        [("content-type", "multipart/form-data; boundary=b0")],
+        RequestBodyRef::Bytes(&nested),
+        [("content-type", "application/json")],
+        Some(b"{}"),
+    );
+    assert!(prepared.request_withheld().is_some());
+    assert!(prepared.response_withheld().is_some());
+
+    let flat = b"--flat\r\nContent-Disposition: form-data; name=\"payload\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}\r\n--flat--\r\n";
+    let mut scrubber = Scrubber::new(Purpose::Cassette);
+    let prepared = scrubber.prepare_exchange(
+        "",
+        [("content-type", "multipart/form-data; boundary=flat")],
+        RequestBodyRef::Bytes(flat),
+        [("content-type", "application/json")],
+        Some(b"{}"),
+    );
+    assert!(prepared.request_withheld().is_none());
+    assert!(prepared.response_withheld().is_none());
 }

@@ -18,13 +18,6 @@
 //! let snapshot = request_snapshot(Path::new("openai/chat.yaml"));
 //! assert_eq!(snapshot, Path::new("openai/chat.requests.json"));
 //! ```
-#![deny(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -127,20 +120,31 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, 
     Value::deserialize(deserializer).map(Some)
 }
 
+enum SnapshotState {
+    Check {
+        expected: Vec<Value>,
+        differences: Vec<String>,
+    },
+    Write {
+        recorded: Vec<Value>,
+        sent: Vec<Option<Value>>,
+    },
+}
+
+impl SnapshotState {
+    fn expected(&self) -> &[Value] {
+        match self {
+            Self::Check { expected, .. } => expected,
+            Self::Write { recorded, .. } => recorded,
+        }
+    }
+}
+
 /// The snapshot state of one replay session in `Check` or `Write` mode.
 pub(super) struct RequestSnapshots {
-    mode: SnapshotMode,
     cassette_path: PathBuf,
     snapshot_path: PathBuf,
-    /// Each interaction's recorded body, as [`body_view`] reads it.
-    recorded: Vec<Value>,
-    /// Each interaction's expected body: the recording with the snapshot's
-    /// changes applied.
-    expected: Vec<Value>,
-    /// What replay received for each interaction, kept in `Write` mode.
-    sent: Vec<Option<Value>>,
-    /// A readable difference for each request that differed, in `Check` mode.
-    differences: Vec<String>,
+    state: SnapshotState,
 }
 
 impl RequestSnapshots {
@@ -152,58 +156,61 @@ impl RequestSnapshots {
     pub(super) fn load(
         mode: SnapshotMode,
         cassette_path: &Path,
-        recorded: Vec<Value>,
+        mut recorded: Vec<Value>,
     ) -> Result<Option<Self>, CassetteError> {
-        if mode == SnapshotMode::Off {
-            return Ok(None);
-        }
         let snapshot_path = request_snapshot(cassette_path);
-        let invalid = |reason: String| CassetteError::InvalidSnapshot {
-            path: cassette_path.to_path_buf(),
-            snapshot: snapshot_path.clone(),
-            reason,
-        };
-        let mut expected = recorded.clone();
-        if mode == SnapshotMode::Check {
-            let file = match std::fs::read_to_string(&snapshot_path) {
-                Ok(text) => serde_json::from_str::<SnapshotFile>(&text)
-                    .map_err(|error| invalid(error.to_string()))?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    SnapshotFile::default()
-                }
-                Err(error) => return Err(invalid(error.to_string())),
-            };
-            let mut seen = BTreeSet::new();
-            for entry in file.interactions {
-                if !seen.insert(entry.index) {
-                    return Err(invalid(format!(
-                        "interaction {} is listed twice",
-                        entry.index
-                    )));
-                }
-                let slot = expected.get_mut(entry.index).ok_or_else(|| {
-                    invalid(format!(
-                        "interaction {} is not in the fixture's {} interaction(s)",
-                        entry.index,
-                        recorded.len()
-                    ))
-                })?;
-                *slot = apply(slot, &entry.changes).map_err(|reason| {
-                    invalid(format!(
-                        "interaction {} does not apply to the recording: {reason}",
-                        entry.index
-                    ))
-                })?;
+        let state = match mode {
+            SnapshotMode::Off => return Ok(None),
+            SnapshotMode::Write => {
+                let sent = vec![None; recorded.len()];
+                SnapshotState::Write { recorded, sent }
             }
-        }
+            SnapshotMode::Check => {
+                let invalid = |reason: String| CassetteError::InvalidSnapshot {
+                    path: cassette_path.to_path_buf(),
+                    snapshot: snapshot_path.clone(),
+                    reason,
+                };
+                let file = match std::fs::read_to_string(&snapshot_path) {
+                    Ok(text) => serde_json::from_str::<SnapshotFile>(&text)
+                        .map_err(|error| invalid(error.to_string()))?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        SnapshotFile::default()
+                    }
+                    Err(error) => return Err(invalid(error.to_string())),
+                };
+                let mut seen = BTreeSet::new();
+                let count = recorded.len();
+                for entry in file.interactions {
+                    if !seen.insert(entry.index) {
+                        return Err(invalid(format!(
+                            "interaction {} is listed twice",
+                            entry.index
+                        )));
+                    }
+                    let slot = recorded.get_mut(entry.index).ok_or_else(|| {
+                        invalid(format!(
+                            "interaction {} is not in the fixture's {count} interaction(s)",
+                            entry.index
+                        ))
+                    })?;
+                    *slot = apply(slot, &entry.changes).map_err(|reason| {
+                        invalid(format!(
+                            "interaction {} does not apply to the recording: {reason}",
+                            entry.index
+                        ))
+                    })?;
+                }
+                SnapshotState::Check {
+                    expected: recorded,
+                    differences: Vec::new(),
+                }
+            }
+        };
         Ok(Some(Self {
-            mode,
             cassette_path: cassette_path.to_path_buf(),
             snapshot_path,
-            sent: vec![None; recorded.len()],
-            recorded,
-            expected,
-            differences: Vec::new(),
+            state,
         }))
     }
 
@@ -215,18 +222,23 @@ impl RequestSnapshots {
         sent: Value,
         normalize: impl Fn(&Value) -> Value,
     ) {
-        match self.mode {
-            SnapshotMode::Check => {
-                if let Some(difference) = self.difference(index, &sent, normalize) {
-                    self.differences.push(difference);
+        match &mut self.state {
+            SnapshotState::Check {
+                expected,
+                differences,
+            } => {
+                if let Some(expected) = expected.get(index) {
+                    let lines = describe(&normalize(expected), &sent);
+                    if !lines.is_empty() {
+                        differences.push(format!("interaction {index}:\n{}", lines.join("\n")));
+                    }
                 }
             }
-            SnapshotMode::Write => {
-                if let Some(slot) = self.sent.get_mut(index) {
+            SnapshotState::Write { sent: slots, .. } => {
+                if let Some(slot) = slots.get_mut(index) {
                     *slot = Some(sent);
                 }
             }
-            SnapshotMode::Off => {}
         }
     }
 
@@ -238,7 +250,7 @@ impl RequestSnapshots {
         sent: &Value,
         normalize: impl Fn(&Value) -> Value,
     ) -> Option<String> {
-        let expected = self.expected.get(index)?;
+        let expected = self.state.expected().get(index)?;
         let lines = describe(&normalize(expected), sent);
         (!lines.is_empty()).then(|| format!("interaction {index}:\n{}", lines.join("\n")))
     }
@@ -251,33 +263,35 @@ impl RequestSnapshots {
         sent: &Value,
         normalize: impl Fn(&Value) -> Value,
     ) -> usize {
-        self.expected.get(index).map_or(usize::MAX, |expected| {
-            diff(&normalize(expected), sent).len()
-        })
+        self.state
+            .expected()
+            .get(index)
+            .map_or(usize::MAX, |expected| {
+                diff(&normalize(expected), sent).len()
+            })
     }
 
     /// End the session: in `Check` mode fail when a request differed; in
     /// `Write` mode write the changes replay saw, or remove the snapshot when
     /// every request equalled its recording.
     pub(super) fn finish(&self) -> Result<(), CassetteError> {
-        match self.mode {
-            SnapshotMode::Check if !self.differences.is_empty() => {
+        match &self.state {
+            SnapshotState::Check { differences, .. } if !differences.is_empty() => {
                 Err(CassetteError::SnapshotMismatch {
                     path: self.cassette_path.clone(),
                     snapshot: self.snapshot_path.clone(),
-                    differences: self.differences.clone(),
+                    differences: differences.clone(),
                 })
             }
-            SnapshotMode::Write => self.write(),
-            SnapshotMode::Check | SnapshotMode::Off => Ok(()),
+            SnapshotState::Check { .. } => Ok(()),
+            SnapshotState::Write { recorded, sent } => self.write(recorded, sent),
         }
     }
 
-    fn write(&self) -> Result<(), CassetteError> {
-        let interactions: Vec<InteractionChanges> = self
-            .recorded
+    fn write(&self, recorded: &[Value], sent: &[Option<Value>]) -> Result<(), CassetteError> {
+        let interactions: Vec<InteractionChanges> = recorded
             .iter()
-            .zip(&self.sent)
+            .zip(sent)
             .enumerate()
             .filter_map(|(index, (recorded, sent))| {
                 let changes = diff(recorded, sent.as_ref()?);
@@ -362,14 +376,7 @@ fn part_view(part: MultipartPart) -> Value {
 }
 
 fn opaque(bytes: &[u8]) -> Value {
-    json!({ "bytes": bytes.len(), "fnv1a64": format!("{:016x}", fnv1a64(bytes)) })
-}
-
-/// 64-bit FNV-1a: a fixed, dependency-free hash for telling binary parts apart.
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    })
+    json!({ "bytes": bytes.len(), "fnv1a64": format!("{:016x}", crate::fnv1a64(bytes)) })
 }
 
 /// The changes that turn `recorded` into `sent`, in a fixed order: object
@@ -385,26 +392,21 @@ fn diff_into(path: String, recorded: &Value, sent: &Value, changes: &mut Vec<Cha
     if recorded == sent {
         return;
     }
+    let change = |path, splice, recorded, sent| Change {
+        path,
+        splice,
+        recorded,
+        sent,
+    };
     match (recorded, sent) {
         (Value::Object(recorded), Value::Object(sent)) => {
-            let keys: BTreeSet<&String> = recorded.keys().chain(sent.keys()).collect();
-            for key in keys {
+            for key in recorded.keys().chain(sent.keys()).collect::<BTreeSet<_>>() {
                 let at = format!("{path}/{}", escape_token(key));
                 match (recorded.get(key), sent.get(key)) {
                     (Some(recorded), Some(sent)) => diff_into(at, recorded, sent, changes),
-                    (Some(recorded), None) => changes.push(Change {
-                        path: at,
-                        splice: None,
-                        recorded: Some(recorded.clone()),
-                        sent: None,
-                    }),
-                    (None, Some(sent)) => changes.push(Change {
-                        path: at,
-                        splice: None,
-                        recorded: None,
-                        sent: Some(sent.clone()),
-                    }),
-                    (None, None) => {}
+                    (recorded, sent) => {
+                        changes.push(change(at, None, recorded.cloned(), sent.cloned()));
+                    }
                 }
             }
         }
@@ -412,7 +414,7 @@ fn diff_into(path: String, recorded: &Value, sent: &Value, changes: &mut Vec<Cha
             let prefix = recorded
                 .iter()
                 .zip(sent)
-                .take_while(|(recorded, sent)| recorded == sent)
+                .take_while(|(a, b)| a == b)
                 .count();
             let recorded_rest = recorded.get(prefix..).unwrap_or_default();
             let sent_rest = sent.get(prefix..).unwrap_or_default();
@@ -420,7 +422,7 @@ fn diff_into(path: String, recorded: &Value, sent: &Value, changes: &mut Vec<Cha
                 .iter()
                 .rev()
                 .zip(sent_rest.iter().rev())
-                .take_while(|(recorded, sent)| recorded == sent)
+                .take_while(|(a, b)| a == b)
                 .count();
             let recorded_middle = recorded_rest
                 .get(..recorded_rest.len() - suffix)
@@ -429,31 +431,24 @@ fn diff_into(path: String, recorded: &Value, sent: &Value, changes: &mut Vec<Cha
                 .get(..sent_rest.len() - suffix)
                 .unwrap_or_default();
             if recorded_middle.len() == sent_middle.len() {
-                for (offset, (recorded, sent)) in
-                    recorded_middle.iter().zip(sent_middle).enumerate()
-                {
-                    diff_into(
-                        format!("{path}/{}", prefix + offset),
-                        recorded,
-                        sent,
-                        changes,
-                    );
+                for (offset, (a, b)) in recorded_middle.iter().zip(sent_middle).enumerate() {
+                    diff_into(format!("{path}/{}", prefix + offset), a, b, changes);
                 }
             } else {
-                changes.push(Change {
+                changes.push(change(
                     path,
-                    splice: Some(prefix),
-                    recorded: Some(Value::Array(recorded_middle.to_vec())),
-                    sent: Some(Value::Array(sent_middle.to_vec())),
-                });
+                    Some(prefix),
+                    Some(Value::Array(recorded_middle.to_vec())),
+                    Some(Value::Array(sent_middle.to_vec())),
+                ));
             }
         }
-        _ => changes.push(Change {
+        _ => changes.push(change(
             path,
-            splice: None,
-            recorded: Some(recorded.clone()),
-            sent: Some(sent.clone()),
-        }),
+            None,
+            Some(recorded.clone()),
+            Some(sent.clone()),
+        )),
     }
 }
 
