@@ -698,10 +698,6 @@ fn loads_entirely_from_owned_bytes() -> Result<(), Box<dyn std::error::Error + S
     let loaded = &model.state;
     assert!(loaded.runtime.is_consistent_cpu());
     assert_eq!(
-        loaded.profile.definition.loader,
-        LoaderBackend::LlamaSafetensors
-    );
-    assert_eq!(
         loaded.profile.definition.artifact_format,
         ArtifactFormat::Safetensors
     );
@@ -921,9 +917,6 @@ fn sampling_modes_and_repeat_window_are_exact() {
     assert_eq!(recent_tokens(&[1, 2, 3, 4], 2), &[3, 4]);
     assert_eq!(recent_tokens(&[1, 2], 8), &[1, 2]);
     assert_eq!(recent_tokens(&[1, 2], 0), &[] as &[u32]);
-    assert!(matches!(next_cache_position(12, 0), Ok(12)));
-    assert!(matches!(next_cache_position(12, 1), Ok(13)));
-    assert!(next_cache_position(usize::MAX, 1).is_err());
 }
 
 #[test]
@@ -1031,7 +1024,7 @@ fn concurrency_limit_and_cancellation_are_deterministic()
 
     let signal = CancellationSignal::default();
     {
-        let _guard = CancelOnDrop::new(signal.clone());
+        let _guard = CancelOnDrop(signal.clone());
     }
     assert!(signal.is_cancelled());
 

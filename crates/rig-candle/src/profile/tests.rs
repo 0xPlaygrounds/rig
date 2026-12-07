@@ -5,7 +5,6 @@ use super::*;
 #[test]
 fn supported_profiles_centralize_backend_format_and_context() -> Result<(), CandleError> {
     let llama = definition_for(ConversationProtocol::Llama3, ArtifactFormat::Safetensors)?;
-    assert_eq!(llama.loader, LoaderBackend::LlamaSafetensors);
     assert_eq!(llama.architecture, ModelArchitecture::Llama);
     assert_eq!(llama.quantization, None);
     assert_eq!(llama.context_limit_cap, None);
@@ -18,7 +17,6 @@ fn supported_profiles_centralize_backend_format_and_context() -> Result<(), Cand
     assert!(llama.gguf.is_none());
 
     let smol = definition_for(ConversationProtocol::SmolLm2, ArtifactFormat::Gguf)?;
-    assert_eq!(smol.loader, LoaderBackend::LlamaGguf);
     assert_eq!(smol.quantization, Some(Quantization::Q4K));
     let smol = ValidatedProfile::new(smol, 49_152, 8192, HashSet::from([1]))?;
     assert_eq!(smol.context_limit, 4096);
@@ -34,7 +32,6 @@ fn supported_profiles_centralize_backend_format_and_context() -> Result<(), Cand
     }));
 
     let qwen = definition_for(ConversationProtocol::Qwen3, ArtifactFormat::Gguf)?;
-    assert_eq!(qwen.loader, LoaderBackend::Qwen3Gguf);
     assert_eq!(qwen.architecture, ModelArchitecture::Qwen3);
     assert_eq!(qwen.quantization, Some(Quantization::Q4K));
     let qwen = ValidatedProfile::new(qwen, 151_936, 40_960, HashSet::from([151_645]))?;

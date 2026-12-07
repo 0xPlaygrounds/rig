@@ -219,15 +219,6 @@ pub(crate) fn recent_tokens(tokens: &[u32], repeat_last_n: usize) -> &[u32] {
         .map_or(&[], |recent| recent)
 }
 
-pub(crate) fn next_cache_position(
-    prompt_tokens: usize,
-    generated_index: usize,
-) -> Result<usize, CandleError> {
-    prompt_tokens
-        .checked_add(generated_index)
-        .ok_or_else(|| CandleError::Inference("KV-cache position overflowed usize".to_string()))
-}
-
 use candle_core::Tensor;
 use candle_transformers::generation::LogitsProcessor;
 use candle_transformers::models::llama::{Cache, Llama};
@@ -489,6 +480,9 @@ impl<'a> GenerationSession<'a> {
             return Ok(GenerationStep::Token(None));
         }
 
+        // The sequence holds the prompt and every earlier non-EOS token, so
+        // its length is this token's cache position.
+        let position = self.all_tokens.len();
         self.all_tokens.push(token);
         let fragment = self.decoder.push(token)?;
 
@@ -496,8 +490,6 @@ impl<'a> GenerationSession<'a> {
             self.finish_reason = Some(FinishReason::MaxTokens);
         } else {
             check_cancellation(self.cancellation)?;
-            let generated_index = self.generated_tokens.saturating_sub(1);
-            let position = next_cache_position(self.prompt_tokens, generated_index)?;
             let next = Tensor::new(&[token], self.loaded.runtime.device())
                 .and_then(|tensor| tensor.unsqueeze(0))
                 .map_err(|error| CandleError::Inference(error.to_string()))?;
