@@ -393,9 +393,14 @@ pub fn multipart_form(value: MultipartForm) -> Result<reqwest::multipart::Form> 
     for part in value.into_parts() {
         let (name, content, filename, content_type) = part.into_pieces();
         let mut req_part = match content {
-            // reqwest's WASM form sends a text part as `text/plain` whatever its MIME type,
-            // so a typed text part goes as bytes there.
-            PartContent::Text(text) if cfg!(target_family = "wasm") && content_type.is_some() => {
+            // reqwest's WASM form overwrites any non-`text/plain` MIME on `Part::text`,
+            // so send those as bytes while keeping plain text fields as strings.
+            PartContent::Text(text)
+                if cfg!(target_family = "wasm")
+                    && content_type
+                        .as_ref()
+                        .is_some_and(|ct| ct.as_ref() != "text/plain") =>
+            {
                 reqwest::multipart::Part::bytes(text.into_bytes())
             }
             PartContent::Text(text) => reqwest::multipart::Part::text(text),
