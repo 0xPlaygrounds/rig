@@ -92,7 +92,9 @@ const GONE: &str = "gone() { d=$1; while case $d in ?*/) :;; *) false;; esac; do
 #[derive(Clone)]
 pub struct Remote {
     name: String,
-    transport: Vec<OsString>,
+    /// The transport's program and the arguments before the script.
+    program: OsString,
+    args: Vec<OsString>,
     /// How the transport starts for a file operation, asked for each one
     /// (in no directory of its own).
     launcher: Arc<dyn Fn() -> Launcher + Send + Sync>,
@@ -154,7 +156,8 @@ impl fmt::Debug for Remote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Remote")
             .field("name", &self.name)
-            .field("transport", &self.transport)
+            .field("program", &self.program)
+            .field("args", &self.args)
             .finish()
     }
 }
@@ -176,22 +179,23 @@ impl Remote {
         launcher: impl Fn() -> Launcher + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let name = name.into();
-        let transport: Vec<OsString> = transport.into_iter().map(Into::into).collect();
+        let mut transport = transport.into_iter().map(Into::into);
         if name.is_empty() || name.contains([':', '/']) || name.contains(char::is_whitespace) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 format!("`{name}` is no host name: it is empty or holds a `:`, `/` or space"),
             ));
         }
-        if transport.is_empty() {
+        let Some(program) = transport.next() else {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 format!("the transport of {name} is empty"),
             ));
-        }
+        };
         Ok(Self {
             name,
-            transport,
+            program,
+            args: transport.collect(),
             launcher: Arc::new(launcher),
             running: Arc::default(),
         })
@@ -202,28 +206,22 @@ impl Remote {
         &self.name
     }
 
-    /// The transport and `script` as its last argument, run with `sh`
-    /// there whatever the remote user's shell is.
-    fn command(&self, script: &str) -> io::Result<(OsString, Vec<OsString>)> {
-        let Some((program, args)) = self.transport.split_first() else {
-            return Err(io::Error::other(format!(
-                "the transport of {} is empty",
-                self.name
-            )));
-        };
-        let mut args = args.to_vec();
+    /// The transport's arguments with `script` as the last one, run with
+    /// `sh` there whatever the remote user's shell is.
+    fn command(&self, script: &str) -> Vec<OsString> {
+        let mut args = self.args.clone();
         args.push(format!("sh -c {}", quote(script)).into());
-        Ok((program.clone(), args))
+        args
     }
 
     /// Runs `script` there once, with `stdin`, when its turn comes, and
     /// says how it ended.
     fn once(&self, script: &str, stdin: Option<&[u8]>) -> io::Result<Ran> {
-        let (program, args) = self.command(script)?;
+        let args = self.command(script);
         let _turn = Turn::take(&self.running);
         let mut launcher = (self.launcher)();
         launcher.cwd = None;
-        let mut command = launcher.command(&program);
+        let mut command = launcher.command(&self.program);
         command.args(args);
         let how = Spawn {
             stdin: stdin.map(<[u8]>::to_vec),
@@ -231,7 +229,7 @@ impl Remote {
             ..Spawn::default()
         };
         let output = Process::start(command, how)
-            .map_err(|error| self.unstarted(&program, error))?
+            .map_err(|error| self.unstarted(&self.program, error))?
             .output(None)?;
         #[cfg(unix)]
         let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
@@ -265,25 +263,10 @@ impl Remote {
         self.outcome(ran, again)
     }
 
-    /// What `ran` comes to: its output on exit 0, the error an exit code
-    /// the scripts name stands for, or [`failed`](Self::failed).
+    /// What `ran` comes to: what [`known`] says, else
+    /// [`failed`](Self::failed).
     fn outcome(&self, ran: Ran, again: Again) -> io::Result<Vec<u8>> {
-        match ran.code {
-            Some(0) => Ok(ran.out),
-            Some(NOT_FOUND) => Err(ErrorKind::NotFound.into()),
-            Some(NOT_A_FILE) => Err(not_a_file()),
-            Some(READ_ONLY) => Err(read_only()),
-            Some(A_DIRECTORY) => Err(ErrorKind::IsADirectory.into()),
-            Some(A_LINK) => Err(io::Error::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "it is a link there to `{}`, which a write there does not follow; write \
-                     that file instead",
-                    ran.err.lines().last().unwrap_or_default()
-                ),
-            )),
-            _ => Err(self.failed(&ran, again)),
-        }
+        known(ran).unwrap_or_else(|ran| Err(self.failed(&ran, again)))
     }
 
     /// What a call fails with when its script ended as `ran` did, with no
@@ -343,13 +326,10 @@ impl Remote {
     /// that does shows the write happened: one that does not may have been
     /// written and changed again since.
     fn written(&self, path: &Path, script: &str, bytes: &[u8]) -> io::Result<Vec<u8>> {
-        let ran = self.once(script, Some(bytes))?;
-        if matches!(
-            ran.code,
-            Some(0 | NOT_FOUND | NOT_A_FILE | READ_ONLY | A_DIRECTORY | A_LINK)
-        ) {
-            return self.outcome(ran, Again::Never);
-        }
+        let ran = match known(self.once(script, Some(bytes))?) {
+            Ok(known) => return known,
+            Err(ran) => ran,
+        };
         let (kind, ended) = self.ended(&ran);
         let check = format!(
             "p={}; [ -f \"$p\" ] || exit {NOT_FOUND}; \
@@ -398,6 +378,28 @@ impl Remote {
             ),
         )
     }
+}
+
+/// What `ran` comes to when it ended with an exit code the scripts name:
+/// its output on exit 0, else the error the code stands for; `ran` itself
+/// for any other ending.
+fn known(ran: Ran) -> Result<io::Result<Vec<u8>>, Ran> {
+    Ok(match ran.code {
+        Some(0) => Ok(ran.out),
+        Some(NOT_FOUND) => Err(ErrorKind::NotFound.into()),
+        Some(NOT_A_FILE) => Err(not_a_file()),
+        Some(READ_ONLY) => Err(read_only()),
+        Some(A_DIRECTORY) => Err(ErrorKind::IsADirectory.into()),
+        Some(A_LINK) => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "it is a link there to `{}`, which a write there does not follow; write that \
+                 file instead",
+                ran.err.lines().last().unwrap_or_default()
+            ),
+        )),
+        _ => return Err(ran),
+    })
 }
 
 impl Workspace for Remote {
@@ -518,13 +520,8 @@ impl Workspace for Remote {
                  else echo h; fi; done",
                 quoted.join(" ")
             );
-            let out = match self.run(&script, None, Again::Once) {
-                Ok(ran) if ran.code == Some(0) => ran.out,
-                Ok(ran) => {
-                    let error = self.failed(&ran, Again::Once);
-                    read.extend(chunk.iter().map(|_| failed_like(&error)));
-                    continue;
-                }
+            let out = match self.checked(&script, None, Again::Once) {
+                Ok(out) => out,
                 Err(error) => {
                     read.extend(chunk.iter().map(|_| failed_like(&error)));
                     continue;
@@ -789,13 +786,13 @@ impl Workspace for Remote {
             true => format!("{cd}; {}", guarded(&run)),
             false => format!("{cd}; exec {run}"),
         };
-        let (transport, line) = self.command(&script)?;
+        let line = self.command(&script);
         let mut launcher = launcher.clone();
         launcher.cwd = None;
         launcher
-            .spawn_holding(&transport, line, how, hold)
+            .spawn_holding(&self.program, line, how, hold)
             .map(|process| process.through(&self.name))
-            .map_err(|error| self.unstarted(&transport, error))
+            .map_err(|error| self.unstarted(&self.program, error))
     }
 }
 
@@ -839,6 +836,14 @@ impl Hosts {
         ))
     }
 
+    /// What `f` makes of the workspace `path` is in and the path there.
+    fn at<R>(&self, path: &Path, f: impl FnOnce(&dyn Workspace, &Path) -> R) -> R {
+        match self.route(path) {
+            Some((remote, path)) => f(remote, &path),
+            None => f(&*self.inner, path),
+        }
+    }
+
     /// `path` on `remote` as this workspace names it: `HOST:PATH`.
     fn named(remote: &Remote, path: &Path) -> PathBuf {
         let mut named = OsString::from(&remote.name);
@@ -872,17 +877,11 @@ impl Workspace for Hosts {
     }
 
     fn stat(&self, path: &Path) -> io::Result<Stat> {
-        match self.route(path) {
-            Some((remote, path)) => remote.stat(&path),
-            None => self.inner.stat(path),
-        }
+        self.at(path, |at, path| at.stat(path))
     }
 
     fn read(&self, path: &Path, limit: u64) -> io::Result<Contents> {
-        match self.route(path) {
-            Some((remote, path)) => remote.read(&path, limit),
-            None => self.inner.read(path, limit),
-        }
+        self.at(path, |at, path| at.read(path, limit))
     }
 
     /// All in one go on their host when every path is on one, else one by
@@ -909,17 +908,11 @@ impl Workspace for Hosts {
     }
 
     fn excerpt(&self, path: &Path, first: usize, count: usize) -> io::Result<Excerpt> {
-        match self.route(path) {
-            Some((remote, path)) => remote.excerpt(&path, first, count),
-            None => self.inner.excerpt(path, first, count),
-        }
+        self.at(path, |at, path| at.excerpt(path, first, count))
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        match self.route(path) {
-            Some((remote, path)) => remote.write(&path, bytes),
-            None => self.inner.write(path, bytes),
-        }
+        self.at(path, |at, path| at.write(path, bytes))
     }
 
     fn write_if(
@@ -928,17 +921,11 @@ impl Workspace for Hosts {
         bytes: &[u8],
         held: Option<&ContentHash>,
     ) -> io::Result<Option<Contents>> {
-        match self.route(path) {
-            Some((remote, path)) => remote.write_if(&path, bytes, held),
-            None => self.inner.write_if(path, bytes, held),
-        }
+        self.at(path, |at, path| at.write_if(path, bytes, held))
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
-        match self.route(path) {
-            Some((remote, path)) => remote.remove(&path),
-            None => self.inner.remove(path),
-        }
+        self.at(path, |at, path| at.remove(path))
     }
 
     /// Within one host, or within the inner workspace; a move between them
