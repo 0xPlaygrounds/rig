@@ -564,3 +564,26 @@ fn a_written_reply_logs_what_its_fold_reported_when_its_items_leave() {
         "{warnings:?}"
     );
 }
+
+/// A dynamic tool runs only the call that names it, as a typed tool does:
+/// a call for another tool sent to its handler is refused, not run.
+#[test]
+fn a_dynamic_tool_refuses_a_call_that_names_another_tool() {
+    let echo = crate::tool::DynamicTool::new(
+        crate::message::ToolName::new("echo").expect("a tool name"),
+        "Echoes",
+        serde_json::json!({}),
+        |args| Box::pin(async move { Ok(crate::tool::ToolOutput::json(args)) }),
+    );
+    let (_, handler, _) = echo.into_parts();
+    let call = |name: &str| EffectKind::ToolCall {
+        name: name.to_owned(),
+        args: "{}".to_owned(),
+    };
+    assert!(matches!(
+        block_on(serve_inline(&handler, call("echo"))),
+        Ok(Answered::ToolResult { .. })
+    ));
+    let refused = block_on(serve_inline(&handler, call("other"))).expect_err("refused");
+    assert_eq!(refused.kind, ErrorKind::Internal);
+}

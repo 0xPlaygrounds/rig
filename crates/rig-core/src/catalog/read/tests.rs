@@ -341,3 +341,14 @@ fn diagnostics_keep_file_order_across_models_and_nested_objects() {
         ));
     }
 }
+
+/// An override that reaches a model by Google's AI SDK package on a vendor
+/// with no Gemini endpoint is a mistake, as the models.dev reader has it.
+#[test]
+fn an_override_naming_googles_package_on_another_vendor_is_reported() {
+    let found = errors(
+        r#"{"deepseek": {"models": {"deepseek-v4-flash": {"provider": {"npm": "@ai-sdk/google"}}}}}"#,
+    );
+    let paths: Vec<&str> = found.iter().map(|error| error.path.as_str()).collect();
+    assert_eq!(paths, ["deepseek.models.deepseek-v4-flash.provider.npm"]);
+}
