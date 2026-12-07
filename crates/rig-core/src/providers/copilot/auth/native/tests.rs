@@ -1,7 +1,7 @@
 use super::super::bootstrap_token_fingerprint;
 use super::{
-    ApiKeyRecord, next_poll_interval_seconds, normalize_poll_interval_seconds, refresh_api_key,
-    should_retry_with_fresh_access_token_status,
+    ApiKeyRecord, next_poll_interval_seconds, normalize_poll_interval_seconds, poll_sleep_duration,
+    refresh_api_key, should_retry_with_fresh_access_token_status,
 };
 use crate::error::BoxError;
 use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
@@ -311,6 +311,27 @@ async fn device_polling_stops_waiting_at_the_expiry() {
     assert!(
         matches!(&waited, Ok(Err(AuthError::Message(message))) if message.contains("Timed out")),
         "{waited:?}"
+    );
+}
+
+/// The wait between polls is the interval, cut short at the expiry.
+#[test]
+fn the_poll_sleep_is_capped_at_the_time_left() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let at = |left: Duration| now.checked_add(left).expect("deadline is representable");
+    assert_eq!(
+        poll_sleep_duration(60, now, at(Duration::from_millis(250))),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        poll_sleep_duration(5, now, at(Duration::from_secs(30))),
+        Duration::from_secs(5)
+    );
+    assert_eq!(poll_sleep_duration(5, now, now), Duration::ZERO);
+    assert_eq!(
+        poll_sleep_duration(5, at(Duration::from_secs(1)), now),
+        Duration::ZERO
     );
 }
 
