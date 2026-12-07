@@ -276,13 +276,7 @@ pub(crate) fn on_set_model(
                     return;
                 }
                 Err(why) if current == Some(&model) => {
-                    let why = refusal(world, &model.0, &why);
-                    commands.write_message(Notice::error(set.entity, why.clone()));
-                    commands
-                        .entity(set.entity)
-                        .remove::<Connection>()
-                        .insert(ModelRefused(why));
-                    return;
+                    return refuse(&mut commands, world, set.entity, (&model.0, &why));
                 }
                 Err(why) => refusal(world, &model.0, &why),
             }
@@ -329,15 +323,17 @@ pub(crate) fn connect(
                 .insert(connection)
                 .remove::<ModelRefused>();
         }
-        Err(why) => {
-            let why = refusal(world, &choice.0, &why);
-            commands.write_message(Notice::error(agent, why.clone()));
-            commands
-                .entity(agent)
-                .remove::<Connection>()
-                .insert(ModelRefused(why));
-        }
+        Err(why) => refuse(&mut commands, world, agent, (&choice.0, &why)),
     }
+}
+
+/// Refuses `agent` the model `why` names, which did not connect for the
+/// error it gives: says so, and takes its connection off ([`ModelRefused`]).
+fn refuse(commands: &mut Commands, world: &World, agent: Entity, why: (&str, &ConnectError)) {
+    let why = refusal(world, why.0, why.1);
+    commands.write_message(Notice::error(agent, why.clone()));
+    let mut refused = commands.entity(agent);
+    refused.remove::<Connection>().insert(ModelRefused(why));
 }
 
 /// The notice that an agent now uses the model of `connection`.
