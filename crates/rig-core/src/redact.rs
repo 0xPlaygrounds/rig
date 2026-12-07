@@ -293,7 +293,8 @@ fn settled(input: &str) -> usize {
 /// Every string in `value` redacted as [`text`] redacts it, and one that
 /// holds JSON, such as a provider's raw tool-call arguments, as that JSON
 /// too: an escape such as `\n` would hide where a secret starts. Whether
-/// any was. Object keys are left as they are.
+/// any was. Object keys are left as they are; the string under a key named
+/// as a secret is redacted whole, as [`Kind::Assigned`] is in text.
 pub fn json(value: &mut Value) -> bool {
     json_with(value, &mut |_| REDACTED.to_owned())
 }
@@ -302,13 +303,10 @@ pub fn json(value: &mut Value) -> bool {
 fn json_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String) -> bool {
     match value {
         Value::String(string) => {
-            let mut changed = match text_with(string, &mut *replace) {
-                Cow::Owned(redacted) => {
-                    *string = redacted;
-                    true
-                }
-                Cow::Borrowed(_) => false,
-            };
+            // The JSON first: a secret that runs to the end of its string,
+            // such as a cut-off private key, then ends with that string and
+            // not with the JSON around it.
+            let mut changed = false;
             if string.trim_start().starts_with(['{', '['])
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
                 && json_with(&mut inner, replace)
@@ -316,14 +314,25 @@ fn json_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String) -> boo
                 *string = inner.to_string();
                 changed = true;
             }
+            if let Cow::Owned(redacted) = text_with(string, &mut *replace) {
+                *string = redacted;
+                changed = true;
+            }
             changed
         }
         Value::Array(items) => items
             .iter_mut()
             .fold(false, |any, item| json_with(item, replace) | any),
-        Value::Object(fields) => fields
-            .values_mut()
-            .fold(false, |any, field| json_with(field, replace) | any),
+        Value::Object(fields) => fields.iter_mut().fold(false, |any, (key, field)| {
+            let changed = match field {
+                Value::String(value) if secret_named(key) && plausible(value) => {
+                    *value = replace(value);
+                    true
+                }
+                field => json_with(field, replace),
+            };
+            changed | any
+        }),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
@@ -392,18 +401,9 @@ const SECRET_NAMES: &[&str] = &[
 /// starts with is, in `rest`: see [`Kind::Assigned`]. `None` when the value
 /// is a key of a known shape, which the scan finds as its own kind.
 fn assigned(rest: &str) -> Option<Range<usize>> {
-    let name = rest.get(..token_len(rest))?;
-    let upper_snake = name.starts_with(|ch: char| ch.is_ascii_uppercase())
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_');
-    let secret_named = SECRET_NAMES.iter().any(|end| {
-        name.strip_suffix(end)
-            .is_some_and(|head| head.is_empty() || head.ends_with('_'))
-    });
-    if !upper_snake || !secret_named {
-        return None;
-    }
+    let name = rest
+        .get(..token_len(rest))
+        .filter(|name| secret_named(name))?;
     // A quoted name's closing quote, then `=` or `:`, spaces around it.
     let after = rest.get(name.len()..)?;
     let after = after.strip_prefix(['"', '\'']).unwrap_or(after);
@@ -411,14 +411,6 @@ fn assigned(rest: &str) -> Option<Range<usize>> {
     let after = after.strip_prefix(['=', ':'])?;
     let after = after.trim_start_matches([' ', '\t']);
     let start = rest.len() - after.len();
-    let plausible = |value: &str| {
-        value.len() >= 8
-            && value.chars().all(|ch| ch.is_ascii_graphic() || ch == ' ')
-            && !value.starts_with('$')
-            && !value.chars().all(|ch| ch.is_ascii_digit())
-            && !value.contains(REDACTED)
-            && secret_at(value).is_none()
-    };
     let (from, value) = match after.chars().next()? {
         quote @ ('"' | '\'') => {
             let inner = after.get(1..)?;
@@ -433,6 +425,31 @@ fn assigned(rest: &str) -> Option<Range<usize>> {
         }
     };
     plausible(value).then(|| from..from + value.len())
+}
+
+/// Whether `name` is an upper-case variable name that is, or ends after a
+/// `_` in, one of [`SECRET_NAMES`].
+fn secret_named(name: &str) -> bool {
+    let upper_snake = name.starts_with(|ch: char| ch.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_');
+    upper_snake
+        && SECRET_NAMES.iter().any(|end| {
+            name.strip_suffix(end)
+                .is_some_and(|head| head.is_empty() || head.ends_with('_'))
+        })
+}
+
+/// Whether `value`, assigned to a secret name, reads as a secret and not a
+/// count, a reference, a short word, or a key of a known shape.
+fn plausible(value: &str) -> bool {
+    value.len() >= 8
+        && value.chars().all(|ch| ch.is_ascii_graphic() || ch == ' ')
+        && !value.starts_with('$')
+        && !value.chars().all(|ch| ch.is_ascii_digit())
+        && !value.contains(REDACTED)
+        && secret_at(value).is_none()
 }
 
 /// Whether `ch` ends an unquoted assigned value: whitespace, a quote, or a

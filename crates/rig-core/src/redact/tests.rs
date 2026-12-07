@@ -310,3 +310,47 @@ fn a_secret_right_after_another_is_found_too() {
     let after_a_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----TOKEN=abcdefgh12345678";
     assert_eq!(text(after_a_block), "[REDACTED]TOKEN=[REDACTED]");
 }
+
+/// A JSON object's secret-named key redacts its string value, as the same
+/// object written as text does; a known key under such a name keeps its kind.
+#[test]
+fn json_redacts_the_value_of_a_secret_named_key() {
+    let mut value = json!({ "API_KEY": "mysecretvalue123", "count": "12345678", "name": "plain" });
+    assert!(json(&mut value));
+    assert_eq!(
+        value,
+        json!({ "API_KEY": REDACTED, "count": "12345678", "name": "plain" })
+    );
+    let mut raw = json!({ "arguments": r#"{"env":{"DB_PASSWORD":"hunter2 hunter2"}}"# });
+    assert!(json(&mut raw));
+    assert_eq!(
+        raw,
+        json!({ "arguments": r#"{"env":{"DB_PASSWORD":"[REDACTED]"}}"# })
+    );
+    assert!(!json(
+        &mut json!({ "TOKEN": "1234567890", "PASSWORD": "$HOME/pw" })
+    ));
+}
+
+/// A private key cut off inside a string that holds JSON is redacted within
+/// that JSON, which stays JSON.
+#[test]
+fn json_keeps_embedded_json_whole_around_a_cut_off_private_key() {
+    let mut value = json!(r#"{"key":"-----BEGIN PRIVATE KEY-----\nMIIEow","n":1}"#);
+    assert!(json(&mut value));
+    assert_eq!(value, json!(r#"{"key":"[REDACTED]","n":1}"#));
+}
+
+/// The cheap test before the full one passes every shape and name the
+/// tables list, so an entry added to either is not skipped.
+#[test]
+fn the_cheap_test_passes_every_listed_shape_and_name() {
+    let shapes = TOKENS.iter().map(|(prefix, ..)| *prefix);
+    for start in shapes.chain(["AKIA", "ASIA", "eyJ", "-----BEGIN"]) {
+        assert!(may_be_secret(start.as_bytes()), "{start}");
+    }
+    for name in SECRET_NAMES {
+        assert!(may_be_secret(name.as_bytes()), "{name}");
+        assert!(may_be_secret(format!("MY_{name}").as_bytes()), "{name}");
+    }
+}
