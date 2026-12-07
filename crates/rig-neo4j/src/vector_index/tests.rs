@@ -24,7 +24,7 @@ fn insert_documents_query_uses_label_else_default() {
     );
 }
 
-fn cypher(threshold: Option<f64>, filtered: bool) -> String {
+fn request(threshold: Option<f64>, filtered: bool) -> VectorSearchRequest<Neo4jSearchFilter> {
     use rig_core::vector_store::request::SearchFilter;
     let mut request = VectorSearchRequest::builder().query("q").samples(3);
     if let Some(threshold) = threshold {
@@ -33,7 +33,32 @@ fn cypher(threshold: Option<f64>, filtered: bool) -> String {
     if filtered {
         request = request.filter(Neo4jSearchFilter::eq("title", "Alien".into()));
     }
-    vector_search_cypher("vec", filtered, &request.build())
+    request.build()
+}
+
+fn cypher(threshold: Option<f64>, filtered: bool) -> String {
+    vector_search_cypher("vec", filtered, &request(threshold, filtered))
+}
+
+/// The query binds `threshold` exactly when its Cypher names it.
+#[test]
+fn search_query_binds_the_threshold_only_when_the_request_has_one() {
+    let config = IndexConfig::new("idx");
+    for (threshold, filtered) in [
+        (None, false),
+        (None, true),
+        (Some(0.8), false),
+        (Some(0.8), true),
+    ] {
+        let (document, vec) = ("q".to_owned(), vec![0.5, 0.25]);
+        let embedding = Embedding { document, vec };
+        let request = request(threshold, filtered);
+        let query = vector_search_query(&config, embedding, filtered, &request);
+        assert_eq!(query.has_param_key("threshold"), threshold.is_some());
+        for bound in ["queryVector", "num_candidates", "index_name"] {
+            assert!(query.has_param_key(bound), "{bound}");
+        }
+    }
 }
 
 /// Filters name the yielded node `n`; a threshold bounds the yielded score.

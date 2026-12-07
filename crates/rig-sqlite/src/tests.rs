@@ -3197,8 +3197,55 @@ async fn reopening_a_table_at_another_width_fails_at_open() -> anyhow::Result<()
         anyhow::bail!("a width-3 table opened at width 4");
     };
     let error = error.to_string();
-    anyhow::ensure!(error.contains("Some(3)") && error.contains('4'), "{error}");
+    let widths = "declares embedding width 3, but embedding width 4 was requested";
+    anyhow::ensure!(error.contains(widths), "{error}");
+    let unreadable = SqliteInternalError::DimensionMismatch {
+        table_name: "t".to_owned(),
+        requested: 4,
+        configured: None,
+    };
+    let unreadable = unreadable.to_string();
+    let expected = "declares an unreadable embedding width, but embedding width 4";
+    anyhow::ensure!(unreadable.contains(expected), "{unreadable}");
     Ok(())
+}
+
+/// The width is read from the `embedding` column wherever it stands, quoted
+/// or not, in any spelling of 32-bit floats, and from no other column or type.
+#[test]
+fn the_embedding_width_is_read_from_any_valid_vec0_declaration() {
+    let read = |columns: &str| {
+        let schema = format!("CREATE VIRTUAL TABLE \"my_vec0_t\" USING vec0({columns})");
+        sqlite_embedding_width_from_schema(&schema)
+    };
+    for columns in [
+        "embedding float[3] distance_metric=cosine, +title text",
+        "category text partition key, embedding float[3]",
+        "id integer primary key,\n  Embedding FLOAT [ 3 ]",
+        "\"embedding\" float[3]",
+        "`embedding` float[3]",
+        "[Embedding] float[3], other_embedding float[8]",
+        "other_embedding float[8], embedding float32[3]",
+        "\"a,embedding float[8]\" text, embedding f32[3]",
+    ] {
+        assert_eq!(read(columns), Some(3), "{columns}");
+    }
+    for columns in [
+        "other_embedding float[8]",
+        "embedding float16[3]",
+        "embedding int8[3]",
+        "embedding bit[3]",
+        "embedding float[x]",
+        "embedding float",
+        "embedding",
+        "",
+    ] {
+        assert_eq!(read(columns), None, "{columns}");
+    }
+    assert_eq!(
+        sqlite_embedding_width_from_schema("CREATE TABLE t (a)"),
+        None
+    );
 }
 
 /// A key is a column or a JSON operator chain after its optional alias.

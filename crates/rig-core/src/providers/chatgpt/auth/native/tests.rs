@@ -710,7 +710,11 @@ fn refresh_error_falls_back_from_the_code_to_the_body_to_the_status() {
     };
     let undescribed = (reply(None, Some(" why ")), "", " unknown_error (why)");
     let coded = (reply(Some("denied"), Some(" ")), "raw", " denied");
-    let cases = [coded, undescribed, (reply(None, None), "raw", " raw")];
+    let (raw, bare) = (
+        (reply(None, None), "raw", " raw"),
+        (reply(None, None), "  ", ""),
+    );
+    let cases = [coded, undescribed, raw, bare];
     for (oauth_error, body, expected) in cases {
         let text = format_refresh_error(StatusCode::BAD_GATEWAY, Some(&oauth_error), body);
         let failed = "ChatGPT token refresh failed: 502 Bad Gateway";

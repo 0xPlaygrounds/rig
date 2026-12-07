@@ -178,7 +178,8 @@ enum SqliteInternalError {
         configured: SqliteDistanceMetric,
     },
     #[error(
-        "SQLite vector table `{table_name}` declares embedding width {configured:?}, but {requested} was requested"
+        "SQLite vector table `{table_name}` declares {}, but embedding width {requested} was requested",
+        configured.map_or_else(|| "an unreadable embedding width".to_owned(), |width| format!("embedding width {width}"))
     )]
     DimensionMismatch {
         table_name: String,
@@ -1684,11 +1685,49 @@ fn sqlite_distance_metric_from_schema(schema_sql: &str) -> SqliteDistanceMetric 
     }
 }
 
-/// The width the vec0 table's `embedding float[N]` column was declared with.
+/// The width `N` the vec0 table's `embedding` column was declared with, as
+/// `float[N]`, `float32[N]` or `f32[N]`. The column may stand anywhere among
+/// the table's columns and its name may be quoted; `None` when there is no
+/// such column or it holds another element type.
 fn sqlite_embedding_width_from_schema(schema_sql: &str) -> Option<usize> {
-    let normalized = sqlite_normalized_schema(schema_sql);
-    let (_, declared) = normalized.split_once("(embeddingfloat[")?;
-    declared.split_once(']')?.0.parse().ok()
+    let schema = schema_sql.to_ascii_lowercase();
+    let columns = schema.match_indices("vec0").find_map(|(at, module)| {
+        let after = schema.get(at + module.len()..)?;
+        after.trim_start().strip_prefix('(')?.rsplit_once(')')
+    })?;
+    let declared = sqlite_top_level_entries(columns.0).find_map(|column| {
+        let column = column.trim();
+        let mut quoted = [('"', '"'), ('`', '`'), ('[', ']')].into_iter();
+        let (name, kind) = quoted
+            .find_map(|(open, close)| column.strip_prefix(open)?.split_once(close))
+            .or_else(|| {
+                let named = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                column.split_at_checked(column.find(|c| !named(c))?)
+            })?;
+        (name == "embedding").then_some(kind.trim_start())
+    })?;
+    let width = ["float32", "float", "f32"].into_iter().find_map(|kind| {
+        let width = declared.strip_prefix(kind)?.trim_start();
+        Some(width.strip_prefix('[')?.split_once(']')?.0)
+    })?;
+    width.trim().parse().ok()
+}
+
+/// The comma-separated entries of `list`, a comma inside quotes, brackets or
+/// parentheses not ending one.
+fn sqlite_top_level_entries(list: &str) -> impl Iterator<Item = &str> {
+    let (mut depth, mut quote) = (0usize, None);
+    list.split(move |c: char| {
+        match (quote, c) {
+            (Some(open), _) if open == c => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '`' | '\'') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => depth = depth.saturating_sub(1),
+            (None, _) => {}
+        }
+        c == ',' && depth == 0 && quote.is_none()
+    })
 }
 
 fn sqlite_normalized_schema(schema_sql: &str) -> String {

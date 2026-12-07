@@ -206,7 +206,8 @@ where
 
 /// The `$vectorSearch` limit for `samples` and, for approximate search, its
 /// candidate count: the configured one, else ten times the limit. Errors when
-/// either does not fit the stage's 32-bit counts.
+/// either does not fit the stage's 32-bit counts, or when an approximate
+/// search is configured with fewer candidates than the limit.
 fn search_bounds(
     params: &SearchParams,
     samples: u64,
@@ -221,6 +222,12 @@ fn search_bounds(
         (_, Some(candidates)) => Some(candidates),
         (_, None) => Some(limit.checked_mul(10).ok_or_else(too_many)?),
     };
+    if let Some(candidates) = candidates.filter(|candidates| *candidates < limit) {
+        let reason = format!(
+            "MongoDB approximate vector search of {limit} samples needs at least as many candidates, but `num_candidates` is {candidates}"
+        );
+        return Err(VectorStoreError::DatastoreError(reason.into()));
+    }
     Ok((limit, candidates))
 }
 
@@ -253,23 +260,38 @@ fn search_pipeline(
 }
 
 /// What is stored for one embedding of `document`: the document, the embedded
-/// text, and the vector at `path`, whose dots nest it in subdocuments.
+/// text, and the vector at `path`, whose dots nest it in subdocuments. Errors
+/// when `path` has an empty segment, passes through a value that is not a
+/// document, or names a field that is already stored.
 fn embedded_document(
     path: &str,
     document: Bson,
     embedding: Embedding,
 ) -> Result<Document, VectorStoreError> {
     let mut stored = doc! { "document": document, "embedded_text": embedding.document };
-    let (parents, leaf) = path.rsplit_once('.').unwrap_or(("", path));
+    let refused = |reason: String| VectorStoreError::DatastoreError(reason.into());
+    if path.split('.').any(str::is_empty) {
+        return Err(refused(format!(
+            "vector path `{path}` has an empty segment"
+        )));
+    }
+    let mut parents = path.split('.');
+    let leaf = parents.next_back().unwrap_or_default();
     let mut holder = &mut stored;
-    for key in parents.split('.').filter(|key| !key.is_empty()) {
+    for key in parents {
         let inner = holder
             .entry(key.to_owned())
             .or_insert_with(|| doc! {}.into());
         holder = inner.as_document_mut().ok_or_else(|| {
-            let reason = format!("vector path `{path}` passes through non-document `{key}`");
-            VectorStoreError::DatastoreError(reason.into())
+            refused(format!(
+                "vector path `{path}` passes through non-document `{key}`"
+            ))
         })?;
+    }
+    if holder.contains_key(leaf) {
+        return Err(refused(format!(
+            "vector path `{path}` names a field the stored document already has"
+        )));
     }
     holder.insert(leaf, embedding.vec);
     Ok(stored)

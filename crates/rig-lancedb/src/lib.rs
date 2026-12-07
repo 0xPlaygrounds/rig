@@ -254,8 +254,12 @@ impl LanceDBFilter {
         Self(self.0.map(|s| format!("NOT ({s})")))
     }
 
-    /// Matches rows whose `key` equals one of `values`.
+    /// Matches rows whose `key` equals one of `values`, so none when `values`
+    /// is empty.
     pub fn in_values(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
+        if values.is_empty() {
+            return Self(Ok("FALSE".to_owned()));
+        }
         Self(escaped_list(values).map(|xs| format!("{key} IN ({xs})")))
     }
 

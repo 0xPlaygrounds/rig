@@ -133,3 +133,20 @@ fn shrunk_columns_fill_the_room_within_their_widest_cells() {
         );
     }
 }
+
+/// Shares are split by want even when a want times the spare room passes
+/// `usize`.
+#[test]
+fn shares_of_widths_whose_product_passes_usize_stay_proportional() {
+    let (wide, least) = (usize::MAX / 4, super::NARROWEST);
+    let even = super::fit(&[], &[wide, wide], wide).unwrap_or_default();
+    let half = least + (wide - 2 * least) / 2;
+    assert_eq!(even, [half + 1, half]);
+
+    let uneven = super::fit(&[], &[wide, wide / 2], wide).unwrap_or_default();
+    assert_eq!(uneven.iter().sum::<usize>(), wide, "{uneven:?}");
+    let shares: Vec<usize> = uneven.iter().map(|width| width - least).collect();
+    let (more, less) = (shares.first().copied(), shares.get(1).copied());
+    let twice = more.zip(less).map(|(more, less)| more.abs_diff(2 * less));
+    assert!(twice.is_some_and(|off| off <= 2 * least), "{uneven:?}");
+}

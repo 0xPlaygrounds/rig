@@ -135,6 +135,26 @@ fn vector_search_cypher(
     )
 }
 
+/// The search query for `config`'s index: [`vector_search_cypher`] with the
+/// query vector, candidate count and index name bound, and `threshold` bound
+/// only when the request has one.
+fn vector_search_query(
+    config: &IndexConfig,
+    prompt_embedding: Embedding,
+    return_node: bool,
+    req: &VectorSearchRequest<Neo4jSearchFilter>,
+) -> Query {
+    let query = vector_search_cypher(&config.embedding_property, return_node, req);
+
+    tracing::debug!("Query before params: {}", query);
+
+    Query::new(query)
+        .param("queryVector", prompt_embedding.vec)
+        .param("num_candidates", req.samples() as i64)
+        .param("index_name", config.index_name.clone())
+        .params(req.threshold().map(|threshold| ("threshold", threshold)))
+}
+
 impl Neo4jVectorIndex {
     pub fn new(
         graph: Graph,
@@ -159,15 +179,7 @@ impl Neo4jVectorIndex {
         return_node: bool,
         req: &VectorSearchRequest<Neo4jSearchFilter>,
     ) -> Query {
-        let query = vector_search_cypher(&self.index_config.embedding_property, return_node, req);
-
-        tracing::debug!("Query before params: {}", query);
-
-        Query::new(query)
-            .param("queryVector", prompt_embedding.vec)
-            .param("num_candidates", req.samples() as i64)
-            .param("index_name", self.index_config.index_name.clone())
-            .params(req.threshold().map(|threshold| ("threshold", threshold)))
+        vector_search_query(&self.index_config, prompt_embedding, return_node, req)
     }
 
     /// Embeds the query and runs the search, deserializing each row as `R`.

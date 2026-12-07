@@ -62,7 +62,8 @@ fn a_threshold_is_matched_on_the_score_once_it_exists() -> anyhow::Result<()> {
 }
 
 /// Only an approximate search sends a candidate count, the one set or ten
-/// times the limit, and a count the stage cannot hold is an error.
+/// times the limit, and a count the stage cannot hold or that is under the
+/// limit is an error.
 #[test]
 fn only_an_approximate_search_sends_a_candidate_count_in_range() -> anyhow::Result<()> {
     let new = SearchParams::new;
@@ -79,12 +80,19 @@ fn only_an_approximate_search_sends_a_candidate_count_in_range() -> anyhow::Resu
     let most = u64::from(u32::MAX);
     anyhow::ensure!(search_bounds(&new(), most + 1).is_err());
     anyhow::ensure!(search_bounds(&new(), most).is_err());
-    anyhow::ensure!(search_bounds(&new().num_candidates(9), most)? == (u32::MAX, Some(9)));
+    anyhow::ensure!(search_bounds(&new().num_candidates(9), most).is_err());
+    let all = new().num_candidates(u32::MAX);
+    anyhow::ensure!(search_bounds(&all, most)? == (u32::MAX, Some(u32::MAX)));
     anyhow::ensure!(search_bounds(&new().exact(true), most)? == (u32::MAX, None));
+    anyhow::ensure!(search_bounds(&new().num_candidates(2), 3).is_err());
+    anyhow::ensure!(search_bounds(&new().num_candidates(3), 3)? == (3, Some(3)));
+    let exact = new().exact(true).num_candidates(2);
+    anyhow::ensure!(search_bounds(&exact, 3)? == (3, None));
     Ok(())
 }
 
-/// The vector is stored at the indexed path, its dots as nesting.
+/// The vector is stored at the indexed path, its dots as nesting, and never
+/// over a field already stored nor at a path with an empty segment.
 #[test]
 fn the_vector_is_stored_at_the_indexed_path() -> anyhow::Result<()> {
     let stored = |path: &str| {
@@ -102,5 +110,15 @@ fn the_vector_is_stored_at_the_indexed_path() -> anyhow::Result<()> {
     let inside = beside.get_document("document")?;
     anyhow::ensure!(inside.get_array("vector")? == &vector && inside.get_str("title")? == "t");
     anyhow::ensure!(stored("embedded_text.vector").is_err());
+    for taken in ["document", "embedded_text", "document.title"] {
+        let refused = stored(taken).err().map(|error| error.to_string());
+        let refused = refused.unwrap_or_default();
+        anyhow::ensure!(refused.contains("already has"), "{taken}: {refused}");
+    }
+    for path in ["", ".", "a..b", ".a", "a."] {
+        let refused = stored(path).err().map(|error| error.to_string());
+        let refused = refused.unwrap_or_default();
+        anyhow::ensure!(refused.contains("empty segment"), "{path}: {refused}");
+    }
     Ok(())
 }
