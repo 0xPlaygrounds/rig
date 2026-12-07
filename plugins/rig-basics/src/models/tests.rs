@@ -590,6 +590,33 @@ fn with_no_model_to_use_the_picker_says_how_to_get_one() {
 }
 
 #[test]
+fn model_picker_reports_unreadable_saved_key_reason() {
+    use rig_harness::rig_core::catalog::{Connector, ModelSpec, Transport};
+    use rig_harness::rig_core::providers::registry::{ConnectError, ProviderId};
+
+    let mut connector = Connector::new(Catalog::default());
+    let Ok(corp) = ProviderId::declare("rig-models-unreadable-key") else {
+        return;
+    };
+    connector
+        .catalog_mut()
+        .insert(ModelSpec::new(corp, "big").with_tools(true));
+    let reason = "cannot read the saved API key /tmp/key.json: bad json";
+    connector.provide(corp, move |_: &ModelSpec, _: &Catalog, _: &Transport| {
+        Err(ConnectError::Provider(reason.to_owned()))
+    });
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, ModelsPlugin))
+        .insert_resource(Models(connector));
+    let agent = spawn_root(app.world_mut(), ()).id();
+    run(&mut app, agent, "model");
+    assert_eq!(
+        recalled(&app),
+        [format!("No model can be used now: {reason}.")]
+    );
+}
+
+#[test]
 fn a_model_without_its_key_keeps_the_current_one_connected() {
     let Some(models) = one_without_a_key("rig-models-keyless") else {
         return;

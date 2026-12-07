@@ -219,12 +219,6 @@ fn attach(
                 None => here.push(written),
             }
         }
-        if here.is_empty() && there.is_empty() {
-            if waiting.contains(&agent) {
-                commands.spawn((hold, ReadFiles::from(Ok(Attached::default()))));
-            }
-            continue;
-        }
         // Attached now, for the plugins after this set, even when the
         // message waits.
         if !here.is_empty() {

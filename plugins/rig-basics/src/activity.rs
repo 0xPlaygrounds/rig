@@ -290,19 +290,15 @@ fn show_status(
             .as_ref()
             .map(|_| format!("{} ", animation::wave(step)));
         let wave = wave.unwrap_or_default();
-        let shown = match (&activity.status, shown) {
-            (ActivityStatus::Idle, _) => STATUS.says("idle", Tone::Green),
-            (ActivityStatus::Asking(title), _) => {
-                STATUS.says(format!("asking: {title}"), Tone::Cyan)
-            }
-            (ActivityStatus::Retrying { attempt, seconds }, _) => STATUS.says(
+        let elapsed = shown.map_or_else(String::new, |s| format!(" {}", lasted(s)));
+        let shown = match &activity.status {
+            ActivityStatus::Idle => STATUS.says("idle", Tone::Green),
+            ActivityStatus::Asking(title) => STATUS.says(format!("asking: {title}"), Tone::Cyan),
+            ActivityStatus::Retrying { attempt, seconds } => STATUS.says(
                 format!("retry {attempt}/{} in {seconds}s…", policy.max_retries),
                 Tone::Red,
             ),
-            (status, Some(seconds)) => {
-                STATUS.says(format!("{wave}{status}… {}", lasted(seconds)), Tone::Yellow)
-            }
-            (status, None) => STATUS.says(format!("{wave}{status}…"), Tone::Yellow),
+            status => STATUS.says(format!("{wave}{status}…{elapsed}"), Tone::Yellow),
         };
         items.show(shown);
     }

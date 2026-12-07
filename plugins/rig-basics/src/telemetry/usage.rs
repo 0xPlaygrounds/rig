@@ -65,8 +65,15 @@ impl Plugin for UsagePlugin {
             .add_observer(record_usage::<Add<Settled>, ()>)
             .add_observer(record_usage::<Remove<ModelRequest>, Without<Settled>>)
             .add_observer(account)
-            .add_observer(add_column)
-            .add_observer(forget_input_limit)
+            .add_observer(|added: On<Add<Agent>>, mut commands: Commands| {
+                let column = commands
+                    .spawn((AgentColumn::new("spent", ""), ColumnOf(added.entity)))
+                    .id();
+                commands.entity(added.entity).insert(SpentColumn(column));
+            })
+            .add_observer(|changed: On<Insert<Connection>>, mut commands: Commands| {
+                commands.entity(changed.entity).try_remove::<InputLimit>();
+            })
             .add_systems(Update, show_column)
             // Between every stage, as a delta moves none.
             .add_systems(BetweenStages, follow_output);
@@ -227,12 +234,6 @@ impl InputLimit {
             None => connection.and_then(|connection| connection.spec.input_limit()),
         }
     }
-}
-
-/// Forgets the input limit of the last reply's model when the agent's
-/// model changes, such as on `/model`: the next request goes to the new one.
-fn forget_input_limit(changed: On<Insert<Connection>>, mut commands: Commands) {
-    commands.entity(changed.entity).try_remove::<InputLimit>();
 }
 
 /// A model call as [`record_usage`] reads it.
@@ -399,15 +400,6 @@ fn account(
 #[derive(Component)]
 struct SpentColumn(Entity);
 
-/// Gives each agent, spawned or restored, its `/agents` column.
-fn add_column(added: On<Add<Agent>>, mut commands: Commands) {
-    let agent = added.entity;
-    let column = commands
-        .spawn((AgentColumn::new("spent", ""), ColumnOf(agent)))
-        .id();
-    commands.entity(agent).insert(SpentColumn(column));
-}
-
 /// Keeps each agent's column current: `spent $0.12`, and `$0.40 below`
 /// once an agent below it made a call; only that for an agent with no
 /// call of its own.
@@ -539,41 +531,34 @@ fn usage(
                 .to_owned(),
         );
     }
-    match unreported.estimated {
-        0 => {}
-        1 => lines.push(
+    for (count, one, many) in [
+        (
+            unreported.estimated,
             "One call that ended without a reply, before its provider reported usage, is \
-             counted at an estimate of what it was sent and streamed."
-                .to_owned(),
+             counted at an estimate of what it was sent and streamed.",
+            "calls that ended without a reply, before their provider reported usage, \
+             are counted at an estimate of what they were sent and streamed.",
         ),
-        n => lines.push(format!(
-            "{n} calls that ended without a reply, before their provider reported usage, \
-             are counted at an estimate of what they were sent and streamed."
-        )),
-    }
-    match unreported.unknown {
-        0 => {}
-        1 => lines.push(
+        (
+            unreported.unknown,
             "One call stopped before anything of its reply came: its spend is not known, \
-             so what was spent is at least these totals."
-                .to_owned(),
+             so what was spent is at least these totals.",
+            "calls stopped before anything of their reply came: their spend is not \
+             known, so what was spent is at least these totals.",
         ),
-        n => lines.push(format!(
-            "{n} calls stopped before anything of their reply came: their spend is not \
-             known, so what was spent is at least these totals."
-        )),
-    }
-    match unknown.0 {
-        0 => {}
-        1 => lines.push(
+        (
+            unknown.0,
             "One helper's spend in this session is not all known: what was spent is at \
-             least these totals."
-                .to_owned(),
+             least these totals.",
+            "helpers' spend in this session is not all known: what was spent is at \
+             least these totals.",
         ),
-        n => lines.push(format!(
-            "{n} helpers' spend in this session is not all known: what was spent is at \
-             least these totals."
-        )),
+    ] {
+        match count {
+            0 => {}
+            1 => lines.push(one.to_owned()),
+            n => lines.push(format!("{n} {many}")),
+        }
     }
     if total.unpriced > 0 {
         lines.push(format!(

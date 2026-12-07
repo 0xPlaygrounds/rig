@@ -242,7 +242,7 @@ impl Secrets {
     fn text<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let mut vault = self.vault();
         let mut redacted = redact::text_with(input, |secret| name(&mut vault.secrets, secret));
-        if let Some(bare) = known(&vault, &redacted) {
+        if let Some(bare) = known_as(&vault, &redacted, placeholder) {
             redacted = Cow::Owned(bare);
         }
         redacted
@@ -359,21 +359,29 @@ impl Secrets {
     /// `text` with each placeholder this run knows replaced by its secret.
     fn reveal<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let vault = self.vault();
-        let mut out = String::new();
-        let mut from = 0;
-        for (at, number) in placeholders(text) {
-            if let Some(secret) = vault.secret(number) {
-                out.push_str(text.get(from..at.start).unwrap_or_default());
-                out.push_str(secret);
-                from = at.end;
-            }
-        }
-        if from == 0 {
-            return Cow::Borrowed(text);
-        }
-        out.push_str(text.get(from..).unwrap_or_default());
-        Cow::Owned(out)
+        replace_placeholders(text, |number| vault.secret(number))
     }
+}
+
+/// `text` with each placeholder replaced by what `with` gives for its number.
+fn replace_placeholders<'a, 'b>(
+    text: &'a str,
+    with: impl Fn(usize) -> Option<&'b str>,
+) -> Cow<'a, str> {
+    let mut out = String::new();
+    let mut from = 0;
+    for (at, number) in placeholders(text) {
+        if let Some(replacement) = with(number) {
+            out.push_str(text.get(from..at.start).unwrap_or(""));
+            out.push_str(replacement);
+            from = at.end;
+        }
+    }
+    if from == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(text.get(from..).unwrap_or(""));
+    Cow::Owned(out)
 }
 
 /// The placeholder that names `secret`, learning it when new.
@@ -389,14 +397,9 @@ fn name(vault: &mut Vec<Option<String>>, secret: &str) -> String {
 }
 
 /// `text` with each secret `vault` finds again ([`Vault::findable`])
-/// replaced by its placeholder, longest first, so one inside another goes
-/// with it, such as a password a tool printed without the name that made it
-/// a secret, but never inside a placeholder; `None` when none shows.
-fn known(vault: &Vault, text: &str) -> Option<String> {
-    known_as(vault, text, placeholder)
-}
-
-/// [`known`], each secret replaced by what `with` gives for its number.
+/// replaced by what `with` gives for its number, longest first, so one
+/// inside another goes with it, but never inside a placeholder; `None` when
+/// none shows.
 fn known_as(vault: &Vault, text: &str, with: impl Fn(usize) -> String) -> Option<String> {
     let mut shown: Vec<(usize, &str)> = vault
         .findable()
@@ -420,10 +423,7 @@ fn known_as(vault: &Vault, text: &str, with: impl Fn(usize) -> String) -> Option
             out = Cow::Owned(replaced);
         }
     }
-    match out {
-        Cow::Owned(out) => Some(out),
-        Cow::Borrowed(_) => None,
-    }
+    owned(out)
 }
 
 /// The JSON pointer of each string in `before` that `after`, the same JSON
@@ -672,11 +672,8 @@ fn redact_messages(
         let parts = &mut message.bypass_change_detection().parts;
         // Again, for a secret a later part taught to show bare in an earlier
         // one.
-        let changed = redact_parts(parts, &secrets);
-        if changed {
+        if redact_parts(parts, &secrets) {
             redact_parts(parts, &secrets);
-        }
-        if changed {
             message.set_changed();
         }
     }
@@ -767,10 +764,7 @@ impl Intercept for AsSent {
             EffectKind::ToolCall { name, args } => serde_json::from_str::<Value>(args)
                 .ok()
                 .and_then(|mut args| {
-                    let changed = each_string(&mut args, &mut |text| match self.0.reveal(text) {
-                        Cow::Owned(revealed) => Some(revealed),
-                        Cow::Borrowed(_) => None,
-                    });
+                    let changed = each_string(&mut args, &mut |text| owned(self.0.reveal(text)));
                     changed.then(|| EffectKind::ToolCall {
                         name: name.clone(),
                         args: args.to_string(),
@@ -1098,15 +1092,8 @@ fn redact_history(mut history: ResMut<rig_tui::PromptHistory>, secrets: Res<Secr
         let shaped = redact::text(prompt);
         let bare = known_as(&vault, &shaped, |_| redact::REDACTED.to_owned());
         let bare = bare.map_or(shaped, Cow::Owned);
-        let mut out = String::new();
-        let mut from = 0;
-        for (at, _) in placeholders(&bare) {
-            out.push_str(bare.get(from..at.start).unwrap_or_default());
-            out.push_str(redact::REDACTED);
-            from = at.end;
-        }
-        out.push_str(bare.get(from..).unwrap_or_default());
-        (out != prompt).then_some(out)
+        let out = replace_placeholders(&bare, |_| Some(redact::REDACTED));
+        (*out != *prompt).then(|| out.into_owned())
     };
     history.bypass_change_detection().rewrite(rewrite);
 }

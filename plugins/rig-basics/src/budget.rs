@@ -175,15 +175,10 @@ impl Limit {
 
     /// The lower of each of its and `other`'s.
     fn lower(self, other: Self) -> Self {
-        let usd = match (self.usd, other.usd) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let tokens = match (self.tokens, other.tokens) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        Self { usd, tokens }
+        Self {
+            usd: self.usd.into_iter().chain(other.usd).reduce(f64::min),
+            tokens: self.tokens.into_iter().chain(other.tokens).min(),
+        }
     }
 }
 
@@ -285,10 +280,12 @@ fn uncertain(
     unknown: u64,
     accepted: &Accepted,
 ) -> Option<String> {
-    if let Some(why) = reached(budget, handed, spent) {
-        return Some(why);
-    }
-    let limit = budget.0.lower(handed.0);
+    reached(budget, handed, spent)
+        .or_else(|| unknown_note(budget.0.lower(handed.0), unknown, accepted))
+}
+
+/// Note for unknown spend since the budget was last set, when `limit` is set.
+fn unknown_note(limit: Limit, unknown: u64, accepted: &Accepted) -> Option<String> {
     let bounded = limit.usd.is_some() || limit.tokens.is_some();
     (bounded && unknown > accepted.0).then(|| unknown_since(unknown - accepted.0))
 }
@@ -405,9 +402,9 @@ fn budget(
         text.push_str(&format!(" Against {variables}: {used} spent."));
     }
     let bounded = limit.lower(handed.0);
-    if (bounded.usd.is_some() || bounded.tokens.is_some()) && unknown > accepted.0 {
+    if let Some(note) = unknown_note(bounded, unknown, &accepted) {
         text.push(' ');
-        text.push_str(&unknown_since(unknown - accepted.0));
+        text.push_str(&note);
     }
     if bounded.usd.is_some() && spent.unpriced > 0 {
         text.push_str(&format!(
@@ -423,7 +420,7 @@ fn budget(
 fn tokens(amount: &str) -> Option<u64> {
     let (digits, times) = match amount.strip_suffix(['k', 'K']) {
         Some(digits) => (digits, 1_000),
-        None => match amount.strip_suffix('M') {
+        None => match amount.strip_suffix(['M', 'm']) {
             Some(digits) => (digits, 1_000_000),
             None => (amount, 1),
         },

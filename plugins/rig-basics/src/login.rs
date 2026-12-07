@@ -247,17 +247,11 @@ fn on_login(
     let Ok(busy) = agents.get(agent) else {
         return;
     };
-    let mut device_asked = false;
-    let words: Vec<&str> = args
+    let (flags, words): (Vec<_>, Vec<_>) = args
         .args
         .split_whitespace()
-        .filter(|word| {
-            let flag = *word == "--device";
-            device_asked |= flag;
-            !flag
-        })
-        .collect();
-    let named = words.join(" ");
+        .partition(|word| *word == "--device");
+    let (device_asked, named) = (!flags.is_empty(), words.join(" "));
     if let Some((login, _)) = pending.iter().next()
         && (named.is_empty() || named == PROVIDER)
     {

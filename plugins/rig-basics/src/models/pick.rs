@@ -118,22 +118,19 @@ pub(super) fn pick_model(
     ));
 }
 
-/// Why no model can be used, and how to make one usable: a sign-in's own
-/// reason, when its models are why.
+/// Why no model can be used, and how to make one usable: an unreadable key
+/// file's or a sign-in's own reason, when its models are why.
 fn nothing_usable(models: &Models) -> String {
-    let statuses = models.0.statuses().into_iter();
-    let signed_in = statuses.filter(|(spec, _)| models.0.plan(spec).is_some());
-    let why = signed_in
-        .filter_map(|(_, status)| match status {
-            ModelStatus::Unavailable(why) | ModelStatus::NotOffered(why) => Some(why),
-            _ => None,
-        })
-        .next();
-    let why = why.unwrap_or_else(|| {
-        "export a provider's API key, such as OPENAI_API_KEY, sign in with /login, or name a \
-         local server with OLLAMA_API_BASE_URL"
-            .to_owned()
-    });
+    let why = match super::FirstPick::of(models) {
+        super::FirstPick::Nothing(Some(why)) => why,
+        super::FirstPick::Checking
+        | super::FirstPick::Model(_)
+        | super::FirstPick::Nothing(None) => {
+            "export a provider's API key, such as OPENAI_API_KEY, sign in with /login, or name a \
+             local server with OLLAMA_API_BASE_URL"
+                .to_owned()
+        }
+    };
     format!("No model can be used now: {why}.")
 }
 

@@ -164,9 +164,14 @@ impl Plugin for PrintPlugin {
         let answers = list(ANSWER);
         app.add_systems(
             AgentPass,
-            hold_calls
-                .in_set(Stage::Gate)
-                .run_if(resource_exists::<HoldCalls>),
+            (|calls: Query<Entity, (ReadyToStart, Or<(ModelCalls, ToolCalls)>)>,
+              mut commands: Commands| {
+                for call in &calls {
+                    commands.spawn(HoldOf(call));
+                }
+            })
+            .in_set(Stage::Gate)
+            .run_if(resource_exists::<HoldCalls>),
         );
         let json = app.runs_front(JSON);
         if !json && !app.runs_front(FRONT) {
@@ -186,35 +191,43 @@ impl Plugin for PrintPlugin {
                 let writer = front_writer(app.world());
                 app.insert_resource(JsonOut::to(writer));
             }
-            app.add_observer(turn_started)
-                .add_observer(started)
-                .add_observer(settled)
-                .add_observer(spent)
-                .add_observer(json_ended)
-                .add_systems(
-                    Startup,
-                    ready
-                        .run_if(resource_exists::<SessionRestored>)
-                        .after(StartupSystems::FirstAgent)
-                        .before(StartupSystems::Reconcile),
-                )
-                .init_resource::<LinesRead>()
-                .add_systems(PostUpdate, flush)
-                .add_systems(
-                    Last,
-                    note_cut_off
-                        .after(RunExitSystems)
-                        .before(StopTurnsOnExit)
-                        .in_set(OnAppExitSystems)
-                        .run_if(on_message::<AppExit>),
-                )
-                .add_systems(
-                    Persist,
-                    (json_exit, finish_json)
-                        .chain()
-                        .after(WriteLogs)
-                        .run_if(on_message::<AppExit>),
-                );
+            app.add_observer(
+                |turn: On<Add<TurnOf>>, turns: Query<&TurnOf>, mut out: Out| {
+                    if let Ok(&TurnOf(agent)) = turns.get(turn.entity) {
+                        out.emit(Some(agent), "turn_start", json!({}));
+                    }
+                },
+            )
+            .add_observer(started)
+            .add_observer(settled)
+            .add_observer(spent)
+            .add_observer(|ended: On<HeadlessEnded>, mut out: ResMut<JsonOut>| {
+                out.ended = Some(ended.event().clone());
+            })
+            .add_systems(
+                Startup,
+                ready
+                    .run_if(resource_exists::<SessionRestored>)
+                    .after(StartupSystems::FirstAgent)
+                    .before(StartupSystems::Reconcile),
+            )
+            .init_resource::<LinesRead>()
+            .add_systems(PostUpdate, flush)
+            .add_systems(
+                Last,
+                note_cut_off
+                    .after(RunExitSystems)
+                    .before(StopTurnsOnExit)
+                    .in_set(OnAppExitSystems)
+                    .run_if(on_message::<AppExit>),
+            )
+            .add_systems(
+                Persist,
+                (json_exit, |out: Res<JsonOut>| out.out.finish())
+                    .chain()
+                    .after(WriteLogs)
+                    .run_if(on_message::<AppExit>),
+            );
             if prompt.is_some() {
                 app.world_mut().resource_mut::<JsonOut>().one_shot = true;
             }
@@ -229,9 +242,13 @@ impl Plugin for PrintPlugin {
             if (app.world().get_resource::<Printed>()).is_some_and(|printed| printed.err.is_some())
             {
                 app.init_resource::<Narrated>()
-                    .add_systems(PostUpdate, read_narration)
+                    .add_systems(PostUpdate, |mut narration: Narration| narration.read())
                     .add_observer(print_call)
-                    .add_observer(end_narration);
+                    .add_observer(|ended: On<HeadlessTurnEnded>, mut narration: Narration| {
+                        if Some(ended.agent) == main_agent(&narration.primary) {
+                            narration.take();
+                        }
+                    });
             }
             app.add_systems(
                 Update,
@@ -242,11 +259,23 @@ impl Plugin for PrintPlugin {
                     print_progress,
                 ),
             )
-            .add_observer(print_answer)
+            .add_observer(
+                |ended: On<HeadlessTurnEnded>, mut printed: ResMut<Printed>| {
+                    let block = output(ended.answer.as_deref(), [], printed.out.as_ref());
+                    printed.print(block);
+                },
+            )
             .add_observer(print_ended)
             .add_systems(
                 Persist,
-                (print_interrupted, finish_printed)
+                (
+                    |reason: Option<Res<ExitReason>>, mut printed: ResMut<Printed>| {
+                        if reason.as_deref() == Some(&ExitReason::Signal) {
+                            printed.error("the run was interrupted");
+                        }
+                    },
+                    |printed: Res<Printed>| printed.writer.finish(),
+                )
                     .chain()
                     .after(WriteLogs)
                     .run_if(on_message::<AppExit>),
@@ -331,16 +360,6 @@ fn check_start(mut start: ResMut<RunStart>, mut run: ResMut<Run>) {
 /// before its first frame.
 #[derive(Resource)]
 struct HoldCalls;
-
-/// Holds model and tool calls while [`HoldCalls`] exists.
-fn hold_calls(
-    calls: Query<Entity, (ReadyToStart, Or<(ModelCalls, ToolCalls)>)>,
-    mut commands: Commands,
-) {
-    for call in &calls {
-        commands.spawn(HoldOf(call));
-    }
-}
 
 /// The Gate system that answers each question of a one-shot run, after
 /// [`AskSystems`], so a line the user typed wins.
@@ -548,8 +567,9 @@ struct Run {
     /// looked.
     kept: bool,
     step: Step,
-    /// What the agent's last turn since the work last settled answered.
-    answer: Option<String>,
+    /// How the agent's last turn since the work last settled ended, when it
+    /// answered or ended without answer text.
+    pending: Option<TurnEnd>,
     /// Whether a turn of the agent ended since the work last settled.
     turned: bool,
     /// The answer of the last [`HeadlessTurnEnded`].
@@ -566,8 +586,6 @@ struct Run {
     /// Whether the start is over and `--tools` names only registered
     /// tools: the agent loop runs from then on.
     checked: bool,
-    /// Whether the agent's last turn ended with no answer text.
-    unanswered: bool,
     /// Whether the run was interrupted before its first frame, which then
     /// exits: nothing is sent.
     interrupted: bool,
@@ -603,16 +621,11 @@ impl Run {
     /// neither.
     fn turn_ended(&mut self, ended: TurnEnd) {
         self.turned = true;
-        self.unanswered = false;
         match ended {
-            TurnEnd::Answered(answer) => self.answer = Some(answer),
-            TurnEnd::Unanswered => {
-                self.unanswered = true;
-                self.answer = None;
-            }
+            TurnEnd::Answered(_) | TurnEnd::Unanswered => self.pending = Some(ended),
             TurnEnd::Failed(why) => {
                 self.fail(1, why, true);
-                self.answer = None;
+                self.pending = None;
             }
             TurnEnd::Stopped(_) => {}
         }
@@ -623,10 +636,14 @@ impl Run {
     /// no answer earns. A turn with no text that a later one answers after,
     /// such as once a subagent reported, fails nothing.
     fn settled(&mut self) -> Option<String> {
-        let answer = self.answer.take();
-        if std::mem::take(&mut self.unanswered) && answer.is_none() {
-            self.fail(1, NO_ANSWER.to_owned(), false);
-        }
+        let answer = match self.pending.take() {
+            Some(TurnEnd::Answered(answer)) => Some(answer),
+            Some(TurnEnd::Unanswered) => {
+                self.fail(1, NO_ANSWER.to_owned(), false);
+                None
+            }
+            Some(TurnEnd::Failed(_) | TurnEnd::Stopped(_)) | None => None,
+        };
         self.notice_fails(answer.is_some());
         answer
     }
@@ -1111,12 +1128,6 @@ impl Printed {
     }
 }
 
-/// Writes each answer to stdout as it comes.
-fn print_answer(ended: On<HeadlessTurnEnded>, mut printed: ResMut<Printed>) {
-    let block = output(ended.answer.as_deref(), [], printed.out.as_ref());
-    printed.print(block);
-}
-
 /// Once the run ends, writes the [`PrintSection`]s to stdout, and why it
 /// failed to stderr unless a line already told it.
 fn print_ended(
@@ -1273,11 +1284,6 @@ impl Narration<'_, '_> {
     }
 }
 
-/// Keeps the narration each frame, before its messages are dropped.
-fn read_narration(mut narration: Narration) {
-    narration.read();
-}
-
 /// On a terminal's stderr: writes the main agent's narration before a
 /// call, dim, then a dim line for each call that starts, with what its
 /// look summarizes of it.
@@ -1301,28 +1307,6 @@ fn print_call(
         }
     }
     printed.note(&terminal.call(&request.call));
-}
-
-/// Drops the narration of a turn of the main agent that ended: its last
-/// text is the answer.
-fn end_narration(ended: On<HeadlessTurnEnded>, mut narration: Narration) {
-    if Some(ended.agent) == main_agent(&narration.primary) {
-        narration.take();
-    }
-}
-
-/// Plain `-p`: says on stderr that a signal, the launcher's death or a
-/// reader gone cut the run off, which no line said otherwise.
-fn print_interrupted(reason: Option<Res<ExitReason>>, mut printed: ResMut<Printed>) {
-    if reason.as_deref() == Some(&ExitReason::Signal) {
-        printed.error("the run was interrupted");
-    }
-}
-
-/// On the exit frame, last: waits for the answer and notices to be written
-/// ([`Writer::finish`]).
-fn finish_printed(printed: Res<Printed>) {
-    printed.writer.finish();
 }
 
 /// Where `--json` lines go: the front's writer of stdout unless the app
@@ -1485,12 +1469,6 @@ fn ready(primary: MainAgentQuery, paths: Option<Res<SessionPaths>>, mut out: Out
     out.write(main_agent(&primary), "ready", json!({ "session": session }));
 }
 
-/// Keeps how the run ended for its `exit` line, which the real exit
-/// writes.
-fn json_ended(ended: On<HeadlessEnded>, mut out: ResMut<JsonOut>) {
-    out.ended = Some(ended.event().clone());
-}
-
 /// The code on the exit line: the one the launcher exits with for this
 /// end, so a one-shot `/new`, which it ends on as done, says 0.
 fn exit_code(reason: Option<&ExitReason>) -> u8 {
@@ -1631,18 +1609,6 @@ fn json_exit(
     out.emit(agent, "exit", fields);
     // Nothing after it.
     out.out.closed = true;
-}
-
-/// On the exit frame, last: waits for the lines to be written
-/// ([`Writer::finish`]).
-fn finish_json(out: Res<JsonOut>) {
-    out.out.finish();
-}
-
-fn turn_started(turn: On<Add<TurnOf>>, turns: Query<&TurnOf>, mut out: Out) {
-    if let Ok(&TurnOf(agent)) = turns.get(turn.entity) {
-        out.emit(Some(agent), "turn_start", json!({}));
-    }
 }
 
 /// A call's `id`: where its reply asked for it, such as `m4/1`; `null`

@@ -33,7 +33,7 @@ pub const SUBAGENT: &str = "subagent";
 /// and so is the [`Environment`]. A task's subagent has
 /// `message` and `wait`, to reach the agents it works with, whenever its
 /// parent has them: never a tool its parent lacks.
-#[derive(Component, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[component(on_add = record_request)]
 #[require(Name = Name::new(SUBAGENT))]
 pub struct SpawnSubagent {
@@ -95,16 +95,7 @@ impl SpawnSubagent {
         Self {
             title: title.into(),
             brief: brief.into(),
-            role: Role::Task,
-            model: None,
-            effort: None,
-            tools: None,
-            system_prompt: None,
-            environment: None,
-            peers: false,
-            once: false,
-            id: None,
-            extra: Map::new(),
+            ..Self::default()
         }
     }
 

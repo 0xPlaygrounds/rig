@@ -161,8 +161,7 @@ struct Reported {
 /// spend known, or some of it unknown.
 enum Heard {
     Spent(Spent),
-    Known,
-    Unknown,
+    Ended { known: bool },
 }
 
 impl Default for Reported {
@@ -209,9 +208,8 @@ fn drain(reported: &Reported, commands: &mut Commands) -> u64 {
     while let Ok(heard) = reported.receiver.try_recv() {
         match heard {
             Heard::Spent(spent) => commands.trigger(spent),
-            Heard::Known => settle(&reported.unsettled),
-            Heard::Unknown => {
-                unknowns += 1;
+            Heard::Ended { known } => {
+                unknowns += u64::from(!known);
                 settle(&reported.unsettled);
             }
         }
@@ -359,28 +357,38 @@ fn start(
         base: dir.map_or(&root.0, |dir| &dir.0).clone(),
     };
     let args = called.args.clone();
+    let top_scoped = args.dir.is_some() || args.tools.is_some();
     let (chain, jobs) = match (args.task, args.tasks, args.chain) {
-        (Some(task), None, None) => {
-            let job = Job {
+        (Some(task), None, None) => (
+            false,
+            Ok(vec![Job {
                 task,
                 dir: args.dir,
                 tools: args.tools,
-            };
-            (false, vec![job])
-        }
-        (None, Some(jobs), None) => (false, jobs),
-        (None, None, Some(jobs)) => (true, jobs),
-        _ => (false, Vec::new()),
+            }]),
+        ),
+        (None, Some(_), None) | (None, None, Some(_)) if top_scoped => (
+            false,
+            Err(
+                "`dir` and `tools` only apply to `task`; set them on each entry of `tasks` or \
+                 `chain`"
+                    .to_owned(),
+            ),
+        ),
+        (None, Some(jobs), None) if !jobs.is_empty() => (false, Ok(jobs)),
+        (None, None, Some(jobs)) if !jobs.is_empty() => (true, Ok(jobs)),
+        _ => (
+            false,
+            Err("give one of `task`, `tasks` or `chain`".to_owned()),
+        ),
     };
     let timeout = timeout(args.timeout, set.timeout_secs);
-    let planned: Result<Vec<Planned>, String> = match (jobs.len(), &timeout) {
-        (0, _) => Err("give one of `task`, `tasks` or `chain`".to_owned()),
-        (_, Err(why)) => Err(why.clone()),
-        _ => jobs
-            .iter()
+    let planned: Result<Vec<Planned>, String> = jobs.and_then(|jobs| {
+        timeout.as_ref().map_err(Clone::clone)?;
+        jobs.iter()
             .map(|job| Ok((job.task.clone(), lent.child(job)?)))
-            .collect(),
-    };
+            .collect()
+    });
     let mut launcher = processes.launcher();
     for (name, left) in hand_down(budget.as_deref(), handed.as_deref(), &spent) {
         launcher = launcher.with_env(name, left);
@@ -466,22 +474,21 @@ struct Reports {
 impl Reports {
     /// Records `usage`, answered by `model`, as soon as the app can.
     fn send(&self, model: Option<String>, usage: Usage) {
-        let spent = Spent {
+        self.push(Heard::Spent(Spent {
             agent: Some(self.agent),
             turn: self.turn,
             model,
             purpose: Some(HELPER.to_owned()),
             usage,
-        };
-        self.send_heard(Heard::Spent(spent));
+        }));
     }
 
     /// Records that a child ended with all its spend `known`, or not.
     fn ended(&self, known: bool) {
-        self.send_heard(if known { Heard::Known } else { Heard::Unknown });
+        self.push(Heard::Ended { known });
     }
 
-    fn send_heard(&self, heard: Heard) {
+    fn push(&self, heard: Heard) {
         if self.sender.try_send(heard).is_ok() {
             self.wake.wake();
         }
@@ -633,9 +640,8 @@ impl Runner {
 #[derive(Default)]
 struct Read {
     version: Option<u64>,
-    exit: Option<(u64, Option<String>)>,
-    /// Whether its `exit` line says its spend is all known.
-    complete: bool,
+    /// Exit code, final answer, and whether `exit` reported complete spend.
+    exit: Option<(u64, Option<String>, bool)>,
     /// Whether a `usage` line of it did not read.
     unread: bool,
     error: Option<String>,
@@ -689,8 +695,8 @@ impl Read {
             }
             Some("exit") => {
                 let code = event.get("code").and_then(Value::as_u64).unwrap_or(1);
-                self.exit = Some((code, field("answer")));
-                self.complete = event.get("usage_complete") == Some(&Value::Bool(true));
+                let complete = event.get("usage_complete") == Some(&Value::Bool(true));
+                self.exit = Some((code, field("answer"), complete));
                 self.error = field("error").or(self.error.take());
             }
             Some("notice") if field("level").as_deref() == Some("error") => {
@@ -704,8 +710,8 @@ impl Read {
     /// The answer of a child that exited with `code`.
     fn answer(self, code: Option<i32>) -> Result<String, String> {
         match self.exit {
-            Some((0, answer)) => Ok(answer.unwrap_or_else(|| "(no answer)".to_owned())),
-            Some((code, _)) => Err(self
+            Some((0, answer, _)) => Ok(answer.unwrap_or_else(|| "(no answer)".to_owned())),
+            Some((code, _, _)) => Err(self
                 .error
                 .unwrap_or_else(|| format!("it failed with exit code {code}"))),
             None => {
@@ -727,7 +733,9 @@ impl Read {
     /// Whether all it spent is known: once it wrote its `exit` line on
     /// this protocol version, saying so, and every `usage` line read.
     fn known(&self) -> bool {
-        self.version == Some(VERSION) && self.exit.is_some() && self.complete && !self.unread
+        self.version == Some(VERSION)
+            && self.exit.as_ref().is_some_and(|(_, _, complete)| *complete)
+            && !self.unread
     }
 
     /// Its session and what it spent, for the end of its text.
