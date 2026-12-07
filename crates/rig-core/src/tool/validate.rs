@@ -170,27 +170,21 @@ impl<'s> Validator<'s> {
                 problems.extend(self.check(alternative, value, at, refs));
             }
         }
-        if let Some(Value::Array(any)) = schema.get("anyOf") {
-            let results: Vec<_> = any
-                .iter()
-                .map(|it| self.check(it, value, at, refs))
-                .collect();
-            if !results.iter().any(Vec::is_empty) {
-                problems.extend(closest(any, results, value, at, "anyOf"));
-            }
-        }
-        if let Some(Value::Array(one)) = schema.get("oneOf") {
-            let results: Vec<_> = one
+        for (keyword, exactly_one) in [("anyOf", false), ("oneOf", true)] {
+            let Some(Value::Array(alternatives)) = schema.get(keyword) else {
+                continue;
+            };
+            let results: Vec<_> = alternatives
                 .iter()
                 .map(|it| self.check(it, value, at, refs))
                 .collect();
             match results.iter().filter(|it| it.is_empty()).count() {
-                0 => problems.extend(closest(one, results, value, at, "oneOf")),
-                1 => {}
-                fitting => problems.push(problem(
+                0 => problems.extend(closest(alternatives, results, value, at, keyword)),
+                fitting if exactly_one && fitting > 1 => problems.push(problem(
                     at,
                     format!("fits {fitting} of its `oneOf` alternatives, not exactly one"),
                 )),
+                _ => {}
             }
         }
         problems
@@ -388,7 +382,9 @@ fn bounds(schema: &Map<String, Value>, number: &Number, at: &str) -> Vec<Problem
 fn fits_type(types: &Value, value: &Value) -> bool {
     let is = |name: &str| match name {
         "string" => value.is_string(),
-        "integer" => value.as_number().is_some_and(integral),
+        "integer" => value
+            .as_number()
+            .is_some_and(|number| whole(number).is_some()),
         "number" => value.is_number(),
         "boolean" => value.is_boolean(),
         "array" => value.is_array(),
@@ -435,7 +431,7 @@ fn got(integer: bool, value: &Value) -> &'static str {
     match value {
         Value::Number(number)
             if integer
-                && !integral(number)
+                && whole(number).is_none()
                 && number.as_f64().is_some_and(|n| n.fract() == 0.0) =>
         {
             "a number out of an integer's range"
@@ -464,12 +460,6 @@ fn shown(value: &Value) -> String {
         Value::String(text) if text.chars().count() > 40 => kind(value).to_owned(),
         scalar => scalar.to_string(),
     }
-}
-
-/// Whether a number is an integer ([`whole`]): `1` and `1.0` are, `1.5`
-/// and `1e30` are not.
-fn integral(number: &Number) -> bool {
-    whole(number).is_some()
 }
 
 /// Equality as JSON Schema means it, where `1` and `1.0` are the same
