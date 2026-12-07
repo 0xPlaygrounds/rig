@@ -12,7 +12,7 @@ use http::StatusCode;
 /// Callers must supply the provider's actual payload, not a generated diagnostic.
 /// Serialization omits headers and route; deserialization restores them as `None`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename = "ProviderResponseErrorWire")]
 pub struct ProviderResponseError {
     /// HTTP status of the provider response, when it was captured alongside the body.
     #[serde(default, with = "status_u16")]
@@ -22,7 +22,8 @@ pub struct ProviderResponseError {
     /// Transport request ID from response headers or SDK metadata, when captured.
     pub provider_request_id: Option<String>,
     /// Captured response headers, including rate-limit metadata. `None` means
-    /// not captured, rather than an empty header set. Omitted during serialization.
+    /// not captured, rather than an empty header set. Volatile transport
+    /// headers are excluded from serialization to keep replay records stable.
     #[serde(skip)]
     pub headers: Option<http::HeaderMap>,
     /// The provider's own machine-readable code for the failure, when the

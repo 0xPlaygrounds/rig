@@ -605,7 +605,10 @@ impl Conversation {
 
     /// The identity of entry `at` beyond this conversation.
     pub fn key(&self, at: usize) -> Option<MessageKey> {
-        self.entries().nth(at).map(|entry| entry.key())
+        self.meta.get(at).map(|meta| MessageKey {
+            made: meta.made,
+            id: meta.id,
+        })
     }
 
     /// Where the entry with identity `key` is now; `None` when it is not

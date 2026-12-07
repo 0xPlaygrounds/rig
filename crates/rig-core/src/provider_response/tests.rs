@@ -723,3 +723,151 @@ fn a_bare_error_object_or_an_array_body_is_still_classified() {
     .with_transient(Some(false));
     assert!(hinted.report().retryable);
 }
+
+/// Non-JSON Serde formats that inspect struct names must continue to observe
+/// the historical `ProviderResponseErrorWire` wire name on both sides.
+#[test]
+fn serde_preserves_wire_struct_name() {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    struct SerProbe<'a> {
+        name: &'a mut Option<&'static str>,
+    }
+
+    macro_rules! unsupported_ser {
+        ($($fn_name:ident($($arg:ident: $ty:ty),*) -> $ret:ty),* $(,)?) => {
+            $(
+                fn $fn_name(self, $($arg: $ty),*) -> Result<$ret, Self::Error> {
+                    let _ = ($($arg,)*);
+                    Err(serde::ser::Error::custom("expected struct"))
+                }
+            )*
+        };
+    }
+
+    impl Serializer for SerProbe<'_> {
+        type Ok = serde_json::Value;
+        type Error = serde_json::Error;
+        type SerializeSeq = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTuple = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTupleStruct = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTupleVariant = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeMap = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeStruct = <serde_json::value::Serializer as Serializer>::SerializeStruct;
+        type SerializeStructVariant = serde::ser::Impossible<Self::Ok, Self::Error>;
+
+        unsupported_ser!(
+            serialize_bool(v: bool) -> Self::Ok,
+            serialize_i8(v: i8) -> Self::Ok,
+            serialize_i16(v: i16) -> Self::Ok,
+            serialize_i32(v: i32) -> Self::Ok,
+            serialize_i64(v: i64) -> Self::Ok,
+            serialize_u8(v: u8) -> Self::Ok,
+            serialize_u16(v: u16) -> Self::Ok,
+            serialize_u32(v: u32) -> Self::Ok,
+            serialize_u64(v: u64) -> Self::Ok,
+            serialize_f32(v: f32) -> Self::Ok,
+            serialize_f64(v: f64) -> Self::Ok,
+            serialize_char(v: char) -> Self::Ok,
+            serialize_str(v: &str) -> Self::Ok,
+            serialize_bytes(v: &[u8]) -> Self::Ok,
+            serialize_none() -> Self::Ok,
+            serialize_unit() -> Self::Ok,
+            serialize_unit_struct(name: &'static str) -> Self::Ok,
+            serialize_unit_variant(name: &'static str, idx: u32, variant: &'static str) -> Self::Ok,
+            serialize_seq(len: Option<usize>) -> Self::SerializeSeq,
+            serialize_tuple(len: usize) -> Self::SerializeTuple,
+            serialize_tuple_struct(name: &'static str, len: usize) -> Self::SerializeTupleStruct,
+            serialize_tuple_variant(name: &'static str, idx: u32, variant: &'static str, len: usize) -> Self::SerializeTupleVariant,
+            serialize_map(len: Option<usize>) -> Self::SerializeMap,
+            serialize_struct_variant(name: &'static str, idx: u32, variant: &'static str, len: usize) -> Self::SerializeStructVariant,
+        );
+
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+            Err(serde::ser::Error::custom("expected struct"))
+        }
+
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(serde::ser::Error::custom("expected struct"))
+        }
+
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(serde::ser::Error::custom("expected struct"))
+        }
+
+        fn serialize_struct(
+            self,
+            name: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStruct, Self::Error> {
+            *self.name = Some(name);
+            serde_json::value::Serializer.serialize_struct(name, len)
+        }
+    }
+
+    struct DeProbe<'a> {
+        value: serde_json::Value,
+        name: &'a mut Option<&'static str>,
+    }
+
+    impl<'de> Deserializer<'de> for DeProbe<'_> {
+        type Error = serde_json::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("expected struct"))
+        }
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.name = Some(name);
+            self.value.deserialize_struct(name, fields, visitor)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let reply = ProviderResponseError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":{"type":"overloaded_error"}}"#,
+    )
+    .with_code(Some("overloaded_error".to_owned()));
+
+    let mut ser_name = None;
+    let Ok(wire) = reply.serialize(SerProbe {
+        name: &mut ser_name,
+    }) else {
+        panic!("ProviderResponseError should serialize as a struct");
+    };
+    assert_eq!(ser_name, Some("ProviderResponseErrorWire"));
+
+    let mut de_name = None;
+    let Ok(back) = ProviderResponseError::deserialize(DeProbe {
+        value: wire,
+        name: &mut de_name,
+    }) else {
+        panic!("ProviderResponseError should deserialize as a struct");
+    };
+    assert_eq!(de_name, Some("ProviderResponseErrorWire"));
+    assert_eq!(back, reply);
+}

@@ -1612,13 +1612,17 @@ impl CompletionRequest {
 
     /// Add a provider-hosted tool: appended to `additional_params.tools`,
     /// so a later [`Self::additional_params`] with a `tools` key replaces
-    /// it.
+    /// it. If `additional_params` is already an invalid non-null, non-object
+    /// value, it is preserved unchanged so request encoding rejects it
+    /// rather than silently discarding it.
     pub fn provider_tool(self, tool: ProviderToolDefinition) -> Self {
         self.provider_tools(vec![tool])
     }
 
     /// Add provider-hosted tools in order: appended to
-    /// `additional_params.tools`.
+    /// `additional_params.tools`. If `additional_params` is already an
+    /// invalid non-null, non-object value, it is preserved unchanged so
+    /// request encoding rejects it rather than silently discarding it.
     pub fn provider_tools(mut self, tools: Vec<ProviderToolDefinition>) -> Self {
         self.additional_params =
             merge_provider_tools_into_additional_params(self.additional_params.take(), tools);
