@@ -18,20 +18,10 @@ impl Plugin for UpdatePlugin {
             "update",
             "Reinstall rig with cargo (from crates.io, or the checkout it was installed from), \
              build the agent with it and restart once no turn runs; `/update cancel` cancels",
-            update,
+            (|In(args): In<CommandArgs>| (args, Rebuild::Update)).pipe(super::queue),
         );
         super::rebuilds(app);
     }
-}
-
-fn update(
-    In(args): In<CommandArgs>,
-    turns: Query<(), With<TurnOf>>,
-    status: ResMut<super::ReloadStatus>,
-    commands: Commands,
-    notices: MessageWriter<Notice>,
-) {
-    super::queue(args, Rebuild::Update, turns, status, commands, notices);
 }
 
 #[cfg(test)]

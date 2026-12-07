@@ -233,3 +233,25 @@ fn a_0_46_effort_moves_with_the_model() {
         "{found:?}"
     );
 }
+
+#[test]
+fn a_0_46_model_with_escaped_slash_moves_to_settings() {
+    let text = r#"{"model":"m\/x"}"#;
+    assert_eq!(model(text).as_deref(), Some("m/x"));
+    let home = home("escaped-slash", &[("defaults.json", text)]);
+    let found = warnings(&home);
+    fs::remove_dir_all(home.root()).ok();
+    assert!(
+        found
+            .iter()
+            .any(|warning| warning.contains("  [model]\n  default = \"m/x\"\n")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_0_46_malformed_budget_is_not_offered_as_effort() {
+    let text = r#"{"model":"m/x","effort":{"budget":{"tokens":4096oops}}}"#;
+    assert_eq!(model(text).as_deref(), Some("m/x"));
+    assert_eq!(effort(text), None);
+}

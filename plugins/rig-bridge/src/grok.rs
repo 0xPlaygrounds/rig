@@ -11,7 +11,7 @@ use rig_harness::rig_core::completion::{Effort, Usage};
 use serde_json::{Value, json};
 
 use crate::acp::{Agent, Opening, SERVER, Steering};
-use crate::harness::{Part, effort_wire, env_path};
+use crate::harness::{Part, effort_wire, env_path, sum_io};
 
 #[cfg(test)]
 mod tests;
@@ -290,10 +290,7 @@ impl Agent for Grok {
         usage.cached_input_tokens = read;
         usage.cache_creation_input_tokens = written;
         usage.reasoning_tokens = count("reasoning_tokens");
-        usage.total_tokens = usage
-            .input_tokens
-            .zip(usage.output_tokens)
-            .map(|(input, output)| input + output);
+        usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens);
         Some(usage)
     }
 }

@@ -15,8 +15,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Stderr, Steer,
-    clear_nested_tmpdir, env_path, link, note, spawn,
+    Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, arm,
+    clear_nested_tmpdir, env_path, link, note, spawn, sum_io,
 };
 use crate::rpc::{Transport, method_not_found};
 
@@ -97,11 +97,7 @@ impl Harness for Muse {
             command.env_remove(name);
         }
         let (process, pipes) = spawn(command)?;
-        let (prompts, prompted) = mpsc::unbounded_channel();
-        let (steers, steered) = mpsc::unbounded_channel();
-        let (stops, stopped) = mpsc::unbounded_channel();
-        let (events, reported) = mpsc::unbounded_channel();
-        let stderr = Stderr::follow(pipes.stderr);
+        let (running, ends) = arm(process, pipes.stderr);
         let opening = Opening {
             system: system.to_owned(),
             model: model.to_owned(),
@@ -110,20 +106,20 @@ impl Harness for Muse {
             mcp_token: mcp.token().to_owned(),
         };
         tokio::spawn(async move {
-            let mut wire = Wire::new(pipes.stdout, pipes.stdin, events.clone());
-            let conversed = converse(&mut wire, opening, prompted, steered, stopped);
-            if let Err(why) = conversed.await {
-                let why = stderr.explain(&format!("muse: {why}")).await;
-                let _ = events.send(Event::Done(Err(why)));
+            let mut wire = Wire::new(pipes.stdout, pipes.stdin, ends.events.clone());
+            let run = converse(
+                &mut wire,
+                opening,
+                ends.prompted,
+                ends.steered,
+                ends.stopped,
+            );
+            if let Err(why) = run.await {
+                let why = ends.stderr.explain(&format!("muse: {why}")).await;
+                let _ = ends.events.send(Event::Done(Err(why)));
             }
         });
-        Ok(Running {
-            prompts,
-            steers: Some(steers),
-            stops,
-            events: reported,
-            _alive: Box::new(process),
-        })
+        Ok(running)
     }
 }
 
@@ -334,12 +330,8 @@ pub(crate) fn token_usage(params: &Value) -> Option<Usage> {
         count(raw, "cacheReadTokens").or_else(|| count(raw, "cachedTokens"));
     usage.cache_creation_input_tokens = count(raw, "cacheWriteTokens");
     usage.reasoning_tokens = count(raw, "reasoningTokens");
-    usage.total_tokens = count(params, "totalTokens").or_else(|| {
-        usage
-            .input_tokens
-            .zip(usage.output_tokens)
-            .map(|(input, output)| input + output)
-    });
+    usage.total_tokens =
+        count(params, "totalTokens").or_else(|| sum_io(usage.input_tokens, usage.output_tokens));
     Some(usage)
 }
 

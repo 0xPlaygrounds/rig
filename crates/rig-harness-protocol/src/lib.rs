@@ -196,12 +196,16 @@ impl Stamp {
             .unwrap_or_default()
     }
 
-    /// The stamp [`Self::text`] wrote; none for text it did not write.
+    /// Parses a stamp in `secs.nanos:identity` form, accepting any `u64`
+    /// seconds, `u32` nanoseconds (`< 1_000_000_000`), and `u64` identity
+    /// that represent a valid `SystemTime` since [`UNIX_EPOCH`]; returns an
+    /// absent stamp otherwise.
     pub fn parse(text: &str) -> Self {
         let read = || {
             let (time, identity) = text.split_once(':')?;
             let (seconds, nanos) = time.split_once('.')?;
-            let since = Duration::new(seconds.parse().ok()?, nanos.parse().ok()?);
+            let nanos = nanos.parse::<u32>().ok().filter(|&n| n < 1_000_000_000)?;
+            let since = Duration::new(seconds.parse().ok()?, nanos);
             Some((UNIX_EPOCH.checked_add(since)?, identity.parse().ok()?))
         };
         Self(read())

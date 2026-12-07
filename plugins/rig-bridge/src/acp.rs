@@ -16,8 +16,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::harness::{
-    ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Stderr,
-    Steer, parse_effort, spawn,
+    ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, arm,
+    parse_effort, spawn, sum_io,
 };
 use crate::rpc::{Transport, method_not_found, positive_u32};
 
@@ -218,28 +218,24 @@ impl<A: Agent> Harness for Acp<A> {
         command.current_dir(dir);
         self.0.prepare(&mut command, &opening)?;
         let (process, pipes) = spawn(command)?;
-        let (prompts, prompted) = mpsc::unbounded_channel();
-        let (steers, steered) = mpsc::unbounded_channel();
-        let (stops, stopped) = mpsc::unbounded_channel();
-        let (events, reported) = mpsc::unbounded_channel();
-        let stderr = Stderr::follow(pipes.stderr);
+        let (running, ends) = arm(process, pipes.stderr);
         let agent = self.0.clone();
         tokio::spawn(async move {
             let name = agent.name();
-            let mut peer = Peer::new(pipes.stdout, pipes.stdin, events.clone(), agent);
-            let conversed = converse(&mut peer, opening, prompted, steered, stopped);
-            if let Err(why) = conversed.await {
-                let why = stderr.explain(&format!("{name}: {why}")).await;
-                let _ = events.send(Event::Done(Err(why)));
+            let mut peer = Peer::new(pipes.stdout, pipes.stdin, ends.events.clone(), agent);
+            let run = converse(
+                &mut peer,
+                opening,
+                ends.prompted,
+                ends.steered,
+                ends.stopped,
+            );
+            if let Err(why) = run.await {
+                let why = ends.stderr.explain(&format!("{name}: {why}")).await;
+                let _ = ends.events.send(Event::Done(Err(why)));
             }
         });
-        Ok(Running {
-            prompts,
-            steers: Some(steers),
-            stops,
-            events: reported,
-            _alive: Box::new(process),
-        })
+        Ok(running)
     }
 }
 
@@ -943,10 +939,7 @@ fn usage(result: &Value, cache_apart: bool) -> Option<Usage> {
             usage.cached_input_tokens.unwrap_or(0) + usage.cache_creation_input_tokens.unwrap_or(0);
         usage.input_tokens = usage.input_tokens.map(|fresh| fresh + cached);
     }
-    usage.total_tokens = usage
-        .input_tokens
-        .zip(usage.output_tokens)
-        .map(|(input, output)| input + output)
+    usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens)
         .or_else(|| count(&["totalTokens", "total_tokens"]));
     usage.is_reported().then_some(usage)
 }
@@ -973,10 +966,7 @@ fn usage_delta(prev: &Usage, current: Usage) -> Usage {
         prev.cache_creation_input_tokens,
     );
     delta.reasoning_tokens = sub(current.reasoning_tokens, prev.reasoning_tokens);
-    delta.total_tokens = delta
-        .input_tokens
-        .zip(delta.output_tokens)
-        .map(|(input, output)| input + output)
+    delta.total_tokens = sum_io(delta.input_tokens, delta.output_tokens)
         .or_else(|| sub(current.total_tokens, prev.total_tokens));
     delta
 }

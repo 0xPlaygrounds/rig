@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::harness::{
     ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Part, Prompt, Running,
-    Stderr, Steer, effort_wire, env_path, link, note, parse_effort, spawn,
+    Steer, arm, effort_wire, env_path, link, note, parse_effort, spawn, sum_io,
 };
 use crate::rpc::{Transport, method_not_found, positive_u32};
 
@@ -233,11 +233,7 @@ impl Harness for Codex {
             .env_remove("OPENAI_API_KEY")
             .env_remove("OPENAI_BASE_URL");
         let (process, pipes) = spawn(command)?;
-        let (prompts, prompted) = mpsc::unbounded_channel();
-        let (steers, steered) = mpsc::unbounded_channel();
-        let (stops, stopped) = mpsc::unbounded_channel();
-        let (events, reported) = mpsc::unbounded_channel();
-        let stderr = Stderr::follow(pipes.stderr);
+        let (running, ends) = arm(process, pipes.stderr);
         let opening = Opening {
             dir: dir.to_path_buf(),
             system: system.to_owned(),
@@ -245,20 +241,20 @@ impl Harness for Codex {
             resume: resume.map(str::to_owned),
         };
         tokio::spawn(async move {
-            let mut wire = Wire::new(pipes.stdout, pipes.stdin, events.clone());
-            let conversed = converse(&mut wire, opening, prompted, steered, stopped);
-            if let Err(why) = conversed.await {
-                let why = stderr.explain(&format!("codex: {why}")).await;
-                let _ = events.send(Event::Done(Err(why)));
+            let mut wire = Wire::new(pipes.stdout, pipes.stdin, ends.events.clone());
+            let run = converse(
+                &mut wire,
+                opening,
+                ends.prompted,
+                ends.steered,
+                ends.stopped,
+            );
+            if let Err(why) = run.await {
+                let why = ends.stderr.explain(&format!("codex: {why}")).await;
+                let _ = ends.events.send(Event::Done(Err(why)));
             }
         });
-        Ok(Running {
-            prompts,
-            steers: Some(steers),
-            stops,
-            events: reported,
-            _alive: Box::new(process),
-        })
+        Ok(running)
     }
 }
 
@@ -422,10 +418,7 @@ fn usage(last: &Value) -> Usage {
     usage.cached_input_tokens = count("cachedInputTokens");
     usage.cache_creation_input_tokens = count("cacheWriteInputTokens");
     usage.reasoning_tokens = count("reasoningOutputTokens");
-    usage.total_tokens = usage
-        .input_tokens
-        .zip(usage.output_tokens)
-        .map(|(input, output)| input + output);
+    usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens);
     usage
 }
 

@@ -167,39 +167,29 @@ impl Carry {
         })
     }
 
-    /// Sets each of its variables on `command`, or removes it when none.
-    fn write(&self, command: &mut Command) {
-        let Self {
-            session,
-            left,
-            reason,
-            warned,
-            warnings,
-            notice,
-            build_failure,
-        } = self;
-        let set = |command: &mut Command, name: &str, value: Option<&str>| {
-            match value {
-                Some(value) => command.env(name, value),
-                None => command.env_remove(name),
-            };
-        };
-        set(
-            command,
-            env::SESSION,
-            session.as_ref().map(SessionId::as_str),
+    /// Sets each of its present variables on `command` (`bare` already
+    /// removed them all). With `launcher`, includes launcher-only state.
+    fn write(&self, command: &mut Command, launcher: bool) {
+        let warning = (!self.warnings.is_empty()).then(|| warning_text(&self.warnings));
+        let vars = [
+            (env::SESSION, self.session.as_ref().map(SessionId::as_str)),
+            (
+                env::SWITCHED_FROM,
+                self.left
+                    .as_ref()
+                    .filter(|_| launcher)
+                    .map(SessionId::as_str),
+            ),
+            (env::START, self.reason.map(StartReason::as_str)),
+            (env::WARNED, (launcher && self.warned).then_some("1")),
+            (env::WARNING, warning.as_deref()),
+            (env::NOTICE, self.notice.as_deref()),
+            (env::BUILD_FAILURE, self.build_failure.as_deref()),
+        ];
+        command.envs(
+            vars.into_iter()
+                .filter_map(|(name, value)| Some((name, value?))),
         );
-        set(
-            command,
-            env::SWITCHED_FROM,
-            left.as_ref().map(SessionId::as_str),
-        );
-        set(command, env::START, reason.map(StartReason::as_str));
-        set(command, env::WARNED, warned.then_some("1"));
-        let warning = (!warnings.is_empty()).then(|| warning_text(warnings));
-        set(command, env::WARNING, warning.as_deref());
-        set(command, env::NOTICE, notice.as_deref());
-        set(command, env::BUILD_FAILURE, build_failure.as_deref());
     }
 }
 
@@ -393,12 +383,7 @@ impl Launch {
         let mut command = self.bare(agent.program);
         command.args(agent.args);
         self.paths(&mut command);
-        Carry {
-            left: None,
-            warned: false,
-            ..self.carry.clone()
-        }
-        .write(&mut command);
+        self.carry.write(&mut command, false);
         command
             .env(env::RUN, agent.run.path())
             .env(env::VERSION, agent.version)
@@ -471,7 +456,7 @@ impl Launch {
         let mut command = self.bare(&self.launcher);
         command.args(&self.args).envs(&self.secrets);
         self.paths(&mut command);
-        self.carry.write(&mut command);
+        self.carry.write(&mut command, true);
         if let Some(here) = &self.here {
             command.current_dir(here);
         }

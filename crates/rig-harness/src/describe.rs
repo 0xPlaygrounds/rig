@@ -82,22 +82,22 @@ pub fn run(mut app: App) -> AppExit {
 /// cannot be run: two plugins adding one command, a command the launcher
 /// cannot take, such as `build`, or settings a start would refuse.
 pub fn report(world: &mut World) -> Result<AgentDescription, String> {
-    let commands: Vec<(Entity, Front)> = declared::<Front>(world)
+    let commands: Vec<_> = declared::<Front>(world)
         .into_iter()
-        .filter(|(_, front)| front.command.is_some())
+        .filter_map(|(entity, front)| {
+            Some((entity, front.command?, front.terminal, front.sessionless))
+        })
         .collect();
     let mut described = AgentDescription::default();
-    for (at, (entity, front)) in commands.iter().enumerate() {
-        let Some(command) = &front.command else {
-            continue;
-        };
+    for (at, (entity, command, terminal, sessionless)) in commands.iter().enumerate() {
         if let Some(why) = command_refusal(command) {
             return Err(format!("{}: {why}", plugin_of(world, *entity)));
         }
-        let earlier = commands.iter().take(at).find(|(_, other)| {
-            other.command.as_ref().map(|other| other.name) == Some(command.name)
-        });
-        if let Some((other, _)) = earlier {
+        let earlier = commands
+            .iter()
+            .take(at)
+            .find(|(_, other, ..)| other.name == command.name);
+        if let Some((other, ..)) = earlier {
             return Err(format!(
                 "plugins {} and {} both add the command `{}`",
                 plugin_of(world, *other),
@@ -108,8 +108,8 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
         described.commands.push(DescribedCommand {
             name: command.name.to_owned(),
             usage: command.usage.to_owned(),
-            terminal: front.terminal,
-            sessionless: front.sessionless,
+            terminal: *terminal,
+            sessionless: *sessionless,
             help: command.help.to_owned(),
         });
     }

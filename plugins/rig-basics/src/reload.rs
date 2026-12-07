@@ -40,7 +40,7 @@ impl Plugin for ReloadPlugin {
             "reload",
             "Rebuild what changed and restart with the plugins settings.toml turns on once no \
              turn runs; `/reload cancel` cancels",
-            reload,
+            (|In(args): In<CommandArgs>| (args, Rebuild::Build)).pipe(queue),
         );
         rebuilds(app);
     }
@@ -150,8 +150,9 @@ impl ReloadStatus {
             } => {
                 Err("An update is already queued for when no turn runs; /update cancel cancels it.")
             }
-            ReloadStatus::Building { .. } | ReloadStatus::Ready => {
-                Err("A rebuild is already running; Esc cancels it.")
+            ReloadStatus::Building { .. } => Err("A rebuild is already running; Esc cancels it."),
+            ReloadStatus::Ready => {
+                Err("The rebuild already succeeded; restarting once no turn runs.")
             }
         }
     }
@@ -183,20 +184,9 @@ impl LauncherFile {
 #[reflect(Event, Clone, Debug, Default)]
 pub struct CancelReload;
 
-fn reload(
-    In(args): In<CommandArgs>,
-    turns: Query<(), With<TurnOf>>,
-    status: ResMut<ReloadStatus>,
-    commands: Commands,
-    notices: MessageWriter<Notice>,
-) {
-    queue(args, Rebuild::Build, turns, status, commands, notices);
-}
-
 /// Queues `rebuild` for `/reload` or `/update`, or cancels on `cancel`.
 fn queue(
-    args: CommandArgs,
-    rebuild: Rebuild,
+    In((args, rebuild)): In<(CommandArgs, Rebuild)>,
     turns: Query<(), With<TurnOf>>,
     mut status: ResMut<ReloadStatus>,
     mut commands: Commands,

@@ -37,11 +37,31 @@ pub(crate) fn append<'a, T: Serialize + 'a>(
     file: &Kept,
     values: impl IntoIterator<Item = &'a T>,
 ) -> io::Result<()> {
-    let lines = lines(values);
-    if lines.is_empty() {
+    append_lines(file, values, false)
+}
+
+/// Appends `values` to `file`, starting on a fresh line so any partial line
+/// left by an earlier failed write is terminated before the first entry.
+pub(crate) fn append_from_new_line<'a, T: Serialize + 'a>(
+    file: &Kept,
+    values: impl IntoIterator<Item = &'a T>,
+) -> io::Result<()> {
+    append_lines(file, values, true)
+}
+
+fn append_lines<'a, T: Serialize + 'a>(
+    file: &Kept,
+    values: impl IntoIterator<Item = &'a T>,
+    leading_newline: bool,
+) -> io::Result<()> {
+    let mut payload = lines(values);
+    if payload.is_empty() {
         return Ok(());
     }
-    file.0.append_file(file.1, lines.as_bytes())
+    if leading_newline {
+        payload.insert(0, '\n');
+    }
+    file.0.append_file(file.1, payload.as_bytes())
 }
 
 /// Replaces `file` with `values`, one per line.

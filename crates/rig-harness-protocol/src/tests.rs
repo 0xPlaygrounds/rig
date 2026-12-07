@@ -731,6 +731,13 @@ fn a_stamp_tells_a_replaced_file_from_the_same_one_or_none() {
     assert_eq!(Stamp::parse("12:x"), gone);
 }
 
+#[test]
+fn a_stamp_with_out_of_range_nanoseconds_reads_as_none() {
+    let none = Stamp::parse("");
+    assert_eq!(Stamp::parse("18446744073709551615.1000000000:0"), none);
+    assert_eq!(Stamp::parse("0.1000000000:1"), none);
+}
+
 /// A list holding bytes that are not text still names its groups, to the
 /// agent that takes them over and to the launcher that kills them.
 #[cfg(unix)]

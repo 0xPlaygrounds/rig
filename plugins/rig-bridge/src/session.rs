@@ -81,9 +81,6 @@ const TOOL_PREVIEW_BYTES: usize = 1024;
 /// trigger a cache-drop warning (below this, providers may skip caching).
 const CACHE_WARN_MIN_INPUT: u64 = 2048;
 
-/// Prefix of per-session scratch directories created under the bridge root.
-const DIR_PREFIX: &str = "rig-bridge-";
-
 /// Per-vendor runtime counters and diagnostics shown by `/bridge status` and
 /// `/bridge usage`.
 #[derive(Debug, Clone, Default)]
@@ -824,20 +821,7 @@ pub(crate) struct Dir(PathBuf);
 
 impl Dir {
     pub(crate) fn create(root: &Path) -> std::io::Result<Self> {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(root)?;
-
-        let path = root.join(format!(
-            "{DIR_PREFIX}{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        builder.recursive(false);
-        builder.create(&path)?;
-        Ok(Self(path))
+        Ok(Self(saved::private_dir(root)?))
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -860,16 +844,11 @@ pub(crate) fn reap_stale_dirs(root: &Path) {
     let me = std::process::id();
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some(rest) = name.strip_prefix(DIR_PREFIX) else {
-            continue;
-        };
-        let Some((pid_str, _)) = rest.split_once('-') else {
-            continue;
-        };
-        let Ok(pid) = pid_str.parse::<u32>() else {
+        let Some(pid) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(saved::bridge_pid)
+        else {
             continue;
         };
         if pid == me || process_alive(pid) {

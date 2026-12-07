@@ -285,6 +285,7 @@ fn a_resumed_conversations_prompts_come_first_filtered_and_are_not_saved_again()
         entries: vec!["older".into(), "fix the build".into()],
         file: Some(files.clone()),
         unsaved: Vec::new(),
+        append_failed: false,
     };
     app.add_systems(
         TuiKeys,
@@ -360,4 +361,105 @@ fn every_prompt_typed_is_kept_and_saved() {
     world.run_system_once(save).ok();
     assert_eq!(world.resource::<PromptHistory>().entries, typed);
     assert_eq!(PromptHistory::load(files).entries, typed);
+}
+
+#[test]
+fn rewriting_history_deduplicates_entries_by_last_occurrence() {
+    let files: Arc<dyn Files> = Arc::new(MemoryStore::default());
+    let mut history = PromptHistory {
+        entries: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
+        file: Some(files.clone()),
+        unsaved: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
+        append_failed: false,
+    };
+    history.rewrite(|prompt| prompt.contains("sk-").then(|| "use ‹SECRET›".to_owned()));
+    assert_eq!(history.entries, ["middle", "use ‹SECRET›"]);
+    assert_eq!(history.unsaved, ["middle", "use ‹SECRET›"]);
+
+    let mut world = World::new();
+    world.insert_resource(history);
+    world.run_system_once(save).ok();
+    let raw = files.read_file(HISTORY_FILE).unwrap_or_default();
+    let raw_text = String::from_utf8_lossy(&raw);
+    let raw_lines: Vec<&str> = raw_text.lines().collect();
+    assert_eq!(raw_lines, ["\"middle\"", "\"use ‹SECRET›\""]);
+    assert_eq!(
+        PromptHistory::load(files).entries,
+        ["middle", "use ‹SECRET›"]
+    );
+}
+
+#[test]
+fn a_failed_save_retains_pending_entries_for_retry() {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FlakyFiles {
+        inner: MemoryStore,
+        fail_append: AtomicBool,
+        append_calls: AtomicUsize,
+    }
+
+    impl Files for FlakyFiles {
+        fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            self.inner.write_file(name, bytes)
+        }
+        fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+            self.append_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_append.load(Ordering::SeqCst) {
+                let _ = self.inner.append_file(name, b"\"keep");
+                return Err(io::Error::other("disk unavailable"));
+            }
+            self.inner.append_file(name, bytes)
+        }
+        fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
+            self.inner.read_file(name)
+        }
+        fn remove_file(&self, name: &str) -> io::Result<()> {
+            self.inner.remove_file(name)
+        }
+        fn files(&self) -> io::Result<Vec<String>> {
+            self.inner.files()
+        }
+    }
+
+    let flaky = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: AtomicBool::new(true),
+        append_calls: AtomicUsize::new(0),
+    });
+    let files: Arc<dyn Files> = flaky.clone();
+    let mut world = World::new();
+    world.insert_resource(PromptHistory {
+        entries: vec!["keep me".into()],
+        file: Some(files.clone()),
+        unsaved: vec!["keep me".into()],
+        append_failed: false,
+    });
+
+    let mut schedule = Schedule::default();
+    schedule.add_systems(save_system());
+
+    for _ in 0..3 {
+        schedule.run(&mut world);
+    }
+    assert_eq!(flaky.append_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        files.read_file(HISTORY_FILE).ok().as_deref(),
+        Some(b"\"keep".as_slice())
+    );
+
+    flaky.fail_append.store(false, Ordering::SeqCst);
+    {
+        let mut history = world.resource_mut::<PromptHistory>();
+        history.newest("second prompt".into());
+        history.unsaved.push("second prompt".into());
+    }
+    schedule.run(&mut world);
+    schedule.run(&mut world);
+    assert_eq!(flaky.append_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        PromptHistory::load(files).entries,
+        ["keep me", "second prompt"]
+    );
 }

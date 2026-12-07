@@ -324,7 +324,10 @@ fn format_status(handle: &BridgeHandle) -> String {
         }
     }
     lines.push(String::new());
-    lines.push("Subcommands: `/bridge status`, `/bridge usage`, `/bridge reset`.".to_owned());
+    lines.push(
+        "Subcommands: `/bridge status`, `/bridge usage`, `/bridge reset`, `/bridge prune`."
+            .to_owned(),
+    );
     lines.join("\n")
 }
 

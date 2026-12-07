@@ -291,3 +291,28 @@ fn a_plugins_binding_and_action_do_built_in_actions() {
     app.update();
     assert_eq!(crate::tests::input(&app).cursor(), 3);
 }
+
+#[test]
+fn an_empty_binding_is_refused_and_does_not_block_real_bindings() {
+    let (mut app, _) = view_app();
+    app.init_resource::<Heard>();
+    let panel = app
+        .world_mut()
+        .spawn(TuiPanel::new(Placement::Top(Constraint::Length(3))))
+        .id();
+    let scope = KeyScope::Panel(panel);
+    assert_eq!(
+        app.add_key_binding(KeyBinding::new([], "empty").in_scope(scope), heard),
+        None
+    );
+    assert!(
+        app.add_key_binding(
+            KeyBinding::new(KeyPress::ctrl('g'), "Go").in_scope(scope),
+            heard
+        )
+        .is_some()
+    );
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(panel);
+    press(&mut app, "ctrl+g");
+    assert_eq!(heard_count(&app), 1);
+}

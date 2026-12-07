@@ -390,9 +390,10 @@ pub(crate) fn release_focus(removed: On<Remove<crate::TuiPanel>>, mut focus: Res
 /// Binds keys on an [`App`].
 pub trait AppKeyBindingsExt {
     /// Spawns `binding` with `on_press`, an observer of the [`KeyPressed`]
-    /// it triggers, and returns its entity, unless another binding
-    /// conflicts with it ([`KeyBinding::conflicts`]): that one stays, with
-    /// a warning, which the terminal view shows as it starts.
+    /// it triggers, and returns its entity, unless its keys are empty or
+    /// another binding conflicts with it ([`KeyBinding::conflicts`]):
+    /// either way it is refused with a warning, which the terminal view
+    /// shows as it starts, and any conflicting binding stays.
     fn add_key_binding<M>(
         &mut self,
         binding: KeyBinding,
@@ -412,10 +413,19 @@ impl AppKeyBindingsExt for App {
     }
 }
 
-/// Spawns `binding`, unless one conflicts with it: that one stays, with a
-/// warning, which the view also shows as it starts ([`tell_refused`]). A
-/// query skips a disabled binding.
+/// Spawns `binding`, unless its keys are empty or one conflicts with it:
+/// that one stays, with a warning, which the view also shows as it starts
+/// ([`tell_refused`]). A query skips a disabled binding.
 fn bind(world: &mut World, binding: KeyBinding) -> Option<EntityWorldMut<'_>> {
+    if binding.keys.presses().is_empty() {
+        let why = format!(
+            "Key binding ({}) is not bound: no keys given.",
+            binding.label
+        );
+        warn!("{why}");
+        world.get_resource_or_init::<RefusedKeys>().0.push(why);
+        return None;
+    }
     let mut bindings = world.query::<&KeyBinding>();
     if let Some(taken) = bindings.iter(world).find(|bound| bound.conflicts(&binding)) {
         let why = format!(
