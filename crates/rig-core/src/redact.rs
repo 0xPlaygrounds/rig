@@ -311,16 +311,27 @@ fn value_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String, keys:
             // A JSON object or array is redacted as the value it reads as,
             // keys and all, and written back: a secret that runs to the end
             // of its string, such as a cut-off private key, then ends with
-            // that string and not with the JSON around it. A JSON scalar,
-            // what does not read as JSON, and JSON that reads as holding no
-            // secret are redacted as text: a key given twice reads as its
-            // last value only, and hides a secret under the first.
+            // that string and not with the JSON around it. If the parsed
+            // value holds no secret (for instance, a duplicate key shadowed
+            // a secret under an earlier entry) but the raw string does, write
+            // back the clean parsed value so the JSON stays valid and the
+            // shadowed secret is dropped; only fall back to raw text if the
+            // re-encoded value would still contain a secret.
             if string.trim_start().starts_with(['{', '['])
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
-                && value_with(&mut inner, replace, true)
             {
-                *string = inner.to_string();
-                return true;
+                if value_with(&mut inner, replace, true) {
+                    *string = inner.to_string();
+                    return true;
+                }
+                if !has_secret(string) {
+                    return false;
+                }
+                let cleaned = inner.to_string();
+                if !has_secret(&cleaned) {
+                    *string = cleaned;
+                    return true;
+                }
             }
             match text_with(string, &mut *replace) {
                 Cow::Owned(redacted) => {

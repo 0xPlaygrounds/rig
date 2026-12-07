@@ -371,13 +371,33 @@ fn json_keeps_embedded_json_whole_around_a_cut_off_private_key_in_a_key() {
 }
 
 /// A key of JSON a string holds that is given twice reads as its last
-/// value only, so a secret under the first is redacted as text.
+/// value only; if an earlier shadowed entry holds a secret (including an
+/// unterminated PEM block), the secret is removed and the JSON stays valid.
 #[test]
 fn json_redacts_a_secret_a_duplicate_key_of_embedded_json_shadows() {
-    let mut value = json!(r#"{"x":"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890","x":"plain"}"#);
-    assert!(json(&mut value));
-    let text = value.as_str().expect("still a string");
-    assert!(!text.contains("sk-proj-"), "{text}");
+    let cases = [
+        (
+            r#"{"x":"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890","x":"plain"}"#,
+            json!({"x": "plain"}),
+        ),
+        (
+            r#"{"x":"-----BEGIN PRIVATE KEY-----","x":"plain"}"#,
+            json!({"x": "plain"}),
+        ),
+        (
+            r#"{"x":"-----BEGIN PRIVATE KEY-----\nMIIEow","x":"plain","n":1}"#,
+            json!({"x": "plain", "n": 1}),
+        ),
+    ];
+    for (raw, expected) in cases {
+        let mut value = json!(raw);
+        assert!(json(&mut value), "{raw}");
+        let text = value.as_str().expect("still a string");
+        assert!(!text.contains("sk-proj-"), "{text}");
+        assert!(!text.contains("BEGIN PRIVATE KEY"), "{text}");
+        let inner: Value = serde_json::from_str(text).expect("still JSON");
+        assert_eq!(inner, expected, "{text}");
+    }
 }
 
 /// A redacted key of JSON a string holds takes a name no other key has, so
