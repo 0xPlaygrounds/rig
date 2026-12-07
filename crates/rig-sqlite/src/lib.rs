@@ -177,6 +177,14 @@ enum SqliteInternalError {
         requested: SqliteDistanceMetric,
         configured: SqliteDistanceMetric,
     },
+    #[error(
+        "SQLite vector table `{table_name}` declares embedding width {configured:?}, but {requested} was requested"
+    )]
+    DimensionMismatch {
+        table_name: String,
+        requested: usize,
+        configured: Option<usize>,
+    },
     #[error("SQLite vector table `{0}` was created but is missing from sqlite_schema")]
     VectorTableMissingSchema(String),
     #[error("SQLite metadata column `{column_name}` has unsupported type `{column_type}`")]
@@ -548,6 +556,16 @@ where
                 },
             ));
         }
+        let configured = sqlite_embedding_width_from_schema(&schema_sql);
+        if configured != Some(ndims) {
+            return Err(VectorStoreError::datastore(
+                SqliteInternalError::DimensionMismatch {
+                    table_name: embeddings_table_name,
+                    requested: ndims,
+                    configured,
+                },
+            ));
+        }
         for column in metadata_columns_for_schema_check {
             if !sqlite_schema_contains_metadata_column(&schema_sql, &column) {
                 return Err(VectorStoreError::datastore(
@@ -894,11 +912,17 @@ enum SqliteDocumentValueMode {
     JsonText,
 }
 
+/// What a document filter key names: a column, or a JSON operator chain.
 #[derive(Debug)]
-struct SqliteQualifiedDocumentKey {
+enum SqliteDocumentKeyKind<'a> {
+    Plain(&'a str),
+    JsonOperator(SqliteDocumentValueMode),
+}
+
+#[derive(Debug)]
+struct SqliteQualifiedDocumentKey<'a> {
     expression: String,
-    value_mode: SqliteDocumentValueMode,
-    plain_column: Option<String>,
+    kind: SqliteDocumentKeyKind<'a>,
 }
 
 impl SqliteSearchFilter {
@@ -1239,32 +1263,15 @@ fn sqlite_displaced_rows(
 }
 
 fn sqlite_is_plain_identifier(key: &str) -> bool {
-    let mut chars = key.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-
-    (first == '_' || first.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    sqlite_leading_identifier_len(key) == Some(key.len())
 }
 
+/// The byte length of the ASCII identifier `key` starts with, if any.
 fn sqlite_leading_identifier_len(key: &str) -> Option<usize> {
-    let mut chars = key.char_indices();
-    let (_, first) = chars.next()?;
-    if !(first == '_' || first.is_ascii_alphabetic()) {
-        return None;
-    }
-
-    let mut end = first.len_utf8();
-    for (index, c) in chars {
-        if c == '_' || c.is_ascii_alphanumeric() {
-            end = index + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    Some(end)
+    let continues = |byte: &u8| *byte == b'_' || byte.is_ascii_alphanumeric();
+    let first = key.bytes().next()?;
+    (first == b'_' || first.is_ascii_alphabetic())
+        .then(|| key.bytes().take_while(continues).count())
 }
 
 fn sqlite_unsupported_filter(reason: impl Into<String>) -> FilterError {
@@ -1380,70 +1387,41 @@ fn sqlite_filter_param(value: serde_json::Value) -> Result<Value, FilterError> {
     }
 }
 
-fn sqlite_qualify_document_key(key: &str) -> Result<SqliteQualifiedDocumentKey, FilterError> {
-    if let Some(key_without_alias) = key.strip_prefix("d.") {
-        if sqlite_is_plain_identifier(key_without_alias) {
-            return Ok(SqliteQualifiedDocumentKey {
-                expression: key.to_string(),
-                value_mode: SqliteDocumentValueMode::Sql,
-                plain_column: Some(key_without_alias.to_string()),
-            });
-        }
-
-        if let Some(value_mode) = sqlite_json_operator_value_mode(key_without_alias) {
-            return Ok(SqliteQualifiedDocumentKey {
-                expression: key.to_string(),
-                value_mode,
-                plain_column: None,
-            });
-        }
-
+fn sqlite_qualify_document_key(key: &str) -> Result<SqliteQualifiedDocumentKey<'_>, FilterError> {
+    let bare = key.strip_prefix("d.").unwrap_or(key);
+    let kind = if sqlite_is_plain_identifier(bare) {
+        SqliteDocumentKeyKind::Plain(bare)
+    } else if let Some(value_mode) = sqlite_json_operator_value_mode(bare) {
+        SqliteDocumentKeyKind::JsonOperator(value_mode)
+    } else {
         return Err(sqlite_unsupported_filter(format!(
             "`{key}` is not a supported SQLite document filter expression"
         )));
-    }
-
-    if sqlite_is_plain_identifier(key) {
-        return Ok(SqliteQualifiedDocumentKey {
-            expression: format!("d.{key}"),
-            value_mode: SqliteDocumentValueMode::Sql,
-            plain_column: Some(key.to_string()),
-        });
-    }
-
-    if let Some(value_mode) = sqlite_json_operator_value_mode(key) {
-        return Ok(SqliteQualifiedDocumentKey {
-            expression: format!("d.{key}"),
-            value_mode,
-            plain_column: None,
-        });
-    }
-
-    Err(sqlite_unsupported_filter(format!(
-        "`{key}` is not a supported SQLite document filter expression"
-    )))
+    };
+    let expression = format!("d.{bare}");
+    Ok(SqliteQualifiedDocumentKey { expression, kind })
 }
 
 fn sqlite_document_filter_param(
-    key: &SqliteQualifiedDocumentKey,
+    key: &SqliteQualifiedDocumentKey<'_>,
     metadata_columns: &[SqliteMetadataColumn],
     value: serde_json::Value,
 ) -> Result<Value, FilterError> {
-    match key.value_mode {
-        SqliteDocumentValueMode::Sql => {
-            if let Some(column_name) = key.plain_column.as_deref()
-                && let Some(metadata_column) = metadata_columns
-                    .iter()
-                    .find(|column| column.name == column_name)
-            {
-                return sqlite_metadata_filter_param(metadata_column, value);
+    match key.kind {
+        SqliteDocumentKeyKind::Plain(name) => {
+            match metadata_columns.iter().find(|column| column.name == name) {
+                Some(column) => sqlite_metadata_filter_param(column, value),
+                None => sqlite_filter_param(value),
             }
-
+        }
+        SqliteDocumentKeyKind::JsonOperator(SqliteDocumentValueMode::Sql) => {
             sqlite_filter_param(value)
         }
-        SqliteDocumentValueMode::JsonText => serde_json::to_string(&value)
-            .map(Value::Text)
-            .map_err(|e| FilterError::Serialization(e.to_string())),
+        SqliteDocumentKeyKind::JsonOperator(SqliteDocumentValueMode::JsonText) => {
+            serde_json::to_string(&value)
+                .map(Value::Text)
+                .map_err(|e| FilterError::Serialization(e.to_string()))
+        }
     }
 }
 
@@ -1475,10 +1453,6 @@ fn sqlite_json_operator_value_mode(expr: &str) -> Option<SqliteDocumentValueMode
 }
 
 fn sqlite_json_operator_operand_len(operand: &str) -> Option<usize> {
-    if operand.is_empty() {
-        return None;
-    }
-
     if let Some(operand) = operand.strip_prefix('\'') {
         let closing_quote = operand.find('\'')?;
         let literal = &operand[..closing_quote];
@@ -1489,24 +1463,11 @@ fn sqlite_json_operator_operand_len(operand: &str) -> Option<usize> {
         return Some(closing_quote + 2);
     }
 
-    let mut chars = operand.char_indices();
-    let mut end = 0;
-    if let Some((_, '-')) = chars.clone().next() {
-        end = 1;
-        chars.next();
-    }
-
-    let mut has_digit = false;
-    for (index, c) in chars {
-        if c.is_ascii_digit() {
-            has_digit = true;
-            end = index + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    has_digit.then_some(end)
+    let sign = usize::from(operand.starts_with('-'));
+    let digits = operand.bytes().skip(sign).take_while(u8::is_ascii_digit);
+    Some(digits.count())
+        .filter(|digits| *digits > 0)
+        .map(|digits| sign + digits)
 }
 
 /// Searchable index pairing a [`SqliteVectorStore`] with the embedding model
@@ -1721,6 +1682,13 @@ fn sqlite_distance_metric_from_schema(schema_sql: &str) -> SqliteDistanceMetric 
     } else {
         SqliteDistanceMetric::L2
     }
+}
+
+/// The width the vec0 table's `embedding float[N]` column was declared with.
+fn sqlite_embedding_width_from_schema(schema_sql: &str) -> Option<usize> {
+    let normalized = sqlite_normalized_schema(schema_sql);
+    let (_, declared) = normalized.split_once("(embeddingfloat[")?;
+    declared.split_once(']')?.0.parse().ok()
 }
 
 fn sqlite_normalized_schema(schema_sql: &str) -> String {

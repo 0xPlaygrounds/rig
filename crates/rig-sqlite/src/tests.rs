@@ -3185,3 +3185,33 @@ async fn live_replacement_follows_the_unique_keys_collation() -> anyhow::Result<
     );
     Ok(())
 }
+
+/// Reopening a table at another embedding width fails at open.
+#[tokio::test]
+async fn reopening_a_table_at_another_width_fails_at_open() -> anyhow::Result<()> {
+    register_sqlite_vec_extension();
+    let conn = Connection::open_in_memory().await?;
+    SqliteVectorStore::<TestDocument>::new(conn.clone(), 3).await?;
+    SqliteVectorStore::<TestDocument>::new(conn.clone(), 3).await?;
+    let Err(error) = SqliteVectorStore::<TestDocument>::new(conn, 4).await else {
+        anyhow::bail!("a width-3 table opened at width 4");
+    };
+    let error = error.to_string();
+    anyhow::ensure!(error.contains("Some(3)") && error.contains('4'), "{error}");
+    Ok(())
+}
+
+/// A key is a column or a JSON operator chain after its optional alias.
+#[test]
+fn document_keys_are_qualified_after_their_optional_alias() -> anyhow::Result<()> {
+    for key in ["tag", "d.tag", "d", "d.m->>'a'", "m->-1->'b c'"] {
+        let bare = key.strip_prefix("d.").unwrap_or(key);
+        let qualified = sqlite_qualify_document_key(key)?;
+        anyhow::ensure!(qualified.expression == format!("d.{bare}"), "{qualified:?}");
+    }
+    let refused = ["d.d.x", "", "d.", "1a", "é", "aé", "m->", "m->-", "m->1x"];
+    for key in refused {
+        anyhow::ensure!(sqlite_qualify_document_key(key).is_err(), "{key}");
+    }
+    Ok(())
+}
