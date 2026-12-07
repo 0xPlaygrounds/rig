@@ -11,7 +11,7 @@ use crate::transcription;
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
 const TRANSCRIPTION_PREAMBLE: &str =
-    "Translate the provided audio exactly. Do not add additional information.";
+    "Transcribe the provided audio exactly. Do not add additional information.";
 
 /// Encode audio as inline base64, followed by the request's prompt, with a
 /// transcription system instruction naming the output language when one is

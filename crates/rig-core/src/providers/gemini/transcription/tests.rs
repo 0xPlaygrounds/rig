@@ -115,3 +115,20 @@ fn transcript_without_response_id_reports_none() {
     let transcript = transcript_of(&reply).expect("a transcript");
     assert_eq!(transcript.response_id, None);
 }
+
+/// The system instruction asks for a transcript. With no language set it
+/// names no target, so it must not ask for a translation.
+#[test]
+fn the_instruction_asks_for_a_transcript_not_a_translation() {
+    let body: Value = serde_json::from_slice(
+        &transcription_body(transcription_request()).expect("the request encodes"),
+    )
+    .expect("the body is JSON");
+    let instruction = body
+        .pointer("/systemInstruction/parts/0/text")
+        .and_then(Value::as_str)
+        .expect("the instruction is text");
+
+    assert!(instruction.starts_with("Transcribe "), "{instruction}");
+    assert!(!instruction.contains("Translate"), "{instruction}");
+}
