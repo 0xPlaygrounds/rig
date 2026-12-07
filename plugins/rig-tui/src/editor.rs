@@ -62,17 +62,19 @@ pub struct Editor {
     text: String,
     /// A byte offset in `text`, on a grapheme boundary.
     cursor: usize,
-    /// The history entry shown, while browsing it: its index, and its
-    /// text, which finds it again when the entries move.
-    browsing: Option<(usize, String)>,
-    /// What was typed before browsing started; empty while not browsing.
-    draft: String,
+    mode: Mode,
     /// The texts for the history, in the order the editor gave them up:
     /// the person's dropped unsent and those sent (`true`).
     kept: Vec<(String, bool)>,
-    /// While it holds a question's answer, which is not a prompt to keep,
-    /// the person's text taken out for it.
-    answering: Option<String>,
+}
+
+/// What the editor is currently holding besides its visible text.
+#[derive(Reflect, Clone, Debug, Default)]
+enum Mode {
+    #[default]
+    Composing,
+    Browsing(usize, String, String),
+    Answering(String),
 }
 
 /// Marks the editor the keys type into while no panel has the
@@ -182,55 +184,57 @@ impl Editor {
     }
 
     /// Gives the input to a question answered in it, with its `initial`
-    /// answer, and returns the person's text taken out: the draft behind a
-    /// prompt of the history shown, else the text. Until
-    /// [`take_answer`](Self::take_answer), nothing it drops is kept.
-    pub(crate) fn answer(&mut self, initial: impl Into<String>) -> String {
-        let draft = match self.recalled() {
-            true => {
-                self.browsing = None;
-                std::mem::take(&mut self.draft)
+    /// answer, stashing the person's text (the draft behind a recalled prompt,
+    /// else the text). Until [`take_answer`](Self::take_answer) or
+    /// [`drop_question`](Self::drop_question), nothing it drops is kept.
+    pub(crate) fn answer(&mut self, initial: impl Into<String>) {
+        let draft = match std::mem::take(&mut self.mode) {
+            Mode::Browsing(_, entry, draft) if entry == self.text => draft,
+            Mode::Answering(draft) => draft,
+            Mode::Browsing(_, _, draft) => {
+                self.keep(draft);
+                self.take()
             }
-            false => self.take(),
+            Mode::Composing => self.take(),
         };
-        self.set(initial);
-        self.answering = Some(draft.clone());
-        draft
+        self.show(newlines(initial.into()));
+        self.mode = Mode::Answering(draft);
     }
 
     /// Whether it holds a question's answer.
     pub(crate) fn answering(&self) -> bool {
-        self.answering.is_some()
+        matches!(self.mode, Mode::Answering(_))
     }
 
-    /// Takes a question's answer out when the question closes, leaving the
-    /// input empty.
+    /// Takes a question's answer out when the question closes and restores
+    /// the person's draft.
     pub(crate) fn take_answer(&mut self) -> String {
-        self.answering = None;
-        self.take()
+        let answer = std::mem::take(&mut self.text);
+        self.cursor = 0;
+        self.drop_question();
+        answer
     }
 
     /// For a question gone without closing: drops its answer and puts back
     /// the person's text taken out for it.
     pub(crate) fn drop_question(&mut self) {
-        let draft = self.answering.take().unwrap_or_default();
-        self.take_answer();
-        self.set(draft);
+        if let Mode::Answering(draft) = std::mem::take(&mut self.mode) {
+            self.show(draft);
+        }
     }
 
     /// Whether a prompt of the history is shown unchanged.
     pub(crate) fn recalled(&self) -> bool {
-        self.browsing
-            .as_ref()
-            .is_some_and(|(_, entry)| *entry == self.text)
+        matches!(&self.mode, Mode::Browsing(_, entry, _) if *entry == self.text)
     }
 
     /// The person's own text: the draft behind a prompt of the history
-    /// shown unchanged, else the text.
+    /// shown unchanged or a question being answered, else the text.
     pub(crate) fn unsent(&self) -> &str {
-        match self.recalled() {
-            true => &self.draft,
-            false => &self.text,
+        match &self.mode {
+            Mode::Browsing(_, entry, draft) if *entry == self.text => draft,
+            Mode::Answering(draft) => draft,
+            Mode::Composing | Mode::Browsing(..) => &self.text,
         }
     }
 
@@ -253,8 +257,9 @@ impl Editor {
     /// Stops browsing the history, keeping the draft there: a prompt of it
     /// shown is the person's own text from now on, as if typed.
     pub(crate) fn stop_browsing(&mut self) {
-        if self.browsing.take().is_some() {
-            let draft = std::mem::take(&mut self.draft);
+        if let Mode::Browsing(_, _, draft) = &mut self.mode {
+            let draft = std::mem::take(draft);
+            self.mode = Mode::Composing;
             self.keep(draft);
         }
     }
@@ -262,7 +267,7 @@ impl Editor {
     /// Keeps `text` for the history as the newest, unless it is blank or an
     /// answer.
     fn keep(&mut self, text: String) {
-        if self.answering.is_none() && !text.trim().is_empty() {
+        if !self.answering() && !text.trim().is_empty() {
             self.kept.push((text, false));
         }
     }
@@ -336,34 +341,27 @@ impl Editor {
 
     /// The start of the word before the cursor.
     fn word_start(&self) -> usize {
-        let before = self.text.get(..self.cursor).unwrap_or_default();
-        let mut start = self.cursor;
-        let mut in_word = false;
-        for (at, grapheme) in before.grapheme_indices(true).rev() {
-            match (word_grapheme(grapheme), in_word) {
-                (true, _) => in_word = true,
-                (false, true) => break,
-                (false, false) => {}
-            }
-            start = at;
-        }
-        start
+        self.text
+            .get(..self.cursor)
+            .unwrap_or("")
+            .grapheme_indices(true)
+            .rev()
+            .skip_while(|(_, g)| !word_grapheme(g))
+            .take_while(|(_, g)| word_grapheme(g))
+            .last()
+            .map_or(0, |(at, _)| at)
     }
 
     /// The end of the word after the cursor.
     fn word_end(&self) -> usize {
-        let after = self.text.get(self.cursor..).unwrap_or_default();
-        let mut end = self.cursor;
-        let mut in_word = false;
-        for (at, grapheme) in after.grapheme_indices(true) {
-            match (word_grapheme(grapheme), in_word) {
-                (true, _) => in_word = true,
-                (false, true) => break,
-                (false, false) => {}
-            }
-            end = self.cursor + at + grapheme.len();
-        }
-        end
+        self.text
+            .get(self.cursor..)
+            .unwrap_or("")
+            .grapheme_indices(true)
+            .skip_while(|(_, g)| !word_grapheme(g))
+            .take_while(|(_, g)| word_grapheme(g))
+            .last()
+            .map_or(self.text.len(), |(at, g)| self.cursor + at + g.len())
     }
 
     /// The start of the word before the cursor.
@@ -490,10 +488,7 @@ impl Editor {
     /// Up, going first to the start of the first line if `to_start`. A
     /// question's answer is not a prompt, so Up stays in it.
     fn up_from(&mut self, history: &[String], to_start: bool) {
-        let history = match self.answering {
-            Some(_) => &[],
-            None => history,
-        };
+        let history = if self.answering() { &[] } else { history };
         let start = self.line_start();
         if self.walking() || (start == 0 && (self.cursor == 0 || !to_start)) {
             self.history_back(history);
@@ -533,38 +528,36 @@ impl Editor {
         if !self.recalled() {
             self.stop_browsing();
         }
-        let index = match &self.browsing {
-            Some(shown) => match place(shown, history) {
+        let (index, draft) = match &self.mode {
+            Mode::Browsing(index, entry, draft) => match place(*index, entry, history) {
                 0 => return,
-                index => index - 1,
+                index => (index - 1, draft.clone()),
             },
-            None if history.is_empty() => return,
-            None => {
-                self.draft = self.text.clone();
-                history.len() - 1
-            }
+            Mode::Answering(_) => return,
+            Mode::Composing if history.is_empty() => return,
+            Mode::Composing => (history.len() - 1, self.text.clone()),
         };
-        self.browse(history, index);
+        self.browse(history, index, draft);
     }
 
     fn history_forward(&mut self, history: &[String]) {
-        let Some(shown) = &self.browsing else {
+        let Mode::Browsing(index, entry, draft) = &mut self.mode else {
             return;
         };
-        let index = place(shown, history) + 1;
-        if index < history.len() {
-            self.browse(history, index);
+        let next = place(*index, entry, history) + 1;
+        let draft = std::mem::take(draft);
+        if next < history.len() {
+            self.browse(history, next, draft);
         } else {
-            self.browsing = None;
-            let draft = std::mem::take(&mut self.draft);
+            self.mode = Mode::Composing;
             self.show(draft);
         }
     }
 
     /// Shows the history entry at `index`.
-    fn browse(&mut self, history: &[String], index: usize) {
+    fn browse(&mut self, history: &[String], index: usize, draft: String) {
         let text = history.get(index).cloned().unwrap_or_default();
-        self.browsing = Some((index, text.clone()));
+        self.mode = Mode::Browsing(index, text.clone(), draft);
         self.show(text);
     }
 
@@ -662,11 +655,11 @@ fn word_grapheme(grapheme: &str) -> bool {
         .is_some_and(|first| first.is_alphanumeric() || first == '_')
 }
 
-/// Where the history entry `shown` is now: at its index while it is still
-/// there, else where its text moved, else past the newest.
-fn place((index, text): &(usize, String), history: &[String]) -> usize {
-    if history.get(*index) == Some(text) {
-        return *index;
+/// Where the history entry `(index, text)` is now: at its index while it is
+/// still there, else where its text moved, else past the newest.
+fn place(index: usize, text: &str, history: &[String]) -> usize {
+    if history.get(index).map(String::as_str) == Some(text) {
+        return index;
     }
     history
         .iter()
@@ -682,7 +675,7 @@ fn place((index, text): &(usize, String), history: &[String]) -> usize {
 /// the keys do with [`KeyHints`] on, or while it shows a prompt of the
 /// history, that Down goes back; it places the caret, unless a picker or a panel
 /// without an editor has the keys. An editor with a [`StatusLine`] draws
-/// it in its bottom row while nothing is typed.
+/// it in its bottom row.
 pub(crate) fn draw_editors(
     mut editors: Query<(
         Entity,
@@ -723,8 +716,12 @@ pub(crate) fn draw_editors(
                 None => &[],
             };
             let keyed = !elsewhere && state.picking().is_none();
-            if editor.recalled() && answering.is_none() && keyed {
-                keys = match editor.draft.trim().is_empty() {
+            if let Mode::Browsing(_, entry, draft) = &editor.mode
+                && *entry == editor.text
+                && answering.is_none()
+                && keyed
+            {
+                keys = match draft.trim().is_empty() {
                     true => &[("An earlier prompt", 1), ("Down back to an empty input", 2)],
                     false => &[("An earlier prompt", 1), ("Down back to your draft", 2)],
                 };

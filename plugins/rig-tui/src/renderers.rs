@@ -778,14 +778,8 @@ impl RenderBatch {
         &'a mut self,
         name: &'a str,
     ) -> impl Iterator<Item = (&'a ToolRender, &'a mut RenderOutput)> {
-        self.requests
-            .values_mut()
-            .filter_map(move |r| match &r.input {
-                RenderInput::Tool(v) if v.call.function.name.as_str() == name => {
-                    Some((v, &mut r.output))
-                }
-                _ => None,
-            })
+        self.calls_mut()
+            .filter(move |(call, _)| call.name() == name)
     }
     /// All tool calls, for decorations applying to every tool.
     pub fn calls_mut(&mut self) -> impl Iterator<Item = (&ToolRender, &mut RenderOutput)> {
@@ -853,9 +847,9 @@ pub(crate) struct Renderers {
     pub(crate) batch: RefCell<RenderBatch>,
     pub(crate) pass: Pass,
     /// The messages to lay out again in [`Pass::Finish`].
-    pub(crate) messages: RefCell<HashSet<usize>>,
+    pub(crate) messages: HashSet<usize>,
     /// Outputs of items outside any message, kept between frames.
-    pub(crate) cached: RefCell<HashMap<RenderKey, RenderRequest>>,
+    pub(crate) cached: HashMap<RenderKey, RenderRequest>,
     /// Where each request of this batch was made.
     made: RefCell<HashMap<RenderKey, Place>>,
     place: Cell<Place>,
@@ -903,7 +897,7 @@ impl Renderers {
         };
         Self {
             batch: RefCell::new(batch),
-            cached: RefCell::new(cached),
+            cached,
             ..Default::default()
         }
     }
@@ -925,9 +919,9 @@ impl Renderers {
     /// layout must run again; otherwise the collected layout stands.
     pub(crate) fn run(&mut self, world: &mut World) -> bool {
         let made = self.made.get_mut();
-        let (cached, messages) = (self.cached.get_mut(), self.messages.get_mut());
-        cached.retain(|key, _| matches!(made.get(key), Some(Place::Outside(_))));
-        messages.clear();
+        self.cached
+            .retain(|key, _| matches!(made.get(key), Some(Place::Outside(_))));
+        self.messages.clear();
         self.pass = Pass::Finish;
         let batch = std::mem::take(self.batch.get_mut());
         if batch.requests.is_empty() {
@@ -946,17 +940,16 @@ impl Renderers {
             world.insert_resource(previous);
         }
         let made = self.made.get_mut();
-        let (cached, messages) = (self.cached.get_mut(), self.messages.get_mut());
         let mut changed = false;
         for (key, request) in &batch.requests {
             let place = made.get(key).copied().unwrap_or_default();
             if matches!(place, Place::Outside(_)) {
-                cached.insert(key.clone(), request.clone());
+                self.cached.insert(key.clone(), request.clone());
             }
             if defaults.get(key) != Some(&request.output) {
                 changed = true;
                 if let Place::Message { index, .. } = place {
-                    messages.insert(index);
+                    self.messages.insert(index);
                 }
             }
         }
@@ -979,7 +972,6 @@ impl Renderers {
                 if matches!(place, Place::Outside(_))
                     && let Some(previous) = self
                         .cached
-                        .borrow()
                         .get(&key)
                         .filter(|previous| previous.input == input)
                 {
@@ -998,8 +990,7 @@ impl Renderers {
             Pass::Finish => {
                 let drawn = {
                     let batch = self.batch.borrow();
-                    let cached = self.cached.borrow();
-                    let request = batch.requests.get(&key).or_else(|| cached.get(&key));
+                    let request = batch.requests.get(&key).or_else(|| self.cached.get(&key));
                     request.map(|request| request.output.drawn())
                 };
                 drawn.unwrap_or_else(|| (input().default_lines(), Vec::new()))

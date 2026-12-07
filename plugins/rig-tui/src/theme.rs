@@ -27,48 +27,11 @@ use ratatui::widgets::{Block, Padding};
 const DARK: Rgb = (0x1c, 0x1c, 0x1c);
 const LIGHT: Rgb = (0xfa, 0xfa, 0xfa);
 
-/// The colors each band leans to, and how far.
-const ADDED: (Rgb, f32) = ((0x3f, 0xb9, 0x50), 0.16);
-const ADDED_WORD: (Rgb, f32) = ((0x3f, 0xb9, 0x50), 0.38);
-const REMOVED: (Rgb, f32) = ((0xf8, 0x51, 0x49), 0.16);
-const REMOVED_WORD: (Rgb, f32) = ((0xf8, 0x51, 0x49), 0.38);
-const SELECTED: (Rgb, f32) = ((0xd2, 0x99, 0x22), 0.30);
-const CALL_RUNNING: (Rgb, f32) = ((0xd2, 0x99, 0x22), 0.14);
-const CALL_DONE: (Rgb, f32) = ((0x3f, 0xb9, 0x50), 0.10);
-const CALL_FAILED: (Rgb, f32) = ((0xf8, 0x51, 0x49), 0.24);
-const NOTE: (Rgb, f32) = ((0x58, 0xa6, 0xff), 0.16);
-const IMPORTANT: (Rgb, f32) = ((0xa3, 0x71, 0xf7), 0.18);
-/// How far the user's and the tool band lean from the background to the
-/// foreground: gray, the user's the lighter.
-const USER: f32 = 0.12;
-const TOOL: f32 = 0.06;
-/// How far a panel's, the input's and a box over the screen's surface lean
-/// the same way: a panel just off the background, the input a step above
-/// what the user sent, a box above everything else.
-const PANEL: f32 = 0.04;
-const INPUT: f32 = 0.17;
-const RAISED: f32 = 0.21;
-/// How far a call not yet running leans to the foreground: a step above
-/// the tool band its output is on.
-const CALL_WAITING: f32 = 0.10;
-/// How far code leans to the foreground: just off the background.
-const CODE: f32 = 0.08;
-
-/// The bands of a terminal without 24-bit color, of its 256: on a dark
-/// background and on a light one. A tint mixed as above would fall on
-/// the same few grays.
-const DARK_256: Theme = indexed(
-    DARK,
-    [
-        238, 236, 22, 28, 52, 88, 58, 235, 240, 237, 94, 23, 89, 239, 234, 17, 53,
-    ],
-);
-const LIGHT_256: Theme = indexed(
-    LIGHT,
-    [
-        252, 254, 194, 157, 224, 217, 230, 255, 248, 251, 223, 193, 218, 250, 253, 189, 225,
-    ],
-);
+#[derive(Clone, Copy)]
+enum Tint {
+    Gray(f32),
+    Hue(Rgb, f32),
+}
 
 type Rgb = (u8, u8, u8);
 
@@ -137,34 +100,44 @@ impl Theme {
     /// 24-bit color or the nearest of 256.
     pub fn on(background: Rgb, truecolor: bool) -> Self {
         let dark = lightness(background) < 0.5;
-        if !truecolor {
-            return if dark { DARK_256 } else { LIGHT_256 };
-        }
         let contrast = if dark { (0xff, 0xff, 0xff) } else { (0, 0, 0) };
-        let lean = |(to, by): (Rgb, f32)| {
+        let role = |tint: Tint, dark_256: u8, light_256: u8| {
+            if !truecolor {
+                return Color::Indexed(if dark { dark_256 } else { light_256 });
+            }
+            let (to, by) = match tint {
+                Tint::Gray(by) => (contrast, by),
+                Tint::Hue(rgb, by) => (rgb, by),
+            };
             let (r, g, b) = mix(background, to, by);
             Color::Rgb(r, g, b)
         };
         Self {
-            user: lean((contrast, USER)),
-            tool: lean((contrast, TOOL)),
-            added: lean(ADDED),
-            added_word: lean(ADDED_WORD),
-            removed: lean(REMOVED),
-            removed_word: lean(REMOVED_WORD),
-            selected: lean(SELECTED),
-            panel_surface: lean((contrast, PANEL)),
-            raised_surface: lean((contrast, RAISED)),
-            input: lean((contrast, INPUT)),
-            call_waiting: lean((contrast, CALL_WAITING)),
-            call_running: lean(CALL_RUNNING),
-            call_done: lean(CALL_DONE),
-            call_failed: lean(CALL_FAILED),
-            code: lean((contrast, CODE)),
-            note: lean(NOTE),
-            important: lean(IMPORTANT),
+            user: role(Tint::Gray(0.12), 238, 252),
+            tool: role(Tint::Gray(0.06), 236, 254),
+            added: role(Tint::Hue((0x3f, 0xb9, 0x50), 0.16), 22, 194),
+            added_word: role(Tint::Hue((0x3f, 0xb9, 0x50), 0.38), 28, 157),
+            removed: role(Tint::Hue((0xf8, 0x51, 0x49), 0.16), 52, 224),
+            removed_word: role(Tint::Hue((0xf8, 0x51, 0x49), 0.38), 88, 217),
+            selected: role(Tint::Hue((0xd2, 0x99, 0x22), 0.30), 58, 230),
+            panel_surface: role(Tint::Gray(0.04), 235, 255),
+            raised_surface: role(Tint::Gray(0.21), 240, 248),
+            input: role(Tint::Gray(0.17), 239, 250),
+            call_waiting: role(Tint::Gray(0.10), 237, 251),
+            call_running: role(Tint::Hue((0xd2, 0x99, 0x22), 0.14), 94, 223),
+            call_done: role(Tint::Hue((0x3f, 0xb9, 0x50), 0.10), 23, 193),
+            call_failed: role(Tint::Hue((0xf8, 0x51, 0x49), 0.24), 89, 218),
+            code: role(Tint::Gray(0.08), 234, 253),
+            note: role(Tint::Hue((0x58, 0xa6, 0xff), 0.16), 17, 189),
+            important: role(Tint::Hue((0xa3, 0x71, 0xf7), 0.18), 53, 225),
             plain: false,
-            background,
+            background: if truecolor {
+                background
+            } else if dark {
+                DARK
+            } else {
+                LIGHT
+            },
             truecolor,
         }
     }
@@ -284,53 +257,6 @@ fn mix(from: Rgb, to: Rgb, by: f32) -> Rgb {
 /// How light `rgb` looks, from 0 to 1.
 fn lightness((r, g, b): Rgb) -> f32 {
     (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)) / 255.0
-}
-
-/// The bands of 256-color indices, in the order of [`Theme`]'s fields.
-const fn indexed(
-    background: Rgb,
-    [
-        user,
-        tool,
-        added,
-        added_word,
-        removed,
-        removed_word,
-        selected,
-        panel_surface,
-        raised_surface,
-        call_waiting,
-        call_running,
-        call_done,
-        call_failed,
-        input,
-        code,
-        note,
-        important,
-    ]: [u8; 17],
-) -> Theme {
-    Theme {
-        user: Color::Indexed(user),
-        tool: Color::Indexed(tool),
-        added: Color::Indexed(added),
-        added_word: Color::Indexed(added_word),
-        removed: Color::Indexed(removed),
-        removed_word: Color::Indexed(removed_word),
-        selected: Color::Indexed(selected),
-        panel_surface: Color::Indexed(panel_surface),
-        raised_surface: Color::Indexed(raised_surface),
-        call_waiting: Color::Indexed(call_waiting),
-        call_running: Color::Indexed(call_running),
-        call_done: Color::Indexed(call_done),
-        call_failed: Color::Indexed(call_failed),
-        input: Color::Indexed(input),
-        code: Color::Indexed(code),
-        note: Color::Indexed(note),
-        important: Color::Indexed(important),
-        plain: false,
-        background,
-        truecolor: false,
-    }
 }
 
 #[cfg(test)]

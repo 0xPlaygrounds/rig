@@ -266,9 +266,7 @@ fn a_plugins_binding_and_action_do_built_in_actions() {
     app.world_mut().spawn(models.candidate("a/two", ""));
     let selected = |app: &App| {
         let view = app.world().resource::<TuiView>();
-        view.completion
-            .as_ref()
-            .map(|completion| completion.selected)
+        view.completion.open().map(|completion| completion.selected)
     };
     // With a completion open, Down selects its next item.
     type_text(&mut app, "/model a/");

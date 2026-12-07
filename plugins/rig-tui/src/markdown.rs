@@ -37,8 +37,6 @@ pub fn render(text: &str, theme: &Theme, width: Option<usize>) -> Vec<LookLine> 
         .collect()
 }
 
-pub(crate) use rig_markdown::markdown::has_table;
-
 /// Fenced code in the colors of its language's grammar.
 struct Grammars;
 

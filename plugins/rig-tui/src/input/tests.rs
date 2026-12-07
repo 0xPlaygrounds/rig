@@ -68,7 +68,7 @@ fn the_wheel_scrolls_the_transcript_or_moves_a_lists_choice() {
     type_text(&mut app, "/");
     mouse(&mut app, MouseEventKind::ScrollDown, 10, 5);
     app.update();
-    let completion = app.world().resource::<TuiView>().completion.as_ref();
+    let completion = app.world().resource::<TuiView>().completion.open();
     assert_eq!(completion.map(|completion| completion.selected), Some(1));
 
     let picker = Picker::new("Size").item("small", "").item("large", "");
@@ -78,6 +78,36 @@ fn the_wheel_scrolls_the_transcript_or_moves_a_lists_choice() {
     app.update();
     let chosen = app.world().get::<PickerInput>(picker);
     assert_eq!(chosen.map(|choosing| choosing.selected), Some(1));
+}
+
+#[test]
+fn wheel_does_not_hit_hidden_completion_when_a_panel_is_focused() {
+    use crate::{KeyFocus, Placement, TranscriptPane, TranscriptSource, TuiPanel};
+    use ratatui::layout::Constraint;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(TuiTestScreen::new(60, 20))
+        .add_command("model", "Choose the model", |_: In<CommandArgs>| {})
+        .add_command("pair", "Two arguments", |_: In<CommandArgs>| {});
+    let mut conv = rig_core::conversation::Conversation::default();
+    (0..30).for_each(|i| {
+        conv.push(Message::user(format!("side {i}")));
+    });
+    let panel = TuiPanel::new(Placement::Right(Constraint::Length(25)));
+    let side = app
+        .world_mut()
+        .spawn((TranscriptPane::new(TranscriptSource::Value(conv)), panel))
+        .id();
+    app.update();
+    type_text(&mut app, "/");
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(side);
+    app.update();
+    mouse(&mut app, MouseEventKind::ScrollUp, 40, 5);
+    app.update();
+    let open = app.world().resource::<TuiView>().completion.open();
+    assert_eq!(open.map(|c| c.selected), Some(0));
+    let view = app.world().get::<crate::TranscriptView>(side);
+    assert!(view.is_some_and(|v| v.top().is_some()));
 }
 
 /// A drag copies the text it showed when the button came up, once, also
@@ -549,6 +579,15 @@ fn ctrl_d_on_an_empty_input_quits_and_on_a_draft_does_nothing() {
     assert_eq!(quits(&app), 1);
 }
 
+/// Whether a completion list is open.
+fn completing(app: &App) -> bool {
+    app.world()
+        .resource::<TuiView>()
+        .completion
+        .open()
+        .is_some()
+}
+
 /// Pastes `text` into the input and runs a frame.
 fn paste(app: &mut App, text: &str) {
     push(app, KeyInput::Event(Event::Paste(text.to_owned())));
@@ -576,17 +615,15 @@ fn enter_after_a_paste_ending_in_a_path_word_sends_it() {
     // Typed, `@l` lists the project's paths once they are walked.
     type_text(&mut app, "@l");
     let started = Instant::now();
-    while app.world().resource::<TuiView>().completion.is_none()
-        && started.elapsed() < Duration::from_secs(10)
-    {
+    while !completing(&app) && started.elapsed() < Duration::from_secs(10) {
         run_for(&mut app, Duration::from_millis(5));
     }
-    let listed = app.world().resource::<TuiView>().completion.is_some();
+    let listed = completing(&app);
     press(&mut app, "ctrl+c");
     for pasted in ["ping @lib", "look at @"] {
         paste(&mut app, pasted);
         run_for(&mut app, Duration::from_millis(200));
-        assert!(app.world().resource::<TuiView>().completion.is_none());
+        assert!(!completing(&app));
         press(&mut app, "enter");
         assert_eq!(
             app.world()
@@ -609,14 +646,14 @@ fn enter_after_a_pasted_partial_command_does_not_complete_it() {
     let (mut app, _) = view_app();
     app.add_command("compact", "Compacts", |_: In<CommandArgs>| {});
     paste(&mut app, "/comp");
-    assert!(app.world().resource::<TuiView>().completion.is_none());
+    assert!(!completing(&app));
     press(&mut app, "enter");
     assert_eq!(typed(&app), "/comp");
     // Typed by hand, the same word still opens the list, and so does a key
     // typed into a pasted one.
     press(&mut app, "ctrl+c");
     type_text(&mut app, "/comp");
-    assert!(app.world().resource::<TuiView>().completion.is_some());
+    assert!(completing(&app));
     press(&mut app, "ctrl+c");
     paste(&mut app, "/com");
     type_text(&mut app, "p");
@@ -630,7 +667,7 @@ fn enter_after_a_pasted_partial_command_does_not_complete_it() {
     press(&mut app, "down");
     press(&mut app, "ctrl+a");
     press(&mut app, "ctrl+e");
-    assert!(app.world().resource::<TuiView>().completion.is_none());
+    assert!(!completing(&app));
     press(&mut app, "enter");
     assert_eq!(typed(&app), "/comp");
     // A list typed open after a paste and closed with Esc stays closed as
@@ -640,10 +677,10 @@ fn enter_after_a_pasted_partial_command_does_not_complete_it() {
     press(&mut app, "ctrl+a");
     press(&mut app, "ctrl+e");
     type_text(&mut app, "m");
-    assert!(app.world().resource::<TuiView>().completion.is_some());
+    assert!(completing(&app));
     press(&mut app, "esc");
     type_text(&mut app, "p");
-    assert!(app.world().resource::<TuiView>().completion.is_none());
+    assert!(!completing(&app));
 }
 
 /// Waiting inbox messages for `agent` (accepted and not yet answered), in

@@ -47,7 +47,12 @@ pub(crate) fn paste(
     (editor, wake): (Entity, &Wake),
     commands: &mut Commands,
 ) {
-    let read = blocking(move || Ok(read(&launcher, &directory)));
+    let read = blocking(move || {
+        Ok(read_either(
+            || clipboard::read_image(&launcher, &directory),
+            || clipboard::read_text(&launcher),
+        ))
+    });
     let read = async move {
         let failed = |failure| Err(format!("Could not read the clipboard: {failure}."));
         read.await.unwrap_or_else(failed)
@@ -55,15 +60,6 @@ pub(crate) fn paste(
     let pool = IoTaskPool::get_or_init(TaskPool::default);
     let running = Running::spawn_into::<Pasted, _>(pool, wake, read);
     commands.spawn((Name::new("rig-tui: paste"), RequestOf(editor), running));
-}
-
-/// The clipboard's image saved in `directory`, else its text, or why there
-/// is neither.
-fn read(launcher: &Launcher, directory: &Path) -> Result<Paste, String> {
-    read_either(
-        || clipboard::read_image(launcher, directory),
-        || clipboard::read_text(launcher),
-    )
 }
 
 /// What `image` found, else what `text` found, or why neither found any.

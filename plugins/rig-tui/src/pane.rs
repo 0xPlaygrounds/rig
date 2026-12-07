@@ -134,10 +134,8 @@ pub(crate) struct DrawPanes;
 pub(crate) struct PaneState {
     /// Its messages' rows, kept between frames.
     pub(crate) transcript: Transcript,
-    pub(crate) revision: u64,
-    pub(crate) width: u16,
-    pub(crate) theme: Option<Theme>,
-    pub(crate) source: Option<Entity>,
+    /// Layout invalidation key: `(revision, width, theme, source)`.
+    pub(crate) key: (u64, u16, Option<Theme>, Option<Entity>),
     /// The outputs of its items outside any message.
     pub(crate) rendered: std::collections::HashMap<RenderKey, RenderRequest>,
     /// Where it is scrolled.
@@ -261,17 +259,10 @@ pub(crate) fn lay_out_panes(
             TranscriptSource::Agent(agent) => Some(*agent),
             TranscriptSource::Value(_) => None,
         };
-        if state.revision != revision
-            || state.width != area.width
-            || state.theme != Some(theme)
-            || state.source != agent
-            || changed_panes.contains(&entity)
-        {
+        let key = (revision, area.width, Some(theme), agent);
+        if state.key != key || changed_panes.contains(&entity) {
             state.transcript.clear();
-            state.revision = revision;
-            state.width = area.width;
-            state.theme = Some(theme);
-            state.source = agent;
+            state.key = key;
             state.rendered.clear();
         }
         let showing = match (&pane.source, agent) {
@@ -289,7 +280,7 @@ pub(crate) fn lay_out_panes(
             (&view, &showing, area.width),
         )
         .unwrap_or_default();
-        state.rendered = renderers.cached.into_inner();
+        state.rendered = renderers.cached;
         let visible = state.transcript.visible(
             &parts,
             (area.width, usize::from(area.height)),
@@ -370,29 +361,27 @@ pub(crate) fn draw_panes(
             buffer.set_style(area, row.style);
             row.render(area, buffer);
         }
-        draw_below(buffer, state.below, state.area, &theme);
+        let text = match state.below {
+            Below::Nothing => continue,
+            Below::More => " ↓ more below (PgDn) ",
+            Below::New => " ↓ new output (PgDn) ",
+        };
+        let width = u16::try_from(Span::from(text).width()).unwrap_or(u16::MAX);
+        // A pane of one row keeps it for text.
+        if state.area.height >= 2 && state.area.width >= width {
+            let marker = Rect::new(
+                state.area.right() - width,
+                state.area.bottom() - 1,
+                width,
+                1,
+            );
+            Clear.render(marker, buffer);
+            Line::from(text)
+                .bold()
+                .style(theme.selection())
+                .render(marker, buffer);
+        }
     }
-}
-
-/// A marker at the bottom right of a pane scrolled up: what is below and
-/// how to get there.
-fn draw_below(buffer: &mut ratatui::buffer::Buffer, below: Below, area: Rect, theme: &Theme) {
-    let text = match below {
-        Below::Nothing => return,
-        Below::More => " ↓ more below (PgDn) ",
-        Below::New => " ↓ new output (PgDn) ",
-    };
-    let width = u16::try_from(Span::from(text).width()).unwrap_or(u16::MAX);
-    // A pane of one row keeps it for text.
-    if area.height < 2 || area.width < width {
-        return;
-    }
-    let marker = Rect::new(area.right() - width, area.bottom() - 1, width, 1);
-    Clear.render(marker, buffer);
-    Line::from(text)
-        .bold()
-        .style(theme.selection())
-        .render(marker, buffer);
 }
 
 #[cfg(test)]

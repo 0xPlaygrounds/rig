@@ -44,21 +44,25 @@ use crate::{RenderBatch, RenderSystems, TranscriptRender};
 
 const WIDTH: u16 = 80;
 
+fn place(scroll: &mut Scroll, counts: &[usize]) -> (usize, Below) {
+    scroll.place(counts, 10, WIDTH, None)
+}
+
 #[test]
 fn a_new_view_follows_the_bottom() {
     let mut scroll = Scroll::default();
-    assert_eq!(scroll.place(&[30, 20], 10, WIDTH), (40, Below::Nothing));
-    assert_eq!(scroll.place(&[30, 25], 10, WIDTH), (45, Below::Nothing));
+    assert_eq!(place(&mut scroll, &[30, 20]), (40, Below::Nothing));
+    assert_eq!(place(&mut scroll, &[30, 25]), (45, Below::Nothing));
 }
 
 #[test]
 fn a_view_scrolled_up_stays_put_while_rows_arrive() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[30, 20], 10, WIDTH), (30, Below::More));
+    assert_eq!(place(&mut scroll, &[30, 20]), (30, Below::More));
     // The streaming reply grows, and becomes a message of its own.
-    assert_eq!(scroll.place(&[30, 28], 10, WIDTH), (30, Below::New));
-    assert_eq!(scroll.place(&[30, 28, 5], 10, WIDTH), (30, Below::New));
+    assert_eq!(place(&mut scroll, &[30, 28]), (30, Below::New));
+    assert_eq!(place(&mut scroll, &[30, 28, 5]), (30, Below::New));
 }
 
 #[test]
@@ -90,19 +94,19 @@ fn a_view_scrolled_up_leaves_its_last_row_to_the_marker() {
 fn scrolling_back_to_the_bottom_follows_again() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[50], 10, WIDTH), (30, Below::More));
+    assert_eq!(scroll.place(&[50], 10, WIDTH, None), (30, Below::More));
     scroll.down(4);
-    assert_eq!(scroll.place(&[60], 10, WIDTH), (34, Below::New));
+    assert_eq!(scroll.place(&[60], 10, WIDTH, None), (34, Below::New));
     scroll.down(100);
-    assert_eq!(scroll.place(&[60], 10, WIDTH), (50, Below::Nothing));
-    assert_eq!(scroll.place(&[70], 10, WIDTH), (60, Below::Nothing));
+    assert_eq!(scroll.place(&[60], 10, WIDTH, None), (50, Below::Nothing));
+    assert_eq!(scroll.place(&[70], 10, WIDTH, None), (60, Below::Nothing));
 }
 
 #[test]
 fn scrolling_up_stops_at_the_top() {
     let mut scroll = Scroll::default();
     scroll.up(100);
-    assert_eq!(scroll.place(&[50], 10, WIDTH), (0, Below::More));
+    assert_eq!(scroll.place(&[50], 10, WIDTH, None), (0, Below::More));
 }
 
 #[test]
@@ -110,10 +114,10 @@ fn a_resize_keeps_the_same_part_on_top() {
     let mut scroll = Scroll::default();
     scroll.up(25);
     // Row 5 of the second part.
-    assert_eq!(scroll.place(&[20, 10, 30], 10, WIDTH), (25, Below::More));
+    assert_eq!(place(&mut scroll, &[20, 10, 30]), (25, Below::More));
     // At half the width every part takes twice the rows.
     assert_eq!(
-        scroll.place(&[40, 20, 60], 10, WIDTH / 2),
+        scroll.place(&[40, 20, 60], 10, WIDTH / 2, None),
         (50, Below::More)
     );
 }
@@ -122,9 +126,9 @@ fn a_resize_keeps_the_same_part_on_top() {
 fn following_again_drops_the_held_row() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[50], 10, WIDTH), (30, Below::More));
+    assert_eq!(scroll.place(&[50], 10, WIDTH, None), (30, Below::More));
     scroll.follow();
-    assert_eq!(scroll.place(&[55], 10, WIDTH), (45, Below::Nothing));
+    assert_eq!(scroll.place(&[55], 10, WIDTH, None), (45, Below::Nothing));
 }
 
 /// The rows `transcript` draws of `conversation`'s first message with the

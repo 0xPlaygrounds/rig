@@ -43,7 +43,8 @@ fn entries(app: &App) -> Vec<String> {
 
 /// Whether a completion list is open.
 fn listing(app: &App) -> bool {
-    app.world().resource::<TuiView>().completion.is_some()
+    let view = app.world().resource::<TuiView>();
+    view.completion.open().is_some()
 }
 
 /// A first Up on typed text goes to its start, and only the next leaves it

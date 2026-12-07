@@ -61,7 +61,7 @@ fn draw(lines: &[(Kind, String)], path: Option<&str>, theme: &Theme) -> Vec<Look
         .map(|(kind, _)| match kind {
             Kind::Same(old, new) => (*old).max(*new),
             Kind::Removed(at) | Kind::Added(at) => *at,
-            _ => 0,
+            Kind::Other | Kind::File | Kind::Hunk => 0,
         })
         .max()
         .unwrap_or_default()
@@ -76,10 +76,14 @@ fn draw(lines: &[(Kind, String)], path: Option<&str>, theme: &Theme) -> Vec<Look
         let gutter =
             |old, new, sign| Span::from(format!("    {} {} {sign} ", number(old), number(new)));
         let mut marked = |shade| overlay(text, &words.remove(&at).unwrap_or_default(), shade);
+        let mut changed = |gutter: Span<'static>, word, bg| {
+            let line =
+                Line::from([vec![gutter.clone()], marked(theme.changed_word(word))].concat());
+            (line.bg(bg), Some(gutter))
+        };
         let (line, gutter) = match *kind {
-            Kind::Other => (Line::from(format!("    {text}")).dim(), None),
+            Kind::Other | Kind::Hunk => (Line::from(format!("    {text}")).dim(), None),
             Kind::File => (Line::from(format!("    {text}")).bold(), None),
-            Kind::Hunk => (Line::from(format!("    {text}")).dim(), None),
             Kind::Same(old, new) => {
                 let gutter = gutter(Some(old), Some(new), ' ').dim();
                 (
@@ -87,18 +91,16 @@ fn draw(lines: &[(Kind, String)], path: Option<&str>, theme: &Theme) -> Vec<Look
                     Some(gutter),
                 )
             }
-            Kind::Removed(old) => {
-                let shade = theme.changed_word(theme.removed_word);
-                let gutter = gutter(Some(old), None, '-').red();
-                let line = Line::from([vec![gutter.clone()], marked(shade)].concat());
-                (line.bg(theme.removed), Some(gutter))
-            }
-            Kind::Added(new) => {
-                let shade = theme.changed_word(theme.added_word);
-                let gutter = gutter(None, Some(new), '+').green();
-                let line = Line::from([vec![gutter.clone()], marked(shade)].concat());
-                (line.bg(theme.added), Some(gutter))
-            }
+            Kind::Removed(n) => changed(
+                gutter(Some(n), None, '-').red(),
+                theme.removed_word,
+                theme.removed,
+            ),
+            Kind::Added(n) => changed(
+                gutter(None, Some(n), '+').green(),
+                theme.added_word,
+                theme.added,
+            ),
         };
         let code = gutter
             .zip(code.remove(&at))
@@ -211,24 +213,24 @@ fn header(line: &str) -> Option<((usize, usize), (usize, usize))> {
 /// no grammar.
 fn highlighted(lines: &[(Kind, String)], path: &str) -> HashMap<usize, (Code, usize)> {
     let mut spans = HashMap::new();
-    let hunks = lines
-        .iter()
-        .enumerate()
-        .collect::<Vec<_>>()
-        .chunk_by(|_, (_, (kind, _))| *kind != Kind::Hunk)
-        .map(<[_]>::to_vec)
-        .collect::<Vec<_>>();
-    let old = |kind: &Kind| matches!(kind, Kind::Same(..) | Kind::Removed(_));
-    let new = |kind: &Kind| matches!(kind, Kind::Same(..) | Kind::Added(_));
-    for hunk in &hunks {
-        for side in [&old as &dyn Fn(&Kind) -> bool, &new] {
-            let side: Vec<(usize, &String)> = hunk
+    let mut offset = 0;
+    for hunk in lines.chunk_by(|_, (kind, _)| *kind != Kind::Hunk) {
+        for old_side in [true, false] {
+            let side: Vec<(usize, &str)> = hunk
                 .iter()
-                .filter(|(_, (kind, _))| side(kind))
-                .map(|(at, (_, text))| (*at, text))
+                .enumerate()
+                .filter(|(_, (k, _))| {
+                    matches!(k, Kind::Same(..))
+                        || matches!(k, Kind::Removed(_)) && old_side
+                        || matches!(k, Kind::Added(_)) && !old_side
+                })
+                .map(|(i, (_, text))| (offset + i, text.as_str()))
                 .collect();
-            let code: Vec<&str> = side.iter().map(|(_, text)| text.as_str()).collect();
-            let code = Code::new(&code.join("\n"), Language::File(path));
+            if side.is_empty() {
+                continue;
+            }
+            let text: Vec<&str> = side.iter().map(|(_, text)| *text).collect();
+            let code = Code::new(&text.join("\n"), Language::File(path));
             if !code.has_grammar() {
                 return spans;
             }
@@ -236,6 +238,7 @@ fn highlighted(lines: &[(Kind, String)], path: &str) -> HashMap<usize, (Code, us
                 spans.entry(*at).or_insert_with(|| (code.clone(), index));
             }
         }
+        offset += hunk.len();
     }
     spans
 }
