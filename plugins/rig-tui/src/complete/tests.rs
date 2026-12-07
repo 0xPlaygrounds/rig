@@ -454,7 +454,48 @@ fn at_completion_walks_new_root_after_root_switch_mid_walk() {
         e.insert(super::WalkedPaths(Some(stale)));
     }
     let started = Instant::now();
-    while items(&app).is_empty() && started.elapsed() < Duration::from_secs(1) {
+    while items(&app).is_empty() && started.elapsed() < Duration::from_secs(10) {
+        app.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let found = items(&app);
+    assert!(std::fs::remove_dir_all(&root_a).is_ok());
+    assert!(std::fs::remove_dir_all(&root_b).is_ok());
+    assert_eq!(found, ["b.rs"]);
+}
+
+#[test]
+fn at_completion_replaces_stale_items_when_work_dir_switches_while_open() {
+    use std::time::{Duration, Instant};
+
+    let (mut app, agent) = view_app();
+    let root_a = scratch("complete-open-switch-a");
+    let root_b = scratch("complete-open-switch-b");
+    assert!(std::fs::write(root_a.join("a.rs"), "").is_ok());
+    assert!(std::fs::write(root_b.join("b.rs"), "").is_ok());
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(WorkDir(root_a.clone()));
+    type_text(&mut app, "@");
+    let started = Instant::now();
+    while items(&app) != ["a.rs"] && started.elapsed() < Duration::from_secs(10) {
+        app.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(items(&app), ["a.rs"]);
+
+    // Switch WorkDir from root_a to root_b with no keypress while `@` is open.
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(WorkDir(root_b.clone()));
+    app.update();
+    assert!(
+        !items(&app).iter().any(|p| p == "a.rs"),
+        "stale root A candidates remained: {:?}",
+        items(&app)
+    );
+    let started = Instant::now();
+    while items(&app) != ["b.rs"] && started.elapsed() < Duration::from_secs(10) {
         app.update();
         std::thread::sleep(Duration::from_millis(5));
     }

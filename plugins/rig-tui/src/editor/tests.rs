@@ -170,4 +170,12 @@ fn drop_question_is_a_no_op_when_not_answering() {
     editor.set("keep me");
     editor.drop_question();
     assert_eq!(editor.text(), "keep me");
+
+    let history = ["earlier".to_owned()];
+    editor.home();
+    editor.up(&history);
+    assert_eq!(editor.text(), "earlier");
+    editor.drop_question();
+    editor.down(&history);
+    assert_eq!(editor.text(), "keep me");
 }

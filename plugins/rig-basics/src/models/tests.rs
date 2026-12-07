@@ -595,7 +595,9 @@ fn model_picker_reports_unreadable_saved_key_reason() {
     use rig_harness::rig_core::providers::registry::{ConnectError, ProviderId};
 
     let mut connector = Connector::new(Catalog::default());
-    let Ok(corp) = ProviderId::declare("rig-models-unreadable-key") else {
+    let corp = ProviderId::declare("rig-models-unreadable-key");
+    assert!(corp.is_ok(), "{corp:?}");
+    let Ok(corp) = corp else {
         return;
     };
     connector
@@ -613,6 +615,80 @@ fn model_picker_reports_unreadable_saved_key_reason() {
     assert_eq!(
         recalled(&app),
         [format!("No model can be used now: {reason}.")]
+    );
+}
+
+#[test]
+fn checking_model_does_not_mask_concrete_unusable_reason() {
+    use rig_harness::rig_core::catalog::{Connector, ModelSpec, ModelStatus, SignIn, Transport};
+    use rig_harness::rig_core::providers::registry::{ConnectError, ProviderId};
+    use rig_harness::rig_core::serve::ErasedHandler;
+
+    struct MixedSignIn {
+        checking: ProviderId,
+        broken: ProviderId,
+    }
+
+    impl SignIn for MixedSignIn {
+        fn handler(
+            &self,
+            spec: &ModelSpec,
+            _: &Transport,
+        ) -> Option<Result<ErasedHandler, ConnectError>> {
+            (spec.provider == self.checking || spec.provider == self.broken).then(|| {
+                Err(ConnectError::Provider(
+                    "account service unreachable".to_owned(),
+                ))
+            })
+        }
+
+        fn plan(&self, spec: &ModelSpec) -> Option<&'static str> {
+            (spec.provider == self.checking || spec.provider == self.broken).then_some("Account")
+        }
+
+        fn offers(&self, spec: &ModelSpec, _: &Transport) -> ModelStatus {
+            if spec.provider == self.checking {
+                ModelStatus::Checking
+            } else {
+                ModelStatus::Unavailable("account service unreachable".to_owned())
+            }
+        }
+    }
+
+    let checking = ProviderId::declare("rig-models-checking-mixed");
+    assert!(checking.is_ok(), "{checking:?}");
+    let broken = ProviderId::declare("rig-models-broken-mixed");
+    assert!(broken.is_ok(), "{broken:?}");
+    let (Ok(checking), Ok(broken)) = (checking, broken) else {
+        return;
+    };
+
+    let mut connector = Connector::new(Catalog::default());
+    for (vendor, name, id) in [
+        (checking, "rig-models-checking-mixed", "pending"),
+        (broken, "rig-models-broken-mixed", "down"),
+    ] {
+        connector
+            .catalog_mut()
+            .insert(ModelSpec::new(vendor, id).with_tools(true));
+        connector.provide(vendor, move |_: &ModelSpec, _: &Catalog, _: &Transport| {
+            Err(ConnectError::MissingKey {
+                vendor: name.to_owned(),
+                tried: vec![],
+            })
+        });
+    }
+    connector.add_sign_in(MixedSignIn { checking, broken });
+
+    let models = Models(connector);
+    assert_eq!(FirstPick::of(&models), FirstPick::Checking);
+    assert_eq!(
+        pick::unusable_reason(&models).as_deref(),
+        Some("account service unreachable")
+    );
+    assert_eq!(
+        pick::nothing_usable(&models),
+        "No model can be used now: account service unreachable."
     );
 }
 

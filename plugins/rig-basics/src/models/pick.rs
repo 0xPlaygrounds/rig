@@ -118,19 +118,46 @@ pub(super) fn pick_model(
     ));
 }
 
+/// Why no model can be used, when an unreadable saved key file or a
+/// sign-in's own refusal explains it.
+pub(super) fn unusable_reason(models: &Models) -> Option<String> {
+    unusable_reason_in(models, &models.0.statuses())
+}
+
+/// Same as [`unusable_reason`], reusing precomputed `statuses`.
+pub(super) fn unusable_reason_in(
+    models: &Models,
+    statuses: &[(&ModelSpec, ModelStatus)],
+) -> Option<String> {
+    let unreadable =
+        (statuses.iter()).find_map(|(_, status)| crate::login::keys::unreadable_key(status));
+    // Why a sign-in's models cannot be used: it could not ask its
+    // account, else the account offers none of them.
+    let signed_in = || {
+        statuses
+            .iter()
+            .filter(|(spec, _)| models.0.plan(spec).is_some())
+    };
+    let unasked = signed_in().find_map(|(_, status)| match status {
+        ModelStatus::Unavailable(why) => Some(why.clone()),
+        _ => None,
+    });
+    unreadable.or(unasked).or_else(|| {
+        signed_in().find_map(|(_, status)| match status {
+            ModelStatus::NotOffered(why) => Some(why.clone()),
+            _ => None,
+        })
+    })
+}
+
 /// Why no model can be used, and how to make one usable: an unreadable key
 /// file's or a sign-in's own reason, when its models are why.
-fn nothing_usable(models: &Models) -> String {
-    let why = match super::FirstPick::of(models) {
-        super::FirstPick::Nothing(Some(why)) => why,
-        super::FirstPick::Checking
-        | super::FirstPick::Model(_)
-        | super::FirstPick::Nothing(None) => {
-            "export a provider's API key, such as OPENAI_API_KEY, sign in with /login, or name a \
-             local server with OLLAMA_API_BASE_URL"
-                .to_owned()
-        }
-    };
+pub(super) fn nothing_usable(models: &Models) -> String {
+    let why = unusable_reason(models).unwrap_or_else(|| {
+        "export a provider's API key, such as OPENAI_API_KEY, sign in with /login, or name a \
+         local server with OLLAMA_API_BASE_URL"
+            .to_owned()
+    });
     format!("No model can be used now: {why}.")
 }
 

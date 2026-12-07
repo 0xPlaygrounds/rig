@@ -291,3 +291,13 @@ fn added_before_the_view_it_still_draws_sticky_prompt() {
     say(&mut app, agent, long_reply("reply", 30));
     assert_eq!(top_row(&app), "› added first");
 }
+
+#[test]
+fn whitespace_only_user_prompt_stops_pinning_earlier_prompt() {
+    let (mut app, agent) = screen(true, 60, 12);
+    say(&mut app, agent, Message::user("earlier prompt"));
+    say(&mut app, agent, long_reply("first reply", 20));
+    say(&mut app, agent, Message::user("   \n\t  "));
+    say(&mut app, agent, long_reply("second reply", 20));
+    assert!(!top_row(&app).starts_with("› "), "{}", top_row(&app));
+}

@@ -9,6 +9,8 @@
 //! App::new().add_plugins((rig_tui::TuiPlugin, rig_tui::sticky::StickyPromptPlugin));
 //! ```
 
+use std::collections::HashMap;
+
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use ratatui::style::{Style, Stylize};
@@ -18,12 +20,12 @@ use rig_core::completion::Message;
 use rig_core::conversation::{Conversation, EntryRef, attached_file, unattached};
 use rig_core::message::UserContent;
 use rig_ecs::agent::Conversation as AgentConversation;
+use rig_ecs::prelude::MessageId;
 use rig_harness::main_agent::ShownAgent;
 use rig_tools::shorten;
 
 use crate::pane::{DrawPanes, PaneState, TranscriptPane, TranscriptSource};
 use crate::panel::{PanelCanvas, TuiSystems};
-use crate::renderers::RenderContent;
 use crate::theme::Theme;
 use crate::view::{TranscriptItem, TuiView};
 
@@ -106,7 +108,15 @@ fn sticky_prompt(conversation: &Conversation, state: &PaneState) -> Option<Strin
     if state.on_screen.is_empty() || top == 0 {
         return None;
     }
-    state
+    let prompts: HashMap<MessageId, EntryRef<'_>> = conversation
+        .entries()
+        .filter(|entry| is_user_prompt(*entry))
+        .map(|entry| (entry.id, entry))
+        .collect();
+    if prompts.is_empty() {
+        return None;
+    }
+    let (entry, rows) = state
         .transcript
         .marks_in(&state.parts)
         .take_while(|(_, rows)| rows.start <= top)
@@ -117,20 +127,34 @@ fn sticky_prompt(conversation: &Conversation, state: &PaneState) -> Option<Strin
             if rows.is_empty() {
                 return None;
             }
-            let entry = conversation.entries().nth(conversation.index_of(*id)?)?;
-            Some((prompt_text(entry)?, rows))
+            Some((*prompts.get(id)?, rows))
         })
-        .last()
-        .and_then(|(prompt, rows)| (rows.end <= top).then_some(prompt))
+        .last()?;
+    (rows.end <= top).then(|| prompt_text(entry))?
 }
 
-/// `entry` collapsed to one line when it is a user-authored prompt with no
-/// tool results: its user-typed text with line breaks as spaces, or the
-/// first attachment label when it has no typed text.
-fn prompt_text(entry: EntryRef<'_>) -> Option<String> {
+/// Whether `entry` is a message the user sent: user-authored, with no tool
+/// results, and with content the transcript draws.
+fn is_user_prompt(entry: EntryRef<'_>) -> bool {
     if !entry.is_users_own() {
-        return None;
+        return false;
     }
+    let Message::User { content } = entry.message else {
+        return false;
+    };
+    !content
+        .iter()
+        .any(|part| matches!(part, UserContent::ToolResult(_)))
+        && content.iter().any(|part| match part {
+            UserContent::Text(text) => unattached(&text.text).is_none(),
+            UserContent::ToolResult(_) => false,
+            _ => true,
+        })
+}
+
+/// `entry` collapsed to one line: its user-typed text with line breaks as
+/// spaces, or the first attachment label when it has no typed text.
+fn prompt_text(entry: EntryRef<'_>) -> Option<String> {
     let Message::User { content } = entry.message else {
         return None;
     };
@@ -138,7 +162,6 @@ fn prompt_text(entry: EntryRef<'_>) -> Option<String> {
     let mut attachment = None;
     for item in content {
         match item {
-            UserContent::ToolResult(_) => return None,
             UserContent::Text(text) => {
                 if let Some((label, _)) = attached_file(&text.text) {
                     attachment.get_or_insert_with(|| format!("[{label}]"));
@@ -155,16 +178,19 @@ fn prompt_text(entry: EntryRef<'_>) -> Option<String> {
                         .map(|line| line.replace('\t', " ")),
                 );
             }
-            UserContent::Image(_)
-            | UserContent::Document(_)
-            | UserContent::Audio(_)
-            | UserContent::Video(_) => {
-                if attachment.is_none()
-                    && let Some(media) = RenderContent::of_user(item)
-                {
-                    attachment = Some(format!("[{}]", media.kind().name()));
-                }
+            UserContent::Image(_) => {
+                attachment.get_or_insert_with(|| "[image]".to_owned());
             }
+            UserContent::Document(_) => {
+                attachment.get_or_insert_with(|| "[document]".to_owned());
+            }
+            UserContent::Audio(_) => {
+                attachment.get_or_insert_with(|| "[audio]".to_owned());
+            }
+            UserContent::Video(_) => {
+                attachment.get_or_insert_with(|| "[video]".to_owned());
+            }
+            UserContent::ToolResult(_) => {}
         }
     }
     (!lines.is_empty()).then(|| lines.join(" ")).or(attachment)

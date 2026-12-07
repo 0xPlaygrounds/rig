@@ -362,3 +362,68 @@ fn a_saved_notice_level_reads_only_from_a_word() {
     assert_eq!(read("debug".into()), Some(NoticeLevel::Info));
     assert_eq!(read(serde_json::json!({ "warn": null })), None);
 }
+
+#[test]
+fn switching_agents_preserves_after_paste_and_dismissed_completion() {
+    use crate::KeyInput;
+    use crate::tests::{press, push, type_text};
+    use crossterm::event::Event;
+
+    let (mut app, first) = view_app();
+    let other = spawn_root(app.world_mut(), ()).id();
+    app.add_command(
+        "compact",
+        "Compact the conversation",
+        |_: In<CommandArgs>| {},
+    );
+
+    // Pasting `/comp` enters `AfterPaste`; switching agents must not clear it.
+    push(&mut app, KeyInput::Event(Event::Paste("/comp".to_owned())));
+    app.update();
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
+    app.world_mut().trigger(ShowAgent { entity: other });
+    app.update();
+    press(&mut app, "left");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
+
+    // Dismissing with Esc enters `DismissedAt`; switching agents must keep it dismissed while editing the token.
+    press(&mut app, "ctrl+c");
+    type_text(&mut app, "/comp");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_some()
+    );
+    press(&mut app, "esc");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
+    app.world_mut().trigger(ShowAgent { entity: first });
+    app.update();
+    type_text(&mut app, "a");
+    assert!(
+        app.world()
+            .resource::<TuiView>()
+            .completion
+            .open()
+            .is_none()
+    );
+}

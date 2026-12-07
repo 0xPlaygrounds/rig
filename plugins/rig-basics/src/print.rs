@@ -567,9 +567,9 @@ struct Run {
     /// looked.
     kept: bool,
     step: Step,
-    /// How the agent's last turn since the work last settled ended, when it
-    /// answered or ended without answer text.
-    pending: Option<TurnEnd>,
+    /// What the agent's last turn since the work last settled left to
+    /// report, when it answered or ended without answer text.
+    pending: Option<Pending>,
     /// Whether a turn of the agent ended since the work last settled.
     turned: bool,
     /// The answer of the last [`HeadlessTurnEnded`].
@@ -598,6 +598,12 @@ struct Run {
     unread: Option<fn() -> bool>,
 }
 
+/// What a turn that ended since the work last settled left to report.
+enum Pending {
+    Answered(String),
+    Unanswered,
+}
+
 /// Why a run fails: its exit code, why, and whether a line already said so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Failure {
@@ -617,17 +623,22 @@ impl Run {
 
     /// Notes a turn of the agent that ended: a failed one fails the run,
     /// told already by the kernel's error notice, and takes back an earlier
-    /// answer, as one with no answer text does; a stopped one changes
-    /// neither.
+    /// answer, as one with no answer text does; a stopped one clears a
+    /// pending unanswered turn without taking back an earlier answer.
     fn turn_ended(&mut self, ended: TurnEnd) {
         self.turned = true;
         match ended {
-            TurnEnd::Answered(_) | TurnEnd::Unanswered => self.pending = Some(ended),
+            TurnEnd::Answered(answer) => self.pending = Some(Pending::Answered(answer)),
+            TurnEnd::Unanswered => self.pending = Some(Pending::Unanswered),
             TurnEnd::Failed(why) => {
                 self.fail(1, why, true);
                 self.pending = None;
             }
-            TurnEnd::Stopped(_) => {}
+            TurnEnd::Stopped(_) => {
+                if matches!(self.pending, Some(Pending::Unanswered)) {
+                    self.pending = None;
+                }
+            }
         }
     }
 
@@ -637,12 +648,12 @@ impl Run {
     /// such as once a subagent reported, fails nothing.
     fn settled(&mut self) -> Option<String> {
         let answer = match self.pending.take() {
-            Some(TurnEnd::Answered(answer)) => Some(answer),
-            Some(TurnEnd::Unanswered) => {
+            Some(Pending::Answered(answer)) => Some(answer),
+            Some(Pending::Unanswered) => {
                 self.fail(1, NO_ANSWER.to_owned(), false);
                 None
             }
-            Some(TurnEnd::Failed(_) | TurnEnd::Stopped(_)) | None => None,
+            None => None,
         };
         self.notice_fails(answer.is_some());
         answer

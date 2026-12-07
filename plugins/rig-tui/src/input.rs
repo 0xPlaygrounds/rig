@@ -384,7 +384,9 @@ impl Keymap<'_, '_> {
         if let Some(panel) = self.focus.0.filter(|panel| self.panels.contains(*panel)) {
             return KeyScope::Panel(panel);
         }
-        self.focus.0 = None;
+        if self.focus.0.is_some() {
+            self.focus.0 = None;
+        }
         if reading {
             KeyScope::Transcript
         } else {
@@ -559,7 +561,9 @@ pub(crate) fn read_input(
                         continue;
                     }
                     Event::Key(key) => {
-                        view.selection = None;
+                        if view.selection.is_some() {
+                            view.selection = None;
+                        }
                         // A question answered in the input leaves the keys to it.
                         let picked = showing.iter_mut().find(|(_, c)| !c.in_input()).map(
                             |(entity, mut c)| {
@@ -610,7 +614,9 @@ pub(crate) fn read_input(
                         continue;
                     }
                     Event::Resize(width, height) => {
-                        view.selection = None;
+                        if view.selection.is_some() {
+                            view.selection = None;
+                        }
                         screen.set_if_neq(TerminalSize(Rect::new(0, 0, width, height)));
                         continue;
                     }

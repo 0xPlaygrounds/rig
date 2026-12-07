@@ -298,17 +298,21 @@ impl FileIndex {
         self.0.as_ref().map_or(&[], |state| state.paths.as_slice())
     }
 
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.0.as_ref().map(|state| state.root.as_path())
+    }
+
     /// Watches `root`, then starts a walk of it in `workspace` unless one
-    /// runs or nothing changed since the last.
+    /// runs or nothing changed since the last. Returns whether the root
+    /// changed.
     fn refresh(
         &mut self,
         wake: &Wake,
         (workspace, root): (Arc<dyn Workspace>, PathBuf),
         commands: &mut Commands,
-    ) {
-        if self.0.as_ref().is_some_and(|state| state.root != root)
-            && let Some(old) = self.0.take()
-        {
+    ) -> bool {
+        let switched = self.0.as_ref().is_some_and(|state| state.root != root);
+        if switched && let Some(old) = self.0.take() {
             commands.entity(old.watch).try_despawn();
             if let Some(walk) = old.walk {
                 commands.entity(walk).try_despawn();
@@ -324,7 +328,7 @@ impl FileIndex {
             fresh: false,
         });
         if state.walk.is_some() || state.fresh {
-            return;
+            return switched;
         }
         let walk = blocking(move || {
             walk(&*workspace, &root)
@@ -348,6 +352,7 @@ impl FileIndex {
         );
         // A change seen from here on makes the walk stale.
         state.fresh = true;
+        switched
     }
 }
 
@@ -443,21 +448,25 @@ pub(crate) struct Sources<'w, 's> {
 }
 
 impl Sources<'_, '_> {
-    /// Where `@` paths are: the app's workspace, else this machine, and
-    /// where the shown agent's references resolve from, its [`WorkDir`],
+    /// Where the shown agent's references resolve from: its [`WorkDir`],
     /// else the project's root, else the working directory.
+    fn project_root(&self) -> &Path {
+        let shown = self.shown.as_ref().and_then(|shown| shown.0);
+        let dir = shown.and_then(|agent| self.dirs.get(agent).ok());
+        match (dir, self.root.as_ref()) {
+            (Some(dir), _) => &dir.0,
+            (None, Some(root)) => &root.0,
+            (None, None) => Path::new("."),
+        }
+    }
+
+    /// Where `@` paths are: the app's workspace, else this machine, and
+    /// where the shown agent's references resolve from.
     fn project(&self) -> (Arc<dyn Workspace>, PathBuf) {
         let workspace = self.workspace.as_ref();
         let workspace =
             workspace.map_or_else(|| Arc::new(Local) as Arc<dyn Workspace>, |it| it.0.clone());
-        let shown = self.shown.as_ref().and_then(|shown| shown.0);
-        let dir = shown.and_then(|agent| self.dirs.get(agent).ok());
-        let root = match (dir, self.root.as_ref()) {
-            (Some(dir), _) => dir.0.clone(),
-            (None, Some(root)) => root.0.clone(),
-            (None, None) => PathBuf::from("."),
-        };
-        (workspace, root)
+        (workspace, self.project_root().to_path_buf())
     }
 }
 
@@ -524,9 +533,8 @@ pub(crate) fn update(
         let open = (input.text().get(..input.cursor()))
             .and_then(Reference::typing)
             .is_some_and(|reference| reference.quoted);
-        if kind == CompletionKind::Path {
-            index.refresh(wake, sources.project(), commands);
-        }
+        let switched =
+            kind == CompletionKind::Path && index.refresh(wake, sources.project(), commands);
         let complete = index.0.as_ref().is_none_or(|state| state.walk.is_none());
         if let CompletionState::Open(ref current) = prev
             && current.kind == kind
@@ -534,6 +542,7 @@ pub(crate) fn update(
             && current.query == query
             && (kind != CompletionKind::Path || current.complete == complete)
             && !renewed
+            && !switched
         {
             return prev;
         }
@@ -692,6 +701,12 @@ pub(crate) fn follow_input(
     let Ok(input) = input.single() else {
         return;
     };
+    let root_changed = view
+        .completion
+        .open()
+        .is_some_and(|c| c.kind == CompletionKind::Path)
+        && index.root() != Some(sources.project_root());
+    let renewed = renewed || root_changed;
     if input.is_changed() || renewed {
         update(
             &mut view,

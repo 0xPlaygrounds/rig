@@ -218,7 +218,9 @@ impl Editor {
     /// For a question gone without closing: drops its answer and puts back
     /// the person's text taken out for it.
     pub(crate) fn drop_question(&mut self) {
-        if let Mode::Answering(draft) = std::mem::take(&mut self.mode) {
+        if let Mode::Answering(draft) = &mut self.mode {
+            let draft = std::mem::take(draft);
+            self.mode = Mode::Composing;
             self.show(draft);
         }
     }
