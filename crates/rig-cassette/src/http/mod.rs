@@ -7,6 +7,7 @@
 //! engine; `bedrock` adds binary Smithy event-stream scrubbing. Invalid
 //! fixtures and failed replay assertions panic in `start_at` and `finish`;
 //! `try_start_at` and `try_finish` return them as a [`CassetteError`].
+//! [`link`] records and replays two-way links, such as a WebSocket.
 //!
 //! ```
 //! use rig_cassette::http::CassetteSpec;
@@ -61,8 +62,9 @@ pub use clock::{CassetteClock, MAX_PAUSE, clock_sidecar};
 pub use snapshot::request_snapshot;
 use snapshot::{RequestSnapshots, SnapshotMode};
 mod error;
-pub use error::CassetteError;
+pub use error::{CassetteError, LinkEntry, LinkFault};
 pub mod ledger;
+pub mod link;
 mod proxy;
 mod shape;
 mod snapshot;
@@ -71,6 +73,8 @@ use shape::BodyMatching;
 
 const MODE_ENV: &str = "RIG_PROVIDER_TEST_MODE";
 const ATTEMPT_DIR_ENV: &str = "RIG_CASSETTE_ATTEMPT_DIR";
+/// Set by a runner that replays a recorded link fixture with no key before it accepts it.
+const LINK_REPLAY_ENV: &str = "RIG_CASSETTE_LINK_REPLAY";
 const DUMMY_API_KEY: &str = REDACTED;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -256,6 +260,8 @@ pub struct DirectRecorder {
     in_flight: Arc<AtomicUsize>,
     /// How many exchanges the session started; each takes the next number.
     started: Arc<AtomicU64>,
+    /// The structure of every link the session dialled: see [`Self::mark`].
+    marks: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl fmt::Debug for DirectRecorder {
@@ -574,6 +580,43 @@ impl DirectRecorder {
         crate::lock(&self.refusals).push(why);
     }
 
+    /// Note one step of a link: its exchange, an entry's number, and the
+    /// engine's own words for it. Nothing from the wire or a dial has this type.
+    pub(crate) fn mark(&self, exchange: u64, entry: Option<usize>, words: &[&'static str]) {
+        let entry = entry.map_or_else(String::new, |entry| format!(" entry {entry}"));
+        crate::lock(&self.marks).push(format!("exchange {exchange}{entry}: {}", words.join(" ")));
+    }
+
+    /// What a failed or refused pass keeps. A session that dialled a link
+    /// keeps its marks and no exchange at all: what one message taught the
+    /// scrubber too late, or never, is in none of them.
+    fn attempt(&self) -> Option<String> {
+        let exchanges = self.recorded_yaml();
+        if !self.linked() {
+            return exchanges.map(|yaml| scrub_cassette_contents(&yaml));
+        }
+        let marks = crate::lock(&self.marks).join("\n");
+        (!self.learned_in(&marks)).then_some(marks)
+    }
+
+    /// The last check of a session that dialled a link, on each text it
+    /// would write or say: whether a value its scrubber learned as a secret
+    /// is anywhere in it. A fixture is searched as written, and in every key,
+    /// string and number it parses to, its base64 bodies decoded.
+    fn learned_in(&self, written: &str) -> bool {
+        let mut all = json!([written]);
+        if let Ok(fixture) = try_parse_cassette_interactions(Path::new(""), written) {
+            all = json!([written, fixture, decoded_base64_body_texts(&fixture)]);
+        }
+        crate::lock(&self.scrubber).finds(&all)
+    }
+
+    /// Whether the session dialled a link. A dial is marked before anything
+    /// of it is kept, so exchanges read before this said no hold no link.
+    fn linked(&self) -> bool {
+        !crate::lock(&self.marks).is_empty()
+    }
+
     /// The kept interactions as YAML, scrubbed again with the session's
     /// scrubber, which by now knows every value the session learned: a
     /// credential that a later exchange taught, such as a token an early reply
@@ -593,8 +636,18 @@ impl DirectRecorder {
         Some(serialize_cassette_interactions(&interactions))
     }
 
-    fn refusals(&self) -> Vec<String> {
-        crate::lock(&self.refusals).clone()
+    /// Why the recording is refused: the recorder's own reasons, then `more`.
+    /// For a session that dialled a link, a refusal that fails
+    /// [`Self::learned_in`] is withheld: [`LEARNED`] is said for it, or
+    /// [`WITHHELD`] when that sentence fails the check too.
+    fn refusals(&self, more: Vec<String>) -> Vec<String> {
+        let refusals = crate::lock(&self.refusals).clone();
+        let withheld = |why: String| {
+            let clean = |said: &&str| !(self.linked() && self.learned_in(said));
+            let said = [why.as_str(), LEARNED].into_iter().find(clean);
+            said.unwrap_or(WITHHELD).to_owned()
+        };
+        refusals.into_iter().chain(more).map(withheld).collect()
     }
 }
 
@@ -655,6 +708,8 @@ pub struct ProviderCassette {
     expected_failures: Arc<AtomicU8>,
     attempt_root: PathBuf,
     clock: CassetteClock,
+    /// Whether a recording that holds a link may be written to the fixture.
+    replays_links: bool,
 }
 
 enum CassetteServer {
@@ -900,6 +955,7 @@ impl ProviderCassette {
                 scrubber: Arc::default(),
                 in_flight: Arc::default(),
                 started: Arc::default(),
+                marks: Arc::default(),
             };
             let bind_error = |source| CassetteError::Bind {
                 path: cassette_path.clone(),
@@ -934,6 +990,7 @@ impl ProviderCassette {
             expected_failures: Arc::new(AtomicU8::new(spec.expected_failures)),
             attempt_root,
             clock,
+            replays_links: std::env::var_os(LINK_REPLAY_ENV).is_some(),
         })
     }
 
@@ -951,12 +1008,17 @@ impl ProviderCassette {
     }
 
     /// Write completed, scrubbed exchanges to `path` without finalizing recording.
-    /// Return `false` for replay, empty recordings, export or parsing failures,
-    /// failed safety checks, or write errors. Empty snapshots never replace a file.
+    /// Return `false` for replay, a session that dialled a link, empty recordings,
+    /// export or parsing failures, failed safety checks, or write errors. Empty
+    /// snapshots never replace a file.
     pub async fn checkpoint_recording(&self, path: &Path) -> bool {
         let Some(yaml) = self.server.recorded_yaml() else {
             return false;
         };
+        // What a link's session may write is decided when it finishes, and not before.
+        if matches!(&self.server, CassetteServer::Recording { recorder, .. } if recorder.linked()) {
+            return false;
+        }
         let redacted = scrub_cassette_contents(&yaml);
         cassette_safety_failures(path, &redacted).is_empty()
             && write_cassette_atomically(path, redacted.as_bytes())
@@ -1056,10 +1118,11 @@ impl ProviderCassette {
             scenario,
             attempt_root,
             clock,
+            replays_links,
             ..
         } = self;
 
-        let (yaml, refusals) = match server {
+        let (yaml, refusals, attempt) = match server {
             CassetteServer::Replay(mut server) => {
                 let consumed = server.check_consumed(&cassette_path).await;
                 server.shutdown().await;
@@ -1074,7 +1137,7 @@ impl ProviderCassette {
                 // must reach the recording before it is read.
                 let settled = recorder.settled(IN_FLIGHT_WAIT).await;
                 drop(proxy);
-                let mut refusals = recorder.refusals();
+                let mut refusals = Vec::new();
                 if !settled {
                     refusals.push(format!(
                         "{} exchanges were still under way {}s after the test ended",
@@ -1082,32 +1145,41 @@ impl ProviderCassette {
                         IN_FLIGHT_WAIT.as_secs()
                     ));
                 }
-                let Some(yaml) = recorder.recorded_yaml() else {
-                    return Err(if refusals.is_empty() {
-                        CassetteError::EmptyRecording {
-                            path: cassette_path,
-                        }
-                    } else {
-                        CassetteError::RecordingRefused {
-                            path: cassette_path,
-                            refusals,
-                            kept_at: None,
-                        }
-                    });
-                };
-                refusals.extend(recording_refusals(provider, &yaml, expected));
-                (yaml, refusals)
+                let yaml = recorder.recorded_yaml();
+                let (attempt, linked) = (recorder.attempt(), recorder.linked());
+                if let Some(yaml) = &yaml {
+                    refusals.extend(recording_refusals(provider, yaml, expected, linked));
+                    refusals.extend(link::named(&recorder).map(str::to_owned));
+                    if linked && recorder.learned_in(&scrub_cassette_contents(yaml)) {
+                        refusals.push(LEARNED.to_owned());
+                    }
+                    let recorded = crate::lock(&recorder.interactions);
+                    let links = recorded.iter().any(|(_, held)| held.then.link.is_some());
+                    if !replays_links && links {
+                        refusals.push(format!(
+                            "a link is accepted only after a replay of it with no key: record it \
+                             with `cargo xtask cassette record`, which sets {LINK_REPLAY_ENV}"
+                        ));
+                    }
+                }
+                // Every refusal is searched here, once the scrubber has learned all it will.
+                (yaml, recorder.refusals(refusals), attempt)
             }
         };
 
         if !refusals.is_empty() {
-            let kept_at = write_attempt(&attempt_root, provider, scenario, &yaml).await;
+            let kept_at = write_attempt(&attempt_root, provider, scenario, attempt).await;
             return Err(CassetteError::RecordingRefused {
                 path: cassette_path,
                 refusals,
                 kept_at,
             });
         }
+        let Some(yaml) = yaml else {
+            return Err(CassetteError::EmptyRecording {
+                path: cassette_path,
+            });
+        };
         write_scrubbed_cassette(&cassette_path, &yaml).await?;
         clock.finish(&cassette_path).await
     }
@@ -1127,7 +1199,7 @@ impl ProviderCassette {
     /// Finalize after a successful fallible test, preserving its failure otherwise.
     /// A failed recording is kept under [`attempt_root`], never over the fixture.
     pub async fn finish_after_test_result<E>(
-        mut self,
+        self,
         test_result: Result<Result<(), E>, PanicPayload>,
     ) -> Result<(), E> {
         match test_result {
@@ -1136,9 +1208,6 @@ impl ProviderCassette {
                 Ok(())
             }
             Ok(Err(error)) => {
-                // The test's own failure is the report; the session it left
-                // unplayed must not replace it with the drop guard's.
-                self.disarm_drop_guard();
                 self.keep_failed_attempt().await;
                 Err(error)
             }
@@ -1151,8 +1220,11 @@ impl ProviderCassette {
 
     /// Save a failed recording pass's exchanges under [`attempt_root`], so
     /// the ids it created stay recoverable. Replay sessions keep nothing.
-    async fn keep_failed_attempt(self) {
-        if !self.mode.records() {
+    async fn keep_failed_attempt(mut self) {
+        // The test's own failure is the report: the drop guard of the replay
+        // it left unplayed must not replace it.
+        if let CassetteServer::Replay(server) = &mut self.server {
+            server.checked = true;
             return;
         }
         let Self {
@@ -1162,16 +1234,12 @@ impl ProviderCassette {
             attempt_root,
             ..
         } = self;
-        if let Some(yaml) = server.recorded_yaml()
-            && let Some(path) = write_attempt(&attempt_root, provider, scenario, &yaml).await
-        {
+        let attempt = match &server {
+            CassetteServer::Recording { recorder, .. } => recorder.attempt(),
+            CassetteServer::Replay(_) => None,
+        };
+        if let Some(path) = write_attempt(&attempt_root, provider, scenario, attempt).await {
             eprintln!("failed recording kept at {}", path.display());
-        }
-    }
-
-    fn disarm_drop_guard(&mut self) {
-        if let CassetteServer::Replay(server) = &mut self.server {
-            server.checked = true;
         }
     }
 }
@@ -1183,6 +1251,8 @@ struct ReplayServer {
     task: Option<JoinHandle<()>>,
     /// `finish` asserted consumption: the drop guard has nothing to add.
     checked: bool,
+    /// The session's links: their tapes, virtual time and failures.
+    links: Arc<std::sync::Mutex<link::Deck>>,
 }
 
 impl ReplayServer {
@@ -1232,6 +1302,7 @@ impl ReplayServer {
             shutdown: Some(shutdown_tx),
             task: Some(task),
             checked: false,
+            links: Arc::default(),
         })
     }
 
@@ -1244,6 +1315,7 @@ impl ReplayServer {
     /// whatever the outcome.
     async fn check_consumed(&mut self, cassette_path: &Path) -> Result<(), CassetteError> {
         self.checked = true;
+        crate::lock(&self.links).finish(cassette_path)?;
         let state = self.state.lock().await;
         if let Some(error) = replay_mismatch(cassette_path, &state.interactions, &state.misses) {
             return Err(error);
@@ -1278,12 +1350,16 @@ impl Drop for ReplayServer {
         let Ok(state) = self.state.try_lock() else {
             return;
         };
-        let failure = replay_completion_failure_message(
-            &state.cassette_path,
-            &state.interactions,
-            &state.misses,
-        )
-        .or_else(|| {
+        let links = crate::lock(&self.links).finish(&state.cassette_path);
+        let failure = links.err().map(|error| error.to_string());
+        let failure = failure.or_else(|| {
+            replay_completion_failure_message(
+                &state.cassette_path,
+                &state.interactions,
+                &state.misses,
+            )
+        });
+        let failure = failure.or_else(|| {
             state
                 .snapshots
                 .as_ref()
@@ -1356,6 +1432,9 @@ struct CassetteResponse {
     /// and content type only; replay refuses the exchange.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     withheld: Option<crate::scrub::OpaqueBody>,
+    /// The link this reply opened or refused: the request was a dial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<link::Link>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -1384,6 +1463,8 @@ struct ReplayInteraction {
     /// `when.body` decoded.
     request_body: Option<Vec<u8>>,
     reply: ReplayReply,
+    /// The link the request dialled: only a dial matches this interaction.
+    link: Option<link::Link>,
     consumed: bool,
 }
 
@@ -1415,8 +1496,11 @@ impl ReplayInteraction {
             .map_err(|error| format!("request body does not decode: {error}"))?;
         let status = StatusCode::from_u16(then.status)
             .map_err(|error| format!("response status {}: {error}", then.status))?;
+        then.link.as_ref().map_or(Ok(()), link::Link::check)?;
         let mut headers = axum::http::HeaderMap::new();
         for header in &then.header {
+            // No skipped name is on the response allowlist, so a recording holds none:
+            // `a_rejected_dial_is_recorded_as_the_refusal_it_was` pins that.
             if is_hop_by_hop_header(&header.name) {
                 continue;
             }
@@ -1438,7 +1522,7 @@ impl ReplayInteraction {
             let bytes = decode_body(&body, BodyEncoding::Base64)
                 .map_err(|error| format!("response body does not decode: {error}"))?;
             ReplayBody::Whole(bytes.into())
-        } else if is_sse_response(&then.header) {
+        } else if then.link.is_none() && is_sse_response(&then.header) {
             ReplayBody::Sse(sse_body_chunks(&body))
         } else {
             ReplayBody::Whole(body.into())
@@ -1452,6 +1536,7 @@ impl ReplayInteraction {
                 body,
                 withheld: then.withheld,
             },
+            link: then.link,
             consumed: false,
         })
     }
@@ -1589,6 +1674,7 @@ async fn replay_request(
         &state.interactions,
         |_, interaction| {
             (interaction.when.withheld.is_some() || interaction.reply.withheld.is_some())
+                && interaction.link.is_none()
                 && request_line_matches(policy, &request, &interaction.when)
         },
         |_| 0,
@@ -1839,7 +1925,8 @@ fn matching_interaction_index(
     distance: impl Fn(usize) -> usize,
 ) -> Option<usize> {
     let matches = |index: usize, interaction: &ReplayInteraction| {
-        interaction.when.withheld.is_none()
+        interaction.link.is_none()
+            && interaction.when.withheld.is_none()
             && interaction.reply.withheld.is_none()
             && match shapes {
                 Some(keys) => {
@@ -2074,6 +2161,7 @@ where
         body: recorded_body.body,
         body_encoding: recorded_body.encoding,
         withheld: None,
+        link: None,
     }
 }
 
@@ -2661,17 +2749,51 @@ pub fn scrub_cassette_contents(yaml: &str) -> String {
 /// Panics if the cassette cannot be parsed.
 pub fn cassette_safety_failures(cassette_path: &Path, contents: &str) -> Vec<String> {
     let mut failures = Vec::new();
-    let scrubbed = scrub_cassette_contents(contents);
+    let parsed = parse_cassette_interactions(cassette_path, contents);
+    let mut scrubbed = parsed.clone();
+    Scrubber::default().scrub_interactions(&mut scrubbed);
 
-    if scrubbed != contents {
+    if serialize_cassette_interactions(&scrubbed) != contents {
         failures.push(format!(
             "{} is not in scrubbed cassette form",
             cassette_path.display()
         ));
     }
 
-    let decoded = decoded_base64_body_texts(contents);
-    let with_decoded = format!("{}\n{}", contents, decoded.join("\n"));
+    // The text the reader yields, in which a YAML escape of the file is the character it names.
+    // It is the file's own text for a fixture this crate wrote, and is then judged once.
+    let read = serialize_cassette_interactions(&parsed);
+    let read = Some(read.as_str()).filter(|read| *read != contents);
+    let read = read.unwrap_or_default();
+    let lower = format!("{contents}\n{read}").to_ascii_lowercase();
+    let links = (parsed.iter().enumerate())
+        .filter_map(|(index, interaction)| Some((index, interaction.then.link.as_ref()?)));
+    let linked = links.clone().next().is_some();
+    if linked && (lower.contains("sec-websocket-key") || lower.contains("sec-websocket-accept")) {
+        failures.push(format!(
+            "{} holds a link and a websocket handshake header",
+            cassette_path.display()
+        ));
+    }
+    for (index, link) in links {
+        if let Err(why) = link.check() {
+            failures.push(format!(
+                "{} interaction {index} holds a link that cannot be replayed: {why}",
+                cassette_path.display()
+            ));
+        }
+    }
+    if linked && contents.len() > link::MAX_LINK_FIXTURE {
+        failures.push(format!(
+            "{} holds a link and is {} bytes, over {}",
+            cassette_path.display(),
+            contents.len(),
+            link::MAX_LINK_FIXTURE
+        ));
+    }
+
+    let decoded = decoded_base64_body_texts(&parsed);
+    let with_decoded = format!("{contents}\n{read}\n{}", decoded.join("\n"));
     failures.extend(artifact_safety_failures(cassette_path, &with_decoded));
     failures
 }
@@ -2682,10 +2804,23 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     let mut failures = Vec::new();
 
     let lower = contents.to_ascii_lowercase();
-    for pattern in FORBIDDEN_CASSETTE_PATTERNS {
-        if lower.contains(pattern) {
-            failures.push(format!("{} contains {pattern:?}", cassette_path.display()));
-        }
+    let found = (FORBIDDEN_CASSETTE_PATTERNS.iter()).filter(|pattern| lower.contains(**pattern));
+    // Every decoder leaves a character this splits at where it is, and no pattern holds one,
+    // so only the parts with a `\` or a `%` are decoded: the rest is read once, folded.
+    let coded = |c: char| c.is_ascii_alphanumeric() || r"\%+-_=: ".contains(c);
+    let parts = contents.split(|c| !coded(c));
+    let parts: BTreeSet<&str> = parts.filter(|part| part.contains(['\\', '%'])).collect();
+    let (mut views, whole) = plain_views(&Vec::from_iter(parts).join("\n"));
+    views.push(lower.replace('+', " "));
+    #[cfg(test)]
+    READ.set(READ.get() + views.iter().map(String::len).sum::<usize>());
+    if !whole {
+        failures.push(format!("{} is encoded too deep", cassette_path.display()));
+    }
+    let described = (SESSION_DESCRIPTION_PATTERNS.iter())
+        .filter(|pattern| views.iter().any(|view| view.contains(**pattern)));
+    for pattern in found.chain(described) {
+        failures.push(format!("{} contains {pattern:?}", cassette_path.display()));
     }
 
     // Distinct key-shaped tokens of each kind, named, never echoed.
@@ -2708,6 +2843,52 @@ pub fn artifact_safety_failures(cassette_path: &Path, contents: &str) -> Vec<Str
     }
 
     failures
+}
+
+// The bytes of the texts the session-description patterns were matched in.
+#[cfg(test)]
+thread_local!(static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// Every text the session-description patterns read: `text` with a form's
+/// `+` decoded, and what undoing the JSON escapes, decoding the percent form
+/// of every ASCII byte or folding ASCII case makes of any text here, so each
+/// order of those, and whether that is all of them: past 16 rounds or 64
+/// texts no more is read or kept.
+fn plain_views(text: &str) -> (Vec<String>, bool) {
+    let (mut views, mut read) = (vec![text.replace('+', " ")], 0);
+    for _ in 0..=16 {
+        let found = views.len();
+        for at in read..found {
+            let view = views.get(at).map(String::as_str).unwrap_or_default();
+            let mut parts = view.split('%');
+            let mut coded = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                let byte = part.get(..2).map(|hex| u8::from_str_radix(hex, 16));
+                let byte = byte.and_then(|byte| byte.ok().filter(u8::is_ascii));
+                let decoded = byte.map(char::from).zip(part.get(2..));
+                let (decoded, rest) = decoded.unwrap_or(('%', part));
+                coded.push_str(&format!("{decoded}{rest}"));
+            }
+            for next in [
+                crate::scrub::unescaped(view),
+                coded,
+                view.to_ascii_lowercase(),
+            ] {
+                let next = next.replace('+', " ");
+                if !views.contains(&next) {
+                    if views.len() == 64 {
+                        return (views, false);
+                    }
+                    views.push(next);
+                }
+            }
+        }
+        if views.len() == found {
+            return (views, true);
+        }
+        read = found;
+    }
+    (views, false)
 }
 
 /// Scrub live diagnostics with the same credential rules as provider
@@ -2815,26 +2996,37 @@ pub fn cassette_stored_state(provider: &str, contents: &str) -> Vec<String> {
     stored
 }
 
+const LEARNED: &str = "a secret the session learned is in what it would write";
+
+/// Said for [`LEARNED`] when a learned secret is in that sentence. It is
+/// shorter than any value the scrubber learns.
+const WITHHELD: &str = "??";
+
 /// Why a finished recording must not become a fixture: each reply that is an
 /// account failure the session did not declare, and each response it stored
 /// without deleting.
-fn recording_refusals(provider: &str, yaml: &str, expected: u8) -> Vec<String> {
+/// A session that dialled a link (`linked`) names no request line and no id.
+fn recording_refusals(provider: &str, yaml: &str, expected: u8, linked: bool) -> Vec<String> {
     let mut refusals: Vec<String> = cassette_account_failures(yaml)
         .into_iter()
         .filter(|found| expected & found.failure.bit() == 0)
         .map(|found| {
+            let request = if linked { "a request" } else { &found.request };
             format!(
-                "interaction {} ({}) is an undeclared {:?} failure (status {})",
-                found.index, found.request, found.failure, found.status
+                "interaction {} ({request}) is an undeclared {:?} failure (status {})",
+                found.index, found.failure, found.status
             )
         })
         .collect();
     let stored = cassette_stored_state(provider, yaml);
     if !stored.is_empty() {
+        let which = match linked {
+            true => stored.len().to_string(),
+            false => stored.join(", "),
+        };
         refusals.push(format!(
-            "it stored responses it never deleted ({}); send `store: false`, or delete them in \
-             the same session",
-            stored.join(", ")
+            "it stored responses it never deleted ({which}); send `store: false`, or delete \
+             them in the same session"
         ));
     }
     refusals
@@ -2876,11 +3068,16 @@ pub(crate) fn target_dir_of(exe: &Path) -> Option<PathBuf> {
         .flatten()
 }
 
-/// Scrub `yaml` and write it to a fresh file under `root`:
-/// `<provider>/<scenario>.<unix seconds>-<pid>-<n>.yaml`. Returns the path,
-/// or `None` when the write failed.
-async fn write_attempt(root: &Path, provider: &str, scenario: &str, yaml: &str) -> Option<PathBuf> {
-    let redacted = scrub_cassette_contents(yaml);
+/// Write `attempt`, which is [`DirectRecorder::attempt`]'s, to a fresh file
+/// under `root`: `<provider>/<scenario>.<unix seconds>-<pid>-<n>.yaml`.
+/// Returns the path, or `None` with nothing to keep or when the write failed.
+async fn write_attempt(
+    root: &Path,
+    provider: &str,
+    scenario: &str,
+    attempt: Option<String>,
+) -> Option<PathBuf> {
+    let redacted = attempt?;
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
@@ -2918,17 +3115,16 @@ async fn write_scrubbed_cassette(cassette_path: &Path, yaml: &str) -> Result<(),
         })
 }
 
-fn decoded_base64_body_texts(contents: &str) -> Vec<String> {
-    parse_cassette_interactions(Path::new("<cassette>"), contents)
-        .into_iter()
+fn decoded_base64_body_texts(interactions: &[CassetteInteraction]) -> Vec<String> {
+    (interactions.iter())
         .flat_map(|interaction| {
             [
-                (interaction.when.body, interaction.when.body_encoding),
-                (interaction.then.body, interaction.then.body_encoding),
+                (&interaction.when.body, interaction.when.body_encoding),
+                (&interaction.then.body, interaction.then.body_encoding),
             ]
         })
         .filter(|(_, encoding)| *encoding == BodyEncoding::Base64)
-        .filter_map(|(body, _)| decode_body(&body?, BodyEncoding::Base64).ok())
+        .filter_map(|(body, _)| decode_body(body.as_ref()?, BodyEncoding::Base64).ok())
         .map(|body| String::from_utf8_lossy(&body).into_owned())
         .collect()
 }
@@ -3012,6 +3208,26 @@ const FORBIDDEN_CASSETTE_PATTERNS: &[&str] = &[
     "x-amz-credential",
     "x-amz-signature",
     "x-amz-security-token",
+];
+
+/// What a session description holds of one connection: an ICE user fragment
+/// and password, as its line or as a field of any spelling, a certificate's
+/// fingerprint, a media key, a candidate of either side, and an address on
+/// any other line, which its grammar writes after the network type and the
+/// address family.
+const SESSION_DESCRIPTION_PATTERNS: &[&str] = &[
+    "ice-ufrag",
+    "ice_ufrag",
+    "iceufrag",
+    "ice-pwd",
+    "ice_pwd",
+    "icepwd",
+    "a=fingerprint:",
+    "a=crypto:",
+    "a=candidate:",
+    "a=remote-candidates:",
+    "in ip4 ",
+    "in ip6 ",
 ];
 
 const RECORDED_REQUEST_HEADERS: &[&str] = &[
@@ -3140,6 +3356,9 @@ impl Scrubber {
             }
             self.scrub_request(&mut interaction.when);
             self.scrub_response(&mut interaction.then);
+            if let Some(link) = &mut interaction.then.link {
+                link.scrub(self);
+            }
         }
     }
 

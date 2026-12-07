@@ -1,0 +1,15 @@
+# Every clip under this folder, admitted by the text it was made from.
+# A clip is PCM 16-bit mono at 8 kHz in a WAV file with a 44-byte header.
+# `sum` is FNV-1a 64 of the file. The recipe is in README.md.
+
+[[clip]]
+name = "paris_weather"
+text = "What is the weather in Paris right now"
+bytes = 31330
+sum = "44cd6398e3e56043"
+
+[[clip]]
+name = "sea_story"
+text = "Please tell me a long story about the sea"
+bytes = 35960
+sum = "2a7fd555d980705e"

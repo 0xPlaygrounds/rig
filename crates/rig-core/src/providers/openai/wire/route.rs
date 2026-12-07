@@ -198,7 +198,7 @@ impl Wire for OpenAiWire {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = OpenAiEvent;
-    type Decoder<'id> = OpenAiDecoder;
+    type Decoder = OpenAiDecoder;
     type Reassembler = OpenAiReassembler;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -209,7 +209,7 @@ impl Wire for OpenAiWire {
         on_route!(self, wire => wire.encode(request, mode))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         match self {
             Self::Chat(wire) => OpenAiDecoder::Chat(wire.decoder()),
             Self::Responses(wire) => OpenAiDecoder::Responses(wire.decoder()),
@@ -272,7 +272,7 @@ pub enum OpenAiDecoder {
     Responses(ResponsesDecoder),
 }
 
-impl<'id> Decoder<'id, Completion> for OpenAiDecoder {
+impl Decoder<Completion> for OpenAiDecoder {
     type Event = OpenAiEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<OpenAiEvent> {
@@ -285,7 +285,7 @@ impl<'id> Decoder<'id, Completion> for OpenAiDecoder {
     fn decode(
         &mut self,
         event: OpenAiEvent,
-        out: Out<'id, Completion>,
+        out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match (self, event) {
             (Self::Chat(decoder), OpenAiEvent::Chat(event)) => decoder.decode(event, out),
@@ -297,7 +297,7 @@ impl<'id> Decoder<'id, Completion> for OpenAiDecoder {
         }
     }
 
-    fn eof(&mut self, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
         on_route!(self, decoder => decoder.eof(out))
     }
 }

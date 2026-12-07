@@ -61,6 +61,7 @@ fn cassette_response() -> CassetteResponse {
         body: None,
         body_encoding: BodyEncoding::Utf8,
         withheld: None,
+        link: None,
     }
 }
 
@@ -359,6 +360,7 @@ async fn direct_recording_keeps_a_streamed_reply() {
         scrubber: Arc::default(),
         in_flight: Arc::default(),
         started: Arc::default(),
+        marks: Arc::default(),
     };
     let sse = "data: {\"text\":\"hi\"}\n\ndata: [DONE]\n\n";
     let provider = rig_core::test_utils::MockStreamingClient {
@@ -403,6 +405,7 @@ async fn direct_recorder_omits_sigv4_headers() {
         scrubber: Arc::default(),
         in_flight: Arc::default(),
         started: Arc::default(),
+        marks: Arc::default(),
     };
 
     recorder.record_http_interaction(
@@ -654,6 +657,7 @@ async fn cassette_response_preserves_non_sse_body() {
         body: Some(r#"{"ok":true}"#.to_string()),
         body_encoding: BodyEncoding::Utf8,
         withheld: None,
+        link: None,
     };
 
     assert_eq!(
@@ -673,6 +677,7 @@ async fn cassette_response_decodes_base64_body() {
         body: Some(BASE64_STANDARD.encode([0, 159, 146, 150])),
         body_encoding: BodyEncoding::Base64,
         withheld: None,
+        link: None,
     };
 
     assert_eq!(
@@ -1076,6 +1081,183 @@ then:
         artifact_safety_failures(Path::new("dump.txt"), raw).len(),
         2
     );
+}
+
+#[test]
+fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them() {
+    let refused = |text: &str| !artifact_safety_failures(Path::new("f.yaml"), text).is_empty();
+    // A description with none of them, and a model's fingerprint, are not what the rule is for.
+    assert!(!refused(
+        "v=0 a=mid:0 a=sendrecv \"system_fingerprint\": \"fp_1\" 100%3done"
+    ));
+    // The rules a fixture had before read the text as it is, so an encoded label is not one.
+    assert!(!refused("credential%3D"));
+    assert!(!refused("bearer%20example"));
+    assert!(refused("credential=") && refused("bearer example"));
+    // An address family is a description's only with its network type and the space after it.
+    assert!(!refused("o=x 1 2 on ip4 networks, in ip6, IN IP4."));
+    for credential in [
+        "a=ice-ufrag:Ab1+",
+        "a=ice-pwd:0123456789abcdef012345",
+        "a=fingerprint:sha-256 0A:1B",
+        "A=ICE-PWD:0123456789abcdef012345",
+        // This side's addresses and a media key are a description's too.
+        "a=candidate:1 1 udp 1 192.0.2.1 9 typ host",
+        "c=IN IP4 192.0.2.1",
+        "c=IN IP6 2001:db8::1",
+        "o=- 1 1 IN IP4 192.0.2.1",
+        "o%3D-%201%201%20IN%20IP6%202001%3Adb8%3A%3A1",
+        // An address is refused by its family, whatever line holds it.
+        "a=rtcp:49170 IN IP4 192.0.2.17",
+        "a=source-filter: incl IN IP6 * 2001:db8::1",
+        "x=later in ip6 2001:db8::2",
+        // The one address line that names no family.
+        "a=remote-candidates:1 192.0.2.3 45664",
+        // Also behind a JSON escape, of a string inside a string too, and a form's `+`.
+        "c\\u003dIN IP4 192.0.2.1",
+        "a=rtcp:9 IN\\\\u0020IP6\\\\u0020::1",
+        "a\\u003dice-pwd:0123456789abcdef012345",
+        "c%3DIN+IP4+192.0.2.1",
+        "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:abcd",
+        // The same as a field of a message, in any spelling of its name.
+        "\"ice_ufrag\": \"Ab1+\"",
+        "\"icePwd\": \"0123456789abcdef012345\"",
+        "\"ice-pwd\": \"0123456789abcdef012345\"",
+        // And percent-encoded, as a header or a query holds it.
+        "a%3Dfingerprint%3Asha-256%200A",
+        "a%3dcandidate%3a1%201%20udp",
+        "c%3DIN%20IP4%20192.0.2.1",
+    ] {
+        let header = format!("header:\n- name: x-request-id\n  value: '{credential}'\n");
+        assert!(refused(&header), "{credential} in a header");
+        let body = format!("body: 'v=0\\r\\n{credential}\\r\\na=mid:0'");
+        assert!(refused(&body), "{credential} in a body");
+    }
+}
+
+#[test]
+fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_characters() {
+    /// The escape of the capital of `c` in capital hex, its backslash as `slash`.
+    fn escape(c: char, slash: &str) -> Option<String> {
+        Some(format!("{slash}u{:04X}", u32::from(c.to_ascii_uppercase())))
+    }
+    /// The percent form of the capital of `c` in capital hex, its `%` as `percent`.
+    fn coded(c: char, percent: &str) -> Option<String> {
+        Some(format!(
+            "{percent}{:02X}",
+            u32::from(c.to_ascii_uppercase())
+        ))
+    }
+    let spellings: &[(&str, fn(char) -> Option<String>)] = &[
+        ("an escape", |c| Some(format!("\\u{:04x}", u32::from(c)))),
+        ("the capital's", |c| escape(c, "\\")),
+        ("a percent", |c| coded(c, "%")),
+        ("one in small hex", |c| Some(coded(c, "%")?.to_lowercase())),
+        ("a form's plus", |c| (c == ' ').then(|| "+".to_owned())),
+        ("an escape that yields the percent", |c| coded(c, "\\u0025")),
+        ("an escape of an escape", |c| escape(c, "\\\\")),
+        ("an escaped backslash's", |c| escape(c, "\\u005C")),
+        ("a percent of a percent", |c| coded(c, "%25")),
+        ("all of them", |c| coded(c, "%25\\\\u0032\\u0035")),
+        ("a percent of the backslash of", |c| escape(c, "%5C")),
+        ("one in small hex of", |c| escape(c, "%5c")),
+        ("a percent, its hex escaped, of the backslash of", |c| {
+            escape(c, "%5\\u0043")
+        }),
+        ("an escape of each character of a percent", |c| {
+            coded(c, "%")?.chars().map(|c| escape(c, "\\")).collect()
+        }),
+    ];
+    let failures = |text: &str| artifact_safety_failures(Path::new("f.yaml"), text);
+    for pattern in SESSION_DESCRIPTION_PATTERNS {
+        for (name, spelling) in spellings {
+            let all = (pattern.chars()).map(|c| spelling(c).unwrap_or(c.into()));
+            let one = pattern.char_indices().filter_map(|(at, c)| {
+                let (before, after) = (pattern.get(..at)?, pattern.get(at + 1..)?);
+                Some(format!("x {before}{}{after} y", spelling(c)?))
+            });
+            for text in one.chain([all.collect()]) {
+                assert_eq!(failures(&text).len(), 1, "{name} in {pattern:?}: {text}");
+            }
+        }
+    }
+    // A pattern is refused whatever stands before it, as written and in each spelling.
+    for pattern in SESSION_DESCRIPTION_PATTERNS {
+        for before in ["", "%2", "%", "\\u002", "\\u00", "\\u0", "\\u", "\\\\"] {
+            let written = format!("x {before}{pattern} y");
+            assert_eq!(failures(&written).len(), 1, "{written}");
+            for (name, spelling) in spellings {
+                let all = (pattern.chars()).map(|c| spelling(c).unwrap_or(c.into()));
+                let text = format!("x {before}{} y", all.collect::<String>());
+                assert_eq!(failures(&text).len(), 1, "{name} after {before}: {text}");
+            }
+        }
+    }
+    // Nor does the order two readers decode in hide one.
+    for text in [
+        "\\u002a%3dcandidate:",
+        "\\U002a\\u003dcandidate:",
+        "\\u002a%253dcandidate:",
+        "c=%49n+ip4+192.0.2.1",
+        "x \\\"%49n ip6\\u0020::1\\\"/",
+    ] {
+        assert_eq!(failures(text).len(), 1, "{text}");
+    }
+    // Text encoded deeper than the view reads is refused for that, and plain text is not.
+    let deep = format!("c%{}3dx", "25".repeat(40));
+    assert!(failures(&deep).iter().any(|why| why.contains("too deep")));
+    // Text built to branch is refused before a 65th text is kept.
+    let branching = format!("A%{}41{}u0041", "25".repeat(6), "\\".repeat(16));
+    let (views, whole) = plain_views(&branching);
+    assert!(!whole && views.len() == 64, "{} texts", views.len());
+    assert!(
+        failures(&branching)
+            .iter()
+            .any(|why| why.contains("too deep"))
+    );
+    assert!(failures("x 100%25 a\\\\\\\\n b+c %3D\\u0041 y").is_empty());
+}
+
+#[test]
+fn the_description_rules_decode_only_the_parts_of_a_text_that_a_decoder_acts_on() {
+    let read = |text: &str| {
+        READ.set(0);
+        let failures = artifact_safety_failures(Path::new("f.yaml"), text);
+        (READ.get(), failures.len())
+    };
+    let plain = "\"Name\": \"A value, of 1+1.\"\n".repeat(4096);
+    assert_eq!(read(&plain), (plain.len(), 0));
+    // A part is decoded alone, and once however often the text holds it: as it is, folded, decoded.
+    let part = "a%3Dcandidate%3A";
+    let coded = format!("{plain},{part},{plain}{part}.");
+    assert_eq!(read(&coded), (coded.len() + 16 + 16 + 12, 1));
+    // A text that is one part is read at most 64 times beside the once.
+    let branching = format!("A%{}41{}u0041", "25".repeat(6), "\\".repeat(16));
+    let (bytes, _) = read(&branching);
+    assert!(bytes <= 65 * branching.len(), "{bytes}");
+}
+
+#[test]
+fn a_fixture_is_judged_by_the_text_its_reader_yields_as_well_as_the_text_of_its_file() {
+    let described = |name: &str, body: &str| {
+        let yaml = format!(
+            "when:\n  path: /v1\n  method: POST\n  header:\n  - name: {name}\n    value: x\n\
+             then:\n  status: 200\n  body: {body}\n"
+        );
+        let failures = cassette_safety_failures(Path::new("f.yaml"), &yaml);
+        (failures.iter().filter(|why| why.contains(" contains "))).count()
+    };
+    assert_eq!(described("x-request-id", "'c=in ip5'"), 0);
+    for escape in ["\\x49", "\\u0049", "\\U00000049"] {
+        let body = format!("\"c={escape}N IP4 192.0.2.1\"");
+        assert_eq!(described("x-request-id", &body), 1, "{escape} in a body");
+        let name = format!("\"x-{escape}ce-ufrag\"");
+        assert_eq!(described(&name, "'{}'"), 1, "{escape} in a name");
+    }
+    // Outside double quotes the same characters are no escape, and the reader yields them as they are.
+    assert_eq!(described("x-request-id", "'c=\\x49N IP4 192.0.2.1'"), 0);
+    assert_eq!(described("x-request-id", "c=\\x49N IP4 192.0.2.1"), 0);
+    assert_eq!(described("x-\\x49ce-ufrag", "'{}'"), 0);
 }
 
 #[test]

@@ -534,3 +534,35 @@ fn an_embedding_model_of_unknown_width_has_no_dims() {
     assert_eq!(described(10)["dims"], 10);
     assert_eq!(described(0).get("dims"), None);
 }
+
+#[test]
+fn a_written_reply_logs_what_its_fold_reported_when_its_items_leave() {
+    use crate::completion::FinishReason;
+    use crate::test_utils::TraceCapture;
+
+    let origin = crate::message::Origin::new("example.api", "example", "example-1");
+    let Reply::Stream(stream) = Reply::written(origin, |writer| async move {
+        let reason = Some(FinishReason::Other("odd".to_owned()));
+        let finish = Finish {
+            reason,
+            ..Finish::default()
+        };
+        writer.finish(finish).await.expect("open");
+    }) else {
+        panic!("a written reply is a stream");
+    };
+    let capture = TraceCapture::default();
+    let sent: Vec<_> =
+        tracing::subscriber::with_default(capture.subscriber(), || block_on(stream.collect()));
+    assert!(
+        matches!(sent.last(), Some(Ok(Relayed::Done(_)))),
+        "{sent:?}"
+    );
+    let warnings = capture.warnings();
+    let unknown = "the provider ended the reply with an unknown finish reason";
+    let told = |warning: &String| warning.starts_with(unknown) && warning.contains("reason=odd");
+    assert!(
+        warnings.len() == 1 && warnings.iter().all(told),
+        "{warnings:?}"
+    );
+}

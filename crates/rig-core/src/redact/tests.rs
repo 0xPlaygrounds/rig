@@ -14,6 +14,7 @@ fn every_kind_is_found_by_its_shape_and_redacted() {
             Kind::OpenAiApiKey,
         ),
         ("sk-svcacct-abcdefghijklmnop1234", Kind::OpenAiApiKey),
+        ("ek_68af296e8e408191a1120ab6383263c2", Kind::OpenAiApiKey),
         (
             "sk-abcdefghijklmnopqrstuvwxyz1234567890",
             Kind::OpenAiApiKey,
@@ -77,6 +78,7 @@ fn every_kind_is_found_by_its_shape_and_redacted() {
 fn only_a_whole_token_of_a_key_shape_is_a_key() {
     let harmless = [
         "the sk-etch marker is harmless",
+        "ek_short and week_68af296e8e408191a1120ab6383263c2 are no token",
         "sk-12345678901234567890123456789012345",
         "rig-file-id-page-two-verifier-8c27 file_011Cb1W1wnAxQP1a6AuVcPx5",
         "ErUBCkYIBRgCIkAIzaSyExampleSecretToken1234567890ABCDEFGHIJAKIA0123456789ABCDEFsk-proj-notakeyhereatall0123456789abcdef",

@@ -26,6 +26,7 @@ More information about this crate can be found in the [crate documentation](http
 - 10+ vector store integrations, all under one singular unified interface
 - Full support for LLM completion and embedding workflows
 - Support for transcription, audio generation and image generation model capabilities
+- Live voice sessions with OpenAI Realtime, GPT Live and Gemini Live over a WebSocket, and with the first two over WebRTC: one request and event vocabulary (`live`), with audio in and out, a cut, and tool calls
 - Integrate LLMs in your app with minimal boilerplate
 - Builds for browser WASM (`wasm32-unknown-unknown`); WASI is not supported
 
@@ -290,3 +291,122 @@ retargeted by an invalid handle. A 403 or 404 on an existing handle maps to
 `ProviderError::CacheExpired`, preserving the provider's reply because 403 can
 also indicate credential or quota problems. Cache creation does not apply this
 mapping, so authorization failures do not become recreation loops.
+
+## Live voice
+
+`rig_core::live` is the vocabulary of a live voice session: an app sends
+`LiveRequest` (microphone audio, text, a cut, a tool result, a close) and reads
+`LiveEvent` (what was heard and said, a reply's audio as `AudioChunk`s placed in
+their reply, tool calls, how each reply ended, the provider's errors). Each
+provider is one machine that, on a wire with audio in its events, implements `Voice`:
+`providers::openai::realtime::Realtime`, `providers::openai::gpt_live::GptLive`
+and `providers::gemini::live::GeminiLive`. A `Session` runs a machine on a
+link; `link::socket::Sockets` opens one over a WebSocket backend, and the
+provider's configuration builds the handshake request.
+
+```rust,no_run
+use rig_core::link::socket::Sockets;
+use rig_core::live::{LiveEvent, LiveRequest, LiveSetup};
+use rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
+use rig_core::session::{Clock, Session};
+
+# async fn talk(backend: impl rig_core::ws_client::WebSocketClientExt) -> Result<(), Box<dyn std::error::Error>> {
+let (config, model) = (OpenAIConfig::from_env()?, "gpt-realtime-mini");
+let setup = LiveSetup { model: model.into(), instructions: "Be brief.".into(), ..LiveSetup::default() };
+let clock = web_time::Instant::now();
+let mut session = Session::open(Realtime::new(setup), &Sockets::new(backend), config.realtime_socket(model)?);
+while session.turn(&clock).await?.is_continue() {
+    while let Some(event) = session.event() {
+        match event {
+            // A request before `Ready` is refused, all but a close and a
+            // call's track frame: the setup is the first frame.
+            LiveEvent::Ready { .. } => {
+                drop(session.command(clock.now(), LiveRequest::Text("Say hello.".into()))?);
+            }
+            LiveEvent::Said { text, .. } => print!("{text}"),
+            LiveEvent::ReplyEnded { .. } => drop(session.command(clock.now(), LiveRequest::Close)?),
+            _ => {}
+        }
+    }
+}
+# Ok(())
+# }
+```
+
+A reply's audio can arrive faster than it plays: Realtime and Gemini Live
+send it ahead, GPT Live at the pace of speech. When the person speaks over a
+reply, the app drops what its player has queued and sends `LiveRequest::Cut`
+with how much was heard: the machine emits no more audio of that reply and
+announces no new tool call of it, and where the provider keeps what was said
+(Realtime) it is truncated there, item by item. The calls the reply made take
+no result if it has not ended. A cut after the reply's end changes none of
+its calls: those the end left waiting still wait, and those it retired take
+no result. Every end of a turn retires them on Gemini Live, the provider's
+cancelling on Realtime, no end on GPT Live. A transcript that comes for a cut
+reply before its end is still told as `Said`. GPT Live and Gemini Live
+interrupt their own reply and take no cut from the client; the event is
+`NotTruncated`. A reply owns its audio and its tool calls: audio and a tool
+call that come for a reply that was cut or ended are dropped, a tool result
+for a call that does not wait is `LiveError::UnknownCall`, and a session that
+would have to forget a reply in progress or a waiting call fails instead.
+The same names differ in reach by provider: GPT Live takes text only with a
+Responses backend, names no tool in its call, and reports no start of
+speech; Gemini Live reports the person only when it interrupts a reply. The
+examples in `examples/live_voice` speak a WAV file and write the answer to one.
+
+### Over WebRTC
+
+Realtime and GPT Live also run over a peer connection: the events on its
+data channel, the audio on its tracks. The machine is the same one, built
+for that wire, and what differs is where three things travel.
+
+```rust,ignore
+// Before: a WebSocket. The machine sends the setup and carries the audio.
+let machine = Realtime::new(setup);
+let session = Session::open(machine, &sockets, config.realtime_socket(model)?);
+
+// After: a call. The offer carries the setup, and the tracks carry the audio.
+let (machine, offered) = Realtime::for_call(setup, AudioFormat::pcm16(8_000));
+let exchange = async |offer| config.realtime_offer(&offered, offer)?.post(&http).await;
+let connection = rig_webrtc::WebRtc::new(socket, clock).label("oai-events").dial(exchange).await?;
+let session = Session::new(machine, connection.channel.opening());
+```
+
+- **The setup** goes with the offer (`OpenAIConfig::realtime_offer`,
+  `OpenAIConfig::live_offer`, posted with `live::Offer::post`), so the
+  machine sends none on the channel.
+- **The microphone** is the track the app sends on. `LiveRequest::Audio` is
+  refused on this wire.
+- **A reply's audio** is the track the app reads. A track names no reply,
+  so the app hands each decoded frame to the machine as
+  `LiveRequest::Track` and the machine places it by its own rule. Realtime
+  places it in the reply the provider said it plays (from its
+  `output_audio_buffer.started` until its stop, its clearing or the reply's
+  end), and holds back and counts (`held()`) a frame handed over outside any. GPT Live
+  places it in the reply whose sound it is: sound after silence begins a
+  reply, as a transcript or a delegation does, and silence between replies
+  is no reply's and is not counted. The events and the track are two
+  orderings with nothing between them: a frame still on its way when the
+  next reply begins may be placed in that one, so stop the lane the track
+  is read on when a reply is cut.
+
+On a Realtime call a reply ends at the provider's `response.done`. Where the
+provider still plays it at a `response.done` that does not cancel it, it
+ends when that playing stops, is cleared or gives way to the next reply's. A
+tool result goes at that end. A cut of the reply the provider plays has it
+drop the rest (`output_audio_buffer.clear`); the cut's `played` is not sent: the
+provider knows what it played, so it truncates its own record, and where it
+did is told as `Truncated` for a reply that was cut. A reply whose audio the
+provider cleared before it ended is cut from then: it ends as `Cut` whatever
+status the provider then reports, and its tool calls take no result.
+
+A server can attach a second connection to a Realtime call by the id of the
+offer's answer: `Session::open(Realtime::sideband(setup), &sockets,
+config.realtime_sideband(call_id)?)`. That machine sets the fields its setup
+holds and leaves the rest as the call has them, reads the call's events, and
+takes `Text`, `ToolResult` and `Close`. It hears and plays nothing: once it
+is ready, `Audio`, `Track`, `EndOfSpeech` and `Cut` are
+`LiveError::Unsupported` there, and `NotReady` before. A tool
+result one connection gave settles the call on the other, where a second
+result is `LiveError::UnknownCall`. The `*_webrtc` and `*_sideband` binaries
+of `examples/live_voice` run each.

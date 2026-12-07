@@ -342,6 +342,42 @@ async fn an_in_band_error_envelope_fails_the_turn() {
     assert!(response.finish().await.is_err());
 }
 
+/// The envelope's warning is logged when the reply's items are taken:
+/// classifying the frame, which a step does, logs nothing.
+#[tokio::test]
+async fn an_in_band_error_envelope_is_logged_when_its_error_is_taken_not_in_the_step() {
+    const BODY: &str = "data: {\"error\":{\"message\":\"rate limited\"},\"choices\":[]}\n\n";
+    let capture = crate::test_utils::TraceCapture::default();
+    let _logged = tracing::subscriber::set_default(capture.subscriber());
+    let envelope = serde_json::json!({"error": {"message": "rate limited"}, "choices": []});
+    let classified = wire().decoder().classify(frame(&envelope));
+    assert!(matches!(
+        classified,
+        WireEvent::Known(ChatEvent::Failure(_))
+    ));
+    assert!(capture.warnings().is_empty(), "{:?}", capture.warnings());
+
+    let bound = crate::driver::Model::new(
+        wire(),
+        MockStreamingClient {
+            sse_bytes: Bytes::from_static(BODY.as_bytes()),
+        },
+    );
+    let mut response = bound.stream(prompt("hi")).expect("the stream opens");
+    let mut failures = 0;
+    while let Some(item) = response.next().await {
+        failures += usize::from(item.is_err());
+    }
+    let warnings = capture.warnings();
+    assert_eq!((failures, warnings.len()), (1, 1), "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.contains("rate limited")),
+        "{warnings:?}"
+    );
+}
+
 /// An in-band envelope whose numeric `code` is an HTTP status (OpenRouter
 /// and other compatible gateways send `{"error":{"code":429}}` on a 200
 /// stream) gets the verdict and code that status gets, as Gemini's stream

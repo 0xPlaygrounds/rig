@@ -1,9 +1,11 @@
 //! The integration tests of rig-core, one module per suite, linked into one
-//! binary. The websocket suites need the `tungstenite` feature.
+//! binary. The websocket session suite needs the `kit` feature, and the
+//! websocket conformance suite the `tungstenite` feature.
 
 mod custom_token_store;
 mod macro_hygiene;
 mod model_listing_warnings;
+#[cfg(feature = "kit")]
 mod openai_responses_websocket;
 mod out_of_tree_decoder;
 mod provider_config_base_url_env;

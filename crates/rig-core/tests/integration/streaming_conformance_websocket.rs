@@ -2,7 +2,7 @@
 //!
 //! End-to-end over the REAL tungstenite backend and a local websocket server:
 //! this is the suite that proves the bundled backend delivers the wire
-//! faithfully. The protocol itself is tested against an in-memory connection in
+//! faithfully. The protocol itself is tested against the kit's memory link in
 //! rig-core.
 //!
 //! The frames are the shared OpenAI Responses fixture's, re-wrapped as one
@@ -12,8 +12,8 @@
 //! ws server) and replays the observed events through the Responses wire's
 //! decoder via `drain_openai_responses_websocket_events`.
 //!
-//! A corrupt frame fails the websocket session (`fail_session`) and ends the
-//! turn, as a corrupt frame ends every reply.
+//! A corrupt frame fails the websocket session and ends the turn, as a
+//! corrupt frame ends every reply.
 
 #![cfg(not(target_family = "wasm"))]
 use futures::{SinkExt, StreamExt};

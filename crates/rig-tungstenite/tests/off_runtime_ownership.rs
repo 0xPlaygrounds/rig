@@ -10,10 +10,9 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use bytes::Bytes;
+use futures::SinkExt as _;
 use rig_http::http_client::{NoBody, Request};
-use rig_http::ws_client::{
-    ConnectOptions, Frame, WebSocketClientExt as _, WebSocketConnection as _,
-};
+use rig_http::ws_client::{ConnectOptions, Frame, WebSocketClientExt as _};
 use rig_tungstenite::TungsteniteClient;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -235,14 +234,14 @@ fn a_dropped_stalled_connection_releases_the_socket() {
             .expect("the session should connect off-runtime");
 
         let payload = Bytes::from(vec![0u8; STALLED_PAYLOAD]);
-        let mut sending = connection.send(Frame::Binary(payload));
-        match futures::future::select(sending.as_mut(), arrival).await {
+        let mut sending = connection.sink.send(Frame::Binary(payload));
+        match futures::future::select(&mut sending, arrival).await {
             futures::future::Either::Right((arrival, _)) => arrival.expect("write reached peer"),
             futures::future::Either::Left(_) => panic!("write completed before stall observation"),
         }
         let stalled = rig_http::wasm_compat::timeout(
             Duration::from_millis(200),
-            sending.as_mut(),
+            &mut sending,
         )
         .await;
         assert!(

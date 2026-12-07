@@ -34,6 +34,7 @@ fn write_fixture(root: &Path, scenario: &str, answers: &[&str]) {
                 body: Some((*answer).into()),
                 body_encoding: BodyEncoding::Utf8,
                 withheld: None,
+                link: None,
             },
         })
         .collect();

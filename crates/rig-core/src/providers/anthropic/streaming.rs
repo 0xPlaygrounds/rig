@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use crate::completion::{FinishReason, token_sum};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{CallId, DocumentRange, Source, SourceLocation, ToolName};
+use crate::message::{DocumentRange, Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire;
@@ -354,7 +354,7 @@ impl MessagesDecoder {
                 let input = block.get("input").cloned().unwrap_or_default();
                 match ToolName::new(block.str("name").unwrap_or_default()) {
                     Ok(name) => {
-                        let id = CallId::from_wire(&id);
+                        let id = out.call_id(&id);
                         out.open(index, Block::Call { id, name }, block)?;
                     }
                     // A nameless call: the writer drops it with a warning.
@@ -652,7 +652,7 @@ impl MessagesDecoder {
     }
 }
 
-impl<'id> Decoder<'id, Completion> for MessagesDecoder {
+impl Decoder<Completion> for MessagesDecoder {
     type Event = MessagesEvent;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<MessagesEvent> {
@@ -670,7 +670,7 @@ impl<'id> Decoder<'id, Completion> for MessagesDecoder {
     fn decode(
         &mut self,
         event: MessagesEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event.kind() {
             "message" => return self.whole(event.fields, out),

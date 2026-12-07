@@ -62,7 +62,7 @@ fn a_span_must_cover_the_text_the_provider_quoted() {
 #[test]
 fn attach_keeps_whole_block_citations_and_drops_unresolved_ones() {
     let mut text = Text::new(TEXT);
-    attach(
+    let dropped = attach(
         &mut text,
         Vec::new(),
         vec![
@@ -76,8 +76,6 @@ fn attach_keeps_whole_block_citations_and_drops_unresolved_ones() {
                 vec![url("https://c.example")],
             ),
         ],
-        "test",
-        0,
     );
     let cited: Vec<_> = text
         .citations()
@@ -85,6 +83,7 @@ fn attach_keeps_whole_block_citations_and_drops_unresolved_ones() {
         .map(|citation| text.cited(citation))
         .collect();
     assert_eq!(cited, [Some(TEXT), Some("Dock Seven")]);
+    assert_eq!(dropped.len(), 1, "the unresolved one is reported");
 }
 
 #[test]

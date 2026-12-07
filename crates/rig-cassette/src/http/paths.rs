@@ -80,6 +80,7 @@ fn write_fixture(root: &Path, scenario: &str, response: &str) {
             body: Some(response.into()),
             body_encoding: BodyEncoding::Utf8,
             withheld: None,
+            link: None,
         },
     }];
     fs::write(path, serialize_cassette_interactions(&interactions)).expect("write fixture");

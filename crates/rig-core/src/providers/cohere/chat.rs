@@ -403,7 +403,7 @@ impl Wire for NativeChat {
     type Payload = Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = super::streaming::ChatEvent;
-    type Decoder<'id> = ChatDecoder;
+    type Decoder = ChatDecoder;
     type Reassembler = super::streaming::document::ChatResponse;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -431,7 +431,7 @@ impl Wire for NativeChat {
         Ok(Encoded::new(request, framing).with_request_id_header(Some(REQUEST_ID_HEADER)))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         ChatDecoder::default()
     }
 }

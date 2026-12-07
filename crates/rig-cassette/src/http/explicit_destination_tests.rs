@@ -91,6 +91,7 @@ async fn replaying_an_explicit_path_ignores_the_fixture_layout_and_never_snapsho
             body: Some(json!({"text": "replayed"}).to_string()),
             body_encoding: BodyEncoding::Utf8,
             withheld: None,
+            link: None,
         },
     };
     fs::write(&path, serialize_cassette_interactions(&[interaction])).expect("write fixture");

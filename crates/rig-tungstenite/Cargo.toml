@@ -28,6 +28,10 @@ rig-http = { path = "../rig-http", version = "0.47.2", features = ["tokio"] }
 tokio = { workspace = true, features = ["net"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
 
+# `TCP_NOTSENT_LOWAT`, which neither the standard library nor tokio sets.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+socket2 = { workspace = true, features = ["all"] }
+
 [dev-dependencies]
 # Test-only: the crate's own surface speaks `rig_http::ws_client` types, so
 # neither reaches a downstream build.

@@ -132,6 +132,15 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
         })
         .collect();
     let text = render(&index);
+    // The index copies request lines out of fixtures, so it is scanned as they are.
+    let hits = super::scan::scan(&text, &super::scan::exported_secrets());
+    if let Some(hit) = hits.first() {
+        return Err(format!(
+            "the index would hold {} hit(s) of the fixture scan, the first a {}; it is not written",
+            hits.len(),
+            hit.kind
+        ));
+    }
     if check {
         if committed.as_ref() != Some(&index) {
             failures.push(format!(

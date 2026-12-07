@@ -130,7 +130,8 @@ mode and exact path: a live capture records into a candidate path, and a
 verification pass replays with `CassetteMode::Replay` even when the environment
 asks for recording, so a candidate is never implicitly promoted to a fixture.
 While a live run is in progress, `checkpoint_recording` writes the completed,
-scrubbed exchanges to a partial path without finalizing the recording.
+scrubbed exchanges to a partial path without finalizing the recording. A
+session that dialled a link has no checkpoint: it writes nothing.
 
 `RIG_CASSETTE_SNAPSHOTS` is off unless set. With `check`, a replay session
 also compares each request body with the fixture's request snapshot,
@@ -215,7 +216,212 @@ client. A transport of its own, such as the Bedrock connector, hands its
 exchanges to `DirectRecorder::record_http_interaction`. A `direct_http`
 multipart request is only logged in the ledger. A websocket upgrade reaches
 the provider as a plain request: a rejected handshake is recorded like any
-reply, and an accepted one cannot be recorded.
+reply. An accepted one is a link, recorded through `ProviderCassette::links`.
+
+### Links
+
+A two-way link is recorded as the reply to the request that opened it. The
+interaction's `then` holds `link` beside the status and headers: a format
+number and one tape of the connection's messages in both directions, in the
+order the session saw them.
+
+```yaml
+when: {path: /v1/socket, method: GET}
+then:
+  status: 101
+  link:
+    v: 1
+    tape:
+    - {dir: down, us: 812004, open: {}}
+    - {dir: up, us: 812377, text: '{"type":"ask","n":1}'}
+    - {dir: down, us: 1190112, text: '{"type":"done"}'}
+    - {dir: up, us: 1190500, close: {}}
+    - {dir: down, us: 1228400, close: {code: 1000, reason: ''}}
+```
+
+An entry has `dir` (`up` from this side, `down` from the peer), `us` (whole
+microseconds since the session's one `Links::drive` began, never decreasing) and exactly one of
+`open`, `text`, `close` and `end`. Entry 0 is the connection's `open`. A tape holds
+at most one `up` close and exactly one `down` close, after which that side
+sent nothing, or in its place one `end` as the last entry: the stream ended
+with no close frame after this side's close. Replay refuses the dial of a
+tape that ends with `end` unless the wire's `classify` keeps `Message::End`. A `text` may also hold
+`binary: true`, a message the peer sent as a binary message that is UTF-8, and
+`media`, described below. A rejected dial recorded
+through `Links` is `link: {v: 1, rejected_us: 1200}` beside the refusal: the
+microseconds, counted the same way, at which the refusal came. A reader
+refuses any other `v`, an unknown key, and a tape that breaks these rules. The
+recorder and the committed-fixture check refuse a fixture that holds a link
+and is over 262,144 bytes; replay itself reads a longer one. The peer's pings
+and pongs and the backend's reply to a peer's close are not recorded.
+
+The engine names no provider. A wire's test support writes its `LinkRules`
+once, and the cell runs inside the driver:
+
+```rust,ignore
+let links = cassette.links(RULES, live_backend);
+let (sockets, clock) = (links.clone(), links.clone());
+links.drive(async move { /* sessions on `sockets`, timed by `clock` */ }).await;
+cassette.finish().await;
+```
+
+Call `drive` once for a cassette session: time zero is the first call's start.
+
+Recording dials the real upstream origin with `live_backend` and copies each
+message to the tape as the session hands it over or reads it: a message it
+sends is held once the live socket took it. The rules and the capture share
+one checked decode of each message, which reads its text twice; the session's
+last scrub decodes what is held again. One more pass over each message comes
+first: a syntax check that builds no value and has no limit of depth or of a
+number's size. Text that is not one complete JSON document is plain text to the
+rules, a fragment that repeats a key included. A document that repeats a key,
+or that the decode cannot hold (a number out of range, nesting past its limit),
+refuses the recording, and on replay it matches no entry.
+`LinkRules::before_send` may refuse a text message or a close by returning
+`false`. `LinkRules::classify` names the layout a message is held by:
+`Layout::Whole`, or `Layout::Fields` with the fields kept, by JSON pointer
+and type. A kind with no layout, a field, a list or an object outside its
+layout (but not the message itself, as an empty list or object), a message
+with a duplicate key, a binary message from this side or one from the peer
+that is not UTF-8, a ping or pong from this side, a payload no layout declared
+as media, and text the committed-fixture check refuses after scrubbing each
+refuse the recording. What this side sends is then not forwarded. What
+the peer sent still reaches the session, which reads it, and the recording is
+refused. So do a transport error on a read or a write, a dial dropped before
+its reply, a dial whose method or a query's name is a credential (checked
+before the dial is made, and again when the session finishes, by which time
+its messages may have named one), a link
+that ended with no close from the peer (unless this side had closed and
+`classify` keeps `Message::End`), and one still open five seconds
+after the test ended. While recording, the session gets a transport error
+by its kind and without its text.
+
+When a session that dialled a link finishes, every value its scrubber learned
+as a secret is searched for in the fixture it would write. A message the session
+sent is held as replay will hold the same send, scrubbed by what the dial and
+the link's own sends name and by nothing the session learned elsewhere: one
+holding a value the peer or another exchange named a secret, before it was sent
+or after, refuses the recording. The fixture is read
+as written, in every key, string and number it parses to, and in each base64
+body decoded as text. Each text read gives more texts to read: itself
+percent-decoded whole, with `+` kept and with `+` read as a space, itself with
+its JSON string escapes undone, and each number in it as JSON writes it. So a
+value is found under any number of those layers, whether or not the text is
+JSON, is complete, or repeats a key. Each distinct text is read once. The
+search stops at the first value found, or when the next text would take it
+past 64 bytes read for each byte it was given. Either refuses the recording
+with the same sentence, so a refusal does not prove a secret was found: text
+with that many distinct decodings is refused unread. Only the marks are kept,
+and not those that fail the same search. Each refusal's text passes it too,
+and so does the sentence said for a withheld refusal, which becomes `??` when
+it fails. The search finds a value by the scrubber's own matching rules, which
+match a secret shorter than eight characters at word boundaries only. It does
+not find a value spelled another way: in base64 outside a fixture body, in
+hex, in another letter case, or cut short.
+
+Text of a message or of a close reason is held only after the scrubber read
+the whole of it, so a credential one field names is removed from every
+field. A failed test or a refused recording that dialled a link keeps no
+exchange at all, HTTP ones included: its attempt file holds one line for the
+dial and one for each entry reached, with the exchange's number, the entry's
+number, direction and kind, and the engine's name for what refused it
+(`before_send`, `classify`, `layout`, `duplicate key`, `json limit`, `binary`,
+`control`, `payload`, `unsafe`, `transport error`). Text with an object key that begins
+`$serde_json::private::`, at any depth, is not JSON to the scrubber or to a
+comparison: serde_json reads an object whose first key is one of those
+markers as the JSON its string holds, and which ones depends on its features.
+A link message or close reason that is such a document is refused as `json limit`,
+and one that repeats a key as `duplicate key`. A string value, an SSE `data` field and a body of no JSON media type
+are scrubbed and compared as the text they are; where the body or `data` field
+also repeats a key the body is withheld, as any that repeats one is. A body of a JSON
+or JSON lines media type is withheld, and so is the whole of a multipart body
+with a part that would itself be withheld and, with the `bedrock` feature, of
+an event stream with such a payload: the fixture keeps the body's length and
+content type, and replay refuses the exchange. Its messages name no request line. A replay that fails
+names entries, directions, kinds and, for a mismatch, the JSON
+pointer of the first difference by the recording's keys, and no value.
+
+A recording that holds a link is written to its fixture only when
+`RIG_CASSETTE_LINK_REPLAY` is set, and is refused otherwise. `cargo xtask cassette record` sets it, then replays the test with
+no key and restores the fixture if that replay fails.
+
+A rejected dial is answered at its recorded time on the link clock, so a
+connect timeout that is shorter comes first, as it does for an accepted one.
+Its body is captured as an HTTP reply's is, and so are its headers: replay
+returns the ones the response header allowlist kept, so never the live reply's
+`content-length`, `connection` or `upgrade`. One that is withheld is no reply
+to serve: replay fails that dial at once, naming no request line, and `finish`
+reports it.
+
+Audio in a field a layout declares is never held. A field a layout lists as
+`Kind::Media` is base64: the recorder decodes it, leaves `""` in the text, and holds a
+descriptor in the entry's `media`: the field's JSON pointer (`at`), the
+decoded length (`bytes`), and
+`zero: true` when every byte is zero. One payload decodes to at most
+1,048,576 bytes. Two descriptors never name one field. After the layout ran,
+the gate refuses a run of 512 or more characters of the base64 alphabet
+under any layout: in a string or a key, alone or inside a longer string, also
+when it is wrapped into lines, and in text that is not JSON. The
+committed-fixture check refuses a tape that holds one, in a message or a
+close reason, and a tape with a message or a close reason recording refuses as a document: one
+that repeats a key or that the decode cannot hold. That is a backstop,
+not a proof: a shorter fragment in a field kept by `Layout::Whole` passes it,
+so a wrapper gives every kind that can hold audio a `Layout::Fields`, and
+keeps whole only kinds that cannot. On replay a `down`
+entry's media is rebuilt to its length, as zeros when `zero` and as the byte
+`0x01` otherwise, so a test asserts lengths, positions and silence, never
+samples. A message the session sends is described the same way and compared
+with its entry by length and silence, never by its samples: where the texts
+agree, audio of another length at a media field, or silence where there was
+sound, is a `LinkFault::Mismatch` at `/media`. A send the recorder would refuse, audio
+at another field among them, matches no entry: a `LinkFault::Mismatch` with an empty
+pointer, once it is of the kind of the next `up` entry and that entry's
+`needs` were read. Its kind and its `needs` are checked first, as
+`LinkFault::Unexpected` and `LinkFault::Early`. A cell's microphone is a committed synthetic clip
+from `fixtures/clips`, admitted by the text it was made from in `clips.toml`;
+the safety suite checks the folder against that list in every feature set.
+
+Replay returns taped sockets. A dial matches only an interaction with
+`then.link`, by the request line, and an HTTP request never matches one. A
+dial whose `open` is due after its connect timeout on the link clock fails as
+timed out, and leaves its tape unplayed. A failure is `CassetteError::Link`,
+with the fixture's path and a `LinkFault`. On a tape:
+
+- the k-th message the session sends is held as the recorder holds a send, by
+  the same rules, and compared with the k-th `up` entry: JSON as canonical JSON, text that is not JSON as the same
+  text, and a close by its code and the reason its layout keeps
+  (`LinkFault::Mismatch` names the JSON pointer of the first difference, or `/media`
+  for audio that differs in a message whose text agrees;
+  `LinkFault::Unexpected` is a send the tape does not hold next, a binary message,
+  ping or pong among them);
+- `down` entries are delivered in tape order, each only after every earlier
+  send that `LinkRules::causes` marks, and every earlier close, was made; an
+  `end` ends the stream;
+- a send like the first of a pair in `LinkRules::needs` is `LinkFault::Early` unless
+  the nearest earlier event like the second, if there is one, was read;
+- `finish` fails with the first failure a link kept, and otherwise with
+  `LinkFault::Unplayed` while an entry was not played.
+
+A number in JSON is compared as decoded, not as written. The rest of this
+paragraph holds in a build without serde_json's `arbitrary_precision` feature.
+The decoder holds an integer or an `f64`: an integer when the number has no
+fraction or exponent and fits `u64`, or `i64` below zero; otherwise the nearest
+`f64`, which `-0` is too. An integer equals only the same integer and a float
+only an equal float. So `1.0` is not `1`, `1e2` is not `100` and `-0` is not
+`0`, while `-0`, `0.0` and `-0.0` are equal, as are two decimals that decode to
+one float.
+
+No rule reads a recorded time. Replay time is virtual: `Links` is a
+`rig_core::session::Clock` that only `Links::drive` moves. The driver polls
+the body, and when it is pending and nothing woke it, makes the earliest
+thing happen: a tape's next deliverable entry, or the clock's earliest timer,
+an entry first at the same instant. When no entry can be delivered and no
+timer is left to fire it fails with `LinkFault::Stalled`, naming the entry a missing
+send holds back, if there is one. So the body holds every session and its
+waits in the one future the driver polls, and makes no HTTP call: a taped
+socket's reader or a timer polled outside it is `LinkFault::Undriven`. A body that
+wakes itself for ever is not a stall: only a runner's own time limit, such as
+nextest's, ends it.
 
 The recorder appends every created stored response, file, cache,
 interaction, conversation and vector store to the `ledger` module's

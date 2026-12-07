@@ -261,7 +261,7 @@ impl Wire for Images {
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
     type Event = Value;
-    type Decoder<'id> = DocumentDecoder<ImageGeneration, Value>;
+    type Decoder = DocumentDecoder<ImageGeneration, Value>;
     type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -278,7 +278,7 @@ impl Wire for Images {
 
     /// The first non-thought image; missing image data and invalid base64
     /// are response errors.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         DocumentDecoder::new(super::completion::classify_reply, |reply| image_of(&reply))
     }
 }

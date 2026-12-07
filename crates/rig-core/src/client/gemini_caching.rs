@@ -179,7 +179,7 @@ where
         };
         let mut frames = opened.frames;
         let mut body = String::new();
-        while let Some(frame) = frames.next().await {
+        while let Some(frame) = frames.next_frame().await {
             match frame {
                 Ok(frame) => body.push_str(&frame.as_str()),
                 Err(error) => {
@@ -418,7 +418,7 @@ where
             };
             let mut opened: Opened<WireFrame> = this.inner.send(sent, exchange.clone()).await?;
             if let Some(lease) = read.clone() {
-                let first = opened.frames.next().await;
+                let first = opened.frames.next_frame().await;
                 let forbidden = matches!(
                     &first,
                     Some(Err(error)) if error.provider_response_status() == Some(http::StatusCode::FORBIDDEN)
@@ -430,9 +430,7 @@ where
                     opened = this.inner.send(inline, exchange).await?;
                 } else {
                     this.book.touched(&lease);
-                    let rest =
-                        std::mem::replace(&mut opened.frames, Box::pin(futures::stream::empty()));
-                    opened.frames = Box::pin(futures::stream::iter(first).chain(rest));
+                    opened = opened.map_frames(|rest| futures::stream::iter(first).chain(rest));
                 }
             }
 

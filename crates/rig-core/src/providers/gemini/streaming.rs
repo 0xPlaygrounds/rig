@@ -16,9 +16,10 @@ use super::completion::blocked_prompt_error;
 use super::completion::{map_google_finish_reason, usage_of};
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::message::{CallId, DocumentSourceKind, Image, ImageMediaType, MimeType, ToolName};
+use crate::message::{DocumentSourceKind, Image, ImageMediaType, MimeType, ToolName};
 use crate::operation::{Block, Completion, Finish};
 use crate::providers::internal::wire;
+use crate::wire::reply::Note;
 use crate::wire::{Decoder, Flow, Out, WireCitation, WireEvent, WireFrame};
 
 /// The recognizability markers of a `streamGenerateContent` chunk: every
@@ -76,7 +77,7 @@ pub struct GenerateContentDecoder {
     recitations: Vec<(usize, WireCitation)>,
 }
 
-impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
+impl Decoder<Completion> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<GenerateContentChunk> {
@@ -93,7 +94,7 @@ impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
     fn decode(
         &mut self,
         GenerateContentChunk(data): GenerateContentChunk,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let mut data = Value::Object(data);
         // The parts move into their blocks; the rest of the chunk is read
@@ -103,17 +104,16 @@ impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
             .map(Value::take);
         // Gemini repeats both on every chunk. Record a value when it changes:
         // every span record counts against the exporter's attribute limit.
-        let span = tracing::Span::current();
         if let Some(id) = data.str("responseId").filter(|id| !id.is_empty())
             && self.response_id.as_deref() != Some(id)
         {
-            span.record("gen_ai.response.id", id);
+            out.note(Note::Record("gen_ai.response.id", id.to_owned()));
             self.response_id = Some(id.to_owned());
         }
         if let Some(model) = data.str("modelVersion").filter(|model| !model.is_empty())
             && self.model_version.as_deref() != Some(model)
         {
-            span.record("gen_ai.response.model", model);
+            out.note(Note::Record("gen_ai.response.model", model.to_owned()));
             self.model_version = Some(model.to_owned());
         }
         if let Some(usage) = data.get_mut("usageMetadata") {
@@ -187,14 +187,14 @@ impl<'id> Decoder<'id, Completion> for GenerateContentDecoder {
 
     /// Gemini ends a reply at EOF, not at its first finish reason: a
     /// hosted-tool round can report one before more content arrives.
-    fn eof(&mut self, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
         self.end(out)
     }
 }
 
 /// A transport that delivers each reply message as its REST chunk, such as
 /// an SDK's reply transcoded once, hands the decoder the chunk itself.
-impl<'id> Decoder<'id, Completion, GenerateContentChunk> for GenerateContentDecoder {
+impl Decoder<Completion, GenerateContentChunk> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
 
     fn classify(&self, chunk: GenerateContentChunk) -> WireEvent<GenerateContentChunk> {
@@ -204,12 +204,12 @@ impl<'id> Decoder<'id, Completion, GenerateContentChunk> for GenerateContentDeco
     fn decode(
         &mut self,
         chunk: GenerateContentChunk,
-        out: Out<'id, Completion>,
+        out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
-        Decoder::<'id, Completion>::decode(self, chunk, out)
+        Decoder::<Completion>::decode(self, chunk, out)
     }
 
-    fn eof(&mut self, out: Out<'id, Completion>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, Completion>) -> Result<Flow, ProviderError> {
         self.end(out)
     }
 }
@@ -323,14 +323,16 @@ impl GenerateContentDecoder {
             let Ok(name) =
                 ToolName::new(call.get("name").and_then(Value::as_str).unwrap_or_default())
             else {
-                tracing::warn!("Gemini sent a function call without a name; nothing can answer it");
+                out.note(Note::Warn(
+                    "Gemini sent a function call without a name; nothing can answer it",
+                ));
                 return Ok(());
             };
             // Proto3 JSON leaves out an empty `args` Struct.
             let args = call
                 .get("args")
                 .map_or_else(|| "{}".to_owned(), Value::to_string);
-            let id = CallId::from_wire(call.get("id").and_then(Value::as_str).unwrap_or_default());
+            let id = out.call_id(call.get("id").and_then(Value::as_str).unwrap_or_default());
             return self.open(Block::Call { id, name }, part, &args, out);
         }
         if !thought

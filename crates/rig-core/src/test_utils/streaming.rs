@@ -260,12 +260,11 @@ impl crate::wire::document::Reassemble<MockFrame> for MockDocument {
 /// The decoder of [`MockScript`](super::MockScript): each scripted step is
 /// written through the completion writer.
 #[derive(Default)]
-pub struct MockDecoder<'id> {
+pub struct MockDecoder {
     /// The reasoning item each scripted id streams into, in start order.
     reasoning: Vec<(String, usize)>,
     /// The item index each scripted call id streams under.
     calls: HashMap<String, usize>,
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
 }
 
 /// The provider item a scripted id names, when it names one.
@@ -276,8 +275,8 @@ fn id_item(id: &str) -> serde_json::Value {
     )
 }
 
-impl<'id> MockDecoder<'id> {
-    fn call_index(&mut self, out: &mut Out<'id, Completion>, id: &str) -> usize {
+impl MockDecoder {
+    fn call_index(&mut self, out: &mut Out<'_, Completion>, id: &str) -> usize {
         if let Some(index) = self.calls.get(id) {
             return *index;
         }
@@ -291,7 +290,7 @@ impl<'id> MockDecoder<'id> {
     fn event(
         &mut self,
         event: MockStreamEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event {
             MockStreamEvent::Text(text) => {
@@ -430,7 +429,7 @@ impl<'id> MockDecoder<'id> {
     fn response(
         &mut self,
         response: CompletionResponse,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         for content in response.choice.iter().cloned() {
             out.content(content)?;
@@ -445,7 +444,7 @@ impl<'id> MockDecoder<'id> {
     }
 }
 
-impl<'id> Decoder<'id, Completion, MockFrame> for MockDecoder<'id> {
+impl Decoder<Completion, MockFrame> for MockDecoder {
     type Event = MockFrame;
 
     fn classify(&self, frame: MockFrame) -> WireEvent<MockFrame> {
@@ -455,7 +454,7 @@ impl<'id> Decoder<'id, Completion, MockFrame> for MockDecoder<'id> {
     fn decode(
         &mut self,
         frame: MockFrame,
-        out: Out<'id, Completion>,
+        out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match frame {
             MockFrame::Event(event) => self.event(event, out),

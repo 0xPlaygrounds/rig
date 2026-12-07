@@ -1,0 +1,40 @@
+[package]
+name = "rig-webrtc"
+version.workspace = true
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = "MIT"
+readme = "README.md"
+description = "A WebRTC peer connection as Rig links: a data channel of text messages and an audio track each way."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+# The stack needs sockets and a C crypto library, and a browser has its own
+# peer connection: this crate is native-only.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rig-core = { path = "../rig-core", version = "0.47.2", default-features = false }
+# `aws-lc-rs` is the backend that says it builds aws-lc (C). The backend named
+# `rust-crypto` builds the same library for its certificates.
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+tokio = { workspace = true, features = ["net", "rt"] }
+opus-pure = { version = "0.2.6", optional = true }
+
+[dev-dependencies]
+rig-core = { path = "../rig-core", version = "0.47.2", default-features = false, features = ["kit"] }
+futures = { workspace = true }
+web-time = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+
+[features]
+# Opus encoding and decoding, through the pure-Rust `opus-pure`. Without it
+# Opus is still negotiated and carried: the caller brings the codec.
+opus = ["dep:opus-pure"]

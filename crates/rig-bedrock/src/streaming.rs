@@ -413,6 +413,8 @@ fn media_type(format: Option<&str>) -> Option<ImageMediaType> {
     }
 }
 
+/// Warns from inside the reply's step: rig-core gives a decoder outside it
+/// no way to report for the log.
 fn skip(item: &str) {
     tracing::warn!(item, "a Converse item this crate does not model");
 }
@@ -449,7 +451,7 @@ fn usage(usage: &Value) -> Usage {
         .cache_creation_input_tokens(cache_write)
 }
 
-impl<'id> rig_core::wire::Decoder<'id, Completion, ConverseFrame> for StreamState {
+impl rig_core::wire::Decoder<Completion, ConverseFrame> for StreamState {
     type Event = ConverseFrame;
 
     fn classify(&self, frame: ConverseFrame) -> WireEvent<Self::Event> {
@@ -460,7 +462,7 @@ impl<'id> rig_core::wire::Decoder<'id, Completion, ConverseFrame> for StreamStat
     fn decode(
         &mut self,
         frame: ConverseFrame,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         let event = match frame {
             ConverseFrame::Whole(document) => return self.whole(&document, out),

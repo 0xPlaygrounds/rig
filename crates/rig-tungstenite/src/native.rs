@@ -4,14 +4,22 @@ pub use tokio_tungstenite;
 
 mod connection;
 
-use connection::Connection;
 use rig_http::http_client::{Error, NoBody, Request, Result};
-use rig_http::ws_client::{BoxedWebSocketConnection, ConnectOptions, WebSocketClientExt};
+use rig_http::ws_client::{ConnectOptions, WebSocket, WebSocketClientExt};
 use std::time::Duration;
+use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
 /// A stateless websocket backend that takes handshake configuration from each
 /// request.
+///
+/// Every socket is opened with the settings a folded link asks of its edge:
+/// no user-space write buffer, `TCP_NODELAY`, and on Linux and Android a
+/// `TCP_NOTSENT_LOWAT` of 4 KiB. On other systems no bound on the kernel's
+/// unsent bytes is set. A setting that cannot be applied fails `connect`.
+/// No bound on how long a control frame waits behind frames already handed
+/// over is claimed on any system: this backend has not been measured.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TungsteniteClient;
 
@@ -28,11 +36,19 @@ impl WebSocketClientExt for TungsteniteClient {
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> Result<BoxedWebSocketConnection> {
+    ) -> Result<WebSocket> {
         let request = client_request(request)?;
-        let socket =
+        let handle = rig_http::runtime::handle()?;
+        let (socket, response) =
             rig_http::runtime::bind(Box::pin(handshake(request, options.timeout)))?.await?;
-        Ok(Box::new(Connection(socket)))
+        let (parts, _) = response.into_parts();
+        let (up, down) = connection::split(socket, handle);
+        Ok(WebSocket {
+            status: parts.status,
+            headers: parts.headers,
+            sink: Box::pin(up),
+            stream: Box::pin(down),
+        })
     }
 }
 
@@ -59,12 +75,16 @@ struct ConnectTimeout(Duration);
 async fn handshake(
     request: tungstenite::handshake::client::Request,
     timeout: Option<Duration>,
-) -> Result<connection::Socket> {
+) -> Result<(connection::Socket, tungstenite::handshake::client::Response)> {
     let connect = async {
-        tokio_tungstenite::connect_async(request)
-            .await
-            .map(|(socket, _)| socket)
-            .map_err(from_tungstenite)
+        // No user-space write buffer and no send delay: a setting that
+        // cannot be applied fails the connection.
+        let config = WebSocketConfig::default().write_buffer_size(0);
+        let connected = connect_async_with_config(request, Some(config), true).await;
+        let (socket, response) = connected.map_err(from_tungstenite)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        bound_unsent(socket.get_ref().get_ref()).map_err(|error| from_tungstenite(error.into()))?;
+        Ok((socket, response))
     };
 
     let Some(timeout) = timeout else {
@@ -75,6 +95,13 @@ async fn handshake(
         Ok(result) => result,
         Err(_) => Err(Error::transient(ConnectTimeout(timeout))),
     }
+}
+
+/// Set `TCP_NOTSENT_LOWAT` to 4 KiB: the kernel reports the socket writable
+/// only while it holds fewer unsent bytes than that.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bound_unsent(socket: &tokio::net::TcpStream) -> std::io::Result<()> {
+    socket2::SockRef::from(socket).set_tcp_notsent_lowat(4 * 1024)
 }
 
 /// Convert a tungstenite failure to a transport error, preserving the status,

@@ -354,6 +354,7 @@ const TOKENS: &[(&str, usize, Kind)] = &[
     ("sk-proj-", 16, Kind::OpenAiApiKey),
     ("sk-svcacct-", 16, Kind::OpenAiApiKey),
     ("sk-", 32, Kind::OpenAiApiKey),
+    ("ek_", 16, Kind::OpenAiApiKey),
     ("AIza", 20, Kind::GoogleApiKey),
     ("github_pat_", 22, Kind::GitHubToken),
     ("ghp_", 30, Kind::GitHubToken),
@@ -491,7 +492,7 @@ fn may_be_secret(token: &[u8]) -> bool {
             | (b'g', b'h' | b'i' | b'l')
             | (b'x', b'o')
             | (b'h', b'f')
-            | (b'e', b'y')
+            | (b'e', b'y' | b'k')
             | (b'-', b'-')
     );
     let named =

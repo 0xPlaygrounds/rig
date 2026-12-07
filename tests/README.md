@@ -11,6 +11,7 @@ its module (`kernel_only::...`), so select one with
 `cargo nextest run -p <package> -E 'test(/^<suite>::/)'` or a `cargo test
 --test integration <suite>::` name filter. rig-core's `websocket_off_runtime`
 stays a binary of its own: it asserts the calling thread has no tokio runtime.
+So does `check_allocation`: it installs a counting allocator for its process.
 Tests that start a nested Cargo build are `#[ignore]`d and run only by their
 `guard-*` check (`cargo xtask verify --check guard-facade-features`).
 
@@ -189,6 +190,83 @@ The recorder refuses to write a fixture, and panics, in two cases:
 - An OpenAI or xAI Responses request stored a response the same session never
   deleted. Send `store: false` unless the cell is a chain that deletes its
   own state.
+
+#### Link cells
+
+A cell that holds a two-way session (a WebSocket) records the connection as a
+link: the dial is the interaction, and its reply holds the tape of every
+message both ways (`crates/rig-cassette/README.md`, "Links"). Its wrapper
+takes the provider's `LinkRules`, hands the body the cassette's links, and
+runs the body inside `links.drive(..)`, as `with_openai_links_cassette` does.
+The body opens its sessions on the links, which are their websocket backend
+and their clock, keeps every session and wait in its one future, and makes no HTTP call.
+Record one like any fixture:
+
+```bash
+cargo xtask cassette record openai/responses_websocket/two_turns_and_an_orderly_close.yaml
+```
+
+A recording that changed or names a fixture holding a link is accepted only
+after its test replayed once with every `*_API_KEY` removed, whether or not
+the fixture's bytes changed. The engine writes a link fixture for that runner
+only: `RIG_PROVIDER_TEST_MODE=record` by hand refuses it. The recorder
+refuses a message its rules do not keep, so a provider's new event kind costs
+a refused recording and a new line in the rules. A failed or refused pass
+that dialled a link keeps no exchange under the attempt root, only each
+entry's number, direction and kind and which of the engine's checks refused
+one. The record command keeps the test's own output in its log, so a link
+cell's assertions name the step that failed and print no error text, id or
+answer. A wrapper is listed in `PROVIDER_CASSETTE_SUITES`, or its fixture is
+an orphan, and its name contains `cassette`, or `cargo xtask cassette record`
+does not find the fixture's test.
+
+A voice cell is a link cell whose messages hold audio. Its rules list each
+audio field as `Kind::Media` in a `Layout::Fields`, so the tape holds the
+field's length and whether it is silence, and no audio; a long
+base64 string no layout declared refuses the recording. Its microphone is a
+clip from `crates/rig-cassette/fixtures/clips`, made from text by the recipe
+in that folder's `README.md` and listed in `clips.toml`; never record a
+person. `voice::two_turns_a_cut_and_a_tool` (`tests/common/voice.rs`) is the
+shared scenario: one driver for any `rig::live::Voice` machine. Record one
+as any link cell, with the provider's key in the environment:
+
+```bash
+cargo xtask cassette record openai/realtime_websocket/two_voice_turns_a_cut_and_a_tool_call.yaml
+```
+
+Then review the fixture as "Cassette Safety" asks. The microphone is paced by the link clock while events arrive on their
+own, so a send the session makes because of an event can fall on the other
+side of a microphone frame on replay than it did while recording. Such a
+fixture fails its replay every time, and is recorded again: with
+`LinkFault::Mismatch` or `LinkFault::Unexpected` where the send met another entry, with
+`LinkFault::Early` where it met its own entry before the event that entry needs was
+read, and with the driver's deadline or `LinkFault::Stalled` where an event waits
+for a send the session never makes. The same failures on a fixture that
+replayed before mean the session changed, not the tape: each wrapper's cell
+has a test that makes a session wrong on purpose and expects them.
+
+A cell on a peer connection records three links in one cassette: the data
+channel and each track, dialled with `peer::dial` (`tests/common/peer.rs`).
+The channel's dial is the request line of the offer exchange; a track's is a
+`GET` of that path with `track=up` or `track=down`. While recording,
+`peer::Peers` makes the real connection and runs the exchange outside the
+cassette, so the offer, the answer and their ICE and DTLS credentials never
+reach the recorder: only the id the answer came with does, as a reply
+header. A fixture that holds an ICE credential, a certificate fingerprint,
+a media key or an address of a session description is refused. A track's frames cross as runs of up to
+five, their audio a media field, and a run read from a track is all silence
+or holds none, so that a machine which tells replies apart by silence hears
+in replay what it heard live. Replay makes no connection.
+`voice::two_turns_a_cut_and_a_tool_on_a_call` is the scenario, and takes a
+session on a socket attached to the call. A replay does not reproduce when a
+frame arrived or which were lost: a cell asserts that audio was placed only
+in a reply that had begun and not ended, and none after its cut. The rules
+of the channel and of an attached socket declare the wire's causes and
+needs, pinned per tape; nothing orders two tapes but the clock.
+
+```bash
+cargo xtask cassette record openai/realtime_webrtc/two_voice_turns_a_cut_and_a_tool_call.yaml
+```
 
 Fixtures older than the stored-state rule are listed in
 `crates/rig-cassette/tests/common/stored_state_grandfathered.txt`. When you
@@ -424,7 +502,12 @@ re-recorded. Still review every cassette diff for:
 - no API keys, bearer tokens, cookies, or provider account identifiers;
 - expected request paths, methods, and bodies;
 - expected provider responses for the scenario;
-- no unrelated cassette churn.
+- no unrelated cassette churn;
+- in a link fixture, no credential in the dial: its headers, its query and
+  any subprotocol;
+- in a link fixture, the events are the scenario's, and each direction ends
+  with a close;
+- a link fixture's size, which the safety test caps at 262,144 bytes.
 
 ### History survival and portability
 

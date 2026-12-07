@@ -116,7 +116,7 @@ impl Wire for RawPredict {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = MessagesEvent;
-    type Decoder<'id> = MessagesDecoder;
+    type Decoder = MessagesDecoder;
     type Reassembler = MessagesDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -143,7 +143,7 @@ impl Wire for RawPredict {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         self.messages.decoder()
     }
 

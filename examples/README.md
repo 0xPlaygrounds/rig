@@ -59,11 +59,13 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `gemini_video_understanding` | Demonstrates Gemini video understanding with provider-specific request parameters. |
 | `http_middleware` | Adds an HTTP request header, logs request sizes, and reads response headers through `HttpMiddleware`. |
 | [`litellm`](litellm/README.md) | Runs an agent through a LiteLLM proxy using its OpenAI-compatible Chat Completions API. Includes local proxy setup. |
+| `live_voice` | Asks a live voice model a spoken question from a WAV file and writes its spoken answer to one. Over a WebSocket: the binaries `openai_realtime`, `gpt_live` and `gemini_live`. Over WebRTC: `openai_realtime_webrtc` and `gpt_live_webrtc`, and `openai_realtime_sideband`, which steers the call from a second socket. With `--features devices` the name `device` in a file's place is the default microphone or speaker. |
 | `manual_tool_calls` | Demonstrates manual tool-call handling with an explicit raw `Model` request. |
 | `multi_agent` | See source. |
 | `multi_extract` | Demonstrates fan-out structured extraction with `try_parallel!`. |
 | `multi_turn_agent` | See source. |
 | `openai_agent_completions_api_otel` | This example shows how you can use OpenAI's Completions API. |
+| `openai_responses_websocket` | Holds a two-turn conversation with OpenAI's Responses API over one WebSocket and closes it. |
 | `openai_streaming_per_call_usage` | Shows how to inspect per-completion-call usage in an agent stream. |
 | `pdf_agent` | See source. |
 | `rag_dynamic_tools` | Retrieves the tools each prompt needs from a vector index, then answers a one-tool and a multi-turn prompt. |

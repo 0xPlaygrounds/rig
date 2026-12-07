@@ -83,6 +83,7 @@ fn answer(index: usize) -> CassetteInteraction {
             body: Some(json!({ "answer": index }).to_string()),
             body_encoding: BodyEncoding::Utf8,
             withheld: None,
+            link: None,
         },
     }
 }

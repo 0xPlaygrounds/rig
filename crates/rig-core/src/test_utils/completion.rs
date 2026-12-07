@@ -360,7 +360,7 @@ impl Wire for MockScript {
     type Payload = CompletionRequest;
     type Frame = MockFrame;
     type Event = MockFrame;
-    type Decoder<'id> = MockDecoder<'id>;
+    type Decoder = MockDecoder;
     type Reassembler = MockDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -381,7 +381,7 @@ impl Wire for MockScript {
         Ok(request)
     }
 
-    fn decoder<'id>(&self) -> MockDecoder<'id> {
+    fn decoder(&self) -> MockDecoder {
         MockDecoder::default()
     }
 }
