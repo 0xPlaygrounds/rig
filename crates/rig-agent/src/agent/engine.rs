@@ -1048,8 +1048,12 @@ impl TurnSource for StreamingTurnSource {
                             // unary surface applies it (`Ignore` drops the call
                             // and goes on; `Fail` fails the run).
                             let action = hook_action.or_else(|| {
-                                matches!(run.unhandled_invalid_tool_call(), UnhandledInvalidToolCall::Fail)
-                                    .then(InvalidToolCallAction::fail)
+                                match run.unhandled_invalid_tool_call() {
+                                    UnhandledInvalidToolCall::Fail => {
+                                        Some(InvalidToolCallAction::fail())
+                                    }
+                                    UnhandledInvalidToolCall::Ignore => None,
+                                }
                             });
                             let resolved = match action {
                                 Some(action) => {

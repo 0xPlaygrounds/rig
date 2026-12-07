@@ -71,11 +71,16 @@ async fn an_answer_is_flushed_per_delta_and_a_retried_turn_is_marked() {
         .expect("the run succeeds");
 
     assert_eq!(response.output(), "again");
-    assert!(
-        out.flushed.iter().any(|seen| seen.ends_with("Hello")),
-        "the first delta is flushed before the second arrives: {:?}",
-        out.flushed
-    );
+    // Each delta is on the terminal before what follows it is written:
+    // "Hello" before " world", " world" before the retry's marker, and
+    // "again" before the closing newline.
+    for end in ["Hello", "Hello world", "again"] {
+        assert!(
+            out.flushed.iter().any(|seen| seen.ends_with(end)),
+            "a flush ends in {end:?}: {:?}",
+            out.flushed
+        );
+    }
     let (rejected, retry) = out
         .written
         .split_once("\n[model turn 1 rejected; retry requested]\n")

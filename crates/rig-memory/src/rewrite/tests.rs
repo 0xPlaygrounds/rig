@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -6,7 +7,7 @@ use rig_core::conversation::{Aside, Author, Change, Conversation};
 use rig_core::message::{ImageMediaType, UserContent};
 use serde_json::json;
 
-use super::{Messages, Place, Rewrite, Strings, rewrite_file};
+use super::{Messages, Place, Rewrite, Strings, map_strings, rewrite_file};
 use crate::format::stamp_of;
 use crate::{
     Files, LogRewrite, MemoryStore, SESSION, Session, SessionError, Store, Writer, load, rewrite,
@@ -287,6 +288,32 @@ fn a_map_that_hits_a_field_name_keeps_the_message_readable() {
     let mut message = Message::user("my text");
     assert!(text.message(&Place::File { name: "x" }, &mut message));
     assert_eq!(message, Message::user("my [R]"));
+}
+
+/// An object's values are mapped before its keys, and a key the map
+/// changed while saying it changed nothing stays as it was.
+#[test]
+fn an_object_maps_its_values_before_its_keys_and_drops_an_unreported_key_edit() {
+    let hits = Cell::new(0);
+    let first_hit_only = |text: &mut String| {
+        let hit = hits.get() == 0 && text.contains("sk");
+        if hit {
+            hits.set(1);
+            *text = text.replace("sk", "[R]");
+        }
+        hit
+    };
+    let mut value = json!({"a-sk": "no", "m": "sk-val"});
+    assert!(map_strings(&mut value, &first_hit_only));
+    assert_eq!(value, json!({"a-sk": "no", "m": "[R]-val"}));
+
+    let unreported = |text: &mut String| {
+        text.push('!');
+        false
+    };
+    let mut value = json!({"a": 1, "b": 2});
+    assert!(!map_strings(&mut value, &unreported));
+    assert_eq!(value, json!({"a": 1, "b": 2}));
 }
 
 #[test]

@@ -153,6 +153,12 @@ impl Book {
             self.failure = Some("no log".to_owned());
             return false;
         };
+        let (Some(next_seq), Some(next_n)) =
+            (log.next_seq.checked_add(1), self.next_n.checked_add(1))
+        else {
+            self.failure = Some("record number overflow".to_owned());
+            return false;
+        };
         let stamp = Stamp {
             n: self.next_n,
             seq: log.next_seq,
@@ -160,8 +166,8 @@ impl Book {
         };
         match write(&mut log.pending, stamp, by, body) {
             Ok(()) => {
-                log.next_seq += 1;
-                self.next_n += 1;
+                log.next_seq = next_seq;
+                self.next_n = next_n;
                 true
             }
             Err(failure) => {

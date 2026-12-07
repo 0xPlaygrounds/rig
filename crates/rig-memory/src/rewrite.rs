@@ -1,7 +1,7 @@
 //! Rewriting a session's saved history in place ([`rewrite`]) through a
 //! [`Rewrite`]: [`Strings`] maps every string, [`Messages`] only messages.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
 
@@ -161,14 +161,27 @@ pub fn map_strings(value: &mut Value, f: &dyn Fn(&mut String) -> bool) -> bool {
             .iter_mut()
             .fold(false, |changed, item| map_strings(item, f) | changed),
         Value::Object(map) => {
-            let mut changed = false;
-            *map = std::mem::take(map)
-                .into_iter()
-                .map(|(mut key, mut item)| {
-                    changed |= map_strings(&mut item, f) | f(&mut key);
-                    (key, item)
+            let mut changed = map
+                .values_mut()
+                .fold(false, |changed, item| map_strings(item, f) | changed);
+            let renamed: Vec<(String, String)> = map
+                .keys()
+                .filter_map(|key| {
+                    let mut new = key.clone();
+                    f(&mut new).then(|| (key.clone(), new))
                 })
                 .collect();
+            if !renamed.is_empty() {
+                let renamed: HashMap<String, String> = renamed.into_iter().collect();
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(key, item)| match renamed.get(&key) {
+                        Some(new) => (new.clone(), item),
+                        None => (key, item),
+                    })
+                    .collect();
+                changed = true;
+            }
             changed
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => false,

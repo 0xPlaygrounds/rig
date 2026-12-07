@@ -423,8 +423,11 @@ pub(crate) fn retired(logs: &[Folded]) -> HashSet<String> {
         .iter()
         .map(|log| (log.name.as_str(), log.header.parent.as_deref()))
         .collect();
-    let gone = logs.iter().filter(|log| log.retired);
-    let gone: HashSet<&str> = gone.map(|log| log.name.as_str()).collect();
+    let gone: HashSet<&str> = logs
+        .iter()
+        .filter(|log| log.retired)
+        .map(|log| log.name.as_str())
+        .collect();
     let skipped = logs.iter().map(|log| log.name.as_str()).filter(|name| {
         // Parents come from the logs' headers; the bound stops a corrupt store's loop.
         let up = std::iter::successors(Some(*name), |id| parents.get(id).copied().flatten());
