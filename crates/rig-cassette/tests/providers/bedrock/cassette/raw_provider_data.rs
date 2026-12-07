@@ -35,7 +35,7 @@ async fn guardrail_trace_survives_into_raw() {
             let request =
                 CompletionRequest::new("Explain a gravitational singularity in one sentence.")
                     .max_tokens(64)
-                    .provider_option(guardrail);
+                    .provider_option::<BedrockExt>(|_| guardrail);
 
             let response = model
                 .call(request)

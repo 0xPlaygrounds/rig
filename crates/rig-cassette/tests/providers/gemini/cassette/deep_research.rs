@@ -4,8 +4,9 @@
 
 use futures::StreamExt;
 use rig::completion::CompletionRequest;
+use rig::providers::gemini::extension::GeminiExt;
 use rig::providers::gemini::extension::{
-    DeepResearchConfig, GeminiOptions, InteractionsOptions, ThinkingSummaries, Visualization,
+    DeepResearchConfig, InteractionsOptions, ThinkingSummaries, Visualization,
 };
 use rig::providers::gemini::interactions_api::DEEP_RESEARCH_PREVIEW_04_2026;
 use rig::providers::gemini::interactions_api::streaming::StreamCursor;
@@ -35,7 +36,7 @@ async fn a_planning_stream_resumes_after_its_cursor() {
             let request = CompletionRequest::new(
                 "Plan a short research report on the origins of the Rust borrow checker.",
             )
-            .provider_option(GeminiOptions::new().interactions(agent));
+            .provider_option::<GeminiExt>(|o| o.interactions(|_| agent));
             let mut stream = client
                 .interactions(DEEP_RESEARCH_PREVIEW_04_2026)
                 .stream(request)

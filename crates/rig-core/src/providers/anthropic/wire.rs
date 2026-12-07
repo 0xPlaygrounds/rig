@@ -787,6 +787,22 @@ impl crate::completion::ReplayTarget for Messages {
         (self.provider.dialect.quirks.option_policy.0)(self, request, fields)
     }
 
+    /// Anthropic's and Ollama's own rules, each for its dialect only:
+    /// another Messages-format provider is sent every field it is given.
+    fn refused_fields(
+        &self,
+        request: &CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        match self.provider.dialect.name {
+            super::PROVIDER_NAME => super::options::claude_refused_fields(self, request, fields),
+            crate::providers::ollama::PROVIDER_NAME => {
+                super::options::ollama_refused_fields(fields)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn facts(&self) -> Option<&ModelFacts> {
         Some(&self.facts)
     }

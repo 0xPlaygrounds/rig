@@ -117,7 +117,7 @@ async fn typed_options_reach_the_daemon_and_extras_read_the_reply() {
                     .max_tokens(64)
                     .reasoning(Reasoning::Off)
                     .seed(7)
-                    .provider_option(options),
+                    .provider_option::<OllamaExt>(|_| options),
             )
             .await
             .expect("the request succeeds");

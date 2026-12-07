@@ -200,19 +200,14 @@ async fn the_agents_options_reach_the_request_and_a_runs_options_overlay_them() 
 
 /// A test-only provider extension: a shared section of free-form fields.
 mod extension {
-    use rig_core::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+    use rig_core::completion::{ProviderExtension, ReplyExtras};
     use rig_core::message::Api;
     use serde_json::{Map, Value};
 
-    #[derive(Clone, Debug, serde::Serialize)]
+    #[derive(Default, serde::Serialize)]
     pub(super) struct Shared {
         #[serde(rename = "*")]
         pub(super) fields: Map<String, Value>,
-    }
-
-    /// Alpha's options; [`Beta`] stores the same type with `with::<Beta>`.
-    impl ExtensionOptions for Shared {
-        type Ext = Alpha;
     }
 
     pub(super) struct NoExtras;
@@ -307,7 +302,7 @@ async fn provider_option_on_the_agent_and_the_run_equals_the_long_form() {
                 MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
             let builder = AgentBuilder::new(model.clone()).provider_options(beta.clone());
             let agent = match short {
-                true => builder.provider_option(shared(json!({"top_k": 4}))),
+                true => builder.provider_option::<Alpha>(|_| shared(json!({"top_k": 4}))),
                 false => builder.provider_options(
                     beta.with::<Alpha>(&shared(json!({"top_k": 4})))
                         .expect("alpha's options serialize"),
@@ -317,7 +312,7 @@ async fn provider_option_on_the_agent_and_the_run_equals_the_long_form() {
             agent.prompt("go").run().await.expect("the agent's request");
             let run = agent.prompt("again");
             let run = match short {
-                true => run.provider_option(shared(json!({"top_k": 8}))),
+                true => run.provider_option::<Alpha>(|_| shared(json!({"top_k": 8}))),
                 false => run.provider_options(
                     ProviderOptions::new()
                         .with::<Alpha>(&shared(json!({"top_k": 8})))
@@ -353,17 +348,17 @@ fn sent_provider_options(
 /// earlier `provider_option`; on a run it merges, keeping one.
 #[tokio::test]
 async fn provider_option_and_provider_options_apply_in_order() {
-    use extension::{Beta, shared};
+    use extension::{Alpha, Beta, shared};
     use rig_core::completion::ProviderOptions;
 
     let beta = ProviderOptions::new()
         .with::<Beta>(&shared(json!({"min_p": 0.1})))
         .expect("beta's options serialize");
-    let with_alpha = beta.clone().set(shared(json!({"top_k": 4})));
+    let with_alpha = beta.clone().set::<Alpha>(|_| shared(json!({"top_k": 4})));
 
     let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let before = AgentBuilder::new(model.clone())
-        .provider_option(shared(json!({"top_k": 4})))
+        .provider_option::<Alpha>(|_| shared(json!({"top_k": 4})))
         .provider_options(beta.clone())
         .build();
     before
@@ -373,7 +368,7 @@ async fn provider_option_and_provider_options_apply_in_order() {
         .expect("the agent's request");
     let after = AgentBuilder::new(model.clone())
         .provider_options(beta.clone())
-        .provider_option(shared(json!({"top_k": 4})))
+        .provider_option::<Alpha>(|_| shared(json!({"top_k": 4})))
         .build();
     after.prompt("go").run().await.expect("the agent's request");
     assert_eq!(
@@ -385,7 +380,7 @@ async fn provider_option_and_provider_options_apply_in_order() {
     let agent = AgentBuilder::new(model.clone()).build();
     agent
         .prompt("go")
-        .provider_option(shared(json!({"top_k": 4})))
+        .provider_option::<Alpha>(|_| shared(json!({"top_k": 4})))
         .provider_options(beta.clone())
         .run()
         .await
@@ -393,7 +388,7 @@ async fn provider_option_and_provider_options_apply_in_order() {
     agent
         .prompt("go")
         .provider_options(beta.clone())
-        .provider_option(shared(json!({"top_k": 4})))
+        .provider_option::<Alpha>(|_| shared(json!({"top_k": 4})))
         .run()
         .await
         .expect("the run's request");
@@ -407,29 +402,101 @@ async fn provider_option_and_provider_options_apply_in_order() {
 /// for that provider stays, through the shortcut and the long form alike.
 #[tokio::test]
 async fn a_runs_empty_provider_option_keeps_the_agents_entry() {
-    use extension::shared;
+    use extension::{Alpha, shared};
     use rig_core::completion::ProviderOptions;
 
     let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
-    let agent_options = ProviderOptions::new().set(shared(json!({"top_k": 4})));
+    let agent_options = ProviderOptions::new().set::<Alpha>(|_| shared(json!({"top_k": 4})));
     let agent = AgentBuilder::new(model.clone())
         .provider_options(agent_options.clone())
         .build();
     agent
         .prompt("go")
-        .provider_option(shared(json!({})))
+        .provider_option::<Alpha>(|_| shared(json!({})))
         .run()
         .await
         .expect("the run's request");
     agent
         .prompt("go")
-        .provider_options(ProviderOptions::new().set(shared(json!({}))))
+        .provider_options(ProviderOptions::new().set::<Alpha>(|_| shared(json!({}))))
         .run()
         .await
         .expect("the run's request");
     assert_eq!(
         sent_provider_options(&model),
         [agent_options.clone(), agent_options]
+    );
+}
+
+/// A run's section lands beside the agent's sections of the same provider,
+/// and a section both set is the run's.
+#[tokio::test]
+async fn a_runs_section_keeps_the_agents_other_sections() {
+    use rig_core::providers::openai::extension::{OpenAiExt, ReasoningSummary};
+
+    let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
+    let agent = AgentBuilder::new(model.clone())
+        .provider_option::<OpenAiExt>(|o| o.shared(|s| s.store(false).prompt_cache_key("agent")))
+        .build();
+    agent
+        .prompt("hi")
+        .provider_option::<OpenAiExt>(|o| {
+            o.responses(|r| r.reasoning_summary(ReasoningSummary::Detailed))
+        })
+        .run()
+        .await
+        .expect("the run's request");
+    agent
+        .prompt("hi")
+        .provider_option::<OpenAiExt>(|o| o.shared(|s| s.store(true)))
+        .run()
+        .await
+        .expect("the run's request");
+    let sent: Vec<_> = sent_provider_options(&model)
+        .iter()
+        .map(|options| serde_json::to_value(options).expect("the options serialize"))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"openai": {
+                "*": {"store": false, "prompt_cache_key": "agent"},
+                "openai.responses": {"reasoning": {"summary": "detailed"}},
+            }}),
+            json!({"openai": {"*": {"store": true}}}),
+        ]
+    );
+}
+
+/// The request a run sends carries the agent's shared section and the
+/// run's route section of one provider, each as its builder wrote it.
+#[tokio::test]
+async fn the_sent_request_holds_the_agents_section_and_the_runs() {
+    use rig_core::providers::openai::extension::{OpenAiExt, ReasoningSummary};
+
+    let model = MockCompletionModel::from_turns([MockTurn::text("one")]);
+    AgentBuilder::new(model.clone())
+        .provider_option::<OpenAiExt>(|o| o.shared(|s| s.store(false)))
+        .build()
+        .prompt("hi")
+        .provider_option::<OpenAiExt>(|o| {
+            o.responses(|r| r.reasoning_summary(ReasoningSummary::Detailed))
+        })
+        .run()
+        .await
+        .expect("the run's request");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = requests
+        .first()
+        .map(|request| serde_json::to_value(request).expect("the request serializes"));
+    assert_eq!(
+        sent.as_ref()
+            .and_then(|request| request.get("provider_options")),
+        Some(&json!({"openai": {
+            "*": {"store": false},
+            "openai.responses": {"reasoning": {"summary": "detailed"}},
+        }}))
     );
 }
 

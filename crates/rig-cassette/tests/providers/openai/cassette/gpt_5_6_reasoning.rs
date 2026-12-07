@@ -21,8 +21,7 @@ use serde_json::{Value, json};
 use super::super::support::with_openai_cassette;
 use rig::completion::{CompletionRequest, Effort, ProviderOptions};
 use rig::providers::openai::extension::{
-    OpenAiExt, OpenAiExtras, OpenAiOptions, OpenAiResponsesOptions, OpenAiShared, ReasoningContext,
-    ReasoningMode,
+    OpenAiExt, OpenAiExtras, OpenAiOptions, OpenAiResponsesOptions, ReasoningContext, ReasoningMode,
 };
 
 const PROMPT: &str = "Reply with exactly: OK";
@@ -64,7 +63,7 @@ async fn prompt_with_reasoning(
     effort: Effort,
     responses: OpenAiResponsesOptions,
 ) -> (CompletionResponse, OpenAiExtras) {
-    let options = ProviderOptions::new().set(OpenAiOptions::default().responses(responses));
+    let options = ProviderOptions::new().set::<OpenAiExt>(|o| o.responses(|_| responses));
     let request = CompletionRequest::new(PROMPT)
         .reasoning(effort)
         .provider_options(options);
@@ -179,16 +178,15 @@ async fn five_turn_reasoning_metadata_roundtrip() {
                     .flat_map(|turn| [turn.user.clone(), turn.assistant.clone()]);
                 let user_message = Message::user(prompt);
                 let options = OpenAiOptions::default()
-                    .shared(OpenAiShared::default().store(false))
-                    .responses(
-                        OpenAiResponsesOptions::default()
-                            .reasoning_mode(ReasoningMode::Pro)
-                            .reasoning_context(ReasoningContext::AllTurns),
-                    );
+                    .shared(|s| s.store(false))
+                    .responses(|r| {
+                        r.reasoning_mode(ReasoningMode::Pro)
+                            .reasoning_context(ReasoningContext::AllTurns)
+                    });
                 let request = CompletionRequest::new(user_message.clone())
                     .messages(history)
                     .reasoning(Effort::Low)
-                    .provider_option(options);
+                    .provider_option::<OpenAiExt>(|_| options);
                 // One request per turn: one call yields both views of it — the
                 // normalized response with its typed extras, and the
                 // provider's own wire response on `raw`, which the stored
@@ -278,14 +276,13 @@ async fn streaming_reasoning_metadata() {
         "gpt_5_6_reasoning/streaming_metadata",
         |client| async move {
             let model = client.openai.completion(openai::GPT_5_6_SOL);
-            let options = OpenAiOptions::default().responses(
-                OpenAiResponsesOptions::default()
-                    .reasoning_mode(ReasoningMode::Pro)
-                    .reasoning_context(ReasoningContext::CurrentTurn),
-            );
+            let options = OpenAiOptions::default().responses(|r| {
+                r.reasoning_mode(ReasoningMode::Pro)
+                    .reasoning_context(ReasoningContext::CurrentTurn)
+            });
             let request = CompletionRequest::new(PROMPT)
                 .reasoning(Effort::Low)
-                .provider_option(options);
+                .provider_option::<OpenAiExt>(|_| options);
             // The terminal record's typed extras read the reasoning metadata
             // from the provider-native response; the normalized response
             // carries none.

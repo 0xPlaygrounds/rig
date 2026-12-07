@@ -8,14 +8,11 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::gemini::extension::{
-//!     GeminiOptions, GenerateContentOptions, GenerationConfig,
-//! };
+//! use rig_core::providers::gemini::extension::GeminiExt;
 //!
-//! let options = GeminiOptions::new().generate_content(
-//!     GenerateContentOptions::new().generation_config(GenerationConfig::new().top_k(40)),
-//! );
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").provider_option::<GeminiExt>(|o| {
+//!     o.generate_content(|g| g.generation_config(|c| c.top_k(40)))
+//! });
 //! # let _ = request;
 //! ```
 
@@ -25,7 +22,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::completion::provider_options::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::provider_options::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 use super::ImageSize;
@@ -59,7 +56,7 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 /// The `generationConfig` entries (`top_k`, `include_thoughts`, ...) are set
 /// on [`GenerationConfig`] in the [`GenerateContentOptions`] section, so only
 /// GenerateContent sends them. [`generate_content`](Self::generate_content)
-/// replaces the whole section, including entries set before it. Safety
+/// edits the section in a closure, keeping entries set before it. Safety
 /// settings stay per section, because each route spells them differently.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -94,21 +91,23 @@ impl GeminiOptions {
         self
     }
 
-    /// The GenerateContent section.
-    pub fn generate_content(mut self, section: GenerateContentOptions) -> Self {
-        self.generate_content = section;
+    /// The GenerateContent section as `edit` leaves it.
+    pub fn generate_content(
+        mut self,
+        edit: impl FnOnce(GenerateContentOptions) -> GenerateContentOptions,
+    ) -> Self {
+        self.generate_content = edit(self.generate_content);
         self
     }
 
-    /// The Interactions section.
-    pub fn interactions(mut self, section: InteractionsOptions) -> Self {
-        self.interactions = section;
+    /// The Interactions section as `edit` leaves it.
+    pub fn interactions(
+        mut self,
+        edit: impl FnOnce(InteractionsOptions) -> InteractionsOptions,
+    ) -> Self {
+        self.interactions = edit(self.interactions);
         self
     }
-}
-
-impl ExtensionOptions for GeminiOptions {
-    type Ext = GeminiExt;
 }
 
 /// The fields both Gemini routes read, at the top level of the body.
@@ -144,9 +143,13 @@ impl GenerateContentOptions {
         Self::default()
     }
 
-    /// The `generationConfig` entries every GenerateContent route takes.
-    pub fn generation_config(mut self, config: GenerationConfig) -> Self {
-        self.generation_config.common = config;
+    /// The `generationConfig` entries every GenerateContent route takes,
+    /// as `edit` leaves them.
+    pub fn generation_config(
+        mut self,
+        edit: impl FnOnce(GenerationConfig) -> GenerationConfig,
+    ) -> Self {
+        self.generation_config.common = edit(self.generation_config.common);
         self
     }
 

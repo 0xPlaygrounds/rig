@@ -6,14 +6,14 @@
 //! [`GenerationOptions`]: rig_core::completion::GenerationOptions
 //!
 //! ```
-//! use rig_candle::extension::{CandleOptions};
+//! use rig_candle::extension::CandleExt;
 //! use rig_core::completion::CompletionRequest;
 //!
-//! let options = CandleOptions::default().top_k(40).repeat_penalty(1.2);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .provider_option::<CandleExt>(|o| o.top_k(40).repeat_penalty(1.2));
 //! ```
 
-use rig_core::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use rig_core::completion::{ProviderExtension, ReplyExtras};
 use rig_core::message::Api;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,10 +37,6 @@ pub struct CandleOptions {
     /// The sampler settings every generation reads.
     #[serde(rename = "*")]
     pub shared: CandleShared,
-}
-
-impl ExtensionOptions for CandleOptions {
-    type Ext = CandleExt;
 }
 
 impl CandleOptions {

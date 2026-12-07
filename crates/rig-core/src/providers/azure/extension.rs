@@ -3,11 +3,10 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::azure::extension::AzureOptions;
-//! use rig_core::providers::openai::extension::ChatOptions;
+//! use rig_core::providers::azure::extension::AzureExt;
 //!
-//! let options = AzureOptions::new().chat(ChatOptions::new().logprobs(true));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request =
+//!     CompletionRequest::new("hi").provider_option::<AzureExt>(|o| o.chat(|c| c.logprobs(true)));
 //! # let _ = request;
 //! ```
 
@@ -15,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 use crate::providers::openai::extension::{
     ChatOptions, CompletionTokensDetails, PromptTokensDetails,
@@ -33,8 +32,8 @@ impl ProviderExtension for AzureExt {
 
 /// Azure OpenAI's request options, sent on Chat Completions.
 ///
-/// OpenAI's Chat fields are set through [`chat`](Self::chat), which
-/// replaces every such field set before it.
+/// OpenAI's Chat fields are set through [`chat`](Self::chat), which edits
+/// them in a closure and keeps the ones set before it.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct AzureOptions {
@@ -63,9 +62,9 @@ impl AzureOptions {
         Self::default()
     }
 
-    /// Send OpenAI's Chat fields `chat`.
-    pub fn chat(mut self, chat: ChatOptions) -> Self {
-        self.chat.openai = chat;
+    /// Send OpenAI's Chat fields as `edit` leaves them.
+    pub fn chat(mut self, edit: impl FnOnce(ChatOptions) -> ChatOptions) -> Self {
+        self.chat.openai = edit(self.chat.openai);
         self
     }
 
@@ -74,10 +73,6 @@ impl AzureOptions {
         self.chat.data_sources.push(source);
         self
     }
-}
-
-impl ExtensionOptions for AzureOptions {
-    type Ext = AzureExt;
 }
 
 /// Azure OpenAI's Chat reply fields. Each is `None` when the reply lacks

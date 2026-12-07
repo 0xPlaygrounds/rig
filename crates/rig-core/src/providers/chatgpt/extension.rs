@@ -5,10 +5,10 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::chatgpt::extension::{ChatGptOptions};
+//! use rig_core::providers::chatgpt::extension::ChatGptExt;
 //!
-//! let options = ChatGptOptions::default().prompt_cache_key("conversation-1");
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .provider_option::<ChatGptExt>(|o| o.prompt_cache_key("conversation-1"));
 //! # let _ = request;
 //! ```
 
@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 use crate::providers::openai::extension::{AccessPrograms, Envelope, ItemPhase};
 
@@ -65,10 +65,6 @@ impl ChatGptOptions {
         self.responses.access_programs = Some(programs);
         self
     }
-}
-
-impl ExtensionOptions for ChatGptOptions {
-    type Ext = ChatGptExt;
 }
 
 /// The fields the ChatGPT backend takes at the top level of a Responses

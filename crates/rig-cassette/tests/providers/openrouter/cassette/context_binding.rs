@@ -6,7 +6,8 @@
 
 use rig::completion::{CompletionRequest, Effort, Message, ToolDefinition};
 use rig::message::{ToolName, ToolResultContent, UserContent};
-use rig::providers::openrouter::extension::{OpenRouterOptions, ProviderPreferences};
+use rig::providers::openrouter::extension::OpenRouterExt;
+use rig::providers::openrouter::extension::ProviderPreferences;
 use serde_json::{Value, json};
 
 use rig_test_support::cassette_models::OpenAiModels;
@@ -30,13 +31,15 @@ fn tool(name: &str) -> ToolDefinition {
 
 /// Reasoning on, pinned to one route with no fallback.
 fn with_params(request: CompletionRequest, route: &str) -> CompletionRequest {
-    request.reasoning(Effort::High).provider_option(
-        OpenRouterOptions::new().provider(
-            ProviderPreferences::new()
-                .only([route])
-                .allow_fallbacks(false),
-        ),
-    )
+    request
+        .reasoning(Effort::High)
+        .provider_option::<OpenRouterExt>(|o| {
+            o.provider(
+                ProviderPreferences::new()
+                    .only([route])
+                    .allow_fallbacks(false),
+            )
+        })
 }
 
 async fn two_turns(client: OpenAiModels, route: &'static str) {

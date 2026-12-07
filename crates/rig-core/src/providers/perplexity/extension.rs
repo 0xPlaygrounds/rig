@@ -29,7 +29,7 @@ pub struct PerplexityExt;
 
 impl ProviderExtension for PerplexityExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = NoOptions<Self>;
+    type Options = NoOptions;
     type Extras = PerplexityExtras;
 }
 

@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::completion::{CompletionResponse, Effort, Message, OnUnsupported};
+use crate::completion::{CompletionRequest, CompletionResponse, Effort, Message, OnUnsupported};
 use crate::error::ProviderError;
 use crate::operation::Completion;
 use crate::providers::anthropic::completion::{
@@ -32,7 +32,7 @@ fn sent_on(wire: &Messages, request: CompletionRequest) -> Result<Value, Provide
 
 /// `request` carrying `options` as the Anthropic entry.
 fn with(request: CompletionRequest, options: &AnthropicOptions) -> CompletionRequest {
-    request.provider_option(options.clone())
+    request.provider_option::<AnthropicExt>(|_| options.clone())
 }
 
 /// The body Anthropic's `model` gets for a short prompt with `options`.
@@ -441,4 +441,71 @@ fn extras_refuse_a_mistyped_parent_or_field() {
         AnthropicExtras::from_reply(&api, &raw).expect("the extras read"),
         AnthropicExtras::default()
     );
+}
+
+/// What `wire` answers for `request`: the option `Error` refuses, the body
+/// `Ignore` sends, and the refusals `Model::check` lists.
+fn answers(wire: &Messages, request: &CompletionRequest) -> (String, Value, Vec<String>) {
+    use crate::completion::CheckError;
+    let ignored = request.clone().on_unsupported(OnUnsupported::Ignore);
+    let model = crate::driver::Model::new(
+        wire.clone(),
+        crate::test_utils::RecordingHttpClient::new("{}"),
+    );
+    let listed = match model.check(request) {
+        Err(CheckError::Unsupported(refused)) => refused,
+        other => panic!("expected refusals, got {other:?}"),
+    };
+    (
+        refused(sent_on(wire, request.clone())),
+        sent_on(wire, ignored).expect("ignored, not refused"),
+        listed
+            .iter()
+            .map(|refusal| format!("{}: {}", refusal.option, refusal.reason))
+            .collect(),
+    )
+}
+
+/// The wire owns the `top_k` and fast-mode rules, so a request that went
+/// through serde is refused, skipped and checked as the one built here.
+#[test]
+fn refusals_are_the_same_after_a_serde_round_trip() {
+    for (model, options, field, reason) in [
+        (
+            CLAUDE_OPUS_4_8,
+            AnthropicOptions::default().top_k(40),
+            "top_k",
+            "this model does not take `top_k`",
+        ),
+        (
+            CLAUDE_SONNET_5_5,
+            AnthropicOptions::default().speed(Speed::Fast),
+            "speed",
+            "fast mode runs on Claude Fable 5.2, Opus 5.5, Opus 5 and Opus 4.8 only",
+        ),
+    ] {
+        let request = with(CompletionRequest::new("hi"), &options);
+        let value = serde_json::to_value(&request).expect("the request serializes");
+        let back: CompletionRequest = serde_json::from_value(value).expect("it reads back");
+        let (refused, body, listed) = answers(&wire(model), &request);
+        assert_eq!(refused, format!("anthropic.*.{field}"));
+        assert!(body.get(field).is_none(), "{body}");
+        assert_eq!(listed, [format!("anthropic.*.{field}: {reason}")]);
+        assert_eq!(answers(&wire(model), &back), (refused, body, listed));
+    }
+}
+
+/// The rules are Anthropic's dialect's: another Messages-format provider
+/// sends the same fields of its own entry.
+#[test]
+fn another_messages_dialect_has_no_anthropic_refusal() {
+    let options = serde_json::from_value(json!({
+        "minimax": {"anthropic.messages": {"top_k": 40, "speed": "fast"}},
+    }))
+    .expect("an object of sections");
+    let request = CompletionRequest::new("hi").provider_options(options);
+    let gateway = AnthropicConfig::with_key(&MINIMAX, "sk-test").completion("MiniMax-M2.7");
+    let body = sent_on(&gateway, request).expect("nothing is refused");
+    assert_eq!(body["top_k"], 40);
+    assert_eq!(body["speed"], "fast");
 }

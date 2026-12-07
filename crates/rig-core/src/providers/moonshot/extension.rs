@@ -4,10 +4,10 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::moonshot::extension::{MoonshotChat, MoonshotOptions};
+//! use rig_core::providers::moonshot::extension::MoonshotExt;
 //!
-//! let options = MoonshotOptions::new().chat(MoonshotChat::new().prompt_cache_key("session-7"));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .provider_option::<MoonshotExt>(|o| o.chat(|c| c.prompt_cache_key("session-7")));
 //! # let _ = request;
 //! ```
 
@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 use crate::providers::anthropic::extension::MessagesStop;
 
@@ -30,8 +30,8 @@ impl ProviderExtension for MoonshotExt {
 }
 
 /// Moonshot's request options, by route. Each field is set on
-/// [`MoonshotChat`] through [`chat`](Self::chat), which replaces every
-/// field set before it; the Messages API takes none of them.
+/// [`MoonshotChat`] through [`chat`](Self::chat), which edits it in a
+/// closure; the Messages API takes none of them.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct MoonshotOptions {
@@ -46,15 +46,11 @@ impl MoonshotOptions {
         Self::default()
     }
 
-    /// Send `chat` on the OpenAI-format API.
-    pub fn chat(mut self, chat: MoonshotChat) -> Self {
-        self.chat = chat;
+    /// Send the OpenAI-format API's section as `edit` leaves it.
+    pub fn chat(mut self, edit: impl FnOnce(MoonshotChat) -> MoonshotChat) -> Self {
+        self.chat = edit(self.chat);
         self
     }
-}
-
-impl ExtensionOptions for MoonshotOptions {
-    type Ext = MoonshotExt;
 }
 
 /// The fields Moonshot's OpenAI-format API takes.

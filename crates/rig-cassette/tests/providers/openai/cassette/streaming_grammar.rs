@@ -24,9 +24,7 @@ use rig::streaming::StreamEvent;
 use serde_json::json;
 
 use rig::completion::Effort;
-use rig::providers::openai::extension::{
-    Include, OpenAiOptions, OpenAiResponsesOptions, OpenAiShared,
-};
+use rig::providers::openai::extension::{Include, OpenAiOptions};
 
 use super::super::support::{
     effort, openai_options, shared_options, stateless, with_openai_cassette,
@@ -296,7 +294,7 @@ async fn three_turn_tool_session_replays_rs_ids_across_turns() {
                  the tool result arrives, answer with the count and the exact tool output.";
             let generation = effort(Effort::High);
             let provider = openai_options(
-                OpenAiOptions::new().shared(OpenAiShared::default().store(false)).responses(OpenAiResponsesOptions::default().include([Include::ReasoningEncryptedContent])),
+                OpenAiOptions::new().shared(|s| s.store(false)).responses(|r| r.include([Include::ReasoningEncryptedContent])),
             );
 
             // Turn 1: forced tool work with encrypted reasoning.

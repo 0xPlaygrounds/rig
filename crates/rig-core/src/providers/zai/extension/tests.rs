@@ -21,7 +21,7 @@ fn chat_wire() -> Chat {
 }
 
 fn body(chat: ZaiChat) -> Value {
-    body_with::<ZaiExt, _>(&chat_wire(), &ZaiOptions::new().chat(chat))
+    body_with::<ZaiExt, _>(&chat_wire(), &ZaiOptions::new().chat(|_| chat))
 }
 
 #[test]
@@ -44,9 +44,8 @@ fn user_id_lands_at_top_level() {
 
 #[test]
 fn clear_thinking_joins_the_mapped_thinking() {
-    let request =
-        request_with::<ZaiExt>(&ZaiOptions::new().chat(ZaiChat::new().clear_thinking(false)))
-            .reasoning(Reasoning::Off);
+    let request = request_with::<ZaiExt>(&ZaiOptions::new().chat(|c| c.clear_thinking(false)))
+        .reasoning(Reasoning::Off);
     let body =
         encoded_body(&chat_wire(), request, Mode::Unary).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
@@ -67,7 +66,7 @@ fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
             chat_wire(),
             OpenAIConfig::with_key(&ZAI, "key").chat("glm-5"),
         ],
-        &ZaiOptions::new().chat(chat),
+        &ZaiOptions::new().chat(|_| chat),
     );
 }
 

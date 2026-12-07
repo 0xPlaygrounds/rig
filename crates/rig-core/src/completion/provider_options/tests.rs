@@ -6,7 +6,9 @@ use super::*;
 use crate::completion::options::{
     BaseInput, Mapping, OptionFields, OptionMap, RawAt, check, param, request_params,
 };
-use crate::completion::{CompletionResponse, OnUnsupported, Usage, message::Origin};
+use crate::completion::{
+    CompletionRequest, CompletionResponse, OnUnsupported, ReplayTarget, Usage, message::Origin,
+};
 use serde_json::json;
 
 /// The fake provider's marker.
@@ -51,23 +53,6 @@ struct FakeOptions {
     responses: Responses,
 }
 
-impl ExtensionOptions for FakeOptions {
-    type Ext = Fake;
-
-    fn unsupported(
-        &self,
-        target: &dyn ReplayTarget,
-        _request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        let mut refused = Vec::new();
-        if target.api().as_str() == "fake.chat" {
-            refused.push(("store", "the chat route stores nothing".to_owned()));
-            refused.push(("logit_bias", "the chat model takes no bias".to_owned()));
-        }
-        refused
-    }
-}
-
 #[derive(Debug, Default, PartialEq, Deserialize)]
 struct FakeExtras {
     route: String,
@@ -96,7 +81,7 @@ impl ProviderExtension for Other {
 }
 
 /// A fake wire on `api`: `top_p` sent under `sampling`, every other option
-/// refused.
+/// refused. The chat route cannot store a conversation or take a bias.
 #[derive(Debug)]
 struct Wire(&'static str);
 
@@ -115,6 +100,20 @@ impl ReplayTarget for Wire {
 
     fn accepts(&self, _model: &str) -> crate::completion::Accepts {
         crate::completion::Accepts::ALL
+    }
+
+    fn refused_fields(
+        &self,
+        _request: &CompletionRequest,
+        _fields: &Map<String, Value>,
+    ) -> Vec<(&'static str, String)> {
+        match self.0 {
+            "fake.chat" => vec![
+                ("store", "the chat route stores nothing".to_owned()),
+                ("logit_bias", "the chat model takes no bias".to_owned()),
+            ],
+            _ => Vec::new(),
+        }
     }
 
     fn map_options(&self, _request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
@@ -208,10 +207,13 @@ fn an_entry_is_keyed_by_the_provider_and_holds_its_sections() {
 
 #[test]
 fn options_that_write_nothing_leave_no_entry() {
-    let mut set = provider_options(&options(4));
-    set.insert::<Fake>(&FakeOptions::default())
-        .unwrap_or_else(|error| panic!("{error}"));
+    let set = provider_options(&FakeOptions::default());
     assert!(set.is_empty());
+    // Nor do they take a section out of an entry.
+    let mut kept = provider_options(&options(4));
+    kept.insert::<Fake>(&FakeOptions::default())
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(kept, provider_options(&options(4)));
     let request = CompletionRequest::new("hi").provider_options(set);
     let value = serde_json::to_value(&request).unwrap_or_default();
     assert!(value.get("provider_options").is_none(), "{value}");
@@ -219,12 +221,9 @@ fn options_that_write_nothing_leave_no_entry() {
 
 #[test]
 fn options_must_be_an_object_of_object_sections() {
-    #[derive(Clone, Debug, Serialize)]
+    #[derive(Default, Serialize)]
     struct Flat {
         top_k: u32,
-    }
-    impl ExtensionOptions for Flat {
-        type Ext = Bad;
     }
     struct Bad;
     impl ProviderExtension for Bad {
@@ -425,21 +424,83 @@ fn under_ignore_a_refused_field_is_warned_once_and_not_sent() {
     assert_eq!(self::body(&CHAT, &unchecked, RawAt::Top).get("store"), None);
 }
 
+/// `request` after a serde round trip.
+fn round_trip(request: &CompletionRequest) -> CompletionRequest {
+    let value = serde_json::to_value(request).unwrap_or_else(|error| panic!("{error}"));
+    serde_json::from_value(value).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// The entries are plain data, so the wire refuses the same fields of a
+/// request that went through serde, under either policy.
 #[test]
-fn a_deserialized_entry_is_sent_as_written() {
+fn a_deserialized_entry_is_refused_as_the_original_is() {
     let request = request(&FakeOptions {
+        shared: Shared {
+            store: Some(true),
+            top_k: Some(4),
+            ..Shared::default()
+        },
+        ..FakeOptions::default()
+    });
+    let back = round_trip(&request);
+    let refusal = |request: &CompletionRequest| {
+        request_params(&CHAT, request, base, RawAt::Top, &[])
+            .err()
+            .and_then(|error| error.unsupported_option().cloned())
+    };
+    assert_eq!(
+        refusal(&back).map(|refused| (refused.option.into_owned(), refused.reason)),
+        Some((
+            "fake.*.store".to_owned(),
+            "the chat route stores nothing".to_owned()
+        ))
+    );
+    assert_eq!(refusal(&back), refusal(&request));
+
+    let mut ignored = [request, back].map(|request| request.on_unsupported(OnUnsupported::Ignore));
+    for request in &mut ignored {
+        check(&CHAT, request).unwrap_or_else(|error| panic!("{error}"));
+    }
+    let [request, back] = ignored;
+    assert_eq!(back.provider_options, request.provider_options);
+    let sent = body(&CHAT, &back, RawAt::Top);
+    assert_eq!(sent.get("store"), None);
+    assert_eq!(sent, body(&CHAT, &request, RawAt::Top));
+}
+
+/// `check` under `Ignore` leaves no empty section and no empty entry
+/// behind, so what it leaves reads back from serde as itself.
+#[test]
+fn a_check_that_strips_the_last_field_leaves_what_serde_reads_back() {
+    let stored = FakeOptions {
         shared: Shared {
             store: Some(true),
             ..Shared::default()
         },
         ..FakeOptions::default()
-    });
-    let value = serde_json::to_value(&request).unwrap_or_default();
-    let back = serde_json::from_value::<CompletionRequest>(value)
-        .unwrap_or_else(|error| panic!("{error}"));
+    };
+    let mut only = request(&stored).on_unsupported(OnUnsupported::Ignore);
+    check(&CHAT, &mut only).unwrap_or_else(|error| panic!("{error}"));
+    assert!(!only.provider_options.contains::<Fake>());
+    assert!(only.provider_options.is_empty());
+    assert_eq!(round_trip(&only).provider_options, only.provider_options);
+
+    // The emptied section goes and its sibling stays.
+    let mut sibling = request(&FakeOptions {
+        responses: Responses {
+            truncation: Some("auto".to_owned()),
+        },
+        ..stored
+    })
+    .on_unsupported(OnUnsupported::Ignore);
+    check(&CHAT, &mut sibling).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
-        body(&CHAT, &back, RawAt::Top).get("store"),
-        Some(&json!(true))
+        sibling.provider_options.get::<Fake>(),
+        Some(&sections(json!({"fake.responses": {"truncation": "auto"}})))
+    );
+    assert_eq!(
+        round_trip(&sibling).provider_options,
+        sibling.provider_options
     );
 }
 
@@ -486,25 +547,94 @@ fn the_base_builder_sees_the_provider_layer() {
 }
 
 #[test]
-fn a_runs_entry_replaces_the_agents_for_its_provider() {
+fn a_runs_section_replaces_the_agents_and_keeps_its_other_sections() {
     let agent = ProviderOptions::new()
-        .with::<Fake>(&options(4))
+        .with::<Fake>(&FakeOptions {
+            shared: Shared {
+                store: Some(true),
+                top_k: Some(4),
+                ..Shared::default()
+            },
+            ..FakeOptions::default()
+        })
         .and_then(|set| set.with::<Other>(&options(5)))
         .unwrap_or_else(|error| panic!("{error}"));
-    let run = provider_options(&FakeOptions {
-        shared: Shared {
-            store: Some(true),
-            ..Shared::default()
-        },
-        ..FakeOptions::default()
+    let truncation = ProviderOptions::new().set::<Fake>(|mut o| {
+        o.responses.truncation = Some("auto".to_owned());
+        o
     });
-    let resolved = agent.clone().overlay(&run);
-    assert_eq!(resolved.get::<Fake>(), run.get::<Fake>());
+    // A section the run does not name survives beside the one it adds.
+    let resolved = agent.clone().overlay(&truncation);
+    assert_eq!(
+        resolved.get::<Fake>(),
+        Some(&sections(json!({
+            "*": {"top_k": 4, "store": true},
+            "fake.responses": {"truncation": "auto"},
+        })))
+    );
     assert_eq!(resolved.get::<Other>(), agent.get::<Other>());
-    // The run's typed options came along: the chat route still refuses.
-    let request = CompletionRequest::new("hi").provider_options(resolved);
+    // The wire's refusal reads the overlaid data.
+    let request = CompletionRequest::new("hi").provider_options(resolved.clone());
     assert!(request_params(&CHAT, &request, base, RawAt::Top, &[]).is_err());
-    assert_eq!(agent.clone().overlay(&ProviderOptions::new()), agent);
+    // A section the run names replaces the agent's whole, not field by field.
+    let run = provider_options(&options(9));
+    assert_eq!(
+        resolved.overlay(&run).get::<Fake>(),
+        Some(&sections(json!({
+            "*": {"top_k": 9},
+            "fake.responses": {"truncation": "auto"},
+        })))
+    );
+}
+
+/// Overlaying is a monoid: the empty options are its identity and grouping
+/// does not matter, a failed entry included, and it commutes with serde.
+#[test]
+fn overlay_is_associative_with_the_empty_options_as_identity() {
+    let shared = provider_options(&options(4));
+    let route = ProviderOptions::new().set::<Fake>(|mut o| {
+        o.chat.top_k = Some(8);
+        o
+    });
+    let other = ProviderOptions::new()
+        .with::<Other>(&options(5))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let replaced = provider_options(&options(9));
+    let failed = ProviderOptions::new().set::<BrokenExt>(|o| o);
+    let empty = ProviderOptions::new();
+    let all = [&shared, &route, &other, &replaced, &failed, &empty];
+    for a in all {
+        assert_eq!(&a.clone().overlay(&empty), a);
+        assert_eq!(&empty.clone().overlay(a), a);
+        for b in all {
+            for c in all {
+                assert_eq!(
+                    a.clone().overlay(b).overlay(c),
+                    a.clone().overlay(&b.clone().overlay(c)),
+                    "{a:?} {b:?} {c:?}"
+                );
+            }
+        }
+    }
+    // A failed entry stays whichever side it is on.
+    let message = failed.failure().map(ToString::to_string);
+    assert!(message.is_some());
+    for sticky in [
+        shared.clone().overlay(&failed).overlay(&route),
+        failed.clone().overlay(&shared),
+    ] {
+        assert_eq!(sticky.failure().map(ToString::to_string), message);
+        assert_eq!(sticky.get::<Fake>(), None);
+    }
+
+    let through_serde = |options: &ProviderOptions| -> ProviderOptions {
+        let value = serde_json::to_value(options).unwrap_or_else(|error| panic!("{error}"));
+        serde_json::from_value(value).unwrap_or_else(|error| panic!("{error}"))
+    };
+    assert_eq!(
+        through_serde(&shared.clone().overlay(&route)),
+        through_serde(&shared).overlay(&through_serde(&route))
+    );
 }
 
 fn reply(provider: &str, raw: Value) -> CompletionResponse {
@@ -565,7 +695,7 @@ fn lossy_extras_are_the_view_or_the_empty_one() {
 }
 
 /// A request and what carries one stay unwind safe with provider options
-/// in them, as they were before options held typed entries.
+/// in them, a failed entry's error included.
 #[test]
 fn requests_stay_unwind_safe() {
     fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
@@ -575,8 +705,16 @@ fn requests_stay_unwind_safe() {
     unwind_safe::<crate::serve::BeforeServe>();
 }
 
+/// `FakeOptions` with `top_k` in the shared section.
+fn top_k(top_k: u32) -> impl FnOnce(FakeOptions) -> FakeOptions {
+    move |mut o| {
+        o.shared.top_k = Some(top_k);
+        o
+    }
+}
+
 #[test]
-fn set_stores_the_options_under_their_own_provider_as_with_does() {
+fn set_stores_the_sections_under_the_named_provider_as_with_does() {
     let typed = FakeOptions {
         shared: Shared {
             store: Some(true),
@@ -584,44 +722,45 @@ fn set_stores_the_options_under_their_own_provider_as_with_does() {
         },
         ..options(4)
     };
-    let set = ProviderOptions::new().set(typed.clone());
+    let set = ProviderOptions::new().set::<Fake>(|_| typed.clone());
     assert_eq!(set, provider_options(&typed));
     assert_eq!(
         serde_json::to_value(&set).unwrap_or_else(|error| panic!("{error}")),
         serde_json::to_value(provider_options(&typed)).unwrap_or_else(|error| panic!("{error}"))
     );
-    // The typed options stay behind the entry: their refusal still runs.
-    let request = CompletionRequest::new("hi").provider_options(set);
-    let error = request_params(&CHAT, &request, base, RawAt::Top, &[])
-        .err()
-        .and_then(|error| error.unsupported_option().cloned());
-    assert_eq!(
-        error.map(|refused| refused.option.into_owned()),
-        Some("fake.*.store".to_owned())
-    );
-    // Another provider's entry is kept; the provider's own is replaced.
-    let set = ProviderOptions::new()
-        .with::<Other>(&options(1))
-        .unwrap_or_else(|error| panic!("{error}"))
-        .set(options(2))
-        .set(options(3));
+    // The same options type stored for another provider lands under its key.
+    let other = ProviderOptions::new().set::<Other>(top_k(1));
+    assert!(other.contains::<Other>());
+    assert!(!other.contains::<Fake>());
+    // Another provider's entry is kept; a section set again is replaced,
+    // and one set beside it is kept.
+    let set = other
+        .set::<Fake>(top_k(2))
+        .set::<Fake>(top_k(3))
+        .set::<Fake>(|mut o| {
+            o.responses.truncation = Some("auto".to_owned());
+            o
+        });
     assert_eq!(
         set.get::<Other>(),
         Some(&sections(json!({"*": {"top_k": 1}})))
     );
     assert_eq!(
         set.get::<Fake>(),
-        Some(&sections(json!({"*": {"top_k": 3}})))
+        Some(&sections(json!({
+            "*": {"top_k": 3},
+            "fake.responses": {"truncation": "auto"},
+        })))
     );
-    // Options that write nothing remove the entry.
-    assert!(!set.clone().set(FakeOptions::default()).contains::<Fake>());
+    // Options that write nothing change nothing.
+    assert_eq!(set.clone().set::<Fake>(|o| o), set);
 }
 
 #[test]
 fn provider_option_on_a_request_equals_the_long_form() {
     let short = CompletionRequest::new("hi")
-        .provider_option(options(7))
-        .provider_option(options(4));
+        .provider_option::<Fake>(top_k(7))
+        .provider_option::<Fake>(top_k(4));
     let long = request(&options(4));
     assert_eq!(short.provider_options, long.provider_options);
     assert_eq!(
@@ -642,20 +781,20 @@ fn provider_option_and_provider_options_apply_in_order() {
         .with::<Other>(&options(1))
         .unwrap_or_else(|error| panic!("{error}"));
     let before = CompletionRequest::new("hi")
-        .provider_option(options(4))
+        .provider_option::<Fake>(top_k(4))
         .provider_options(other.clone());
     assert_eq!(before.provider_options, other);
     assert!(!before.provider_options.contains::<Fake>());
     let after = CompletionRequest::new("hi")
         .provider_options(other.clone())
-        .provider_option(options(4));
-    assert_eq!(after.provider_options, other.set(options(4)));
+        .provider_option::<Fake>(top_k(4));
+    assert_eq!(after.provider_options, other.set::<Fake>(top_k(4)));
     assert!(after.provider_options.contains::<Fake>());
     assert!(after.provider_options.contains::<Other>());
 }
 
 /// Options whose `Serialize` fails.
-#[derive(Clone, Debug)]
+#[derive(Default)]
 struct Broken;
 
 impl Serialize for Broken {
@@ -665,10 +804,6 @@ impl Serialize for Broken {
 }
 
 struct BrokenExt;
-
-impl ExtensionOptions for Broken {
-    type Ext = BrokenExt;
-}
 
 impl ProviderExtension for BrokenExt {
     const PROVIDER: &'static str = "fake";
@@ -685,7 +820,7 @@ fn options_that_do_not_serialize_fail_the_encode_not_the_setter() {
             ..
         })
     ));
-    let mut request = CompletionRequest::new("hi").provider_option(Broken);
+    let mut request = CompletionRequest::new("hi").provider_option::<BrokenExt>(|o| o);
     assert!(!request.provider_options.is_empty());
     assert!(request.provider_options.contains::<BrokenExt>());
     assert_eq!(request.provider_options.get::<BrokenExt>(), None);
@@ -705,31 +840,115 @@ fn options_that_do_not_serialize_fail_the_encode_not_the_setter() {
         Some(message.to_owned())
     );
     // Equal to another failed entry with the same error; not to a good one.
-    assert_eq!(request.provider_options, ProviderOptions::new().set(Broken));
+    assert_eq!(
+        request.provider_options,
+        ProviderOptions::new().set::<BrokenExt>(|o| o)
+    );
     assert_ne!(request.provider_options, provider_options(&options(1)));
-    // Setting good options in its place clears the failure.
-    let request = request.provider_option(options(1));
-    assert_eq!(request.provider_options, provider_options(&options(1)));
+    // It goes when removed.
+    request.provider_options.remove::<Fake>();
+    assert!(request.provider_options.is_empty());
     assert!(request_params(&CHAT, &request, base, RawAt::Top, &[]).is_ok());
+}
+
+/// Options that serialize, stored for a provider whose entry failed, take
+/// the failed entry's place: no write returns `Ok` over a failure it left.
+#[test]
+fn a_write_that_serializes_replaces_a_failed_entry() {
+    let failed = ProviderOptions::new()
+        .set::<Other>(top_k(5))
+        .set::<BrokenExt>(|o| o);
+    assert!(failed.failure().is_some());
+    let good = sections(json!({"*": {"top_k": 1}}));
+
+    let mut inserted = failed.clone();
+    assert!(inserted.insert::<Fake>(&options(1)).is_ok());
+    let with = failed.clone().with::<Fake>(&options(1));
+    let with = with.unwrap_or_else(|error| panic!("{error}"));
+    let set = failed.clone().set::<Fake>(top_k(1));
+    for written in [&inserted, &with, &set] {
+        assert!(written.failure().is_none());
+        assert!(written.contains::<Fake>());
+        assert_eq!(written.get::<Fake>(), Some(&good));
+        assert_eq!(written.get::<Other>(), failed.get::<Other>());
+        let request = CompletionRequest::new("hi").provider_options(written.clone());
+        assert_eq!(
+            body(&CHAT, &request, RawAt::Top).get("top_k"),
+            Some(&json!(1))
+        );
+    }
+    // A later write lands beside the recovered section.
+    let beside = set.set::<Fake>(|mut o| {
+        o.responses.truncation = Some("auto".to_owned());
+        o
+    });
+    assert_eq!(
+        beside.get::<Fake>(),
+        Some(&sections(json!({
+            "*": {"top_k": 1},
+            "fake.responses": {"truncation": "auto"},
+        })))
+    );
+
+    // Options that write no field clear the failure and leave no entry.
+    let mut cleared = failed.clone();
+    assert!(cleared.insert::<Fake>(&FakeOptions::default()).is_ok());
+    assert_eq!(cleared, failed.clone().set::<Fake>(|o| o));
+    assert!(cleared.failure().is_none());
+    assert!(!cleared.contains::<Fake>());
+    assert!(cleared.contains::<Other>());
+
+    // A write that fails leaves `insert`'s entry as it was, and is the
+    // entry `set` stores, over sections too.
+    let mut kept = provider_options(&options(4));
+    assert!(kept.insert::<BrokenExt>(&Broken).is_err());
+    assert_eq!(kept, provider_options(&options(4)));
+    let poisoned = kept.set::<BrokenExt>(|o| o);
+    assert!(poisoned.failure().is_some());
+    assert_eq!(poisoned.get::<Fake>(), None);
+}
+
+/// Overlaying, unlike a write, keeps a failed entry on either side, so it
+/// stays associative with one in any position.
+#[test]
+fn overlay_keeps_a_failed_entry_where_a_write_replaces_it() {
+    let failed = ProviderOptions::new().set::<BrokenExt>(|o| o);
+    let good = provider_options(&options(1));
+    let route = ProviderOptions::new().set::<Fake>(|mut o| {
+        o.chat.top_k = Some(8);
+        o
+    });
+    let message = failed.failure().map(ToString::to_string);
+    for (a, b, c) in [
+        (&failed, &good, &route),
+        (&good, &failed, &route),
+        (&good, &route, &failed),
+    ] {
+        let left = a.clone().overlay(b).overlay(c);
+        assert_eq!(left, a.clone().overlay(&b.clone().overlay(c)));
+        assert_eq!(left.failure().map(ToString::to_string), message);
+        assert_eq!(left.get::<Fake>(), None);
+    }
+    // The write that recovers does not make the overlay forget.
+    let recovered = failed.clone().set::<Fake>(top_k(1));
+    assert_eq!(recovered, good);
+    assert_eq!(recovered.overlay(&failed), failed);
 }
 
 #[test]
 fn options_of_the_wrong_shape_fail_the_encode() {
-    #[derive(Clone, Debug, Serialize)]
+    #[derive(Default, Serialize)]
     struct Flat {
         top_k: u32,
     }
     struct FlatExt;
-    impl ExtensionOptions for Flat {
-        type Ext = FlatExt;
-    }
     impl ProviderExtension for FlatExt {
         const PROVIDER: &'static str = "other";
         type Options = Flat;
         type Extras = FakeExtras;
     }
     // An entry for a provider the request does not go to fails it all the same.
-    let request = request(&options(1)).provider_option(Flat { top_k: 1 });
+    let request = request(&options(1)).provider_option::<FlatExt>(|_| Flat { top_k: 1 });
     let error = request_params(&CHAT, &request, base, RawAt::Top, &[]).err();
     assert_eq!(
         error.map(|error| error.to_string()),

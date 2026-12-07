@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use rig::{
     agent::{Agent, AgentBuilder},
-    candle::extension::CandleOptions,
+    candle::extension::CandleExt,
     candle::{CandleModel, GgufModelData},
     message::Message,
 };
@@ -81,7 +81,7 @@ pub fn initialize() -> Result<(), JsValue> {
         )
         .temperature(0.0)
         .max_tokens(32)
-        .provider_option(CandleOptions::default().repeat_penalty(1.0))
+        .provider_option::<CandleExt>(|o| o.repeat_penalty(1.0))
         .build();
     CHAT_STATE.with(|state| {
         state.replace(Some(ChatState {

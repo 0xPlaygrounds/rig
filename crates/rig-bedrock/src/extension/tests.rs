@@ -32,7 +32,7 @@ fn every_field() -> BedrockOptions {
 }
 
 fn with(options: &BedrockOptions) -> CompletionRequest {
-    CompletionRequest::new("q").provider_option(options.clone())
+    CompletionRequest::new("q").provider_option::<BedrockExt>(|_| options.clone())
 }
 
 /// The body `request` sends to `model` in `mode`, prepared as the driver

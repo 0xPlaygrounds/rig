@@ -3,10 +3,10 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::xai::extension::{XaiOptions};
+//! use rig_core::providers::xai::extension::XaiExt;
 //!
-//! let options = XaiOptions::new().prompt_cache_key("conversation-42");
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .provider_option::<XaiExt>(|o| o.prompt_cache_key("conversation-42"));
 //! # let _ = request;
 //! ```
 
@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// xAI's extension marker.
@@ -56,10 +56,6 @@ impl XaiOptions {
         self.shared.prompt_cache_key = Some(key.into());
         self
     }
-}
-
-impl ExtensionOptions for XaiOptions {
-    type Ext = XaiExt;
 }
 
 /// xAI's reply fields, from `usage` on both routes. Each is `None` when

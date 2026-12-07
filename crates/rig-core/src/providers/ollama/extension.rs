@@ -6,18 +6,17 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::ollama::extension::{KeepAlive, OllamaOptions};
+//! use rig_core::providers::ollama::extension::{KeepAlive, OllamaExt};
 //!
-//! let options = OllamaOptions::default()
-//!     .keep_alive(KeepAlive::duration("5m"))
-//!     .num_ctx(8192);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").provider_option::<OllamaExt>(|o| {
+//!     o.keep_alive(KeepAlive::duration("5m")).num_ctx(8192)
+//! });
 //! ```
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// The `ollama` provider: its key, [`OllamaOptions`] and [`OllamaExtras`].
@@ -40,27 +39,6 @@ pub struct OllamaOptions {
     /// The fields only `/api/chat` reads.
     #[serde(rename = "ollama.chat")]
     pub chat: OllamaNative,
-}
-
-impl ExtensionOptions for OllamaOptions {
-    type Ext = OllamaExt;
-
-    /// `keep_alive` on the Anthropic-compatible route, whose body has no
-    /// such field.
-    fn unsupported(
-        &self,
-        target: &dyn crate::completion::ReplayTarget,
-        _request: &crate::completion::CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        let messages = Api::from_static(crate::providers::anthropic::wire::MESSAGES_API);
-        match self.shared.keep_alive {
-            Some(_) if target.api() == messages => vec![(
-                "keep_alive",
-                "Ollama's Anthropic-compatible API does not read it".to_owned(),
-            )],
-            _ => Vec::new(),
-        }
-    }
 }
 
 impl OllamaOptions {

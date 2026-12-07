@@ -28,11 +28,11 @@ fn entry<P: crate::completion::ProviderExtension>(options: &P::Options) -> Provi
 }
 
 fn shared(shared: OpenAiShared) -> ProviderOptions {
-    entry::<OpenAiExt>(&OpenAiOptions::default().shared(shared))
+    entry::<OpenAiExt>(&OpenAiOptions::default().shared(|_| shared))
 }
 
 fn responses(responses: OpenAiResponsesOptions) -> ProviderOptions {
-    entry::<OpenAiExt>(&OpenAiOptions::default().responses(responses))
+    entry::<OpenAiExt>(&OpenAiOptions::default().responses(|_| responses))
 }
 
 /// The unary body `wire` sends for the bare prompt with `generation` and

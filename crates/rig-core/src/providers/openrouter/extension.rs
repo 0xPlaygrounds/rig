@@ -5,14 +5,15 @@
 //! ```
 //! use rig_core::completion::CompletionRequest;
 //! use rig_core::providers::openrouter::extension::{
-//!     ModelFallbacks, OpenRouterOptions, ProviderPreferences,
+//!     ModelFallbacks, OpenRouterExt, ProviderPreferences,
 //! };
 //!
 //! # fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let options = OpenRouterOptions::new()
-//!     .provider(ProviderPreferences::new().only(["anthropic"]).zdr(true))
-//!     .models(ModelFallbacks::new(["openai/gpt-4o-mini"])?);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let fallbacks = ModelFallbacks::new(["openai/gpt-4o-mini"])?;
+//! let request = CompletionRequest::new("hi").provider_option::<OpenRouterExt>(|o| {
+//!     o.provider(ProviderPreferences::new().only(["anthropic"]).zdr(true))
+//!         .models(fallbacks)
+//! });
 //! # let _ = request;
 //! # Ok(())
 //! # }
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// OpenRouter's extension marker.
@@ -194,10 +195,6 @@ impl OpenRouterOptions {
         self.shared.user = Some(user.into());
         self
     }
-}
-
-impl ExtensionOptions for OpenRouterOptions {
-    type Ext = OpenRouterExt;
 }
 
 /// A non-empty list of fallback models.

@@ -795,6 +795,52 @@ Sources: the 0.43 typed types (`git show v0.43.0:<path>`) and current
 provider docs. Every `Options` type is serialize-only; every `Extras` type reads
 `raw`. Sections are `"*"` and the route `Api` names.
 
+A caller names the provider's marker and edits its default options in a
+closure: `request.provider_option::<OpenAiExt>(|o| o.shared(|s| s.store(false)))`.
+The marker is the only import. Each section the options write replaces that
+section of the provider's entry and keeps its other sections, on a request
+and when a run's options overlay an agent's. An `Options` type may serve
+several markers, as `OpenAiOptions` does for a gateway with its own key and
+`GeminiOptions` does for `gemini-grpc`.
+
+A closure edits; a second `provider_option` call replaces. Inside one
+closure, two edits of a section accumulate its fields. Across two calls, the
+later call's section takes the place of the earlier one of that name, and a
+section only one call writes is kept.
+
+```rust
+// One closure, two `.responses(...)` edits: both fields are sent.
+// "openai.responses": {"reasoning": {"summary": "detailed"}, "truncation": "auto"}
+request.provider_option::<OpenAiExt>(|o| {
+    o.responses(|r| r.reasoning_summary(ReasoningSummary::Detailed))
+        .responses(|r| r.truncation(Truncation::Auto))
+})
+
+// Two calls that write one section: the later section is sent, and the
+// shared section beside it is kept.
+// "*": {"store": false}, "openai.responses": {"truncation": "auto"}
+request
+    .provider_option::<OpenAiExt>(|o| {
+        o.shared(|s| s.store(false))
+            .responses(|r| r.reasoning_summary(ReasoningSummary::Detailed))
+    })
+    .provider_option::<OpenAiExt>(|o| o.responses(|r| r.truncation(Truncation::Auto)))
+```
+
+Options or a nested section built ahead of the call are passed by a closure
+that ignores its argument:
+`request.provider_option::<OpenAiExt>(|_| options)`, or for a nested section
+`o.generate_content(|g| g.generation_config(|_| config))`.
+
+The stored entries are plain data. A field a wire cannot send is the wire's
+answer, `ReplayTarget::refused_fields`, read from the `"*"` and route
+sections it merges: Anthropic's `top_k` and `speed` rules and Ollama's
+`keep_alive` on the Messages wire, each for its own dialect, and the gRPC
+proto's gaps on the gRPC wire. Wire code reads body keys, never an
+`extension` path (guarantee 3). A request therefore refuses the same fields
+before and after serialization, and `check` under `OnUnsupported::Ignore`
+leaves no empty section or entry behind.
+
 | provider key | route sections | Options fields | Extras fields | sources |
 |---|---|---|---|---|
 | `anthropic` | `"*"` | `top_k` (refused where the model fixes its sampling), `metadata_user_id`, `inference_geo`, `speed` (`fast` + beta; refused off Fable 5.2 and Opus 5.5, 5 and 4.8), `task_budget` (`output_config.task_budget` + beta), `fallbacks` (`"default"` or `[{"model"}]`) + beta, `container` (an id or `{id?, skills}`), `context_management` + beta, `mcp_servers` + beta, `diagnostics_previous_message_id` + beta | `stop_reason`, `stop_sequence`, `stop_details`, `cache_creation { ephemeral_5m_input_tokens, ephemeral_1h_input_tokens }`, `service_tier`, `inference_geo`, `speed`, `server_tool_use`, `container`, `fallback_model` | v0.43 `crates/rig-core/src/providers/anthropic/completion.rs` 57-121, 212-230, 350-355; [AM] |
@@ -816,7 +862,7 @@ provider docs. Every `Options` type is serialize-only; every `Extras` type reads
 | `chatgpt` | `"openai.responses"` | `prompt_cache_key`, `client_metadata`, `access_programs`; no `store` (the wire forces `false`); `session_id` is a header | as `openai` Responses but `billing` | `references/codex/codex-rs/codex-api/src/common.rs` |
 | `gcp.gemini` | `"*"`, `"gemini.generate_content"`, `"gemini.interactions"` | `"*"`: `store`, `labels` (both routes spell them the same). GenerateContent: `generationConfig` entries `include_thoughts`, `top_k`, penalties, `response_logprobs`, `logprobs`, `candidate_count` (only 1), `response_modalities`, `image_config`, `speech_config`, `media_resolution`, `enable_enhanced_civic_answers`; `safety_settings`. Interactions: `agent`, `agent_config`, `background`, `previous_interaction_id`, `safety_settings` (`type`/`threshold`), `thinking_summaries`, speech. Not added: `cached_content` (`with_cached_content` stays the one typed way), Interactions `response_modalities` (no longer in [IX-REF]), `response_format`/`response_mime_type` (they duplicate `output_schema`), transcription and video config (no verified shape), `service_tier_deferred` (it writes `service_tier`, which `ServiceTier` owns) | `GeminiExtras`, flat: GenerateContent `model_version`, `response_id`, `service_tier`, the four `usageMetadata` token details, `safety_ratings`, `prompt_feedback`, `finish_message`, `citation_metadata`, `grounding_metadata`, `url_context_metadata`, `avg_logprobs`, `logprobs_result`; Interactions `id`, `status`, `service_tier`, `created`, `updated`, per-modality usage, `grounding_tool_count` | v0.43 `crates/rig-core/src/providers/gemini/completion.rs` 622-680, 1314-1700, 2138-2155; v0.43 `gemini/interactions_api/mod.rs` 378-430, 1727-1935; [GR], [GX] |
 | `vertexai` | `"vertexai.generate_content"` | the `generationConfig` entries every GenerateContent route takes, `routing_config`, `audio_timestamp`, `safety_settings` with `method`, `labels`, `model_armor_config`; no `store`, `enableEnhancedCivicAnswers` or `cached_content` | the GenerateContent extras but `service_tier` and `citation_metadata`, plus `traffic_type`, `create_time`, `citationMetadata.citations` | `google-cloud-aiplatform-v1` 1.11.0 `model.rs` |
-| `gemini-grpc` | as `gcp.gemini` (`GeminiGrpcOptions` wraps `GeminiOptions`, so the refusal hook lives in the gRPC crate) | the GenerateContent fields the proto declares; `store`, `labels` and a `HARM_CATEGORY_JAILBREAK` safety setting go through `on_unsupported` | GenerateContent extras minus `service_tier`, `grounding_metadata` and `url_context_metadata` (rig's proto omits the first and last, `crates/rig-gemini-grpc/proto/gemini.proto`, and declares of `groundingMetadata` only the chunks and supports the decoder cites, which reach `raw` and `Text::citations()`) | [GPR] |
+| `gemini-grpc` | as `gcp.gemini` (`GeminiGrpcExt::Options` is `GeminiOptions`; the gRPC wire refuses what its proto lacks, in the gRPC crate) | the GenerateContent fields the proto declares; `store`, `labels` and a `HARM_CATEGORY_JAILBREAK` safety setting go through `on_unsupported` | GenerateContent extras minus `service_tier`, `grounding_metadata` and `url_context_metadata` (rig's proto omits the first and last, `crates/rig-gemini-grpc/proto/gemini.proto`, and declares of `groundingMetadata` only the chunks and supports the decoder cites, which reach `raw` and `Text::citations()`) | [GPR] |
 | `aws_bedrock` | `"*"` | `guardrail { identifier, version, trace }` (`guardrailConfig`, sent on both modes), `performance_latency` (`performanceConfig.latency`), `request_metadata`, `additional_response_field_paths`, `anthropic_beta` and `top_k` (under `additionalModelRequestFields`). Not added: `stream_processing_mode` (mode-only), `service_tier_reserved` (writes `serviceTier`), `thinking_display` | `stop_reason`, `latency_ms`, `cache_details`, `service_tier`, `performance_latency`, `trace`, `invoked_model_id`, `additional_model_response_fields` | v0.43 `crates/rig-bedrock/src/types/converse_output.rs` 26-297, v0.43 `crates/rig-bedrock/src/completion.rs` 128-189; [CV], [CS] |
 | `candle` | `"*"` | `top_k`, `repeat_penalty`, `repeat_last_n`. Not added: `disable_top_p` (`top_p` owns the leaf) | `CandleExtras`: the ten `CandleCompletionResponse` fields | `crates/rig-candle/src/generation.rs` |
 | `huggingface`, `hyperbolic`, `doubleword`, `mira` | `"*"` | none beyond generic OpenAI fields | none | |
@@ -835,9 +881,9 @@ has no setter that forwards to it. The section a field is set on makes
 explicit which route sends it:
 - Gemini `GeminiOptions`: the `generationConfig` entries go on
   `GenerationConfig`, through
-  `.generate_content(GenerateContentOptions::new().generation_config(..))`;
+  `.generate_content(|g| g.generation_config(|c| ..))`;
 - Vertex `VertexOptions`: the same entries, through
-  `.generation_config(GenerationConfig::new()..)`;
+  `.generation_config(|c| ..)`;
 - OpenAI `OpenAiOptions`: `store`, `metadata`, `prompt_cache_key` and
   `safety_identifier` on `OpenAiShared` (`.shared(..)`, both routes); the
   Responses fields on `OpenAiResponsesOptions` (`.responses(..)`, OpenAI's
@@ -853,9 +899,9 @@ explicit which route sends it:
 A top-level setter remains only where the field has no section builder of
 its own: Gemini's `store` and `label`, Venice's `prompt_cache_key`, Azure's
 `data_source` and Vertex AI's `routing`, `audio_timestamp`,
-`safety_setting`, `label` and `model_armor`. A section setter replaces the
-whole section, including fields set before it, so every field of a section
-is gathered into one call.
+`safety_setting`, `label` and `model_armor`. A section setter takes a
+closure over the section as it stands, so it keeps the fields set before it
+and names no section type.
 
 ## 4. Catalog schema and the models.dev mapping
 

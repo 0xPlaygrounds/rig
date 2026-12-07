@@ -3,10 +3,11 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::mistral::extension::{MistralOptions, PromptMode};
+//! use rig_core::providers::mistral::extension::{MistralExt, PromptMode};
 //!
-//! let options = MistralOptions::new().prompt_mode(PromptMode::Reasoning).safe_prompt(true);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").provider_option::<MistralExt>(|o| {
+//!     o.prompt_mode(PromptMode::Reasoning).safe_prompt(true)
+//! });
 //! # let _ = request;
 //! ```
 
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 use crate::providers::openai::extension::Prediction;
 
@@ -111,10 +112,6 @@ impl MistralOptions {
         self.shared.prediction = Some(Prediction::content(content));
         self
     }
-}
-
-impl ExtensionOptions for MistralOptions {
-    type Ext = MistralExt;
 }
 
 /// Mistral's reply fields. Each is `None` when the reply lacks it.

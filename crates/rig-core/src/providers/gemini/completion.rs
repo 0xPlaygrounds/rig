@@ -261,9 +261,29 @@ pub trait GenerateContentWire: std::fmt::Debug + crate::wasm_compat::WasmCompatS
     fn cache_handle(&self) -> Option<&str> {
         None
     }
+
+    /// The provider fields of `fields` the wire cannot send on `request`,
+    /// as [`ReplayTarget::refused_fields`] answers them. By default every
+    /// field is sent.
+    fn refused_fields(
+        &self,
+        request: &CompletionRequest,
+        fields: &Map<String, Value>,
+    ) -> Vec<(&'static str, String)> {
+        let _ = (request, fields);
+        Vec::new()
+    }
 }
 
 impl<W: GenerateContentWire> ReplayTarget for W {
+    fn refused_fields(
+        &self,
+        request: &CompletionRequest,
+        fields: &Map<String, Value>,
+    ) -> Vec<(&'static str, String)> {
+        GenerateContentWire::refused_fields(self, request, fields)
+    }
+
     fn facts(&self) -> Option<&crate::catalog::ModelFacts> {
         Some(self.wire_facts())
     }

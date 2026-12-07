@@ -44,13 +44,12 @@ fn interactions() -> Interactions {
 
 /// A request carrying `options` as the Gemini entry.
 fn with(options: &GeminiOptions) -> CompletionRequest {
-    CompletionRequest::new("hi").provider_option(options.clone())
+    CompletionRequest::new("hi").provider_option::<GeminiExt>(|_| options.clone())
 }
 
 /// The GenerateContent body for `config`.
 fn generate(config: GenerationConfig) -> Value {
-    let options = GeminiOptions::new()
-        .generate_content(GenerateContentOptions::new().generation_config(config));
+    let options = GeminiOptions::new().generate_content(|g| g.generation_config(|_| config));
     sent(&rest(), with(&options)).expect("the body builds")
 }
 
@@ -58,7 +57,7 @@ fn generate(config: GenerationConfig) -> Value {
 fn interact(section: InteractionsOptions) -> Value {
     sent(
         &interactions(),
-        with(&GeminiOptions::new().interactions(section)),
+        with(&GeminiOptions::new().interactions(|_| section)),
     )
     .expect("the body builds")
 }
@@ -83,10 +82,8 @@ fn labels_reach_generate_content_and_interactions() {
 
 #[test]
 fn include_thoughts_joins_the_mapped_thinking_config() {
-    let options = GeminiOptions::new().generate_content(
-        GenerateContentOptions::new()
-            .generation_config(GenerationConfig::new().include_thoughts(true)),
-    );
+    let options = GeminiOptions::new()
+        .generate_content(|g| g.generation_config(|c| c.include_thoughts(true)));
     let request = with(&options).reasoning(Reasoning::Budget { tokens: 1024 });
     let body = sent(&rest(), request).expect("the body builds");
     assert_eq!(
@@ -194,8 +191,7 @@ fn media_resolution_lands_in_generation_config() {
 
 #[test]
 fn enable_enhanced_civic_answers_lands_in_generation_config() {
-    let options = GeminiOptions::new()
-        .generate_content(GenerateContentOptions::new().enable_enhanced_civic_answers(true));
+    let options = GeminiOptions::new().generate_content(|g| g.enable_enhanced_civic_answers(true));
     let body = sent(&rest(), with(&options)).expect("the body builds");
     assert_eq!(
         body["generationConfig"]["enableEnhancedCivicAnswers"],
@@ -205,9 +201,7 @@ fn enable_enhanced_civic_answers_lands_in_generation_config() {
 
 #[test]
 fn generation_config_merges_with_the_request_fields() {
-    let options = GeminiOptions::new().generate_content(
-        GenerateContentOptions::new().generation_config(GenerationConfig::new().top_k(40)),
-    );
+    let options = GeminiOptions::new().generate_content(|g| g.generation_config(|c| c.top_k(40)));
     let body = sent(&rest(), with(&options).temperature(0.0)).expect("the body builds");
     assert_eq!(
         body["generationConfig"],
@@ -219,11 +213,10 @@ fn generation_config_merges_with_the_request_fields() {
 fn safety_settings_replace_the_null() {
     let body = sent(&rest(), CompletionRequest::new("hi")).expect("the body builds");
     assert_eq!(body["safetySettings"], Value::Null);
-    let options = GeminiOptions::new().generate_content(
-        GenerateContentOptions::new()
-            .safety_setting(HarmCategory::Harassment, HarmBlockThreshold::BlockOnlyHigh)
-            .safety_setting(HarmCategory::Jailbreak, HarmBlockThreshold::Off),
-    );
+    let options = GeminiOptions::new().generate_content(|g| {
+        g.safety_setting(HarmCategory::Harassment, HarmBlockThreshold::BlockOnlyHigh)
+            .safety_setting(HarmCategory::Jailbreak, HarmBlockThreshold::Off)
+    });
     let body = sent(&rest(), with(&options)).expect("the body builds");
     assert_eq!(
         body["safetySettings"],
@@ -275,8 +268,7 @@ fn background_lands_at_the_top() {
 
 #[test]
 fn previous_interaction_id_lands_and_continues_stored() {
-    let options = GeminiOptions::new()
-        .interactions(InteractionsOptions::new().previous_interaction_id("v1_abc"));
+    let options = GeminiOptions::new().interactions(|i| i.previous_interaction_id("v1_abc"));
     let request = with(&options);
     assert!(interactions().continues_stored(&request));
     let body = sent(&interactions(), request).expect("the body builds");
@@ -298,7 +290,7 @@ fn safety_settings_land_snake_case() {
 #[test]
 fn thinking_summaries_land_in_generation_config() {
     let section = InteractionsOptions::new().thinking_summaries(ThinkingSummaries::None);
-    let request = with(&GeminiOptions::new().interactions(section)).temperature(0.0);
+    let request = with(&GeminiOptions::new().interactions(|_| section)).temperature(0.0);
     let body = sent(&interactions(), request).expect("the body builds");
     assert_eq!(
         body["generation_config"],
@@ -346,15 +338,13 @@ fn every_field() -> GeminiOptions {
     GeminiOptions::new()
         .store(true)
         .label("team", "rig")
-        .generate_content(
-            GenerateContentOptions::new()
-                .generation_config(config)
+        .generate_content(|g| {
+            g.generation_config(|_| config)
                 .enable_enhanced_civic_answers(true)
-                .safety_setting(HarmCategory::Harassment, HarmBlockThreshold::BlockNone),
-        )
-        .interactions(
-            InteractionsOptions::new()
-                .agent(DEEP_RESEARCH_PREVIEW_04_2026)
+                .safety_setting(HarmCategory::Harassment, HarmBlockThreshold::BlockNone)
+        })
+        .interactions(|i| {
+            i.agent(DEEP_RESEARCH_PREVIEW_04_2026)
                 .agent_config(AgentConfig::Dynamic)
                 .background(true)
                 .previous_interaction_id("v1_abc")
@@ -362,17 +352,16 @@ fn every_field() -> GeminiOptions {
                 .thinking_summaries(ThinkingSummaries::Auto)
                 .speech_config(InteractionSpeechConfig::voice(InteractionSpeech::voice(
                     "Kore",
-                ))),
-        )
+                )))
+        })
 }
 
 #[test]
 fn generate_content_fields_never_reach_interactions() {
-    let options = GeminiOptions::new().generate_content(
-        GenerateContentOptions::new()
-            .generation_config(GenerationConfig::new().top_k(40))
-            .safety_setting(HarmCategory::Harassment, HarmBlockThreshold::BlockNone),
-    );
+    let options = GeminiOptions::new().generate_content(|g| {
+        g.generation_config(|c| c.top_k(40))
+            .safety_setting(HarmCategory::Harassment, HarmBlockThreshold::BlockNone)
+    });
     let with_options = sent(&interactions(), with(&options)).expect("the body builds");
     let without = sent(&interactions(), CompletionRequest::new("hi")).expect("the body builds");
     assert_eq!(with_options, without);
@@ -380,11 +369,10 @@ fn generate_content_fields_never_reach_interactions() {
 
 #[test]
 fn interactions_fields_never_reach_generate_content() {
-    let options = GeminiOptions::new().interactions(
-        InteractionsOptions::new()
-            .background(true)
-            .thinking_summaries(ThinkingSummaries::Auto),
-    );
+    let options = GeminiOptions::new().interactions(|i| {
+        i.background(true)
+            .thinking_summaries(ThinkingSummaries::Auto)
+    });
     let with_options = sent(&rest(), with(&options)).expect("the body builds");
     let without = sent(&rest(), CompletionRequest::new("hi")).expect("the body builds");
     assert_eq!(with_options, without);
@@ -400,10 +388,8 @@ fn a_resumed_interaction_refuses_provider_options() {
 
 #[test]
 fn raw_generation_config_beats_typed() {
-    let options = GeminiOptions::new().generate_content(
-        GenerateContentOptions::new()
-            .generation_config(GenerationConfig::new().top_k(40).presence_penalty(0.5)),
-    );
+    let options = GeminiOptions::new()
+        .generate_content(|g| g.generation_config(|c| c.top_k(40).presence_penalty(0.5)));
     let request = with(&options).additional_params(json!({"generationConfig": {"topK": 3}}));
     let body = sent(&rest(), request).expect("the body builds");
     assert_eq!(body["generationConfig"]["topK"], json!(3));

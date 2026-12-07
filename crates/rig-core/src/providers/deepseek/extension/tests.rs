@@ -15,7 +15,7 @@ const MODEL: &str = crate::providers::deepseek::DEEPSEEK_FLASH;
 fn empty_options_change_nothing() {
     let wire = OpenAIConfig::with_key(&DEEPSEEK, "key").chat(MODEL);
     let options = ProviderOptions::new()
-        .with::<DeepSeekExt>(&NoOptions::new())
+        .with::<DeepSeekExt>(&NoOptions)
         .unwrap_or_else(|error| panic!("{error}"));
     assert!(options.is_empty());
     let with = encoded_body(
@@ -35,10 +35,10 @@ fn empty_options_change_nothing() {
 #[test]
 fn no_options_serialize_to_an_empty_object() {
     assert_eq!(
-        serde_json::to_value(NoOptions::<DeepSeekExt>::new()).expect("NoOptions serializes"),
+        serde_json::to_value(NoOptions).expect("NoOptions serializes"),
         serde_json::json!({})
     );
-    let options = ProviderOptions::new().set(NoOptions::<DeepSeekExt>::new());
+    let options = ProviderOptions::new().set::<DeepSeekExt>(|o| o);
     assert!(options.is_empty());
     assert!(!options.contains::<DeepSeekExt>());
 }

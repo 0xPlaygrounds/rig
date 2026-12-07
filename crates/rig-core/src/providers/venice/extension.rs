@@ -4,15 +4,16 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::venice::extension::{VeniceOptions, VeniceParameters, WebSearchMode};
+//! use rig_core::providers::venice::extension::{VeniceExt, VeniceParameters, WebSearchMode};
 //!
-//! let options = VeniceOptions::new().venice_parameters(
-//!     VeniceParameters::new()
-//!         .enable_web_search(WebSearchMode::On)
-//!         .enable_web_citations(true),
-//! );
 //! let request = CompletionRequest::new("Summarize today's Rust news.")
-//!     .provider_option(options);
+//!     .provider_option::<VeniceExt>(|o| {
+//!         o.venice_parameters(
+//!             VeniceParameters::new()
+//!                 .enable_web_search(WebSearchMode::On)
+//!                 .enable_web_citations(true),
+//!         )
+//!     });
 //! # let _ = request;
 //! ```
 
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// Venice's extension marker.
@@ -74,10 +75,6 @@ impl VeniceOptions {
         self.shared.prompt_cache_key = Some(key.into());
         self
     }
-}
-
-impl ExtensionOptions for VeniceOptions {
-    type Ext = VeniceExt;
 }
 
 /// How Venice's web search behaves for a request.

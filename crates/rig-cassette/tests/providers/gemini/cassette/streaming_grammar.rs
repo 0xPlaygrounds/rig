@@ -16,9 +16,7 @@ use rig::completion::{CompletionResponse, Effort};
 use rig::message::{AssistantContent, Reasoning, ToolCall, ToolResultContent, UserContent};
 use rig::message::{Message, ToolChoice};
 use rig::providers::gemini;
-use rig::providers::gemini::extension::{
-    GeminiExt, GeminiOptions, InteractionStatus, InteractionsOptions, ThinkingSummaries,
-};
+use rig::providers::gemini::extension::{GeminiExt, InteractionStatus, ThinkingSummaries};
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
 
@@ -215,7 +213,7 @@ async fn interactions_requires_action_roundtrip() {
                         .preamble(ORDERED_TOOL_STREAM_PREAMBLE.to_string())
                         .tool(tool)
                         .tool_choice(ToolChoice::Required)
-                        .provider_option(GeminiOptions::new().store(true)),
+                        .provider_option::<GeminiExt>(|o| o.store(true)),
                 )
                 .await
                 .expect("tool-required interaction should succeed");
@@ -272,9 +270,9 @@ async fn interactions_requires_action_roundtrip() {
                         tool_call.function.name.clone(),
                         vec![ToolResultContent::text(ALPHA_SIGNAL_OUTPUT)],
                     )))
-                    .provider_option(GeminiOptions::new().interactions(
-                        InteractionsOptions::new().previous_interaction_id(interaction_id),
-                    )),
+                    .provider_option::<GeminiExt>(|o| {
+                        o.interactions(|i| i.previous_interaction_id(interaction_id))
+                    }),
                 )
                 .await
                 .expect("tool-result follow-up should succeed");
@@ -316,9 +314,10 @@ async fn interactions_signature_without_summaries_never_fabricates_an_empty_sibl
                      Think it through, then answer with just the number.",
             )
             .reasoning(Effort::Medium)
-            .provider_option(GeminiOptions::new().store(true).interactions(
-                InteractionsOptions::new().thinking_summaries(ThinkingSummaries::None),
-            ));
+            .provider_option::<GeminiExt>(|o| {
+                o.store(true)
+                    .interactions(|i| i.thinking_summaries(ThinkingSummaries::None))
+            });
             let run = drain_stream(model.stream(request).expect("stream should start")).await;
 
             assert!(!run.text.trim().is_empty(), "turn should produce text");

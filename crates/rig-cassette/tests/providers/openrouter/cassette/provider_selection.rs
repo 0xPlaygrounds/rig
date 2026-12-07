@@ -1,8 +1,7 @@
 //! Cassette-backed OpenRouter provider selection scenarios.
 
-use rig::providers::openrouter::extension::{
-    MaxPrice, OpenRouterOptions, ProviderPreferences, ProviderSortStrategy,
-};
+use rig::providers::openrouter::extension::OpenRouterExt;
+use rig::providers::openrouter::extension::{MaxPrice, ProviderPreferences, ProviderSortStrategy};
 
 use crate::support::assert_nonempty_response;
 
@@ -44,7 +43,7 @@ async fn provider_selection_scenarios() {
             for (prompt, preferences) in scenarios {
                 let agent = rig::AgentBuilder::new(client.completion(DEEPSEEK_V3_2))
                     .preamble("You are a helpful assistant.")
-                    .provider_option(OpenRouterOptions::new().provider(preferences))
+                    .provider_option::<OpenRouterExt>(|o| o.provider(preferences))
                     .build();
                 let response = agent.prompt(prompt).await.expect("prompt should succeed");
                 assert_nonempty_response(&response.output());

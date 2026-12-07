@@ -21,7 +21,7 @@ fn chat_wire(model: &str) -> Chat {
 }
 
 fn options(chat: MoonshotChat) -> MoonshotOptions {
-    MoonshotOptions::new().chat(chat)
+    MoonshotOptions::new().chat(|_| chat)
 }
 
 #[test]

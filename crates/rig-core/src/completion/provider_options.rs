@@ -11,23 +11,28 @@
 //! above the mapped generation options and below `additional_params`. A
 //! section for another route is skipped.
 //!
-//! Each `Options` type names its provider ([`ExtensionOptions::Ext`]), so
-//! [`ProviderOptions::set`] and `CompletionRequest::provider_option` take
-//! the options by value, with no provider type and no `?`. Options that do
-//! not serialize fail the request's encode.
+//! A caller names the provider by its marker and edits that provider's
+//! default options in a closure, so [`ProviderOptions::set`] and
+//! `CompletionRequest::provider_option` need no other import and no `?`.
+//! Each section the options write replaces that section of the provider's
+//! entry and keeps its other sections. Options that do not serialize fail
+//! the request's encode.
+//!
+//! The entries are plain data: what a wire cannot send is the wire's own
+//! answer ([`ReplayTarget::refused_fields`](crate::completion::ReplayTarget::refused_fields)),
+//! so a request refuses the same fields before and after serialization.
 //!
 //! ```
-//! use rig_core::completion::{CompletionRequest, ProviderOptions};
-//! use rig_core::providers::openrouter::extension::{OpenRouterExt, OpenRouterOptions};
+//! use rig_core::completion::CompletionRequest;
+//! use rig_core::providers::openrouter::extension::OpenRouterExt;
 //!
 //! let request =
-//!     CompletionRequest::new("hi").provider_option(OpenRouterOptions::new().session_id("s-1"));
+//!     CompletionRequest::new("hi").provider_option::<OpenRouterExt>(|o| o.session_id("s-1"));
 //! assert!(request.provider_options.contains::<OpenRouterExt>());
 //! ```
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::marker::PhantomData;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 
@@ -35,7 +40,6 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::completion::{CompletionRequest, ReplayTarget};
 use crate::json_utils::remove_preserving_order;
 use crate::message::Api;
 
@@ -45,49 +49,22 @@ pub const SHARED: &str = "*";
 /// A provider's typed request options and reply extras.
 pub trait ProviderExtension {
     /// The provider's key: the name its wires report as
-    /// [`ReplayTarget::provider`] and stamp on a reply's `Origin`.
+    /// [`ReplayTarget::provider`](crate::completion::ReplayTarget::provider) and stamp on a reply's `Origin`.
     ///
     /// Stable API from 0.44: requests store provider options under this
     /// key, and the model catalog files the provider's models under it, so
     /// rig does not rename a provider's key in a minor release.
     const PROVIDER: &'static str;
     /// The request options: an object of sections, [`SHARED`] and route API
-    /// names, each an object of body keys.
-    type Options: ExtensionOptions;
+    /// names, each an object of body keys. Serialize-only: the body keys
+    /// they write are their only output. Several providers may name the
+    /// same type.
+    type Options: Default + Serialize;
     /// The typed view of a reply's `raw` document.
     type Extras: ReplyExtras;
 }
 
-/// A provider's request options. Serialize-only: the body keys they write
-/// are their only output. They are plain data, `Send + Sync` on every
-/// target, since a request carrying them may be held in shared host state,
-/// and unwind safe, so a request holding them stays unwind safe.
-pub trait ExtensionOptions:
-    Serialize + Clone + fmt::Debug + Send + Sync + UnwindSafe + RefUnwindSafe + 'static
-{
-    /// The provider these options are for: the entry
-    /// [`ProviderOptions::set`] stores them under. A type that serves as the
-    /// `Options` of several providers names one of them here, and is stored
-    /// for the others with [`ProviderOptions::with`].
-    type Ext: ProviderExtension<Options = Self>;
-
-    /// The fields `target` cannot send for `request`, each a top-level body
-    /// key with the reason. Each one set is reported through the request's
-    /// [`OnUnsupported`](crate::completion::OnUnsupported) policy under the
-    /// name `"<provider>.<section>.<field>"`. It must not call
-    /// [`options::param`](crate::completion::options::param), which reads
-    /// it. By default every field is sent.
-    fn unsupported(
-        &self,
-        target: &dyn ReplayTarget,
-        request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        let _ = (target, request);
-        Vec::new()
-    }
-}
-
-/// The request options of provider `E`, which has no typed request option.
+/// The request options of a provider that has no typed request option.
 /// They serialize to an object with no section, so storing them leaves no
 /// entry.
 ///
@@ -95,29 +72,17 @@ pub trait ExtensionOptions:
 /// use rig_core::completion::{NoOptions, ProviderOptions};
 /// use rig_core::providers::deepseek::extension::DeepSeekExt;
 ///
-/// let options = ProviderOptions::new().set(NoOptions::<DeepSeekExt>::new());
+/// let options = ProviderOptions::new().with::<DeepSeekExt>(&NoOptions)?;
 /// assert!(options.is_empty());
+/// # Ok::<(), rig_core::completion::OptionsError>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NoOptions<E>(PhantomData<fn() -> E>);
+pub struct NoOptions;
 
-impl<E> NoOptions<E> {
-    /// No option set.
-    pub const fn new() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<E> Serialize for NoOptions<E> {
+impl Serialize for NoOptions {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_struct("NoOptions", 0)?.end()
     }
-}
-
-impl<E: ProviderExtension<Options = Self> + Clone + fmt::Debug + 'static> ExtensionOptions
-    for NoOptions<E>
-{
-    type Ext = E;
 }
 
 /// A typed view of a reply's provider document.
@@ -170,50 +135,34 @@ pub enum OptionsError {
     },
 }
 
-/// The refusal check of the typed options an entry was made from.
-trait Refusals: fmt::Debug + Send + Sync + UnwindSafe + RefUnwindSafe {
-    fn refusals(
-        &self,
-        target: &dyn ReplayTarget,
-        request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)>;
-}
-
-impl<T: ExtensionOptions> Refusals for T {
-    fn refusals(
-        &self,
-        target: &dyn ReplayTarget,
-        request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        self.unsupported(target, request)
-    }
-}
-
-/// One provider's entry: its sections and the typed options they came
-/// from, or the error the typed options failed to serialize with.
-#[derive(Clone)]
+/// One provider's entry: its sections, never empty, or the error its
+/// options failed to serialize with.
+#[derive(Clone, PartialEq)]
 enum Entry {
-    Sections {
-        sections: Map<String, Value>,
-        typed: Option<Arc<dyn Refusals>>,
-    },
+    Sections(Map<String, Value>),
     Failed(Failure),
 }
 
 /// The error of options that did not serialize. It is never mutated once
 /// made, so a request holding it stays unwind safe although
-/// `serde_json::Error` is not.
+/// `serde_json::Error` is not. Two are equal when they read the same.
 #[derive(Clone)]
 struct Failure(Arc<OptionsError>);
 
 impl UnwindSafe for Failure {}
 impl RefUnwindSafe for Failure {}
 
+impl PartialEq for Failure {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_string() == other.0.to_string()
+    }
+}
+
 impl Entry {
     /// The sections, when the options serialized.
     fn sections(&self) -> Option<&Map<String, Value>> {
         match self {
-            Self::Sections { sections, .. } => Some(sections),
+            Self::Sections(sections) => Some(sections),
             Self::Failed(_) => None,
         }
     }
@@ -232,18 +181,21 @@ fn sections_of<P: ProviderExtension>(
     non_empty_sections(sections).ok_or(OptionsError::NotSections { provider })
 }
 
-/// Typed options for several providers, one entry per provider key. Each
-/// wire reads only the entry named by its own provider. Equality and the
-/// serialized form are the entries' sections. A deserialized entry has no
-/// typed options behind it, so its fields are sent as written: inserting the
-/// typed options again restores their refusal check.
+/// Typed options for several providers, one entry per provider key, each
+/// an object of non-empty sections. Each wire reads only the entry named by
+/// its own provider. The entries are plain data: equality and the
+/// serialized form are the sections, and two equal values are refused the
+/// same fields by the same wire.
 ///
 /// An entry [`Self::set`] stores from options that do not serialize holds
 /// the [`OptionsError`] instead of sections. It fails the encode of every
 /// request that carries it, whichever provider the request goes to, and it
-/// fails serializing this value, so the error is never dropped. Two failed
-/// entries are equal when their errors read the same.
-#[derive(Clone, Default)]
+/// fails serializing this value, so the error is never dropped. It stays
+/// under [`Self::overlay`], and goes when [`Self::remove`] takes it out or
+/// when [`Self::set`], [`Self::insert`] or [`Self::with`] stores options
+/// that serialize for the same provider. Two failed entries are equal when
+/// their errors read the same.
+#[derive(Clone, Default, PartialEq)]
 pub struct ProviderOptions(BTreeMap<String, Entry>);
 
 impl ProviderOptions {
@@ -252,77 +204,58 @@ impl ProviderOptions {
         Self::default()
     }
 
-    /// Store `options` as `P`'s entry, replacing any entry it had. Options
-    /// that write no field leave `P` with no entry.
+    /// Store each section `options` write in `P`'s entry, in place of the
+    /// section of that name and beside every other. Options that write no
+    /// field change no section. A failed entry of `P` is replaced by the
+    /// sections, and removed when `options` write no field, so `Ok` never
+    /// leaves a failed entry of `P` behind.
     ///
     /// # Errors
     ///
     /// When `options` does not serialize to an object of object sections.
+    /// The entry is then left as it was.
     pub fn insert<P: ProviderExtension>(
         &mut self,
         options: &P::Options,
     ) -> Result<&mut Self, OptionsError> {
         let sections = sections_of::<P>(options)?;
-        self.put(P::PROVIDER, sections, || Arc::new(options.clone()));
+        self.store(P::PROVIDER, sections);
         Ok(self)
     }
 
-    /// `self` with `options` as the entry of their provider,
-    /// [`ExtensionOptions::Ext`], replacing any entry it had. Options that
-    /// write no field leave that provider with no entry.
+    /// `self` with each section the options `edit` returns stored in `P`'s
+    /// entry, as [`Self::insert`] stores them. `edit` receives `P`'s default
+    /// options, so the caller names only the provider's marker.
     ///
     /// It cannot fail: options that do not serialize to an object of object
-    /// sections are stored as a failed entry, which fails the encode of a
-    /// request that carries it with the [`OptionsError`] as the source.
-    /// [`Self::with`] reports the same error at once.
-    ///
-    /// The entry is always stored under `O::Ext`'s key, the built-in
-    /// provider the options type belongs to. A third-party provider whose
-    /// extension reuses a built-in options type (say `OpenAiOptions` for an
-    /// OpenAI-compatible gateway) must store them with
-    /// [`Self::with::<P>`](Self::with) instead, or its wire never reads them.
+    /// sections are stored as a failed entry in place of `P`'s entry, which
+    /// fails the encode of a request that carries it with the
+    /// [`OptionsError`] as the source. [`Self::with`] reports the same error
+    /// at once.
     ///
     /// ```
     /// use rig_core::completion::ProviderOptions;
-    /// use rig_core::providers::openrouter::extension::{OpenRouterExt, OpenRouterOptions};
+    /// use rig_core::providers::openrouter::extension::OpenRouterExt;
     ///
-    /// let options = ProviderOptions::new().set(OpenRouterOptions::new().session_id("s-1"));
+    /// let options = ProviderOptions::new().set::<OpenRouterExt>(|o| o.session_id("s-1"));
     /// assert!(options.contains::<OpenRouterExt>());
     /// ```
-    pub fn set<O: ExtensionOptions>(mut self, options: O) -> Self {
-        let provider = <O::Ext as ProviderExtension>::PROVIDER;
-        match sections_of::<O::Ext>(&options) {
-            Ok(sections) => self.put(provider, sections, || Arc::new(options)),
+    pub fn set<P: ProviderExtension>(
+        mut self,
+        edit: impl FnOnce(P::Options) -> P::Options,
+    ) -> Self {
+        match sections_of::<P>(&edit(P::Options::default())) {
+            Ok(sections) => self.store(P::PROVIDER, sections),
             Err(error) => {
-                self.0
-                    .insert(provider.to_owned(), Entry::Failed(Failure(Arc::new(error))));
+                let failed = Entry::Failed(Failure(Arc::new(error)));
+                self.0.insert(P::PROVIDER.to_owned(), failed);
             }
         }
         self
     }
 
-    /// Store `sections` as `provider`'s entry, with the typed options
-    /// `typed` makes, or remove the entry when `sections` is empty.
-    fn put(
-        &mut self,
-        provider: &str,
-        sections: Map<String, Value>,
-        typed: impl FnOnce() -> Arc<dyn Refusals>,
-    ) {
-        if sections.is_empty() {
-            self.0.remove(provider);
-        } else {
-            self.0.insert(
-                provider.to_owned(),
-                Entry::Sections {
-                    sections,
-                    typed: Some(typed()),
-                },
-            );
-        }
-    }
-
-    /// `self` with `options` as `P`'s entry. See [`Self::insert`].
+    /// `self` with the sections of `options` stored in `P`'s entry. See
+    /// [`Self::insert`].
     ///
     /// # Errors
     ///
@@ -335,10 +268,26 @@ impl ProviderOptions {
         Ok(self)
     }
 
+    /// Store `sections` in `provider`'s entry: each replaces the section of
+    /// that name. They take the place of a failed entry, which is removed
+    /// when there are none.
+    fn store(&mut self, provider: &str, sections: Map<String, Value>) {
+        match self.0.get_mut(provider) {
+            Some(Entry::Sections(under)) => under.extend(sections),
+            _ if sections.is_empty() => {
+                self.0.remove(provider);
+            }
+            _ => {
+                self.0
+                    .insert(provider.to_owned(), Entry::Sections(sections));
+            }
+        }
+    }
+
     /// `P`'s sections as the wire receives them, when it has an entry.
     /// `None` for a failed entry ([`Self::set`]).
     pub fn get<P: ProviderExtension>(&self) -> Option<&Map<String, Value>> {
-        self.0.get(P::PROVIDER).and_then(Entry::sections)
+        self.sections(P::PROVIDER)
     }
 
     /// Remove `P`'s entry.
@@ -356,12 +305,20 @@ impl ProviderOptions {
         self.0.is_empty()
     }
 
-    /// `self` with each entry of `over` in place of its own for the same
-    /// provider. An agent's options overlaid with a run's give the run's
-    /// entry for every provider the run names.
+    /// `self` with each section of `over` in place of its own of the same
+    /// provider and name, and every other section kept. An agent's options
+    /// overlaid with a run's give the run's section wherever the run names
+    /// one. A failed entry on either side stays failed, the earlier one when
+    /// both are, so overlaying is associative.
     pub fn overlay(mut self, over: &ProviderOptions) -> ProviderOptions {
         for (provider, entry) in &over.0 {
-            self.0.insert(provider.clone(), entry.clone());
+            match (self.0.get(provider), entry) {
+                (Some(Entry::Failed(_)), _) => {}
+                (_, Entry::Sections(sections)) => self.store(provider, sections.clone()),
+                (_, Entry::Failed(_)) => {
+                    self.0.insert(provider.clone(), entry.clone());
+                }
+            }
         }
         self
     }
@@ -375,36 +332,27 @@ impl ProviderOptions {
     pub(crate) fn failure(&self) -> Option<&Arc<OptionsError>> {
         self.0.values().find_map(|entry| match entry {
             Entry::Failed(Failure(error)) => Some(error),
-            Entry::Sections { .. } => None,
+            Entry::Sections(_) => None,
         })
     }
 
-    /// The refusals of the typed options behind `provider`'s entry.
-    pub(crate) fn refusals(
-        &self,
-        provider: &str,
-        target: &dyn ReplayTarget,
-        request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        match self.0.get(provider) {
-            Some(Entry::Sections {
-                typed: Some(typed), ..
-            }) => typed.refusals(target, request),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Remove `field` from the `sections` of `provider`'s entry.
+    /// Remove `field` from the `sections` of `provider`'s entry, then each
+    /// section left empty, then the entry when no section is left, as
+    /// deserializing does.
     pub(crate) fn remove_field(&mut self, provider: &str, sections: &[&str], field: &str) {
-        if let Some(Entry::Sections {
-            sections: entry, ..
-        }) = self.0.get_mut(provider)
-        {
-            for section in sections {
-                if let Some(Value::Object(fields)) = entry.get_mut(*section) {
-                    remove_preserving_order(fields, field);
+        let Some(Entry::Sections(entry)) = self.0.get_mut(provider) else {
+            return;
+        };
+        for section in sections {
+            if let Some(Value::Object(fields)) = entry.get_mut(*section) {
+                remove_preserving_order(fields, field);
+                if fields.is_empty() {
+                    remove_preserving_order(entry, section);
                 }
             }
+        }
+        if entry.is_empty() {
+            self.0.remove(provider);
         }
     }
 }
@@ -422,7 +370,7 @@ fn non_empty_sections(sections: Map<String, Value>) -> Option<Map<String, Value>
 impl fmt::Debug for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sections { sections, .. } => sections.fmt(f),
+            Self::Sections(sections) => sections.fmt(f),
             Self::Failed(Failure(error)) => {
                 f.debug_tuple("Failed").field(&error.to_string()).finish()
             }
@@ -433,22 +381,6 @@ impl fmt::Debug for Entry {
 impl fmt::Debug for ProviderOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(&self.0).finish()
-    }
-}
-
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Sections { sections: a, .. }, Self::Sections { sections: b, .. }) => a == b,
-            (Self::Failed(Failure(a)), Self::Failed(Failure(b))) => a.to_string() == b.to_string(),
-            _ => false,
-        }
-    }
-}
-
-impl PartialEq for ProviderOptions {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
     }
 }
 
@@ -476,13 +408,7 @@ impl<'de> Deserialize<'de> for ProviderOptions {
                 ))
             })?;
             if !sections.is_empty() {
-                options.insert(
-                    provider,
-                    Entry::Sections {
-                        sections,
-                        typed: None,
-                    },
-                );
+                options.insert(provider, Entry::Sections(sections));
             }
         }
         Ok(Self(options))

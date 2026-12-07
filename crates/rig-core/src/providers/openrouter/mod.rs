@@ -8,16 +8,15 @@
 //! use rig_core::completion::CompletionRequest;
 //! use rig_core::providers::openrouter;
 //! use rig_core::providers::openrouter::extension::{
-//!     OpenRouterOptions, ProviderPreferences, ProviderSortStrategy,
+//!     OpenRouterExt, ProviderPreferences, ProviderSortStrategy,
 //! };
 //!
 //! # fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let sonar = openrouter::from_env()?.chat(openrouter::PERPLEXITY_SONAR_PRO);
 //!
-//! let routing = OpenRouterOptions::new()
-//!     .provider(ProviderPreferences::new().sort(ProviderSortStrategy::Price));
-//! let request = CompletionRequest::new("What is Rig?")
-//!     .provider_option(routing);
+//! let request = CompletionRequest::new("What is Rig?").provider_option::<OpenRouterExt>(|o| {
+//!     o.provider(ProviderPreferences::new().sort(ProviderSortStrategy::Price))
+//! });
 //! # let _ = (sonar, request);
 //! # Ok(())
 //! # }

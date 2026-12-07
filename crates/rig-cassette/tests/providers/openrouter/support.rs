@@ -6,6 +6,7 @@ use std::panic::AssertUnwindSafe;
 
 use crate::cassettes::{CassetteSpec, ProviderCassette};
 use futures::FutureExt;
+use rig::providers::openrouter::extension::OpenRouterExt;
 
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
@@ -146,7 +147,7 @@ pub(super) async fn with_openrouter_openai_cassette<F, Fut>(
 pub(super) fn openrouter_options(
     options: rig::providers::openrouter::extension::OpenRouterOptions,
 ) -> rig::completion::ProviderOptions {
-    rig::completion::ProviderOptions::new().set(options)
+    rig::completion::ProviderOptions::new().set::<OpenRouterExt>(|_| options)
 }
 
 /// Provider preferences that pin `providers`, in order, with no fallback.

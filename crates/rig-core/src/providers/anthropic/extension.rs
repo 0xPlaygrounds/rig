@@ -9,12 +9,11 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::anthropic::extension::{AnthropicOptions, InferenceGeo};
+//! use rig_core::providers::anthropic::extension::{AnthropicExt, InferenceGeo};
 //!
-//! let options = AnthropicOptions::default()
-//!     .metadata_user_id("user-7")
-//!     .inference_geo(InferenceGeo::Us);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").provider_option::<AnthropicExt>(|o| {
+//!     o.metadata_user_id("user-7").inference_geo(InferenceGeo::Us)
+//! });
 //! # let _ = request;
 //! ```
 
@@ -22,12 +21,8 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use super::completion::{CLAUDE_FABLE_5_2, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5};
 use super::wire::MESSAGES_API;
-use crate::catalog::Sampling;
-use crate::completion::{
-    CompletionRequest, ExtensionOptions, ProviderExtension, ReplayTarget, ReplyExtras,
-};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// The `anthropic-beta` flag fast mode needs.
@@ -44,14 +39,6 @@ pub const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
 pub const MCP_CLIENT_BETA: &str = "mcp-client-2025-11-20";
 /// The `anthropic-beta` flag cache diagnostics need.
 pub const CACHE_DIAGNOSIS_BETA: &str = "cache-diagnosis-2026-04-07";
-
-/// The models fast mode runs on.
-const FAST_MODELS: &[&str] = &[
-    CLAUDE_FABLE_5_2,
-    CLAUDE_OPUS_5_5,
-    CLAUDE_OPUS_5,
-    CLAUDE_OPUS_4_8,
-];
 
 /// Anthropic's typed options and extras.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -228,42 +215,6 @@ impl AnthropicOptions {
     pub fn diagnostics_previous_message_id(mut self, previous: Option<String>) -> Self {
         self.shared.diagnostics_previous_message_id = Some(previous);
         self
-    }
-}
-
-impl ExtensionOptions for AnthropicOptions {
-    type Ext = AnthropicExt;
-
-    /// `top_k` on a model that fixes its sampling, and fast mode on a
-    /// listed model that does not offer it. A model the catalog does not
-    /// list is sent everything.
-    fn unsupported(
-        &self,
-        target: &dyn ReplayTarget,
-        request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        let model = request
-            .model
-            .as_deref()
-            .filter(|model| !model.is_empty())
-            .unwrap_or_else(|| target.model());
-        let facts = target
-            .facts()
-            .unwrap_or_else(|| crate::catalog::ModelFacts::builtin());
-        let Some(spec) = facts.for_model(target.provider(), model) else {
-            return Vec::new();
-        };
-        let mut refused = Vec::new();
-        if self.shared.top_k.is_some() && spec.sampling == Some(Sampling::Never) {
-            refused.push(("top_k", "this model does not take `top_k`".to_owned()));
-        }
-        if self.shared.speed == Some(Speed::Fast) && !FAST_MODELS.contains(&spec.id.as_str()) {
-            refused.push((
-                "speed",
-                "fast mode runs on Claude Fable 5.2, Opus 5.5, Opus 5 and Opus 4.8 only".to_owned(),
-            ));
-        }
-        refused
     }
 }
 

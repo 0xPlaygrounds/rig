@@ -24,8 +24,8 @@ fn chat_wire(model: &str) -> Chat {
 
 fn options() -> MiniMaxOptions {
     MiniMaxOptions::new()
-        .chat(MiniMaxChat::new().reasoning_split(true))
-        .messages(MiniMaxMessages::new().metadata_user_id("u-1"))
+        .chat(|c| c.reasoning_split(true))
+        .messages(|m| m.metadata_user_id("u-1"))
 }
 
 #[test]
@@ -103,8 +103,9 @@ fn sent(request: CompletionRequest) -> Result<Value, ProviderError> {
 
 #[test]
 fn messages_metadata_user_id_is_sent_on_the_messages_route() {
-    let options = MiniMaxOptions::new().messages(MiniMaxMessages::new().metadata_user_id("u-1"));
-    let body = sent(CompletionRequest::new("hi").provider_option(options)).expect("encodes");
+    let options = MiniMaxOptions::new().messages(|m| m.metadata_user_id("u-1"));
+    let body = sent(CompletionRequest::new("hi").provider_option::<MiniMaxExt>(|_| options))
+        .expect("encodes");
     assert_eq!(body["metadata"], json!({"user_id": "u-1"}));
 }
 

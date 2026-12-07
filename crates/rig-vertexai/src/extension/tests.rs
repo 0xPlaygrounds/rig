@@ -16,7 +16,7 @@ use crate::completion::GenerateContent;
 
 /// The SDK request the Vertex AI wire builds for `options`.
 fn sent(options: &VertexOptions) -> vertexai::model::GenerateContentRequest {
-    let request = CompletionRequest::new("hi").provider_option(options.clone());
+    let request = CompletionRequest::new("hi").provider_option::<VertexExt>(|_| options.clone());
     let wire = GenerateContent::new("gemini-2.5-flash");
     let request = rig_core::operation::Completion::prepare(request, &wire.describe())
         .expect("the request prepares");
@@ -26,7 +26,7 @@ fn sent(options: &VertexOptions) -> vertexai::model::GenerateContentRequest {
 
 /// The SDK `generationConfig` for `config`.
 fn config(config: GenerationConfig) -> vertexai::model::GenerationConfig {
-    sent(&VertexOptions::new().generation_config(config))
+    sent(&VertexOptions::new().generation_config(|_| config))
         .generation_config
         .expect("a generation config")
 }

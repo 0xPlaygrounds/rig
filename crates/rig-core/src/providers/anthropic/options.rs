@@ -6,9 +6,9 @@
 //!
 //! [`GenerationOptions`]: crate::completion::GenerationOptions
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
-use crate::catalog::ModelSpec;
+use crate::catalog::{ModelSpec, Sampling};
 use crate::completion::history::declares_tools;
 use crate::completion::options::{Mapping, OptionFields, OptionMap, OptionPolicy};
 use crate::completion::{CacheRetention, CompletionRequest, Effort, Reasoning, ServiceTier};
@@ -18,6 +18,57 @@ use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_famil
 use super::wire::Messages;
 
 type Policy = OptionPolicy<Messages>;
+
+/// The models fast mode runs on.
+const FAST_MODELS: &[&str] = &[
+    super::completion::CLAUDE_FABLE_5_2,
+    super::completion::CLAUDE_OPUS_5_5,
+    super::completion::CLAUDE_OPUS_5,
+    super::completion::CLAUDE_OPUS_4_8,
+];
+
+/// The provider fields Anthropic's own API refuses for `request`: `top_k`
+/// on a model that fixes its sampling, and fast mode on a listed model that
+/// does not offer it. A model the catalog does not list is sent everything.
+pub(super) fn claude_refused_fields(
+    wire: &Messages,
+    request: &CompletionRequest,
+    fields: &Map<String, Value>,
+) -> Vec<(&'static str, String)> {
+    let model = request
+        .model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+        .unwrap_or(&wire.model);
+    let Some(spec) = wire.facts.for_model(super::PROVIDER_NAME, model) else {
+        return Vec::new();
+    };
+    let mut refused = Vec::new();
+    if fields.contains_key("top_k") && spec.sampling == Some(Sampling::Never) {
+        refused.push(("top_k", "this model does not take `top_k`".to_owned()));
+    }
+    if fields.get("speed").and_then(Value::as_str) == Some("fast")
+        && !FAST_MODELS.contains(&spec.id.as_str())
+    {
+        refused.push((
+            "speed",
+            "fast mode runs on Claude Fable 5.2, Opus 5.5, Opus 5 and Opus 4.8 only".to_owned(),
+        ));
+    }
+    refused
+}
+
+/// The provider fields Ollama's Messages-format route refuses: `keep_alive`,
+/// which its body has no field for.
+pub(super) fn ollama_refused_fields(fields: &Map<String, Value>) -> Vec<(&'static str, String)> {
+    match fields.contains_key("keep_alive") {
+        true => vec![(
+            "keep_alive",
+            "Ollama's Anthropic-compatible API does not read it".to_owned(),
+        )],
+        false => Vec::new(),
+    }
+}
 
 /// The `thinking` and `output_config` Anthropic's Messages API takes for
 /// `reasoning` on the model `spec` describes (`None`: a model the catalog

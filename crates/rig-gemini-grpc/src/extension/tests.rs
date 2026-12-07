@@ -8,8 +8,8 @@ use rig_core::error::ProviderError;
 use rig_core::operation::Completion;
 use rig_core::providers::gemini::ImageSize;
 use rig_core::providers::gemini::extension::{
-    CandidateCount, GenerateContentOptions, GenerationConfig, HarmBlockThreshold, ImageConfig,
-    InteractionsOptions, MediaResolution, ResponseModality, SpeechConfig,
+    CandidateCount, GenerationConfig, HarmBlockThreshold, HarmCategory, ImageConfig,
+    MediaResolution, ResponseModality, SpeechConfig,
 };
 use rig_core::wire::{Mode, Operation, Wire};
 
@@ -24,7 +24,7 @@ fn encoded(
 ) -> Result<proto::GenerateContentRequest, ProviderError> {
     let request = CompletionRequest::new("hi")
         .on_unsupported(policy)
-        .provider_option(GeminiGrpcOptions::from(options));
+        .provider_option::<GeminiGrpcExt>(|_| options);
     let wire = GenerateContent::new("gemini-2.5-flash");
     let request = Completion::prepare(request, &wire.describe())?;
     Ok(wire.encode(request, Mode::Unary)?)
@@ -32,8 +32,7 @@ fn encoded(
 
 /// The gRPC `generation_config` for `config`.
 fn config(config: GenerationConfig) -> proto::GenerationConfig {
-    let options = GeminiOptions::new()
-        .generate_content(GenerateContentOptions::new().generation_config(config));
+    let options = GeminiOptions::new().generate_content(|g| g.generation_config(|_| config));
     encoded(options, OnUnsupported::Error)
         .expect("the request encodes")
         .generation_config
@@ -98,10 +97,23 @@ fn generation_config_entries_reach_the_request() {
     );
 }
 
+/// The gRPC marker takes the Gemini API's options as they are.
+#[test]
+fn the_grpc_marker_takes_the_gemini_options() {
+    let request = CompletionRequest::new("hi").provider_option::<GeminiGrpcExt>(|o| {
+        o.generate_content(|g| g.generation_config(|c| c.top_k(40)))
+    });
+    assert_eq!(
+        serde_json::to_value(&request.provider_options).expect("the options serialize"),
+        serde_json::json!({
+            "gemini-grpc": {"gemini.generate_content": {"generationConfig": {"topK": 40}}},
+        })
+    );
+}
+
 #[test]
 fn enable_enhanced_civic_answers_reaches_generation_config() {
-    let options = GeminiOptions::new()
-        .generate_content(GenerateContentOptions::new().enable_enhanced_civic_answers(true));
+    let options = GeminiOptions::new().generate_content(|g| g.enable_enhanced_civic_answers(true));
     let request = encoded(options, OnUnsupported::Error).expect("the request encodes");
     assert_eq!(
         request
@@ -113,10 +125,8 @@ fn enable_enhanced_civic_answers_reaches_generation_config() {
 
 #[test]
 fn safety_settings_reach_the_request() {
-    let options = GeminiOptions::new().generate_content(
-        GenerateContentOptions::new()
-            .safety_setting(HarmCategory::Harassment, HarmBlockThreshold::Off),
-    );
+    let options = GeminiOptions::new()
+        .generate_content(|g| g.safety_setting(HarmCategory::Harassment, HarmBlockThreshold::Off));
     let request = encoded(options, OnUnsupported::Error).expect("the request encodes");
     let setting = request.safety_settings.first().expect("a safety setting");
     assert_eq!(setting.category, proto::HarmCategory::Harassment as i32);
@@ -128,7 +138,7 @@ fn safety_settings_reach_the_request() {
 
 #[test]
 fn interactions_fields_never_reach_the_request() {
-    let options = GeminiOptions::new().interactions(InteractionsOptions::new().background(true));
+    let options = GeminiOptions::new().interactions(|i| i.background(true));
     let with = encoded(options, OnUnsupported::Error).expect("the request encodes");
     let without = encoded(GeminiOptions::new(), OnUnsupported::Error).expect("the request encodes");
     assert_eq!(with, without);
@@ -151,10 +161,9 @@ fn store_and_labels_are_unsupported() {
         OnUnsupported::Error,
     );
     assert_eq!(refused(labels), "gemini-grpc.*.labels");
-    let jailbreak = GeminiOptions::new().generate_content(
-        GenerateContentOptions::new()
-            .safety_setting(HarmCategory::Jailbreak, HarmBlockThreshold::BlockNone),
-    );
+    let jailbreak = GeminiOptions::new().generate_content(|g| {
+        g.safety_setting(HarmCategory::Jailbreak, HarmBlockThreshold::BlockNone)
+    });
     assert_eq!(
         refused(encoded(jailbreak, OnUnsupported::Error)),
         "gemini-grpc.gemini.generate_content.safetySettings"
@@ -162,14 +171,82 @@ fn store_and_labels_are_unsupported() {
     let ignored = GeminiOptions::new()
         .store(true)
         .label("team", "rig")
-        .generate_content(
-            GenerateContentOptions::new().generation_config(GenerationConfig::new().top_k(40)),
-        );
+        .generate_content(|g| g.generation_config(|c| c.top_k(40)));
     let request = encoded(ignored, OnUnsupported::Ignore).expect("the refused fields are left out");
     assert_eq!(
         request.generation_config.and_then(|config| config.top_k),
         Some(40)
     );
+}
+
+/// The wire owns the proto's gaps, so a request that went through serde is
+/// refused under `Error`, skipped under `Ignore` and listed by
+/// `Model::check` as the one built here is.
+#[tokio::test]
+async fn refusals_are_the_same_after_a_serde_round_trip() {
+    use rig_core::completion::CheckError;
+    let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+    let config = rig_core::providers::gemini::GeminiConfig::new("key");
+    let model = crate::GeminiGrpc::with_channel(&config, channel)
+        .expect("the key is sendable")
+        .completion("gemini-2.5-flash");
+    let wire = GenerateContent::new("gemini-2.5-flash");
+    let answers = |request: &CompletionRequest| {
+        let refused = Completion::prepare(request.clone(), &wire.describe())
+            .err()
+            .and_then(|error| match error {
+                ProviderError::UnsupportedOption(refused) => Some(refused),
+                _ => None,
+            })
+            .map(|refused| refused.option.into_owned());
+        let ignored = request.clone().on_unsupported(OnUnsupported::Ignore);
+        let sent = Completion::prepare(ignored, &wire.describe())
+            .and_then(|request| Ok(wire.encode(request, Mode::Unary)?))
+            .expect("the refused fields are left out");
+        let listed = match model.check(request) {
+            Err(CheckError::Unsupported(refused)) => refused,
+            other => panic!("expected refusals, got {other:?}"),
+        };
+        let listed: Vec<String> = listed
+            .iter()
+            .map(|refusal| format!("{}: {}", refusal.option, refusal.reason))
+            .collect();
+        (refused, sent, listed)
+    };
+    let request = CompletionRequest::new("hi").provider_option::<GeminiGrpcExt>(|o| {
+        o.store(true).label("team", "rig").generate_content(|g| {
+            g.safety_setting(HarmCategory::Jailbreak, HarmBlockThreshold::BlockNone)
+                .generation_config(|c| c.top_k(40))
+        })
+    });
+    let value = serde_json::to_value(&request).expect("the request serializes");
+    let back: CompletionRequest = serde_json::from_value(value).expect("it reads back");
+
+    let (refused, sent, listed) = answers(&request);
+    assert_eq!(refused.as_deref(), Some("gemini-grpc.*.store"));
+    assert!(sent.safety_settings.is_empty(), "{sent:?}");
+    assert_eq!(
+        sent.generation_config
+            .as_ref()
+            .and_then(|config| config.top_k),
+        Some(40)
+    );
+    assert_eq!(
+        listed,
+        [
+            "gemini-grpc.*.store: the Gemini gRPC request declares no `store`",
+            "gemini-grpc.*.labels: the Gemini gRPC request declares no `labels`",
+            "gemini-grpc.gemini.generate_content.safetySettings: \
+             the Gemini gRPC proto declares no HARM_CATEGORY_JAILBREAK",
+        ]
+    );
+    assert_eq!(answers(&back), (refused, sent, listed));
+
+    // A setting the proto declares is sent, read back or not.
+    let declared = CompletionRequest::new("hi").provider_option::<GeminiGrpcExt>(|o| {
+        o.generate_content(|g| g.safety_setting(HarmCategory::Harassment, HarmBlockThreshold::Off))
+    });
+    assert!(model.check(&declared).is_ok());
 }
 
 /// A gRPC reply, read as the transport hands it over. There is no gRPC

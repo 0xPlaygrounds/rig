@@ -5,10 +5,10 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::zai::extension::{ZaiChat, ZaiOptions};
+//! use rig_core::providers::zai::extension::ZaiExt;
 //!
-//! let options = ZaiOptions::new().chat(ZaiChat::new().user_id("user-1"));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request =
+//!     CompletionRequest::new("hi").provider_option::<ZaiExt>(|o| o.chat(|c| c.user_id("user-1")));
 //! # let _ = request;
 //! ```
 
@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 use crate::providers::anthropic::extension::MessagesStop;
 
@@ -31,8 +31,8 @@ impl ProviderExtension for ZaiExt {
 }
 
 /// Z.AI's request options, by route. Each field is set on [`ZaiChat`]
-/// through [`chat`](Self::chat), which replaces every field set before it;
-/// the Messages API takes none of them.
+/// through [`chat`](Self::chat), which edits it in a closure; the Messages
+/// API takes none of them.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ZaiOptions {
@@ -47,15 +47,11 @@ impl ZaiOptions {
         Self::default()
     }
 
-    /// Send `chat` on the OpenAI-format API.
-    pub fn chat(mut self, chat: ZaiChat) -> Self {
-        self.chat = chat;
+    /// Send the OpenAI-format API's section as `edit` leaves it.
+    pub fn chat(mut self, edit: impl FnOnce(ZaiChat) -> ZaiChat) -> Self {
+        self.chat = edit(self.chat);
         self
     }
-}
-
-impl ExtensionOptions for ZaiOptions {
-    type Ext = ZaiExt;
 }
 
 /// The fields Z.AI's OpenAI-format API takes.

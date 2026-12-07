@@ -4,19 +4,17 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::gemini::extension::GenerationConfig;
-//! use rig_vertexai::extension::VertexOptions;
+//! use rig_vertexai::extension::VertexExt;
 //!
-//! let options = VertexOptions::new()
-//!     .label("team", "rig")
-//!     .generation_config(GenerationConfig::new().top_k(40));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").provider_option::<VertexExt>(|o| {
+//!     o.label("team", "rig").generation_config(|c| c.top_k(40))
+//! });
 //! # let _ = request;
 //! ```
 
 use std::collections::BTreeMap;
 
-use rig_core::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use rig_core::completion::{ProviderExtension, ReplyExtras};
 use rig_core::message::Api;
 use rig_core::providers::gemini::extension::{
     GeminiExtras, GenerationConfig, GroundingMetadata, HarmBlockThreshold, HarmCategory,
@@ -51,8 +49,8 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 ///
 /// The `generationConfig` entries every GenerateContent route takes
 /// (`top_k`, `include_thoughts`, ...) are set on [`GenerationConfig`]
-/// through [`generation_config`](Self::generation_config), which replaces
-/// every such entry set before it.
+/// through [`generation_config`](Self::generation_config), which edits
+/// them in a closure and keeps the ones set before it.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct VertexOptions {
@@ -67,9 +65,14 @@ impl VertexOptions {
         Self::default()
     }
 
-    /// The `generationConfig` entries every GenerateContent route takes.
-    pub fn generation_config(mut self, config: GenerationConfig) -> Self {
-        self.generate_content.generation_config.common = config;
+    /// The `generationConfig` entries every GenerateContent route takes,
+    /// as `edit` leaves them.
+    pub fn generation_config(
+        mut self,
+        edit: impl FnOnce(GenerationConfig) -> GenerationConfig,
+    ) -> Self {
+        let config = &mut self.generate_content.generation_config;
+        config.common = edit(std::mem::take(&mut config.common));
         self
     }
 
@@ -106,10 +109,6 @@ impl VertexOptions {
         self.generate_content.model_armor_config = Some(config);
         self
     }
-}
-
-impl ExtensionOptions for VertexOptions {
-    type Ext = VertexExt;
 }
 
 /// The fields of Vertex AI's `GenerateContentRequest` rig does not set.

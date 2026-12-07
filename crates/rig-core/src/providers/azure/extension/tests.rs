@@ -35,7 +35,7 @@ fn data_sources_land_at_top_level() {
 
 #[test]
 fn openai_chat_fields_land_on_azure() {
-    let body = body(&AzureOptions::new().chat(ChatOptions::new().logprobs(true).top_logprobs(2)));
+    let body = body(&AzureOptions::new().chat(|c| c.logprobs(true).top_logprobs(2)));
     assert_eq!(body["logprobs"], true);
     assert_eq!(body["top_logprobs"], 2);
 }
@@ -43,7 +43,7 @@ fn openai_chat_fields_land_on_azure() {
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
     let options = AzureOptions::new()
-        .chat(ChatOptions::new().logit_bias(1, 1).presence_penalty(0.2))
+        .chat(|c| c.logit_bias(1, 1).presence_penalty(0.2))
         .data_source(json!({"type": "azure_search"}));
     assert_no_reserved_leaf::<AzureExt, _>(
         &[chat_wire("2024-10-21"), chat_wire("2025-04-01-preview")],

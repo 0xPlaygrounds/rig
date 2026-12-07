@@ -1028,7 +1028,7 @@ fn cache_points_mark_nothing_before_gpt_5_6_or_with_caching_off() {
 /// call's kind. A cache point never marks them.
 #[test]
 fn caller_input_goes_ahead_of_the_messages_as_given() {
-    use crate::providers::openai::extension::{OpenAiOptions, OpenAiResponsesOptions};
+    use crate::providers::openai::extension::OpenAiExt;
     // A message item may leave out its `type`.
     let marked = |text: &str| {
         json!({"role": "user", "content": [
@@ -1060,10 +1060,7 @@ fn caller_input_goes_ahead_of_the_messages_as_given() {
             .messages([completion::Message::User {
                 content: vec![result("call_1"), result("call_2")],
             }])
-            .provider_option(
-                OpenAiOptions::default()
-                    .responses(OpenAiResponsesOptions::default().input(held.clone())),
-            );
+            .provider_option::<OpenAiExt>(|o| o.responses(|r| r.input(held.clone())));
         request.cache_points = points.to_vec();
         prepared("gpt-5.6-luna", request)
     };
@@ -1099,13 +1096,12 @@ fn caller_input_goes_ahead_of_the_messages_as_given() {
 /// its preamble still sends the preamble as `instructions`.
 #[test]
 fn a_preamble_beside_caller_items_goes_to_instructions() {
-    use crate::providers::openai::extension::{OpenAiOptions, OpenAiResponsesOptions};
+    use crate::providers::openai::extension::OpenAiExt;
     let held = vec![json!({"type": "message", "role": "user", "content": [
         {"type": "input_text", "text": "Where were we?"}
     ]})];
-    let mut request = completion::CompletionRequest::new("unused").provider_option(
-        OpenAiOptions::default().responses(OpenAiResponsesOptions::default().input(held.clone())),
-    );
+    let mut request = completion::CompletionRequest::new("unused")
+        .provider_option::<OpenAiExt>(|o| o.responses(|r| r.input(held.clone())));
     request.chat_history = vec![completion::Message::system("Be brief.").into()];
     let body = prepared("gpt-5.6-luna", request);
     assert_eq!(body["instructions"], "Be brief.");

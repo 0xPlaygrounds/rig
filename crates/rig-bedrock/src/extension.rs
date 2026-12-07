@@ -6,17 +6,17 @@
 //! [`GenerationOptions`]: rig_core::completion::GenerationOptions
 //!
 //! ```
-//! use rig_bedrock::extension::{BedrockOptions, Guardrail, GuardrailTrace};
+//! use rig_bedrock::extension::{BedrockExt, Guardrail, GuardrailTrace};
 //! use rig_core::completion::CompletionRequest;
 //!
-//! let options = BedrockOptions::default()
-//!     .guardrail(Guardrail::new("gr-1", "DRAFT").trace(GuardrailTrace::Enabled));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").provider_option::<BedrockExt>(|o| {
+//!     o.guardrail(Guardrail::new("gr-1", "DRAFT").trace(GuardrailTrace::Enabled))
+//! });
 //! ```
 
 use std::collections::BTreeMap;
 
-use rig_core::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use rig_core::completion::{ProviderExtension, ReplyExtras};
 use rig_core::message::Api;
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeMap;
@@ -42,10 +42,6 @@ pub struct BedrockOptions {
     /// The fields every Converse call reads.
     #[serde(rename = "*")]
     pub shared: BedrockShared,
-}
-
-impl ExtensionOptions for BedrockOptions {
-    type Ext = BedrockExt;
 }
 
 impl BedrockOptions {

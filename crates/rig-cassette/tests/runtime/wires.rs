@@ -15,6 +15,7 @@ use rig::providers::venice::MISTRAL_SMALL_3_2_24B;
 use rig_test_support::cassette_models::{AnthropicModels, GeminiModels, OpenAiModels};
 
 use rig::completion::{GenerationOptions, ProviderOptions, Reasoning};
+use rig::providers::openai::extension::OpenAiExt;
 use rig::providers::openai::extension::{OpenAiOptions, OpenAiShared};
 
 use crate::corpus_matrix::{Wire, cells, cells::ThinkingWire, corpus::TypedOptions};
@@ -128,8 +129,8 @@ fn thinking_disabled() -> TypedOptions {
 
 /// `shared` as OpenAI's typed provider options.
 fn openai_shared(shared: OpenAiShared) -> TypedOptions {
-    let options = OpenAiOptions::new().shared(shared);
-    TypedOptions::provider(ProviderOptions::new().set(options))
+    let options = OpenAiOptions::new().shared(|_| shared);
+    TypedOptions::provider(ProviderOptions::new().set::<OpenAiExt>(|_| options))
 }
 
 pub(crate) fn deepseek_flash(http: DynHttpClient) -> OpenAi {

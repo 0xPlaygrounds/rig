@@ -6,14 +6,12 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::openai::extension::{
-//!     OpenAiOptions, OpenAiResponsesOptions, OpenAiShared, ReasoningSummary,
-//! };
+//! use rig_core::providers::openai::extension::{OpenAiExt, ReasoningSummary};
 //!
-//! let options = OpenAiOptions::new()
-//!     .shared(OpenAiShared::default().store(false))
-//!     .responses(OpenAiResponsesOptions::default().reasoning_summary(ReasoningSummary::Auto));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").provider_option::<OpenAiExt>(|o| {
+//!     o.shared(|s| s.store(false))
+//!         .responses(|r| r.reasoning_summary(ReasoningSummary::Auto))
+//! });
 //! # let _ = request;
 //! ```
 
@@ -23,7 +21,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 mod chat;
@@ -57,8 +55,8 @@ impl ProviderExtension for OpenAiExt {
 /// Each field is set on its section: the shared fields go to either route,
 /// the Responses fields only to the Responses route, OpenAI's default, and
 /// the Chat fields only to a Chat Completions client, so the default route
-/// skips them without an error. A section setter replaces every field of
-/// that section set before it.
+/// skips them without an error. A section setter edits its section in a
+/// closure, keeping the fields set before it.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct OpenAiOptions {
@@ -79,30 +77,29 @@ impl OpenAiOptions {
         Self::default()
     }
 
-    /// These options with `chat` as the Chat Completions section.
+    /// These options with the Chat Completions section as `edit` leaves it.
     #[must_use]
-    pub fn chat(mut self, chat: ChatOptions) -> Self {
-        self.chat = chat;
+    pub fn chat(mut self, edit: impl FnOnce(ChatOptions) -> ChatOptions) -> Self {
+        self.chat = edit(self.chat);
         self
     }
 
-    /// These options with `shared` as the shared section.
+    /// These options with the shared section as `edit` leaves it.
     #[must_use]
-    pub fn shared(mut self, shared: OpenAiShared) -> Self {
-        self.shared = shared;
+    pub fn shared(mut self, edit: impl FnOnce(OpenAiShared) -> OpenAiShared) -> Self {
+        self.shared = edit(self.shared);
         self
     }
 
-    /// These options with `responses` as the Responses section.
+    /// These options with the Responses section as `edit` leaves it.
     #[must_use]
-    pub fn responses(mut self, responses: OpenAiResponsesOptions) -> Self {
-        self.responses = responses;
+    pub fn responses(
+        mut self,
+        edit: impl FnOnce(OpenAiResponsesOptions) -> OpenAiResponsesOptions,
+    ) -> Self {
+        self.responses = edit(self.responses);
         self
     }
-}
-
-impl ExtensionOptions for OpenAiOptions {
-    type Ext = OpenAiExt;
 }
 
 /// The fields both OpenAI routes take at the top level of the body.

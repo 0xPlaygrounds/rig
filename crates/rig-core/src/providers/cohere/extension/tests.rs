@@ -35,7 +35,7 @@ fn every_field() -> CohereOptions {
 }
 
 fn with(options: &CohereOptions) -> CompletionRequest {
-    CompletionRequest::new("q").provider_option(options.clone())
+    CompletionRequest::new("q").provider_option::<CohereExt>(|_| options.clone())
 }
 
 /// The path and body `wire` sends for `request`, prepared as the driver

@@ -3,10 +3,10 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::together::extension::{TogetherOptions};
+//! use rig_core::providers::together::extension::TogetherExt;
 //!
-//! let options = TogetherOptions::new().top_k(40).repetition_penalty(1.1);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .provider_option::<TogetherExt>(|o| o.top_k(40).repetition_penalty(1.1));
 //! # let _ = request;
 //! ```
 
@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// Together AI's extension marker.
@@ -92,10 +92,6 @@ impl TogetherOptions {
         self.shared.safety_model = Some(model.into());
         self
     }
-}
-
-impl ExtensionOptions for TogetherOptions {
-    type Ext = TogetherExt;
 }
 
 /// Together AI's reply fields. Each is `None` when the reply lacks it.

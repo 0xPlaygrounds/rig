@@ -29,7 +29,7 @@ fn fully_set() -> OpenAiResponsesOptions {
 
 fn sections() -> Value {
     let entry = ProviderOptions::new()
-        .with::<OpenAiExt>(&OpenAiOptions::default().responses(fully_set()))
+        .with::<OpenAiExt>(&OpenAiOptions::default().responses(|_| fully_set()))
         .expect("the options are sections");
     serde_json::to_value(entry.get::<OpenAiExt>()).expect("the sections serialize")
 }

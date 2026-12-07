@@ -23,7 +23,7 @@ pub struct DeepSeekExt;
 
 impl ProviderExtension for DeepSeekExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = NoOptions<Self>;
+    type Options = NoOptions;
     type Extras = DeepSeekExtras;
 }
 

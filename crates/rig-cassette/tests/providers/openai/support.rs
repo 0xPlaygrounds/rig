@@ -85,6 +85,7 @@ where
 /// Long-run caching recordings
 /// (`crates/rig-cassette/fixtures/cassettes/openai/long_run_caching/`). The
 /// body gets both routes' models and the session's clock, whose record-only
+use rig::providers::openai::extension::OpenAiExt;
 /// pause spaces a retried turn; it returns whatever the test asserts on after
 /// the session is finished.
 pub(super) async fn with_openai_long_run_cassette<F, Fut, R>(
@@ -313,7 +314,7 @@ pub(super) fn sse_json_frames(body: &str) -> Vec<serde_json::Value> {
 pub(super) fn openai_options(
     options: rig::providers::openai::extension::OpenAiOptions,
 ) -> rig::completion::ProviderOptions {
-    rig::completion::ProviderOptions::new().set(options)
+    rig::completion::ProviderOptions::new().set::<OpenAiExt>(|_| options)
 }
 
 /// OpenAI's shared provider options: `store`, and `prompt_cache_key` when
@@ -329,7 +330,7 @@ pub(super) fn shared_options(
     if let Some(key) = prompt_cache_key {
         shared = shared.prompt_cache_key(key);
     }
-    openai_options(rig::providers::openai::extension::OpenAiOptions::new().shared(shared))
+    openai_options(rig::providers::openai::extension::OpenAiOptions::new().shared(|_| shared))
 }
 
 /// `store: false` as a typed provider option.

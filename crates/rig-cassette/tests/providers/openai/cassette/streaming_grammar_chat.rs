@@ -19,7 +19,7 @@ use rig::providers::openai;
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
 
-use rig::providers::openai::extension::{ChatOptions, OpenAiOptions};
+use rig::providers::openai::extension::OpenAiExt;
 
 use super::super::support::with_openai_completions_cassette;
 use crate::support::{AlphaSignal, BetaSignal, TWO_TOOL_STREAM_PREAMBLE, TWO_TOOL_STREAM_PROMPT};
@@ -174,10 +174,9 @@ async fn logprobs_chunks_are_forward_compatible() {
         "streaming_grammar_chat/logprobs_chunks",
         |client| async move {
             let model = client.chat(openai::GPT_4O);
-            let request = CompletionRequest::new("Reply with one short sentence about tides.")
-                .provider_option(
-                    OpenAiOptions::new().chat(ChatOptions::new().logprobs(true).top_logprobs(2)),
-                );
+            let request =
+                CompletionRequest::new("Reply with one short sentence about tides.")
+                    .provider_option::<OpenAiExt>(|o| o.chat(|c| c.logprobs(true).top_logprobs(2)));
             let run = drain_stream(model.stream(request).expect("stream should start")).await;
 
             assert_terminal(&run, FinishReason::Stop);

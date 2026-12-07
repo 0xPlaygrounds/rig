@@ -12,7 +12,7 @@
 
 use rig::completion::{CompletionRequest, CompletionResponse, ProviderOptions};
 use rig::providers::venice::extension::{
-    VeniceExt, VeniceExtras, VeniceOptions, VeniceParameters, VeniceParametersEcho, WebSearchMode,
+    VeniceExt, VeniceExtras, VeniceParameters, VeniceParametersEcho, WebSearchMode,
 };
 use serde_json::json;
 
@@ -20,7 +20,7 @@ use super::super::{DEFAULT_MODEL, support::with_venice_cassette};
 
 /// A request carrying `parameters` with thinking disabled.
 fn request(prompt: &str, max_tokens: u64, parameters: VeniceParameters) -> CompletionRequest {
-    let options = ProviderOptions::new().set(VeniceOptions::new().venice_parameters(parameters));
+    let options = ProviderOptions::new().set::<VeniceExt>(|o| o.venice_parameters(parameters));
     CompletionRequest::new(prompt)
         .max_tokens(max_tokens)
         .provider_options(options)

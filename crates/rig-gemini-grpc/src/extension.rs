@@ -1,98 +1,41 @@
 //! Typed request options and reply extras for the Gemini gRPC API, keyed by
-//! `"gemini-grpc"`. [`GeminiGrpcOptions`] carries the Gemini API's
-//! [`GeminiOptions`], of which the gRPC request sends the GenerateContent
-//! fields its proto declares; [`GeminiGrpcExtras`] reads its reply.
+//! `"gemini-grpc"`. Its options are the Gemini API's [`GeminiOptions`], of
+//! which the gRPC request sends the GenerateContent fields its proto
+//! declares: the wire refuses `store`, `labels` and a
+//! `HARM_CATEGORY_JAILBREAK` safety setting through the request's
+//! unsupported-option policy. [`GeminiGrpcExtras`] reads its reply.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::gemini::extension::{
-//!     GeminiOptions, GenerateContentOptions, GenerationConfig,
-//! };
-//! use rig_gemini_grpc::extension::GeminiGrpcOptions;
+//! use rig_gemini_grpc::extension::GeminiGrpcExt;
 //!
-//! let options = GeminiOptions::new().generate_content(
-//!     GenerateContentOptions::new().generation_config(GenerationConfig::new().top_k(40)),
-//! );
-//! let request =
-//!     CompletionRequest::new("hi").provider_option(GeminiGrpcOptions::from(options));
+//! let request = CompletionRequest::new("hi").provider_option::<GeminiGrpcExt>(|o| {
+//!     o.generate_content(|g| g.generation_config(|c| c.top_k(40)))
+//! });
 //! # let _ = request;
 //! ```
 
-use rig_core::completion::{
-    CompletionRequest, ExtensionOptions, ProviderExtension, ReplayTarget, ReplyExtras,
-};
+use rig_core::completion::{ProviderExtension, ReplyExtras};
 use rig_core::message::Api;
 use rig_core::providers::gemini::extension::{
-    CitationMetadata, GeminiExtras, GeminiOptions, GroundingMetadata, HarmCategory, LogprobsResult,
+    CitationMetadata, GeminiExtras, GeminiOptions, GroundingMetadata, LogprobsResult,
     ModalityTokenCount, PromptFeedback, SafetyRating,
 };
 use rig_core::serde::de::Error as _;
-use rig_core::serde::{Serialize, Serializer};
 use serde_json::Value;
 
 /// The API name of the gRPC route, the GenerateContent one.
 const API: &str = "gemini.generate_content";
 
-/// The Gemini gRPC API's extension: [`GeminiGrpcOptions`] and
+/// The Gemini gRPC API's extension: the Gemini API's [`GeminiOptions`] and
 /// [`GeminiGrpcExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GeminiGrpcExt;
 
 impl ProviderExtension for GeminiGrpcExt {
     const PROVIDER: &'static str = crate::completion::PROVIDER_NAME;
-    type Options = GeminiGrpcOptions;
+    type Options = GeminiOptions;
     type Extras = GeminiGrpcExtras;
-}
-
-/// The Gemini API's options, sent over gRPC: its `"*"` and
-/// `gemini.generate_content` sections, serialized as they are. The proto
-/// declares no `store` or `labels` and no `HARM_CATEGORY_JAILBREAK`, so
-/// those go through the request's unsupported-option policy.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GeminiGrpcOptions(pub GeminiOptions);
-
-impl From<GeminiOptions> for GeminiGrpcOptions {
-    fn from(options: GeminiOptions) -> Self {
-        Self(options)
-    }
-}
-
-impl Serialize for GeminiGrpcOptions {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl ExtensionOptions for GeminiGrpcOptions {
-    type Ext = GeminiGrpcExt;
-
-    fn unsupported(
-        &self,
-        _target: &dyn ReplayTarget,
-        _request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        let mut refused = vec![
-            (
-                "store",
-                "the Gemini gRPC request declares no `store`".to_owned(),
-            ),
-            (
-                "labels",
-                "the Gemini gRPC request declares no `labels`".to_owned(),
-            ),
-        ];
-        let settings = &self.0.generate_content.safety_settings;
-        if settings
-            .iter()
-            .any(|setting| setting.category == HarmCategory::Jailbreak)
-        {
-            refused.push((
-                "safetySettings",
-                "the Gemini gRPC proto declares no HARM_CATEGORY_JAILBREAK".to_owned(),
-            ));
-        }
-        refused
-    }
 }
 
 /// The Gemini gRPC API's reply fields rig does not normalize. A candidate

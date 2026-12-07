@@ -8,6 +8,7 @@ use super::*;
 use crate::completion::CompletionRequest;
 use crate::message::{self, Message};
 use crate::providers::chatgpt::DIALECT as CHATGPT;
+use crate::providers::openai::extension::OpenAiExt;
 use crate::providers::xai::DIALECT as XAI;
 use crate::test_utils::json_body;
 use crate::test_utils::{MockStreamingClient, RecordingHttpClient};
@@ -506,10 +507,7 @@ fn a_wire_store_is_sent_unless_the_request_sets_its_own() {
         "{body}"
     );
 
-    let own_options = prompt().provider_option(
-        crate::providers::openai::extension::OpenAiOptions::default()
-            .shared(crate::providers::openai::extension::OpenAiShared::default().store(true)),
-    );
+    let own_options = prompt().provider_option::<OpenAiExt>(|o| o.shared(|s| s.store(true)));
     let own_params = prompt().additional_params(json!({"store": true}));
     for request in [own_options, own_params] {
         let body = encoded_body_of(&wire, request, Mode::Unary);

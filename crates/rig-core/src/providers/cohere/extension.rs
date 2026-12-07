@@ -5,19 +5,18 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::cohere::extension::{CitationMode, CohereOptions};
+//! use rig_core::providers::cohere::extension::{CitationMode, CohereExt};
 //!
-//! let options = CohereOptions::default()
-//!     .frequency_penalty(0.2)
-//!     .citation_mode(CitationMode::Fast);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").provider_option::<CohereExt>(|o| {
+//!     o.frequency_penalty(0.2).citation_mode(CitationMode::Fast)
+//! });
 //! ```
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// The `cohere` provider: its key, [`CohereOptions`] and [`CohereExtras`].
@@ -40,10 +39,6 @@ pub struct CohereOptions {
     /// The fields only the native chat API reads.
     #[serde(rename = "cohere.chat")]
     pub chat: CohereNative,
-}
-
-impl ExtensionOptions for CohereOptions {
-    type Ext = CohereExt;
 }
 
 impl CohereOptions {

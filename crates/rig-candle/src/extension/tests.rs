@@ -23,7 +23,7 @@ fn scripted() -> Generation {
 }
 
 fn with(options: &CandleOptions) -> CompletionRequest {
-    CompletionRequest::new("hello").provider_option(options.clone())
+    CompletionRequest::new("hello").provider_option::<CandleExt>(|_| options.clone())
 }
 
 /// The generation settings `request` gets over the default configuration.

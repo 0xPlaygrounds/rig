@@ -3,10 +3,10 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::groq::extension::{GroqOptions, ReasoningFormat};
+//! use rig_core::providers::groq::extension::{GroqExt, ReasoningFormat};
 //!
-//! let options = GroqOptions::new().reasoning_format(ReasoningFormat::Parsed);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .provider_option::<GroqExt>(|o| o.reasoning_format(ReasoningFormat::Parsed));
 //! # let _ = request;
 //! ```
 
@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// Groq's extension marker.
@@ -151,10 +151,6 @@ impl GroqOptions {
         self.shared.citation_options = Some(citations);
         self
     }
-}
-
-impl ExtensionOptions for GroqOptions {
-    type Ext = GroqExt;
 }
 
 /// Groq's reply fields. Each is `None` when the reply lacks it.

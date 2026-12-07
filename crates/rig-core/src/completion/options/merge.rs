@@ -602,8 +602,8 @@ struct ProviderLayer {
 
 /// The entry of `request`'s provider options named by `target`'s provider:
 /// its [`SHARED`] section, then the section named by `target`'s API, merged.
-/// A section for another route is skipped. Each set field the entry's
-/// typed options refuse for `target` is taken out and listed.
+/// A section for another route is skipped. Each set field `target` refuses
+/// ([`ReplayTarget::refused_fields`]) is taken out and listed.
 fn provider_layer(target: &dyn ReplayTarget, request: &CompletionRequest) -> ProviderLayer {
     let provider = target.provider();
     let api = target.api();
@@ -635,7 +635,7 @@ fn provider_layer(target: &dyn ReplayTarget, request: &CompletionRequest) -> Pro
     if let Some(route) = route {
         deep_merge(&mut layer.fields, route.clone());
     }
-    for (field, reason) in request.provider_options.refusals(provider, target, request) {
+    for (field, reason) in target.refused_fields(request, &layer.fields) {
         layer.refuse(target, request, field, reason);
     }
     layer

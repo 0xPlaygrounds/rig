@@ -5,10 +5,10 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::minimax::extension::{MiniMaxChat, MiniMaxOptions};
+//! use rig_core::providers::minimax::extension::MiniMaxExt;
 //!
-//! let options = MiniMaxOptions::new().chat(MiniMaxChat::new().reasoning_split(true));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .provider_option::<MiniMaxExt>(|o| o.chat(|c| c.reasoning_split(true)));
 //! # let _ = request;
 //! ```
 
@@ -17,7 +17,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 use crate::providers::anthropic::extension::{MessagesStop, Nested};
 
@@ -32,8 +32,8 @@ impl ProviderExtension for MiniMaxExt {
 }
 
 /// MiniMax's request options, by route. Each field is set on its section,
-/// which names the one route that sends it; a section setter replaces
-/// every field of its section set before it.
+/// which names the one route that sends it; a section setter edits its
+/// section in a closure, keeping the fields set before it.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct MiniMaxOptions {
@@ -51,21 +51,17 @@ impl MiniMaxOptions {
         Self::default()
     }
 
-    /// Send `chat` on the OpenAI-format API.
-    pub fn chat(mut self, chat: MiniMaxChat) -> Self {
-        self.chat = chat;
+    /// Send the OpenAI-format API's section as `edit` leaves it.
+    pub fn chat(mut self, edit: impl FnOnce(MiniMaxChat) -> MiniMaxChat) -> Self {
+        self.chat = edit(self.chat);
         self
     }
 
-    /// Send `messages` on the Messages API.
-    pub fn messages(mut self, messages: MiniMaxMessages) -> Self {
-        self.messages = messages;
+    /// Send the Messages API's section as `edit` leaves it.
+    pub fn messages(mut self, edit: impl FnOnce(MiniMaxMessages) -> MiniMaxMessages) -> Self {
+        self.messages = edit(self.messages);
         self
     }
-}
-
-impl ExtensionOptions for MiniMaxOptions {
-    type Ext = MiniMaxExt;
 }
 
 /// The fields MiniMax's OpenAI-format API takes.

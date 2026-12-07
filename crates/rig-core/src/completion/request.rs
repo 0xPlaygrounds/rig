@@ -15,7 +15,7 @@ use super::message::{
 use super::options::{
     CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
 };
-use super::provider_options::{ExtensionOptions, ProviderExtension, ProviderOptions, ReplyExtras};
+use super::provider_options::{ProviderExtension, ProviderOptions, ReplyExtras};
 use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
 use crate::message::ToolChoice;
@@ -1807,37 +1807,32 @@ impl CompletionRequest {
     ///
     /// Calls apply in order: this replaces every entry, so an entry set by
     /// an earlier [`Self::provider_option`] is lost, and a later
-    /// [`Self::provider_option`] replaces its provider's entry on top.
+    /// [`Self::provider_option`] stores its sections on top.
     pub fn provider_options(mut self, options: ProviderOptions) -> Self {
         self.provider_options = options;
         self
     }
 
-    /// Store `options` as the entry of their provider
-    /// ([`ExtensionOptions::Ext`]), replacing that provider's entry and
-    /// keeping every other, as [`ProviderOptions::set`] does. Options that
-    /// do not serialize fail the request's encode.
-    ///
-    /// The entry is always stored under `O::Ext`'s key, the built-in
-    /// provider the options type belongs to. A third-party provider whose
-    /// extension reuses a built-in options type (say `OpenAiOptions` for an
-    /// OpenAI-compatible gateway) must store them with
-    /// [`ProviderOptions::with::<P>`](ProviderOptions::with) instead, or its
-    /// wire never reads them.
+    /// Store each section the options `edit` returns in `P`'s entry, in
+    /// place of the section of that name and beside every other section and
+    /// entry, as [`ProviderOptions::set`] does. `edit` receives `P`'s
+    /// default options. Options that do not serialize fail the request's
+    /// encode.
     ///
     /// ```
-    /// use rig_core::completion::{CompletionRequest, ProviderOptions};
-    /// use rig_core::providers::openrouter::extension::{
-    ///     OpenRouterExt, OpenRouterOptions, ProviderPreferences,
-    /// };
+    /// use rig_core::completion::CompletionRequest;
+    /// use rig_core::providers::openrouter::extension::{OpenRouterExt, ProviderPreferences};
     ///
-    /// let request = CompletionRequest::new("hi").provider_option(
-    ///     OpenRouterOptions::new().provider(ProviderPreferences::new().allow_fallbacks(false)),
-    /// );
+    /// let request = CompletionRequest::new("hi").provider_option::<OpenRouterExt>(|o| {
+    ///     o.provider(ProviderPreferences::new().allow_fallbacks(false))
+    /// });
     /// assert!(request.provider_options.contains::<OpenRouterExt>());
     /// ```
-    pub fn provider_option<O: ExtensionOptions>(mut self, options: O) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).set(options);
+    pub fn provider_option<P: ProviderExtension>(
+        mut self,
+        edit: impl FnOnce(P::Options) -> P::Options,
+    ) -> Self {
+        self.provider_options = std::mem::take(&mut self.provider_options).set::<P>(edit);
         self
     }
 

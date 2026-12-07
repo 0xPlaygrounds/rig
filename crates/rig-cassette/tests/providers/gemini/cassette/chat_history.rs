@@ -8,7 +8,8 @@ use std::sync::atomic::AtomicUsize;
 
 use rig::completion::{Message, Reasoning};
 use rig::providers::gemini;
-use rig::providers::gemini::extension::{GeminiOptions, GenerateContentOptions, GenerationConfig};
+use rig::providers::gemini::extension::GeminiExt;
+use rig::providers::gemini::extension::GeminiOptions;
 
 use crate::reasoning::{self, WeatherTool};
 
@@ -24,7 +25,7 @@ async fn chat_appends_reasoning_tool_turns_to_caller_history() {
                     .max_tokens(4096)
                     .tool(WeatherTool::new(call_count.clone()))
                     .reasoning(Reasoning::Budget { tokens: 4096 })
-                    .provider_option(include_thoughts())
+                    .provider_option::<GeminiExt>(|_| include_thoughts())
                     .default_max_turns(2)
                     .build();
             let mut chat_history = Vec::<Message>::new();
@@ -47,8 +48,5 @@ async fn chat_appends_reasoning_tool_turns_to_caller_history() {
 
 /// `includeThoughts`, beside the typed thinking budget.
 fn include_thoughts() -> GeminiOptions {
-    GeminiOptions::new().generate_content(
-        GenerateContentOptions::new()
-            .generation_config(GenerationConfig::new().include_thoughts(true)),
-    )
+    GeminiOptions::new().generate_content(|g| g.generation_config(|c| c.include_thoughts(true)))
 }

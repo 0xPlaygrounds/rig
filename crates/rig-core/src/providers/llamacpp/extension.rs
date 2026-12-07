@@ -3,10 +3,10 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::llamacpp::extension::{LlamaCppOptions};
+//! use rig_core::providers::llamacpp::extension::LlamaCppExt;
 //!
-//! let options = LlamaCppOptions::new().top_k(40).min_p(0.05);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request =
+//!     CompletionRequest::new("hi").provider_option::<LlamaCppExt>(|o| o.top_k(40).min_p(0.05));
 //! # let _ = request;
 //! ```
 
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// llama.cpp's extension marker.
@@ -170,10 +170,6 @@ impl LlamaCppOptions {
         self.shared.timings_per_token = Some(per_token);
         self
     }
-}
-
-impl ExtensionOptions for LlamaCppOptions {
-    type Ext = LlamaCppExt;
 }
 
 /// llama.cpp's reply fields. Each is `None` when the reply lacks it.

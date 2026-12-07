@@ -30,7 +30,7 @@ fn every_field() -> OllamaOptions {
 }
 
 fn with(options: &OllamaOptions) -> CompletionRequest {
-    CompletionRequest::new("q").provider_option(options.clone())
+    CompletionRequest::new("q").provider_option::<OllamaExt>(|_| options.clone())
 }
 
 /// The body `wire` sends for `request`, prepared as the driver prepares it.
@@ -66,16 +66,66 @@ fn keep_alive_goes_top_level_on_both_routes() {
     assert_eq!(native(seconds)["keep_alive"], json!(-1));
 }
 
-/// The Anthropic-compatible route reads no `keep_alive`, so it is refused
-/// there rather than dropped.
+/// What `wire` answers for `request`: the option `Error` refuses, the body
+/// `Ignore` sends, and the refusals `Model::check` lists.
+fn answers<W>(wire: &W, request: &CompletionRequest) -> (Option<String>, Value, Vec<String>)
+where
+    W: Wire<Op = Completion, Payload = Encoded> + Clone,
+    crate::test_utils::RecordingHttpClient: crate::driver::Transport<W>,
+{
+    use crate::completion::CheckError;
+    let refused = Completion::prepare(request.clone(), &wire.describe())
+        .err()
+        .and_then(|error| match error {
+            crate::error::ProviderError::UnsupportedOption(refused) => Some(refused),
+            _ => None,
+        })
+        .map(|refused| refused.option.into_owned());
+    let ignored = request.clone().on_unsupported(OnUnsupported::Ignore);
+    let model = crate::driver::Model::new(
+        wire.clone(),
+        crate::test_utils::RecordingHttpClient::new("{}"),
+    );
+    let listed = match model.check(request) {
+        Ok(()) => Vec::new(),
+        Err(CheckError::Unsupported(refused)) => refused,
+        Err(other) => panic!("{other:?}"),
+    };
+    let listed = listed
+        .iter()
+        .map(|refusal| format!("{}: {}", refusal.option, refusal.reason))
+        .collect();
+    (refused, sent(wire, ignored), listed)
+}
+
+/// The Anthropic-compatible route reads no `keep_alive`, so its wire
+/// refuses it rather than dropping it, and the other two routes send it:
+/// the same for a request that went through serde.
 #[test]
-fn keep_alive_is_refused_on_the_messages_route() {
-    let wire = OllamaConfig::new().anthropic_completion(MODEL);
+fn keep_alive_is_refused_on_the_messages_route_only() {
     let request = with(&OllamaOptions::default().keep_alive(KeepAlive::duration("5m")));
-    let refused = Completion::prepare(request, &wire.describe())
-        .expect_err("keep_alive is refused")
-        .to_string();
-    assert!(refused.contains("keep_alive"), "{refused}");
+    let value = serde_json::to_value(&request).expect("the request serializes");
+    let back: CompletionRequest = serde_json::from_value(value).expect("it reads back");
+
+    let messages = OllamaConfig::new().anthropic_completion(MODEL);
+    let (refused, body, listed) = answers(&messages, &request);
+    assert_eq!(refused.as_deref(), Some("ollama.*.keep_alive"));
+    assert!(body.get("keep_alive").is_none(), "{body}");
+    assert_eq!(
+        listed,
+        ["ollama.*.keep_alive: Ollama's Anthropic-compatible API does not read it"]
+    );
+    assert_eq!(answers(&messages, &back), (refused, body, listed));
+
+    let native = OllamaConfig::new().native_completion(MODEL);
+    let v1 = OllamaConfig::new().completion(MODEL);
+    for request in [&request, &back] {
+        for (refused, body, listed) in [answers(&native, request), answers(&v1, request)] {
+            assert_eq!(refused, None);
+            assert_eq!(body["keep_alive"], json!("5m"));
+            assert!(listed.is_empty(), "{listed:?}");
+        }
+    }
 }
 
 #[test]
