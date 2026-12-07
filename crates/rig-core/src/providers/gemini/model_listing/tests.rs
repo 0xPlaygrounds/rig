@@ -1,6 +1,6 @@
 use super::*;
 use crate::providers::gemini::GeminiConfig;
-use crate::wire::WireFrame;
+use crate::wire::{Decoder, WireEvent, WireFrame};
 
 #[test]
 fn parse_models_page_reports_missing_model_id_when_name_is_omitted() {
@@ -132,4 +132,14 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
         ],
     );
     assert!(next.is_none(), "a page naming no cursor ends the listing");
+}
+
+/// A page with a number no `Value` holds is corrupt, not a known page.
+#[test]
+fn a_page_with_an_unreadable_number_is_corrupt() {
+    let frame = WireFrame::Text(r#"{"models":[],"extra":1e400}"#.to_owned());
+    assert!(matches!(
+        models_decoder().classify(frame),
+        WireEvent::Corrupt(_)
+    ));
 }

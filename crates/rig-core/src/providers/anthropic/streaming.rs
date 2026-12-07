@@ -273,15 +273,20 @@ impl Replays {
     /// Whether `block`, started at an `index` with no block open, is a new
     /// block to take rather than a replay to skip.
     fn takes(&mut self, index: usize, block: &Map<String, Value>) -> bool {
-        let previous = self.started.entry(index).or_default();
-        if self.reconnecting && previous.contains(block) {
+        let previous = self.started.get(&index);
+        if self.reconnecting && previous.is_some_and(|previous| previous.contains(block)) {
             self.replayed.insert(index);
             return false;
         }
+        self.accept(index, block);
+        true
+    }
+
+    /// Note `block` as a start taken at `index`, which ends replay context.
+    fn accept(&mut self, index: usize, block: &Map<String, Value>) {
         self.replayed.remove(&index);
         self.reconnecting = false;
-        previous.push(block.clone());
-        true
+        self.started.entry(index).or_default().push(block.clone());
     }
 }
 

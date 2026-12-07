@@ -145,8 +145,7 @@ impl Wire for Models {
 fn models_decoder() -> DocumentDecoder<ModelListing, String> {
     DocumentDecoder::new(
         |body| {
-            classify_marker_keyed_frame::<serde::de::IgnoredAny>(body, MODEL_PAGE_MARKERS)
-                .map(|_| body.to_owned())
+            classify_marker_keyed_frame::<Value>(body, MODEL_PAGE_MARKERS).map(|_| body.to_owned())
         },
         |payload| {
             // Diagnostics identify the endpoint without retaining the previous page's cursor.

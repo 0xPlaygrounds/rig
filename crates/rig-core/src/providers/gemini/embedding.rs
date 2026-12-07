@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::embeddings;
 use crate::error::EncodeError;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
-use crate::providers::internal::{LogTarget, object, trace_json};
+use crate::providers::internal::{object, trace_json_to};
 use crate::wire::{Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
 /// `gemini-embedding-001` embedding model (3072 dimensions by default)
@@ -91,7 +91,7 @@ impl Wire for Embeddings {
         });
         let body = object! { "requests": requests.collect::<Vec<_>>() };
 
-        trace_json(LogTarget::Embedding, "Gemini embedding request", &body);
+        trace_json_to!("rig::embedding", "Gemini embedding request", &body);
 
         let path = format!("/v1beta/models/{}:batchEmbedContents", self.model);
         let request = self

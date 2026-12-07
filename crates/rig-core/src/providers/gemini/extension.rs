@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::completion::provider_options::{
-    ExtensionOptions, ProviderExtension, ReplyExtras, reply_field,
+    ExtensionOptions, ProviderExtension, ReplyExtras, strict_reply_field, strict_reply_list,
 };
 use crate::message::Api;
 
@@ -899,39 +899,51 @@ impl ReplyExtras for GeminiExtras {
     fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
         match api.as_str() {
             GENERATE_CONTENT => Ok(Self {
-                model_version: reply_field(raw, "/modelVersion")?,
-                response_id: reply_field(raw, "/responseId")?,
-                service_tier: reply_field(raw, "/usageMetadata/serviceTier")?,
-                prompt_tokens_details: reply_field(raw, "/usageMetadata/promptTokensDetails")?,
-                cache_tokens_details: reply_field(raw, "/usageMetadata/cacheTokensDetails")?,
-                candidates_tokens_details: reply_field(
+                model_version: strict_reply_field(raw, "/modelVersion")?,
+                response_id: strict_reply_field(raw, "/responseId")?,
+                service_tier: strict_reply_field(raw, "/usageMetadata/serviceTier")?,
+                prompt_tokens_details: strict_reply_list(
+                    raw,
+                    "/usageMetadata/promptTokensDetails",
+                )?,
+                cache_tokens_details: strict_reply_list(raw, "/usageMetadata/cacheTokensDetails")?,
+                candidates_tokens_details: strict_reply_list(
                     raw,
                     "/usageMetadata/candidatesTokensDetails",
                 )?,
-                tool_use_prompt_tokens_details: reply_field(
+                tool_use_prompt_tokens_details: strict_reply_list(
                     raw,
                     "/usageMetadata/toolUsePromptTokensDetails",
                 )?,
-                prompt_feedback: reply_field(raw, "/promptFeedback")?,
-                safety_ratings: reply_field(raw, "/candidates/0/safetyRatings")?,
-                finish_message: reply_field(raw, "/candidates/0/finishMessage")?,
-                citation_metadata: reply_field(raw, "/candidates/0/citationMetadata")?,
-                grounding_metadata: reply_field(raw, "/candidates/0/groundingMetadata")?,
-                url_context_metadata: reply_field(raw, "/candidates/0/urlContextMetadata")?,
-                avg_logprobs: reply_field(raw, "/candidates/0/avgLogprobs")?,
-                logprobs_result: reply_field(raw, "/candidates/0/logprobsResult")?,
+                prompt_feedback: strict_reply_field(raw, "/promptFeedback")?,
+                safety_ratings: strict_reply_list(raw, "/candidates/0/safetyRatings")?,
+                finish_message: strict_reply_field(raw, "/candidates/0/finishMessage")?,
+                citation_metadata: strict_reply_field(raw, "/candidates/0/citationMetadata")?,
+                grounding_metadata: strict_reply_field(raw, "/candidates/0/groundingMetadata")?,
+                url_context_metadata: strict_reply_field(raw, "/candidates/0/urlContextMetadata")?,
+                avg_logprobs: strict_reply_field(raw, "/candidates/0/avgLogprobs")?,
+                logprobs_result: strict_reply_field(raw, "/candidates/0/logprobsResult")?,
                 ..Self::default()
             }),
             INTERACTIONS => Ok(Self {
-                id: reply_field(raw, "/id")?,
-                status: reply_field(raw, "/status")?,
-                service_tier: reply_field(raw, "/service_tier")?,
-                created: reply_field(raw, "/created")?,
-                updated: reply_field(raw, "/updated")?,
-                input_tokens_by_modality: reply_field(raw, "/usage/input_tokens_by_modality")?,
-                output_tokens_by_modality: reply_field(raw, "/usage/output_tokens_by_modality")?,
-                cached_tokens_by_modality: reply_field(raw, "/usage/cached_tokens_by_modality")?,
-                grounding_tool_count: reply_field(raw, "/usage/grounding_tool_count")?,
+                id: strict_reply_field(raw, "/id")?,
+                status: strict_reply_field(raw, "/status")?,
+                service_tier: strict_reply_field(raw, "/service_tier")?,
+                created: strict_reply_field(raw, "/created")?,
+                updated: strict_reply_field(raw, "/updated")?,
+                input_tokens_by_modality: strict_reply_list(
+                    raw,
+                    "/usage/input_tokens_by_modality",
+                )?,
+                output_tokens_by_modality: strict_reply_list(
+                    raw,
+                    "/usage/output_tokens_by_modality",
+                )?,
+                cached_tokens_by_modality: strict_reply_list(
+                    raw,
+                    "/usage/cached_tokens_by_modality",
+                )?,
+                grounding_tool_count: strict_reply_list(raw, "/usage/grounding_tool_count")?,
                 ..Self::default()
             }),
             other => Err(serde_json::Error::custom(format!(

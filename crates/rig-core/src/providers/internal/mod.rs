@@ -86,6 +86,18 @@ pub(crate) fn request_session_id(request: &crate::completion::CompletionRequest)
     session_id(request.options.cache_key.as_deref())
 }
 
+/// [`trace_json`] under a literal target, for one [`LogTarget`] does not name.
+macro_rules! trace_json_to {
+    ($target:literal, $label:expr, $value:expr) => {
+        if tracing::enabled!(target: $target, tracing::Level::TRACE)
+            && let Ok(json) = serde_json::to_string_pretty($value)
+        {
+            tracing::trace!(target: $target, "{}: {json}", $label);
+        }
+    };
+}
+pub(crate) use trace_json_to;
+
 /// A rig logging target for [`trace_json`]. An enum (not a `&str`) because
 /// `tracing` targets must be literals, so the dispatch is total by
 /// construction.
@@ -93,9 +105,7 @@ pub(crate) fn request_session_id(request: &crate::completion::CompletionRequest)
 #[doc(hidden)]
 pub enum LogTarget {
     Completions,
-    Embedding,
     Streaming,
-    Transcription,
 }
 
 /// Trace-log `value` as pretty-printed JSON under one of rig's logging
@@ -103,20 +113,9 @@ pub enum LogTarget {
 /// the value fails to serialize.
 #[doc(hidden)]
 pub fn trace_json(target: LogTarget, label: &str, value: &impl serde::Serialize) {
-    macro_rules! emit {
-        ($target:literal) => {
-            if tracing::enabled!(target: $target, tracing::Level::TRACE) {
-                if let Ok(json) = serde_json::to_string_pretty(value) {
-                    tracing::trace!(target: $target, "{label}: {json}");
-                }
-            }
-        };
-    }
     match target {
-        LogTarget::Streaming => emit!("rig::streaming"),
-        LogTarget::Completions => emit!("rig::completions"),
-        LogTarget::Embedding => emit!("rig::embedding"),
-        LogTarget::Transcription => emit!("rig::transcription"),
+        LogTarget::Streaming => trace_json_to!("rig::streaming", label, value),
+        LogTarget::Completions => trace_json_to!("rig::completions", label, value),
     }
 }
 

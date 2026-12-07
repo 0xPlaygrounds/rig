@@ -19,7 +19,6 @@ use serde_json::Value;
 use crate::completion::provider_options::reply_field;
 use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
 use crate::message::Api;
-use crate::providers::anthropic::extension::Nested;
 
 /// The `cohere` provider: its key, [`CohereOptions`] and [`CohereExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,7 +137,11 @@ fn citation_options<S: Serializer>(
     mode: &Option<CitationMode>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    Nested("mode", mode).serialize(serializer)
+    #[derive(Serialize)]
+    struct CitationOptions<'a> {
+        mode: &'a Option<CitationMode>,
+    }
+    CitationOptions { mode }.serialize(serializer)
 }
 
 /// How the native API cites the documents a reply uses.

@@ -421,16 +421,23 @@ fn extras_are_none_for_another_provider_and_an_error_for_another_route() {
     assert!(AnthropicExtras::from_reply(&Api::from_static("openai.chat"), &body).is_err());
 }
 
-/// The extras read their own fields and judge no other: `content` is the
-/// decoder's to refuse. A field of another type is still an error.
+/// A reply of another shape is refused, never read as stating nothing: a
+/// parent that is no object, a list where a string belongs, and `content`
+/// that is no list.
 #[test]
-fn extras_judge_only_the_fields_they_read() {
+fn extras_refuse_a_mistyped_parent_or_field() {
     let api = Api::from_static(MESSAGES_API);
-    let raw = json!({"content": "not a list", "stop_reason": "end_turn", "usage": "x"});
-    let extras = AnthropicExtras::from_reply(&api, &raw).expect("the extras read");
-    assert_eq!(extras.stop_reason.as_deref(), Some("end_turn"));
-    assert_eq!(extras.service_tier, None);
-
-    let raw = json!({"usage": {"service_tier": 7}});
-    assert!(AnthropicExtras::from_reply(&api, &raw).is_err());
+    for raw in [
+        json!({"usage": "x"}),
+        json!({"stop_reason": []}),
+        json!({"content": "not a list"}),
+        json!({"usage": {"service_tier": 7}}),
+    ] {
+        assert!(AnthropicExtras::from_reply(&api, &raw).is_err(), "{raw}");
+    }
+    let raw = json!({"usage": null, "stop_reason": null, "content": []});
+    assert_eq!(
+        AnthropicExtras::from_reply(&api, &raw).expect("the extras read"),
+        AnthropicExtras::default()
+    );
 }

@@ -25,7 +25,7 @@ use serde_json::Value;
 use super::completion::{CLAUDE_FABLE_5_2, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5};
 use super::wire::MESSAGES_API;
 use crate::catalog::Sampling;
-use crate::completion::provider_options::reply_field;
+use crate::completion::provider_options::strict_reply_field;
 use crate::completion::{
     CompletionRequest, ExtensionOptions, ProviderExtension, ReplayTarget, ReplyExtras,
 };
@@ -547,22 +547,22 @@ impl ReplyExtras for AnthropicExtras {
                 "Anthropic extras read a Messages reply, not one from `{api}`"
             )));
         }
-        let fallback_model = raw
-            .pointer("/content/0")
+        let fallback_model = strict_reply_field::<Value>(raw, "/content/0")?
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("fallback"))
+            .as_ref()
             .and_then(|block| block.pointer("/to/model"))
             .and_then(Value::as_str)
             .map(str::to_owned);
         Ok(Self {
-            stop_reason: reply_field(raw, "/stop_reason")?,
-            stop_sequence: reply_field(raw, "/stop_sequence")?,
-            stop_details: reply_field(raw, "/stop_details")?,
-            cache_creation: reply_field(raw, "/usage/cache_creation")?,
-            service_tier: reply_field(raw, "/usage/service_tier")?,
-            inference_geo: reply_field(raw, "/usage/inference_geo")?,
-            speed: reply_field(raw, "/usage/speed")?,
-            server_tool_use: reply_field(raw, "/usage/server_tool_use")?,
-            container: reply_field(raw, "/container")?,
+            stop_reason: strict_reply_field(raw, "/stop_reason")?,
+            stop_sequence: strict_reply_field(raw, "/stop_sequence")?,
+            stop_details: strict_reply_field(raw, "/stop_details")?,
+            cache_creation: strict_reply_field(raw, "/usage/cache_creation")?,
+            service_tier: strict_reply_field(raw, "/usage/service_tier")?,
+            inference_geo: strict_reply_field(raw, "/usage/inference_geo")?,
+            speed: strict_reply_field(raw, "/usage/speed")?,
+            server_tool_use: strict_reply_field(raw, "/usage/server_tool_use")?,
+            container: strict_reply_field(raw, "/container")?,
             fallback_model,
         })
     }
