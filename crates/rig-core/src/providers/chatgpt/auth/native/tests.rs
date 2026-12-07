@@ -1,6 +1,7 @@
 use super::{
     DeviceCodeResponse, OAuthErrorResponse, OAuthTokenResponse, build_auth_record,
-    format_refresh_error, should_reauthenticate_after_refresh,
+    extract_expiration_timestamp, format_refresh_error, poll_device_authorization,
+    should_reauthenticate_after_refresh,
 };
 use crate::error::BoxError;
 use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
@@ -697,4 +698,50 @@ async fn invalid_grant_asks_for_sign_in() -> anyhow::Result<()> {
     };
     anyhow::ensure!(error.contains("ChatGPT sign-in required"), "got: {error}");
     Ok(())
+}
+
+/// The refresh error names the code and any description, else the body,
+/// else the status alone.
+#[test]
+fn refresh_error_falls_back_from_the_code_to_the_body_to_the_status() {
+    let reply = |error: Option<&str>, description: Option<&str>| OAuthErrorResponse {
+        error: error.map(str::to_owned),
+        error_description: description.map(str::to_owned),
+    };
+    let undescribed = (reply(None, Some(" why ")), "", " unknown_error (why)");
+    let coded = (reply(Some("denied"), Some(" ")), "raw", " denied");
+    let (raw, bare) = (
+        (reply(None, None), "raw", " raw"),
+        (reply(None, None), "  ", ""),
+    );
+    let cases = [coded, undescribed, raw, bare];
+    for (oauth_error, body, expected) in cases {
+        let text = format_refresh_error(StatusCode::BAD_GATEWAY, Some(&oauth_error), body);
+        let failed = "ChatGPT token refresh failed: 502 Bad Gateway";
+        assert_eq!(text, format!("{failed}{expected}"));
+    }
+}
+
+/// A server interval longer than the time left waits only to the deadline.
+#[tokio::test]
+async fn a_huge_poll_interval_does_not_outlast_the_deadline() -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    let http = SequencedHttpClient::new([MockHttpResponse::error(StatusCode::FORBIDDEN, "")]);
+    let device = serde_json::from_str(r#"{"device_auth_id":"d1","user_code":"UC-1"}"#)?;
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let polling = poll_device_authorization(&http, &device, 86_400, deadline);
+    let waited = tokio::time::timeout(Duration::from_secs(10), polling).await;
+    let timed_out = matches!(&waited, Ok(Err(error)) if error.to_string().contains("Timed out"));
+    anyhow::ensure!(timed_out, "{waited:?}");
+    Ok(())
+}
+
+/// An expiry past `i64::MAX` is far off, not a wrapped negative.
+#[test]
+fn an_expiry_past_i64_is_not_already_expired() {
+    use base64::Engine;
+    let claims = base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(r#"{"exp":18446744073709551615}"#);
+    let expires_at = extract_expiration_timestamp(&format!("header.{claims}.signature"));
+    assert_eq!(expires_at, Some(i64::MAX));
+    assert!(!crate::providers::auth::token_expired(expires_at, 60));
 }

@@ -290,6 +290,26 @@ where
     Ok(body)
 }
 
+/// `summary`, with the trimmed `description` in parentheses when it has text.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn format_oauth_error(summary: String, description: Option<&str>) -> String {
+    match description.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(description) => format!("{summary} ({description})"),
+        None => summary,
+    }
+}
+
+/// The wait before the next device-code poll: `interval` seconds, cut short
+/// at `deadline`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn poll_sleep_duration(
+    interval: u64,
+    now: std::time::Instant,
+    deadline: std::time::Instant,
+) -> std::time::Duration {
+    std::time::Duration::from_secs(interval).min(deadline.saturating_duration_since(now))
+}
+
 /// Returns true when the token is expired (or has no expiry), treating the
 /// token as expired `skew_seconds` before its actual `expires_at`.
 pub(crate) fn token_expired(expires_at: Option<i64>, skew_seconds: i64) -> bool {

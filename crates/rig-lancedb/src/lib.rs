@@ -239,6 +239,12 @@ fn escape_value(value: serde_json::Value) -> Result<String, FilterError> {
     }
 }
 
+/// `values` as comma-separated SQL literals, or the first escaping error.
+fn escaped_list(values: Vec<serde_json::Value>) -> Result<String, FilterError> {
+    let escaped: Result<Vec<_>, _> = values.into_iter().map(escape_value).collect();
+    Ok(escaped?.join(","))
+}
+
 impl LanceDBFilter {
     pub fn into_inner(self) -> Result<String, FilterError> {
         self.0
@@ -248,16 +254,13 @@ impl LanceDBFilter {
         Self(self.0.map(|s| format!("NOT ({s})")))
     }
 
-    /// Matches rows whose `key` equals one of `values`.
+    /// Matches rows whose `key` equals one of `values`, so none when `values`
+    /// is empty.
     pub fn in_values(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        Self(
-            values
-                .into_iter()
-                .map(escape_value)
-                .collect::<Result<Vec<_>, FilterError>>()
-                .map(|xs| xs.join(","))
-                .map(|xs| format!("{key} IN ({xs})")),
-        )
+        if values.is_empty() {
+            return Self(Ok("FALSE".to_owned()));
+        }
+        Self(escaped_list(values).map(|xs| format!("{key} IN ({xs})")))
     }
 
     /// Matches `key` against a case-sensitive SQL `LIKE` pattern.
@@ -294,26 +297,12 @@ impl LanceDBFilter {
 
     /// Matches list columns sharing at least one element with `values`.
     pub fn array_has_any(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        Self(
-            values
-                .into_iter()
-                .map(escape_value)
-                .collect::<Result<Vec<_>, FilterError>>()
-                .map(|xs| xs.join(","))
-                .map(|xs| format!("array_has_any({key}, ARRAY[{xs}])")),
-        )
+        Self(escaped_list(values).map(|xs| format!("array_has_any({key}, ARRAY[{xs}])")))
     }
 
     /// Matches list columns containing every element of `values`.
     pub fn array_has_all(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
-        Self(
-            values
-                .into_iter()
-                .map(escape_value)
-                .collect::<Result<Vec<_>, FilterError>>()
-                .map(|xs| xs.join(","))
-                .map(|xs| format!("array_has_all({key}, ARRAY[{xs}])")),
-        )
+        Self(escaped_list(values).map(|xs| format!("array_has_all({key}, ARRAY[{xs}])")))
     }
 
     /// Matches list columns holding exactly `length` elements.

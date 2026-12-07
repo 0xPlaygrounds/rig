@@ -1,8 +1,8 @@
 use super::{ApiKeyRecord, Authenticator, STORE_KEY, refresh_api_key};
 use crate::http_client::HttpClientExt;
 use crate::providers::auth::{
-    AuthContext, AuthError, DeviceCodePrompt, Held, form, load_record, request, save_record,
-    send_json,
+    AuthContext, AuthError, DeviceCodePrompt, Held, form, format_oauth_error, load_record,
+    poll_sleep_duration, request, save_record, send_json,
 };
 use http::Method;
 use serde::Deserialize;
@@ -170,15 +170,6 @@ impl Authenticator {
     }
 }
 
-/// The wait before the next poll: `interval` seconds, cut short at `deadline`.
-fn poll_sleep_duration(
-    interval: u64,
-    now: std::time::Instant,
-    deadline: std::time::Instant,
-) -> std::time::Duration {
-    std::time::Duration::from_secs(interval).min(deadline.saturating_duration_since(now))
-}
-
 fn normalize_poll_interval_seconds(interval: Option<u64>) -> u64 {
     interval.unwrap_or(DEVICE_CODE_POLL_SLEEP_SECONDS).max(1)
 }
@@ -198,23 +189,12 @@ fn next_poll_interval_seconds(
             "GitHub device authorization was denied".into(),
         )),
         Some(other) => Err(AuthError::Message(format_oauth_error(
-            "GitHub device authorization failed",
-            other,
+            format!("GitHub device authorization failed: {other}"),
             error_description,
         ))),
         None => Err(AuthError::Message(
             "GitHub device authorization failed: unknown error".into(),
         )),
-    }
-}
-
-fn format_oauth_error(prefix: &str, error: &str, description: Option<&str>) -> String {
-    match description
-        .map(str::trim)
-        .filter(|description| !description.is_empty())
-    {
-        Some(description) => format!("{prefix}: {error} ({description})"),
-        None => format!("{prefix}: {error}"),
     }
 }
 

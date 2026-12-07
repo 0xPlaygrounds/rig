@@ -90,3 +90,11 @@ fn a_tab_in_prose_and_inline_code_is_spacing() {
     let text: Vec<String> = rows.iter().map(ToString::to_string).collect();
     assert_eq!(text, ["a    b c    d"]);
 }
+
+/// A quote indents by how many quotes it is in, an alert's name by what
+/// holds the alert, and what follows a quote is back at the margin.
+#[test]
+fn quotes_indent_by_their_depth() {
+    let lines = texts("> outer\n>\n> > [!NOTE]\n> > inner\n\nafter\n", &Plain);
+    assert_eq!(lines, ["  outer", "", "  Note", "    inner", "", "after"]);
+}

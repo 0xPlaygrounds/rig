@@ -5,8 +5,8 @@ use crate::http_client::HttpClientExt;
 use crate::json_utils::Lenient;
 use crate::providers::auth::loopback::LoopbackError;
 use crate::providers::auth::{
-    AuthContext, AuthError, DeviceCodePrompt, form, load_record, request, save_record, send_bytes,
-    send_json, token_expired,
+    AuthContext, AuthError, DeviceCodePrompt, form, format_oauth_error, load_record,
+    poll_sleep_duration, request, save_record, send_bytes, send_json, token_expired,
 };
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use base64::Engine;
@@ -30,7 +30,7 @@ const CHATGPT_OAUTH_REVOKE_URL: &str = "https://auth.openai.com/api/accounts/oau
 const CHATGPT_DEVICE_VERIFY_URL: &str = "https://auth.openai.com/codex/device";
 const CHATGPT_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const TOKEN_EXPIRY_SKEW_SECONDS: i64 = 60;
-const DEVICE_CODE_TIMEOUT_SECONDS: i64 = 15 * 60;
+const DEVICE_CODE_TIMEOUT_SECONDS: u64 = 15 * 60;
 const BROWSER_SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 const DEVICE_CODE_POLL_SLEEP_SECONDS: u64 = 5;
 
@@ -375,49 +375,12 @@ impl Authenticator {
             .and_then(Lenient::as_u64_lenient)
             .unwrap_or(DEVICE_CODE_POLL_SLEEP_SECONDS)
             .max(1);
-        let start = std::time::Instant::now();
-        let code = loop {
-            if start.elapsed().as_secs() as i64 >= DEVICE_CODE_TIMEOUT_SECONDS {
-                return Err(AuthError::Message(
-                    "Timed out waiting for ChatGPT device authorization".into(),
-                ));
-            }
-
-            let poll = send_json::<_, DeviceTokenResponse>(
-                http,
-                request(Method::POST, CHATGPT_DEVICE_TOKEN_URL)
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .body(Bytes::from(serde_json::to_vec(&serde_json::json!({
-                        "device_auth_id": device.device_auth_id,
-                        "user_code": device.user_code,
-                    }))?)),
-            )
-            .await;
-
-            match poll {
-                Ok(token_response) => break token_response,
-                // Still pending: the endpoint answers 403/404 until the user
-                // completes authorization.
-                Err(AuthError::Http(err))
-                    if matches!(
-                        err.non_success_status().map(|status| status.as_u16()),
-                        Some(403 | 404)
-                    ) =>
-                {
-                    crate::wasm_compat::sleep(std::time::Duration::from_secs(interval)).await;
-                    continue;
-                }
-                Err(AuthError::Http(err)) if err.non_success_status().is_some() => {
-                    let status = err.non_success_status().unwrap_or_default();
-                    let text = err.non_success_body().unwrap_or_default();
-                    return Err(AuthError::Reply {
-                        message: format!("ChatGPT device authorization failed: {status} {text}"),
-                        source: err,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
-        };
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(DEVICE_CODE_TIMEOUT_SECONDS))
+            .ok_or_else(|| {
+                AuthError::Message("ChatGPT's device code timeout is out of range".into())
+            })?;
+        let code = poll_device_authorization(http, &device, interval, deadline).await?;
 
         exchange_authorization_code(
             http,
@@ -566,10 +529,64 @@ fn build_auth_record(
     }
 }
 
+/// Polls for `device`'s authorization until `deadline`, waiting `interval`
+/// seconds, cut short at the deadline, while it is pending.
+async fn poll_device_authorization<H: HttpClientExt>(
+    http: &H,
+    device: &DeviceCodeResponse,
+    interval: u64,
+    deadline: std::time::Instant,
+) -> Result<DeviceTokenResponse, AuthError> {
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(AuthError::Message(
+                "Timed out waiting for ChatGPT device authorization".into(),
+            ));
+        }
+
+        let poll = send_json::<_, DeviceTokenResponse>(
+            http,
+            request(Method::POST, CHATGPT_DEVICE_TOKEN_URL)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Bytes::from(serde_json::to_vec(&serde_json::json!({
+                    "device_auth_id": device.device_auth_id,
+                    "user_code": device.user_code,
+                }))?)),
+        )
+        .await;
+
+        match poll {
+            Ok(token_response) => return Ok(token_response),
+            // Still pending: the endpoint answers 403/404 until the user
+            // completes authorization.
+            Err(AuthError::Http(err))
+                if matches!(
+                    err.non_success_status().map(|status| status.as_u16()),
+                    Some(403 | 404)
+                ) =>
+            {
+                let now = std::time::Instant::now();
+                crate::wasm_compat::sleep(poll_sleep_duration(interval, now, deadline)).await;
+            }
+            Err(AuthError::Http(err)) if err.non_success_status().is_some() => {
+                let status = err.non_success_status().unwrap_or_default();
+                let text = err.non_success_body().unwrap_or_default();
+                return Err(AuthError::Reply {
+                    message: format!("ChatGPT device authorization failed: {status} {text}"),
+                    source: err,
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn extract_expiration_timestamp(token: &str) -> Option<i64> {
     decode_jwt_claims(token)
         .get("exp")
-        .and_then(|value| value.as_i64().or_else(|| value.as_u64().map(|v| v as i64)))
+        // An expiry past `i64::MAX` is as late as one can be, not a wrapped
+        // negative that reads as already expired.
+        .and_then(|value| value.as_i64().or_else(|| value.as_u64().map(|_| i64::MAX)))
 }
 
 fn extract_account_id(token: Option<&str>) -> Option<String> {
@@ -606,25 +623,15 @@ fn format_refresh_error(
     let error_code = oauth_error.and_then(|error| error.error.as_deref());
     let description = oauth_error.and_then(|error| error.error_description.as_deref());
 
-    if let Some(description) = description
-        .map(str::trim)
-        .filter(|description| !description.is_empty())
-    {
-        return format!(
-            "ChatGPT token refresh failed: {status} {} ({description})",
-            error_code.unwrap_or("unknown_error")
-        );
+    let prefix = format!("ChatGPT token refresh failed: {status}");
+    if error_code.is_some() || description.is_some_and(|text| !text.trim().is_empty()) {
+        let error_code = error_code.unwrap_or("unknown_error");
+        return format_oauth_error(format!("{prefix} {error_code}"), description);
     }
-
-    if let Some(error_code) = error_code {
-        return format!("ChatGPT token refresh failed: {status} {error_code}");
+    match body.trim().is_empty() {
+        true => prefix,
+        false => format!("{prefix} {body}"),
     }
-
-    if !body.trim().is_empty() {
-        return format!("ChatGPT token refresh failed: {status} {body}");
-    }
-
-    format!("ChatGPT token refresh failed: {status}")
 }
 
 #[cfg(test)]

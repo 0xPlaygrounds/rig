@@ -1,5 +1,5 @@
 use ratatui_core::style::Modifier;
-use ratatui_core::text::Line;
+use ratatui_core::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::markdown::{Palette, Plain, render};
@@ -105,4 +105,48 @@ fn a_records_label_with_a_tab_keeps_its_values_aligned() {
     let rows = crate::wrap::wrap_all(&lines, 22);
     let rows: Vec<String> = rows.iter().map(ToString::to_string).collect();
     assert_eq!(rows, ["a    b  abcdef", "c       abcdef", "d       abcdef"]);
+}
+
+/// A link's target and inline HTML are written in the cell they are in.
+#[test]
+fn a_link_and_inline_html_in_a_cell_stay_in_the_table() {
+    let rows = "| docs | [guide](https://e.x/g) <kbd>k</kbd> |\n| home | <https://e.x> |\n";
+    let markdown = format!("| name | where |\n| - | - |\n{rows}\nafter\n");
+    let docs = "docs   guide (https://e.x/g) <kbd>k</kbd>";
+    let expected = ["name   where", docs, "home   https://e.x", "", "after"];
+    assert_eq!(text(&markdown, 80), expected);
+}
+
+/// Shrunk columns use all the room, none past its widest cell.
+#[test]
+fn shrunk_columns_fill_the_room_within_their_widest_cells() {
+    let cell = |words: usize| vec![vec![Span::from(vec!["word"; words].join(" "))]];
+    let (rows, natural) = ([vec![cell(7), cell(5), cell(9)]], [34, 24, 44]);
+    assert_eq!(super::fit(&rows, &natural, 17), None);
+    for room in 18..102 {
+        let widths = super::fit(&rows, &natural, room).unwrap_or_default();
+        assert_eq!(widths.iter().sum::<usize>(), room, "{widths:?}");
+        let mut bounded = widths.iter().zip(natural);
+        assert!(
+            bounded.all(|(width, wide)| (6..=wide).contains(width)),
+            "{widths:?}"
+        );
+    }
+}
+
+/// Shares are split by want even when a want times the spare room passes
+/// `usize`.
+#[test]
+fn shares_of_widths_whose_product_passes_usize_stay_proportional() {
+    let (wide, least) = (usize::MAX / 4, super::NARROWEST);
+    let even = super::fit(&[], &[wide, wide], wide).unwrap_or_default();
+    let half = least + (wide - 2 * least) / 2;
+    assert_eq!(even, [half + 1, half]);
+
+    let uneven = super::fit(&[], &[wide, wide / 2], wide).unwrap_or_default();
+    assert_eq!(uneven.iter().sum::<usize>(), wide, "{uneven:?}");
+    let shares: Vec<usize> = uneven.iter().map(|width| width - least).collect();
+    let (more, less) = (shares.first().copied(), shares.get(1).copied());
+    let twice = more.zip(less).map(|(more, less)| more.abs_diff(2 * less));
+    assert!(twice.is_some_and(|off| off <= 2 * least), "{uneven:?}");
 }
