@@ -83,12 +83,9 @@ where
             Ok(answer)
         })
         .await?;
-    let codec = connection
-        .codecs
-        .iter()
-        .find(|codec| Law::of(**codec).is_some());
-    let codec = *codec.ok_or_else(|| anyhow!("the answer agreed on no G.711 codec"))?;
-    let law = Law::of(codec).ok_or_else(|| anyhow!("not G.711"))?;
+    let mut agreed = connection.codecs.iter().copied();
+    let agreed = agreed.find_map(|codec| Some((codec, Law::of(codec)?)));
+    let (codec, law) = agreed.ok_or_else(|| anyhow!("the answer agreed on no G.711 codec"))?;
     println!("connected: {} {codec:?}", id.as_deref().unwrap_or("no id"));
 
     let mut microphone = Source::open(clip, 8_000, FRAME)?;
@@ -253,6 +250,10 @@ where
         }
         if over {
             break;
+        }
+        // The person speaks only once the attached session is ready: one that ended before is the call's failure.
+        if attach.is_none() && sideband.is_none() && next_frame.is_none() && !closing {
+            bail!("the attached session ended before it was ready");
         }
     }
     // The provider ended the call with its socket still attached: that session ends in order too.
