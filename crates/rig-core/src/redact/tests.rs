@@ -369,3 +369,49 @@ fn json_keeps_embedded_json_whole_around_a_cut_off_private_key_in_a_key() {
     let mut keyed = json!({"-----BEGIN PRIVATE KEY-----": "x"});
     assert!(!json(&mut keyed));
 }
+
+/// A key of JSON a string holds that is given twice reads as its last
+/// value only, so a secret under the first is redacted as text.
+#[test]
+fn json_redacts_a_secret_a_duplicate_key_of_embedded_json_shadows() {
+    let mut value = json!(r#"{"x":"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890","x":"plain"}"#);
+    assert!(json(&mut value));
+    let text = value.as_str().expect("still a string");
+    assert!(!text.contains("sk-proj-"), "{text}");
+}
+
+/// A redacted key of JSON a string holds takes a name no other key has, so
+/// a key already named as the redaction keeps its name and value, and no
+/// member is lost.
+#[test]
+fn json_keeps_every_member_when_a_redacted_key_collides() {
+    let cases = [
+        (
+            r#"{"-----BEGIN PRIVATE KEY-----":"x","[REDACTED]":"keep"}"#,
+            json!("keep"),
+            json!("x"),
+        ),
+        (
+            r#"{"[REDACTED]":1,"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890":2}"#,
+            json!(1),
+            json!(2),
+        ),
+    ];
+    for (raw, kept, other) in cases {
+        let mut value = json!(raw);
+        assert!(json(&mut value), "{raw}");
+        let text = value.as_str().expect("still a string");
+        assert!(!text.contains("BEGIN PRIVATE KEY"), "{text}");
+        assert!(!text.contains("sk-proj-"), "{text}");
+        let inner: Value = serde_json::from_str(text).expect("still JSON");
+        let fields = inner.as_object().expect("still an object");
+        assert_eq!(fields.len(), 2, "{text}");
+        assert_eq!(fields.get(REDACTED), Some(&kept), "{text}");
+        assert!(
+            fields
+                .iter()
+                .any(|(key, field)| key != REDACTED && *field == other),
+            "{text}"
+        );
+    }
+}
