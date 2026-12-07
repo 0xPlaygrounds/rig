@@ -1,10 +1,10 @@
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
-use super::{Backend, IMAGES, Program, Use, output_of, write_with};
+use super::{Backend, IMAGE_MIMES, Program, Use, output_of, write_with};
 use crate::process::Launcher;
 
-const MISSING: Program = ("rig-test-no-such-clipboard", &[]);
+const MISSING: Program = ("rig-test-no-such-clipboard", Vec::new());
 const LIMIT: Duration = Duration::from_secs(5);
 
 /// A clipboard program that is not installed is named, for a read and a
@@ -29,10 +29,10 @@ fn a_missing_clipboard_program_is_named() {
 
     #[cfg(unix)]
     {
-        let empty: Program = ("false", &[]);
+        let empty: Program = ("false", Vec::new());
         let read = output_of(&launcher, &[MISSING, empty], LIMIT);
         assert!(matches!(read, Ok(None)), "{read:?}");
-        let printing: Program = ("sh", &["-c", "printf copied"]);
+        let printing: Program = ("sh", vec!["-c", "printf copied"]);
         let read = output_of(&launcher, &[MISSING, printing], LIMIT);
         assert_eq!(read.ok().flatten().as_deref(), Some(&b"copied"[..]));
     }
@@ -43,7 +43,7 @@ fn a_missing_clipboard_program_is_named() {
 #[cfg(unix)]
 #[test]
 fn a_clipboard_read_gives_up_at_its_limit() {
-    let hanging: Program = ("sh", &["-c", "sleep 30"]);
+    let hanging: Program = ("sh", vec!["-c", "sleep 30"]);
     let started = Instant::now();
     let read = output_of(&Launcher::default(), &[hanging], Duration::from_millis(200));
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -71,10 +71,10 @@ fn a_wayland_text_read_asks_for_text() {
 #[test]
 fn a_clipboard_is_asked_for_png_then_jpeg_then_webp() {
     for backend in [Backend::Wayland, Backend::X11] {
-        let asked: Vec<&str> = IMAGES
+        let asked: Vec<&str> = IMAGE_MIMES
             .into_iter()
-            .filter_map(|image| {
-                let (_, args) = backend.command(Use::ReadImage(image));
+            .filter_map(|mime| {
+                let (_, args) = backend.command(Use::ReadImage(mime));
                 args.iter().copied().find(|arg| arg.starts_with("image/"))
             })
             .collect();

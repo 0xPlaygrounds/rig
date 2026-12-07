@@ -120,6 +120,21 @@ impl Overlay {
                 .map(|contents| contents.bytes.into()),
         }
     }
+
+    /// Keeps `bytes` as `to`, refused where `to` is a directory, another
+    /// kind of file or read-only.
+    fn write_arc(&self, to: &Path, bytes: impl Into<Arc<[u8]>>) -> io::Result<()> {
+        match self.stat(to)? {
+            Stat::Dir | Stat::Other => Err(not_a_file()),
+            Stat::File {
+                read_only: true, ..
+            } => Err(read_only()),
+            Stat::File { .. } | Stat::Missing => {
+                self.keep(to, Some(bytes.into()));
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Workspace for Overlay {
@@ -175,16 +190,7 @@ impl Workspace for Overlay {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        match self.stat(path)? {
-            Stat::Dir | Stat::Other => Err(not_a_file()),
-            Stat::File {
-                read_only: true, ..
-            } => Err(read_only()),
-            Stat::File { .. } | Stat::Missing => {
-                self.keep(path, Some(bytes.into()));
-                Ok(())
-            }
-        }
+        self.write_arc(path, bytes)
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -198,10 +204,14 @@ impl Workspace for Overlay {
         }
     }
 
+    /// Kept as a [`write`](Workspace::write) of `to`, refused as one, then a
+    /// removal of `from`; onto itself it changes nothing.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let bytes = self.bytes(from)?;
-        self.keep(to, Some(bytes));
-        self.keep(from, None);
+        if from != to {
+            self.write_arc(to, bytes)?;
+            self.keep(from, None);
+        }
         Ok(())
     }
 

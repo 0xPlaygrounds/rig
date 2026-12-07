@@ -116,9 +116,7 @@ use bevy_ecs::schedule::SingleThreadedExecutor;
 use bevy_time::TimePlugin;
 
 use agent::{Agent, Notice};
-use session_log::{
-    SaveConversations, SaveFrame, SavedOne, SessionLog, save_conversations, save_now,
-};
+use session_log::{SaveConversations, SaveFrame, SessionLog, save_now};
 use tasks::{PollTasks, Wake, finish, run_settle_frames};
 
 /// Runs `schedule`'s systems on the calling thread.
@@ -208,11 +206,10 @@ impl Plugin for AgentPlugin {
         }
         app.init_resource::<effects::Effects>()
             .init_resource::<SessionLog>()
-            .init_resource::<SavedOne>()
             .init_resource::<spawn::PendingIds>()
             .edit_schedule(SaveConversations, single_threaded)
             .edit_schedule(SaveFrame, single_threaded)
-            .add_systems(SaveConversations, save_conversations)
+            .add_systems(SaveConversations, save_now.map(drop))
             .add_systems(SaveFrame, save_now.map(drop))
             .init_resource::<Wake>()
             .init_resource::<model::Models>()

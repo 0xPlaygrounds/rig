@@ -2,7 +2,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use super::{
-    Ended, LEDGER_VARIABLE, Launcher, OutputLine, Spawn, forward, piece_end, record_groups,
+    Ended, LEDGER_VARIABLE, Launcher, OutputLine, Spawn, forward, ledger, piece_end, record_groups,
+    stop_groups,
 };
 
 /// What a process reads on stdin reaches it, and its stdout and stderr
@@ -469,11 +470,11 @@ fn exiting_ends_what_a_stopped_call_still_stops() {
     let leader = printed_pid(&process);
     let waiting = std::thread::spawn(move || process.run(None, |_| true));
     scope.stop();
-    let stopping = leader.is_some_and(|id| super::ledger().stopping.contains(&id));
+    let asked = leader.is_some_and(stopping);
     super::end_left();
     let dead = within(Duration::from_millis(200), || !leader.is_some_and(alive));
     assert!(waiting.join().is_ok());
-    assert!(stopping && dead, "{stopping} {dead}");
+    assert!(asked && dead, "{asked} {dead}");
 }
 
 /// A process handed over is off the ledger, and what it left running
@@ -566,4 +567,19 @@ fn a_failed_read_is_told_not_taken_for_the_end() {
             "par\nrig: the rest of this output could not be read: the pipe broke\n"
         ]
     );
+}
+
+/// Asking a group the ledger does not list to stop, such as one reaped
+/// meanwhile, marks nothing to end later.
+#[test]
+fn stopping_an_unlisted_group_leaves_the_ledger_as_it_was() {
+    // No process group of a test has this id.
+    let unlisted = u32::MAX - 7;
+    stop_groups(vec![unlisted]);
+    assert!(!stopping(unlisted));
+}
+
+/// Whether the ledger holds `id` as asked to stop.
+fn stopping(id: u32) -> bool {
+    ledger().groups.get(&id).is_some_and(|group| group.stopping)
 }

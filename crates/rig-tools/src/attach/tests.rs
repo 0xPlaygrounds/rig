@@ -109,6 +109,12 @@ fn a_formatted_path_reads_back_whole() {
     assert_eq!(typing("see @src/li").as_deref(), Some("src/li"));
     assert_eq!(typing("see @\"my file.txt\""), None);
     assert_eq!(typing("see @src/lib.rs "), None);
+    // A span ends where its path does, its punctuation left in the text.
+    let text = "see @notes.md, then @\"my notes.md\".";
+    let spans: Vec<_> = Reference::parse(text)
+        .filter_map(|found| text.get(found.span))
+        .collect();
+    assert_eq!(spans, ["@notes.md", "@\"my notes.md\""]);
 }
 
 /// A temporary directory of its own for `name`, empty.

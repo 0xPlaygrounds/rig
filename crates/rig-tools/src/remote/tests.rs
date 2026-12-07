@@ -163,6 +163,35 @@ fn a_failed_transport_fails_the_call() {
     assert!(ran.ends_with("[exit code 255]"), "{ran}");
 }
 
+/// A batch read whose transport ends with another status, such as 2, fails
+/// each file with that status and what it said, not as missing.
+#[test]
+fn batch_transport_failure_keeps_its_diagnostic() {
+    let broken = Remote::new(
+        "broken",
+        ["sh", "-c", "echo 'batch failed' >&2; exit 2"],
+        Launcher::default,
+    );
+    assert!(broken.is_ok());
+    let Ok(broken) = broken else {
+        return;
+    };
+    let read = broken.read_files(&[PathBuf::from("/etc/hostname")], 1024);
+    assert_eq!(read.len(), 1);
+    for file in read {
+        let error = match file {
+            crate::workspace::Observation::Failed(error) => Some(error),
+            _ => None,
+        };
+        assert!(error.is_some());
+        let Some(error) = error else {
+            return;
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(error.to_string().contains("batch failed"), "{error}");
+    }
+}
+
 /// Paths fold without asking the host, a relative one under its home; a
 /// `HOST:` path is kept whole when joined onto a base, and an unknown
 /// host's is this machine's. A path starting with `~` is in the home of the

@@ -255,10 +255,9 @@ pub struct Effect {
     pub parent: Option<EffectId>,
     /// What it is for, such as `"summary"`, in the record.
     pub purpose: Option<Cow<'static, str>>,
-    /// How its first answer came.
-    answered: Option<Disposition>,
-    /// The first answer, which a reviewer may edit.
-    raw: Option<Result<effect::Answered, ErrorReport>>,
+    /// How its first answer came, and that answer, which a reviewer may
+    /// edit.
+    first_answer: Option<(Disposition, Result<effect::Answered, ErrorReport>)>,
     /// Who decided the answer, when the kernel applied a decision.
     decided_by: Option<Decider>,
 }
@@ -277,8 +276,7 @@ impl Effect {
             id: EffectId::from_raw(0),
             parent,
             purpose: None,
-            answered: None,
-            raw: None,
+            first_answer: None,
             decided_by: None,
         }
     }
@@ -297,7 +295,7 @@ impl Effect {
 
     /// Whether its first answer came from its handler, which ran.
     pub(crate) fn ran(&self) -> bool {
-        self.answered == Some(Disposition::Ran)
+        matches!(self.first_answer, Some((Disposition::Ran, _)))
     }
 }
 
@@ -1100,16 +1098,16 @@ fn answered(mut world: DeferredWorld, context: HookContext) {
     let running = world.get::<Running>(entity).is_some();
     let first = world
         .get::<Effect>(entity)
-        .filter(|effect| effect.answered.is_none())
+        .filter(|effect| effect.first_answer.is_none())
         .and_then(|_| world.get::<Outcome>(entity))
         .map(|outcome| outcome.0.clone());
     if let (Some(first), Some(mut effect)) = (first, world.get_mut::<Effect>(entity)) {
-        effect.answered = Some(match (started, running) {
+        let how = match (started, running) {
             (false, _) => Disposition::AnsweredBeforeStart,
             (true, true) => Disposition::AnsweredWhileRunning,
             (true, false) => Disposition::Ran,
-        });
-        effect.raw = Some(first);
+        };
+        effect.first_answer = Some((how, first));
     }
     moved::<Outcome>(world, context);
 }
@@ -1252,27 +1250,17 @@ fn start(
     // effect starts: a restart could not tell that it may have run. An
     // effect of no reply has no place to mark, but it too waits for that
     // write.
-    let mut changing = false;
-    let mut marks = Vec::new();
-    for item in ready
-        .iter()
+    let changing: Vec<_> = (ready.iter())
         .filter(|item| changes(item.tool.is_some(), item.footprint))
-    {
-        changing = true;
-        if let (Some(agent), Some(tool)) = (item.agent, item.tool) {
-            marks.push((
-                agent.0,
-                tool.call.id.clone(),
-                item.in_reply.map(InReply::at),
-            ));
-        }
-    }
+        .collect();
     let mut unsaved = None;
-    if changing {
+    if !changing.is_empty() {
         let mut conversations = saving.p1();
-        for (agent, call, at) in &marks {
-            if let (Ok(mut conversation), Some(at)) = (conversations.get_mut(*agent), at) {
-                mark_started(&mut conversation, (call, *at));
+        for item in changing {
+            if let (Some(agent), Some(tool), Some(at)) = (item.agent, item.tool, item.in_reply)
+                && let Ok(mut conversation) = conversations.get_mut(agent.0)
+            {
+                mark_started(&mut conversation, (&tool.call.id, at.at()));
             }
         }
         if let Some(agent) = saving.p0().save() {
@@ -1540,12 +1528,13 @@ fn assemble(
         .ok()
         .and_then(|entity| entity.get_change_ticks::<Outcome>())
         .is_some_and(|ticks| ticks.changed != ticks.added);
-    let (outcome, reviewed) = match (reviewed, &effect.raw, current) {
-        (true, Some(raw), current) => (Some(raw.clone()), current),
+    let (outcome, reviewed) = match (reviewed, &effect.first_answer, current) {
+        (true, Some((_, raw)), current) => (Some(raw.clone()), current),
         (_, _, current) => (current, None),
     };
+    let answered = effect.first_answer.as_ref().map(|(how, _)| *how);
     let disposition = disposition
-        .or(effect.answered.filter(|_| outcome.is_some()))
+        .or(answered.filter(|_| outcome.is_some()))
         .unwrap_or(Disposition::Cancelled);
     let outcome = outcome.unwrap_or_else(|| match disposition {
         Disposition::Superseded => Err(ErrorReport::new(

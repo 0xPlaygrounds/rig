@@ -55,8 +55,8 @@ use web_time::Instant;
 
 use super::agent::{
     ActiveTurn, Agent, AgentId, CacheKey, CallOf, Calls, ContextStale, Conversation, EffectParent,
-    LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess,
-    Turn, TurnOf, TurnOutcome,
+    LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopScope, StopTurn, SystemPrompt,
+    ToolAccess, Turn, TurnOf, TurnOutcome,
 };
 use super::inbox::{
     DeliveryMode, Inboxes, Incoming, Unanswered, carry_on, deliver, keep_on_the_way,
@@ -562,48 +562,45 @@ pub(crate) fn on_stop_turn(
     ending: Query<&TurnOutcome>,
     mut stopper: Stopper,
 ) {
-    let root = interrupt.event_target();
-    // A plugin's own turn that is done goes on with what was sent meanwhile,
-    // unless it is failed or stopped already.
-    if interrupt.carries
-        && let Ok((_, mut conversation, active)) = stopper.agents.get_mut(root)
-        && !ending
-            .get(active.turn())
-            .is_ok_and(TurnOutcome::is_stopping)
-        && let Some(next) = carry_on(inboxes.of(root))
-    {
-        let (turn, connection) = (active.turn(), connections.get(root).ok());
-        let into = (Some(turn), &mut stopper.commands);
-        let notices = &mut stopper.notices;
-        deliver(root, connection, next, &mut conversation, notices, into);
-        spawn_turn_call(&mut stopper.commands, turn, root);
+    let (root, cause) = (interrupt.event_target(), &interrupt.cause);
+    if let StopScope::Alone { carry_on: carries } = interrupt.scope {
+        // A plugin's own turn that is done goes on with what was sent
+        // meanwhile, unless it is failed or stopped already.
+        if carries
+            && let Ok((_, mut conversation, active)) = stopper.agents.get_mut(root)
+            && !ending
+                .get(active.turn())
+                .is_ok_and(TurnOutcome::is_stopping)
+            && let Some(next) = carry_on(inboxes.of(root))
+        {
+            let (turn, connection) = (active.turn(), connections.get(root).ok());
+            let into = (Some(turn), &mut stopper.commands);
+            let notices = &mut stopper.notices;
+            deliver(root, connection, next, &mut conversation, notices, into);
+            spawn_turn_call(&mut stopper.commands, turn, root);
+        } else if stopper.stop(root, cause.clone(), true) {
+            // A plugin ending one turn alone stops no agent: nothing to tell.
+            let _ = stopper.log.flush();
+        }
         return;
     }
-    let below = interrupt
-        .below
-        .then(|| spawned.iter_descendants::<Spawned>(root))
-        .into_iter()
-        .flatten();
+    let below = spawned.iter_descendants::<Spawned>(root);
     let reached: Vec<(Entity, bool)> = std::iter::once(root)
         .chain(below)
         .map(|agent| (agent, stopper.agents.contains(agent)))
         .collect();
-    let cause = &interrupt.cause;
-    // A plugin ending one turn alone stops no agent: nothing to tell. Each
-    // running agent's cause is queued before anything a `StopReached`
+    // Each running agent's cause is queued before anything a `StopReached`
     // observer stops can queue its own; a turn another stop is still
     // settling keeps that stop's cause if it reached below.
-    let running = reached.iter().filter(|&&(_, running)| running);
-    for &(agent, _) in running.filter(|_| interrupt.below) {
+    for &(agent, _) in reached.iter().filter(|&&(_, running)| running) {
         let reaching = Reaching(cause.clone());
         stopper.commands.entity(agent).try_insert_if_new(reaching);
     }
     let mut stopped = false;
     for &(agent, _) in &reached {
-        stopped |= stopper.stop(agent, cause.clone(), !interrupt.below);
+        stopped |= stopper.stop(agent, cause.clone(), false);
     }
-    let idle = reached.iter().filter(|&&(_, running)| !running);
-    for &(agent, _) in idle.filter(|_| interrupt.below) {
+    for &(agent, _) in reached.iter().filter(|&&(_, running)| !running) {
         stopper.commands.trigger(StopReached {
             entity: agent,
             cause: cause.clone(),
@@ -611,10 +608,7 @@ pub(crate) fn on_stop_turn(
         });
     }
     let agents = reached.iter().map(|&(agent, _)| agent);
-    for requests in requests
-        .iter_many(agents.filter(|_| interrupt.below))
-        .flatten()
-    {
+    for requests in requests.iter_many(agents).flatten() {
         requests.end(&mut stopper.commands);
     }
     // A failed write stops the logging, which the frame's log write shows;
@@ -759,29 +753,6 @@ impl Stopper<'_, '_> {
             .filter(|call| !matches!(call.interrupted, Some(Interrupted::Settled(_))))
             .filter_map(|call| call.in_reply.map(InReply::at))
             .collect();
-        // A decided call is answered with its decision, as Start would, a
-        // running one with what it says if stopped, and a restored one that
-        // settled with its result, so what observes it settle reads what
-        // the conversation keeps; any other is cancelled with the same text.
-        let answers: Vec<(Entity, Option<Outcome>)> = reply
-            .iter()
-            .filter(|call| call.outcome.is_none())
-            .filter_map(|call| {
-                let answer = match (
-                    call.if_stopped,
-                    call.decision.is_decided(),
-                    call.interrupted,
-                ) {
-                    (Some(IfStopped(outcome)), ..) => Some(outcome.clone()),
-                    (None, true, _) => None,
-                    (None, false, Some(Interrupted::Settled(result))) => {
-                        Some(result.clone().into())
-                    }
-                    (None, false, _) => return None,
-                };
-                Some((call.entity, answer))
-            })
-            .collect();
         let stopped = |call: &ReplyCallItem| Some(stopped_answer(&why, call));
         if let Some(results) = reply_results(reply, stopped, self.filter.as_deref()) {
             commit_results(&mut conversation, results);
@@ -835,21 +806,17 @@ impl Stopper<'_, '_> {
             if let Ok(mut turn) = world.get_entity_mut(turn) {
                 turn.insert(TurnOutcome::Stopped(Stop { cause, alone }));
             }
-            for (call, answer) in answers {
-                match answer {
-                    Some(answer) => {
-                        if let Ok(mut call) = world.get_entity_mut(call) {
-                            call.insert_if_new(answer);
-                        }
-                    }
-                    None => apply_decision(world, call),
-                }
+            // Each call settles answered as the conversation has it
+            // ([`answer_stopped`]), and a tool call through the filter, as
+            // does an answer that came this pass or one a reviewer changed
+            // in place.
+            for &call in &calls {
+                answer_stopped(world, call, &why);
             }
-            // An answer that came this pass, or one a reviewer changed in
-            // place, settles through the filter, as the conversation has it.
             if let Some(filter) = world.get_resource::<ResultFilter>().cloned() {
                 for &call in &calls {
-                    let unsettled = world.get::<Settled>(call).is_none();
+                    let unsettled = world.get::<Settled>(call).is_none()
+                        && world.get::<ToolRequest>(call).is_some();
                     let outcome = world.get_mut::<Outcome>(call).filter(|_| unsettled);
                     if let Some(mut outcome) = outcome
                         && let Some(filtered) = (filter.0)(&outcome)
@@ -859,18 +826,7 @@ impl Stopper<'_, '_> {
                 }
             }
             for call in calls {
-                let said = world.get_entity(call).ok().and_then(|call| {
-                    let footprint = call.get::<Footprint>();
-                    let ran = may_have_run(
-                        call.contains::<Started>(),
-                        call.contains::<Interrupted>(),
-                        call.contains::<Restored>(),
-                        footprint,
-                    );
-                    call.contains::<ToolRequest>()
-                        .then(|| not_finished_text(&why, ran, footprint))
-                });
-                cancel(world, call, said.as_deref().unwrap_or(&why));
+                cancel(world, call, &why);
             }
             if let Ok(mut turn) = world.get_entity_mut(turn) {
                 turn.despawn_related::<Holds>();
@@ -884,26 +840,84 @@ impl Stopper<'_, '_> {
 }
 
 /// What a stop for `why` answers a call of the reply with that has no
-/// answer and no [`IfStopped`]: what a gate decided, else, for a call a
-/// restore carried over ([`Interrupted`]), the result it settled with
-/// before the session stopped, else what
-/// [`not_finished`](feedback::not_finished) says.
-fn stopped_answer(why: &str, call: &ReplyCallItem) -> ToolResult {
-    if let Some(decided) = call.decision.get() {
-        return decided.tool_result();
+/// answer ([`stop_fallback`]).
+fn stopped_answer(why: &str, call: &ReplyCallItem) -> Outcome {
+    let ran = (true, call.started, call.restored, call.footprint);
+    match stop_fallback(
+        why,
+        call.if_stopped,
+        call.decision.get(),
+        call.interrupted,
+        ran,
+    ) {
+        Fallback::Decided(decided) => decided.clone(),
+        Fallback::Answer(answer) => answer,
     }
-    match call.interrupted {
-        Some(Interrupted::Settled(result)) => result.clone(),
-        interrupted => {
-            let ran = may_have_run(
-                call.started,
-                interrupted.is_some(),
-                call.restored,
-                call.footprint,
-            );
-            not_finished(why, ran, call.footprint)
+}
+
+/// Answers `call`, an unsettled effect without an answer, as a stop or a
+/// failure for `why` does ([`stop_fallback`]): a decision as Start would.
+fn answer_stopped(world: &mut World, call: Entity, why: &str) {
+    let Ok(entity) = world.get_entity(call) else {
+        return;
+    };
+    if !entity.contains::<Effect>() || entity.contains::<Settled>() || entity.contains::<Outcome>()
+    {
+        return;
+    }
+    let decided = entity.get::<Decision>().and_then(Decision::get);
+    let ran = (
+        entity.contains::<ToolRequest>(),
+        entity.contains::<Started>(),
+        entity.contains::<Restored>(),
+        entity.get::<Footprint>(),
+    );
+    match stop_fallback(why, entity.get(), decided, entity.get(), ran) {
+        Fallback::Decided(_) => apply_decision(world, call),
+        Fallback::Answer(answer) => {
+            if let Ok(mut call) = world.get_entity_mut(call) {
+                call.insert(answer);
+            }
         }
     }
+}
+
+/// How a call a stop or a failure cuts short is answered.
+enum Fallback<'a> {
+    /// With the decision a gate made.
+    Decided(&'a Outcome),
+    /// With this.
+    Answer(Outcome),
+}
+
+/// How a stop or a failure for `why` answers a call that has no answer:
+/// with what it says if stopped ([`IfStopped`]), else what a gate
+/// `decided`, else, for a call a restore carried over settled
+/// ([`Interrupted`]), the result it settled with before the session
+/// stopped, else as cancelled, a tool call as
+/// [`not_finished`](feedback::not_finished) says.
+fn stop_fallback<'a>(
+    why: &str,
+    if_stopped: Option<&IfStopped>,
+    decided: Option<&'a Outcome>,
+    interrupted: Option<&Interrupted>,
+    (tool, started, restored, footprint): (bool, bool, bool, Option<&Footprint>),
+) -> Fallback<'a> {
+    if let Some(IfStopped(outcome)) = if_stopped {
+        return Fallback::Answer(outcome.clone());
+    }
+    if let Some(decided) = decided {
+        return Fallback::Decided(decided);
+    }
+    if let Some(Interrupted::Settled(result)) = interrupted {
+        return Fallback::Answer(result.clone().into());
+    }
+    let ran = may_have_run(started, interrupted.is_some(), restored, footprint);
+    let said = match tool {
+        true => not_finished_text(why, ran, footprint),
+        false => why.to_owned(),
+    };
+    Fallback::Answer(Outcome(Err(ErrorReport::new(ErrorKind::Cancelled, said))))
 }
 
 /// Whether a call a stop cuts short may have run: it started, a restore
@@ -942,7 +956,7 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
 /// `None` when that leaves no result.
 fn reply_results(
     calls: Vec<ReplyCallItem>,
-    missing: impl Fn(&ReplyCallItem) -> Option<ToolResult>,
+    missing: impl Fn(&ReplyCallItem) -> Option<Outcome>,
     filter: Option<&ResultFilter>,
 ) -> Option<Entry> {
     let facts: ResultFacts = calls
@@ -959,17 +973,17 @@ fn reply_results(
     let results: Vec<_> = calls
         .into_iter()
         .filter_map(|call| {
-            let result = match call.outcome {
-                Some(outcome) => outcome.tool_result(),
+            let outcome = match call.outcome {
+                Some(outcome) => outcome.clone(),
                 None => {
-                    let stopped = call.if_stopped.map(|stopped| stopped.0.tool_result());
+                    let stopped = call.if_stopped.map(|stopped| stopped.0.clone());
                     stopped.or_else(|| missing(&call))?
                 }
             };
             let filtered = filter
                 .filter(|_| !call.settled)
-                .and_then(|filter| (filter.0)(&Outcome::from(result.clone())));
-            let result = filtered.map_or(result, |outcome| outcome.tool_result());
+                .and_then(|filter| (filter.0)(&outcome));
+            let result = filtered.unwrap_or(outcome).tool_result();
             Some(call.request.call.answer(&result))
         })
         .collect();
@@ -1457,16 +1471,8 @@ pub(crate) fn stream_partials(
             if let Some(&CallOf(turn)) = of.filter(|_| turn_call) {
                 commands.entity(turn).try_insert_if_new(FirstStreamed(at));
             }
-            written.note(&event);
-            if let Some(partial) = partial.as_mut() {
-                partial.follow(&event);
-            }
-            let agent = agent.map(|agent| agent.0);
-            deltas.write(StreamDelta {
-                effect,
-                agent,
-                event,
-            });
+            let into = (&mut written, partial.as_deref_mut(), &mut deltas);
+            emit_delta((effect, agent), event, into);
         }
         if let Some(first) = first {
             commands.entity(effect).try_insert(first);
@@ -1483,8 +1489,9 @@ pub(crate) fn stream_partials(
 /// left it, so
 /// an answer a plugin gave in place, one a reviewer edited, and a failure
 /// a reviewer took over all count. When nothing streamed, the whole reply
-/// comes as a stream would have written it ([`reply_events`]); else only
-/// its text, in parts after the streamed ones ([`text_events`]). Text that
+/// comes as a stream would have written it, each part of its `choice`
+/// whole at its own position; else only its text parts that are not
+/// empty, at the positions after the streamed ones. Text that
 /// streamed, even part of it, is never written again, and a superseded
 /// call gets nothing. Not when a Review system failed, as nothing settles
 /// then. The call's feed goes, so a cancelled handler's late
@@ -1513,21 +1520,14 @@ pub(crate) fn write_unstreamed(
         let Some(reply) = outcome.completion().filter(|_| !written.text) else {
             continue;
         };
-        let missing = match written.parts {
-            0 => reply_events(reply),
-            after => text_events(reply, after),
-        };
-        for event in missing {
-            written.note(&event);
-            if let Some(partial) = partial.as_mut() {
-                partial.follow(&event);
-            }
-            let agent = agent.map(|agent| agent.0);
-            deltas.write(StreamDelta {
-                effect,
-                agent,
-                event,
-            });
+        let after = written.parts;
+        let parts = reply.choice.iter().filter(|content| {
+            after == 0 || matches!(content, AssistantContent::Text(text) if !text.text.is_empty())
+        });
+        let parts = (after..).zip(parts);
+        for event in parts.flat_map(|(at, content)| StreamEvent::whole(Part::new(at), content)) {
+            let into = (&mut written, partial.as_deref_mut(), &mut deltas);
+            emit_delta((effect, agent), event, into);
         }
         written.text = true;
         commands
@@ -1537,26 +1537,27 @@ pub(crate) fn write_unstreamed(
     }
 }
 
-/// The events a stream of `reply` would have written: each part of its
-/// `choice`, whole, at its own position.
-fn reply_events(reply: &CompletionResponse) -> Vec<StreamEvent> {
-    let parts = (0..).zip(&reply.choice);
-    parts
-        .flat_map(|(at, content)| StreamEvent::whole(Part::new(at), content))
-        .collect()
-}
-
-/// The text parts of `reply` that are not empty, whole, at the positions
-/// from `after` on, past the parts that streamed.
-fn text_events(reply: &CompletionResponse, after: u32) -> Vec<StreamEvent> {
-    let texts = reply
-        .choice
-        .iter()
-        .filter(|content| matches!(content, AssistantContent::Text(text) if !text.text.is_empty()));
-    (after..)
-        .zip(texts)
-        .flat_map(|(at, content)| StreamEvent::whole(Part::new(at), content))
-        .collect()
+/// Writes `event`, of the model call `effect` for `agent`, as a
+/// [`StreamDelta`], counted as `written` and followed by its `partial`.
+fn emit_delta(
+    (effect, agent): (Entity, Option<&ForAgent>),
+    event: StreamEvent,
+    (written, partial, deltas): (
+        &mut Written,
+        Option<&mut Partial>,
+        &mut MessageWriter<StreamDelta>,
+    ),
+) {
+    written.note(&event);
+    if let Some(partial) = partial {
+        partial.follow(&event);
+    }
+    let agent = agent.map(|agent| agent.0);
+    deltas.write(StreamDelta {
+        effect,
+        agent,
+        event,
+    });
 }
 
 /// Puts the [`RetryPolicy`]'s [`RetryVerdict`] on each model call whose
@@ -1695,59 +1696,28 @@ pub(crate) fn back_off(
 }
 
 /// Answers every admitted call of a failed or stopped turn that has not
-/// settled, in [`Stage::Commit`] before the kernel settles: one not answered
-/// yet with its [`IfStopped`], else, if a restore carried it over settled
-/// ([`Interrupted`]), with that result, else as stopped, which cancels it if
-/// it runs. A stopped call that started, or that a restore carried over
-/// running, is said to have possibly run ([`may_have_run`]). Whatever holds
-/// them is despawned, so they settle in this pass and the turn can end. A
-/// call spawned since the last pass is left for Admit, where a new
-/// [`TurnCall`] carries the turn on.
+/// settled, in [`Stage::Commit`] before the kernel settles, with its
+/// [`stop_fallback`] ([`answer_stopped`]): its pending decision, what it
+/// says if stopped, the result a restore carried over, or as cancelled,
+/// which cancels it if it runs. It applies no [`ResultFilter`], and a
+/// failed turn's conversation keeps these answers unfiltered too
+/// ([`commit_replies`]). Whatever holds them is despawned, so they settle
+/// in this pass and the turn can end. A call spawned since the last pass
+/// is left for Admit, where a new [`TurnCall`] carries the turn on.
 pub(crate) fn stop_calls(
     turns: Query<(&TurnOutcome, &Calls), With<TurnOf>>,
-    calls: Query<
-        (
-            Has<Outcome>,
-            Option<&Holds>,
-            Option<&IfStopped>,
-            Option<&Interrupted>,
-            (
-                Has<ToolRequest>,
-                Has<Started>,
-                Has<Restored>,
-                Option<&Footprint>,
-            ),
-        ),
-        (With<Admitted>, Without<Settled>),
-    >,
+    calls: Query<Option<&Holds>, (With<Admitted>, Without<Settled>)>,
     mut commands: Commands,
 ) {
     for (ending, of) in &turns {
         let Some(why) = ending.stops() else {
             continue;
         };
-        for (
-            call,
-            (answered, holds, if_stopped, interrupted, (tool, started, restored, footprint)),
-        ) in of
-            .iter()
-            .filter_map(|call| Some((call, calls.get(call).ok()?)))
-        {
-            release(&mut commands, holds);
-            if !answered {
-                let stopped = match (if_stopped, interrupted) {
-                    (Some(IfStopped(outcome)), _) => outcome.clone(),
-                    (None, Some(Interrupted::Settled(result))) => result.clone().into(),
-                    (None, interrupted) => {
-                        let ran = may_have_run(started, interrupted.is_some(), restored, footprint);
-                        let said = match tool {
-                            true => not_finished_text(&why, ran, footprint),
-                            false => why.clone(),
-                        };
-                        Outcome(Err(ErrorReport::new(ErrorKind::Cancelled, said)))
-                    }
-                };
-                commands.entity(call).try_insert_if_new(stopped);
+        for call in of.iter() {
+            if let Ok(holds) = calls.get(call) {
+                release(&mut commands, holds);
+                let why = why.clone();
+                commands.queue(move |world: &mut World| answer_stopped(world, call, &why));
             }
         }
     }
@@ -2161,7 +2131,9 @@ pub(crate) fn commit_replies(
             continue;
         }
         state.reply = None;
-        let unanswered = ToolResult::failed(ToolExecutionError::other("the call had no result"));
+        let unanswered = Outcome::from(ToolResult::failed(ToolExecutionError::other(
+            "the call had no result",
+        )));
         if let Some(results) = reply_results(calls, |_| Some(unanswered.clone()), None) {
             commit_results(&mut conversation, results);
         }

@@ -189,14 +189,13 @@ fn edit(
 /// noting the text it left as seen.
 fn reply(seen: &Seen, resolved: &Path, args: &EditArgs, applied: Applied) -> (String, FileChange) {
     seen.saw_whole(resolved, &applied.text);
-    let places = places(&applied.change);
+    let (places, changed) = summarize(&applied.change);
     let at = changed_at(&places, &applied.change, applied.replaced, args.edits.len());
     let mut out = format!("Edited {}: {at}.", args.path);
     for note in applied.notes {
         let _ = write!(out, "\nNote: {note}");
     }
     let path = shell_path(&resolved.to_string_lossy());
-    let changed = changed_spans(&applied.change);
     out.push_str(&around(&applied.text, &places, &changed, path.as_deref()));
     (out, applied.change)
 }
@@ -322,39 +321,6 @@ enum Place {
     Removed(usize),
 }
 
-/// The changed bytes of each line `change` added, by its number in the
-/// file after it: what differs from the removed line it is paired with in
-/// order, or all of it when it is paired with none.
-fn changed_spans(change: &FileChange) -> BTreeMap<usize, Range<usize>> {
-    let mut spans = BTreeMap::new();
-    for hunk in &change.hunks {
-        let kept = |line: &HunkLine| matches!(line, HunkLine::Same(_));
-        let mut at = hunk.new.start;
-        for run in hunk.lines.chunk_by(|a, b| kept(a) == kept(b)) {
-            let removed: Vec<&str> = run
-                .iter()
-                .filter(|line| matches!(line, HunkLine::Removed(_)))
-                .map(text)
-                .collect();
-            let added = run
-                .iter()
-                .filter(|line| !matches!(line, HunkLine::Removed(_)));
-            for (index, line) in added.enumerate() {
-                if !kept(line) {
-                    let new = text(line);
-                    let span = match removed.get(index) {
-                        Some(old) => differs(old, new),
-                        None => 0..new.len(),
-                    };
-                    spans.insert(at, span);
-                }
-                at += 1;
-            }
-        }
-    }
-    spans
-}
-
 /// `line`'s text without its line end.
 fn text(line: &HunkLine) -> &str {
     line.text().trim_end_matches(['\n', '\r'])
@@ -381,9 +347,12 @@ fn differs(old: &str, new: &str) -> Range<usize> {
     start..new.len() - end
 }
 
-/// Each run of changed lines in `change`'s hunks, in order.
-fn places(change: &FileChange) -> Vec<Place> {
-    let mut places = Vec::new();
+/// Each run of changed lines in `change`'s hunks, in order, and the
+/// changed bytes of each line it added, by its number in the file after
+/// it: what differs from the removed line it is paired with in order, or
+/// all of it when it is paired with none.
+fn summarize(change: &FileChange) -> (Vec<Place>, BTreeMap<usize, Range<usize>>) {
+    let (mut places, mut spans) = (Vec::new(), BTreeMap::new());
     for hunk in &change.hunks {
         let kept = |line: &HunkLine| matches!(line, HunkLine::Same(_));
         let mut runs = hunk.lines.chunk_by(|a, b| kept(a) == kept(b)).peekable();
@@ -394,18 +363,25 @@ fn places(change: &FileChange) -> Vec<Place> {
                 at += run.len();
                 continue;
             }
-            let added = run.iter().filter(|line| line.sign() == '+').count();
-            places.push(match added {
+            let (removed, added): (Vec<&HunkLine>, Vec<&HunkLine>) =
+                (run.iter()).partition(|line| matches!(line, HunkLine::Removed(_)));
+            for (index, line) in added.iter().enumerate() {
+                let new = text(line);
+                let old = removed.get(index);
+                let span = old.map_or(0..new.len(), |old| differs(text(old), new));
+                spans.insert(at + index, span);
+            }
+            places.push(match added.len() {
                 // Hunks keep the lines after a change, so a run that ends
                 // its hunk ends the file: lines removed there are at its last.
                 0 if runs.peek().is_none() => Place::Removed(at.saturating_sub(1).max(1)),
                 0 => Place::Removed(at),
                 added => Place::Lines(at, at + added - 1),
             });
-            at += added;
+            at += added.len();
         }
     }
-    places
+    (places, spans)
 }
 
 /// What [`apply`] makes of a file's text.
@@ -816,17 +792,18 @@ fn nearest(text: &str, old: &str) -> Option<Near> {
 /// How alike two lines are, from 0 to 1: the characters their starts and
 /// ends share, over the longer one's.
 fn alike(one: &str, other: &str) -> f64 {
-    let (one, other): (Vec<char>, Vec<char>) = (one.chars().collect(), other.chars().collect());
-    let longest = one.len().max(other.len());
+    let (ones, others) = (one.chars().count(), other.chars().count());
+    let longest = ones.max(others);
     if longest == 0 {
         return 1.0;
     }
-    let start = one.iter().zip(&other).take_while(|(a, b)| a == b).count();
+    let pairs = one.chars().zip(other.chars());
+    let start = pairs.take_while(|(a, b)| a == b).count();
     let end = one
-        .iter()
+        .chars()
         .rev()
-        .zip(other.iter().rev())
-        .take(one.len().min(other.len()) - start)
+        .zip(other.chars().rev())
+        .take(ones.min(others) - start)
         .take_while(|(a, b)| a == b)
         .count();
     (start + end) as f64 / longest as f64

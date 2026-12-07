@@ -314,9 +314,9 @@ impl Drain<'_, '_> {
     }
 }
 
-/// The schedule that saves the agent conversations changed since it last
-/// ran ([`save_now`]): right before `Update`, between the stages of each
-/// agent pass and in [`SaveFrame`].
+/// The schedule right before `Update` that saves the agent conversations
+/// changed since they were last saved ([`save_now`]), as each agent pass
+/// does between its stages and [`SaveFrame`] does.
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SaveConversations;
 
@@ -326,25 +326,17 @@ pub(crate) struct SaveConversations;
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SaveFrame;
 
-/// An agent whose conversation [`save_conversations`] saved changes of,
-/// since [`save_now`] last took it.
-#[derive(Resource, Default)]
-pub(crate) struct SavedOne(Option<Entity>);
-
-/// Saves the conversations changed since it last ran, in
-/// [`SaveConversations`].
-pub(crate) fn save_conversations(mut drain: Drain, mut saved: ResMut<SavedOne>) {
-    if let Some(agent) = drain.save() {
-        saved.0 = Some(agent);
-    }
+/// Saves the conversations changed since it last ran: an agent whose
+/// conversation had changes, if any did.
+fn save_conversations(mut drain: Drain) -> Option<Entity> {
+    drain.save()
 }
 
-/// Runs [`SaveConversations`]: an agent whose conversation had changes,
-/// if any did; one the run before `Update` saved is not counted.
+/// Runs [`save_conversations`], as one system wherever it runs, so it
+/// saves each change once: an agent whose conversation had changes, if any
+/// did.
 pub(crate) fn save_now(world: &mut World) -> Option<Entity> {
-    world.get_resource_mut::<SavedOne>()?.0 = None;
-    world.try_run_schedule(SaveConversations).ok()?;
-    world.get_resource_mut::<SavedOne>()?.0.take()
+    world.run_system_cached(save_conversations).ok().flatten()
 }
 
 /// Saves what a conversation about to be replaced or removed did not save

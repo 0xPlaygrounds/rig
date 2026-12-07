@@ -79,25 +79,14 @@ impl<'a> Reference<'a> {
         let mut from = 0;
         std::iter::from_fn(move || {
             loop {
-                let at = next_start(text, from)?;
-                let after = text.get(at + 1..)?;
-                if let Some(rest) = after.strip_prefix('"') {
-                    let (path, len) = quoted(rest).unwrap_or_else(|| unclosed(rest));
-                    from = at + 2 + len;
-                    if !path.is_empty() {
-                        return Some(Self::quoted(at..from, path));
-                    }
-                    continue;
+                let (mut found, _) = next_token(text, from)?;
+                from = found.span.end;
+                if let (false, &Cow::Borrowed(word)) = (found.quoted, &found.path) {
+                    found.path = Cow::Borrowed(word.trim_end_matches(TRAILING));
+                    found.span.end = found.span.start + 1 + found.path.len();
                 }
-                let token = after.split(char::is_whitespace).next().unwrap_or_default();
-                from = at + 1 + token.len();
-                let path = token.trim_end_matches(TRAILING);
-                if !path.is_empty() {
-                    return Some(Self {
-                        span: at..from,
-                        path: Cow::Borrowed(path),
-                        quoted: false,
-                    });
+                if !found.path.is_empty() {
+                    return Some(found);
                 }
             }
         })
@@ -108,23 +97,10 @@ impl<'a> Reference<'a> {
     pub fn typing(text: &'a str) -> Option<Reference<'a>> {
         let mut from = 0;
         loop {
-            let at = next_start(text, from)?;
-            let after = text.get(at + 1..)?;
-            if let Some(rest) = after.strip_prefix('"') {
-                match quoted(rest) {
-                    Some((_, len)) => from = at + 2 + len,
-                    None => return Some(Self::quoted(at..text.len(), unclosed(rest).0)),
-                }
-                continue;
-            }
-            let token = after.split(char::is_whitespace).next().unwrap_or_default();
-            from = at + 1 + token.len();
-            if from == text.len() {
-                return Some(Self {
-                    span: at..from,
-                    path: Cow::Borrowed(token),
-                    quoted: false,
-                });
+            let (found, open) = next_token(text, from)?;
+            from = found.span.end;
+            if open || (!found.quoted && from == text.len()) {
+                return Some(found);
             }
         }
     }
@@ -159,14 +135,6 @@ impl<'a> Reference<'a> {
             false => joined.display().to_string(),
         }
     }
-
-    fn quoted(span: Range<usize>, path: Cow<'a, str>) -> Self {
-        Self {
-            span,
-            path,
-            quoted: true,
-        }
-    }
 }
 
 /// Where the next `@` that starts a word is, from byte `from` of `text` on.
@@ -179,6 +147,33 @@ fn next_start(text: &str, from: usize) -> Option<usize> {
                 .and_then(|before| before.chars().next_back())
                 .is_none_or(char::is_whitespace)
         })
+}
+
+/// The reference whose `@` comes next in `text`, from byte `from` on, as
+/// written: unquoted, its path with any punctuation; and whether it is a
+/// quote that no quote closes, which runs to the end of the text.
+fn next_token(text: &str, from: usize) -> Option<(Reference<'_>, bool)> {
+    let at = next_start(text, from)?;
+    let after = text.get(at + 1..)?;
+    let (path, end, open) = match after.strip_prefix('"') {
+        Some(rest) => match quoted(rest) {
+            Some((path, len)) => (path, at + 2 + len, Some(false)),
+            None => (unclosed(rest), text.len(), Some(true)),
+        },
+        None => {
+            let word = after.split(char::is_whitespace).next().unwrap_or_default();
+            (Cow::Borrowed(word), at + 1 + word.len(), None)
+        }
+    };
+    let quoted = open.is_some();
+    Some((
+        Reference {
+            span: at..end,
+            path,
+            quoted,
+        },
+        open == Some(true),
+    ))
 }
 
 /// The quoted path at the start of `rest`, the text after an opening
@@ -202,9 +197,9 @@ fn quoted(rest: &str) -> Option<(Cow<'_, str>, usize)> {
 }
 
 /// The path of a quote that is not closed: all of `rest`, with `""` read
-/// as `"`, and its length.
-fn unclosed(rest: &str) -> (Cow<'_, str>, usize) {
-    (Cow::Owned(rest.replace("\"\"", "\"")), rest.len())
+/// as `"`.
+fn unclosed(rest: &str) -> Cow<'_, str> {
+    Cow::Owned(rest.replace("\"\"", "\""))
 }
 
 /// What a message's `@path` references came to.
@@ -449,7 +444,7 @@ fn typed_in(entry: EntryRef<'_>) -> Option<String> {
 
 /// What the user typed first in `conversation` ([`typed`]).
 pub fn first_typed(conversation: &Conversation) -> Option<String> {
-    (0..conversation.messages().len()).find_map(|at| typed(conversation, at))
+    typed_prompts(conversation).next()
 }
 
 #[cfg(test)]
