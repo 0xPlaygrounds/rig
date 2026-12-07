@@ -67,6 +67,7 @@ fn every_call_of_every_link_answers_with_the_connections_failure() {
     let frame = Audio::new(crate::Codec::Pcmu, 0, [0; 4]);
     shared.with(|peer| {
         peer.stack.state.audio.push_back(frame.clone());
+        peer.stack.state.messages.push_back("held".to_owned());
         peer.stack.state.fail(Error::Clock);
     });
     let channel = Channel::new(shared.clone(), None);
@@ -103,4 +104,6 @@ fn every_call_of_every_link_answers_with_the_connections_failure() {
     // A stop that failed moved no lane and dropped nothing.
     assert_eq!((subscribe.lane, subscribe.announced), (Heard(0), true));
     assert_eq!(shared.with(|peer| peer.stack.state.audio.len()), 1);
+    // What the channel held is not read ahead of the failure.
+    assert!(!channel.holds());
 }
