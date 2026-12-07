@@ -22,6 +22,7 @@ use crate::json_utils::Lenient;
 use crate::message::{Source, SourceLocation, ToolName};
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::wire;
+use crate::wire::document::list;
 use crate::wire::reply::Note;
 use crate::wire::{Decoder, Flow, Out, SpanUnit, WireCitation, WireEvent, WireFrame, WireSpan};
 
@@ -278,13 +279,8 @@ impl ChatDecoder {
             out.cite(index, cited);
         }
         out.edit(index, |item| {
-            if let Some(item) = item.as_object_mut() {
-                match item.get_mut("citations") {
-                    Some(Value::Array(citations)) => citations.push(citation),
-                    _ => {
-                        item.insert("citations".to_owned(), Value::Array(vec![citation]));
-                    }
-                }
+            if let Some(citations) = list(item, "citations") {
+                citations.push(citation);
             }
         })
     }

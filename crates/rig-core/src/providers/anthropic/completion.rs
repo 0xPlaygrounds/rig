@@ -814,7 +814,13 @@ fn system_slot(history: &[Arc<Message>], index: usize) -> bool {
     matches!(
         history.get(index).map(Arc::as_ref),
         Some(Message::User { .. })
-    ) && history
+    ) && assistant_or_end_follows(history, index)
+}
+
+/// Whether the next turn after `history[index]` that is not a system
+/// message is an assistant turn, or there is none.
+fn assistant_or_end_follows(history: &[Arc<Message>], index: usize) -> bool {
+    history
         .get(index + 1..)
         .into_iter()
         .flatten()
@@ -849,14 +855,7 @@ fn valid_system_message(history: &[Arc<Message>], index: usize) -> bool {
         ),
         Some(Message::System { .. }) | None => false,
     };
-    follows
-        && history
-            .get(index + 1..)
-            .into_iter()
-            .flatten()
-            .map(Arc::as_ref)
-            .find(not_system)
-            .is_none_or(|message| matches!(message, Message::Assistant(_)))
+    follows && assistant_or_end_follows(history, index)
 }
 
 /// The id of the container the last turn holding one ran in. Anthropic
