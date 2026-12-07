@@ -569,11 +569,18 @@ fn a_written_reply_logs_what_its_fold_reported_when_its_items_leave() {
 /// a call for another tool sent to its handler is refused, not run.
 #[test]
 fn a_dynamic_tool_refuses_a_call_that_names_another_tool() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&ran);
     let echo = crate::tool::DynamicTool::new(
         crate::message::ToolName::new("echo").expect("a tool name"),
         "Echoes",
         serde_json::json!({}),
-        |args| Box::pin(async move { Ok(crate::tool::ToolOutput::json(args)) }),
+        move |args| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(crate::tool::ToolOutput::json(args)) })
+        },
     );
     let (_, handler, _) = echo.into_parts();
     let call = |name: &str| EffectKind::ToolCall {
@@ -584,6 +591,8 @@ fn a_dynamic_tool_refuses_a_call_that_names_another_tool() {
         block_on(serve_inline(&handler, call("echo"))),
         Ok(Answered::ToolResult { .. })
     ));
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "the call that names it ran");
     let refused = block_on(serve_inline(&handler, call("other"))).expect_err("refused");
     assert_eq!(refused.kind, ErrorKind::Internal);
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "the other call did not run");
 }

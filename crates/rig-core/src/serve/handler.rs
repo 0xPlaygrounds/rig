@@ -396,7 +396,7 @@ impl Serve for Unavailable {
     }
 }
 
-/// Forwards serving to the wrapped handler; re-erasure adds another boxed future.
+/// Forwards serving to the wrapped handler; [`ErasedHandler::new`] clones instead of re-erasing.
 impl Serve for ErasedHandler {
     fn descriptor(&self) -> HandlerDescriptor {
         self.inner.descriptor()
