@@ -23,3 +23,52 @@ fn insert_documents_query_uses_label_else_default() {
         "UNWIND $items AS item CREATE (n:Document) SET n = item",
     );
 }
+
+fn cypher(threshold: Option<f64>, filtered: bool) -> String {
+    use rig_core::vector_store::request::SearchFilter;
+    let mut request = VectorSearchRequest::builder().query("q").samples(3);
+    if let Some(threshold) = threshold {
+        request = request.threshold(threshold);
+    }
+    if filtered {
+        request = request.filter(Neo4jSearchFilter::eq("title", "Alien".into()));
+    }
+    vector_search_cypher("vec", filtered, &request.build())
+}
+
+/// Filters name the yielded node `n`; a threshold bounds the yielded score.
+#[test]
+fn search_cypher_filters_the_yielded_node_and_score() {
+    let both = "\tWHERE score >= $threshold AND (n.title = 'Alien')\n";
+    for (threshold, filtered, clause) in [
+        (None, false, "RETURN"),
+        (None, true, "\tWHERE n.title = 'Alien'\n"),
+        (Some(0.8), false, "\tWHERE score >= $threshold\n"),
+        (Some(0.8), true, both),
+    ] {
+        let query = cypher(threshold, filtered);
+        let has = |text: &str| query.contains(text);
+        assert!(has(clause) && has("YIELD node AS n, score"), "{query}");
+        assert!(has("ID(n) as element_id") && !has("ID(node)"), "{query}");
+        assert!(!has("distance"), "{query}");
+        assert_eq!(has("WHERE"), threshold.is_some() || filtered);
+        assert_eq!(has("$threshold"), threshold.is_some(), "{query}");
+        assert_eq!(has(", n {.*, vec:null } as node"), filtered);
+    }
+}
+
+#[test]
+fn string_predicates_differ_only_in_their_operator() {
+    use Neo4jSearchFilter as F;
+    assert_eq!(
+        F::contains("t", "a'b").render(),
+        "WHERE n.t CONTAINS 'a\\'b'"
+    );
+    assert_eq!(
+        F::starts_with("t", "a").render(),
+        "WHERE n.t STARTS WITH 'a'"
+    );
+    assert_eq!(F::ends_with("t", "a").render(), "WHERE n.t ENDS WITH 'a'");
+    assert_eq!(F::matches("t", "a").render(), "WHERE n.t =~ 'a'");
+    assert_eq!(IndexConfig::default().index_name, "vector_index");
+}

@@ -118,48 +118,30 @@ impl Neo4jSearchFilter {
         ))
     }
 
+    /// `n.key operator 'pattern'`, the pattern as a Cypher string literal.
+    fn text(key: &str, operator: &str, pattern: &str) -> Self {
+        let pattern = serialize_cypher(serde_json::Value::String(pattern.into()));
+        Self(format!("n.{key} {operator} {pattern}"))
+    }
+
     /// Matches property values containing `pattern`.
-    pub fn contains<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(format!(
-            "n.{key} CONTAINS {}",
-            serialize_cypher(serde_json::Value::String(pattern.as_ref().into()))
-        ))
+    pub fn contains<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        Self::text(key, "CONTAINS", pattern.as_ref())
     }
 
     /// Matches property values starting with `pattern`.
-    pub fn starts_with<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(format!(
-            "n.{key} STARTS WITH {}",
-            serialize_cypher(serde_json::Value::String(pattern.as_ref().into()))
-        ))
+    pub fn starts_with<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        Self::text(key, "STARTS WITH", pattern.as_ref())
     }
 
     /// Matches property values ending with `pattern`.
-    pub fn ends_with<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(format!(
-            "n.{key} ENDS WITH {}",
-            serialize_cypher(serde_json::Value::String(pattern.as_ref().into()))
-        ))
+    pub fn ends_with<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        Self::text(key, "ENDS WITH", pattern.as_ref())
     }
 
     /// Matches property values against the Cypher regular expression `pattern`.
-    pub fn matches<S>(key: &str, pattern: S) -> Self
-    where
-        S: AsRef<str>,
-    {
-        Self(format!(
-            "n.{key} =~ {}",
-            serialize_cypher(serde_json::Value::String(pattern.as_ref().into()))
-        ))
+    pub fn matches<S: AsRef<str>>(key: &str, pattern: S) -> Self {
+        Self::text(key, "=~", pattern.as_ref())
     }
 }
 
