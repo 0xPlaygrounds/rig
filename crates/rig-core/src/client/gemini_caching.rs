@@ -6,7 +6,7 @@
 use futures::StreamExt;
 use serde::Deserialize;
 
-use crate::driver::{Exchange, Model, Opened, Opening, Transport};
+use crate::driver::{Exchange, Model, Opening, Transport};
 use crate::error::ProviderError;
 use crate::providers::gemini::cached_content::CachedContents;
 use crate::providers::gemini::caching::{
@@ -362,42 +362,41 @@ where
 
             // A request that reads a cache keeps the encoded one to resend
             // inline; any other goes out as encoded.
-            let (sent, inline) = match read.as_ref().and_then(|lease| stripped(&parsed, lease)) {
-                Some(body) => {
+            let cached = read.and_then(|lease| Some((stripped(&parsed, &lease)?, lease)));
+            let (opened, read_name) = match cached {
+                None => (this.inner.send(payload, exchange).await?, None),
+                Some((body, lease)) => {
                     let (parts, original) = payload.request.into_parts();
                     let request = http::Request::from_parts(parts.clone(), Body::Bytes(body));
-                    let inline = http::Request::from_parts(parts, original);
-                    let inline = Encoded {
-                        request: inline,
-                        ..payload
+                    let sent = Encoded { request, ..payload };
+                    // How the read starts: a failed opening, or its first frame.
+                    let start = async {
+                        let mut opened = this.inner.send(sent, exchange.clone()).await?;
+                        let first = opened.frames.next_frame().await;
+                        Ok::<_, ProviderError>((first, opened))
                     };
-                    (Encoded { request, ..payload }, Some(inline))
-                }
-                None => {
-                    read = None;
-                    (payload, None)
+                    match start.await {
+                        Err(error) | Ok((Some(Err(error)), _))
+                            if error.provider_response_status()
+                                == Some(http::StatusCode::FORBIDDEN) =>
+                        {
+                            // Deleted elsewhere or expired early: forget it and send inline, once.
+                            this.book.lost(&lease);
+                            let request = http::Request::from_parts(parts, original);
+                            let inline = Encoded { request, ..payload };
+                            (this.inner.send(inline, exchange).await?, None)
+                        }
+                        Err(error) => return Err(error),
+                        Ok((first, opened)) => {
+                            this.book.touched(&lease);
+                            let frames = |rest| futures::stream::iter(first).chain(rest);
+                            (opened.map_frames(frames), Some(lease.name))
+                        }
+                    }
                 }
             };
-            let mut opened: Opened<WireFrame> = this.inner.send(sent, exchange.clone()).await?;
-            if let Some(lease) = read.clone() {
-                let first = opened.frames.next_frame().await;
-                let forbidden = matches!(
-                    &first,
-                    Some(Err(error)) if error.provider_response_status() == Some(http::StatusCode::FORBIDDEN)
-                );
-                if let (true, Some(inline)) = (forbidden, inline) {
-                    // Deleted elsewhere or expired early: forget it and send inline, once.
-                    this.book.lost(&lease);
-                    read = None;
-                    opened = this.inner.send(inline, exchange).await?;
-                } else {
-                    this.book.touched(&lease);
-                    opened = opened.map_frames(|rest| futures::stream::iter(first).chain(rest));
-                }
-            }
 
             let book = this.book.clone();
-            let read_name = read.map(|lease| lease.name);
             let coverable = plan.coverable;
             Ok(opened.map_frames(move |frames| {
                 frames.inspect(move |frame| {

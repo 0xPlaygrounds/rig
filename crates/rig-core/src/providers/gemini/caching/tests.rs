@@ -451,6 +451,32 @@ impl crate::driver::Transport<super::super::completion::GenerateContent> for Pha
     }
 }
 
+/// A cached read the server refuses with a 403 is resent inline, once, and
+/// its cache forgotten, whether the transport reports the 403 as the reply's
+/// first frame or while opening.
+#[tokio::test]
+async fn a_read_refused_while_opening_is_resent_inline() {
+    for at_opening in [false, true] {
+        let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+        let transport = Phased {
+            at_opening,
+            ..Phased::default()
+        };
+        let model = transport.warmed(&book).await;
+        let name = "cachedContents/cache-1".to_owned();
+        crate::lock(&transport.server.2).insert(name.clone());
+
+        model.call(ask(1)).await.expect("the call answers");
+
+        assert_eq!(
+            crate::lock(&transport.server.0).1,
+            [None, Some(name.clone()), Some(name), None],
+            "at opening: {at_opening}"
+        );
+        assert!(book.leases().is_empty(), "at opening: {at_opening}");
+    }
+}
+
 /// A refused create records the provider's own message, also when the
 /// transport reports the refusal while opening.
 #[tokio::test]
