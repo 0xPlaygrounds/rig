@@ -759,29 +759,6 @@ impl Stopper<'_, '_> {
             .filter(|call| !matches!(call.interrupted, Some(Interrupted::Settled(_))))
             .filter_map(|call| call.in_reply.map(InReply::at))
             .collect();
-        // A decided call is answered with its decision, as Start would, a
-        // running one with what it says if stopped, and a restored one that
-        // settled with its result, so what observes it settle reads what
-        // the conversation keeps; any other is cancelled with the same text.
-        let answers: Vec<(Entity, Option<Outcome>)> = reply
-            .iter()
-            .filter(|call| call.outcome.is_none())
-            .filter_map(|call| {
-                let answer = match (
-                    call.if_stopped,
-                    call.decision.is_decided(),
-                    call.interrupted,
-                ) {
-                    (Some(IfStopped(outcome)), ..) => Some(outcome.clone()),
-                    (None, true, _) => None,
-                    (None, false, Some(Interrupted::Settled(result))) => {
-                        Some(result.clone().into())
-                    }
-                    (None, false, _) => return None,
-                };
-                Some((call.entity, answer))
-            })
-            .collect();
         let stopped = |call: &ReplyCallItem| Some(stopped_answer(&why, call));
         if let Some(results) = reply_results(reply, stopped, self.filter.as_deref()) {
             commit_results(&mut conversation, results);
@@ -835,18 +812,12 @@ impl Stopper<'_, '_> {
             if let Ok(mut turn) = world.get_entity_mut(turn) {
                 turn.insert(TurnOutcome::Stopped(Stop { cause, alone }));
             }
-            for (call, answer) in answers {
-                match answer {
-                    Some(answer) => {
-                        if let Ok(mut call) = world.get_entity_mut(call) {
-                            call.insert_if_new(answer);
-                        }
-                    }
-                    None => apply_decision(world, call),
-                }
+            // Each call settles answered as the conversation has it
+            // ([`answer_stopped`]), and through the filter, as does an answer
+            // that came this pass or one a reviewer changed in place.
+            for &call in &calls {
+                answer_stopped(world, call, &why);
             }
-            // An answer that came this pass, or one a reviewer changed in
-            // place, settles through the filter, as the conversation has it.
             if let Some(filter) = world.get_resource::<ResultFilter>().cloned() {
                 for &call in &calls {
                     let unsettled = world.get::<Settled>(call).is_none();
@@ -859,18 +830,7 @@ impl Stopper<'_, '_> {
                 }
             }
             for call in calls {
-                let said = world.get_entity(call).ok().and_then(|call| {
-                    let footprint = call.get::<Footprint>();
-                    let ran = may_have_run(
-                        call.contains::<Started>(),
-                        call.contains::<Interrupted>(),
-                        call.contains::<Restored>(),
-                        footprint,
-                    );
-                    call.contains::<ToolRequest>()
-                        .then(|| not_finished_text(&why, ran, footprint))
-                });
-                cancel(world, call, said.as_deref().unwrap_or(&why));
+                cancel(world, call, &why);
             }
             if let Ok(mut turn) = world.get_entity_mut(turn) {
                 turn.despawn_related::<Holds>();
@@ -884,26 +844,84 @@ impl Stopper<'_, '_> {
 }
 
 /// What a stop for `why` answers a call of the reply with that has no
-/// answer and no [`IfStopped`]: what a gate decided, else, for a call a
-/// restore carried over ([`Interrupted`]), the result it settled with
-/// before the session stopped, else what
-/// [`not_finished`](feedback::not_finished) says.
+/// answer ([`stop_fallback`]).
 fn stopped_answer(why: &str, call: &ReplyCallItem) -> ToolResult {
-    if let Some(decided) = call.decision.get() {
-        return decided.tool_result();
+    let ran = (true, call.started, call.restored, call.footprint);
+    match stop_fallback(
+        why,
+        call.if_stopped,
+        call.decision.get(),
+        call.interrupted,
+        ran,
+    ) {
+        Fallback::Decided(decided) => decided.tool_result(),
+        Fallback::Answer(answer) => answer.tool_result(),
     }
-    match call.interrupted {
-        Some(Interrupted::Settled(result)) => result.clone(),
-        interrupted => {
-            let ran = may_have_run(
-                call.started,
-                interrupted.is_some(),
-                call.restored,
-                call.footprint,
-            );
-            not_finished(why, ran, call.footprint)
+}
+
+/// Answers `call`, an unsettled effect without an answer, as a stop or a
+/// failure for `why` does ([`stop_fallback`]): a decision as Start would.
+fn answer_stopped(world: &mut World, call: Entity, why: &str) {
+    let Ok(entity) = world.get_entity(call) else {
+        return;
+    };
+    if !entity.contains::<Effect>() || entity.contains::<Settled>() || entity.contains::<Outcome>()
+    {
+        return;
+    }
+    let decided = entity.get::<Decision>().and_then(Decision::get);
+    let ran = (
+        entity.contains::<ToolRequest>(),
+        entity.contains::<Started>(),
+        entity.contains::<Restored>(),
+        entity.get::<Footprint>(),
+    );
+    match stop_fallback(why, entity.get(), decided, entity.get(), ran) {
+        Fallback::Decided(_) => apply_decision(world, call),
+        Fallback::Answer(answer) => {
+            if let Ok(mut call) = world.get_entity_mut(call) {
+                call.insert(answer);
+            }
         }
     }
+}
+
+/// How a call a stop or a failure cuts short is answered.
+enum Fallback<'a> {
+    /// With the decision a gate made.
+    Decided(&'a Outcome),
+    /// With this.
+    Answer(Outcome),
+}
+
+/// How a stop or a failure for `why` answers a call that has no answer:
+/// with what it says if stopped ([`IfStopped`]), else what a gate
+/// `decided`, else, for a call a restore carried over settled
+/// ([`Interrupted`]), the result it settled with before the session
+/// stopped, else as cancelled, a tool call as
+/// [`not_finished`](feedback::not_finished) says.
+fn stop_fallback<'a>(
+    why: &str,
+    if_stopped: Option<&IfStopped>,
+    decided: Option<&'a Outcome>,
+    interrupted: Option<&Interrupted>,
+    (tool, started, restored, footprint): (bool, bool, bool, Option<&Footprint>),
+) -> Fallback<'a> {
+    if let Some(IfStopped(outcome)) = if_stopped {
+        return Fallback::Answer(outcome.clone());
+    }
+    if let Some(decided) = decided {
+        return Fallback::Decided(decided);
+    }
+    if let Some(Interrupted::Settled(result)) = interrupted {
+        return Fallback::Answer(result.clone().into());
+    }
+    let ran = may_have_run(started, interrupted.is_some(), restored, footprint);
+    let said = match tool {
+        true => not_finished_text(why, ran, footprint),
+        false => why.to_owned(),
+    };
+    Fallback::Answer(Outcome(Err(ErrorReport::new(ErrorKind::Cancelled, said))))
 }
 
 /// Whether a call a stop cuts short may have run: it started, a restore
@@ -1695,59 +1713,25 @@ pub(crate) fn back_off(
 }
 
 /// Answers every admitted call of a failed or stopped turn that has not
-/// settled, in [`Stage::Commit`] before the kernel settles: one not answered
-/// yet with its [`IfStopped`], else, if a restore carried it over settled
-/// ([`Interrupted`]), with that result, else as stopped, which cancels it if
-/// it runs. A stopped call that started, or that a restore carried over
-/// running, is said to have possibly run ([`may_have_run`]). Whatever holds
-/// them is despawned, so they settle in this pass and the turn can end. A
-/// call spawned since the last pass is left for Admit, where a new
+/// settled, in [`Stage::Commit`] before the kernel settles, as a stop does
+/// ([`answer_stopped`]), which cancels it if it runs. Whatever holds them
+/// is despawned, so they settle in this pass and the turn can end. A call
+/// spawned since the last pass is left for Admit, where a new
 /// [`TurnCall`] carries the turn on.
 pub(crate) fn stop_calls(
     turns: Query<(&TurnOutcome, &Calls), With<TurnOf>>,
-    calls: Query<
-        (
-            Has<Outcome>,
-            Option<&Holds>,
-            Option<&IfStopped>,
-            Option<&Interrupted>,
-            (
-                Has<ToolRequest>,
-                Has<Started>,
-                Has<Restored>,
-                Option<&Footprint>,
-            ),
-        ),
-        (With<Admitted>, Without<Settled>),
-    >,
+    calls: Query<Option<&Holds>, (With<Admitted>, Without<Settled>)>,
     mut commands: Commands,
 ) {
     for (ending, of) in &turns {
         let Some(why) = ending.stops() else {
             continue;
         };
-        for (
-            call,
-            (answered, holds, if_stopped, interrupted, (tool, started, restored, footprint)),
-        ) in of
-            .iter()
-            .filter_map(|call| Some((call, calls.get(call).ok()?)))
-        {
-            release(&mut commands, holds);
-            if !answered {
-                let stopped = match (if_stopped, interrupted) {
-                    (Some(IfStopped(outcome)), _) => outcome.clone(),
-                    (None, Some(Interrupted::Settled(result))) => result.clone().into(),
-                    (None, interrupted) => {
-                        let ran = may_have_run(started, interrupted.is_some(), restored, footprint);
-                        let said = match tool {
-                            true => not_finished_text(&why, ran, footprint),
-                            false => why.clone(),
-                        };
-                        Outcome(Err(ErrorReport::new(ErrorKind::Cancelled, said)))
-                    }
-                };
-                commands.entity(call).try_insert_if_new(stopped);
+        for call in of.iter() {
+            if let Ok(holds) = calls.get(call) {
+                release(&mut commands, holds);
+                let why = why.clone();
+                commands.queue(move |world: &mut World| answer_stopped(world, call, &why));
             }
         }
     }

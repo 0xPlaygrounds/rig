@@ -22,7 +22,7 @@ use super::{
     Fed, ModelRequest, STEERED_SKIP, StreamDelta, feed, stream_partials, write_unstreamed,
 };
 use crate::AgentPlugin;
-use crate::agent::TurnOutcome;
+use crate::agent::{CallOf, Conversation, StopTurn, TurnOutcome};
 use crate::effects::Handler;
 use crate::inbox::{Deliver, DeliveryMode};
 use crate::model::Connection;
@@ -31,7 +31,7 @@ use crate::stage::{
     Admitted, AgentPass, Decision, HoldOf, Outcome, Settled, Stage, SupersededBy, ToolCalls,
 };
 use crate::tasks::Wake;
-use crate::tools::{AppToolsExt, ToolCalled, ToolOptions, ToolRequest};
+use crate::tools::{AppToolsExt, ResultFilter, ToolCalled, ToolOptions, ToolRequest};
 
 /// A world the kernel's delta writers run in.
 fn world() -> World {
@@ -330,8 +330,13 @@ fn started_ids(app: &App) -> Vec<String> {
 /// Paired `(call_id, is_error, text)` from tool results in a model request's
 /// chat history.
 fn tool_results_in(request: &CompletionRequest) -> Vec<(String, bool, String)> {
+    tool_results(&request.chat_history)
+}
+
+/// Paired `(call_id, is_error, text)` from tool results in `messages`.
+fn tool_results(messages: &[Arc<Message>]) -> Vec<(String, bool, String)> {
     let mut results = Vec::new();
-    for message in &request.chat_history {
+    for message in messages {
         let Message::User { content } = &**message else {
             continue;
         };
@@ -745,5 +750,124 @@ fn user_steer_does_not_dismiss_plugin_held_call() {
             ("c2".to_owned(), true, "denied".to_owned()),
             ("c3".to_owned(), true, STEERED_SKIP.to_owned()),
         ]
+    );
+}
+
+/// The text of each tool call's answer as it settles.
+#[derive(Resource, Default)]
+struct SettledTexts(Vec<String>);
+
+fn record_settled(
+    settled: On<bevy_ecs::lifecycle::Add<Settled>>,
+    calls: Query<&Outcome, With<ToolRequest>>,
+    mut texts: ResMut<SettledTexts>,
+) {
+    if let Ok(outcome) = calls.get(settled.entity) {
+        texts.0.push(outcome.tool_result().output().render());
+    }
+}
+
+/// The tool results in `agent`'s conversation.
+fn results_of(app: &App, agent: Entity) -> Vec<(String, bool, String)> {
+    app.world()
+        .get::<Conversation>(agent)
+        .map(|conversation| tool_results(conversation.messages()))
+        .unwrap_or_default()
+}
+
+/// A stop answers a running call through the `ResultFilter` on the call as
+/// it settles, as in the conversation.
+#[test]
+fn a_stopped_call_settles_with_the_filtered_answer_the_conversation_keeps() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    let filter = |outcome: &Outcome| {
+        let text = outcome.tool_result().output().render();
+        Some(Outcome::from(ToolResult::success(
+            format!("filtered: {text}").into(),
+        )))
+    };
+    app.insert_resource(ResultFilter(Arc::new(filter)))
+        .init_resource::<SettledTexts>()
+        .add_observer(record_settled);
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run a step", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    let kept = results_of(&app, agent);
+    let kept = kept.iter().map(|(_, _, text)| text.as_str());
+    assert!(kept.clone().all(|text| text.starts_with("filtered: ")));
+    let settled = &app.world().resource::<SettledTexts>().0;
+    assert_eq!(settled.len(), 1);
+    assert!(settled.iter().map(String::as_str).eq(kept), "{settled:?}");
+}
+
+/// Whether the Review system below has decided the running call and failed
+/// its turn.
+#[derive(Resource, Default)]
+struct DecidedAndFailed(bool);
+
+/// Decides the first started call and fails its turn in the same pass, in
+/// Review, once.
+fn decide_and_fail(
+    started: Res<StartedCalls>,
+    mut done: ResMut<DecidedAndFailed>,
+    mut calls: Query<(&mut Decision, &CallOf)>,
+    mut commands: Commands,
+) {
+    let Some(&(_, call)) = started.0.first() else {
+        return;
+    };
+    let Ok((mut decision, &CallOf(turn))) = calls.get_mut(call) else {
+        return;
+    };
+    if std::mem::replace(&mut done.0, true) {
+        return;
+    }
+    decision.decide(
+        Decider::plugin("step"),
+        ToolResult::success("late ok".into()),
+    );
+    commands
+        .entity(turn)
+        .insert(TurnOutcome::Failed("a plugin failed it".to_owned()));
+}
+
+/// A turn failed in the pass a running call was decided answers that call
+/// with its decision, as a stop does, not as cancelled.
+#[test]
+fn a_failed_turn_answers_a_call_decided_that_pass_with_its_decision() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    app.init_resource::<DecidedAndFailed>()
+        .add_systems(AgentPass, decide_and_fail.in_set(Stage::Review));
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run a step", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    assert!(app.world().resource::<DecidedAndFailed>().0);
+    assert_eq!(
+        results_of(&app, agent),
+        [("c1".to_owned(), false, "late ok".to_owned())]
     );
 }
