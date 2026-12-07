@@ -377,7 +377,9 @@ with its entry by length and silence, never by its samples: where the texts
 agree, audio of another length at a media field, or silence where there was
 sound, is a `LinkFault::Mismatch` at `/media`. A send the recorder would refuse, audio
 at another field among them, matches no entry: a `LinkFault::Mismatch` with an empty
-pointer. A cell's microphone is a committed synthetic clip
+pointer, once it is of the kind of the next `up` entry and that entry's
+`needs` were read. Its kind and its `needs` are checked first, as
+`LinkFault::Unexpected` and `LinkFault::Early`. A cell's microphone is a committed synthetic clip
 from `fixtures/clips`, admitted by the text it was made from in `clips.toml`;
 the safety suite checks the folder against that list in every feature set.
 

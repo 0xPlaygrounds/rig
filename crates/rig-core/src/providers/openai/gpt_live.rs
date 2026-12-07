@@ -18,8 +18,9 @@
 //! The provider takes no cut. A cut holds the reply's audio back until the
 //! provider falls silent, sounds or speaks again after it heard the person,
 //! or delegates, whichever comes first; the reply ends there and the next
-//! begins. A close is the provider's to confirm with its last event: with
-//! none in ten seconds the session fails as a close that timed out.
+//! begins. A close before the session is ready closes the link. After
+//! that it is the provider's to confirm with its last event: with none in
+//! ten seconds the session fails as a close that timed out.
 //!
 //! ```no_run
 //! use rig_core::link::socket::Sockets;

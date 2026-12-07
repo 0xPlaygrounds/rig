@@ -330,7 +330,7 @@ before each thing it asks of the edge.
 | The link's `Closed` is read | the hand-over before the read; nothing after the step | what the step given `Closed` returns, and the session is over | kept if the step returned `Ok`: ended by the peer. Dropped if it returned an error | what was taken before the read; an abort for an error |
 | A read fails | the hand-over before the read; nothing after the step | what the step given `Failed` returns, and the session is over | dropped, before the step | an abort, after what was taken before |
 | The edge fails in a hand-over: readiness, a send, a lane end, a datagram, a flush, the shutdown, a status it refuses | what went before the error | the error | dropped | what was taken, then an abort |
-| The edge refuses at readiness and `Link::holds` says it has a frame, a datagram or a lane event to read, in a turn's hand-over with no close asked for and no step that returned `Break` | what went before the refusal, and nothing after it | the turn goes on: to its input before a read, `Continue` after a step | open | what was taken |
+| The edge refuses at readiness and `Link::holds` says it has a frame, a datagram or a lane event to read, in a turn's hand-over with no close asked for and no step that returned `Break` | what went before the refusal, and nothing after it | the turn goes on: to its input before a read, `Continue` after a step. The refusal waits: every later hand-over asks that lane's readiness again, with a frame queued or none, and a step has a hand-over after it for that alone | open | what was taken |
 | A lane is stuck, with no close begun | nothing in that hand-over | `Stuck` | dropped (never opened, if the dial was pending) | an abort |
 | A check of the close's bound finds it spent | nothing more: a hand-over in progress stops before its next act, and the next hand-over, of a turn or of `Session::close`, ends at once. An act asked inside the bound keeps its answer: a shutdown's `Ok` settles the close | `CloseTimedOut` | dropped (never opened, if the dial was pending) | what the close had sent, then an abort |
 
@@ -354,6 +354,10 @@ What follows from the table:
   readiness and holds those reads. A session that reads again is given them first, one a turn, and the edge
   refuses again at each hand-over: the session ends with the refusal at the first one that finds nothing
   held. A close, and a step that returned `Break`, read no more: there the refusal ends the session at once.
+  A refusal that waits outlives the frame it was for: the frame may expire, be cleared or be dropped by a
+  close, and the lane's readiness is still asked at each hand-over until the edge answers otherwise. The
+  error the session ends with is the one the edge gives then. A command hands nothing over, so after a
+  command's `Break` the refusal is `Session::close`'s.
   A folded link learns of its end by reading it and a plain reply is offered nothing, so neither ever holds.
 
 Once a step called `Tx::close` the link is not read (turn rule 5). Two things follow:
@@ -464,8 +468,8 @@ module with the check that makes it (`src/session/close.rs`), so code outside th
 The feature `kit` builds `rig_core::kit`: a memory link with real lanes and scripted per-lane readiness, the
 same link folded, a manual clock, `interleave` and `permute` for seeded orders, and `kit::model`: the lane
 table a second time as one pure function, with a generator of operation sequences. The memory link can be
-scripted to block a lane, fail its sending side, fail a read, hold a flush, refuse a close status and settle
-late. It records a read after its end, and, as a folded link's sink, anything but its close asked of it
+scripted to block a lane, fail its sending side, fail a read, hold a flush, refuse a close status, settle
+late, and know of its connection's end while it holds what was not read (`Script::gone`). It records a read after its end, and, as a folded link's sink, anything but its close asked of it
 after its close status or after its shutdown began. A machine with more than one lane is tested under
 `permute`, on what it reads and on the order its frames are handed over. A session on any edge agrees with
 the lane model after every operation of a run inside the model's preconditions, which

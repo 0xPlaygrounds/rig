@@ -420,7 +420,7 @@ pub struct ResponsesTurns {
     previous_response_id: Option<String>,
     /// The id of the turn whose trailing `response.done` may still arrive,
     /// `Some(None)` when that turn's response had no id: such a done is
-    /// awaited until the next turn reads an event of its own.
+    /// awaited until the next turn reads any event.
     pending_done: Option<Option<String>>,
     /// Set by a create and taken only by [`Self::land`], at a terminal event.
     flight: Option<Flight>,
