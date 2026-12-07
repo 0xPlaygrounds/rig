@@ -255,13 +255,13 @@ fn an_observer_never_changes_what_the_consumer_receives() {
                 assert_eq!(
                     block_on(
                         shape()
-                            .observed(true, None, None)
+                            .observed(true, None)
                             .into_stream()
                             .collect::<Vec<_>>(),
                     ),
                     block_on(
                         shape()
-                            .observed(true, Some(observed), None)
+                            .observed(true, Some(observed))
                             .into_stream()
                             .collect::<Vec<_>>(),
                     ),
@@ -269,12 +269,10 @@ fn an_observer_never_changes_what_the_consumer_receives() {
                 );
             } else {
                 assert_eq!(
+                    serde_json::to_value(block_on(shape().observed(false, None).into_outcome(),))
+                        .expect("serde"),
                     serde_json::to_value(block_on(
-                        shape().observed(false, None, None).into_outcome(),
-                    ))
-                    .expect("serde"),
-                    serde_json::to_value(block_on(
-                        shape().observed(false, Some(observed), None).into_outcome(),
+                        shape().observed(false, Some(observed)).into_outcome(),
                     ))
                     .expect("serde"),
                     "{name}, unary"

@@ -133,7 +133,6 @@ impl<T: Serve> Handler for T {
 
     fn handle(&self, kind: EffectKind, dispatch: Dispatch) -> WasmBoxedFuture<'_, Reply> {
         let observer = dispatch.observer.clone();
-        let folded = dispatch.folded.clone();
         let streaming = dispatch.is_stream();
         let level = Level::enter(&dispatch.serving);
         Box::pin(async move {
@@ -143,10 +142,10 @@ impl<T: Serve> Handler for T {
             // outermost: what the wrapper publishes once its inner handler
             // answered is part of the record.
             if !level.outermost() {
-                return reply.observed(streaming, None, None);
+                return reply.observed(streaming, None);
             }
             let seen = observer.and_then(|slot| lock(&slot).take());
-            reply.observed(streaming, seen, folded)
+            reply.observed(streaming, seen)
         })
     }
 
@@ -236,24 +235,14 @@ impl ErasedHandler {
         let any: &dyn std::any::Any = &handler;
         let erased = (any.downcast_ref::<Self>())
             .or_else(|| any.downcast_ref::<Arc<Self>>().map(|shared| &**shared));
-        let (key, checks_requests, custom) = if let Some(erased) = erased {
-            (
-                erased.key.clone(),
-                erased.checks_requests,
-                Arc::clone(&erased.custom),
-            )
-        } else {
-            (
-                handler.key(),
-                handler.checks_requests(),
-                Arc::new(OnceLock::new()),
-            )
-        };
+        if let Some(erased) = erased {
+            return erased.clone();
+        }
         Self {
+            key: handler.key(),
+            checks_requests: handler.checks_requests(),
+            custom: Arc::new(OnceLock::new()),
             inner: Arc::new(handler),
-            key,
-            checks_requests,
-            custom,
         }
     }
 
@@ -436,7 +425,9 @@ impl Serve for ErasedHandler {
 
 /// Returns the terminal outcome carried by `item`, if any: the response the
 /// stream ends with, or an error item.
-fn terminal_outcome(item: &Result<Relayed, ErrorReport>) -> Option<Result<Answered, ErrorReport>> {
+pub(super) fn terminal_outcome(
+    item: &Result<Relayed, ErrorReport>,
+) -> Option<Result<Answered, ErrorReport>> {
     match item {
         Ok(Relayed::Origin(_) | Relayed::Item(_) | Relayed::Usage(_)) => None,
         Ok(Relayed::Done(response)) => Some(Ok(Answered::Completion(Arc::clone(response)))),
@@ -462,22 +453,11 @@ pub enum Reply {
 impl Reply {
     /// Fold a stream to its first outcome, or return the unary answer.
     pub async fn into_outcome(self) -> Result<Answered, ErrorReport> {
-        self.folded_outcome(None).await
-    }
-
-    pub(crate) async fn folded_outcome(
-        self,
-        folded: Option<Folded>,
-    ) -> Result<Answered, ErrorReport> {
         match self {
             Self::Outcome(outcome) => outcome,
             Self::Stream(mut stream) => {
                 while let Some(item) = stream.next().await {
-                    let outcome = match &folded {
-                        Some(folded) => lock(folded).take(),
-                        None => terminal_outcome(&item),
-                    };
-                    if let Some(outcome) = outcome {
+                    if let Some(outcome) = terminal_outcome(&item) {
                         return outcome;
                     }
                 }
@@ -505,25 +485,19 @@ impl Reply {
         }
     }
 
-    fn observed(self, streaming: bool, mut seen: Option<Observed>, folded: Option<Folded>) -> Self {
+    fn observed(self, streaming: bool, mut seen: Option<Observed>) -> Self {
         if !streaming && let Self::Outcome(outcome) = self {
             if let Some(seen) = &mut seen {
                 seen.outcome(outcome.clone());
             }
             return Self::Outcome(outcome);
         }
-        if seen.is_none() && folded.is_none() {
+        let Some(mut seen) = seen else {
             return if streaming {
                 Self::Stream(self.into_stream())
             } else {
                 self
             };
-        }
-        let mut original = match &self {
-            Self::Outcome(Ok(Answered::Completion(response))) => {
-                Some(Ok(Answered::Completion(response.clone())))
-            }
-            _ => None,
         };
         let mut stream = self.into_stream();
         let mut finished = false;
@@ -533,50 +507,25 @@ impl Reply {
                 Poll::Ready(item) => item,
             };
             if let Some(item) = &item {
-                let mut outcome = if finished {
+                let outcome = if finished {
                     None
                 } else {
                     terminal_outcome(item)
                 };
                 finished |= outcome.is_some();
-                if let Some(seen) = &mut seen {
-                    // A unary answer made a stream is recorded as answered;
-                    // the fold's slot, when there is one, keeps the outcome.
-                    let recorded = match &outcome {
-                        None => None,
-                        Some(_) if matches!(item, Ok(Relayed::Done(_))) && original.is_some() => {
-                            original.take()
-                        }
-                        Some(_) if folded.is_none() => outcome.take(),
-                        Some(outcome) => Some(outcome.clone()),
-                    };
-                    if streaming {
-                        seen.item(item, recorded);
-                    } else if let Some(recorded) = recorded {
-                        seen.outcome(recorded);
-                    }
-                }
-                if let (Some(outcome), Some(folded)) = (outcome, &folded) {
-                    *lock(folded) = Some(outcome);
+                if streaming {
+                    seen.item(item, outcome);
+                } else if let Some(outcome) = outcome {
+                    seen.outcome(outcome);
                 }
             } else if !finished {
                 finished = true;
-                let outcome = Err(stream_truncated());
-                if let Some(seen) = &mut seen {
-                    seen.outcome(outcome.clone());
-                }
-                if let Some(folded) = &folded {
-                    *lock(folded) = Some(outcome);
-                }
+                seen.outcome(Err(stream_truncated()));
             }
             Poll::Ready(item)
         })))
     }
 }
-
-// A layer and the recorder at its immediate inner boundary use the same fold.
-// Each outer boundary gets its own slot: a verdict can change that view.
-pub(crate) type Folded = Arc<Mutex<Option<Result<Answered, ErrorReport>>>>;
 
 /// An effect's identity, requested delivery mode, and driver-provided scopes.
 /// Reply transport and cancellation remain owned by the driver.
@@ -586,9 +535,8 @@ pub struct Dispatch {
     scopes: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     observer: Option<Arc<Mutex<Option<Observed>>>>,
     /// How many handlers serve it now, one inside another: only the
-    /// outermost tells the observer and the fold, once it answered.
+    /// outermost tells the observer, once it answered.
     serving: Arc<AtomicUsize>,
-    folded: Option<Folded>,
 }
 
 impl Dispatch {
@@ -600,7 +548,6 @@ impl Dispatch {
             scopes: Vec::new(),
             observer: None,
             serving: Arc::default(),
-            folded: None,
         }
     }
 
@@ -672,7 +619,7 @@ impl Dispatch {
         }
     }
 
-    pub(crate) fn inner(&mut self, folded: Option<Folded>) -> Self {
+    pub(crate) fn inner(&mut self) -> Self {
         let observer = self.observer.as_ref().and_then(|slot| lock(slot).take());
         Self {
             id: self.id,
@@ -680,7 +627,6 @@ impl Dispatch {
             scopes: self.scopes.clone(),
             observer: observer.map(|seen| Arc::new(Mutex::new(Some(seen)))),
             serving: Arc::default(),
-            folded,
         }
     }
 }
