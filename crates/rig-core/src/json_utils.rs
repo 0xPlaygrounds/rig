@@ -3,6 +3,8 @@ use serde::de::Deserializer;
 use std::cmp::Ordering;
 use std::sync::LazyLock;
 
+use crate::tool::decode::{Whole, whole};
+
 /// The numeric order of two JSON numbers, exact: integers compare as
 /// integers and an integer against a float rounds neither, so `5` equals
 /// `5.0` but `2^53 + 1` does not equal `2^53` as a float. With serde_json's
@@ -605,11 +607,12 @@ impl Lenient for serde_json::Value {
     }
 
     fn f64(&self, key: &str) -> Option<f64> {
-        match self.get(key)? {
+        let float: Option<f64> = match self.get(key)? {
             serde_json::Value::Number(number) => number.as_f64(),
             serde_json::Value::String(text) => text.trim().parse().ok(),
             _ => None,
-        }
+        };
+        float.filter(|float| float.is_finite())
     }
 
     fn bool(&self, key: &str) -> Option<bool> {
@@ -632,12 +635,10 @@ impl Lenient for serde_json::Value {
 
     fn as_u64_lenient(&self) -> Option<u64> {
         match self {
-            serde_json::Value::Number(number) => number.as_u64().or_else(|| {
-                number
-                    .as_f64()
-                    .filter(|float| *float >= 0.0 && float.fract() == 0.0)
-                    .map(|float| float as u64)
-            }),
+            serde_json::Value::Number(number) => match whole(number)? {
+                Whole::Unsigned(unsigned) => Some(unsigned),
+                Whole::Signed(_) => None,
+            },
             serde_json::Value::String(text) => text.trim().parse().ok(),
             _ => None,
         }
