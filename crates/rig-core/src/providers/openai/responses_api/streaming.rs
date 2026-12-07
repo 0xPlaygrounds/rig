@@ -71,10 +71,12 @@ pub(crate) fn is_lifecycle_event(kind: &str) -> bool {
 /// body `stated`: `response.incomplete` and `response.failed` name theirs,
 /// and `response.completed` keeps a terminal `incomplete`, `failed` or
 /// `cancelled` its body states and is otherwise `completed`.
-fn terminal_status<'a>(kind: &str, stated: Option<&'a str>) -> Option<&'a str> {
+fn terminal_status(kind: &str, stated: Option<&str>) -> Option<&'static str> {
     match kind {
         "response.completed" => match stated {
-            Some(status @ ("incomplete" | "failed" | "cancelled")) => Some(status),
+            Some("incomplete") => Some("incomplete"),
+            Some("failed") => Some("failed"),
+            Some("cancelled") => Some("cancelled"),
             _ => Some("completed"),
         },
         "response.incomplete" => Some("incomplete"),
@@ -995,10 +997,10 @@ impl Decoder<Completion> for ResponsesDecoder {
                         .filter(Value::is_object)
                         .unwrap_or_else(|| json!({}));
                     let stated = response.get("status").and_then(Value::as_str);
-                    if let Some(status) = terminal_status(&kind, stated).map(str::to_owned)
+                    if let Some(status) = terminal_status(&kind, stated)
                         && let Some(fields) = response.as_object_mut()
                     {
-                        fields.insert("status".to_owned(), json!(status));
+                        fields.insert("status".to_owned(), Value::from(status));
                     }
                     self.finish(response, out)
                 }

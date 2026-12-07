@@ -75,10 +75,10 @@ impl Response {
             .cloned()
             .unwrap_or_else(|| json!({}));
         let stated = response.get("status").and_then(Value::as_str);
-        if let Some(status) = super::terminal_status(kind, stated).map(str::to_owned) {
+        if let Some(status) = super::terminal_status(kind, stated) {
             self.terminal = true;
             if let Some(fields) = response.as_object_mut() {
-                fields.insert("status".to_owned(), json!(status));
+                fields.insert("status".to_owned(), Value::from(status));
             }
         }
         self.response = Some(response);

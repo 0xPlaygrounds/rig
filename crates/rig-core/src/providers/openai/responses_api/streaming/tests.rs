@@ -1542,8 +1542,8 @@ fn response_incomplete_is_incomplete_whatever_its_status_says() {
 }
 
 /// `response.completed` is a completed turn when its body states a status
-/// still in flight, and keeps an `incomplete` or `failed` status its body
-/// states, in the decoder and the rebuilt document alike.
+/// still in flight, and keeps an `incomplete`, `failed` or `cancelled` status
+/// its body states, in the decoder and the rebuilt document alike.
 #[test]
 fn response_completed_keeps_a_terminal_status_its_body_states() {
     use crate::message::StopReason;
@@ -1560,6 +1560,7 @@ fn response_completed_keeps_a_terminal_status_its_body_states() {
             Some(("error", json!({"code": "server_error", "message": "boom"}))),
             "failed",
         ),
+        ("cancelled", None, "cancelled"),
     ];
     for (stated, detail, status) in cases {
         let mut response = sample_response(stated);
