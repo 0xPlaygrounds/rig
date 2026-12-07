@@ -476,6 +476,36 @@ async fn a_create_refused_while_opening_keeps_the_providers_message() {
     );
 }
 
+/// A request that reads a cache differs from the encoded one in its body
+/// alone: it keeps the HTTP version and the request extensions.
+#[tokio::test]
+async fn a_cached_send_keeps_its_http_version_and_extensions() {
+    use crate::driver::{Exchange, Transport};
+    use crate::wire::{Mode, Wire};
+
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let transport = Phased::default();
+    let model = transport.warmed(&book).await;
+    let mut payload = model.wire.encode(ask(1), Mode::Unary).expect("encodes");
+    *payload.request.version_mut() = http::Version::HTTP_2;
+    payload.request.extensions_mut().insert(Marker);
+    let exchange = Exchange {
+        mode: Mode::Unary,
+        extensions: http::Extensions::new(),
+    };
+    let sent = model.transport.send(payload, exchange).await;
+
+    assert!(sent.is_ok());
+    assert_eq!(
+        crate::lock(&transport.server.0).1.last(),
+        Some(&Some("cachedContents/cache-1".to_owned()))
+    );
+    assert_eq!(
+        crate::lock(&transport.seen).last(),
+        Some(&(http::Version::HTTP_2, true))
+    );
+}
+
 /// A late 403, retire or extend for an old cache leaves the replacement
 /// that took its digest as it is. The old cache stays the book's to delete:
 /// it may still be alive on the server, so closing the book deletes it too.

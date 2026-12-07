@@ -112,25 +112,6 @@ fn model_of(path: &str) -> Option<String> {
     matches!(verb, "generateContent" | "streamGenerateContent").then(|| model.to_owned())
 }
 
-/// `payload` with `bytes` as its body.
-fn with_body(payload: &Encoded, bytes: Vec<u8>) -> Result<Encoded, ProviderError> {
-    let mut builder = http::Request::builder()
-        .method(payload.request.method().clone())
-        .uri(payload.request.uri().clone());
-    for (name, value) in payload.request.headers() {
-        builder = builder.header(name, value);
-    }
-    let request = builder
-        .body(Body::Bytes(bytes))
-        .map_err(|error| ProviderError::request(error.to_string()))?;
-    Ok(Encoded {
-        request,
-        framing: payload.framing,
-        request_id_header: payload.request_id_header,
-        relaxed_content_type: payload.relaxed_content_type,
-    })
-}
-
 /// Whether the provider said the cache `error` is about is gone.
 fn gone(error: &ProviderError) -> bool {
     use http::StatusCode;
@@ -382,7 +363,16 @@ where
             // A request that reads a cache keeps the encoded one to resend
             // inline; any other goes out as encoded.
             let (sent, inline) = match read.as_ref().and_then(|lease| stripped(&parsed, lease)) {
-                Some(body) => (with_body(&payload, body)?, Some(payload)),
+                Some(body) => {
+                    let (parts, original) = payload.request.into_parts();
+                    let request = http::Request::from_parts(parts.clone(), Body::Bytes(body));
+                    let inline = http::Request::from_parts(parts, original);
+                    let inline = Encoded {
+                        request: inline,
+                        ..payload
+                    };
+                    (Encoded { request, ..payload }, Some(inline))
+                }
                 None => {
                     read = None;
                     (payload, None)
