@@ -152,6 +152,45 @@ pub(crate) const fn effort_wire(effort: Effort, allow_max: bool) -> &'static str
     }
 }
 
+/// Sums `input` and `output` tokens when both are reported.
+pub(crate) fn sum_io(input: Option<u64>, output: Option<u64>) -> Option<u64> {
+    input.zip(output).map(|(input, output)| input + output)
+}
+
+/// The harness task's ends of the channels wired into [`Running`].
+pub(crate) struct Ends {
+    pub prompted: mpsc::UnboundedReceiver<Prompt>,
+    pub steered: mpsc::UnboundedReceiver<Steer>,
+    pub stopped: mpsc::UnboundedReceiver<u64>,
+    pub events: mpsc::UnboundedSender<Event>,
+    pub stderr: Stderr,
+}
+
+/// Wires the four harness channels, stderr follower, and child handle into a
+/// [`Running`] session and its task-side [`Ends`].
+pub(crate) fn arm(process: Process, stderr: tokio::process::ChildStderr) -> (Running, Ends) {
+    let (prompts, prompted) = mpsc::unbounded_channel();
+    let (steers, steered) = mpsc::unbounded_channel();
+    let (stops, stopped) = mpsc::unbounded_channel();
+    let (events, reported) = mpsc::unbounded_channel();
+    (
+        Running {
+            prompts,
+            steers: Some(steers),
+            stops,
+            events: reported,
+            _alive: Box::new(process),
+        },
+        Ends {
+            prompted,
+            steered,
+            stopped,
+            events,
+            stderr: Stderr::follow(stderr),
+        },
+    )
+}
+
 /// What a harness reports while it answers a prompt.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Event {

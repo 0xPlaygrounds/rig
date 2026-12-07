@@ -31,6 +31,29 @@ const LOCK: &str = "rig.lock";
 /// Prefix of a session's directory, before the process that made it.
 const PREFIX: &str = "rig-bridge-";
 
+/// Creates `root` (mode `0700` on Unix) and a fresh `rig-bridge-<pid>-<id>`
+/// child directory inside it.
+pub(crate) fn private_dir(root: &Path) -> std::io::Result<PathBuf> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(root)?;
+    let path = root.join(format!(
+        "{PREFIX}{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    builder.recursive(false);
+    builder.create(&path)?;
+    Ok(path)
+}
+
+/// The owning process id of a `rig-bridge-<pid>-*` directory name.
+pub(crate) fn bridge_pid(name: &str) -> Option<u32> {
+    name.strip_prefix(PREFIX)?.split_once('-')?.0.parse().ok()
+}
+
 /// How long an unused saved session is kept before startup pruning removes it.
 const MAX_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
@@ -52,15 +75,7 @@ pub(crate) struct SessionDir {
 impl SessionDir {
     /// A new, empty directory under `root`.
     pub(crate) fn create(root: &Path) -> std::io::Result<Self> {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(root)?;
-        let id = uuid::Uuid::new_v4().simple();
-        let path = root.join(format!("{PREFIX}{}-{id}", std::process::id()));
-        builder.recursive(false);
-        builder.create(&path)?;
+        let path = private_dir(root)?;
         let lock = locked(&path).ok_or_else(|| std::io::Error::other("it is in use"))?;
         Ok(Self {
             path,
@@ -210,13 +225,7 @@ fn prune_with(root: &Path, now: SystemTime, max_age: Option<Duration>, max_kept:
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
-        let Some(made_by) = name.to_str().and_then(|name| {
-            name.strip_prefix(PREFIX)?
-                .split_once('-')?
-                .0
-                .parse::<u32>()
-                .ok()
-        }) else {
+        let Some(made_by) = name.to_str().and_then(bridge_pid) else {
             continue;
         };
 

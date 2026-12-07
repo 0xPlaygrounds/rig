@@ -351,3 +351,38 @@ fn drain_signals_emits_notice_and_releases_keep_running_holder() {
         .collect();
     assert_eq!(texts, vec![(Some(agent), "usage report")]);
 }
+
+#[test]
+fn format_status_footer_lists_all_four_subcommands() {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
+        return;
+    };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let root = std::env::temp_dir().join(format!("rig-bridge-status-{}", std::process::id()));
+    let bridge = Arc::new(crate::session::Bridge::new(
+        rt.handle().clone(),
+        Processes::default(),
+        1,
+        None,
+        root.join("scratch"),
+        root.join("kept"),
+    ));
+    let handle = super::BridgeHandle {
+        bridge,
+        processes: Processes::default(),
+        installed: Vec::new(),
+        signals: tx,
+    };
+    let status = super::format_status(&handle);
+    for subcommand in [
+        "/bridge status",
+        "/bridge usage",
+        "/bridge reset",
+        "/bridge prune",
+    ] {
+        assert!(
+            status.contains(subcommand),
+            "missing {subcommand} in:\n{status}"
+        );
+    }
+}

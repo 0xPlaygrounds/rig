@@ -19,10 +19,10 @@ use rig_harness::rig_core::completion::{FinishReason, Usage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::harness::{
-    Event, Harness, Launch, Part, Prompt, Running, Stderr, Steer, effort_wire, note, spawn,
+    Event, Harness, Launch, Part, Running, arm, effort_wire, note, spawn, sum_io,
 };
 
 #[cfg(test)]
@@ -126,11 +126,7 @@ impl Harness for Claude {
             command.env_remove(name);
         }
         let (process, pipes) = spawn(command)?;
-        let (prompts, mut prompted) = mpsc::unbounded_channel::<Prompt>();
-        let (steers, mut steered) = mpsc::unbounded_channel::<Steer>();
-        let (stops, mut stopped) = mpsc::unbounded_channel::<u64>();
-        let (events, reported) = mpsc::unbounded_channel();
-        let stderr = Stderr::follow(pipes.stderr);
+        let (running, mut ends) = arm(process, pipes.stderr);
         tokio::spawn(async move {
             let mut stdin = pipes.stdin;
             let mut reader = Reader::default();
@@ -152,7 +148,7 @@ impl Harness for Claude {
                 // A prompt is taken before a stop, which may be the one for it.
                 tokio::select! {
                     biased;
-                    prompt = prompted.recv() => {
+                    prompt = ends.prompted.recv() => {
                         let Some(prompt) = prompt else {
                             return;
                         };
@@ -172,7 +168,7 @@ impl Harness for Claude {
                             break;
                         }
                     }
-                    Some(steer) = steered.recv() => {
+                    Some(steer) = ends.steered.recv() => {
                         // A program that does not say when it holds a line
                         // cannot say whether its turn took this one.
                         if !reader.reports {
@@ -188,7 +184,7 @@ impl Harness for Claude {
                             break;
                         }
                     }
-                    Some(stop) = stopped.recv() => {
+                    Some(stop) = ends.stopped.recv() => {
                         stopped_to = stopped_to.max(stop);
                         // A stop for a turn that is over stops nothing.
                         if stop != turn || !answering {
@@ -200,7 +196,7 @@ impl Harness for Claude {
                         // goes on written out, the message in it.
                         if !reader.held.is_empty() || !reader.offered.is_empty() {
                             let unread = "it was stopped with a message of the user's unread";
-                            let _ = events.send(Event::Done(Err(unread.to_owned())));
+                            let _ = ends.events.send(Event::Done(Err(unread.to_owned())));
                             continue;
                         }
                         let line = interrupts(&mut reader);
@@ -212,7 +208,7 @@ impl Harness for Claude {
                         Ok(Some(line)) => {
                             for event in reader.read(&line) {
                                 answering &= !matches!(event, Event::Done(_) | Event::Stopped);
-                                if events.send(event).is_err() {
+                                if ends.events.send(event).is_err() {
                                     return;
                                 }
                             }
@@ -222,16 +218,10 @@ impl Harness for Claude {
                 }
             }
             // The program is gone: a prompt it left open failed.
-            let why = stderr.explain("claude exited").await;
-            let _ = events.send(Event::Done(Err(why)));
+            let why = ends.stderr.explain("claude exited").await;
+            let _ = ends.events.send(Event::Done(Err(why)));
         });
-        Ok(Running {
-            prompts,
-            steers: Some(steers),
-            stops,
-            events: reported,
-            _alive: Box::new(process),
-        })
+        Ok(running)
     }
 }
 
@@ -433,10 +423,7 @@ impl Counted {
         usage.cached_input_tokens = read;
         usage.cache_creation_input_tokens = written;
         usage.reasoning_tokens = self.output_tokens_details.thinking_tokens;
-        usage.total_tokens = usage
-            .input_tokens
-            .zip(usage.output_tokens)
-            .map(|(input, output)| input + output);
+        usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens);
         usage
     }
 }
