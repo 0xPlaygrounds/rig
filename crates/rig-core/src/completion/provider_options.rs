@@ -377,17 +377,11 @@ impl ProviderOptions {
 /// `sections` without its empty sections, or `None` when one is not an
 /// object.
 fn non_empty_sections(sections: Map<String, Value>) -> Option<Map<String, Value>> {
-    let mut kept = Map::new();
-    for (name, section) in sections {
-        match section {
-            Value::Object(fields) if fields.is_empty() => {}
-            Value::Object(fields) => {
-                kept.insert(name, Value::Object(fields));
-            }
-            _ => return None,
-        }
-    }
-    Some(kept)
+    sections
+        .into_iter()
+        .filter(|(_, section)| !section.as_object().is_some_and(Map::is_empty))
+        .map(|(name, section)| section.is_object().then_some((name, section)))
+        .collect()
 }
 
 impl fmt::Debug for Entry {

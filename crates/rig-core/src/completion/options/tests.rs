@@ -463,3 +463,21 @@ fn move_last_keeps_the_last_rewrite_and_survives_catalog_refusals() -> anyhow::R
     );
     Ok(())
 }
+
+#[test]
+fn non_object_additional_params_with_provider_tool_are_refused() {
+    let target = Fake(answers);
+    for invalid in [json!(["x"]), json!(true), json!(7), json!("oops")] {
+        let request = crate::completion::CompletionRequest::new("hi")
+            .additional_params(invalid.clone())
+            .provider_tool(crate::completion::ProviderToolDefinition::new("web_search"));
+        let error = request_params(&target, &request, base, RawAt::Top, &[])
+            .expect_err("non-object additional_params must fail encoding");
+        assert!(
+            error
+                .to_string()
+                .contains("`additional_params` must be a JSON object"),
+            "{invalid}: {error}"
+        );
+    }
+}

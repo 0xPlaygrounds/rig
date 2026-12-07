@@ -554,13 +554,12 @@ impl CompletionResponse {
     /// order with its origin and stop, or `None` for an
     /// empty choice.
     pub fn message(&self) -> Option<Message> {
-        if self.choice.is_empty() {
-            return None;
-        }
-        Some(Message::Assistant(AssistantMessage {
-            content: self.choice.clone(),
-            ..self.head()
-        }))
+        (!self.choice.is_empty()).then(|| {
+            Message::Assistant(AssistantMessage {
+                content: self.choice.clone(),
+                ..self.head()
+            })
+        })
     }
 
     /// The turn this response began, holding `content`, for a runtime that
@@ -610,20 +609,16 @@ impl CompletionResponse {
     }
 }
 
-/// Deserialization shape routed through builders for finish-reason reconciliation
-/// and empty-identifier normalization.
+/// Deserialization shape routed through normalization for finish-reason
+/// reconciliation and empty-identifier stripping.
 #[derive(Deserialize)]
 struct CompletionResponseRepr {
     choice: Vec<AssistantContent>,
     usage: Usage,
     origin: Origin,
-    #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
     aborted: Option<String>,
-    #[serde(default)]
     provider_request_id: Option<String>,
-    #[serde(default)]
     finish_reason: Option<FinishReason>,
     #[serde(default)]
     accepts_unknown_finish_reasons: bool,
@@ -634,29 +629,25 @@ struct CompletionResponseRepr {
 
 impl From<CompletionResponseRepr> for CompletionResponse {
     fn from(repr: CompletionResponseRepr) -> Self {
-        let CompletionResponseRepr {
-            choice,
-            usage,
-            mut origin,
-            error,
-            aborted,
-            provider_request_id,
-            finish_reason,
-            accepts_unknown_finish_reasons,
-            unfinished_calls,
-            raw,
-        } = repr;
         use crate::provider_response::reported;
-        origin.response_id = reported(origin.response_id);
-        origin.response_model = reported(origin.response_model);
-        let mut response =
-            Self::new(choice, usage, origin, raw).with_optional_finish_reason(finish_reason);
-        response.error = error;
-        response.aborted = aborted;
-        response.provider_request_id = reported(provider_request_id);
-        response.accepts_unknown_finish_reasons = accepts_unknown_finish_reasons;
-        response.unfinished_calls = unfinished_calls;
-        response
+        let origin = Origin {
+            response_id: reported(repr.origin.response_id),
+            response_model: reported(repr.origin.response_model),
+            ..repr.origin
+        };
+        Self {
+            choice: repr.choice,
+            usage: repr.usage,
+            origin,
+            error: repr.error,
+            aborted: repr.aborted,
+            provider_request_id: reported(repr.provider_request_id),
+            finish_reason: None,
+            accepts_unknown_finish_reasons: repr.accepts_unknown_finish_reasons,
+            unfinished_calls: repr.unfinished_calls,
+            raw: repr.raw,
+        }
+        .with_optional_finish_reason(repr.finish_reason)
     }
 }
 
@@ -1407,27 +1398,22 @@ impl CompletionRequest {
             ));
         }
 
-        let empty_message = |role: &str, index: usize| {
-            ProviderError::request(format!(
+        if let Some((index, role)) =
+            self.chat_history
+                .iter()
+                .enumerate()
+                .find_map(|(index, message)| match &**message {
+                    Message::User { content } if content.is_empty() => Some((index, "user")),
+                    Message::Assistant(turn) if turn.content.is_empty() => {
+                        Some((index, "assistant"))
+                    }
+                    Message::System { .. } | Message::User { .. } | Message::Assistant(_) => None,
+                })
+        {
+            return Err(ProviderError::request(format!(
                 "{role} message at index {index} has no content; \
                  providers reject empty content blocks"
-            ))
-        };
-
-        for (index, message) in self.chat_history.iter().enumerate() {
-            match &**message {
-                Message::System { .. } => {}
-                Message::Assistant(AssistantMessage { content, .. }) => {
-                    if content.is_empty() {
-                        return Err(empty_message("assistant", index));
-                    }
-                }
-                Message::User { content } => {
-                    if content.is_empty() {
-                        return Err(empty_message("user", index));
-                    }
-                }
-            }
+            )));
         }
 
         Ok(())
@@ -1498,30 +1484,23 @@ fn merge_provider_tools_into_additional_params(
         return additional_params;
     }
 
-    let mut provider_tools_json = provider_tools
-        .into_iter()
-        .map(|ProviderToolDefinition { kind, mut config }| {
-            // Force the provider tool type from the strongly-typed field.
-            config.insert("type".to_string(), serde_json::Value::String(kind));
-            serde_json::Value::Object(config)
-        })
-        .collect::<Vec<_>>();
-
     let mut params_map = match additional_params {
+        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
         Some(serde_json::Value::Object(map)) => map,
-        Some(serde_json::Value::Bool(stream)) => {
-            let mut map = serde_json::Map::new();
-            map.insert("stream".to_string(), serde_json::Value::Bool(stream));
-            map
-        }
-        _ => serde_json::Map::new(),
+        Some(other) => return Some(other),
     };
 
     let mut merged_tools = match remove_preserving_order(&mut params_map, "tools") {
         Some(serde_json::Value::Array(existing)) => existing,
         _ => Vec::new(),
     };
-    merged_tools.append(&mut provider_tools_json);
+    merged_tools.extend(provider_tools.into_iter().map(
+        |ProviderToolDefinition { kind, mut config }| {
+            // Force the provider tool type from the strongly-typed field.
+            config.insert("type".to_string(), serde_json::Value::String(kind));
+            serde_json::Value::Object(config)
+        },
+    ));
     params_map.insert("tools".to_string(), serde_json::Value::Array(merged_tools));
     Some(serde_json::Value::Object(params_map))
 }
@@ -1633,13 +1612,17 @@ impl CompletionRequest {
 
     /// Add a provider-hosted tool: appended to `additional_params.tools`,
     /// so a later [`Self::additional_params`] with a `tools` key replaces
-    /// it.
+    /// it. If `additional_params` is already an invalid non-null, non-object
+    /// value, it is preserved unchanged so request encoding rejects it
+    /// rather than silently discarding it.
     pub fn provider_tool(self, tool: ProviderToolDefinition) -> Self {
         self.provider_tools(vec![tool])
     }
 
     /// Add provider-hosted tools in order: appended to
-    /// `additional_params.tools`.
+    /// `additional_params.tools`. If `additional_params` is already an
+    /// invalid non-null, non-object value, it is preserved unchanged so
+    /// request encoding rejects it rather than silently discarding it.
     pub fn provider_tools(mut self, tools: Vec<ProviderToolDefinition>) -> Self {
         self.additional_params =
             merge_provider_tools_into_additional_params(self.additional_params.take(), tools);

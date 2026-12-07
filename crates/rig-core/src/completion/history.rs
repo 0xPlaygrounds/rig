@@ -1080,23 +1080,21 @@ fn leading_system(history: Vec<Message>) -> Vec<Message> {
     if !has_later_system(&history) {
         return history;
     }
-    let (system, rest): (Vec<Message>, Vec<Message>) = history
-        .into_iter()
-        .partition(|message| matches!(message, Message::System { .. }));
-    let prompt: Vec<String> = system
+    let mut prompt = Vec::new();
+    let rest: Vec<Message> = history
         .into_iter()
         .filter_map(|message| match message {
-            Message::System { content } => Some(content),
-            Message::User { .. } | Message::Assistant(_) => None,
+            Message::System { content } => {
+                prompt.push(content);
+                None
+            }
+            other => Some(other),
         })
         .collect();
-    let mut history = Vec::with_capacity(rest.len() + 1);
-    if !prompt.is_empty() {
-        history.push(Message::system(prompt.join("\n\n")));
-    }
     // Moving a system message out may leave two user messages adjacent.
-    history.extend(merge_users(rest));
-    history
+    std::iter::once(Message::system(prompt.join("\n\n")))
+        .chain(merge_users(rest))
+        .collect()
 }
 
 /// Call ids as the target sends them. Every provider id in the adapted

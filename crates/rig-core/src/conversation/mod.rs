@@ -605,8 +605,7 @@ impl Conversation {
 
     /// The identity of entry `at` beyond this conversation.
     pub fn key(&self, at: usize) -> Option<MessageKey> {
-        let meta = self.meta.get(at)?;
-        Some(MessageKey {
+        self.meta.get(at).map(|meta| MessageKey {
             made: meta.made,
             id: meta.id,
         })
@@ -987,16 +986,11 @@ impl Conversation {
         let mut rewritten = rewritten.into_iter().peekable();
         let entries: Vec<Entry> = (first..=last)
             .filter_map(|at| match rewritten.next_if(|(next, ..)| *next == at) {
-                Some((_, id, message)) => Some(Entry {
+                Some((_, id, message)) => self.entry(at).map(|entry| Entry {
                     message: Arc::new(message),
-                    author: self.author(at).cloned(),
                     id: Some(id),
                     made: None,
-                    facts: self
-                        .meta
-                        .get(at)
-                        .map(|meta| meta.facts.clone())
-                        .unwrap_or_default(),
+                    ..entry
                 }),
                 None => self.entry(at),
             })

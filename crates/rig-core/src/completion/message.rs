@@ -231,7 +231,9 @@ impl AssistantContent {
     }
 
     /// This block without its provider item: what a different provider can
-    /// use, and what its fingerprint covers. The item is not copied.
+    /// use, and what its fingerprint covers. For typed blocks, copies the
+    /// canonical fields without copying the native provider item; opaque
+    /// blocks are cloned unchanged.
     pub fn canonical(&self) -> Self {
         match self {
             Self::Text(text) => Self::Text(Text {
@@ -905,11 +907,9 @@ impl DocumentSourceKind {
 impl std::fmt::Display for DocumentSourceKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Url(string) => write!(f, "{string}"),
-            Self::Base64(string) => write!(f, "{string}"),
-            Self::FileId(string) => write!(f, "{string}"),
-            Self::Raw(_) => write!(f, "<binary data>"),
-            Self::Unknown => write!(f, "<unknown>"),
+            Self::Url(string) | Self::Base64(string) | Self::FileId(string) => f.write_str(string),
+            Self::Raw(_) => f.write_str("<binary data>"),
+            Self::Unknown => f.write_str("<unknown>"),
         }
     }
 }
@@ -1101,14 +1101,14 @@ impl Message {
         let Message::Assistant(reply) = self else {
             return None;
         };
-        let mut parts = Vec::new();
-        for item in reply.content.iter() {
-            match item {
-                AssistantContent::Text(text) => parts.push(text.text.as_str()),
-                AssistantContent::ToolCall(_) => return None,
-                _ => {}
-            }
+        if reply.tool_calls().next().is_some() {
+            return None;
         }
+        let parts: Vec<&str> = reply
+            .content
+            .iter()
+            .filter_map(AssistantContent::as_text)
+            .collect();
         let text = parts.join("\n\n");
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_owned())
@@ -1117,16 +1117,11 @@ impl Message {
     /// Clones the first text block of a user message, or returns `None`.
     pub fn rag_text(&self) -> Option<String> {
         match self {
-            Message::User { content } => {
-                for item in content.iter() {
-                    if let UserContent::Text(Text { text, .. }) = item {
-                        return Some(text.clone());
-                    }
-                }
-                None
-            }
-            Message::System { .. } => None,
-            _ => None,
+            Message::User { content } => content
+                .iter()
+                .find_map(UserContent::as_text)
+                .map(str::to_owned),
+            Message::System { .. } | Message::Assistant(_) => None,
         }
     }
 
