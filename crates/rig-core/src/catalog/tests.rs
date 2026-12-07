@@ -1423,7 +1423,7 @@ fn a_models_dev_refresh_updates_what_rig_does_not_pin() {
 
     assert_eq!(
         pinned("anthropic", "claude-sonnet-4-5"),
-        [row::Pinned::ReasoningOptions]
+        [row::Pinned("reasoning_options".to_owned())]
     );
     let before = spec(builtin, "anthropic", "claude-sonnet-4-5");
     let after = spec(&refreshed, "anthropic", "claude-sonnet-4-5");
@@ -1632,4 +1632,70 @@ fn a_models_dev_refresh_follows_the_api_a_model_moves_to() {
         sent_to(&refreshed, "glm-5.3"),
         (Some(Format::Anthropic), false)
     );
+}
+
+/// Every key of a row but `rig` pins, `limit` and `cost` by part, and
+/// nothing else does.
+#[test]
+fn every_row_key_pins_and_nothing_else_does() {
+    for key in ["canonical_model_id", "name", "limit.input", "cost.tiers"] {
+        let read = serde_json::from_value::<row::Pinned>(key.into());
+        assert_eq!(read.ok(), Some(row::Pinned(key.to_owned())), "{key}");
+    }
+    for key in ["rig", "limit", "cost", "limit.size", "name.first", "id"] {
+        let read = serde_json::from_value::<row::Pinned>(key.into());
+        assert!(read.is_err(), "{key}");
+    }
+}
+
+/// A pinned key stays through a refresh, `canonical_model_id` and a part of
+/// `limit` among them, and what is not pinned follows the fetched copy.
+#[test]
+fn a_pinned_canonical_model_id_and_limit_part_stay_through_a_refresh() {
+    let base = strict(
+        r#"{"anthropic": {"models": {"claude-x-pin": {
+          "name": "X", "canonical_model_id": "claude-x", "tool_call": true,
+          "reasoning": false, "modalities": {"input": ["text"]},
+          "limit": {"context": 1000, "output": 100},
+          "rig": {"pinned": ["canonical_model_id", "limit.context"]}
+        }}}}"#,
+    )
+    .expect("reads");
+    let fetched = models_dev(
+        r#"{"anthropic": {"models": {"claude-x-pin": {
+          "name": "Y", "canonical_model_id": "other", "limit": {"context": 5, "output": 7}
+        }}}}"#,
+    )
+    .expect("reads");
+    let refreshed = base.with_models_dev(&fetched);
+    let after = spec(&refreshed, "anthropic", "claude-x-pin");
+    assert_eq!(
+        after.details.canonical_model_id.as_deref(),
+        Some("claude-x")
+    );
+    assert_eq!(
+        (after.context_window, after.max_output_tokens),
+        (Some(1000), Some(7))
+    );
+    assert_eq!(after.display_name, "Y");
+    assert!(after.tools, "a key the copy leaves out stays");
+}
+
+/// A row reads back from the JSON it writes, which is what a merge relies
+/// on: every row of the checked-in data, and the row of every spec.
+#[test]
+fn every_row_reads_back_from_what_it_writes() {
+    for entry in Catalog::builtin().entries.iter() {
+        for row in [Row::clone(&entry.row), Row::from_spec(&entry.spec)] {
+            let written = row.to_json();
+            let read: Row = serde_json::from_value(written.clone()).expect("reads back");
+            assert_eq!(read.to_json(), written, "{}", entry.spec.id);
+            assert_eq!(
+                row.clone().overlay(row).to_json(),
+                written,
+                "{}",
+                entry.spec.id
+            );
+        }
+    }
 }
