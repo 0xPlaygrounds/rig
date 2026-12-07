@@ -57,7 +57,7 @@ impl Channel {
             let opened = |cx: &mut Context<'_>| {
                 self.shared.poll(cx, |peer| match &peer.stack.state {
                     state if state.open => Poll::Ready(Ok(())),
-                    state if state.ended => Poll::Ready(Err(Error::Closed)),
+                    state if state.ended || state.shut => Poll::Ready(Err(Error::Closed)),
                     _ => Poll::Pending,
                 })
             };
