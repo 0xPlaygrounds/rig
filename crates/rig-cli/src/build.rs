@@ -181,6 +181,11 @@ pub fn compile(
     };
     let built = compile_logged(launch, &plugins, &source, &mut log)
         .and_then(|()| stage(launch, staged, staging));
+    recorded(log, built)
+}
+
+/// Records a build that succeeded, or fails `built` at [`FailedAt::Build`].
+fn recorded(mut log: BuildLog, built: Result<()>) -> std::result::Result<(), BuildFailure> {
     match built {
         Ok(()) => {
             log.record("build succeeded");
@@ -307,13 +312,7 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
         Ok(())
     })();
     put_back_logged(home, &mut log);
-    match built {
-        Ok(()) => {
-            log.record("build succeeded");
-            Ok(())
-        }
-        Err(failure) => Err(log.fail(FailedAt::Build, &*failure)),
-    }
+    recorded(log, built)
 }
 
 /// The agent project's lock files a safe build changes: its `Cargo.lock`
