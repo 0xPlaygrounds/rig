@@ -263,12 +263,7 @@ impl<'a> IntoIterator for &'a EffectLog {
 /// Sorting makes identity independent of JSON map insertion order.
 pub fn stable_hash<T: Serialize>(value: &T) -> Result<u64, serde_json::Error> {
     let json = to_canonical_string(&serde_json::to_value(value)?);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in json.into_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Ok(hash)
+    Ok(crate::fnv1a64(json.as_bytes()))
 }
 
 /// `log` with each rig-issued call id (a random uuid) renamed, in order of

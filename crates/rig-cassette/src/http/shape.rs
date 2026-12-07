@@ -21,13 +21,6 @@
 //! let spec = CassetteSpec::new("chat").shape_matched();
 //! assert_eq!(spec.scenario(), "chat");
 //! ```
-#![deny(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
 
 use std::collections::BTreeSet;
 use std::path::Path;

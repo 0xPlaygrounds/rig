@@ -1,6 +1,12 @@
 use super::*;
 use serde_json::json;
 
+impl Scrubber {
+    fn learn_url(&mut self, uri: &str) {
+        self.learn_url_from(uri, SecretSource::Wire);
+    }
+}
+
 #[test]
 fn credentials_are_learned_from_each_wire_representation() {
     let mut scrubber = Scrubber::new(Purpose::Traffic);
@@ -3684,4 +3690,20 @@ fn the_last_check_finds_a_secret_under_any_four_layers() {
         assert!(!scrubber.finds(&json!([clean])), "{clean}");
     }
     assert_eq!(missed, [""; 0]);
+}
+
+#[test]
+fn multibyte_utf8_delimiter_before_team_uuid_is_scrubbed() {
+    let uuid = "12345678-1234-1234-1234-123456789abc";
+    let mut scrubber = Scrubber::default();
+    for text in [
+        format!("Your account\u{2014}team {uuid}"),
+        format!("\u{201c}team {uuid}"),
+    ] {
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(
+            !scrubbed.contains(uuid),
+            "team UUID leaked after multi-byte UTF-8 delimiter: {scrubbed}"
+        );
+    }
 }

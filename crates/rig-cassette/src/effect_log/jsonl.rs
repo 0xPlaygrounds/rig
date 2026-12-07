@@ -1012,6 +1012,7 @@ pub fn read_outcomes_from(lines: impl BufRead) -> io::Result<Vec<EffectRecord>> 
         }
         let mut record: Value = serde_json::from_str(&line)?;
         if record.get("header").is_some() {
+            let _: HeaderLine<LogHeader> = from_value(&record)?;
             continue;
         }
         if record.get("after").is_some() {
@@ -1062,13 +1063,17 @@ fn delta(merged: &LogHeader, header: &LogHeader) -> LogHeader {
             .map(|(key, family)| (key.clone(), *family))
             .collect()
     };
+    fn diff_map<K: Ord + Clone, V: PartialEq + Clone>(
+        new: &BTreeMap<K, V>,
+        old: &BTreeMap<K, V>,
+    ) -> BTreeMap<K, V> {
+        new.iter()
+            .filter(|(k, v)| old.get(*k) != Some(*v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
     LogHeader {
-        stream_errors: header
-            .stream_errors
-            .iter()
-            .filter(|(id, errors)| merged.stream_errors.get(*id) != Some(*errors))
-            .map(|(id, errors)| (*id, errors.clone()))
-            .collect(),
+        stream_errors: diff_map(&header.stream_errors, &merged.stream_errors),
         run_spec: header
             .run_spec
             .filter(|spec| merged.run_spec != Some(*spec)),
@@ -1085,12 +1090,7 @@ fn delta(merged: &LogHeader, header: &LogHeader) -> LogHeader {
             header.hooks.clone()
         },
         required: unknown(&header.required, &merged.required),
-        programs: header
-            .programs
-            .iter()
-            .filter(|(scope, program)| merged.programs.get(*scope) != Some(*program))
-            .map(|(scope, program)| (scope.clone(), program.clone()))
-            .collect(),
+        programs: diff_map(&header.programs, &merged.programs),
     }
 }
 

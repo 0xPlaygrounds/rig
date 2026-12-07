@@ -192,6 +192,12 @@ impl Player {
         }
     }
 
+    /// Stop delivering entries (e.g. a timed-out dial) while keeping all
+    /// untaken entries visible to [`Self::unplayed`].
+    pub(crate) fn cancel(&mut self) {
+        self.released = self.tape.len();
+    }
+
     /// Read the next readable `down` entry. `Ok(None)` is the stream's end,
     /// after the last one; `Err` is an entry that was not released yet.
     pub(crate) fn take(&mut self) -> Result<Option<Entry>, ()> {

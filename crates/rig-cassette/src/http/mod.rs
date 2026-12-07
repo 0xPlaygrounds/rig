@@ -14,15 +14,6 @@
 //! let spec = CassetteSpec::new("completion");
 //! assert_eq!(spec.scenario(), "completion");
 //! ```
-// This test-support engine reports invalid fixtures and replay mismatches as assertions.
-#![allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::panic_in_result_fn,
-    clippy::unreachable
-)]
 #![warn(missing_docs)]
 
 use crate::scrub::{
@@ -197,6 +188,7 @@ pub enum CassetteMode {
 impl CassetteMode {
     /// Read `RIG_PROVIDER_TEST_MODE`, defaulting to replay when unset or non-Unicode.
     /// Panics for values other than `record` or `replay`, ignoring case.
+    #[allow(clippy::panic)]
     pub fn current() -> Self {
         match std::env::var(MODE_ENV) {
             Ok(value) if value.eq_ignore_ascii_case("record") => Self::Record,
@@ -308,8 +300,12 @@ impl DirectRecorder {
             impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
         >,
     ) {
-        let request_headers: Vec<_> = request.headers.into_iter().collect();
-        let response_headers: Vec<_> = response.headers.into_iter().collect();
+        struct AsBytes<S>(S);
+        impl<S: AsRef<str>> AsRef<[u8]> for AsBytes<S> {
+            fn as_ref(&self) -> &[u8] {
+                self.0.as_ref().as_bytes()
+            }
+        }
         let number = self.next_number();
         // The ledger sees the exchange before its reply reaches the caller.
         ledger::record_created(
@@ -327,16 +323,18 @@ impl DirectRecorder {
             DirectHttpRequest {
                 method: request.method,
                 uri: request.uri,
-                headers: request_headers
-                    .iter()
-                    .map(|(name, value)| (name.as_ref(), value.as_ref().as_bytes())),
+                headers: request
+                    .headers
+                    .into_iter()
+                    .map(|(name, value)| (name, AsBytes(value))),
                 body: request.body,
             },
             DirectHttpResponse {
                 status: response.status,
-                headers: response_headers
-                    .iter()
-                    .map(|(name, value)| (name.as_ref(), value.as_ref().as_bytes())),
+                headers: response
+                    .headers
+                    .into_iter()
+                    .map(|(name, value)| (name, AsBytes(value))),
                 body: response.body,
             },
         );
@@ -359,65 +357,24 @@ impl DirectRecorder {
         let mut scrubber = crate::lock(&self.scrubber);
         let request_headers: Vec<_> = request.headers.into_iter().collect();
         let response_headers: Vec<_> = response.headers.into_iter().collect();
-        let request_text = || {
-            request_headers.iter().map(|(name, value)| {
-                (
-                    name.as_ref(),
-                    crate::scrub::HeaderText::from(value.as_ref()),
-                )
-            })
-        };
-        let response_text = || {
-            response_headers.iter().map(|(name, value)| {
-                (
-                    name.as_ref(),
-                    crate::scrub::HeaderText::from(value.as_ref()),
-                )
-            })
-        };
         let prepared = scrubber.prepare_exchange_with_headers(
             request.uri,
-            request_text(),
+            header_texts(&request_headers),
             crate::scrub::RequestBodyRef::Bytes(request.body),
-            response_text(),
+            header_texts(&response_headers),
             Some(response.body),
         );
         // A body the scrubber could not read whole is withheld: the cassette
         // keeps its size and content type, never its bytes.
-        let request_headers: Vec<_> = crate::scrub::recordable_pairs(request_text()).collect();
-        let response_headers: Vec<_> = crate::scrub::recordable_pairs(response_text()).collect();
-        let request_withheld = prepared.request_withheld().cloned();
-        let response_withheld = prepared.response_withheld().cloned();
-        let response_headers: Vec<_> = response_headers
-            .into_iter()
-            .map(|(name, value)| {
-                let scrubbed =
-                    prepared.scrub_response_header(&mut scrubber, name.as_ref(), value.as_ref());
-                (name, scrubbed)
-            })
-            .collect();
-        let request_body = prepared
-            .request_body
-            .map(|body| scrubber.scrub_prepared(body))
-            .unwrap_or_else(|| Bytes::copy_from_slice(request.body));
-        let response_body = prepared
-            .response_body
-            .map(|body| scrubber.scrub_prepared(body))
-            .unwrap_or_else(|| Bytes::copy_from_slice(response.body));
+        let request_headers: Vec<_> =
+            crate::scrub::recordable_pairs(header_texts(&request_headers)).collect();
+        let response_headers: Vec<_> =
+            crate::scrub::recordable_pairs(header_texts(&response_headers)).collect();
         let mut interaction = CassetteInteraction {
-            when: recorded_request(request.method, request.uri, request_headers, &request_body),
-            then: recorded_response(response.status, response_headers, &response_body),
+            when: recorded_request(request.method, request.uri, request_headers, &[]),
+            then: recorded_response(response.status, response_headers, &[]),
         };
-        if request_withheld.is_some() {
-            interaction.when.body = None;
-            interaction.when.body_encoding = BodyEncoding::Utf8;
-            interaction.when.withheld = request_withheld;
-        }
-        if response_withheld.is_some() {
-            interaction.then.body = None;
-            interaction.then.body_encoding = BodyEncoding::Utf8;
-            interaction.then.withheld = response_withheld;
-        }
+        scrubber.apply_exchange(&mut interaction, prepared, false);
         // A redirect to the provider itself is kept as its path, so replay
         // follows it to the replay server.
         let origin = uri_origin(request.uri);
@@ -430,8 +387,6 @@ impl DirectRecorder {
                 header.value = local;
             }
         }
-        scrubber.scrub_request(&mut interaction.when);
-        scrubber.scrub_response(&mut interaction.then);
         drop(scrubber);
         self.keep(number, interaction);
     }
@@ -462,10 +417,8 @@ impl DirectRecorder {
     /// An exchange whose reply did not end the way replay would serve it
     /// refuses the recording ([`incomplete`]).
     pub(crate) fn record_exchange(&self, exchange: &Exchange) {
-        let Some(status) = exchange.status else {
-            // Without it, replay would meet the request with nothing to serve,
-            // whether it failed or was cancelled before its headers.
-            let text = format!(
+        let refusal = match (exchange.status, exchange.incomplete()) {
+            (None, _) => Some(format!(
                 "the request {} {} got no reply ({})",
                 exchange.method,
                 uri_path(&exchange.uri),
@@ -473,26 +426,29 @@ impl DirectRecorder {
                     .error
                     .as_deref()
                     .unwrap_or("it was cancelled before its headers"),
-            );
-            self.refuse(self.refusal_text(exchange, &text));
-            return;
+            )),
+            (Some(_), Some(why)) => {
+                let kind = if exchange.chunks.is_some() {
+                    "streamed reply"
+                } else {
+                    "reply"
+                };
+                Some(format!(
+                    "the {kind} to {} {} {why} ({})",
+                    exchange.method,
+                    uri_path(&exchange.uri),
+                    exchange.error.as_deref().unwrap_or("no error recorded"),
+                ))
+            }
+            (Some(_), None) => None,
         };
-        if let Some(why) = exchange.incomplete() {
-            let kind = if exchange.chunks.is_some() {
-                "streamed reply"
-            } else {
-                "reply"
-            };
-            let text = format!(
-                "the {kind} to {} {} {why} ({})",
-                exchange.method,
-                uri_path(&exchange.uri),
-                exchange.error.as_deref().unwrap_or("no error recorded"),
-            );
+        if let Some(text) = refusal {
             self.refuse(self.refusal_text(exchange, &text));
             return;
         }
-        let RequestBody::Bytes(request_body) = &exchange.request_body else {
+        let (Some(status), RequestBody::Bytes(request_body)) =
+            (exchange.status, &exchange.request_body)
+        else {
             return;
         };
         let response_body = exchange.response_bytes().unwrap_or_default();
@@ -633,7 +589,7 @@ impl DirectRecorder {
         // The interactions' lock is released before the scrubber's is taken:
         // the two locks are never held together.
         crate::lock(&self.scrubber).scrub_interactions(&mut interactions);
-        Some(serialize_cassette_interactions(&interactions))
+        try_serialize_cassette_interactions(&interactions).ok()
     }
 
     /// Why the recording is refused: the recorder's own reasons, then `more`.
@@ -702,12 +658,19 @@ pub struct ProviderCassette {
     server: CassetteServer,
     cassette_path: PathBuf,
     base_path: String,
-    mode: CassetteMode,
+    clock: CassetteClock,
+}
+
+struct RecordingSession {
+    recorder: DirectRecorder,
+    proxy: Option<proxy::Proxy>,
+    /// The session's [`proxy::Raw`] transport under the recorder, which
+    /// the proxy forwards through and `direct_http` sends through.
+    http: DynHttpClient,
     provider: &'static str,
     scenario: &'static str,
-    expected_failures: Arc<AtomicU8>,
+    expected_failures: AtomicU8,
     attempt_root: PathBuf,
-    clock: CassetteClock,
     /// Whether a recording that holds a link may be written to the fixture.
     replays_links: bool,
 }
@@ -716,32 +679,24 @@ enum CassetteServer {
     /// A recording: `recorder` keeps every exchange, which reach the
     /// provider through `proxy` or, without one, through the session's
     /// [`direct_http`](ProviderCassette::direct_http) client.
-    Recording {
-        recorder: DirectRecorder,
-        proxy: Option<proxy::Proxy>,
-        /// The session's [`proxy::Raw`] transport under the recorder, which
-        /// the proxy forwards through and `direct_http` sends through.
-        http: DynHttpClient,
-    },
+    Recording(RecordingSession),
     Replay(ReplayServer),
 }
 
 impl CassetteServer {
-    /// The exchanges a recording session captured, as YAML; `None` for replay
-    /// or when nothing was exchanged.
-    fn recorded_yaml(&self) -> Option<String> {
+    fn mode(&self) -> CassetteMode {
         match self {
-            Self::Recording { recorder, .. } => recorder.recorded_yaml(),
-            Self::Replay(_) => None,
+            Self::Recording(_) => CassetteMode::Record,
+            Self::Replay(_) => CassetteMode::Replay,
         }
     }
 
     fn base_url(&self) -> String {
         match self {
-            Self::Recording {
+            Self::Recording(RecordingSession {
                 proxy: Some(proxy), ..
-            } => proxy.base_url.clone(),
-            Self::Recording { recorder, .. } => recorder.ledger.origin.clone(),
+            }) => proxy.base_url.clone(),
+            Self::Recording(session) => session.recorder.ledger.origin.clone(),
             Self::Replay(server) => server.base_url(),
         }
     }
@@ -751,7 +706,7 @@ impl fmt::Debug for ProviderCassette {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProviderCassette")
             .field("cassette_path", &self.cassette_path)
-            .field("mode", &self.mode)
+            .field("mode", &self.server.mode())
             .finish_non_exhaustive()
     }
 }
@@ -800,6 +755,7 @@ impl ProviderCassette {
     /// Start with an explicit mode and fixture path, ignoring the ambient mode.
     /// `transport` selects how recording reaches the provider. Panics with the
     /// [`CassetteError`] that [`Self::try_start_at`] would return.
+    #[allow(clippy::panic)]
     pub async fn start_at(
         transport: RecordVia,
         provider: &'static str,
@@ -899,10 +855,6 @@ impl ProviderCassette {
     /// [`Self::try_start_with_attempts`] with an explicit request snapshot
     /// mode instead of the ambient `RIG_CASSETTE_SNAPSHOTS`, and the body
     /// matching `spec` names instead of the ambient `RIG_CASSETTE_MATCHING`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the session inputs, each from a distinct public entry point"
-    )]
     async fn try_start_session(
         transport: RecordVia,
         provider: &'static str,
@@ -916,7 +868,7 @@ impl ProviderCassette {
         let scenario = spec.scenario;
         let ledger_path = attempt_root.join(ledger::LEDGER_FILE);
         let policy = CassettePolicy::for_scenario(provider, spec);
-        let upstream = UpstreamBase::parse(real_base_url, &cassette_path)?;
+        let (upstream_origin, base_path) = parse_upstream_base(real_base_url, &cassette_path)?;
         // Everything that can fail runs before the replay server exists, so
         // an error never drops an unplayed server and trips its guard.
         let replay = if mode.records() {
@@ -949,7 +901,7 @@ impl ProviderCassette {
                     path: ledger_path,
                     provider: provider.to_owned(),
                     scenario: scenario.to_owned(),
-                    origin: upstream.origin.clone(),
+                    origin: upstream_origin.clone(),
                 }),
                 refusals: Arc::default(),
                 scrubber: Arc::default(),
@@ -968,30 +920,36 @@ impl ProviderCassette {
             let proxy = match transport {
                 RecordVia::Direct => None,
                 RecordVia::Proxy => Some(
-                    proxy::Proxy::start(upstream.origin.clone(), http.clone())
+                    proxy::Proxy::start(upstream_origin, http.clone())
                         .await
                         .map_err(bind_error)?,
                 ),
             };
-            CassetteServer::Recording {
+            CassetteServer::Recording(RecordingSession {
                 recorder,
                 proxy,
                 http,
-            }
+                provider,
+                scenario,
+                expected_failures: AtomicU8::new(spec.expected_failures),
+                attempt_root,
+                replays_links: std::env::var_os(LINK_REPLAY_ENV).is_some(),
+            })
         };
 
         Ok(Self {
             server,
             cassette_path,
-            base_path: upstream.path,
-            mode,
-            provider,
-            scenario,
-            expected_failures: Arc::new(AtomicU8::new(spec.expected_failures)),
-            attempt_root,
+            base_path,
             clock,
-            replays_links: std::env::var_os(LINK_REPLAY_ENV).is_some(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_replays_links(&mut self, value: bool) {
+        if let CassetteServer::Recording(session) = &mut self.server {
+            session.replays_links = value;
+        }
     }
 
     /// The session's recorded clock: wall time while recording, the same
@@ -1012,13 +970,16 @@ impl ProviderCassette {
     /// export or parsing failures, failed safety checks, or write errors. Empty
     /// snapshots never replace a file.
     pub async fn checkpoint_recording(&self, path: &Path) -> bool {
-        let Some(yaml) = self.server.recorded_yaml() else {
+        // What a link's session may write is decided when it finishes, and not before.
+        let CassetteServer::Recording(session) = &self.server else {
             return false;
         };
-        // What a link's session may write is decided when it finishes, and not before.
-        if matches!(&self.server, CassetteServer::Recording { recorder, .. } if recorder.linked()) {
+        if session.recorder.linked() {
             return false;
         }
+        let Some(yaml) = session.recorder.recorded_yaml() else {
+            return false;
+        };
         let redacted = scrub_cassette_contents(&yaml);
         cassette_safety_failures(path, &redacted).is_empty()
             && write_cassette_atomically(path, redacted.as_bytes())
@@ -1036,9 +997,9 @@ impl ProviderCassette {
     /// it: an endpoint that redirects must record with [`RecordVia::Proxy`].
     pub fn direct_http(&self) -> DynHttpClient {
         match &self.server {
-            CassetteServer::Recording {
+            CassetteServer::Recording(RecordingSession {
                 proxy: None, http, ..
-            } => DynHttpClient::new(proxy::ProviderErrors(http.clone())),
+            }) => DynHttpClient::new(proxy::ProviderErrors(http.clone())),
             _ => DynHttpClient::new(rig_reqwest::ReqwestClient::default()),
         }
     }
@@ -1046,11 +1007,11 @@ impl ProviderCassette {
     /// Return the direct recorder only for an active direct-recording session.
     pub fn direct_recorder(&self) -> Option<DirectRecorder> {
         match &self.server {
-            CassetteServer::Recording {
+            CassetteServer::Recording(RecordingSession {
                 recorder,
                 proxy: None,
                 ..
-            } => Some(recorder.clone()),
+            }) => Some(recorder.clone()),
             _ => None,
         }
     }
@@ -1065,7 +1026,7 @@ impl ProviderCassette {
     pub fn bogus_api_key(&self) -> String {
         // Handing out a rejected credential makes the rejection the subject.
         self.expect_account_failure(AccountFailure::Auth);
-        if self.mode.records() {
+        if self.server.mode().records() {
             "invalid-edge-matrix-key".to_string()
         } else {
             DUMMY_API_KEY.to_string()
@@ -1076,16 +1037,23 @@ impl ProviderCassette {
     /// a reply [`account_failure`] classifies as one. Call it from a wrapper
     /// that presents a rejected or missing credential on purpose.
     pub fn expect_account_failure(&self, failure: AccountFailure) {
-        self.expected_failures
-            .fetch_or(failure.bit(), Ordering::Relaxed);
+        if let CassetteServer::Recording(session) = &self.server {
+            session
+                .expected_failures
+                .fetch_or(failure.bit(), Ordering::Relaxed);
+        }
     }
 
     /// Return the named environment key when recording, or a dummy key for replay.
     /// Panics when recording and the variable is missing or non-Unicode.
+    #[allow(clippy::panic)]
     pub fn api_key(&self, env_name: &str) -> String {
-        if self.mode.records() {
+        if self.server.mode().records() {
             std::env::var(env_name).unwrap_or_else(|_| {
-                panic!("{env_name} must be set when {MODE_ENV}={:?}", self.mode)
+                panic!(
+                    "{env_name} must be set when {MODE_ENV}={:?}",
+                    CassetteMode::Record
+                )
             })
         } else {
             DUMMY_API_KEY.to_string()
@@ -1097,6 +1065,7 @@ impl ProviderCassette {
     /// return. A recording holding an undeclared account failure (see
     /// [`account_failure`]) is not written to the fixture: it goes to
     /// [`attempt_root`] and this panics.
+    #[allow(clippy::panic)]
     pub async fn finish(self) {
         if let Err(error) = self.try_finish().await {
             panic!("{error}");
@@ -1110,62 +1079,65 @@ impl ProviderCassette {
     /// and [`CassetteError::RecordingRefused`] says where. The local servers
     /// are shut down on every path, and dropping what remains never panics.
     pub async fn try_finish(self) -> Result<(), CassetteError> {
-        let expected = self.expected_failures.load(Ordering::Relaxed);
         let Self {
             server,
             cassette_path,
-            provider,
-            scenario,
-            attempt_root,
             clock,
-            replays_links,
             ..
         } = self;
 
-        let (yaml, refusals, attempt) = match server {
+        let RecordingSession {
+            recorder,
+            proxy,
+            provider,
+            scenario,
+            expected_failures,
+            attempt_root,
+            replays_links,
+            ..
+        } = match server {
             CassetteServer::Replay(mut server) => {
                 let consumed = server.check_consumed(&cassette_path).await;
                 server.shutdown().await;
                 consumed?;
                 return clock.finish(&cassette_path).await;
             }
-            CassetteServer::Recording {
-                recorder, proxy, ..
-            } => {
-                // An exchange still under way, such as a proxied stream whose
-                // client went away while the provider kept the socket open,
-                // must reach the recording before it is read.
-                let settled = recorder.settled(IN_FLIGHT_WAIT).await;
-                drop(proxy);
-                let mut refusals = Vec::new();
-                if !settled {
-                    refusals.push(format!(
-                        "{} exchanges were still under way {}s after the test ended",
-                        recorder.in_flight.load(Ordering::SeqCst),
-                        IN_FLIGHT_WAIT.as_secs()
-                    ));
-                }
-                let yaml = recorder.recorded_yaml();
-                let (attempt, linked) = (recorder.attempt(), recorder.linked());
-                if let Some(yaml) = &yaml {
-                    refusals.extend(recording_refusals(provider, yaml, expected, linked));
-                    refusals.extend(link::named(&recorder).map(str::to_owned));
-                    if linked && recorder.learned_in(&scrub_cassette_contents(yaml)) {
-                        refusals.push(LEARNED.to_owned());
-                    }
-                    let recorded = crate::lock(&recorder.interactions);
-                    let links = recorded.iter().any(|(_, held)| held.then.link.is_some());
-                    if !replays_links && links {
-                        refusals.push(format!(
-                            "a link is accepted only after a replay of it with no key: record it \
-                             with `cargo xtask cassette record`, which sets {LINK_REPLAY_ENV}"
-                        ));
-                    }
-                }
-                // Every refusal is searched here, once the scrubber has learned all it will.
-                (yaml, recorder.refusals(refusals), attempt)
-            }
+            CassetteServer::Recording(session) => session,
         };
+
+        let expected = expected_failures.load(Ordering::Relaxed);
+        // An exchange still under way, such as a proxied stream whose
+        // client went away while the provider kept the socket open,
+        // must reach the recording before it is read.
+        let settled = recorder.settled(IN_FLIGHT_WAIT).await;
+        drop(proxy);
+        let mut refusals = Vec::new();
+        if !settled {
+            refusals.push(format!(
+                "{} exchanges were still under way {}s after the test ended",
+                recorder.in_flight.load(Ordering::SeqCst),
+                IN_FLIGHT_WAIT.as_secs()
+            ));
+        }
+        let yaml = recorder.recorded_yaml();
+        let (attempt, linked) = (recorder.attempt(), recorder.linked());
+        if let Some(yaml) = &yaml {
+            refusals.extend(recording_refusals(provider, yaml, expected, linked));
+            refusals.extend(link::named(&recorder).map(str::to_owned));
+            if linked && recorder.learned_in(&scrub_cassette_contents(yaml)) {
+                refusals.push(LEARNED.to_owned());
+            }
+            let recorded = crate::lock(&recorder.interactions);
+            let links = recorded.iter().any(|(_, held)| held.then.link.is_some());
+            if !replays_links && links {
+                refusals.push(format!(
+                    "a link is accepted only after a replay of it with no key: record it \
+                     with `cargo xtask cassette record`, which sets {LINK_REPLAY_ENV}"
+                ));
+            }
+        }
+        // Every refusal is searched here, once the scrubber has learned all it will.
+        let refusals = recorder.refusals(refusals);
 
         if !refusals.is_empty() {
             let kept_at = write_attempt(&attempt_root, provider, scenario, attempt).await;
@@ -1187,13 +1159,9 @@ impl ProviderCassette {
     /// Finalize after a successful test, preserving its original panic otherwise.
     /// A failed recording is kept under [`attempt_root`], never over the fixture.
     pub async fn finish_after_test(self, test_result: Result<(), PanicPayload>) {
-        match test_result {
-            Ok(()) => self.finish().await,
-            Err(payload) => {
-                self.keep_failed_attempt().await;
-                resume_unwind(payload);
-            }
-        }
+        let _ = self
+            .finish_after_test_result(test_result.map(Ok::<(), Infallible>))
+            .await;
     }
 
     /// Finalize after a successful fallible test, preserving its failure otherwise.
@@ -1220,26 +1188,24 @@ impl ProviderCassette {
 
     /// Save a failed recording pass's exchanges under [`attempt_root`], so
     /// the ids it created stay recoverable. Replay sessions keep nothing.
-    async fn keep_failed_attempt(mut self) {
-        // The test's own failure is the report: the drop guard of the replay
-        // it left unplayed must not replace it.
-        if let CassetteServer::Replay(server) = &mut self.server {
-            server.checked = true;
-            return;
-        }
-        let Self {
-            server,
-            provider,
-            scenario,
-            attempt_root,
-            ..
-        } = self;
-        let attempt = match &server {
-            CassetteServer::Recording { recorder, .. } => recorder.attempt(),
-            CassetteServer::Replay(_) => None,
-        };
-        if let Some(path) = write_attempt(&attempt_root, provider, scenario, attempt).await {
-            eprintln!("failed recording kept at {}", path.display());
+    async fn keep_failed_attempt(self) {
+        match self.server {
+            // The test's own failure is the report: the drop guard of the replay
+            // it left unplayed must not replace it.
+            CassetteServer::Replay(mut server) => server.checked = true,
+            CassetteServer::Recording(session) => {
+                let attempt = session.recorder.attempt();
+                if let Some(path) = write_attempt(
+                    &session.attempt_root,
+                    session.provider,
+                    session.scenario,
+                    attempt,
+                )
+                .await
+                {
+                    eprintln!("failed recording kept at {}", path.display());
+                }
+            }
         }
     }
 }
@@ -1284,15 +1250,13 @@ impl ReplayServer {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let result = axum::serve(listener, app)
+            if let Err(error) = axum::serve(listener, app)
                 .with_graceful_shutdown(async {
                     let _ = shutdown_rx.await;
                 })
                 .await
-                .map_err(|error| format!("replay server should run: {error}"));
-
-            if let Err(error) = result {
-                panic!("{error}");
+            {
+                eprintln!("replay server failed: {error}");
             }
         });
 
@@ -1338,6 +1302,7 @@ impl ReplayServer {
 }
 
 impl Drop for ReplayServer {
+    #[allow(clippy::panic)]
     fn drop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
@@ -1353,11 +1318,8 @@ impl Drop for ReplayServer {
         let links = crate::lock(&self.links).finish(&state.cassette_path);
         let failure = links.err().map(|error| error.to_string());
         let failure = failure.or_else(|| {
-            replay_completion_failure_message(
-                &state.cassette_path,
-                &state.interactions,
-                &state.misses,
-            )
+            replay_mismatch(&state.cassette_path, &state.interactions, &state.misses)
+                .map(|error| error.to_string())
         });
         let failure = failure.or_else(|| {
             state
@@ -1375,7 +1337,7 @@ impl Drop for ReplayServer {
 struct ReplayState {
     cassette_path: PathBuf,
     interactions: Vec<ReplayInteraction>,
-    misses: Vec<ReplayMiss>,
+    misses: Vec<String>,
     policy: CassettePolicy,
     snapshots: Option<RequestSnapshots>,
     /// Each interaction's coarse shape key and body, under shape matching.
@@ -1390,11 +1352,6 @@ struct ReplayShapes {
     keys: Vec<Value>,
     /// Each recorded body as [`snapshot::body_view`] reads it.
     views: Vec<Value>,
-}
-
-#[derive(Clone, Debug)]
-struct ReplayMiss {
-    diagnostic: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1561,19 +1518,11 @@ impl ReplayReply {
 fn assert_replay_finished(
     cassette_path: &Path,
     interactions: &[ReplayInteraction],
-    misses: &[ReplayMiss],
+    misses: &[String],
 ) {
-    if let Some(message) = replay_completion_failure_message(cassette_path, interactions, misses) {
-        panic!("{message}");
+    if let Some(error) = replay_mismatch(cassette_path, interactions, misses) {
+        panic!("{error}");
     }
-}
-
-fn replay_completion_failure_message(
-    cassette_path: &Path,
-    interactions: &[ReplayInteraction],
-    misses: &[ReplayMiss],
-) -> Option<String> {
-    replay_mismatch(cassette_path, interactions, misses).map(|error| error.to_string())
 }
 
 /// The replay failure for interactions left unplayed and requests refused,
@@ -1581,7 +1530,7 @@ fn replay_completion_failure_message(
 fn replay_mismatch(
     cassette_path: &Path,
     interactions: &[ReplayInteraction],
-    misses: &[ReplayMiss],
+    misses: &[String],
 ) -> Option<CassetteError> {
     let unused_interactions = interactions
         .iter()
@@ -1594,16 +1543,10 @@ fn replay_mismatch(
             )
         })
         .collect::<Vec<_>>();
-    let unexpected_requests = misses
-        .iter()
-        .map(|miss| miss.diagnostic.clone())
-        .collect::<Vec<_>>();
-    (!unused_interactions.is_empty() || !unexpected_requests.is_empty()).then(|| {
-        CassetteError::ReplayMismatch {
-            path: cassette_path.to_path_buf(),
-            unused_interactions,
-            unexpected_requests,
-        }
+    (!unused_interactions.is_empty() || !misses.is_empty()).then(|| CassetteError::ReplayMismatch {
+        path: cassette_path.to_path_buf(),
+        unused_interactions,
+        unexpected_requests: misses.to_vec(),
     })
 }
 
@@ -1632,6 +1575,7 @@ async fn load_replay_interactions(
         .collect()
 }
 
+#[allow(clippy::panic)]
 fn parse_cassette_interactions(cassette_path: &Path, contents: &str) -> Vec<CassetteInteraction> {
     try_parse_cassette_interactions(cassette_path, contents)
         .unwrap_or_else(|error| panic!("{error}"))
@@ -1695,49 +1639,36 @@ async fn replay_request(
                     return response;
                 }
                 let diagnostic = format!("request body cannot be inspected: {error}");
-                state.misses.push(ReplayMiss {
-                    diagnostic: diagnostic.clone(),
-                });
-                let mut response = Response::new(Body::from(diagnostic));
-                *response.status_mut() = StatusCode::NOT_FOUND;
-                return response;
+                state.misses.push(diagnostic.clone());
+                return text_response(StatusCode::NOT_FOUND, None, diagnostic);
             }
         }
     } else {
         None
     };
     let context = request.context();
-    let cached = state
-        .contextual_shapes
-        .as_ref()
-        .and_then(|(previous, shapes)| {
-            previous
-                .same_credentials(context)
-                .then(|| Arc::clone(shapes))
-        });
-    let contextual_shapes = if cached.is_some() {
-        cached
-    } else {
-        let contextual_shapes = state.shapes.as_ref().map(|shapes| {
-            let views: Vec<_> = shapes.views.iter().map(normalize).collect();
-            let keys = views
-                .iter()
-                .zip(&shapes.views)
-                .zip(&shapes.keys)
-                .map(|((view, original), key)| {
-                    if view == original {
-                        key.clone()
-                    } else {
-                        shape::shape_key(view)
-                    }
-                })
-                .collect();
-            Arc::new(ReplayShapes { keys, views })
-        });
-        state.contextual_shapes = contextual_shapes
-            .as_ref()
-            .map(|shapes| (context.clone(), Arc::clone(shapes)));
-        contextual_shapes
+    let contextual_shapes = match state.contextual_shapes.as_ref() {
+        Some((previous, shapes)) if previous.same_credentials(context) => Some(Arc::clone(shapes)),
+        _ => {
+            let shapes = state.shapes.as_ref().map(|shapes| {
+                let views: Vec<_> = shapes.views.iter().map(normalize).collect();
+                let keys = views
+                    .iter()
+                    .zip(&shapes.views)
+                    .zip(&shapes.keys)
+                    .map(|((v, o), k)| {
+                        if v == o {
+                            k.clone()
+                        } else {
+                            shape::shape_key(v)
+                        }
+                    })
+                    .collect();
+                Arc::new(ReplayShapes { keys, views })
+            });
+            state.contextual_shapes = shapes.as_ref().map(|s| (context.clone(), Arc::clone(s)));
+            shapes
+        }
     };
     let sent_shape = contextual_shapes
         .as_ref()
@@ -1796,21 +1727,37 @@ async fn replay_request(
             Some(difference) => format!("{message}\nsnapshot difference at {difference}"),
             None => message.clone(),
         };
-        state.misses.push(ReplayMiss { diagnostic });
-        let mut response = Response::new(Body::from(message));
-        *response.status_mut() = StatusCode::NOT_FOUND;
-        response
-            .headers_mut()
-            .insert("content-type", HeaderValue::from_static("application/json"));
-        return response;
+        state.misses.push(diagnostic);
+        return text_response(StatusCode::NOT_FOUND, Some("application/json"), message);
     };
 
     if let (Some(snapshots), Some(sent)) = (state.snapshots.as_mut(), sent) {
         snapshots.observe(index, sent, normalize);
     }
-    let interaction = &mut state.interactions[index];
-    interaction.consumed = true;
-    interaction.reply.response()
+    if let Some(interaction) = state.interactions.get_mut(index) {
+        interaction.consumed = true;
+        return interaction.reply.response();
+    }
+    text_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        None,
+        "interaction index out of bounds",
+    )
+}
+
+fn text_response(
+    status: StatusCode,
+    content_type: Option<&'static str>,
+    body: impl Into<Body>,
+) -> Response {
+    let mut response = Response::new(body.into());
+    *response.status_mut() = status;
+    if let Some(content_type) = content_type {
+        response
+            .headers_mut()
+            .insert("content-type", HeaderValue::from_static(content_type));
+    }
+    response
 }
 
 fn refuse_withheld(state: &mut ReplayState, index: usize) -> Option<Response> {
@@ -1827,15 +1774,12 @@ fn refuse_withheld(state: &mut ReplayState, index: usize) -> Option<Response> {
         interaction.when.method, interaction.when.path
     );
     interaction.consumed = true;
-    state.misses.push(ReplayMiss {
-        diagnostic: message.clone(),
-    });
-    let mut response = Response::new(Body::from(message));
-    *response.status_mut() = StatusCode::BAD_GATEWAY;
-    response
-        .headers_mut()
-        .insert("content-type", HeaderValue::from_static("text/plain"));
-    Some(response)
+    state.misses.push(message.clone());
+    Some(text_response(
+        StatusCode::BAD_GATEWAY,
+        Some("text/plain"),
+        message,
+    ))
 }
 
 /// The unplayed interaction a refused request was most likely meant for:
@@ -1864,32 +1808,31 @@ fn miss_candidate_index(
     }
 }
 
+fn axum_header(headers: &axum::http::HeaderMap, name: HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn name_value<'a>(headers: &'a [NameValue], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case(name))
+        .map(|header| header.value.as_str())
+}
+
 /// A recorded request's body as request snapshots compare it.
 fn recorded_body_view(interaction: &ReplayInteraction) -> Value {
-    let content_type = interaction
-        .when
-        .header
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("content-type"))
-        .map(|header| header.value.as_str());
     snapshot::body_view(
-        content_type,
+        name_value(&interaction.when.header, "content-type"),
         interaction.request_body.as_deref().unwrap_or_default(),
     )
 }
 
 /// An incoming request's body as request snapshots compare it.
 fn incoming_body_view(request: &IncomingRequest) -> Result<Value, crate::scrub::OpaqueBody> {
-    let content_type = request
-        .headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok());
+    let content_type = axum_header(&request.headers, axum::http::header::CONTENT_TYPE);
     let body = request.context().clone().request_body(
         content_type,
-        request
-            .headers
-            .get(axum::http::header::CONTENT_ENCODING)
-            .and_then(|value| value.to_str().ok()),
+        axum_header(&request.headers, axum::http::header::CONTENT_ENCODING),
         &request.body,
     )?;
     Ok(normalize_request_view(
@@ -1930,7 +1873,8 @@ fn matching_interaction_index(
             && interaction.reply.withheld.is_none()
             && match shapes {
                 Some(keys) => {
-                    shape_request_matches(policy, request, &interaction.when, keys, index)
+                    request_line_matches(policy, request, &interaction.when)
+                        && body_shape_matches(request, &interaction.when, keys, index)
                 }
                 None => request_matches(policy, request, interaction),
             }
@@ -1971,45 +1915,36 @@ fn replay_miss_message(
 ) -> String {
     let mut scrubber = request.context().clone();
     let actual_query = request.uri.query().map(|query| scrubber.scrub_text(query));
-    let actual_query_params = scrub_query_pairs_for_diagnostics(&mut scrubber, request.uri.query());
+    let mut actual_query_params = parsed_query_pairs(request.uri.query());
+    scrub_query_params(&mut scrubber, &mut actual_query_params);
     let actual_body_preview = body_preview_bytes_for_diagnostics(&mut scrubber, &request.body);
     let candidates = interactions
         .iter()
         .enumerate()
         .map(|(index, interaction)| {
-            let method_matches = request
-                .method
-                .as_str()
-                .eq_ignore_ascii_case(&interaction.when.method);
-            let path_matches = paths_match(request, &interaction.when.path);
-            let query_matches = query_matches(policy, request, &interaction.when.query_param);
-            let headers_match = headers_match(request, &interaction.when.header);
-            let required_headers_match = required_headers_present(policy, &request.headers);
-            let body_matches = body_matches(
-                request.context(),
-                &request.headers,
-                &interaction.when.header,
-                &request.body,
-                interaction.request_body.as_deref(),
-                interaction.when.body_encoding,
-            );
-            let shape_matches = shapes
-                .map(|keys| body_shape_matches(request, &interaction.when, keys, index));
-
+            let mut expected_query_params = interaction.when.query_param.clone();
+            scrub_query_params(&mut scrubber, &mut expected_query_params);
             json!({
                 "index": index,
                 "consumed": interaction.consumed,
-                "method_matches": method_matches,
-                "path_matches": path_matches,
-                "query_matches": query_matches,
-                "expected_query_params": scrub_name_values_for_diagnostics(&mut scrubber, interaction.when.query_param.clone()),
-                "headers_match": headers_match,
-                "required_headers_match": required_headers_match,
-                "body_matches": body_matches,
-                "shape_matches": shape_matches,
+                "method_matches": request.method.as_str().eq_ignore_ascii_case(&interaction.when.method),
+                "path_matches": paths_match(request, &interaction.when.path),
+                "query_matches": query_matches(policy, request, &interaction.when.query_param),
+                "expected_query_params": expected_query_params,
+                "headers_match": headers_match(request, &interaction.when.header),
+                "required_headers_match": required_headers_present(policy, &request.headers),
+                "body_matches": body_matches(
+                    request.context(),
+                    &request.headers,
+                    &interaction.when.header,
+                    &request.body,
+                    interaction.request_body.as_deref(),
+                    interaction.when.body_encoding,
+                ),
+                "shape_matches": shapes.map(|keys| body_shape_matches(request, &interaction.when, keys, index)),
                 "expected_method": interaction.when.method,
                 "expected_path": scrubber.scrub_text(&interaction.when.path),
-                "expected_body_preview": interaction.when.body.as_deref().map(|body| body_preview_for_diagnostics(&mut scrubber, body)),
+                "expected_body_preview": interaction.when.body.as_deref().map(|body| body_preview(&scrubber.scrub_body(body))),
             })
         })
         .collect::<Vec<_>>();
@@ -2068,19 +2003,6 @@ fn request_line_matches(
         && required_headers_present(policy, &request.headers)
 }
 
-/// [`request_line_matches`] with the body compared by its coarse shape key
-/// against interaction `index`.
-fn shape_request_matches(
-    policy: CassettePolicy,
-    request: &IncomingRequest,
-    expected: &CassetteRequest,
-    keys: ShapeKeys<'_>,
-    index: usize,
-) -> bool {
-    request_line_matches(policy, request, expected)
-        && body_shape_matches(request, expected, keys, index)
-}
-
 /// Whether the request body has interaction `index`'s coarse shape. A
 /// recording without a body accepts an empty body or, as exact matching
 /// does, any multipart body.
@@ -2122,19 +2044,15 @@ where
     N: AsRef<str>,
     V: AsRef<str>,
 {
-    let parsed = parse_recorded_uri(uri);
-    let recorded_body = recorded_body(body);
+    let (path, query_param) = parse_recorded_uri(uri);
+    let (body, body_encoding) = recorded_body(body);
     CassetteRequest {
-        path: parsed.path().to_string(),
+        path,
         method: method.to_ascii_uppercase(),
-        query_param: parsed
-            .query_pairs()
-            .into_owned()
-            .map(|(name, value)| NameValue { name, value })
-            .collect(),
+        query_param,
         header: recorded_request_headers(headers),
-        body: recorded_body.body,
-        body_encoding: recorded_body.encoding,
+        body,
+        body_encoding,
         withheld: None,
     }
 }
@@ -2148,7 +2066,7 @@ where
     N: AsRef<str>,
     V: AsRef<str>,
 {
-    let recorded_body = recorded_body(body);
+    let (body, body_encoding) = recorded_body(body);
     CassetteResponse {
         status,
         header: headers
@@ -2158,18 +2076,21 @@ where
                 value: value.as_ref().to_string(),
             })
             .collect(),
-        body: recorded_body.body,
-        body_encoding: recorded_body.encoding,
+        body,
+        body_encoding,
         withheld: None,
         link: None,
     }
 }
 
-fn parse_recorded_uri(uri: &str) -> url::Url {
-    url::Url::parse(uri).unwrap_or_else(|_| {
-        url::Url::parse(&format!("http://cassette.invalid{uri}"))
-            .unwrap_or_else(|error| panic!("recorded URI {uri:?} should parse: {error}"))
-    })
+fn parse_recorded_uri(uri: &str) -> (String, Vec<NameValue>) {
+    if let Ok(parsed) =
+        url::Url::parse(uri).or_else(|_| url::Url::parse(&format!("http://cassette.invalid{uri}")))
+    {
+        return (parsed.path().to_owned(), parsed_query_pairs(parsed.query()));
+    }
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    (path.to_owned(), parsed_query_pairs(Some(query)))
 }
 
 fn recorded_request_headers<N, V>(headers: impl IntoIterator<Item = (N, V)>) -> Vec<NameValue>
@@ -2189,28 +2110,13 @@ where
         .collect()
 }
 
-struct RecordedBody {
-    body: Option<String>,
-    encoding: BodyEncoding,
-}
-
-fn recorded_body(body: &[u8]) -> RecordedBody {
+fn recorded_body(body: &[u8]) -> (Option<String>, BodyEncoding) {
     if body.is_empty() {
-        return RecordedBody {
-            body: None,
-            encoding: BodyEncoding::Utf8,
-        };
+        return (None, BodyEncoding::Utf8);
     }
-
     match std::str::from_utf8(body) {
-        Ok(body) => RecordedBody {
-            body: Some(body.to_string()),
-            encoding: BodyEncoding::Utf8,
-        },
-        Err(_) => RecordedBody {
-            body: Some(BASE64_STANDARD.encode(body)),
-            encoding: BodyEncoding::Base64,
-        },
+        Ok(body) => (Some(body.to_owned()), BodyEncoding::Utf8),
+        Err(_) => (Some(BASE64_STANDARD.encode(body)), BodyEncoding::Base64),
     }
 }
 
@@ -2220,32 +2126,27 @@ fn query_matches(
     expected: &[NameValue],
 ) -> bool {
     let mut scrubber = request.context().clone();
-    let mut actual: Vec<_> = parsed_query_pairs(request.uri.query())
-        .into_iter()
-        .map(|(name, value)| NameValue { name, value })
-        .collect();
+    let mut actual = parsed_query_pairs(request.uri.query());
     let mut expected = expected.to_vec();
     scrub_query_params(&mut scrubber, &mut actual);
     scrub_query_params(&mut scrubber, &mut expected);
     expected.retain(|pair| {
         !(policy.drops_recorded_key && pair.name == "key" && pair.value == REDACTED)
     });
-    query_pair_counts(actual.into_iter().map(|pair| (pair.name, pair.value)))
-        == query_pair_counts(expected.into_iter().map(|pair| (pair.name, pair.value)))
+    query_pair_counts(actual) == query_pair_counts(expected)
 }
 
-fn parsed_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+fn parsed_query_pairs(query: Option<&str>) -> Vec<NameValue> {
     url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
         .into_owned()
+        .map(|(name, value)| NameValue { name, value })
         .collect()
 }
 
-fn query_pair_counts(
-    pairs: impl IntoIterator<Item = (String, String)>,
-) -> BTreeMap<(String, String), usize> {
+fn query_pair_counts(pairs: Vec<NameValue>) -> BTreeMap<(String, String), usize> {
     let mut counts = BTreeMap::new();
     for pair in pairs {
-        *counts.entry(pair).or_insert(0) += 1;
+        *counts.entry((pair.name, pair.value)).or_insert(0) += 1;
     }
     counts
 }
@@ -2310,12 +2211,8 @@ fn body_matches(
     expected_encoding: BodyEncoding,
 ) -> bool {
     let Ok(actual) = context.clone().request_body(
-        actual_headers
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok()),
-        actual_headers
-            .get(axum::http::header::CONTENT_ENCODING)
-            .and_then(|value| value.to_str().ok()),
+        axum_header(actual_headers, axum::http::header::CONTENT_TYPE),
+        axum_header(actual_headers, axum::http::header::CONTENT_ENCODING),
         actual,
     ) else {
         return false;
@@ -2326,15 +2223,9 @@ fn body_matches(
         // cannot be compared; every other absent body must be empty.
         return actual.is_empty() || is_multipart_request(actual_headers, expected_headers);
     };
-    let expected_header = |name: &str| {
-        expected_headers
-            .iter()
-            .find(|header| header.name.eq_ignore_ascii_case(name))
-            .map(|header| header.value.as_str())
-    };
     let Ok(expected) = context.clone().request_body(
-        expected_header("content-type"),
-        expected_header("content-encoding"),
+        name_value(expected_headers, "content-type"),
+        name_value(expected_headers, "content-encoding"),
         expected_bytes,
     ) else {
         return false;
@@ -2372,13 +2263,9 @@ fn is_multipart_request(
     actual_headers: &axum::http::HeaderMap,
     expected_headers: &[NameValue],
 ) -> bool {
-    expected_headers.iter().any(|header| {
-        header.name.eq_ignore_ascii_case("content-type")
-            && crate::scrub::is_multipart(&header.value)
-    }) || actual_headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(crate::scrub::is_multipart)
+    name_value(expected_headers, "content-type").is_some_and(crate::scrub::is_multipart)
+        || axum_header(actual_headers, axum::http::header::CONTENT_TYPE)
+            .is_some_and(crate::scrub::is_multipart)
 }
 
 fn multipart_bodies_match(
@@ -2387,17 +2274,13 @@ fn multipart_bodies_match(
     actual: &[u8],
     expected: &[u8],
 ) -> bool {
-    let Some(actual_boundary) = actual_headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(multipart_boundary)
+    let Some(actual_boundary) =
+        axum_header(actual_headers, axum::http::header::CONTENT_TYPE).and_then(multipart_boundary)
     else {
         return false;
     };
-    let Some(expected_boundary) = expected_headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("content-type"))
-        .and_then(|header| multipart_boundary(&header.value))
+    let Some(expected_boundary) =
+        name_value(expected_headers, "content-type").and_then(multipart_boundary)
     else {
         return false;
     };
@@ -2420,39 +2303,15 @@ fn body_preview(body: &str) -> String {
     preview
 }
 
-fn body_preview_for_diagnostics(scrubber: &mut Scrubber, body: &str) -> String {
-    body_preview(&scrubber.scrub_body(body))
-}
-
 fn body_preview_bytes_for_diagnostics(scrubber: &mut Scrubber, body: &[u8]) -> String {
     match std::str::from_utf8(body) {
-        Ok(body) => body_preview_for_diagnostics(scrubber, body),
+        Ok(body) => body_preview(&scrubber.scrub_body(body)),
         Err(_) => format!("<{} bytes of non-UTF-8 body>", body.len()),
     }
 }
 
-fn scrub_query_pairs_for_diagnostics(
-    scrubber: &mut Scrubber,
-    query: Option<&str>,
-) -> Vec<NameValue> {
-    let pairs = parsed_query_pairs(query)
-        .into_iter()
-        .map(|(name, value)| NameValue { name, value });
-    scrub_name_values_for_diagnostics(scrubber, pairs.collect())
-}
-
-fn scrub_name_values_for_diagnostics(
-    scrubber: &mut Scrubber,
-    mut values: Vec<NameValue>,
-) -> Vec<NameValue> {
-    scrub_query_params(scrubber, &mut values);
-    values
-}
-
 fn is_sse_response(headers: &[NameValue]) -> bool {
-    headers.iter().any(|header| {
-        header.name.eq_ignore_ascii_case("content-type") && crate::scrub::is_sse(&header.value)
-    })
+    name_value(headers, "content-type").is_some_and(crate::scrub::is_sse)
 }
 
 fn sse_body_chunks(body: &str) -> Vec<Bytes> {
@@ -2460,13 +2319,15 @@ fn sse_body_chunks(body: &str) -> Vec<Bytes> {
 
     let mut chunks = Vec::new();
     let mut start = 0;
-    let mut size_index = 0;
 
-    while start < body.len() {
-        let target_len = CHUNK_SIZES[size_index % CHUNK_SIZES.len()];
-        size_index += 1;
+    for target_len in CHUNK_SIZES.into_iter().cycle() {
+        if start >= body.len() {
+            break;
+        }
         let end = body.ceil_char_boundary(start + target_len);
-        chunks.push(Bytes::copy_from_slice(&body.as_bytes()[start..end]));
+        if let Some(slice) = body.as_bytes().get(start..end) {
+            chunks.push(Bytes::copy_from_slice(slice));
+        }
         start = end;
     }
 
@@ -2488,29 +2349,22 @@ fn is_hop_by_hop_header(name: &str) -> bool {
     )
 }
 
-struct UpstreamBase {
-    origin: String,
-    path: String,
-}
-
-impl UpstreamBase {
-    fn parse(real_base_url: &str, cassette_path: &Path) -> Result<Self, CassetteError> {
-        let url =
-            url::Url::parse(real_base_url).map_err(|source| CassetteError::InvalidBaseUrl {
-                path: cassette_path.to_path_buf(),
-                url: real_base_url.to_owned(),
-                source,
-            })?;
-        let origin = url.origin().ascii_serialization();
-        let path = url.path().trim_end_matches('/');
-        let path = if path.is_empty() || path == "/" {
-            String::new()
-        } else {
-            path.to_string()
-        };
-
-        Ok(Self { origin, path })
-    }
+fn parse_upstream_base(
+    real_base_url: &str,
+    cassette_path: &Path,
+) -> Result<(String, String), CassetteError> {
+    let url = url::Url::parse(real_base_url).map_err(|source| CassetteError::InvalidBaseUrl {
+        path: cassette_path.to_path_buf(),
+        url: real_base_url.to_owned(),
+        source,
+    })?;
+    let path = url.path().trim_end_matches('/');
+    let path = if path == "/" {
+        String::new()
+    } else {
+        path.to_owned()
+    };
+    Ok((url.origin().ascii_serialization(), path))
 }
 
 /// Resolve a provider/scenario fixture beneath the caller-supplied root.
@@ -2526,6 +2380,7 @@ pub fn cassette_path(cassette_root: &Path, provider: &str, scenario: &str) -> Pa
 
 /// Parse one scenario's interactions in wire order, panicking with the fixture
 /// path if reading or deserialization fails.
+#[allow(clippy::panic)]
 fn cassette_interactions(
     cassette_root: &Path,
     provider: &str,
@@ -2589,6 +2444,7 @@ pub fn recorded_json_turns(
 
 /// The first recorded request and response bodies, as
 /// [`recorded_interaction_bodies`] reads them.
+#[allow(clippy::panic)]
 fn first_bodies(cassette_root: &Path, provider: &str, scenario: &str) -> (String, String) {
     recorded_interaction_bodies(cassette_root, provider, scenario)
         .into_iter()
@@ -2597,6 +2453,7 @@ fn first_bodies(cassette_root: &Path, provider: &str, scenario: &str) -> (String
 }
 
 /// `body`, the recorded `what` of `provider/scenario`, as JSON.
+#[allow(clippy::panic)]
 fn json_body(body: &str, provider: &str, scenario: &str, what: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|error| {
         panic!("cassette {provider}/{scenario} {what} should be JSON: {error}")
@@ -3129,20 +2986,20 @@ fn decoded_base64_body_texts(interactions: &[CassetteInteraction]) -> Vec<String
         .collect()
 }
 
+fn try_serialize_cassette_interactions(
+    interactions: &[CassetteInteraction],
+) -> Result<String, serde_yaml::Error> {
+    interactions
+        .iter()
+        .map(serde_yaml::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .map(|docs| docs.join("---\n"))
+}
+
+#[allow(clippy::panic)]
 fn serialize_cassette_interactions(interactions: &[CassetteInteraction]) -> String {
-    let mut output = String::new();
-
-    for (index, interaction) in interactions.iter().enumerate() {
-        if index > 0 {
-            output.push_str("---\n");
-        }
-        output.push_str(
-            &serde_yaml::to_string(interaction)
-                .expect("scrubbed cassette interaction should serialize"),
-        );
-    }
-
-    output
+    try_serialize_cassette_interactions(interactions)
+        .unwrap_or_else(|error| panic!("scrubbed cassette interaction should serialize: {error}"))
 }
 
 async fn write_cassette_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -3326,54 +3183,43 @@ impl Scrubber {
                     ),
                 };
                 for body in prepared.request_body.iter().chain(&prepared.response_body) {
-                    self.learn_fixture_body(body);
+                    self.learn_body_parts(body);
                 }
                 prepared
             })
             .collect();
         for (interaction, mut prepared) in interactions.iter_mut().zip(prepared) {
             self.finish_preparing(&mut prepared);
-            let request_withheld = prepared.request_withheld().cloned();
-            let response_withheld = prepared.response_withheld().cloned();
-            for header in &mut interaction.then.header {
-                header.value = prepared.scrub_response_header(self, &header.name, &header.value);
-            }
-            if let Some(summary) = request_withheld {
-                interaction.when.body = None;
-                interaction.when.body_encoding = BodyEncoding::Utf8;
-                interaction.when.withheld = Some(summary);
-            } else if let Some(body) = prepared.request_body {
-                interaction.when.body =
-                    Some(self.scrub_encoded_body(body, interaction.when.body_encoding));
-            }
-            if let Some(summary) = response_withheld {
-                interaction.then.body = None;
-                interaction.then.body_encoding = BodyEncoding::Utf8;
-                interaction.then.withheld = Some(summary);
-            } else if let Some(body) = prepared.response_body {
-                interaction.then.body =
-                    Some(self.scrub_encoded_body(body, interaction.then.body_encoding));
-            }
-            self.scrub_request(&mut interaction.when);
-            self.scrub_response(&mut interaction.then);
+            self.apply_exchange(interaction, prepared, true);
             if let Some(link) = &mut interaction.then.link {
                 link.scrub(self);
             }
         }
     }
 
-    fn scrub_request(&mut self, request: &mut CassetteRequest) {
-        request.path = self.scrub_text(&request.path);
-        scrub_headers(self, &mut request.header, HeaderMode::Request);
-        scrub_query_params(self, &mut request.query_param);
-    }
-
-    fn scrub_response(&mut self, response: &mut CassetteResponse) {
-        scrub_headers(self, &mut response.header, HeaderMode::Response);
-
+    fn apply_exchange(
+        &mut self,
+        interaction: &mut CassetteInteraction,
+        prepared: crate::scrub::PreparedExchange,
+        keep_encoding: bool,
+    ) {
+        let request_withheld = prepared.request_withheld().cloned();
+        let response_withheld = prepared.response_withheld().cloned();
+        interaction.when.path = self.scrub_text(&interaction.when.path);
+        for header in &mut interaction.when.header {
+            header.value = self.scrub_header_value(&header.name, &header.value);
+        }
+        scrub_query_params(self, &mut interaction.when.query_param);
+        interaction
+            .then
+            .header
+            .retain(|header| contains_case_insensitive(RESPONSE_HEADER_ALLOWLIST, &header.name));
+        for header in &mut interaction.then.header {
+            header.value = prepared.scrub_response_header(self, &header.name, &header.value);
+        }
         // A retry hint is protocol data, not an arbitrary diagnostic string.
         // Canonicalize valid values and discard malformed/credential-bearing text.
-        response.header.retain_mut(|header| {
+        interaction.then.header.retain_mut(|header| {
             if !header.name.eq_ignore_ascii_case("retry-after") {
                 return true;
             }
@@ -3387,41 +3233,53 @@ impl Scrubber {
             } else {
                 None
             };
-            if let Some(value) = canonical {
+            canonical.is_some_and(|value| {
                 header.value = value;
                 true
-            } else {
-                false
-            }
+            })
         });
-    }
-
-    fn scrub_encoded_body(
-        &mut self,
-        body: crate::scrub::PreparedBody,
-        encoding: BodyEncoding,
-    ) -> String {
-        let bytes = self.scrub_prepared(body);
-        match encoding {
-            BodyEncoding::Utf8 => String::from_utf8_lossy(&bytes).into_owned(),
-            BodyEncoding::Base64 => BASE64_STANDARD.encode(bytes),
-        }
+        let mut set_body = |body: &mut Option<String>,
+                            encoding: &mut BodyEncoding,
+                            withheld: &mut Option<crate::scrub::OpaqueBody>,
+                            prepared: Option<crate::scrub::PreparedBody>,
+                            summary: Option<crate::scrub::OpaqueBody>| {
+            if let Some(summary) = summary {
+                (*body, *encoding, *withheld) = (None, BodyEncoding::Utf8, Some(summary));
+            } else if let Some(prepared) = prepared {
+                let bytes = self.scrub_prepared(prepared);
+                if keep_encoding {
+                    *body = Some(match *encoding {
+                        BodyEncoding::Utf8 => String::from_utf8_lossy(&bytes).into_owned(),
+                        BodyEncoding::Base64 => BASE64_STANDARD.encode(bytes),
+                    });
+                } else {
+                    (*body, *encoding) = recorded_body(&bytes);
+                }
+            }
+        };
+        set_body(
+            &mut interaction.when.body,
+            &mut interaction.when.body_encoding,
+            &mut interaction.when.withheld,
+            prepared.request_body,
+            request_withheld,
+        );
+        set_body(
+            &mut interaction.then.body,
+            &mut interaction.then.body_encoding,
+            &mut interaction.then.withheld,
+            prepared.response_body,
+            response_withheld,
+        );
     }
 }
 
-#[derive(Clone, Copy)]
-enum HeaderMode {
-    Request,
-    Response,
-}
-
-fn scrub_headers(scrubber: &mut Scrubber, headers: &mut Vec<NameValue>, mode: HeaderMode) {
-    if matches!(mode, HeaderMode::Response) {
-        headers.retain(|header| contains_case_insensitive(RESPONSE_HEADER_ALLOWLIST, &header.name));
-    }
-    for header in headers {
-        header.value = scrubber.scrub_header_value(&header.name, &header.value);
-    }
+fn header_texts<N: AsRef<str>, V: AsRef<[u8]>>(
+    headers: &[(N, V)],
+) -> impl Iterator<Item = (&str, crate::scrub::HeaderText<'_>)> {
+    headers
+        .iter()
+        .map(|(n, v)| (n.as_ref(), crate::scrub::HeaderText::from(v.as_ref())))
 }
 
 fn scrub_query_params(scrubber: &mut Scrubber, query_params: &mut [NameValue]) {

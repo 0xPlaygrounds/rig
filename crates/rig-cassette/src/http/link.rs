@@ -37,8 +37,8 @@ use serde_json::Value;
 
 use super::{
     CassetteError, CassetteInteraction, CassetteResponse, DirectRecorder, IncomingRequest,
-    LinkFault, ReplayBody, ReplayMiss, ReplayState, recorded_request, recorded_response,
-    request_line_matches, unplayed_matching_index,
+    LinkFault, ReplayBody, ReplayState, recorded_request, recorded_response, request_line_matches,
+    unplayed_matching_index,
 };
 use crate::lock;
 use crate::scrub::{RequestBodyRef, Scrubber, decode_json, header_pairs};
@@ -199,7 +199,7 @@ impl Link {
             Dial::Rejected { .. } => return Ok(()),
             Dial::Accepted { tape } => tape,
         };
-        let (mut last, mut closes) = (0, [0_usize; 2]);
+        let (mut last, mut up_closed, mut down_closed) = (0, false, false);
         for (index, entry) in tape.iter().enumerate() {
             let opens = matches!(entry.what, What::Open { .. });
             if opens != (index == 0) || (opens && entry.dir != Dir::Down) {
@@ -210,8 +210,11 @@ impl Link {
             if entry.us < last {
                 return Err(format!("entry {index} goes back in time"));
             }
-            if closes[usize::from(entry.dir == Dir::Down)] > 0 {
-                let whose = ["this side's", "the peer's"][usize::from(entry.dir == Dir::Down)];
+            let (closed, whose) = match entry.dir {
+                Dir::Up => (&mut up_closed, "this side's"),
+                Dir::Down => (&mut down_closed, "the peer's"),
+            };
+            if *closed {
                 return Err(format!("entry {index} comes after {whose} close"));
             }
             match &entry.what {
@@ -227,16 +230,15 @@ impl Link {
                     {
                         return Err(format!("entry {index}: a close reason holds a payload"));
                     }
-                    closes[usize::from(entry.dir == Dir::Down)] += 1;
+                    *closed = true;
                 }
                 What::End { .. } => {
-                    let last = index + 1 == tape.len();
-                    if !(last && entry.dir == Dir::Down && closes == [1, 0]) {
+                    if !(index + 1 == tape.len() && entry.dir == Dir::Down && up_closed) {
                         return Err(format!(
                             "entry {index}: an `end` is the last entry, `down`, after this side's close"
                         ));
                     }
-                    closes[1] += 1;
+                    down_closed = true;
                 }
                 What::Text { binary: true, .. } if entry.dir != Dir::Down => {
                     return Err(format!("entry {index}: only a `down` text is `binary`"));
@@ -248,13 +250,10 @@ impl Link {
                 .map_err(|why| format!("entry {index}: {why}"))?;
             last = entry.us;
         }
-        match (tape.is_empty(), closes) {
-            (false, [0 | 1, 1]) => Ok(()),
-            _ => Err(
-                "a tape holds its `open`, at most one `up` close and exactly one `down` close or `end`"
-                    .to_owned(),
-            ),
-        }
+        (!tape.is_empty() && down_closed).then_some(()).ok_or_else(|| {
+            "a tape holds its `open`, at most one `up` close and exactly one `down` close or `end`"
+                .to_owned()
+        })
     }
 
     /// Scrub every message and close reason again: the peer's with `scrubber`,
@@ -618,8 +617,8 @@ impl super::ProviderCassette {
                 state: server.state.clone(),
                 deck: server.links.clone(),
             },
-            super::CassetteServer::Recording { recorder, .. } => Mode::Record {
-                recorder: recorder.clone(),
+            super::CassetteServer::Recording(session) => Mode::Record {
+                recorder: session.recorder.clone(),
                 live: Box::new(move |request, options| {
                     let live = live.clone();
                     Box::pin(async move { live.connect(request, options).await })
@@ -640,6 +639,7 @@ impl Links {
     /// woke it, makes the earliest thing happen: the next entry a tape may
     /// deliver, or the earliest timer of the clock. Panics with
     /// [`LinkFault::Stalled`] when nothing can.
+    #[allow(clippy::panic)]
     pub async fn drive<F: Future>(&self, body: F) -> F::Output {
         self.try_drive(body)
             .await
@@ -925,13 +925,17 @@ async fn replay(
             deck.players.push((player, None));
             deck.players.len() - 1
         };
-        let deck = deck.clone();
-        let taped = Taped { deck, slot };
+        let mut guard = OpeningGuard(deck.clone(), Some(slot));
+        let taped = Taped {
+            deck: deck.clone(),
+            slot,
+        };
         let mut opening = taped.clone();
         let opened = std::future::poll_fn(|cx| Pin::new(&mut opening).poll_next(cx));
         if let Some(Err(error)) = opened.await {
             return Err(error);
         }
+        guard.1 = None;
         let (sink, stream) = (Box::pin(taped.clone()), Box::pin(taped));
         Ok(WebSocket {
             status,
@@ -956,8 +960,22 @@ async fn replay(
 /// A dial replay refuses: a miss, which the session does not finish past.
 fn missed(state: &mut ReplayState, diagnostic: String) -> Error {
     let refused = Error::permanent(std::io::Error::other(diagnostic.clone()));
-    state.misses.push(ReplayMiss { diagnostic });
+    state.misses.push(diagnostic);
     refused
+}
+
+/// Cancels a dial's player if `connect` times out or is dropped before `open`.
+struct OpeningGuard(Arc<Mutex<Deck>>, Option<usize>);
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.1
+            && let Some((player, waiter)) = lock(&self.0).players.get_mut(slot)
+        {
+            player.cancel();
+            *waiter = None;
+        }
+    }
 }
 
 /// Both halves of a taped socket.
@@ -1143,7 +1161,10 @@ async fn record(
                     let raw = Some(body.as_bytes());
                     let prepared = scrubber.prepare_exchange_with_headers("", [], none, text, raw);
                     let withheld = prepared.response_withheld().cloned();
-                    let body = prepared.response_body.map(|it| scrubber.scrub_prepared(it));
+                    let body = withheld
+                        .is_none()
+                        .then(|| prepared.response_body.map(|it| scrubber.scrub_prepared(it)))
+                        .flatten();
                     let body = String::from_utf8_lossy(body.as_deref().unwrap_or_default());
                     let mut kept = reply(*status, headers, &body, Some(rejected));
                     if withheld.is_some() {

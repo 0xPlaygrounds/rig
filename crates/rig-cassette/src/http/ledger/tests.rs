@@ -343,3 +343,41 @@ fn a_json_lines_record_reaches_the_ledger_as_it_arrives() {
     assert_eq!(outstanding[0].id, "resp_line");
     ledger.finish(&[]);
 }
+
+#[test]
+fn outstanding_tracks_reused_delete_url_chronologically() {
+    let dir = assert_fs::TempDir::new().expect("ledger directory");
+    let path = dir.path().join(LEDGER_FILE);
+    let url = "https://api.example.test/v1/resources/shared".to_owned();
+    let created = || {
+        LedgerEntry::Created(CreatedResource {
+            provider: "example".into(),
+            scenario: "ledger/reuse".into(),
+            kind: ResourceKind::File,
+            id: "shared".into(),
+            delete_url: url.clone(),
+        })
+    };
+    append(
+        &path,
+        &[
+            created(),
+            LedgerEntry::Cleanup {
+                delete_url: url.clone(),
+                outcome: CleanupOutcome::Deleted,
+                status: Some(200),
+            },
+            created(),
+        ],
+    );
+    let live = outstanding(&path);
+    assert_eq!(
+        live.len(),
+        1,
+        "re-created resource after cleanup must remain outstanding"
+    );
+    assert_eq!(
+        live.first().map(|r| r.delete_url.as_str()),
+        Some(url.as_str())
+    );
+}

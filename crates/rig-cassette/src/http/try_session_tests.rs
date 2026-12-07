@@ -268,6 +268,23 @@ async fn malformed_clock_readings_are_an_error() {
 }
 
 #[tokio::test]
+async fn unreadable_clock_readings_are_an_error() {
+    let scratch = Scratch::new();
+    let fixture = scratch.write_answers(1);
+    fs::write(clock_sidecar(&fixture), [0xff, 0xfe]).expect("write invalid utf-8 clock");
+
+    let error = scratch
+        .try_start(CassetteMode::Replay)
+        .await
+        .expect_err("non-utf-8 clock sidecar must surface an error, not be treated as absent");
+    assert!(
+        matches!(&error, CassetteError::UnreadableClock { sidecar, .. }
+            if *sidecar == clock_sidecar(&fixture)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_fully_played_replay_finishes() {
     let scratch = Scratch::new();
     scratch.write_answers(1);

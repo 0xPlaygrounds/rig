@@ -64,6 +64,16 @@ pub enum CassetteError {
         /// What is wrong with it.
         reason: String,
     },
+    /// The recorded clock readings beside the fixture exist but cannot be read.
+    #[error("clock readings {} should be readable: {source}", .sidecar.display())]
+    UnreadableClock {
+        /// The fixture path.
+        path: PathBuf,
+        /// The readings file.
+        sidecar: PathBuf,
+        /// The read failure.
+        source: std::io::Error,
+    },
     /// The recorded clock readings beside the fixture do not parse.
     #[error("clock readings {} should parse: {source}", .sidecar.display())]
     MalformedClock {
@@ -254,6 +264,7 @@ impl CassetteError {
             | Self::UnreadableFixture { path, .. }
             | Self::MalformedFixture { path, .. }
             | Self::InvalidInteraction { path, .. }
+            | Self::UnreadableClock { path, .. }
             | Self::MalformedClock { path, .. }
             | Self::Bind { path, .. }
             | Self::ReplayMismatch { path, .. }

@@ -497,19 +497,19 @@ fn replay_miss_diagnostics_report_missing_required_headers_without_values() {
 
 #[test]
 fn replay_finish_fails_when_replay_misses_were_recorded() {
-    let misses = vec![ReplayMiss {
-        diagnostic:
-            r#"{"actual_path":"/v1/miss","message":"Request did not match any route or mock"}"#
-                .to_string(),
-    }];
+    let misses = vec![
+        r#"{"actual_path":"/v1/miss","message":"Request did not match any route or mock"}"#
+            .to_string(),
+    ];
 
     let result = std::panic::catch_unwind(|| {
         assert_replay_finished(Path::new("fixture.yaml"), &[], &misses);
     });
 
     assert!(result.is_err());
-    let message = replay_completion_failure_message(Path::new("fixture.yaml"), &[], &misses)
-        .expect("recorded replay miss should produce a failure message");
+    let message = replay_mismatch(Path::new("fixture.yaml"), &[], &misses)
+        .expect("recorded replay miss should produce a failure message")
+        .to_string();
     assert!(message.contains("unexpected replay request"));
     assert!(message.contains("/v1/miss"));
 }
@@ -538,7 +538,7 @@ async fn replay_request_records_unexpected_misses() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let state = state.lock().await;
     assert_eq!(state.misses.len(), 1);
-    assert!(state.misses[0].diagnostic.contains("/v1/unexpected"));
+    assert!(state.misses[0].contains("/v1/unexpected"));
 }
 
 #[test]
@@ -688,10 +688,10 @@ async fn cassette_response_decodes_base64_body() {
 
 #[test]
 fn recorded_body_base64_encodes_non_utf8_bytes() {
-    let recorded = recorded_body(&[0, 159, 146, 150]);
+    let (body, encoding) = recorded_body(&[0, 159, 146, 150]);
 
-    assert_eq!(recorded.encoding, BodyEncoding::Base64);
-    assert_eq!(recorded.body.as_deref(), Some("AJ+Slg=="));
+    assert_eq!(encoding, BodyEncoding::Base64);
+    assert_eq!(body.as_deref(), Some("AJ+Slg=="));
 }
 
 #[test]
@@ -1819,5 +1819,69 @@ fn paths_and_headers_normalize_legacy_values_and_unordered_miss_candidates() {
     assert_eq!(
         miss_candidate_index(policy, &interactions, &request),
         Some(0)
+    );
+}
+
+#[test]
+fn withheld_exchange_does_not_advance_scrubber_counters() {
+    let dir = assert_fs::TempDir::new().expect("temp dir");
+    let recorder = DirectRecorder {
+        interactions: Arc::new(std::sync::Mutex::new(Vec::new())),
+        ledger: Arc::new(ledger::LedgerTarget {
+            path: dir.path().join(ledger::LEDGER_FILE),
+            provider: "example".into(),
+            scenario: "withheld".into(),
+            origin: "https://api.example.test".into(),
+        }),
+        refusals: Arc::new(std::sync::Mutex::new(Vec::new())),
+        scrubber: Arc::new(std::sync::Mutex::new(Scrubber::default())),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(AtomicU64::new(0)),
+        marks: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    recorder.keep_exchange(
+        1,
+        DirectHttpRequest {
+            method: "POST",
+            uri: "https://api.example.test/v1/token",
+            headers: [("authorization", &b"Bearer \xff"[..])],
+            body: b"{}",
+        },
+        DirectHttpResponse {
+            status: 200,
+            headers: [("content-type", &b"application/json"[..])],
+            body: br#"{"access_token":"tok_secret_a"}"#,
+        },
+    );
+    recorder.keep_exchange(
+        2,
+        DirectHttpRequest {
+            method: "POST",
+            uri: "https://api.example.test/v1/token",
+            headers: [("authorization", &b"Bearer ok"[..])],
+            body: b"{}",
+        },
+        DirectHttpResponse {
+            status: 200,
+            headers: [("content-type", &b"application/json"[..])],
+            body: br#"{"access_token":"tok_secret_b"}"#,
+        },
+    );
+    let kept = crate::lock(&recorder.interactions);
+    let first = &kept.first().expect("first interaction").1;
+    assert!(first.when.withheld.is_some());
+    assert!(first.then.withheld.is_some());
+    assert!(first.then.body.is_none());
+    let body = kept
+        .get(1)
+        .expect("second interaction")
+        .1
+        .then
+        .body
+        .as_deref()
+        .expect("second body");
+    assert!(
+        body.contains("id_REDACTED_1") && !body.contains("id_REDACTED_2"),
+        "withheld body must not advance placeholder counter: {body}"
     );
 }
