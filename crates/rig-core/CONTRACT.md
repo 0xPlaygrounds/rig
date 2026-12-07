@@ -469,8 +469,9 @@ The feature `kit` builds `rig_core::kit`: a memory link with real lanes and scri
 same link folded, a manual clock, `interleave` and `permute` for seeded orders, and `kit::model`: the lane
 table a second time as one pure function, with a generator of operation sequences. The memory link can be
 scripted to block a lane, fail its sending side, fail a read, hold a flush, refuse a close status, settle
-late, and know of its connection's end while it holds what was not read (`Script::gone`). It records a read after its end, and, as a folded link's sink, anything but its close asked of it
-after its close status or after its shutdown began. A machine with more than one lane is tested under
-`permute`, on what it reads and on the order its frames are handed over. A session on any edge agrees with
-the lane model after every operation of a run inside the model's preconditions, which
+late, and know of its connection's end while it holds what was not read (`Script::gone`). It records a read
+after its end, and, as a folded link's sink, anything but its close asked of it after its close status or
+after its shutdown began. A machine with more than one lane is tested under `permute`, on what it reads and
+on the order its frames are handed over. A session on any edge agrees with the lane model after every
+operation of a run inside the model's preconditions, which
 `Model::with_limits` lists: no stuck bound, events taken, a budget the run does not spend, no expiry.

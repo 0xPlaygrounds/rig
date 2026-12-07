@@ -340,7 +340,10 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
                 // A session that reads again reads what the edge holds first: the refusal comes back.
                 let refused = matches!(ready, Poll::Ready(Err(_)));
                 let waits = refused && held && self.reads(hand.why);
-                self.tx.lanes.refused = waits.then_some(lane);
+                // Another lane's answer leaves a refusal that waits where it is.
+                if waits || self.tx.lanes.refused == Some(lane) {
+                    self.tx.lanes.refused = waits.then_some(lane);
+                }
                 match ready {
                     Poll::Ready(Err(_)) if waits => self.rest(now, hand),
                     Poll::Ready(Err(error)) => self.ended(Err(error)),
@@ -505,20 +508,23 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     }
 
     /// The frames of a hand-over: reliable heads first, then expirable
-    /// ones, each lane offered on its own, up to the poll's budget. Only a
-    /// full link is handed anything.
+    /// ones, each lane offered on its own, up to the poll's budget. The lane
+    /// of a refusal that waits is asked first. Only a full link is handed anything.
     fn frames(self, now: At, hand: Hand, scan: Scan) -> Act<'a, M, E> {
         let spent = hand.run.budget.is_zero();
-        // A refusal that waits is asked for again, though its frame is gone since.
+        // A refusal that waits is asked for again first, though its frame is gone since.
         let again = self.tx.lanes.refused.map(|lane| (lane, scan));
-        let offer = self.tx.lanes.offer(scan).or(again).filter(|_| !spent);
+        let offer = again
+            .or_else(|| self.tx.lanes.offer(scan))
+            .filter(|_| !spent);
+        let owed = self.tx.lanes.holds() || self.tx.lanes.refused.is_some();
         match offer {
             Some((lane, next)) => match self.full() {
                 Ok((link, _)) => Act::Ready(link, lane, Offering(hand, lane, next)),
                 Err(core) => core.shut(now, hand, None),
             },
             // No readiness was asked for what the spent budget left queued.
-            None if spent && self.tx.lanes.holds() => Act::Wake(Woken(Some(hand))),
+            None if spent && owed => Act::Wake(Woken(Some(hand))),
             None => self.datagrams(now, hand),
         }
     }
@@ -575,7 +581,8 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
         match self.phase.kind() {
             Kind::Full => {
                 // The shutdown is asked for once the edge took everything and flushed it.
-                let Some(flushed) = flushed.filter(|_| !self.tx.lanes.waits()) else {
+                let waits = self.tx.lanes.waits() || self.tx.lanes.refused.is_some();
+                let Some(flushed) = flushed.filter(|_| !waits) else {
                     return self.rest(now, hand);
                 };
                 match self.full() {

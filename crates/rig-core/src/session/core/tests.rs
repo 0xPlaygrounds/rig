@@ -177,6 +177,8 @@ struct World {
     inbound: VecDeque<Recv<u8, L>>,
     cut: bool,
     blocked: bool,
+    /// A lane whose readiness is refused: the edge knows of its end, and holds what was not read.
+    refuses: Option<L>,
     /// How long a readiness poll takes.
     slow: u64,
     /// How long a send or a shutdown takes.
@@ -208,6 +210,7 @@ impl World {
             inbound: VecDeque::new(),
             cut: false,
             blocked: false,
+            refuses: None,
             slow: 0,
             takes: 0,
             flushes: true,
@@ -325,14 +328,15 @@ fn drive(s: &mut Sess, w: &mut World, mut resume: Resume<Plan, Fake>) -> Out {
                 };
                 Resume::Read(then, next)
             }
-            Act::Ready(_, _, then) => {
+            Act::Ready(_, lane, then) => {
                 w.trace.push((w.now, Did::Ready));
                 w.now += w.slow;
                 let ready = match w.blocked {
+                    _ if w.refuses == Some(lane) => Poll::Ready(Err(ProviderError::Truncated)),
                     true => Poll::Pending,
                     false => Poll::Ready(Ok(())),
                 };
-                Resume::Ready(then, ready, false)
+                Resume::Ready(then, ready, !w.inbound.is_empty())
             }
             Act::Send(_, _, frame, then) => {
                 w.trace.push((w.now, Did::Send));
@@ -826,6 +830,41 @@ fn the_stuck_bound_runs_from_when_the_edge_took_a_lanes_frame_not_from_its_readi
         Poll::Ready(Err(ProviderError::Link(LinkError::Stuck { .. })))
     );
     assert!(stuck && w.broke().is_none());
+}
+
+#[test]
+fn a_refusal_that_waits_is_asked_for_again_before_another_lane_is_offered() {
+    // The side lane's frame expires at 5. The main lane then holds a reliable frame or none,
+    // and its readiness is pending or not.
+    for (reliable, blocked) in [(false, false), (true, false), (true, true)] {
+        for closes in [false, true] {
+            let (mut s, mut w) = open(Wire::Full(()), None, 1);
+            w.refuses = Some(L::Side);
+            let held = [1, 2, 3].map(|frame| Recv::Frame(L::Main, frame));
+            w.inbound.extend(held);
+            assert!(s.tx.send_until(L::Side, 9, secs(5)).is_ok());
+            assert!(is(&turn(&mut s, &mut w), &CONTINUE));
+            (w.now, w.blocked) = (5, blocked);
+            assert!(!reliable || s.tx.send(L::Main, 7).is_ok());
+            let what = format!("reliable {reliable}, blocked {blocked}, closes {closes}");
+            let refused = match closes {
+                // A close reads nothing: it has the refusal, and no shutdown.
+                true => {
+                    close(&mut s, &mut w).map(|closed| closed.map_ok(|_| ControlFlow::Break(())))
+                }
+                // A turn that leaves a frame held keeps the refusal: the turn that reads the last has it.
+                false => {
+                    assert!(is(&turn(&mut s, &mut w), &CONTINUE), "{what}");
+                    assert_eq!(s.tx.lanes.refused, Some(L::Side), "{what}");
+                    Some(turn(&mut s, &mut w))
+                }
+            };
+            let refused = matches!(refused, Some(Poll::Ready(Err(ProviderError::Truncated))));
+            assert!(refused, "{what}: {:?}", w.trace);
+            let asked = (w.sent, w.count(Did::Shut), w.broke());
+            assert_eq!(asked, (0, 0, None), "{what}");
+        }
+    }
 }
 
 /// What a sequence does to a session and its edge.

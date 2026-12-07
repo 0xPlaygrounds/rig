@@ -352,8 +352,6 @@ returns the ones the response header allowlist kept, so never the live reply's
 `content-length`, `connection` or `upgrade`. One that is withheld is no reply
 to serve: replay fails that dial at once, naming no request line, and `finish`
 reports it.
-A send the gate refuses on replay matches no entry: it is a mismatch at the
-message's root.
 
 Audio in a field a layout declares is never held. A field a layout lists as
 `Kind::Media` is base64: the recorder decodes it, leaves `""` in the text, and holds a
