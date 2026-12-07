@@ -310,3 +310,128 @@ fn a_secret_right_after_another_is_found_too() {
     let after_a_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----TOKEN=abcdefgh12345678";
     assert_eq!(text(after_a_block), "[REDACTED]TOKEN=[REDACTED]");
 }
+
+/// A JSON object's secret-named key redacts its string value, as the same
+/// object written as text does; a known key under such a name keeps its kind.
+#[test]
+fn json_redacts_the_value_of_a_secret_named_key() {
+    let mut value = json!({ "API_KEY": "mysecretvalue123", "count": "12345678", "name": "plain" });
+    assert!(json(&mut value));
+    assert_eq!(
+        value,
+        json!({ "API_KEY": REDACTED, "count": "12345678", "name": "plain" })
+    );
+    let mut raw = json!({ "arguments": r#"{"env":{"DB_PASSWORD":"hunter2 hunter2"}}"# });
+    assert!(json(&mut raw));
+    assert_eq!(
+        raw,
+        json!({ "arguments": r#"{"env":{"DB_PASSWORD":"[REDACTED]"}}"# })
+    );
+    assert!(!json(
+        &mut json!({ "TOKEN": "1234567890", "PASSWORD": "$HOME/pw" })
+    ));
+}
+
+/// A private key cut off inside a string that holds JSON is redacted within
+/// that JSON, which stays JSON.
+#[test]
+fn json_keeps_embedded_json_whole_around_a_cut_off_private_key() {
+    let mut value = json!(r#"{"key":"-----BEGIN PRIVATE KEY-----\nMIIEow","n":1}"#);
+    assert!(json(&mut value));
+    assert_eq!(value, json!(r#"{"key":"[REDACTED]","n":1}"#));
+}
+
+/// The cheap test before the full one passes every shape and name the
+/// tables list, so an entry added to either is not skipped.
+#[test]
+fn the_cheap_test_passes_every_listed_shape_and_name() {
+    let shapes = TOKENS.iter().map(|(prefix, ..)| *prefix);
+    for start in shapes.chain(["AKIA", "ASIA", "eyJ", "-----BEGIN"]) {
+        assert!(may_be_secret(start.as_bytes()), "{start}");
+    }
+    for name in SECRET_NAMES {
+        assert!(may_be_secret(name.as_bytes()), "{name}");
+        assert!(may_be_secret(format!("MY_{name}").as_bytes()), "{name}");
+    }
+}
+
+/// A private key cut off inside a key of JSON a string holds is redacted
+/// within that key, so the JSON stays JSON and the rest of it is kept.
+#[test]
+fn json_keeps_embedded_json_whole_around_a_cut_off_private_key_in_a_key() {
+    let mut value = json!(r#"{"-----BEGIN PRIVATE KEY-----":"x","n":1}"#);
+    assert!(json(&mut value));
+    let text = value.as_str().expect("still a string");
+    assert!(!text.contains("-----BEGIN"), "{text}");
+    let inner: Value = serde_json::from_str(text).expect("still JSON");
+    assert_eq!(inner, json!({"[REDACTED]": "x", "n": 1}));
+    // A key of the value itself, not of JSON in a string, is left as it is.
+    let mut keyed = json!({"-----BEGIN PRIVATE KEY-----": "x"});
+    assert!(!json(&mut keyed));
+}
+
+/// A key of JSON a string holds that is given twice reads as its last
+/// value only; if an earlier shadowed entry holds a secret (including an
+/// unterminated PEM block), the secret is removed and the JSON stays valid.
+#[test]
+fn json_redacts_a_secret_a_duplicate_key_of_embedded_json_shadows() {
+    let cases = [
+        (
+            r#"{"x":"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890","x":"plain"}"#,
+            json!({"x": "plain"}),
+        ),
+        (
+            r#"{"x":"-----BEGIN PRIVATE KEY-----","x":"plain"}"#,
+            json!({"x": "plain"}),
+        ),
+        (
+            r#"{"x":"-----BEGIN PRIVATE KEY-----\nMIIEow","x":"plain","n":1}"#,
+            json!({"x": "plain", "n": 1}),
+        ),
+    ];
+    for (raw, expected) in cases {
+        let mut value = json!(raw);
+        assert!(json(&mut value), "{raw}");
+        let text = value.as_str().expect("still a string");
+        assert!(!text.contains("sk-proj-"), "{text}");
+        assert!(!text.contains("BEGIN PRIVATE KEY"), "{text}");
+        let inner: Value = serde_json::from_str(text).expect("still JSON");
+        assert_eq!(inner, expected, "{text}");
+    }
+}
+
+/// A redacted key of JSON a string holds takes a name no other key has, so
+/// a key already named as the redaction keeps its name and value, and no
+/// member is lost.
+#[test]
+fn json_keeps_every_member_when_a_redacted_key_collides() {
+    let cases = [
+        (
+            r#"{"-----BEGIN PRIVATE KEY-----":"x","[REDACTED]":"keep"}"#,
+            json!("keep"),
+            json!("x"),
+        ),
+        (
+            r#"{"[REDACTED]":1,"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890":2}"#,
+            json!(1),
+            json!(2),
+        ),
+    ];
+    for (raw, kept, other) in cases {
+        let mut value = json!(raw);
+        assert!(json(&mut value), "{raw}");
+        let text = value.as_str().expect("still a string");
+        assert!(!text.contains("BEGIN PRIVATE KEY"), "{text}");
+        assert!(!text.contains("sk-proj-"), "{text}");
+        let inner: Value = serde_json::from_str(text).expect("still JSON");
+        let fields = inner.as_object().expect("still an object");
+        assert_eq!(fields.len(), 2, "{text}");
+        assert_eq!(fields.get(REDACTED), Some(&kept), "{text}");
+        assert!(
+            fields
+                .iter()
+                .any(|(key, field)| key != REDACTED && *field == other),
+            "{text}"
+        );
+    }
+}

@@ -11,7 +11,7 @@
 pub mod builtin;
 pub mod context;
 pub mod contextual;
-mod decode;
+pub(crate) mod decode;
 mod facts;
 pub mod feedback;
 mod footprint;

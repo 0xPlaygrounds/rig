@@ -9,7 +9,7 @@
 //! assert!(matches!(decision, BeforeServe::Deny(_)));
 //! ```
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ use crate::{
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
 
+use super::handler::terminal_outcome;
 use super::{Dispatch, ErasedHandler, Reply, Serve, stream_truncated};
 use crate::streaming::Relayed;
 
@@ -115,12 +116,14 @@ impl<I: Intercept> Layer<I> {
     }
 
     fn internal(&self, message: String) -> ErrorReport {
-        ErrorReport::new(
-            ErrorKind::Internal,
-            format!("layer `{}`: {message}", self.intercept.name()),
-        )
-        .with_retryable(false)
+        internal(&*self.intercept, message)
     }
+}
+
+/// The report of a layer that broke its contract.
+fn internal(intercept: &impl Intercept, message: String) -> ErrorReport {
+    let message = format!("layer `{}`: {message}", intercept.name());
+    ErrorReport::new(ErrorKind::Internal, message).with_retryable(false)
 }
 
 impl<I: Intercept> Serve for Layer<I> {
@@ -176,40 +179,28 @@ impl<I: Intercept> Serve for Layer<I> {
                 return Reply::Outcome(Err(report));
             }
         };
+        let reply = self.inner.handle(kind.clone(), dispatch.inner()).await;
         if !dispatch.is_stream() {
-            let folded = Arc::new(Mutex::new(None));
-            let inner = dispatch.inner(Some(folded.clone()));
-            let outcome = self
-                .inner
-                .handle(kind.clone(), inner)
-                .await
-                .folded_outcome(Some(folded))
-                .await;
+            let outcome = reply.into_outcome().await;
             return Reply::Outcome(match self.intercept.after(id, &kind, &outcome).await {
                 AfterServe::Keep => outcome,
                 AfterServe::Replace(replacement) => replacement,
             });
         }
-        let folded = Arc::new(Mutex::new(None));
-        let inner = dispatch.inner(Some(folded.clone()));
-        let stream = self
-            .inner
-            .handle(kind.clone(), inner)
-            .await
-            .into_stream()
-            .fuse();
+        let stream = reply.into_stream().fuse();
         let intercept = self.intercept.clone();
         Reply::Stream(Box::pin(futures::stream::unfold(
-            (stream, intercept, kind, folded, false),
-            move |(mut stream, intercept, kind, folded, mut decided)| async move {
+            (stream, intercept, kind, false),
+            move |(mut stream, intercept, kind, mut decided)| async move {
                 let item = stream.next().await;
                 if decided && item.is_none() {
                     return None;
                 }
-                let outcome = if decided {
-                    None
-                } else {
-                    crate::lock(&folded).take()
+                // The first terminal item, or the end of a stream without one.
+                let outcome = match &item {
+                    _ if decided => None,
+                    Some(item) => terminal_outcome(item),
+                    None => Some(Err(stream_truncated())),
                 };
                 let item = if let Some(outcome) = outcome {
                     decided = true;
@@ -219,20 +210,18 @@ impl<I: Intercept> Serve for Layer<I> {
                         AfterServe::Replace(Ok(Answered::Completion(response))) => {
                             Ok(Relayed::Done(response))
                         }
-                        AfterServe::Replace(Ok(other)) => Err(ErrorReport::new(
-                            ErrorKind::Internal,
+                        AfterServe::Replace(Ok(other)) => Err(internal(
+                            &*intercept,
                             format!(
-                                "layer `{}`: replaced a streamed completion with a {} outcome",
-                                intercept.name(),
+                                "replaced a streamed completion with a {} outcome",
                                 other.family()
                             ),
-                        )
-                        .with_retryable(false)),
+                        )),
                     }
                 } else {
                     item?
                 };
-                Some((item, (stream, intercept, kind, folded, decided)))
+                Some((item, (stream, intercept, kind, decided)))
             },
         )))
     }

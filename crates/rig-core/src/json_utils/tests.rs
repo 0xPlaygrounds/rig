@@ -205,3 +205,21 @@ fn floats_reads_a_binary_format_directly() {
     let read: Result<f64, _> = floats(Binary(0.5));
     assert_eq!(read.ok(), Some(0.5));
 }
+
+#[test]
+fn lenient_numbers_refuse_what_no_u64_or_finite_float_holds() {
+    use serde_json::json;
+    assert_eq!(json!(30.0).as_u64_lenient(), Some(30));
+    assert_eq!(json!(" 7 ").as_u64_lenient(), Some(7));
+    for beyond in [
+        json!(1e30),
+        json!(18_446_744_073_709_551_616.0),
+        json!(-1.0),
+    ] {
+        assert_eq!(beyond.as_u64_lenient(), None, "{beyond}");
+    }
+    assert_eq!(json!({ "x": "1.5" }).f64("x"), Some(1.5));
+    for word in ["NaN", "inf", "-infinity"] {
+        assert_eq!(json!({ "x": word }).f64("x"), None, "{word}");
+    }
+}

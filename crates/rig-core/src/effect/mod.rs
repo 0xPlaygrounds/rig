@@ -982,58 +982,35 @@ impl EffectRow {
     /// the first [`RowDiff::Missing`] or [`RowDiff::Family`] in key order.
     /// Uses the first descriptor matching each key.
     pub fn is_subset_of(&self, handlers: &[HandlerDescriptor]) -> Result<(), RowDiff> {
-        for (key, needed) in &self.0 {
-            match handlers
-                .iter()
-                .find(|descriptor| &descriptor.key == key)
-                .map(|descriptor| descriptor.family.family())
-            {
-                Some(served) if served == *needed => {}
-                Some(other) => {
-                    return Err(RowDiff::Family {
-                        key: key.clone(),
-                        this: *needed,
-                        other,
-                    });
-                }
-                None => {
-                    return Err(RowDiff::Missing {
-                        key: key.clone(),
-                        family: *needed,
-                    });
-                }
+        (self.0.iter()).try_for_each(|(key, &this)| {
+            let served = handlers.iter().find(|descriptor| &descriptor.key == key);
+            let key = key.clone();
+            match served.map(|descriptor| descriptor.family.family()) {
+                Some(other) if other == this => Ok(()),
+                Some(other) => Err(RowDiff::Family { key, this, other }),
+                None => Err(RowDiff::Missing { key, family: this }),
             }
-        }
-        Ok(())
+        })
     }
 
     /// Returns missing and mismatched entries in this row's key order, followed
     /// by extra entries in the other row's key order.
     pub fn diff(&self, other: &EffectRow) -> Vec<RowDiff> {
-        let mut diffs = Vec::new();
-        for (key, family) in &self.0 {
-            match other.0.get(key) {
-                None => diffs.push(RowDiff::Missing {
-                    key: key.clone(),
-                    family: *family,
-                }),
-                Some(theirs) if theirs != family => diffs.push(RowDiff::Family {
-                    key: key.clone(),
-                    this: *family,
-                    other: *theirs,
-                }),
-                Some(_) => {}
+        let ours = self.0.iter().filter_map(|(key, &this)| {
+            let key = key.clone();
+            match other.0.get(&key) {
+                None => Some(RowDiff::Missing { key, family: this }),
+                Some(&other) if other != this => Some(RowDiff::Family { key, this, other }),
+                Some(_) => None,
             }
-        }
-        for (key, family) in &other.0 {
-            if !self.0.contains_key(key) {
-                diffs.push(RowDiff::Extra {
-                    key: key.clone(),
-                    family: *family,
-                });
-            }
-        }
-        diffs
+        });
+        let extra = (other.0.iter())
+            .filter(|(key, _)| !self.0.contains_key(*key))
+            .map(|(key, &family)| RowDiff::Extra {
+                key: key.clone(),
+                family,
+            });
+        ours.chain(extra).collect()
     }
 }
 

@@ -574,39 +574,25 @@ impl ModelSpec {
 
     /// The refusals of `options` and of a request's `temperature`.
     fn rules(&self, options: &GenerationOptions, temperature: Option<f64>) -> Vec<CatalogRefusal> {
-        let mut refusals = Vec::new();
-        if let Some(reason) = options
-            .reasoning
-            .as_ref()
-            .and_then(|reasoning| self.reasoning.refusal(reasoning))
-        {
-            refusals.push(CatalogRefusal {
-                option: OptionName::Reasoning,
-                reason,
-            });
-        }
-        if let Some(reason) = options
-            .cache
-            .as_ref()
-            .and_then(|cache| self.caching.refusal(cache))
-        {
-            refusals.push(CatalogRefusal {
-                option: OptionName::Cache,
-                reason,
-            });
-        }
-        let reasons = self.reasons_with(options.reasoning.as_ref());
-        let sampled = [
-            (OptionName::Temperature, temperature.is_some()),
-            (OptionName::TopP, options.top_p.is_some()),
-        ];
-        for (option, set) in sampled {
+        let reasoning = options.reasoning.as_ref();
+        let reasons = self.reasons_with(reasoning);
+        let sampled = |option: OptionName, set: bool| {
             let refusal = set.then(|| self.sampling_refusal(option.as_str(), reasons));
-            if let Some(reason) = refusal.flatten() {
-                refusals.push(CatalogRefusal { option, reason });
-            }
-        }
-        refusals
+            refusal.flatten()
+        };
+        let reasoned = reasoning.and_then(|it| self.reasoning.refusal(it));
+        let cached = (options.cache.as_ref()).and_then(|it| self.caching.refusal(it));
+        let temperature = sampled(OptionName::Temperature, temperature.is_some());
+        let top_p = sampled(OptionName::TopP, options.top_p.is_some());
+        [
+            (OptionName::Reasoning, reasoned),
+            (OptionName::Cache, cached),
+            (OptionName::Temperature, temperature),
+            (OptionName::TopP, top_p),
+        ]
+        .into_iter()
+        .filter_map(|(option, reason)| reason.map(|reason| CatalogRefusal { option, reason }))
+        .collect()
     }
 
     /// Why the model takes no `field`, a sampling parameter, when it reasons

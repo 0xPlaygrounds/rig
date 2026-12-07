@@ -73,20 +73,8 @@ fn integers(value: &mut Value) -> bool {
             }
             None => false,
         },
-        Value::Array(items) => {
-            let mut any = false;
-            for item in items {
-                any |= integers(item);
-            }
-            any
-        }
-        Value::Object(fields) => {
-            let mut any = false;
-            for field in fields.values_mut() {
-                any |= integers(field);
-            }
-            any
-        }
+        Value::Array(items) => items.iter_mut().fold(false, |any, it| integers(it) | any),
+        Value::Object(fields) => (fields.values_mut()).fold(false, |any, it| integers(it) | any),
         _ => false,
     }
 }

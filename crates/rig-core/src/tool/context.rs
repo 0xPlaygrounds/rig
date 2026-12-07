@@ -139,10 +139,9 @@ impl ToolResultContext {
         // Each entry's JSON with its `:` and a `,`; the map's braces first.
         let mut sized: Vec<(usize, String, serde_json::Value)> = kept
             .into_iter()
-            .filter_map(|(key, value)| {
-                let key_size = serde_json::to_vec(&key).ok()?.len();
-                let size = serde_json::to_vec(&value).ok()?.len();
-                Some((key_size.saturating_add(size).saturating_add(2), key, value))
+            .map(|(key, value)| {
+                let size = crate::json_utils::json_len(&key) + crate::json_utils::json_len(&value);
+                (size.saturating_add(2), key, value)
             })
             .collect();
         sized.sort_by_key(|(size, ..)| *size);

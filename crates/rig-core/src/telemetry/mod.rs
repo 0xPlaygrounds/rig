@@ -7,8 +7,7 @@
 //! ```
 use crate::completion::{AssistantContent, CompletionRequest, Message, Usage};
 use crate::message::{
-    DocumentData, DocumentSourceKind, Image, MimeType, Opaque, ToolResult, ToolResultContent,
-    UserContent,
+    DocumentData, DocumentSourceKind, Image, MimeType, ToolResult, ToolResultContent, UserContent,
 };
 use base64::Engine;
 use serde::Serialize;
@@ -57,7 +56,8 @@ macro_rules! __rig_canonical_completion_span {
             gen_ai.usage.tool_use_prompt_tokens = $crate::telemetry::__tracing::field::Empty,
             gen_ai.usage.reasoning_tokens = $crate::telemetry::__tracing::field::Empty,
             gen_ai.input.messages = $crate::telemetry::__tracing::field::Empty,
-            gen_ai.output.messages = $crate::telemetry::__tracing::field::Empty
+            gen_ai.output.messages = $crate::telemetry::__tracing::field::Empty,
+            gen_ai.tool.definitions = $crate::telemetry::__tracing::field::Empty
             $($extra)*
         )
     };
@@ -425,14 +425,12 @@ enum TelemetryPart {
         content: String,
     },
     ToolCall {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: String,
         name: String,
         arguments: serde_json::Value,
     },
     ToolCallResponse {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        id: String,
         response: serde_json::Value,
     },
     Reasoning {
@@ -499,16 +497,8 @@ fn image_part(image: &Image) -> Option<TelemetryPart> {
     media_part(&image.data, image.media_type.as_ref(), "image")
 }
 
-/// A provider-only item, named by its `type` and nothing else: its payload
-/// is the provider's, not content.
-fn opaque_part(opaque: &Opaque) -> TelemetryPart {
-    TelemetryPart::Opaque {
-        kind: opaque.kind().unwrap_or("unknown").to_owned(),
-    }
-}
-
 fn tool_result_response(result: &ToolResult) -> serde_json::Value {
-    let mut content = result
+    let content = result
         .content
         .iter()
         .filter_map(|content| match content {
@@ -520,10 +510,9 @@ fn tool_result_response(result: &ToolResult) -> serde_json::Value {
         })
         .collect::<Vec<_>>();
 
-    if content.len() == 1 {
-        content.pop().unwrap_or(serde_json::Value::Null)
-    } else {
-        serde_json::Value::Array(content)
+    match <[_; 1]>::try_from(content) {
+        Ok([only]) => only,
+        Err(content) => serde_json::Value::Array(content),
     }
 }
 
@@ -535,7 +524,7 @@ fn user_parts(content: &[UserContent]) -> Vec<TelemetryPart> {
                 content: text.text.clone(),
             }),
             UserContent::ToolResult(result) => Some(TelemetryPart::ToolCallResponse {
-                id: Some(result.call.to_string()),
+                id: result.call.to_string(),
                 response: tool_result_response(result),
             }),
             UserContent::Image(image) => image_part(image),
@@ -560,20 +549,24 @@ fn user_parts(content: &[UserContent]) -> Vec<TelemetryPart> {
 fn assistant_parts(content: &[AssistantContent]) -> Vec<TelemetryPart> {
     content
         .iter()
-        .flat_map(|content| match content {
-            AssistantContent::Text(text) => vec![TelemetryPart::Text {
+        .filter_map(|content| match content {
+            AssistantContent::Text(text) => Some(TelemetryPart::Text {
                 content: text.text.clone(),
-            }],
-            AssistantContent::ToolCall(tool_call) => vec![TelemetryPart::ToolCall {
-                id: Some(tool_call.id.to_string()),
+            }),
+            AssistantContent::ToolCall(tool_call) => Some(TelemetryPart::ToolCall {
+                id: tool_call.id.to_string(),
                 name: tool_call.function.name.clone().into(),
                 arguments: tool_call.function.arguments_value(),
-            }],
-            AssistantContent::Reasoning(reasoning) => vec![TelemetryPart::Reasoning {
+            }),
+            AssistantContent::Reasoning(reasoning) => Some(TelemetryPart::Reasoning {
                 content: reasoning.text.clone(),
-            }],
-            AssistantContent::Image(image) => image_part(image).into_iter().collect(),
-            AssistantContent::Opaque(opaque) => vec![opaque_part(opaque)],
+            }),
+            AssistantContent::Image(image) => image_part(image),
+            // A provider-only item is named by its `type` and nothing else:
+            // its payload is the provider's, not content.
+            AssistantContent::Opaque(opaque) => Some(TelemetryPart::Opaque {
+                kind: opaque.kind().unwrap_or("unknown").to_owned(),
+            }),
         })
         .collect()
 }

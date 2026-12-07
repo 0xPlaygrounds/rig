@@ -1633,3 +1633,119 @@ fn a_models_dev_refresh_follows_the_api_a_model_moves_to() {
         (Some(Format::Anthropic), false)
     );
 }
+
+/// Every key a row declares but `rig` pins, `limit` and `cost` by part, each
+/// under the name the row writes it by, and nothing else does.
+#[test]
+fn every_row_key_pins_and_nothing_else_does() {
+    let fields = |path: &[&str]| row::known_fields(path).unwrap_or_default();
+    let parts = |outer: &'static str| {
+        fields(&[outer])
+            .into_iter()
+            .map(move |part| format!("{outer}.{part}"))
+    };
+    let keys: Vec<String> = fields(&[])
+        .into_iter()
+        .filter(|key| !matches!(*key, "limit" | "cost" | "rig"))
+        .map(str::to_owned)
+        .chain(parts("limit"))
+        .chain(parts("cost"))
+        .collect();
+    assert!(
+        ["canonical_model_id", "name", "limit.input", "cost.tiers"]
+            .iter()
+            .all(|key| keys.iter().any(|listed| listed == key)),
+        "{keys:?}"
+    );
+    let mut pins = Vec::new();
+    for key in &keys {
+        let pin = serde_json::from_value::<row::Pinned>(key.as_str().into())
+            .unwrap_or_else(|error| panic!("`{key}` does not pin: {error}"));
+        let written = serde_json::to_value(pin).expect("a pin writes");
+        assert_eq!(written, key.as_str(), "{key}");
+        assert!(!pins.contains(&pin), "{key} pins what another key does");
+        pins.push(pin);
+    }
+    for key in ["rig", "limit", "cost", "limit.size", "name.first", "id"] {
+        let read = serde_json::from_value::<row::Pinned>(key.into());
+        assert!(read.is_err(), "{key}");
+    }
+}
+
+/// A pinned key stays through a refresh, `canonical_model_id` and a part of
+/// `limit` among them, and what is not pinned follows the fetched copy.
+#[test]
+fn a_pinned_canonical_model_id_and_limit_part_stay_through_a_refresh() {
+    let base = strict(
+        r#"{"anthropic": {"models": {"claude-x-pin": {
+          "name": "X", "canonical_model_id": "claude-x", "tool_call": true,
+          "reasoning": false, "modalities": {"input": ["text"]},
+          "limit": {"context": 1000, "output": 100},
+          "rig": {"pinned": ["canonical_model_id", "limit.context"]}
+        }}}}"#,
+    )
+    .expect("reads");
+    let fetched = models_dev(
+        r#"{"anthropic": {"models": {"claude-x-pin": {
+          "name": "Y", "canonical_model_id": "other", "limit": {"context": 5, "output": 7}
+        }}}}"#,
+    )
+    .expect("reads");
+    let refreshed = base.with_models_dev(&fetched);
+    let after = spec(&refreshed, "anthropic", "claude-x-pin");
+    assert_eq!(
+        after.details.canonical_model_id.as_deref(),
+        Some("claude-x")
+    );
+    assert_eq!(
+        (after.context_window, after.max_output_tokens),
+        (Some(1000), Some(7))
+    );
+    assert_eq!(after.display_name, "Y");
+    assert!(after.tools, "a key the copy leaves out stays");
+}
+
+/// A name-only override keeps what the row under it holds that JSON spells
+/// as `null`: a provider body that is `null`, and a price that is not
+/// finite.
+#[test]
+fn a_name_only_override_keeps_a_null_provider_body_and_a_non_finite_price() {
+    let ollama = ProviderId::catalog("ollama").expect("a known vendor");
+    let details = ModelDetails {
+        provider: Some(ProviderOverride {
+            body: Some(serde_json::Value::Null),
+            ..ProviderOverride::default()
+        }),
+        ..ModelDetails::default()
+    };
+    let mut catalog = Catalog::default();
+    catalog.insert(
+        ModelSpec::new(ollama, "m")
+            .with_details(details)
+            .with_pricing(Pricing::new(f64::INFINITY, 1.0)),
+    );
+    let overrides =
+        Catalog::from_overrides(r#"{"ollama": {"models": {"m": {"name": "M"}}}}"#, &catalog)
+            .expect("the model is listed in the catalog it is laid over");
+    let overridden = catalog.with_overrides(&overrides);
+    let named = spec(&overridden, "ollama", "m");
+    assert_eq!(named.display_name, "M");
+    assert_eq!(
+        named.details.provider.as_ref().map(|p| p.body.clone()),
+        Some(Some(serde_json::Value::Null))
+    );
+    assert_eq!(named.pricing, Some(Pricing::new(f64::INFINITY, 1.0)));
+}
+
+/// A spec that takes no input writes its row with the empty list, as
+/// models.dev spells a row's modalities.
+#[test]
+fn a_spec_with_no_input_writes_an_empty_input_list() {
+    let ollama = ProviderId::catalog("ollama").expect("a known vendor");
+    let mut bare = ModelSpec::new(ollama, "m");
+    bare.input = Modalities::default();
+    assert_eq!(
+        bare.to_row_json().get("modalities"),
+        Some(&serde_json::json!({"input": []}))
+    );
+}
