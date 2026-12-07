@@ -314,11 +314,11 @@ fn local(at: u64) -> String {
 fn wake(watching: &mut Watching, at: u64) -> Option<String> {
     let waited = at.saturating_sub(watching.last);
     let late = waited >= u64::from(watching.every_minutes) * 60;
-    if !late && !watching.watches.iter().any(Watch::holds) {
-        return None;
-    }
     let (fired, kept): (Vec<_>, Vec<_>) = watching.watches.drain(..).partition(Watch::holds);
     watching.watches = kept;
+    if !late && fired.is_empty() {
+        return None;
+    }
     watching.last = at;
     watching.wakes_left = watching.wakes_left.saturating_sub(1);
     let mut lines = vec![format!("[watch] {}", local(at))];

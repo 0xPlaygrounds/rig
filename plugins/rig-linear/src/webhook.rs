@@ -17,7 +17,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use tokio::task::JoinHandle;
 
-use crate::api::Seen;
+use crate::api::{Seen, text};
 
 #[cfg(test)]
 mod tests;
@@ -151,8 +151,6 @@ fn now_millis() -> u128 {
 /// action `prompted`. Its body is `agentActivity.content.body`, or
 /// `agentActivity.body`, which Linear's guide names instead.
 pub(crate) fn prompted(event: &Value) -> Option<Prompted> {
-    let text =
-        |value: &Value, at: &str| value.pointer(at).and_then(Value::as_str).map(str::to_owned);
     if text(event, "/type").as_deref() != Some("AgentSessionEvent")
         || text(event, "/action").as_deref() != Some("prompted")
     {
@@ -160,22 +158,9 @@ pub(crate) fn prompted(event: &Value) -> Option<Prompted> {
     }
     let activity = event.get("agentActivity")?;
     let session = text(event, "/agentSession/id").or_else(|| text(activity, "/agentSessionId"))?;
+    let body = text(activity, "/content/body").or_else(|| text(activity, "/body"));
     Some(Prompted {
         session,
-        seen: Seen {
-            id: text(activity, "/id")?,
-            created_at: text(activity, "/createdAt").unwrap_or_default(),
-            prompt: Some(
-                text(activity, "/content/body")
-                    .or_else(|| text(activity, "/body"))
-                    .unwrap_or_default(),
-            ),
-            stop: text(activity, "/signal").as_deref() == Some("stop"),
-            by: text(activity, "/user/name"),
-            from_app: activity
-                .pointer("/user/app")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        },
+        seen: Seen::of(activity, Some(body.unwrap_or_default()))?,
     })
 }

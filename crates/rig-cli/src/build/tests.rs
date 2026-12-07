@@ -166,7 +166,10 @@ fn a_rebuilt_rejected_build_is_passed_over_out_loud() {
 
 #[test]
 fn a_build_that_does_not_describe_itself_in_time_is_stopped() {
-    let home = built("slow", "exec sleep 5");
+    let home = built(
+        "slow",
+        "echo 'waiting on a license server' >&2; exec sleep 5",
+    );
     let artifact = home.target().join("debug").join(PACKAGE);
     let started = Instant::now();
     let waited = wait_described(
@@ -180,6 +183,7 @@ fn a_build_that_does_not_describe_itself_in_time_is_stopped() {
         .err()
         .unwrap_or_default();
     assert!(why.contains("did not describe itself"), "{why}");
+    assert!(why.contains("waiting on a license server"), "{why}");
     assert!(started.elapsed() < Duration::from_secs(4));
 }
 

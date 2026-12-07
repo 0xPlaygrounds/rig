@@ -1,6 +1,6 @@
 use super::*;
 
-use Status::{Canceled, Completed, InProgress, Pending};
+use PlanStatus::{Canceled, Completed, InProgress, Pending};
 
 fn plan() -> Plan {
     Plan::new(vec![

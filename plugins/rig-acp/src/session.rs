@@ -184,6 +184,16 @@ impl Session {
         }
     }
 
+    /// Takes `current` as the options the client knows, first telling it
+    /// when `tell` and they differ from those it was last told of.
+    fn advertise(&mut self, current: Vec<acp::SessionConfigOption>, tell: bool) {
+        if tell && current != self.advertised {
+            let update = acp::ConfigOptionUpdate::new(current.clone());
+            self.send(acp::SessionUpdate::ConfigOptionUpdate(update));
+        }
+        self.advertised = current;
+    }
+
     /// Whether the client shows notices outside a reply.
     fn shows_notices(&self) -> bool {
         let session = self.client.session.as_ref();

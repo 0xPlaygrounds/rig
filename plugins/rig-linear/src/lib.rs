@@ -223,9 +223,8 @@ struct Linear {
     /// Scrubs the plugin's own credentials before any truncation.
     redactor: Redactor,
     plan: Plan,
-    /// Whether another plugin manages the session's plan via [`SessionPlan`].
-    external_plan: bool,
-    /// The last [`SessionPlan`] items sent, to avoid duplicate updates.
+    /// The last [`SessionPlan`] items sent, to avoid duplicate updates; set
+    /// once another plugin manages the session's plan.
     last_external_plan: Option<Vec<PlanItem>>,
     /// The issue, as the prompt names it.
     issue: Option<String>,
@@ -266,7 +265,6 @@ impl Linear {
             pending: Some((setup.config, queued, tell, setup.redactor)),
             redactor,
             plan: Plan::new(static_plan),
-            external_plan: false,
             last_external_plan: None,
             target_issue: issue.clone(),
             issue,
@@ -298,7 +296,9 @@ impl Linear {
         if !self.halted {
             let by = by.unwrap_or("a person on Linear");
             let stopped = Activity::Error(format!("Stopped at the request of {by}."));
-            if !self.external_plan && stopped.outcome().is_some_and(|end| self.plan.end(end)) {
+            if self.last_external_plan.is_none()
+                && stopped.outcome().is_some_and(|end| self.plan.end(end))
+            {
                 self.send_plan();
             }
             self.queue(Job::Activity(stopped));
@@ -318,7 +318,7 @@ impl Linear {
 
     /// Queues the plan whole.
     fn send_plan(&self) {
-        if !self.external_plan && !self.plan.is_empty() {
+        if self.last_external_plan.is_none() && !self.plan.is_empty() {
             self.queue(Job::Plan(self.plan.json()));
         }
     }
@@ -328,7 +328,7 @@ impl Linear {
     fn end(&mut self, activity: Activity) {
         if let Some(outcome) = activity.outcome() {
             self.queue(Job::Activity(activity));
-            if !self.external_plan && self.plan.end(outcome) {
+            if self.last_external_plan.is_none() && self.plan.end(outcome) {
                 self.send_plan();
             }
             self.reported = true;
@@ -377,7 +377,7 @@ impl Linear {
                 if !main || name == OUTCOME_TOOL || self.reported {
                     return;
                 }
-                if !self.external_plan {
+                if self.last_external_plan.is_none() {
                     let moved = match (name.as_str(), command, call.arg("path")) {
                         ("shell", Some(command), _) => self.plan.ran(&command),
                         ("read", _, Some(path)) => self.plan.read(&path),
@@ -647,7 +647,6 @@ fn start(
         config.plan = None;
     } else if let Some(plan) = plan {
         let value = plan::external_json(&plan.0);
-        linear.external_plan = true;
         linear.last_external_plan = Some(plan.0.clone());
         config.plan = (!plan.0.is_empty()).then_some(value);
     }
@@ -668,7 +667,6 @@ fn sync_plan(plan: Option<Res<SessionPlan>>, mut linear: ResMut<Linear>) {
     if linear.last_external_plan.as_deref() == Some(plan.0.as_slice()) {
         return;
     }
-    linear.external_plan = true;
     linear.last_external_plan = Some(plan.0.clone());
     linear.queue(Job::Plan(plan::external_json(&plan.0)));
 }

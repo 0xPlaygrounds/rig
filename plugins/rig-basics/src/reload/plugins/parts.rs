@@ -64,11 +64,9 @@ impl Status<'_> {
     /// the file read even when the status line does not run.
     pub(super) fn hidden(&self, path: &Path) -> Vec<String> {
         let mut hidden = (self.settings.as_ref()).map_or_else(Vec::new, |it| it.hide.clone());
-        for name in hidden_in(path) {
-            if !hidden.contains(&name) {
-                hidden.push(name);
-            }
-        }
+        hidden.extend(hidden_in(path));
+        let mut seen = std::collections::HashSet::new();
+        hidden.retain(|name| seen.insert(name.clone()));
         hidden
     }
 

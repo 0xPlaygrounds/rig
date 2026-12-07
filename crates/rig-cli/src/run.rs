@@ -1430,15 +1430,17 @@ fn promote(home: &Home, build: &mut BuildRef) -> Result<bool> {
     let Some(_lock) = locks::try_build_lock(home)? else {
         return Ok(false);
     };
-    let Role::Trial { good } = std::mem::replace(&mut build.role, Role::Proven) else {
+    let Role::Trial { good } = &build.role else {
         return Ok(true);
     };
-    if build::stamp_if_any(&home.good())? == good {
+    // It stays a trial until the rename is done, so a failed one is retried.
+    if build::stamp_if_any(&home.good())? == *good {
         let temporary = home.bin().join("good.tmp");
         fs::optional(fs::remove_file(&temporary))?;
         build::hold(&build.executable, &temporary)?;
         fs::rename(&temporary, home.good())?;
     }
+    build.role = Role::Proven;
     Ok(true)
 }
 

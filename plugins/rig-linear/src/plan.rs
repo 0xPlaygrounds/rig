@@ -3,7 +3,7 @@
 //! the run ends.
 
 use rig_basics::external_session::{OutcomeKind, PlanItem, PlanStatus};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[cfg(test)]
@@ -21,20 +21,10 @@ pub struct PlanStep {
     pub command: Option<String>,
 }
 
-/// Where a step stands, as Linear names it.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Status {
-    Pending,
-    InProgress,
-    Completed,
-    Canceled,
-}
-
 /// The plan and where each step stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
-    steps: Vec<(PlanStep, Status)>,
+    steps: Vec<(PlanStep, PlanStatus)>,
     /// The step in progress, once one started.
     current: Option<usize>,
 }
@@ -45,7 +35,7 @@ impl Plan {
         Self {
             steps: steps
                 .into_iter()
-                .map(|step| (step, Status::Pending))
+                .map(|step| (step, PlanStatus::Pending))
                 .collect(),
             current: None,
         }
@@ -58,17 +48,16 @@ impl Plan {
 
     /// The statuses, in order.
     #[cfg(test)]
-    pub(crate) fn statuses(&self) -> Vec<Status> {
+    pub(crate) fn statuses(&self) -> Vec<PlanStatus> {
         self.steps.iter().map(|(_, status)| *status).collect()
     }
 
     /// The plan as `agentSessionUpdate` takes it, whole.
     pub(crate) fn json(&self) -> Value {
-        Value::Array(
+        wire(
             self.steps
                 .iter()
-                .map(|(step, status)| json!({ "content": step.content, "status": status }))
-                .collect(),
+                .map(|(step, status)| (&step.content, *status)),
         )
     }
 
@@ -109,9 +98,9 @@ impl Plan {
         };
         for (at, (_, status)) in self.steps.iter_mut().enumerate() {
             if at < index {
-                *status = Status::Completed;
+                *status = PlanStatus::Completed;
             } else if at == index {
-                *status = Status::InProgress;
+                *status = PlanStatus::InProgress;
             }
         }
         self.current = Some(index);
@@ -124,14 +113,14 @@ impl Plan {
         match outcome {
             OutcomeKind::Done => {
                 for (_, status) in &mut self.steps {
-                    *status = Status::Completed;
+                    *status = PlanStatus::Completed;
                 }
             }
             OutcomeKind::GaveUp => {
                 let from = self.current.unwrap_or(0);
                 for (_, status) in self.steps.iter_mut().skip(from) {
-                    if *status != Status::Completed {
-                        *status = Status::Canceled;
+                    if *status != PlanStatus::Completed {
+                        *status = PlanStatus::Canceled;
                     }
                 }
             }
@@ -144,18 +133,19 @@ impl Plan {
 /// Formats [`SessionPlan`](rig_basics::external_session::SessionPlan) steps as
 /// `agentSessionUpdate` takes them on Linear's wire.
 pub(crate) fn external_json(items: &[PlanItem]) -> Value {
-    Value::Array(
-        items
-            .iter()
-            .map(|item| {
-                let status = match item.status {
-                    PlanStatus::Pending => Status::Pending,
-                    PlanStatus::InProgress => Status::InProgress,
-                    PlanStatus::Completed => Status::Completed,
-                    PlanStatus::Canceled => Status::Canceled,
-                };
-                json!({ "content": item.content, "status": status })
-            })
-            .collect(),
-    )
+    wire(items.iter().map(|item| (&item.content, item.status)))
+}
+
+/// `(content, status)` steps as Linear's wire names them.
+fn wire<'a>(steps: impl Iterator<Item = (&'a String, PlanStatus)>) -> Value {
+    let step = |(content, status): (&String, PlanStatus)| {
+        let status = match status {
+            PlanStatus::Pending => "pending",
+            PlanStatus::InProgress => "inProgress",
+            PlanStatus::Completed => "completed",
+            PlanStatus::Canceled => "canceled",
+        };
+        json!({ "content": content, "status": status })
+    };
+    Value::Array(steps.map(step).collect())
 }

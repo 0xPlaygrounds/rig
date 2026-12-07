@@ -983,7 +983,7 @@ fn wait_described(mut command: Command, report: &Path, timeout: Duration) -> Res
     command.stderr(Stdio::piped());
     let mut build = Build::spawn(command)?;
     let child = &mut build.child;
-    let said = child.stderr.take().map(chunks);
+    let stderr = child.stderr.take().map(chunks);
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -998,30 +998,41 @@ fn wait_described(mut command: Command, report: &Path, timeout: Duration) -> Res
     #[cfg(unix)]
     stop::kill();
     child.wait().ok();
+    // What it said on stderr until `until`, on one line, since `/reload`
+    // shows the first: a panic's message comes on the line after its
+    // location.
+    let said = |until: Instant| {
+        let mut errors = Vec::new();
+        while let Some(left) = until.checked_duration_since(Instant::now())
+            && let Some(Ok(chunk)) = stderr.as_ref().map(|chunks| chunks.recv_timeout(left))
+        {
+            errors.extend(chunk);
+        }
+        String::from_utf8_lossy(&errors)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("note: run with `RUST_BACKTRACE"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let Some(status) = status else {
-        return Err(format!(
+        let late = format!(
             "it did not describe itself within {} s",
             timeout.as_secs_f32()
-        )
+        );
+        // Its group is gone, so what it said is already read or about to be.
+        let said = said(Instant::now() + Duration::from_secs(1));
+        return Err(if said.is_empty() {
+            late
+        } else {
+            format!("{late}: {said}")
+        }
         .into());
     };
     if status.success() {
         return Ok(fs::optional(fs::read_to_string(report))?.unwrap_or_default());
     }
-    let mut errors = Vec::new();
-    while let Some(left) = deadline.checked_duration_since(Instant::now())
-        && let Some(Ok(chunk)) = said.as_ref().map(|said| said.recv_timeout(left))
-    {
-        errors.extend(chunk);
-    }
-    // One line, since `/reload` shows the first: a panic's message comes
-    // on the line after its location.
-    let said = String::from_utf8_lossy(&errors)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("note: run with `RUST_BACKTRACE"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let said = said(deadline);
     Err(if said.is_empty() {
         format!("describing it failed ({status})").into()
     } else {
@@ -1349,8 +1360,9 @@ impl project::Manifest {
 }
 
 /// Whether the requirement `wanted` takes [`BEVY_VERSION`], cargo's way
-/// for a `0.x` version: `=V` that version, `^V`, `~V` and `V` that minor at
-/// `V` or above; `None` for another form.
+/// for a `0.x` version: `=V` the versions `V` spells out (`=0.20` is any
+/// `0.20.x`), `^V`, `~V` and `V` that minor at `V` or above; `None` for
+/// another form.
 fn takes_bevy(wanted: &str) -> Option<bool> {
     let numbers = |version: &str| {
         (version.trim().split('.'))

@@ -69,6 +69,44 @@ fn a_watch_fires_once_and_nothing_fired_is_said_after_its_minutes() {
     fs::remove_dir_all(dir).ok();
 }
 
+/// A look decides from one reading of each file: a fact that holds when it
+/// is checked is the fact that fired.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods, reason = "makes the FIFO fixture")]
+fn a_look_reads_each_watched_file_once() {
+    let dir = scratch_dir("rig-watch-reads-once");
+    let pipe = dir.join("state");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.is_ok_and(|status| status.success()));
+    // The first reader sees "done", every later one an empty file.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let (pipe, stop) = (pipe.clone(), std::sync::Arc::clone(&stop));
+        move || {
+            let mut text = "done";
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) && fs::write(&pipe, text).is_ok()
+            {
+                text = "";
+            }
+        }
+    });
+    let path = pipe.to_string_lossy();
+    let mut watching = Watching::default();
+    let watches = vec![watch("state", Kind::Has, &path, "done")];
+    assert!(apply(&mut watching, add(watches), 1000).is_ok());
+    let said = wake(&mut watching, 1010).unwrap_or_default();
+    assert!(said.contains("Fired:\n  state: has"), "{said}");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Opened for reading and writing, a FIFO does not wait for a writer, and
+    // it lets the writer's last open through.
+    let held = fs::OpenOptions::new().read(true).write(true).open(&pipe);
+    assert!(held.is_ok());
+    assert!(writer.join().is_ok());
+    drop(held);
+    fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn a_call_with_a_watch_that_cannot_be_taken_changes_nothing_and_done_ends_it() {
     let mut watching = Watching::default();

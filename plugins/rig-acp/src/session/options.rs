@@ -228,20 +228,12 @@ pub(super) fn changed(
         // client is told after the refusal, so it shows them last.
         let refused = answer.is_err();
         changing.reply.send(answer);
-        if refused && current != session.advertised {
-            session.advertised = current.clone();
-            let update = acp::ConfigOptionUpdate::new(current);
-            session.send(acp::SessionUpdate::ConfigOptionUpdate(update));
-        } else {
-            session.advertised = current;
-        }
+        session.advertise(current, refused);
         return;
     }
     // Whatever changed them: `/model`, `/effort`, or a sign-in that made
     // models reachable or not.
-    if session.opening.is_none() && current != session.advertised {
-        session.advertised = current.clone();
-        let update = acp::ConfigOptionUpdate::new(current);
-        session.send(acp::SessionUpdate::ConfigOptionUpdate(update));
+    if session.opening.is_none() {
+        session.advertise(current, true);
     }
 }

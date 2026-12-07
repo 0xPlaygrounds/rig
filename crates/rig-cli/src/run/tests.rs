@@ -1511,6 +1511,34 @@ cp {newer} \"$RIG_HOME/bin/newer\" && mv \"$RIG_HOME/bin/newer\" \"$RIG_HOME/bin
     assert_eq!(good, Ok("#!/bin/sh\necho newer\n".to_owned()));
 }
 
+/// A promote that fails leaves the build a trial, so the next poll tries
+/// again and makes it good.
+#[cfg(unix)]
+#[test]
+fn a_failed_promote_is_retried() {
+    let home = builds("promote-retry", "", "exit 0");
+    let good = build::stamp_if_any(&home.good()).ok().flatten();
+    let mut trial = BuildRef {
+        executable: home.staged(),
+        description: AgentDescription::default(),
+        role: Role::Trial { good },
+    };
+    // A directory where the copy goes makes the promote fail.
+    let blocker = home.bin().join("good.tmp");
+    let blocked = fs::create_dir_all(blocker.join("x"));
+    let failed = promote(&home, &mut trial);
+    let still_trial = matches!(trial.role, Role::Trial { .. });
+    let unblocked = fs::remove_dir_all(&blocker);
+    let retried = promote(&home, &mut trial);
+    let proven = matches!(trial.role, Role::Proven);
+    let now_good = fs::read_to_string(home.good()).unwrap_or_default();
+    fs::remove_dir_all(home.root()).ok();
+    assert!(blocked.is_ok() && unblocked.is_ok());
+    assert!(failed.is_err() && still_trial, "{:?}", failed.err());
+    assert!(retried.is_ok_and(|done| done) && proven);
+    assert!(now_good.contains("echo trial"), "{now_good}");
+}
+
 /// A launcher whose ready trial ended while another launcher holds the
 /// build lock ends on a signal heard as it waits to make the trial good.
 #[cfg(unix)]
