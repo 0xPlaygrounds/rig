@@ -15,10 +15,10 @@ fn image_generation_request(prompt: &str) -> ImageGenerationRequest {
 fn request_body_uses_gemini_image_generation_shape() {
     let body = create_request_body(image_generation_request("Generate an image of an axolotl"))
         .expect("the body builds");
-    let wire = Images::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        GEMINI_2_5_FLASH_IMAGE,
-    );
+    let wire = Images {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_2_5_FLASH_IMAGE.to_owned(),
+    };
     let encoded = wire
         .encode(
             image_generation_request("Generate an image of an axolotl"),
@@ -219,10 +219,10 @@ fn response_parsing_rejects_text_only_response() {
 /// reports a response error, instead of failing to read it.
 #[test]
 fn a_blocked_prompt_reply_decodes_to_a_response_error() {
-    let wire = Images::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        GEMINI_2_5_FLASH_IMAGE,
-    );
+    let wire = Images {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_2_5_FLASH_IMAGE.to_owned(),
+    };
 
     let err = crate::test_utils::decode_reply(
         &wire,
@@ -250,10 +250,10 @@ const RECORDED_IMAGE_REPLY: &str = r#"{"candidates":[{"content":{"parts":[{"inli
 
 #[test]
 fn the_wire_decodes_a_recorded_image_reply() {
-    let wire = Images::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        GEMINI_2_5_FLASH_IMAGE,
-    );
+    let wire = Images {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_2_5_FLASH_IMAGE.to_owned(),
+    };
 
     let response = crate::test_utils::decode_reply(
         &wire,

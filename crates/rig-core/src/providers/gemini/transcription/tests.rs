@@ -20,10 +20,10 @@ fn transcription_request() -> transcription::TranscriptionRequest {
 /// that one string differs.
 #[test]
 fn the_wire_encodes_the_recorded_generate_content_request() {
-    let wire = Transcriptions::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        GEMINI_3_FLASH_PREVIEW,
-    );
+    let wire = Transcriptions {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_3_FLASH_PREVIEW.to_owned(),
+    };
 
     let encoded = wire
         .encode(transcription_request(), Mode::Unary)
