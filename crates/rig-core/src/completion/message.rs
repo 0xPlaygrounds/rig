@@ -231,7 +231,9 @@ impl AssistantContent {
     }
 
     /// This block without its provider item: what a different provider can
-    /// use, and what its fingerprint covers. The item is not copied.
+    /// use, and what its fingerprint covers. For typed blocks, copies the
+    /// canonical fields without copying the native provider item; opaque
+    /// blocks are cloned unchanged.
     pub fn canonical(&self) -> Self {
         match self {
             Self::Text(text) => Self::Text(Text {
