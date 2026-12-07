@@ -100,23 +100,17 @@ fn fit(rows: &[Vec<Cell>], natural: &[usize], room: usize) -> Option<Vec<usize>>
     let mut widths: Vec<usize> = least
         .iter()
         .zip(&wants)
-        .map(|(least, wants)| least + (wants * spare).checked_div(wanted).unwrap_or(0))
+        .map(|(least, wants)| {
+            // The product is taken wide: it can pass `usize` on 32 bits.
+            let share = (*wants as u128 * spare as u128).checked_div(wanted as u128);
+            least + share.map_or(0, |share| share as usize)
+        })
         .collect();
-    // What the shares rounded down goes a cell at a time to those wanting.
-    let mut left = room.saturating_sub(widths.iter().sum());
-    while left > 0 {
-        let mut grew = false;
-        for (width, natural) in widths.iter_mut().zip(natural) {
-            if left > 0 && *width < *natural {
-                *width += 1;
-                left -= 1;
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
+    // What the shares rounded down, less than a cell each, goes a cell
+    // apiece to the first columns still wanting.
+    let left = room.saturating_sub(widths.iter().sum());
+    let wanting = widths.iter_mut().zip(natural).filter(|(w, n)| **w < **n);
+    wanting.take(left).for_each(|(width, _)| *width += 1);
     Some(widths)
 }
 

@@ -107,11 +107,9 @@ pub fn render<H: Highlight>(
 ) -> Vec<(Line<'static>, Kind<H::Mark>)> {
     let mut writer = Writer {
         lines: Vec::new(),
-        code_lines: Vec::new(),
         line: Vec::new(),
         styles: Vec::new(),
         lists: Vec::new(),
-        quotes: 0,
         code: None,
         item_marker: None,
         links: Vec::new(),
@@ -140,17 +138,13 @@ struct List {
 }
 
 struct Writer<'h, H: Highlight> {
-    lines: Vec<Line<'static>>,
-    /// The lines of `lines` that are code, by their place, with their
-    /// marks.
-    code_lines: Vec<(usize, Option<H::Mark>)>,
+    /// The lines written, each with whether it is code.
+    lines: Vec<(Line<'static>, Kind<H::Mark>)>,
     /// The line being written.
     line: Vec<Span<'static>>,
     /// Inline styles open, innermost last.
     styles: Vec<Style>,
     lists: Vec<List>,
-    /// How deep in block quotes.
-    quotes: usize,
     /// Inside a fenced or indented code block: its fence's language, and
     /// its text so far, drawn whole at its end.
     code: Option<(String, String)>,
@@ -164,7 +158,7 @@ struct Writer<'h, H: Highlight> {
     /// What tables are fit to.
     width: Option<usize>,
     palette: Palette,
-    /// The open alerts: the first of their lines and their tint, `None`
+    /// The open block quotes: an alert's first line and its tint, `None`
     /// for a plain quote.
     alerts: Vec<Option<(usize, Color)>>,
     highlight: &'h H,
@@ -179,7 +173,7 @@ impl<H: Highlight> Writer<'_, H> {
 
     /// The indent of the current line: the quote depth and the list depth.
     fn prefix(&mut self) -> Vec<Span<'static>> {
-        let mut prefix = vec![Span::from("  ".repeat(self.quotes))];
+        let mut prefix = vec![Span::from("  ".repeat(self.alerts.len()))];
         let depth = self.lists.len();
         if depth > 0 {
             match self.item_marker.take() {
@@ -197,7 +191,7 @@ impl<H: Highlight> Writer<'_, H> {
     fn block(&mut self) {
         self.flush();
         if self.gap && !self.lines.is_empty() && self.lists.is_empty() {
-            self.lines.push(Line::default());
+            self.lines.push((Line::default(), Kind::Text));
         }
         self.gap = false;
     }
@@ -209,19 +203,22 @@ impl<H: Highlight> Writer<'_, H> {
         }
         let mut spans = self.prefix();
         spans.append(&mut self.line);
-        self.lines.push(Line::from(spans));
+        self.lines.push((Line::from(spans), Kind::Text));
+    }
+
+    /// The spans being written: the current table cell's line, or the
+    /// current line.
+    fn spans(&mut self) -> Option<&mut Vec<Span<'static>>> {
+        match &mut self.table {
+            Some(table) => table.rows.last_mut()?.last_mut()?.last_mut(),
+            None => Some(&mut self.line),
+        }
     }
 
     /// Writes `span` on the current line, or in the current table cell.
     fn push(&mut self, span: Span<'static>) {
-        match &mut self.table {
-            Some(table) => {
-                let cell = table.rows.last_mut().and_then(|row| row.last_mut());
-                if let Some(line) = cell.and_then(|cell| cell.last_mut()) {
-                    line.push(span);
-                }
-            }
-            None => self.line.push(span),
+        if let Some(spans) = self.spans() {
+            spans.push(span);
         }
     }
 
@@ -252,18 +249,17 @@ impl<H: Highlight> Writer<'_, H> {
             for (line, mut spans) in code.split('\n').zip(prefixes) {
                 spans.push(Span::from("  "));
                 spans.push(Span::from(crate::code::untabbed(line)));
-                self.code_lines.push((self.lines.len(), None));
-                self.lines.push(Line::from(spans).bg(tint));
+                self.lines
+                    .push((Line::from(spans).bg(tint), Kind::Code(None)));
             }
             return;
         };
         let mut spans = first;
         spans.push(Span::from(format!("  {language}")).dim().italic());
-        self.lines.push(Line::from(spans).bg(tint));
-        for (line, mark) in colored {
-            self.code_lines.push((self.lines.len(), mark));
-            self.lines.push(line.bg(tint));
-        }
+        self.lines.push((Line::from(spans).bg(tint), Kind::Text));
+        let colored = colored.into_iter();
+        self.lines
+            .extend(colored.map(|(line, mark)| (line.bg(tint), Kind::Code(mark))));
     }
 
     /// Inline code: on the code tint, or in its backticks with no colors.
@@ -286,9 +282,9 @@ impl<H: Highlight> Writer<'_, H> {
                 let style = self.style().dim();
                 for (index, line) in html.trim_end_matches('\n').split('\n').enumerate() {
                     if index > 0 {
-                        self.flush();
+                        self.hard_break();
                     }
-                    self.line.push(Span::styled(line.to_owned(), style));
+                    self.push(Span::styled(line.to_owned(), style));
                 }
             }
             Event::SoftBreak => self.line.push(Span::from(" ")),
@@ -296,8 +292,8 @@ impl<H: Highlight> Writer<'_, H> {
             Event::Rule => {
                 self.block();
                 // A hairline: blank cells underlined.
-                self.lines
-                    .push(Line::from(" ".repeat(40)).dark_gray().underlined());
+                let rule = Line::from(" ".repeat(40)).dark_gray().underlined();
+                self.lines.push((rule, Kind::Text));
                 self.gap = true;
             }
             Event::TaskListMarker(done) => {
@@ -326,8 +322,8 @@ impl<H: Highlight> Writer<'_, H> {
             }
             Tag::BlockQuote(kind) => {
                 self.block();
+                // An alert's name is written at the depth of what holds it.
                 let alert = kind.map(|kind| self.alert(kind));
-                self.quotes += 1;
                 // A plain quote is set apart in gray italics; an alert by its tint.
                 let style = match alert {
                     Some(_) => Style::new(),
@@ -407,10 +403,9 @@ impl<H: Highlight> Writer<'_, H> {
             }
             TagEnd::BlockQuote(_) => {
                 self.flush();
-                self.quotes = self.quotes.saturating_sub(1);
                 self.styles.pop();
                 if let Some(Some((first, tint))) = self.alerts.pop() {
-                    for line in self.lines.iter_mut().skip(first) {
+                    for (line, _) in self.lines.iter_mut().skip(first) {
                         line.style.bg = line.style.bg.or(Some(tint));
                     }
                 }
@@ -433,14 +428,11 @@ impl<H: Highlight> Writer<'_, H> {
             }
             TagEnd::Link | TagEnd::Image => {
                 self.styles.pop();
-                if let Some(url) = self.links.pop() {
-                    let shown = self
-                        .line
-                        .last()
-                        .is_some_and(|span| span.content.as_ref() == url);
-                    if !shown && !url.is_empty() {
-                        self.line.push(Span::from(format!(" ({url})")).dark_gray());
-                    }
+                if let Some(url) = self.links.pop().filter(|url| !url.is_empty())
+                    && let Some(spans) = self.spans()
+                    && spans.last().is_none_or(|span| span.content.as_ref() != url)
+                {
+                    spans.push(Span::from(format!(" ({url})")).dark_gray());
                 }
             }
             TagEnd::Table => {
@@ -462,7 +454,8 @@ impl<H: Highlight> Writer<'_, H> {
     fn table_lines(&mut self, table: Table) {
         let prefixes = (self.prefix(), self.prefix());
         let lines = table::lines(table, prefixes, self.width);
-        self.lines.extend(lines);
+        self.lines
+            .extend(lines.into_iter().map(|line| (line, Kind::Text)));
     }
 
     /// Starts an alert of `kind`: its name in bold on its first line; the
@@ -479,7 +472,7 @@ impl<H: Highlight> Writer<'_, H> {
         let first = self.lines.len();
         let mut spans = self.prefix();
         spans.push(Span::from(name).bold());
-        self.lines.push(Line::from(spans));
+        self.lines.push((Line::from(spans), Kind::Text));
         (first, tint)
     }
 
@@ -497,15 +490,7 @@ impl<H: Highlight> Writer<'_, H> {
 
     fn finish(mut self) -> Vec<(Line<'static>, Kind<H::Mark>)> {
         self.flush();
-        let mut code = self.code_lines.into_iter().peekable();
-        let lines = self.lines.into_iter().enumerate().map(|(at, line)| {
-            let kind = match code.next_if(|(line, _)| *line == at) {
-                Some((_, mark)) => Kind::Code(mark),
-                None => Kind::Text,
-            };
-            (line, kind)
-        });
-        lines.collect()
+        self.lines
     }
 }
 
