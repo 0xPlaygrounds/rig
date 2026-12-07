@@ -56,16 +56,16 @@ pub(crate) fn request_body(
     if model != IMAGE_01 || param("aspect_ratio").is_some() {
         return Ok(body);
     }
-    let side =
-        |key: &str, set: u32| param(key).map_or(Some(u64::from(set)), |value| value.as_u64());
-    let accepted = |side: Option<u64>| {
-        side.is_some_and(|side| (512..=2048).contains(&side) && side.is_multiple_of(8))
+    let side = |key: &str, set: u32| param(key).cloned().unwrap_or_else(|| set.into());
+    let accepted = |side: &serde_json::Value| {
+        side.as_u64()
+            .is_some_and(|side| (512..=2048).contains(&side) && side.is_multiple_of(8))
     };
-    if !accepted(side("width", request.width)) || !accepted(side("height", request.height)) {
+    let (width, height) = (side("width", request.width), side("height", request.height));
+    if !accepted(&width) || !accepted(&height) {
         return Err(EncodeError::request(format!(
-            "MiniMax images are 512 to 2048 pixels wide and high in multiples of 8, not {}x{}; \
-             set the width and height, or an `aspect_ratio` in `additional_params`",
-            request.width, request.height
+            "MiniMax images are 512 to 2048 pixels wide and high in multiples of 8, not {width}x{height}; \
+             set the width and height, or an `aspect_ratio` in `additional_params`"
         )));
     }
     if let Some(object) = body.as_object_mut() {
