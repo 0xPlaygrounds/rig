@@ -90,6 +90,23 @@ fn a_name_no_tool_has_refuses_the_run_once_the_start_is_over() {
     assert_eq!(app.world().resource::<Passes>().0, 0);
 }
 
+/// A refusal a front took stays a refusal: the start is never over, so the
+/// agent loop never runs with every tool.
+#[test]
+fn a_taken_refusal_never_starts_the_run() {
+    let (mut app, held) = app(Front::new("view").on_terminal(), true, Some("shel"));
+    let take = |mut start: ResMut<RunStart>| {
+        start.take_refusal();
+    };
+    app.add_systems(Update, take.after(RunStartSystems));
+    app.world_mut().despawn(held);
+    for _ in 0..3 {
+        app.update();
+    }
+    assert!(!app.world().resource::<RunStart>().is_over());
+    assert_eq!(app.world().resource::<Passes>().0, 0);
+}
+
 #[test]
 fn a_terminal_run_without_tools_runs_while_its_start_is_held() {
     let (mut app, _held) = app(Front::new("view").on_terminal(), true, None);
