@@ -62,19 +62,21 @@ impl Media {
 }
 
 /// `text` with each media field rebuilt from its descriptor, to its length.
-/// A checked tape's `text` is a document that holds each field its
-/// descriptors name. Anything else is left as it is.
-pub(crate) fn rebuild(text: &str, media: &[Media]) -> String {
-    let message = (!media.is_empty()).then(|| serde_json::from_str::<Value>(text).ok());
-    let Some(mut message) = message.flatten() else {
-        return text.to_owned();
-    };
-    for item in media {
-        if let Some(field) = message.pointer_mut(&item.at) {
-            *field = Value::String(item.rebuilt());
-        }
+pub(crate) fn rebuild(text: &str, media: &[Media]) -> Result<String, String> {
+    if media.is_empty() {
+        return Ok(text.to_owned());
     }
-    message.to_string()
+    let mut message: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    for item in media {
+        let field = message.pointer_mut(&item.at);
+        let field = field.ok_or_else(|| format!("no field at `{}`", item.at))?;
+        *field = Value::String(item.rebuilt());
+    }
+    let held = |at: &str| Some(STANDARD.decode(message.pointer(at)?.as_str()?).ok()?.len());
+    match media.iter().find(|item| held(&item.at) != Some(item.bytes)) {
+        Some(item) => Err(format!("`{}` is rebuilt off its length", item.at)),
+        None => Ok(message.to_string()),
+    }
 }
 
 /// Whether `value` holds a string or a key that is a payload nobody declared.

@@ -149,7 +149,7 @@ fn a_descriptor_is_rebuilt_to_its_length_and_its_silence() {
                 .expect("kept")
                 .expect("an entry");
             let (text, media, _) = message(&mut entry);
-            let rebuilt = media::rebuild(text, media);
+            let rebuilt = media::rebuild(text, media).expect("it rebuilds");
             let rebuilt: Value = serde_json::from_str(&rebuilt).expect("JSON");
             let field = rebuilt
                 .get("audio")
@@ -482,4 +482,18 @@ async fn a_stream_read_again_after_it_ended_holds_one_end() {
     assert!(ended.await);
     let kept = cell.cassette.try_finish().await;
     kept.expect("one `end` is a whole tape");
+}
+
+#[test]
+fn a_rebuild_that_leaves_a_field_off_its_descriptors_length_is_refused() {
+    let at = |bytes| Media {
+        at: "/audio".to_owned(),
+        bytes,
+        zero: false,
+    };
+    let text = r#"{"type":"sound","audio":""}"#;
+    assert!(media::rebuild(text, &[at(960)]).is_ok());
+    // Two descriptors of one place: the field cannot be both lengths.
+    let why = media::rebuild(text, &[at(960), at(961)]).expect_err("a length is off");
+    assert!(why.contains("`/audio`") && !why.contains("AQEB"), "{why}");
 }

@@ -1026,13 +1026,15 @@ impl Stream for Taped {
                     text,
                     media,
                     binary,
-                } => {
-                    let text = media::rebuild(&text, &media);
-                    match binary {
-                        true => Frame::Binary(text.into()),
-                        false => Frame::Text(text),
+                } => match media::rebuild(&text, &media) {
+                    Ok(text) if binary => Frame::Binary(text.into()),
+                    Ok(text) => Frame::Text(text),
+                    Err(why) => {
+                        let why = format!("entry {}: {why}", player.taken.saturating_sub(1));
+                        let failed = Error::permanent(std::io::Error::other(why));
+                        return Poll::Ready(Some(Err(failed)));
                     }
-                }
+                },
                 What::Close {
                     close: Closed::Status { code, reason },
                 } => Frame::Close(Some(CloseFrame { code, reason })),
