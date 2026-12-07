@@ -51,3 +51,13 @@ fn what_opus_does_not_have_is_refused() {
         "100 samples at 8 kHz is no frame length"
     );
 }
+
+#[test]
+fn two_channels_and_the_longest_frame_come_back_whole() {
+    for (channels, samples) in [(2, 1_920), (1, 2_880)] {
+        let mut encoder = Encoder::new(48_000, channels).unwrap();
+        let mut decoder = Decoder::new(48_000, channels).unwrap();
+        let packet = encoder.encode(&vec![0; samples]).unwrap();
+        assert_eq!(decoder.decode(&packet).unwrap().len(), samples);
+    }
+}

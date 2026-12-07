@@ -23,10 +23,7 @@ fn rate(rate: u32) -> i32 {
 }
 
 /// An Opus encoder for speech, at 32 kbit/s a channel.
-pub struct Encoder {
-    encoder: Box<opus_pure::OpusEncoder>,
-    channels: usize,
-}
+pub struct Encoder(Box<opus_pure::OpusEncoder>);
 
 impl Encoder {
     /// An encoder of `rate_hz` (8, 12, 16, 24 or 48 kHz) and one or two
@@ -39,7 +36,7 @@ impl Encoder {
             application,
         )?);
         encoder.bitrate_bps = 32_000_i32.saturating_mul(i32::try_from(channels).unwrap_or(1));
-        Ok(Self { encoder, channels })
+        Ok(Self(encoder))
     }
 
     /// One frame of interleaved samples as one packet. A frame is 2.5, 5,
@@ -47,37 +44,33 @@ impl Encoder {
     pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, OpusError> {
         let mut packet = vec![0; opus_pure::MAX_PACKET_BYTES];
         // A sample with no pair is no frame of two channels: the codec is asked for one too many.
-        let frame = pcm.len().div_ceil(self.channels.max(1));
-        let length = self.encoder.encode_s16(pcm, frame, &mut packet)?;
+        let frame = pcm.len().div_ceil(self.0.channels());
+        let length = self.0.encode_s16(pcm, frame, &mut packet)?;
         packet.truncate(length);
         Ok(packet)
     }
 }
 
 /// An Opus decoder.
-pub struct Decoder {
-    decoder: Box<opus_pure::OpusDecoder>,
-    /// The samples of the longest packet, 120 ms, over every channel.
-    longest: (usize, usize),
-}
+pub struct Decoder(Box<opus_pure::OpusDecoder>);
 
 impl Decoder {
     /// A decoder to `rate_hz` (8, 12, 16, 24 or 48 kHz) and one or two
     /// channels. Any other is refused.
     pub fn new(rate_hz: u32, channels: usize) -> Result<Self, OpusError> {
-        let decoder = Box::new(opus_pure::OpusDecoder::new(rate(rate_hz), channels)?);
-        let frame = usize::try_from(rate_hz / 25 * 3).unwrap_or(opus_pure::MAX_PACKET_SAMPLES);
-        let longest = (frame, frame.saturating_mul(channels));
-        Ok(Self { decoder, longest })
+        let decoder = opus_pure::OpusDecoder::new(rate(rate_hz), channels)?;
+        Ok(Self(Box::new(decoder)))
     }
 
     /// One packet as interleaved samples. One that is not Opus is refused,
     /// and an empty one is the codec's request to conceal a lost packet.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<i16>, OpusError> {
-        let (frame, samples) = self.longest;
-        let mut pcm = vec![0; samples];
-        let decoded = self.decoder.decode_s16(packet, frame, &mut pcm)?;
-        pcm.truncate(decoded.saturating_mul(samples / frame.max(1)));
+        // The longest packet is 120 ms.
+        let frame = usize::try_from(self.0.sample_rate() / 25 * 3).unwrap_or_default();
+        let channels = self.0.channels();
+        let mut pcm = vec![0; frame.saturating_mul(channels)];
+        let decoded = self.0.decode_s16(packet, frame, &mut pcm)?;
+        pcm.truncate(decoded.saturating_mul(channels));
         Ok(pcm)
     }
 }
