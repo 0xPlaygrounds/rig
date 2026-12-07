@@ -322,8 +322,7 @@ pub const OPENCODE: Dialect = compatible(
     "https://opencode.ai/inference/anthropic",
     "OPENCODE_API_KEY",
     Some("OPENCODE_ANTHROPIC_BASE_URL"),
-)
-.with_option_policy(&super::options::GATEWAY);
+);
 
 /// OpenCode Go's Messages-format endpoint, which refuses a request without
 /// an `x-opencode-session` header.

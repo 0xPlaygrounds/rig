@@ -99,10 +99,7 @@ fn named_thinking(model: &str) -> Thinking<'static> {
         id if id.starts_with("gemini-3.8-flash") || id.starts_with("gemini-3.7-flash") => {
             levels(LOW_TO_HIGH)
         }
-        id if id.starts_with("gemini-3.6-flash")
-            || id.starts_with("gemini-3.5-flash-lite")
-            || id.starts_with("gemini-3.5-flash") =>
-        {
+        id if id.starts_with("gemini-3.6-flash") || id.starts_with("gemini-3.5-flash") => {
             levels(MINIMAL_TO_HIGH)
         }
         id if id.starts_with("gemini-3.1-pro") => levels(LOW_TO_HIGH),
@@ -111,9 +108,7 @@ fn named_thinking(model: &str) -> Thinking<'static> {
         {
             levels(MINIMAL_TO_HIGH)
         }
-        id if id.starts_with("gemini-3-pro-preview") || id.starts_with("gemini-3-pro") => {
-            levels(&[Effort::Low, Effort::High])
-        }
+        id if id.starts_with("gemini-3-pro") => levels(&[Effort::Low, Effort::High]),
         id if id.starts_with("gemini-2.5-flash-lite") => Thinking::Budget {
             range: 512..=24_576,
             can_disable: true,
