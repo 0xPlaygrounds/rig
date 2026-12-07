@@ -64,7 +64,7 @@ fn transcription_body(
     };
     trace_json(
         LogTarget::Transcription,
-        "Sending transcription request to Gemini API",
+        "Gemini transcription request",
         &body,
     );
     Ok(serde_json::to_vec(&body)?)

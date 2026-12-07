@@ -576,6 +576,21 @@ fn extras_refuse_another_api() {
     assert!(result.is_err());
 }
 
+/// A field is read where the reply states it: a parent of another type
+/// states none of its fields, and a field of another type is an error.
+#[test]
+fn extras_read_none_under_a_mistyped_parent_and_refuse_a_mistyped_field() {
+    let api = Api::from_static(GENERATE_CONTENT);
+    let raw = json!({"modelVersion": "m", "usageMetadata": "x", "candidates": {}});
+    let extras = GeminiExtras::from_reply(&api, &raw).expect("the extras read");
+    assert_eq!(extras.model_version.as_deref(), Some("m"));
+    assert_eq!(extras.service_tier, None);
+    assert_eq!(extras.finish_message, None);
+
+    let raw = json!({"usageMetadata": {"serviceTier": 7}});
+    assert!(GeminiExtras::from_reply(&api, &raw).is_err());
+}
+
 /// Each `GeminiOptions` field setter equals its nested GenerateContent form,
 /// as a value and as the JSON it serializes to.
 #[test]

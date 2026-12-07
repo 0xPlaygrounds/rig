@@ -91,11 +91,7 @@ impl Wire for Embeddings {
         });
         let body = object! { "requests": requests.collect::<Vec<_>>() };
 
-        trace_json(
-            LogTarget::Embedding,
-            "Sending embedding request to Gemini API",
-            &body,
-        );
+        trace_json(LogTarget::Embedding, "Gemini embedding request", &body);
 
         let path = format!("/v1beta/models/{}:batchEmbedContents", self.model);
         let request = self
