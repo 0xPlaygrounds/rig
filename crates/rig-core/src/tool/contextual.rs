@@ -344,7 +344,8 @@ impl crate::serve::Serve for DynamicTool {
         kind: crate::effect::EffectKind,
         dispatch: crate::serve::Dispatch,
     ) -> crate::serve::Reply {
-        crate::serve::adapters::call_tool(kind, dispatch, None, async |context, args| {
+        let bound = self.definition.name.as_str();
+        crate::serve::adapters::call_tool(kind, dispatch, bound, async |context, args| {
             (self.callback)(context, args).await
         })
         .await

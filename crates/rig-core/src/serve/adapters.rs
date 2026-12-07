@@ -292,34 +292,33 @@ impl Serve for ModelAdapter<Rerank> {
 /// call. What the tool published goes back beside the dispatch when the
 /// driver asked for it ([`PublishedContext`](crate::tool::PublishedContext)
 /// in the dispatch's scope); the result carries data only. A call to
-/// another tool than `bound`, when given, is refused, so key routing never
-/// runs a different tool than the bound target.
+/// another tool than `bound` is refused, so key routing never runs a
+/// different tool than the bound target.
 pub(crate) async fn call_tool<A, O>(
     kind: EffectKind,
     dispatch: Dispatch,
-    bound: Option<&str>,
+    bound: &str,
     call: impl AsyncFnOnce(&mut crate::tool::ToolContext, A) -> Result<O, ToolExecutionError>,
 ) -> Reply
 where
     A: serde::de::DeserializeOwned,
     O: crate::tool::IntoToolOutput,
 {
-    let args = match (kind, bound) {
-        (EffectKind::ToolCall { name, .. }, Some(bound)) if bound != name => {
+    let args = match kind {
+        EffectKind::ToolCall { name, .. } if bound != name => {
             return Reply::Outcome(Err(ErrorReport::new(
                 ErrorKind::Internal,
                 format!("tool handler `{bound}` asked to run `{name}`"),
             )));
         }
-        (EffectKind::ToolCall { args, .. }, _) => args,
-        (
-            other @ (EffectKind::Completion { .. }
-            | EffectKind::Embed { .. }
-            | EffectKind::Retrieve { .. }
-            | EffectKind::Rerank { .. }
-            | EffectKind::Custom { .. }),
-            _,
-        ) => return Reply::Outcome(Err(wrong_family(EffectFamily::Tool, &other))),
+        EffectKind::ToolCall { args, .. } => args,
+        other @ (EffectKind::Completion { .. }
+        | EffectKind::Embed { .. }
+        | EffectKind::Retrieve { .. }
+        | EffectKind::Rerank { .. }
+        | EffectKind::Custom { .. }) => {
+            return Reply::Outcome(Err(wrong_family(EffectFamily::Tool, &other)));
+        }
     };
     let result = run_tool(&args, &dispatch, call).await;
     Reply::Outcome(Ok(Answered::ToolResult { result }))
@@ -537,7 +536,7 @@ where
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
-        call_tool(kind, dispatch, Some(T::NAME), async |context, args| {
+        call_tool(kind, dispatch, T::NAME, async |context, args| {
             self.call(context, args).await
         })
         .await
