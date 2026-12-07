@@ -377,6 +377,17 @@ fn provider_response_error_round_trips_its_identity_and_not_its_headers() {
 
     let bad = r#"{"status":99,"body":"","provider_request_id":null,"headers":null}"#;
     assert!(serde_json::from_str::<ProviderResponseError>(bad).is_err());
+    assert!(serde_json::from_str::<ProviderResponseError>(r#"{"status":99,"body":""}"#).is_err());
+    assert!(
+        serde_json::from_str::<ProviderResponseError>(
+            r#"{"body":"gone","route":"openai /models"}"#
+        )
+        .is_err()
+    );
+    assert_eq!(
+        serde_json::from_str::<ProviderResponseError>(r#"{"body":"gone"}"#).unwrap(),
+        bare
+    );
 }
 
 /// A provider error that arrives with no HTTP status (an error frame inside

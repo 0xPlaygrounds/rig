@@ -11,9 +11,11 @@ use http::StatusCode;
 /// A raw provider error body with captured transport metadata.
 /// Callers must supply the provider's actual payload, not a generated diagnostic.
 /// Serialization omits headers and route; deserialization restores them as `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderResponseError {
     /// HTTP status of the provider response, when it was captured alongside the body.
+    #[serde(default, with = "status_u16")]
     pub status: Option<StatusCode>,
     /// Raw response body as returned by the provider.
     pub body: String,
@@ -21,21 +23,26 @@ pub struct ProviderResponseError {
     pub provider_request_id: Option<String>,
     /// Captured response headers, including rate-limit metadata. `None` means
     /// not captured, rather than an empty header set. Omitted during serialization.
+    #[serde(skip)]
     pub headers: Option<http::HeaderMap>,
     /// The provider's own machine-readable code for the failure, when the
     /// transport reported one apart from the body: a gRPC status code name
     /// (`UNAVAILABLE`), an AWS exception type (`ThrottlingException`).
     /// `None` when the reply carried only a status and a body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// Transport retry hint, used when neither a non-success status nor a
     /// known provider code decides; refusals are never retryable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transient: Option<bool>,
     /// Whether this error represents a content refusal. Refusals are never
     /// retryable; refusal content in a successful model answer is separate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refusal: bool,
     /// The provider and request path the reply answered, when the operation
     /// records them for diagnostics (model listing does). Omitted during
     /// serialization.
+    #[serde(skip)]
     pub route: Option<String>,
 }
 
@@ -194,55 +201,24 @@ impl std::fmt::Display for ProviderResponseError {
 
 impl std::error::Error for ProviderResponseError {}
 
-/// Serialized error metadata with numeric HTTP status and no headers.
-/// Volatile transport headers are excluded to keep replay records stable.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProviderResponseErrorWire {
-    status: Option<u16>,
-    body: String,
-    provider_request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    transient: Option<bool>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    refusal: bool,
-}
+mod status_u16 {
+    use http::StatusCode;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
-impl serde::Serialize for ProviderResponseError {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        ProviderResponseErrorWire {
-            status: self.status.map(|status| status.as_u16()),
-            body: self.body.clone(),
-            provider_request_id: self.provider_request_id.clone(),
-            code: self.code.clone(),
-            transient: self.transient,
-            refusal: self.refusal,
-        }
-        .serialize(serializer)
+    pub(super) fn serialize<S: Serializer>(
+        status: &Option<StatusCode>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        status.map(|status| status.as_u16()).serialize(serializer)
     }
-}
 
-impl<'de> serde::Deserialize<'de> for ProviderResponseError {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error as _;
-        let wire = ProviderResponseErrorWire::deserialize(deserializer)?;
-        let status = wire
-            .status
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<StatusCode>, D::Error> {
+        Option::<u16>::deserialize(deserializer)?
             .map(StatusCode::from_u16)
             .transpose()
-            .map_err(D::Error::custom)?;
-        Ok(Self {
-            status,
-            body: wire.body,
-            provider_request_id: wire.provider_request_id,
-            headers: None,
-            code: wire.code,
-            transient: wire.transient,
-            refusal: wire.refusal,
-            route: None,
-        })
+            .map_err(D::Error::custom)
     }
 }
 
