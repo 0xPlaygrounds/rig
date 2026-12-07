@@ -103,23 +103,19 @@ impl<'a, T: Loadable + 'a> PdfFileLoader<'a, T> {
     }
 }
 
-/// Extract each page's text, paired with its zero-based page number.
-fn page_texts(doc: &Document) -> Vec<(usize, Result<String, PdfLoaderError>)> {
-    doc.page_iter()
-        .enumerate()
-        .map(|(page_no, _)| {
-            (
-                page_no,
-                doc.extract_text(&[page_no as u32 + 1])
-                    .map_err(PdfLoaderError::PdfError),
-            )
-        })
-        .collect()
+/// Each page's text, extracted on demand and paired with its zero-based page number.
+fn page_texts(
+    doc: &Document,
+) -> impl Iterator<Item = (usize, Result<String, PdfLoaderError>)> + '_ {
+    doc.page_iter().enumerate().map(move |(page_no, _)| {
+        let text = doc.extract_text(&[page_no as u32 + 1]);
+        (page_no, text.map_err(PdfLoaderError::PdfError))
+    })
 }
 
-/// Concatenate the text of every page, failing on the first unreadable page.
+/// Concatenate the text of every page, stopping at the first unreadable page.
 fn all_text(doc: &Document) -> Result<String, PdfLoaderError> {
-    page_texts(doc).into_iter().map(|(_, text)| text).collect()
+    page_texts(doc).map(|(_, text)| text).collect()
 }
 
 #[allow(private_bounds)] // `Loadable` deliberately seals which states expose these methods
@@ -198,7 +194,7 @@ impl<'a> PdfFileLoader<'a, Document> {
         PdfFileLoader {
             iterator: Box::new(
                 self.iterator
-                    .flat_map(|doc| page_texts(&doc).into_iter().map(|(_, text)| text)),
+                    .flat_map(|doc| page_texts(&doc).map(|(_, text)| text).collect::<Vec<_>>()),
             ),
         }
     }
@@ -231,7 +227,10 @@ impl<'a> PdfFileLoader<'a, (PathBuf, Document)> {
     /// ```
     pub fn by_page(self) -> PdfFileLoader<'a, ByPage> {
         PdfFileLoader {
-            iterator: Box::new(self.iterator.map(|(path, doc)| (path, page_texts(&doc)))),
+            iterator: Box::new(
+                self.iterator
+                    .map(|(path, doc)| (path, page_texts(&doc).collect())),
+            ),
         }
     }
 }

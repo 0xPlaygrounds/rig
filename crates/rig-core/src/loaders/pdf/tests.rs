@@ -122,3 +122,25 @@ fn test_pdf_loader_bytes_multi() {
         ]
     );
 }
+
+/// A whole read is decided by its first unreadable page, so page text is
+/// extracted on demand: asking for the first page's result reads no other.
+#[test]
+fn a_whole_read_stops_at_the_first_unreadable_page() {
+    let mut doc = lopdf::Document::load(fixture_path("pages.pdf")).unwrap();
+    let first = doc.page_iter().next().unwrap();
+    for content in doc.get_page_contents(first) {
+        let stream = doc
+            .get_object_mut(content)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap();
+        stream.dict.remove(b"Filter");
+        stream.set_plain_content(b"BT Tf ET".to_vec());
+    }
+
+    let mut pages = super::page_texts(&doc);
+    assert!(matches!(pages.next(), Some((0, Err(_)))));
+    assert!(matches!(pages.next(), Some((1, Ok(text))) if text == "Page\n2\n"));
+    assert!(super::all_text(&doc).is_err());
+}
