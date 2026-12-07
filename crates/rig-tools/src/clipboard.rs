@@ -18,23 +18,15 @@ use crate::process::{Launcher, Process, Spawn};
 enum Use {
     /// Prints the clipboard's text.
     ReadText,
-    /// Prints the clipboard's image of this type.
-    ReadImage(Image),
+    /// Prints the clipboard's image of this MIME type.
+    ReadImage(&'static str),
     /// Replaces the clipboard's text with its input.
     WriteText,
 }
 
-/// An image type a clipboard is asked for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Image {
-    Png,
-    Jpeg,
-    Webp,
-}
-
 /// The image types a read asks for, in order, as a clipboard may offer an
 /// image only as one of them.
-const IMAGES: [Image; 3] = [Image::Png, Image::Jpeg, Image::Webp];
+const IMAGE_MIMES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 
 /// A clipboard this machine may have.
 #[derive(Clone, Copy)]
@@ -47,41 +39,28 @@ enum Backend {
 impl Backend {
     /// The program and arguments that do `what` with this clipboard.
     fn command(self, what: Use) -> Program {
-        match (self, what) {
+        let (program, args): (_, &[_]) = match (self, what) {
             (Self::Wayland, Use::ReadText) => ("wl-paste", &["--no-newline", "--type", "text"]),
-            (Self::Wayland, Use::ReadImage(Image::Png)) => {
-                ("wl-paste", &["--no-newline", "--type", "image/png"])
-            }
-            (Self::Wayland, Use::ReadImage(Image::Jpeg)) => {
-                ("wl-paste", &["--no-newline", "--type", "image/jpeg"])
-            }
-            (Self::Wayland, Use::ReadImage(Image::Webp)) => {
-                ("wl-paste", &["--no-newline", "--type", "image/webp"])
+            (Self::Wayland, Use::ReadImage(mime)) => {
+                ("wl-paste", &["--no-newline", "--type", mime])
             }
             (Self::Wayland, Use::WriteText) => ("wl-copy", &[]),
             (Self::X11, Use::ReadText) => ("xclip", &["-selection", "clipboard", "-out"]),
-            (Self::X11, Use::ReadImage(Image::Png)) => (
+            (Self::X11, Use::ReadImage(mime)) => (
                 "xclip",
-                &["-selection", "clipboard", "-target", "image/png", "-out"],
-            ),
-            (Self::X11, Use::ReadImage(Image::Jpeg)) => (
-                "xclip",
-                &["-selection", "clipboard", "-target", "image/jpeg", "-out"],
-            ),
-            (Self::X11, Use::ReadImage(Image::Webp)) => (
-                "xclip",
-                &["-selection", "clipboard", "-target", "image/webp", "-out"],
+                &["-selection", "clipboard", "-target", mime, "-out"],
             ),
             (Self::X11, Use::WriteText) => ("xclip", &["-selection", "clipboard", "-in"]),
             (Self::Mac, Use::ReadText) => ("pbpaste", &[]),
             (Self::Mac, Use::ReadImage(_)) => ("pngpaste", &["-"]),
             (Self::Mac, Use::WriteText) => ("pbcopy", &[]),
-        }
+        };
+        (program, args.to_vec())
     }
 }
 
 /// A program and its arguments.
-type Program = (&'static str, &'static [&'static str]);
+type Program = (&'static str, Vec<&'static str>);
 
 /// How long a read waits for the clipboard's program before it gives up.
 const READ_LIMIT: Duration = Duration::from_secs(5);
@@ -96,8 +75,9 @@ fn programs(what: Use) -> Vec<Program> {
             .is_some()
             .then_some(Backend::X11),
         // `pngpaste` prints any image as PNG, so only a PNG read asks it.
-        (cfg!(target_os = "macos") && !matches!(what, Use::ReadImage(Image::Jpeg | Image::Webp)))
-            .then_some(Backend::Mac),
+        (cfg!(target_os = "macos")
+            && !matches!(what, Use::ReadImage(mime) if Some(mime) != IMAGE_MIMES.first().copied()))
+        .then_some(Backend::Mac),
     ]
     .into_iter()
     .flatten()
@@ -148,7 +128,7 @@ fn output_of(
     let mut missing = Vec::new();
     for (program, args) in programs {
         let mut command = launcher.command(program);
-        command.args(*args);
+        command.args(args);
         match Process::start(command, Spawn::default()).and_then(|it| it.output(Some(limit))) {
             Ok(output) if output.status.success() => return Ok(Some(output.stdout)),
             Ok(_) => {}
@@ -191,8 +171,8 @@ pub fn read_text(launcher: &Launcher) -> io::Result<Option<String>> {
 /// As [`read_text`], or why the file could not be saved.
 pub fn read_image(launcher: &Launcher, into: &Path) -> io::Result<Option<PathBuf>> {
     let mut asked = false;
-    for image in IMAGES {
-        let programs = programs(Use::ReadImage(image));
+    for mime in IMAGE_MIMES {
+        let programs = programs(Use::ReadImage(mime));
         if programs.is_empty() {
             continue;
         }
@@ -233,7 +213,7 @@ fn write_with(launcher: &Launcher, programs: &[Program], text: &str) -> io::Resu
     for (program, args) in programs {
         let mut command = launcher.command(program);
         command
-            .args(*args)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
