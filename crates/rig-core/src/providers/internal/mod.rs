@@ -93,7 +93,9 @@ pub(crate) fn request_session_id(request: &crate::completion::CompletionRequest)
 #[doc(hidden)]
 pub enum LogTarget {
     Completions,
+    Embedding,
     Streaming,
+    Transcription,
 }
 
 /// Trace-log `value` as pretty-printed JSON under one of rig's logging
@@ -113,6 +115,8 @@ pub fn trace_json(target: LogTarget, label: &str, value: &impl serde::Serialize)
     match target {
         LogTarget::Streaming => emit!("rig::streaming"),
         LogTarget::Completions => emit!("rig::completions"),
+        LogTarget::Embedding => emit!("rig::embedding"),
+        LogTarget::Transcription => emit!("rig::transcription"),
     }
 }
 

@@ -9,11 +9,12 @@
 //! # }
 //! ```
 
-use serde_json::{Map, Value, json};
+use serde_json::json;
 
 use crate::embeddings;
 use crate::error::EncodeError;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
+use crate::providers::internal::{LogTarget, object, trace_json};
 use crate::wire::{Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
 
 /// `gemini-embedding-001` embedding model (3072 dimensions by default)
@@ -88,20 +89,13 @@ impl Wire for Embeddings {
                 "output_dimensionality": self.ndims,
             })
         });
-        let body = Value::Object(Map::from_iter([(
-            "requests".to_owned(),
-            Value::Array(requests.collect()),
-        )]));
+        let body = object! { "requests": requests.collect::<Vec<_>>() };
 
-        // Avoid allocating formatted batch JSON unless tracing consumes it.
-        if tracing::enabled!(target: "rig::embedding", tracing::Level::TRACE)
-            && let Ok(pretty_body) = serde_json::to_string_pretty(&body)
-        {
-            tracing::trace!(
-                target: "rig::embedding",
-                "Sending embedding request to Gemini API {pretty_body}"
-            );
-        }
+        trace_json(
+            LogTarget::Embedding,
+            "Sending embedding request to Gemini API",
+            &body,
+        );
 
         let path = format!("/v1beta/models/{}:batchEmbedContents", self.model);
         let request = self
