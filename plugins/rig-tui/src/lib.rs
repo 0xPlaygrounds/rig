@@ -324,9 +324,7 @@ pub fn add_view(app: &mut App) {
                     .after(AgentLoop)
                     .after(view::collect_notices),
                 history::record.in_set(HistorySystems::Record),
-                history::save
-                    .run_if(resource_changed::<PromptHistory>)
-                    .in_set(HistorySystems::Save),
+                history::save_system(),
             ),
         )
         .add_systems(

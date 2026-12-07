@@ -438,7 +438,7 @@ fn a_failed_save_retains_pending_entries_for_retry() {
     });
 
     let mut schedule = Schedule::default();
-    schedule.add_systems(save.run_if(resource_changed::<PromptHistory>));
+    schedule.add_systems(save_system());
 
     for _ in 0..3 {
         schedule.run(&mut world);

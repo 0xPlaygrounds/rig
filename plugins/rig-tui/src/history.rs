@@ -253,5 +253,13 @@ pub(crate) fn save(mut history: ResMut<PromptHistory>) {
     history.unsaved.clear();
 }
 
+/// The configured [`save`] system, gated on [`PromptHistory`] changing and
+/// placed in [`HistorySystems::Save`].
+pub(crate) fn save_system() -> bevy_ecs::schedule::ScheduleConfigs<bevy_ecs::system::ScheduleSystem>
+{
+    save.run_if(resource_changed::<PromptHistory>)
+        .in_set(HistorySystems::Save)
+}
+
 #[cfg(test)]
 mod tests;
