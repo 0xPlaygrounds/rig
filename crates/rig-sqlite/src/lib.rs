@@ -1688,14 +1688,29 @@ fn sqlite_distance_metric_from_schema(schema_sql: &str) -> SqliteDistanceMetric 
 /// The width `N` the vec0 table's `embedding` column was declared with, as
 /// `float[N]`, `float32[N]` or `f32[N]`. The column may stand anywhere among
 /// the table's columns and its name may be quoted; `None` when there is no
-/// such column or it holds another element type.
+/// such column or it holds another element type. The module is the token
+/// after `USING`, bare or quoted, with comments allowed around it.
 fn sqlite_embedding_width_from_schema(schema_sql: &str) -> Option<usize> {
     let schema = schema_sql.to_ascii_lowercase();
-    let columns = schema.match_indices("vec0").find_map(|(at, module)| {
-        let after = schema.get(at + module.len()..)?;
-        after.trim_start().strip_prefix('(')?.rsplit_once(')')
-    })?;
-    let declared = sqlite_top_level_entries(columns.0).find_map(|column| {
+    let mut rest = schema.as_str();
+    let columns = loop {
+        let (token, after) = sqlite_next_token(rest)?;
+        rest = after;
+        // A table named `using` is followed by the keyword, so keep looking.
+        let columns = (token == "using")
+            .then(|| sqlite_next_token(after))
+            .flatten()
+            .filter(|(module, _)| *module == "vec0")
+            .and_then(|(_, after)| {
+                sqlite_skip_trivia(after)
+                    .strip_prefix('(')?
+                    .rsplit_once(')')
+            });
+        if let Some((columns, _)) = columns {
+            break columns;
+        }
+    };
+    let declared = sqlite_top_level_entries(columns).find_map(|column| {
         let column = column.trim();
         let mut quoted = [('"', '"'), ('`', '`'), ('[', ']')].into_iter();
         let (name, kind) = quoted
@@ -1711,6 +1726,38 @@ fn sqlite_embedding_width_from_schema(schema_sql: &str) -> Option<usize> {
         Some(width.strip_prefix('[')?.split_once(']')?.0)
     })?;
     width.trim().parse().ok()
+}
+
+/// `sql` without its leading whitespace and `--` and `/* */` comments.
+fn sqlite_skip_trivia(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        let ends = [("--", "\n"), ("/*", "*/")].into_iter();
+        let Some(after) = ends
+            .filter_map(|(open, close)| Some((sql.strip_prefix(open)?, close)))
+            .map(|(comment, close)| comment.split_once(close).map_or("", |(_, after)| after))
+            .next()
+        else {
+            return sql;
+        };
+        sql = after;
+    }
+}
+
+/// The first token of `sql` after whitespace and comments, and the text after
+/// it: the inside of a quoted name, a bare word, or any other single
+/// character. `None` at the end of `sql` or in an unclosed quote.
+fn sqlite_next_token(sql: &str) -> Option<(&str, &str)> {
+    let sql = sqlite_skip_trivia(sql);
+    let mut quotes = [('"', '"'), ('`', '`'), ('[', ']'), ('\'', '\'')].into_iter();
+    if let Some((inside, close)) =
+        quotes.find_map(|(open, close)| Some((sql.strip_prefix(open)?, close)))
+    {
+        return inside.split_once(close);
+    }
+    let named = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let word = sql.find(|c| !named(c)).unwrap_or(sql.len());
+    sql.split_at_checked(word.max(sql.chars().next()?.len_utf8()))
 }
 
 /// The comma-separated entries of `list`, a comma inside quotes, brackets or

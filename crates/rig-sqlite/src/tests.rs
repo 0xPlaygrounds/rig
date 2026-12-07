@@ -3248,6 +3248,82 @@ fn the_embedding_width_is_read_from_any_valid_vec0_declaration() {
     );
 }
 
+/// The module may be named bare or quoted, in any case, with comments around
+/// it, and a name that only looks like the module clause is passed over.
+#[test]
+fn the_embedding_width_is_read_after_any_spelling_of_the_vec0_module() {
+    for using in [
+        "t USING \"vec0\"(",
+        "t USING `vec0`(",
+        "t USING [vec0](",
+        "t USING 'vec0'(",
+        "t using \"VEC0\" (",
+        "t USING/* module */vec0/* columns */(",
+        "t /* a */ USING /* b */ \"vec0\" /* c */ (",
+        "t -- a\nUSING -- b\n[vec0] -- c\n(",
+        "t /* USING vec0(embedding float[8]) */ USING vec0(",
+        "t -- USING vec0(embedding float[8])\nUSING vec0(",
+        "\"t USING vec0(embedding float[8])\" USING vec0(",
+        "\"using\" USING vec0(",
+        "using USING vec0(",
+    ] {
+        let schema = format!("CREATE VIRTUAL TABLE {using}embedding float[3])");
+        assert_eq!(
+            sqlite_embedding_width_from_schema(&schema),
+            Some(3),
+            "{schema}"
+        );
+    }
+    for using in [
+        "t USING vec1(",
+        "t USING \"vec0x\"(",
+        "t USING vec0",
+        "t USING vec0 /* (",
+        "vec0(",
+    ] {
+        let schema = format!("CREATE VIRTUAL TABLE {using}embedding float[3])");
+        assert_eq!(
+            sqlite_embedding_width_from_schema(&schema),
+            None,
+            "{schema}"
+        );
+    }
+}
+
+/// A table whose module was declared quoted reopens at its own width only.
+#[tokio::test]
+async fn a_table_declared_with_a_quoted_module_reopens_at_its_width() -> anyhow::Result<()> {
+    register_sqlite_vec_extension();
+    let conn = Connection::open_in_memory().await?;
+    conn.call(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE VIRTUAL TABLE live_test_documents_embeddings USING \"vec0\"(\
+                embedding float[3] distance_metric=cosine, category TEXT)",
+        )?)
+    })
+    .await?;
+
+    let store = SqliteVectorStore::<TestDocument>::new(conn.clone(), 3).await?;
+    store
+        .add_rows(vec![row("a", "docs", "fits", vec![1.0, 0.0, 0.0])])
+        .await?;
+    anyhow::ensure!(
+        store
+            .add_rows(vec![row("b", "docs", "wide", vec![1.0, 0.0, 0.0, 0.0])])
+            .await
+            .is_err(),
+        "a width-3 table stored a width-4 embedding"
+    );
+
+    let Err(error) = SqliteVectorStore::<TestDocument>::new(conn, 4).await else {
+        anyhow::bail!("a width-3 table opened at width 4");
+    };
+    let error = error.to_string();
+    let widths = "declares embedding width 3, but embedding width 4 was requested";
+    anyhow::ensure!(error.contains(widths), "{error}");
+    Ok(())
+}
+
 /// A key is a column or a JSON operator chain after its optional alias.
 #[test]
 fn document_keys_are_qualified_after_their_optional_alias() -> anyhow::Result<()> {
