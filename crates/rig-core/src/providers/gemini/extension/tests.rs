@@ -577,14 +577,17 @@ fn extras_refuse_another_api() {
 }
 
 /// A reply of another shape is refused, never read as stating nothing: a
-/// parent of another type, a list where a string belongs, and candidates
-/// keyed by index in an object.
+/// parent of another type, a list where a string belongs, candidates keyed
+/// by index in an object, a null candidate, and a mistyped field in a
+/// candidate after the first.
 #[test]
 fn extras_refuse_a_mistyped_parent_or_field() {
     let api = Api::from_static(GENERATE_CONTENT);
     for raw in [
         json!({"modelVersion": []}),
         json!({"candidates": {"0": {"finishMessage": "x"}}}),
+        json!({"candidates": [null]}),
+        json!({"candidates": [{}, {"finishMessage": []}]}),
         json!({"usageMetadata": "x"}),
         json!({"usageMetadata": {"serviceTier": 7}}),
     ] {

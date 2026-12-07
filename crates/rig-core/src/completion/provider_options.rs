@@ -114,48 +114,6 @@ pub(crate) fn reply_field<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// [`reply_field`] read as a typed struct reads the reply: each step of
-/// `pointer` is a key of an object or an index of a list, and a parent of
-/// another type is an error, where an absent or `null` one states nothing.
-/// An empty list is read as a `T`, never as nothing.
-///
-/// # Errors
-///
-/// When a parent is of another type, or the value is present but is not a `T`.
-pub(crate) fn strict_reply_field<T: serde::de::DeserializeOwned>(
-    raw: &Value,
-    pointer: &str,
-) -> Result<Option<T>, serde_json::Error> {
-    let mut value = raw;
-    for step in pointer.split('/').skip(1) {
-        let next = match (value, step.parse::<usize>()) {
-            (Value::Null, _) => None,
-            (Value::Object(fields), Err(_)) => fields.get(step),
-            (Value::Array(items), Ok(index)) => items.get(index),
-            _ => {
-                return Err(serde::de::Error::custom(format!(
-                    "`{step}` in `{pointer}` is read from a value of another type"
-                )));
-            }
-        };
-        let Some(next) = next else { return Ok(None) };
-        value = next;
-    }
-    crate::json_utils::from_value(value)
-}
-
-/// [`strict_reply_field`] for a list, `None` when it is empty.
-///
-/// # Errors
-///
-/// As [`strict_reply_field`].
-pub(crate) fn strict_reply_list<T: serde::de::DeserializeOwned>(
-    raw: &Value,
-    pointer: &str,
-) -> Result<Option<Vec<T>>, serde_json::Error> {
-    Ok(strict_reply_field::<Vec<T>>(raw, pointer)?.filter(|items| !items.is_empty()))
-}
-
 /// Why a provider's options cannot be stored.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]

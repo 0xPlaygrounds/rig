@@ -423,7 +423,7 @@ fn extras_are_none_for_another_provider_and_an_error_for_another_route() {
 
 /// A reply of another shape is refused, never read as stating nothing: a
 /// parent that is no object, a list where a string belongs, and `content`
-/// that is no list.
+/// that is no list, a null one included.
 #[test]
 fn extras_refuse_a_mistyped_parent_or_field() {
     let api = Api::from_static(MESSAGES_API);
@@ -431,6 +431,7 @@ fn extras_refuse_a_mistyped_parent_or_field() {
         json!({"usage": "x"}),
         json!({"stop_reason": []}),
         json!({"content": "not a list"}),
+        json!({"content": null}),
         json!({"usage": {"service_tier": 7}}),
     ] {
         assert!(AnthropicExtras::from_reply(&api, &raw).is_err(), "{raw}");

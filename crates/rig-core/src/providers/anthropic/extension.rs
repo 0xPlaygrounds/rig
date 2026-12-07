@@ -25,7 +25,6 @@ use serde_json::Value;
 use super::completion::{CLAUDE_FABLE_5_2, CLAUDE_OPUS_4_8, CLAUDE_OPUS_5, CLAUDE_OPUS_5_5};
 use super::wire::MESSAGES_API;
 use crate::catalog::Sampling;
-use crate::completion::provider_options::strict_reply_field;
 use crate::completion::{
     CompletionRequest, ExtensionOptions, ProviderExtension, ReplayTarget, ReplyExtras,
 };
@@ -540,6 +539,28 @@ pub struct Container {
     pub expires_at: String,
 }
 
+/// The reply fields [`AnthropicExtras`] reads.
+#[derive(Deserialize)]
+struct Reply {
+    stop_reason: Option<String>,
+    stop_sequence: Option<String>,
+    stop_details: Option<StopDetails>,
+    usage: Option<ReplyUsage>,
+    container: Option<Container>,
+    /// Read for its shape only; the first block is read from the reply.
+    #[serde(default, rename = "content")]
+    _content: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Default, Deserialize)]
+struct ReplyUsage {
+    cache_creation: Option<CacheCreation>,
+    service_tier: Option<String>,
+    inference_geo: Option<String>,
+    speed: Option<String>,
+    server_tool_use: Option<ServerToolUse>,
+}
+
 impl ReplyExtras for AnthropicExtras {
     fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
         if api.as_str() != MESSAGES_API {
@@ -547,22 +568,31 @@ impl ReplyExtras for AnthropicExtras {
                 "Anthropic extras read a Messages reply, not one from `{api}`"
             )));
         }
-        let fallback_model = strict_reply_field::<Value>(raw, "/content/0")?
+        let Reply {
+            stop_reason,
+            stop_sequence,
+            stop_details,
+            usage,
+            container,
+            _content,
+        } = crate::json_utils::from_value::<Reply>(raw)?;
+        let usage = usage.unwrap_or_default();
+        let fallback_model = raw
+            .pointer("/content/0")
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("fallback"))
-            .as_ref()
             .and_then(|block| block.pointer("/to/model"))
             .and_then(Value::as_str)
             .map(str::to_owned);
         Ok(Self {
-            stop_reason: strict_reply_field(raw, "/stop_reason")?,
-            stop_sequence: strict_reply_field(raw, "/stop_sequence")?,
-            stop_details: strict_reply_field(raw, "/stop_details")?,
-            cache_creation: strict_reply_field(raw, "/usage/cache_creation")?,
-            service_tier: strict_reply_field(raw, "/usage/service_tier")?,
-            inference_geo: strict_reply_field(raw, "/usage/inference_geo")?,
-            speed: strict_reply_field(raw, "/usage/speed")?,
-            server_tool_use: strict_reply_field(raw, "/usage/server_tool_use")?,
-            container: strict_reply_field(raw, "/container")?,
+            stop_reason,
+            stop_sequence,
+            stop_details,
+            cache_creation: usage.cache_creation,
+            service_tier: usage.service_tier,
+            inference_geo: usage.inference_geo,
+            speed: usage.speed,
+            server_tool_use: usage.server_tool_use,
+            container,
             fallback_model,
         })
     }
