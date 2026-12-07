@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use rig_harness_protocol::config::{SettingsFile, built_in, renamed, toml_edit};
-use rig_harness_protocol::{Home, fs};
+use rig_harness_protocol::{Home, fs, shell_word};
 
 #[cfg(test)]
 mod tests;
@@ -175,18 +175,6 @@ fn plugin_moves(text: &str, settings: &Path) -> Vec<String> {
     moves
 }
 
-/// `word` as one shell word: as it is when it holds only characters no
-/// shell reads specially, else in single quotes.
-fn shell_word(word: &str) -> String {
-    let plain = !word.is_empty()
-        && (word.chars()).all(|c| c.is_ascii_alphanumeric() || "-_./:@+=,%".contains(c));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
-}
-
 /// rig's MCP plugin, and the plugin that asks before a project's server
 /// runs, which v0.46.0's MCP plugin did itself.
 const MCP: &str = "rig_mcp_client::McpPlugin";
@@ -273,8 +261,12 @@ fn effort(text: &str) -> Option<String> {
     }
     let budget = after_key(inner, "budget")?.strip_prefix('{')?;
     let tokens = after_key(budget, "tokens")?;
-    let digits: String = tokens.chars().take_while(char::is_ascii_digit).collect();
-    (!digits.is_empty()).then(|| format!("{digits} tokens"))
+    let rest = tokens.trim_start_matches(|c: char| c.is_ascii_digit());
+    let digits = tokens.strip_suffix(rest)?;
+    let valid_int = (digits == "0" || !digits.starts_with('0')) && digits.parse::<u64>().is_ok();
+    let after = rest.trim_start();
+    (valid_int && (after.starts_with('}') || after.starts_with(',')))
+        .then(|| format!("{digits} tokens"))
 }
 
 /// The JSON text after the first `"key":` of `text`, from its value on.
@@ -286,14 +278,29 @@ fn after_key<'t>(text: &'t str, key: &str) -> Option<&'t str> {
 /// The JSON string `value` starts with; `None` when it starts with none.
 fn json_string(value: &str) -> Option<String> {
     let body = value.strip_prefix('"')?;
-    // The closing quote is the first one no backslash escapes.
-    let mut escaped = false;
-    let end = body.char_indices().find_map(|(at, c)| {
-        let closes = c == '"' && !escaped;
-        escaped = c == '\\' && !escaped;
-        closes.then_some(at)
-    })?;
-    let literal = format!("\"{}\"", body.get(..end)?);
-    let parsed = literal.parse::<toml_edit::Value>().ok()?;
-    parsed.as_str().map(str::to_owned)
+    let mut chars = body.chars();
+    let mut literal = String::with_capacity(body.len() + 2);
+    literal.push('"');
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                literal.push('"');
+                return literal
+                    .parse::<toml_edit::Value>()
+                    .ok()?
+                    .as_str()
+                    .map(str::to_owned);
+            }
+            // JSON allows `\/` where TOML basic strings do not.
+            '\\' => match chars.next()? {
+                '/' => literal.push('/'),
+                other => {
+                    literal.push('\\');
+                    literal.push(other);
+                }
+            },
+            c => literal.push(c),
+        }
+    }
+    None
 }

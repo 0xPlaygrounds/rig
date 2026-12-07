@@ -28,12 +28,17 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        // Jobs a reload kept for a restart that did not come.
-        self.dir.kill_left_groups().ok();
-        fs::remove_dir_all(builds(&self.dir)).ok();
-        if !self.dir.log().exists() {
-            fs::remove_dir_all(self.dir.path()).ok();
-        }
+        clean_run(&self.dir);
+    }
+}
+
+/// Kills reload-kept process groups, removes held builds, and removes `run`
+/// unless a failed run left a log. Call only with `run`'s lock held or free.
+fn clean_run(run: &RunDir) {
+    run.kill_left_groups().ok();
+    fs::remove_dir_all(builds(run)).ok();
+    if !run.log().exists() {
+        fs::remove_dir_all(run.path()).ok();
     }
 }
 
@@ -75,13 +80,7 @@ pub fn sweep(home: &Home) {
         };
         let run = home.run(launcher);
         if is_free(&run.lock()) {
-            // Jobs a reload kept, when that launcher was killed before
-            // the restart.
-            run.kill_left_groups().ok();
-            fs::remove_dir_all(builds(&run)).ok();
-            if !run.log().exists() {
-                fs::remove_dir_all(run.path()).ok();
-            }
+            clean_run(&run);
         }
     }
     for entry in fs::read_dir(home.sessions())
