@@ -23,9 +23,9 @@ const FRAGMENT_KEYS: [&str; 13] = [
 
 /// Merge one streamed fragment of a provider object into what arrived so
 /// far: fragment strings ([`FRAGMENT_KEYS`]) append, arrays extend, objects
-/// merge key by key. A value never replaces one of another JSON type, a
-/// `null` or empty string never erases a value, and a literal `null`
-/// argument placeholder gives way to the first real fragment.
+/// merge key by key. A value never replaces a non-null value of another JSON
+/// type, a `null` or empty string never erases a value, and a literal
+/// `null` `arguments` placeholder gives way to the first real fragment.
 pub(crate) fn merge_fields(
     target: &mut serde_json::Map<String, serde_json::Value>,
     delta: &serde_json::Map<String, serde_json::Value>,
@@ -36,7 +36,7 @@ pub(crate) fn merge_fields(
         match (target.get_mut(key), value) {
             (Some(_), Value::Null) => {}
             (Some(Value::String(existing)), Value::String(more)) if fragment => {
-                if existing.trim() == "null" && !more.trim().is_empty() {
+                if key == "arguments" && existing.trim() == "null" && !more.trim().is_empty() {
                     existing.clear();
                 }
                 existing.push_str(more);

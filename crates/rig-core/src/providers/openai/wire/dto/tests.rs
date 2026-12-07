@@ -42,6 +42,15 @@ fn a_null_argument_placeholder_gives_way_to_the_first_real_fragment() {
 }
 
 #[test]
+fn literal_null_text_is_text_not_a_placeholder() {
+    let part = merged(
+        json!({}),
+        &[json!({"text": "null"}), json!({"text": " hypothesis"})],
+    );
+    assert_eq!(part, json!({"text": "null hypothesis"}));
+}
+
+#[test]
 fn null_and_empty_strings_never_erase_a_value() {
     let item = merged(
         json!({"id": "call_1", "name": "lookup"}),

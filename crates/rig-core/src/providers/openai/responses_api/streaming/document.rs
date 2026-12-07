@@ -12,13 +12,14 @@ use crate::wire::document::{Reassemble, keep};
 /// Rebuilds the `Response` of a Responses reply from its events. The
 /// response the latest lifecycle event carries is the document, and a
 /// terminal one (`response.completed`, `.incomplete` or `.failed`) is
-/// final, with the status its event names. When that response states no
-/// `output`, as the ChatGPT backend's terminal does, the output is the
-/// items `response.output_item.done` stated, by output index. Fields a
-/// lifecycle event states beside its `response` (Copilot's `copilot_usage`)
-/// are fields of the document, as the unary body states them. A whole
-/// response body, as a WebSocket `response.done` carries, is the document
-/// as it stands.
+/// final, with the status its event names (`response.completed` keeps a
+/// terminal `incomplete`, `failed` or `cancelled` its body states). When
+/// that response states no `output`, as the ChatGPT backend's terminal
+/// does, the output is the items `response.output_item.done` stated, by
+/// output index. Fields a lifecycle event states beside its `response`
+/// (Copilot's `copilot_usage`) are fields of the document, as the unary
+/// body states them. A whole response body, as a WebSocket `response.done`
+/// carries, is the document as it stands.
 #[derive(Debug, Default)]
 pub struct Response {
     /// The response object stated so far.
@@ -56,8 +57,8 @@ impl Response {
         }
     }
 
-    /// The response a lifecycle event of `kind` carries. A terminal one
-    /// states its status by its event, whatever its body says.
+    /// The response a lifecycle event of `kind` carries. A terminal one has
+    /// the status `terminal_status` gives it.
     fn lifecycle(&mut self, kind: &str, frame: &Value) {
         if self.terminal {
             return;
@@ -68,21 +69,16 @@ impl Response {
                 keep(&mut self.beside, key, value);
             }
         }
-        let status = match kind {
-            "response.completed" => Some("completed"),
-            "response.incomplete" => Some("incomplete"),
-            "response.failed" => Some("failed"),
-            _ => None,
-        };
         let mut response = frame
             .get("response")
             .filter(|response| response.is_object())
             .cloned()
             .unwrap_or_else(|| json!({}));
-        if let Some(status) = status {
+        let stated = response.get("status").and_then(Value::as_str);
+        if let Some(status) = super::terminal_status(kind, stated) {
             self.terminal = true;
             if let Some(fields) = response.as_object_mut() {
-                fields.insert("status".to_owned(), json!(status));
+                fields.insert("status".to_owned(), Value::from(status));
             }
         }
         self.response = Some(response);

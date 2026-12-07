@@ -1,7 +1,7 @@
 use super::super::bootstrap_token_fingerprint;
 use super::{
-    ApiKeyRecord, next_poll_interval_seconds, normalize_poll_interval_seconds, refresh_api_key,
-    should_retry_with_fresh_access_token_status,
+    ApiKeyRecord, next_poll_interval_seconds, normalize_poll_interval_seconds, poll_sleep_duration,
+    refresh_api_key, should_retry_with_fresh_access_token_status,
 };
 use crate::error::BoxError;
 use crate::providers::auth::{AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore};
@@ -275,6 +275,77 @@ async fn device_sign_in_keeps_both_tokens_in_the_store() -> anyhow::Result<()> {
     anyhow::ensure!(record.get("github_token") == Some(&"gho_fresh".into()));
     anyhow::ensure!(record.get("token") == Some(&"tid=fresh".into()));
     Ok(())
+}
+
+/// A device sign-in whose code GitHub answered with `device`, then with
+/// a pending authorization.
+async fn device_sign_in(
+    device: &'static str,
+) -> Result<crate::providers::auth::AuthContext, AuthError> {
+    let http = SequencedHttpClient::new([
+        MockHttpResponse::success(device),
+        MockHttpResponse::success(r#"{"error":"authorization_pending"}"#),
+    ]);
+    let store = Arc::new(MemoryTokenStore::default());
+    Authenticator::new(
+        AuthSource::OAuth,
+        store,
+        DeviceCodeHandler::new(|_| {}),
+        true,
+    )
+    .auth_context(&http)
+    .await
+}
+
+/// The wait between polls ends at the code's expiry, not a full interval
+/// past it.
+#[tokio::test]
+async fn device_polling_stops_waiting_at_the_expiry() {
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        device_sign_in(
+            r#"{"device_code":"dc","user_code":"UC-1","verification_uri":"https://github.com/login/device","interval":60,"expires_in":1}"#,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(&waited, Ok(Err(AuthError::Message(message))) if message.contains("Timed out")),
+        "{waited:?}"
+    );
+}
+
+/// The wait between polls is the interval, cut short at the expiry.
+#[test]
+fn the_poll_sleep_is_capped_at_the_time_left() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let at = |left: Duration| now.checked_add(left).expect("deadline is representable");
+    assert_eq!(
+        poll_sleep_duration(60, now, at(Duration::from_millis(250))),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        poll_sleep_duration(5, now, at(Duration::from_secs(30))),
+        Duration::from_secs(5)
+    );
+    assert_eq!(poll_sleep_duration(5, now, now), Duration::ZERO);
+    assert_eq!(
+        poll_sleep_duration(5, at(Duration::from_secs(1)), now),
+        Duration::ZERO
+    );
+}
+
+/// An expiry no clock can represent is an error, not a panic.
+#[tokio::test]
+async fn an_unrepresentable_device_expiry_is_an_error() {
+    let result = device_sign_in(
+        r#"{"device_code":"dc","user_code":"UC-1","verification_uri":"https://github.com/login/device","expires_in":18446744073709551615}"#,
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(AuthError::Message(message)) if message.contains("expiry")),
+        "{result:?}"
+    );
 }
 
 /// A store that loads nothing and saves nothing.

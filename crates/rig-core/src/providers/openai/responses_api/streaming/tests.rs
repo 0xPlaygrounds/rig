@@ -1541,6 +1541,52 @@ fn response_incomplete_is_incomplete_whatever_its_status_says() {
     }
 }
 
+/// `response.completed` is a completed turn when its body states a status
+/// still in flight, and keeps an `incomplete`, `failed` or `cancelled` status
+/// its body states, in the decoder and the rebuilt document alike.
+#[test]
+fn response_completed_keeps_a_terminal_status_its_body_states() {
+    use crate::message::StopReason;
+    let cases = [
+        ("in_progress", None, "completed"),
+        ("queued", None, "completed"),
+        (
+            "incomplete",
+            Some(("incomplete_details", json!({"reason": "max_output_tokens"}))),
+            "incomplete",
+        ),
+        (
+            "failed",
+            Some(("error", json!({"code": "server_error", "message": "boom"}))),
+            "failed",
+        ),
+        ("cancelled", None, "cancelled"),
+    ];
+    for (stated, detail, status) in cases {
+        let mut response = sample_response(stated);
+        response["output"] = json!([message("msg_1", "done")]);
+        if let Some((key, value)) = detail {
+            response[key] = value;
+        }
+        let events = [
+            item_done(0, 1, message("msg_1", "done")),
+            json!({"type": "response.completed", "sequence_number": 2, "response": response}),
+        ];
+        let stop = decode(Mode::Streaming, frames(&events)).stop();
+        match status {
+            "completed" => assert_eq!(stop, StopReason::Stop, "{stated}"),
+            "incomplete" => assert_eq!(stop, StopReason::Length, "{stated}"),
+            _ => assert!(stop.is_failure(), "{stated}: {stop:?}"),
+        }
+        let document = crate::wire::document::rebuild(
+            &ResponsesDecoder::default(),
+            super::document::Response::default(),
+            frames(&events),
+        );
+        assert_eq!(document["status"], status, "{stated}");
+    }
+}
+
 /// The compact shape of a decoded stream's events: each event's part and
 /// payload.
 fn call_events(decoded: &Decoded<Completion>) -> Vec<String> {

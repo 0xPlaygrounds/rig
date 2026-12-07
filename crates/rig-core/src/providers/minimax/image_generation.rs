@@ -34,9 +34,10 @@ pub const IMAGE_01_LIVE: &str = "image-01-live";
 
 /// The `POST /v1/image_generation` body for `request`, before its
 /// `additional_params`. Only `image-01` reads a size, and an `aspect_ratio`
-/// in the parameters replaces it, so the size is sent only then. A size
-/// MiniMax would reject, after the parameters' own `width` and `height`, is
-/// refused here rather than at the provider.
+/// in the parameters replaces it, so the size is sent only for `image-01`
+/// without an `aspect_ratio` override. A size MiniMax would reject, after
+/// the parameters' own `width` and `height`, is refused here rather than at
+/// the provider.
 pub(crate) fn request_body(
     model: &str,
     request: &ImageGenerationRequest,
@@ -56,16 +57,20 @@ pub(crate) fn request_body(
     if model != IMAGE_01 || param("aspect_ratio").is_some() {
         return Ok(body);
     }
-    let side =
-        |key: &str, set: u32| param(key).map_or(Some(u64::from(set)), |value| value.as_u64());
-    let accepted = |side: Option<u64>| {
-        side.is_some_and(|side| (512..=2048).contains(&side) && side.is_multiple_of(8))
+    let (default_width, default_height) = (
+        serde_json::Value::from(request.width),
+        serde_json::Value::from(request.height),
+    );
+    let width = param("width").unwrap_or(&default_width);
+    let height = param("height").unwrap_or(&default_height);
+    let accepted = |side: &serde_json::Value| {
+        side.as_u64()
+            .is_some_and(|side| (512..=2048).contains(&side) && side.is_multiple_of(8))
     };
-    if !accepted(side("width", request.width)) || !accepted(side("height", request.height)) {
+    if !accepted(width) || !accepted(height) {
         return Err(EncodeError::request(format!(
-            "MiniMax images are 512 to 2048 pixels wide and high in multiples of 8, not {}x{}; \
-             set the width and height, or an `aspect_ratio` in `additional_params`",
-            request.width, request.height
+            "MiniMax images are 512 to 2048 pixels wide and high in multiples of 8, not {width}x{height}; \
+             set the width and height, or an `aspect_ratio` in `additional_params`"
         )));
     }
     if let Some(object) = body.as_object_mut() {

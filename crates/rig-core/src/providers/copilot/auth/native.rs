@@ -111,6 +111,14 @@ impl Authenticator {
         )
         .await?;
 
+        let deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(
+                device.expires_in.unwrap_or(DEVICE_CODE_TIMEOUT_SECONDS),
+            ))
+            .ok_or_else(|| {
+                AuthError::Message("GitHub's device code expiry is out of range".into())
+            })?;
+
         self.0.device_code_handler.show(
             DeviceCodePrompt {
                 verification_uri: device.verification_uri.clone(),
@@ -122,10 +130,6 @@ impl Authenticator {
             ),
         );
 
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_secs(
-                device.expires_in.unwrap_or(DEVICE_CODE_TIMEOUT_SECONDS),
-            );
         let mut interval = normalize_poll_interval_seconds(device.interval);
 
         while std::time::Instant::now() < deadline {
@@ -152,13 +156,27 @@ impl Authenticator {
                 response.error.as_deref(),
                 response.error_description.as_deref(),
             )?;
-            crate::wasm_compat::sleep(std::time::Duration::from_secs(interval)).await;
+            crate::wasm_compat::sleep(poll_sleep_duration(
+                interval,
+                std::time::Instant::now(),
+                deadline,
+            ))
+            .await;
         }
 
         Err(AuthError::Message(
             "Timed out waiting for GitHub Copilot device authorization".into(),
         ))
     }
+}
+
+/// The wait before the next poll: `interval` seconds, cut short at `deadline`.
+fn poll_sleep_duration(
+    interval: u64,
+    now: std::time::Instant,
+    deadline: std::time::Instant,
+) -> std::time::Duration {
+    std::time::Duration::from_secs(interval).min(deadline.saturating_duration_since(now))
 }
 
 fn normalize_poll_interval_seconds(interval: Option<u64>) -> u64 {

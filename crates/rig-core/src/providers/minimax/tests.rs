@@ -111,6 +111,31 @@ async fn an_image_request_asks_for_base64_and_decodes_the_first_image() {
     );
 }
 
+/// A refused size names the sides that were checked: a parameter's over the
+/// builder's, as sent, even when it is not a number.
+#[test]
+fn a_refused_size_names_the_sides_that_would_be_sent() {
+    use crate::image_generation::ImageGenerationRequestBuilder;
+
+    for (params, size) in [
+        (json!({"width": 100}), "100x768"),
+        (json!({"width": "wide"}), "\"wide\"x768"),
+    ] {
+        let refusal = OpenAIConfig::with_key(&MINIMAX, "key")
+            .image_generation(crate::providers::minimax::IMAGE_01)
+            .encode(
+                ImageGenerationRequestBuilder::new("a lighthouse")
+                    .width(1024)
+                    .height(768)
+                    .additional_params(params)
+                    .build(),
+                Mode::Unary,
+            )
+            .expect_err("the parameter's width is refused");
+        assert!(refusal.to_string().contains(size), "{refusal}");
+    }
+}
+
 /// MiniMax reports a failure under HTTP 200 with a nonzero `base_resp`
 /// status, which must fail the call with the body rather than read as a
 /// reply with no image.

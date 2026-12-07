@@ -67,6 +67,24 @@ pub(crate) fn is_lifecycle_event(kind: &str) -> bool {
     )
 }
 
+/// The status a terminal lifecycle event of `kind` gives its response, whose
+/// body `stated`: `response.incomplete` and `response.failed` name theirs,
+/// and `response.completed` keeps a terminal `incomplete`, `failed` or
+/// `cancelled` its body states and is otherwise `completed`.
+fn terminal_status(kind: &str, stated: Option<&str>) -> Option<&'static str> {
+    match kind {
+        "response.completed" => match stated {
+            Some("incomplete") => Some("incomplete"),
+            Some("failed") => Some("failed"),
+            Some("cancelled") => Some("cancelled"),
+            _ => Some("completed"),
+        },
+        "response.incomplete" => Some("incomplete"),
+        "response.failed" => Some("failed"),
+        _ => None,
+    }
+}
+
 /// A classified Responses payload.
 #[derive(Debug)]
 pub enum ResponsesEvent {
@@ -970,18 +988,19 @@ impl Decoder<Completion> for ResponsesDecoder {
                 raw,
             } => match kind.as_str() {
                 // `response.incomplete` is a genuine terminal that keeps the
-                // partial output and usage. It is incomplete whatever its
-                // `status` says, where pi reads a missing status as a stop.
+                // partial output and usage. Each terminal has the status
+                // `terminal_status` gives it, as the document does.
                 "response.completed" | "response.incomplete" => {
                     let mut response = frame
                         .as_object_mut()
                         .and_then(|frame| remove_preserving_order(frame, "response"))
                         .filter(Value::is_object)
                         .unwrap_or_else(|| json!({}));
-                    if let (true, Some(fields)) =
-                        (kind == "response.incomplete", response.as_object_mut())
+                    let stated = response.get("status").and_then(Value::as_str);
+                    if let Some(status) = terminal_status(&kind, stated)
+                        && let Some(fields) = response.as_object_mut()
                     {
-                        fields.insert("status".to_owned(), json!("incomplete"));
+                        fields.insert("status".to_owned(), Value::from(status));
                     }
                     self.finish(response, out)
                 }
