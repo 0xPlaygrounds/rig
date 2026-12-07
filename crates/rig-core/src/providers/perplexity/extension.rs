@@ -16,11 +16,11 @@
 //! # let _ = sources;
 //! ```
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{NoOptions, ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// Perplexity's extension marker.
@@ -29,24 +29,8 @@ pub struct PerplexityExt;
 
 impl ProviderExtension for PerplexityExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = PerplexityOptions;
+    type Options = NoOptions<Self>;
     type Extras = PerplexityExtras;
-}
-
-/// Perplexity's request options: none.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct PerplexityOptions {}
-
-impl PerplexityOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ExtensionOptions for PerplexityOptions {
-    type Ext = PerplexityExt;
 }
 
 /// Perplexity's reply fields. Each is `None` when the reply lacks it.

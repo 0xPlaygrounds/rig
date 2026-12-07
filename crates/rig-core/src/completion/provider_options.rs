@@ -27,9 +27,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
@@ -83,6 +85,39 @@ pub trait ExtensionOptions:
         let _ = (target, request);
         Vec::new()
     }
+}
+
+/// The request options of provider `E`, which has no typed request option.
+/// They serialize to an object with no section, so storing them leaves no
+/// entry.
+///
+/// ```
+/// use rig_core::completion::{NoOptions, ProviderOptions};
+/// use rig_core::providers::deepseek::extension::DeepSeekExt;
+///
+/// let options = ProviderOptions::new().set(NoOptions::<DeepSeekExt>::new());
+/// assert!(options.is_empty());
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoOptions<E>(PhantomData<fn() -> E>);
+
+impl<E> NoOptions<E> {
+    /// No option set.
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<E> Serialize for NoOptions<E> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_struct("NoOptions", 0)?.end()
+    }
+}
+
+impl<E: ProviderExtension<Options = Self> + Clone + fmt::Debug + 'static> ExtensionOptions
+    for NoOptions<E>
+{
+    type Ext = E;
 }
 
 /// A typed view of a reply's provider document.

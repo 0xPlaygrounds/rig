@@ -3,7 +3,7 @@
 //! option to record.
 
 use super::*;
-use crate::completion::{CompletionRequest, ProviderOptions};
+use crate::completion::{CompletionRequest, NoOptions, ProviderOptions};
 use crate::providers::openai::wire::{DEEPSEEK, OpenAIConfig};
 use crate::providers::openrouter::extension::OpenRouterExt;
 use crate::test_utils::provider_extensions::{encoded_body, recorded_reply, reply_of};
@@ -15,7 +15,7 @@ const MODEL: &str = crate::providers::deepseek::DEEPSEEK_FLASH;
 fn empty_options_change_nothing() {
     let wire = OpenAIConfig::with_key(&DEEPSEEK, "key").chat(MODEL);
     let options = ProviderOptions::new()
-        .with::<DeepSeekExt>(&DeepSeekOptions::new())
+        .with::<DeepSeekExt>(&NoOptions::new())
         .unwrap_or_else(|error| panic!("{error}"));
     assert!(options.is_empty());
     let with = encoded_body(
@@ -28,6 +28,19 @@ fn empty_options_change_nothing() {
         with.unwrap_or_else(|error| panic!("{error}")),
         without.unwrap_or_else(|error| panic!("{error}"))
     );
+}
+
+/// The shared empty options serialize to an object with no section, and
+/// are stored by value under the provider they name.
+#[test]
+fn no_options_serialize_to_an_empty_object() {
+    assert_eq!(
+        serde_json::to_value(NoOptions::<DeepSeekExt>::new()).ok(),
+        Some(serde_json::json!({}))
+    );
+    let options = ProviderOptions::new().set(NoOptions::<DeepSeekExt>::new());
+    assert!(options.is_empty());
+    assert!(!options.contains::<DeepSeekExt>());
 }
 
 #[tokio::test]

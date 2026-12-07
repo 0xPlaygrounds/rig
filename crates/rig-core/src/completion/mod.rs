@@ -31,6 +31,7 @@ pub use options::{
 };
 pub use prompt::{Section, SystemPrompt};
 pub use provider_options::{
-    ExtensionOptions, OptionsError, ProviderExtension, ProviderOptions, ReplyExtras, SHARED,
+    ExtensionOptions, NoOptions, OptionsError, ProviderExtension, ProviderOptions, ReplyExtras,
+    SHARED,
 };
 pub use request::*;

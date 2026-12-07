@@ -15,11 +15,10 @@
 //! # let _ = annotations;
 //! ```
 
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{NoOptions, ProviderExtension, ReplyExtras};
 use crate::message::Api;
 use crate::providers::anthropic::extension::MessagesStop;
 
@@ -29,24 +28,8 @@ pub struct XiaomiMimoExt;
 
 impl ProviderExtension for XiaomiMimoExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = XiaomiMimoOptions;
+    type Options = NoOptions<Self>;
     type Extras = XiaomiMimoExtras;
-}
-
-/// Xiaomi MiMo's request options: none.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct XiaomiMimoOptions {}
-
-impl XiaomiMimoOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ExtensionOptions for XiaomiMimoOptions {
-    type Ext = XiaomiMimoExt;
 }
 
 /// Xiaomi MiMo's reply fields. Each is `None` when the reply lacks it.
