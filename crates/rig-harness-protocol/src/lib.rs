@@ -201,7 +201,8 @@ impl Stamp {
         let read = || {
             let (time, identity) = text.split_once(':')?;
             let (seconds, nanos) = time.split_once('.')?;
-            let since = Duration::new(seconds.parse().ok()?, nanos.parse().ok()?);
+            let nanos = nanos.parse::<u32>().ok().filter(|&n| n < 1_000_000_000)?;
+            let since = Duration::new(seconds.parse().ok()?, nanos);
             Some((UNIX_EPOCH.checked_add(since)?, identity.parse().ok()?))
         };
         Self(read())
