@@ -168,6 +168,25 @@ fn request_fields_have_their_converse_form() {
     );
 }
 
+/// A token limit Converse's 32-bit `maxTokens` cannot hold is refused
+/// rather than wrapped to a negative number.
+#[test]
+fn a_token_limit_beyond_i32_is_refused() {
+    let mut request = CompletionRequest::new("q");
+    request.max_tokens = Some(u64::from(i32::MAX.unsigned_abs()) + 1);
+    let request = Completion::prepare(request, &Converse::new(NOVA).describe()).expect("prepares");
+    let error = Converse::new(NOVA)
+        .encode(request, Mode::Unary)
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("maxTokens")),
+        "{error:?}"
+    );
+}
+
 /// Only the leading system messages are system blocks. A later one stays
 /// where the history put it, as user text joined to its neighbouring user
 /// content, so the cached prefix before it never changes.
