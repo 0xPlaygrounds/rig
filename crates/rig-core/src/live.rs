@@ -803,10 +803,10 @@ impl Replies {
 
     /// Take back the call `id`: it waits for no result.
     pub(crate) fn cancel(&mut self, id: &str) {
-        let calls = self.kept.iter_mut().flat_map(|reply| &mut reply.calls);
-        calls
-            .filter(|call| call.id == id)
-            .for_each(|call| call.answer = Owed::Done);
+        let mut calls = self.kept.iter_mut().flat_map(|reply| &mut reply.calls);
+        if let Some(call) = calls.find(|call| call.id == id) {
+            call.answer = Owed::Done;
+        }
     }
 
     /// The call `id`, which waits for its result, now as `answer`.

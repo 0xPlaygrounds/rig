@@ -44,7 +44,7 @@ impl Encoder {
     pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, OpusError> {
         let mut packet = vec![0; opus_pure::MAX_PACKET_BYTES];
         // A sample with no pair is no frame of two channels: the codec is asked for one too many.
-        let frame = pcm.len().div_ceil(self.0.channels());
+        let frame = pcm.len().div_ceil(self.0.channels().max(1));
         let length = self.0.encode_s16(pcm, frame, &mut packet)?;
         packet.truncate(length);
         Ok(packet)

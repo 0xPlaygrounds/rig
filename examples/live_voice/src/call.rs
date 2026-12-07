@@ -103,7 +103,8 @@ where
     let deadline = Duration::from_secs(90);
     loop {
         let mut tick = std::pin::pin!(clock.wait_until(next_frame.unwrap_or(deadline)));
-        // Whichever session is polled drives the connection: all are, every time.
+        // Whichever session is polled drives the connection. They are polled in this order,
+        // up to the first that has something.
         let (woke, turned) = poll_fn(|cx| {
             if tick.as_mut().poll(cx).is_ready() {
                 return Poll::Ready((Woke::Tick, Ok(ControlFlow::Continue(()))));

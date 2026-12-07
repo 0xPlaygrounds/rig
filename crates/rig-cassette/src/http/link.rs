@@ -758,15 +758,16 @@ impl Deck {
         &mut self,
         path: &std::path::Path,
     ) -> std::result::Result<(), CassetteError> {
-        let unplayed: Vec<_> = self
+        let unplayed = self
             .players
             .iter()
-            .flat_map(|(player, _)| player.unplayed())
-            .collect();
+            .flat_map(|(player, _)| player.unplayed());
         let fault = match self.faults.is_empty() {
             false => self.faults.remove(0),
-            true if unplayed.is_empty() => return Ok(()),
-            true => LinkFault::Unplayed(unplayed),
+            true => match unplayed.collect::<Vec<_>>() {
+                unplayed if unplayed.is_empty() => return Ok(()),
+                unplayed => LinkFault::Unplayed(unplayed),
+            },
         };
         let path = path.to_path_buf();
         Err(CassetteError::Link { path, fault })
