@@ -198,10 +198,14 @@ impl Workspace for Overlay {
         }
     }
 
+    /// Kept as a [`write`](Workspace::write) of `to`, refused as one, then a
+    /// removal of `from`; onto itself it changes nothing.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let bytes = self.bytes(from)?;
-        self.keep(to, Some(bytes));
-        self.keep(from, None);
+        if from != to {
+            self.write(to, &bytes)?;
+            self.keep(from, None);
+        }
         Ok(())
     }
 

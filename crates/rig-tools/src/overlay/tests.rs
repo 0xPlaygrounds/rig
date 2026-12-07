@@ -148,3 +148,22 @@ fn an_overlay_tells_where_a_path_is_as_its_workspace_does() {
     let here = overlay.host_for(std::path::Path::new("/project/x"));
     assert_eq!((there, here), (Some("bench"), None));
 }
+
+/// A rename onto itself keeps the file, and one onto a directory fails as
+/// a write there would, leaving both as they were.
+#[test]
+fn a_rename_keeps_the_file_onto_itself_and_refuses_a_directory() {
+    let dir = std::env::temp_dir().join(format!("rig-tools-overlay-mv-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).ok();
+    let file = dir.join("a.rs");
+    std::fs::write(&file, "a\n").ok();
+    let overlay = Overlay::new(Arc::new(Local));
+    assert!(overlay.rename(&file, &file).is_ok());
+    let read = overlay.read(&file, u64::MAX).map(|contents| contents.bytes);
+    assert_eq!(read.ok().as_deref(), Some(&b"a\n"[..]));
+    assert!(overlay.rename(&file, &dir.join("sub")).is_err());
+    assert!(overlay.read(&file, u64::MAX).is_ok());
+    assert!(overlay.changes().is_empty());
+    std::fs::remove_dir_all(dir).ok();
+}
