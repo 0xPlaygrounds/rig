@@ -1065,8 +1065,10 @@ impl Ledger {
 
     /// Marks those of `ids` listed as asked to stop, or no more.
     fn mark_stopping(&mut self, ids: &[u32], stopping: bool) {
-        for (_, group) in self.groups.iter_mut().filter(|(id, _)| ids.contains(id)) {
-            group.stopping = stopping;
+        for id in ids {
+            if let Some(group) = self.groups.get_mut(id) {
+                group.stopping = stopping;
+            }
         }
     }
 

@@ -776,7 +776,8 @@ fn results_of(app: &App, agent: Entity) -> Vec<(String, bool, String)> {
 }
 
 /// A stop answers a running call through the `ResultFilter` on the call as
-/// it settles, as in the conversation.
+/// it settles, as in the conversation: the filter sees the same cancelled
+/// outcome on both.
 #[test]
 fn a_stopped_call_settles_with_the_filtered_answer_the_conversation_keeps() {
     let model = MockCompletionModel::from_stream_turns([vec![
@@ -789,6 +790,9 @@ fn a_stopped_call_settles_with_the_filtered_answer_the_conversation_keeps() {
         return;
     };
     let filter = |outcome: &Outcome| {
+        if outcome.0.is_ok() {
+            return None;
+        }
         let text = outcome.tool_result().output().render();
         Some(Outcome::from(ToolResult::success(
             format!("filtered: {text}").into(),
@@ -809,6 +813,7 @@ fn a_stopped_call_settles_with_the_filtered_answer_the_conversation_keeps() {
     let kept = results_of(&app, agent);
     let kept = kept.iter().map(|(_, _, text)| text.as_str());
     assert!(kept.clone().all(|text| text.starts_with("filtered: ")));
+    assert_eq!(kept.clone().count(), 1);
     let settled = &app.world().resource::<SettledTexts>().0;
     assert_eq!(settled.len(), 1);
     assert!(settled.iter().map(String::as_str).eq(kept), "{settled:?}");

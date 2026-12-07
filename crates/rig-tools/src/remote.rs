@@ -520,8 +520,15 @@ impl Workspace for Remote {
                  else echo h; fi; done",
                 quoted.join(" ")
             );
-            let out = match self.checked(&script, None, Again::Once) {
-                Ok(out) => out,
+            // The script names no exit status, so any but 0 is a failure
+            // with what it said ([`failed`](Self::failed)).
+            let out = match self.run(&script, None, Again::Once) {
+                Ok(ran) if ran.code == Some(0) => ran.out,
+                Ok(ran) => {
+                    let error = self.failed(&ran, Again::Once);
+                    read.extend(chunk.iter().map(|_| failed_like(&error)));
+                    continue;
+                }
                 Err(error) => {
                     read.extend(chunk.iter().map(|_| failed_like(&error)));
                     continue;

@@ -807,14 +807,16 @@ impl Stopper<'_, '_> {
                 turn.insert(TurnOutcome::Stopped(Stop { cause, alone }));
             }
             // Each call settles answered as the conversation has it
-            // ([`answer_stopped`]), and through the filter, as does an answer
-            // that came this pass or one a reviewer changed in place.
+            // ([`answer_stopped`]), and a tool call through the filter, as
+            // does an answer that came this pass or one a reviewer changed
+            // in place.
             for &call in &calls {
                 answer_stopped(world, call, &why);
             }
             if let Some(filter) = world.get_resource::<ResultFilter>().cloned() {
                 for &call in &calls {
-                    let unsettled = world.get::<Settled>(call).is_none();
+                    let unsettled = world.get::<Settled>(call).is_none()
+                        && world.get::<ToolRequest>(call).is_some();
                     let outcome = world.get_mut::<Outcome>(call).filter(|_| unsettled);
                     if let Some(mut outcome) = outcome
                         && let Some(filtered) = (filter.0)(&outcome)
@@ -839,7 +841,7 @@ impl Stopper<'_, '_> {
 
 /// What a stop for `why` answers a call of the reply with that has no
 /// answer ([`stop_fallback`]).
-fn stopped_answer(why: &str, call: &ReplyCallItem) -> ToolResult {
+fn stopped_answer(why: &str, call: &ReplyCallItem) -> Outcome {
     let ran = (true, call.started, call.restored, call.footprint);
     match stop_fallback(
         why,
@@ -848,8 +850,8 @@ fn stopped_answer(why: &str, call: &ReplyCallItem) -> ToolResult {
         call.interrupted,
         ran,
     ) {
-        Fallback::Decided(decided) => decided.tool_result(),
-        Fallback::Answer(answer) => answer.tool_result(),
+        Fallback::Decided(decided) => decided.clone(),
+        Fallback::Answer(answer) => answer,
     }
 }
 
@@ -954,7 +956,7 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
 /// `None` when that leaves no result.
 fn reply_results(
     calls: Vec<ReplyCallItem>,
-    missing: impl Fn(&ReplyCallItem) -> Option<ToolResult>,
+    missing: impl Fn(&ReplyCallItem) -> Option<Outcome>,
     filter: Option<&ResultFilter>,
 ) -> Option<Entry> {
     let facts: ResultFacts = calls
@@ -971,17 +973,17 @@ fn reply_results(
     let results: Vec<_> = calls
         .into_iter()
         .filter_map(|call| {
-            let result = match call.outcome {
-                Some(outcome) => outcome.tool_result(),
+            let outcome = match call.outcome {
+                Some(outcome) => outcome.clone(),
                 None => {
-                    let stopped = call.if_stopped.map(|stopped| stopped.0.tool_result());
+                    let stopped = call.if_stopped.map(|stopped| stopped.0.clone());
                     stopped.or_else(|| missing(&call))?
                 }
             };
             let filtered = filter
                 .filter(|_| !call.settled)
-                .and_then(|filter| (filter.0)(&Outcome::from(result.clone())));
-            let result = filtered.map_or(result, |outcome| outcome.tool_result());
+                .and_then(|filter| (filter.0)(&outcome));
+            let result = filtered.unwrap_or(outcome).tool_result();
             Some(call.request.call.answer(&result))
         })
         .collect();
@@ -1694,11 +1696,14 @@ pub(crate) fn back_off(
 }
 
 /// Answers every admitted call of a failed or stopped turn that has not
-/// settled, in [`Stage::Commit`] before the kernel settles, as a stop does
-/// ([`answer_stopped`]), which cancels it if it runs. Whatever holds them
-/// is despawned, so they settle in this pass and the turn can end. A call
-/// spawned since the last pass is left for Admit, where a new
-/// [`TurnCall`] carries the turn on.
+/// settled, in [`Stage::Commit`] before the kernel settles, with its
+/// [`stop_fallback`] ([`answer_stopped`]): its pending decision, what it
+/// says if stopped, the result a restore carried over, or as cancelled,
+/// which cancels it if it runs. It applies no [`ResultFilter`], and a
+/// failed turn's conversation keeps these answers unfiltered too
+/// ([`commit_replies`]). Whatever holds them is despawned, so they settle
+/// in this pass and the turn can end. A call spawned since the last pass
+/// is left for Admit, where a new [`TurnCall`] carries the turn on.
 pub(crate) fn stop_calls(
     turns: Query<(&TurnOutcome, &Calls), With<TurnOf>>,
     calls: Query<Option<&Holds>, (With<Admitted>, Without<Settled>)>,
@@ -2126,7 +2131,9 @@ pub(crate) fn commit_replies(
             continue;
         }
         state.reply = None;
-        let unanswered = ToolResult::failed(ToolExecutionError::other("the call had no result"));
+        let unanswered = Outcome::from(ToolResult::failed(ToolExecutionError::other(
+            "the call had no result",
+        )));
         if let Some(results) = reply_results(calls, |_| Some(unanswered.clone()), None) {
             commit_results(&mut conversation, results);
         }

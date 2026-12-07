@@ -695,13 +695,14 @@ impl From<ToolCall> for PartialCall {
 ///
 /// Its fields are private, so the cause is the user's or a plugin's:
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail,E0616
 /// use bevy_ecs::prelude::*;
 /// use rig_ecs::agent::StopTurn;
 /// use rig_ecs::prelude::StopCause;
 ///
 /// let agent = World::new().spawn_empty().id();
-/// let stop = StopTurn { entity: agent, cause: StopCause::User };
+/// let mut stop = StopTurn::new(agent);
+/// stop.cause = StopCause::Restarted;
 /// ```
 #[derive(EntityEvent, Reflect, Clone, Debug)]
 #[reflect(opaque, Event, Clone, Debug)]
