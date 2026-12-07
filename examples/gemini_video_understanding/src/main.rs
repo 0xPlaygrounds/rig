@@ -5,7 +5,9 @@
 use anyhow::Result;
 use rig::message::{Message, UserContent, Video};
 use rig::prelude::*;
-use rig::providers::gemini::extension::{CandidateCount, GeminiOptions};
+use rig::providers::gemini::extension::{
+    CandidateCount, GeminiOptions, GenerateContentOptions, GenerationConfig,
+};
 use rig::providers::gemini::{self, Gemini};
 use serde_json::json;
 
@@ -33,9 +35,13 @@ async fn main() -> Result<()> {
         .temperature(0.5)
         .top_p(0.95)
         .provider_option(
-            GeminiOptions::new()
-                .candidate_count(CandidateCount::One)
-                .top_k(1),
+            GeminiOptions::new().generate_content(
+                GenerateContentOptions::new().generation_config(
+                    GenerationConfig::new()
+                        .candidate_count(CandidateCount::One)
+                        .top_k(1),
+                ),
+            ),
         )
         .build();
 

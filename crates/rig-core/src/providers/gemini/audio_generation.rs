@@ -321,16 +321,6 @@ pub struct Speech {
     pub model: String,
 }
 
-impl Speech {
-    /// The text-to-speech wire for `model`.
-    pub fn new(provider: super::GeminiConfig, model: impl Into<String>) -> Self {
-        Self {
-            provider,
-            model: model.into(),
-        }
-    }
-}
-
 /// The interaction `request` creates: its text as one turn in its voice,
 /// with `additional_params` merged over it key by key. An `input` there,
 /// such as a [`Script`]'s, takes the place of the text.
@@ -419,7 +409,10 @@ fn speech_of(event: Value) -> Result<AudioGenerationResponse, ProviderError> {
 impl super::GeminiConfig {
     /// The text-to-speech wire.
     pub(crate) fn audio_generation(&self, model: impl Into<String>) -> Speech {
-        Speech::new(self.clone(), model)
+        Speech {
+            provider: self.clone(),
+            model: model.into(),
+        }
     }
 }
 

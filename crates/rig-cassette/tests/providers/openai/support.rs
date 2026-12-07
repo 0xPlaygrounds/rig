@@ -322,14 +322,14 @@ pub(super) fn shared_options(
     store: Option<bool>,
     prompt_cache_key: Option<&str>,
 ) -> rig::completion::ProviderOptions {
-    let mut options = rig::providers::openai::extension::OpenAiOptions::new();
+    let mut shared = rig::providers::openai::extension::OpenAiShared::default();
     if let Some(store) = store {
-        options = options.store(store);
+        shared = shared.store(store);
     }
     if let Some(key) = prompt_cache_key {
-        options = options.prompt_cache_key(key);
+        shared = shared.prompt_cache_key(key);
     }
-    openai_options(options)
+    openai_options(rig::providers::openai::extension::OpenAiOptions::new().shared(shared))
 }
 
 /// `store: false` as a typed provider option.

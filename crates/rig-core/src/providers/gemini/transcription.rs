@@ -78,16 +78,6 @@ pub struct Transcriptions {
     pub model: String,
 }
 
-impl Transcriptions {
-    /// The transcription wire for `model`.
-    pub fn new(provider: super::GeminiConfig, model: impl Into<String>) -> Self {
-        Self {
-            provider,
-            model: model.into(),
-        }
-    }
-}
-
 impl Wire for Transcriptions {
     type Op = Transcription;
     type Payload = crate::wire::Encoded;
@@ -153,7 +143,10 @@ pub fn transcript_of(reply: &Value) -> Result<transcription::TranscriptionRespon
 impl super::GeminiConfig {
     /// The audio transcription wire.
     pub(crate) fn transcription(&self, model: impl Into<String>) -> Transcriptions {
-        Transcriptions::new(self.clone(), model)
+        Transcriptions {
+            provider: self.clone(),
+            model: model.into(),
+        }
     }
 }
 

@@ -246,16 +246,6 @@ pub struct Images {
     pub model: String,
 }
 
-impl Images {
-    /// The image generation wire for `model`.
-    pub fn new(provider: super::GeminiConfig, model: impl Into<String>) -> Self {
-        Self {
-            provider,
-            model: model.into(),
-        }
-    }
-}
-
 impl Wire for Images {
     type Op = ImageGeneration;
     type Payload = crate::wire::Encoded;
@@ -286,7 +276,10 @@ impl Wire for Images {
 impl super::GeminiConfig {
     /// The image generation wire.
     pub(crate) fn image_generation(&self, model: impl Into<String>) -> Images {
-        Images::new(self.clone(), model)
+        Images {
+            provider: self.clone(),
+            model: model.into(),
+        }
     }
 }
 

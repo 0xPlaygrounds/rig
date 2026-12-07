@@ -11,11 +11,10 @@
 //! # let _ = cache_hits;
 //! ```
 
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{NoOptions, ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// DeepSeek's extension marker.
@@ -24,24 +23,8 @@ pub struct DeepSeekExt;
 
 impl ProviderExtension for DeepSeekExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = DeepSeekOptions;
+    type Options = NoOptions<Self>;
     type Extras = DeepSeekExtras;
-}
-
-/// DeepSeek's request options: none beyond the generation options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct DeepSeekOptions {}
-
-impl DeepSeekOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ExtensionOptions for DeepSeekOptions {
-    type Ext = DeepSeekExt;
 }
 
 /// DeepSeek's reply fields. Each is `None` when the reply lacks it.

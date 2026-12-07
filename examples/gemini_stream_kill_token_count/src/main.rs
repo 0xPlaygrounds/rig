@@ -21,7 +21,7 @@ use rig::error::ErrorReport;
 use rig::error::ProviderError;
 use rig::message::AssistantContent;
 use rig::providers::gemini::Gemini;
-use rig::providers::gemini::extension::GeminiOptions;
+use rig::providers::gemini::extension::{GeminiOptions, GenerateContentOptions, GenerationConfig};
 use rig::streaming::{Item, Relayed, StreamEvent};
 use rig::wasm_compat::WasmBoxedStream;
 
@@ -290,9 +290,12 @@ async fn count_tokens(http: &reqwest::Client, api_key: &str, text: &str) -> anyh
 /// is indistinguishable from a stall and would trip the read timeout before any
 /// real partial output — masking the injected disruptions.
 fn no_thinking(request: CompletionRequest) -> CompletionRequest {
-    request
-        .reasoning(Reasoning::Off)
-        .provider_option(GeminiOptions::new().include_thoughts(false))
+    request.reasoning(Reasoning::Off).provider_option(
+        GeminiOptions::new().generate_content(
+            GenerateContentOptions::new()
+                .generation_config(GenerationConfig::new().include_thoughts(false)),
+        ),
+    )
 }
 
 async fn run_scenario(

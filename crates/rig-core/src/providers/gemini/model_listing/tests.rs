@@ -53,9 +53,11 @@ fn parse_models_page_returns_parse_error_when_entry_has_no_usable_id() {
 /// pinned above.
 #[test]
 fn models_sends_the_recorded_path_and_query() {
-    let encoded = Models::new(GeminiConfig::new("test-key"))
-        .encode(None, Mode::Unary)
-        .expect("the request encodes");
+    let encoded = Models {
+        provider: GeminiConfig::new("test-key"),
+    }
+    .encode(None, Mode::Unary)
+    .expect("the request encodes");
     let request = &encoded.request;
 
     assert_eq!(encoded.framing, Framing::Whole);
@@ -68,9 +70,11 @@ fn models_sends_the_recorded_path_and_query() {
 /// The listing sends the credential as a header only.
 #[test]
 fn models_sends_the_credential_as_a_header_only() {
-    let encoded = Models::new(GeminiConfig::new("test-key"))
-        .encode(None, Mode::Unary)
-        .expect("the request encodes");
+    let encoded = Models {
+        provider: GeminiConfig::new("test-key"),
+    }
+    .encode(None, Mode::Unary)
+    .expect("the request encodes");
     let request = &encoded.request;
 
     assert_eq!(encoded.framing, Framing::Whole);
@@ -94,7 +98,9 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
     const PAGE_ONE: &str = r#"{"models":[{"description":"Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 million tokens, released in June of 2025.","displayName":"Gemini 2.5 Flash","inputTokenLimit":1048576,"maxTemperature":2,"name":"models/gemini-2.5-flash","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens","createCachedContent","batchGenerateContent"],"temperature":1,"thinking":true,"topK":64,"topP":0.95,"version":"001"},{"description":"Stable release (June 17th, 2025) of Gemini 2.5 Pro","displayName":"Gemini 2.5 Pro","inputTokenLimit":1048576,"maxTemperature":2,"name":"models/gemini-2.5-pro","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens","createCachedContent","batchGenerateContent"],"temperature":1,"thinking":true,"topK":64,"topP":0.95,"version":"2.5"}],"nextPageToken":"page-two"}"#;
     const PAGE_TWO: &str = r#"{"models":[{"displayName":"Gemini 2.5 Flash-Lite","inputTokenLimit":1048576,"name":"models/gemini-2.5-flash-lite","outputTokenLimit":65536}]}"#;
 
-    let wire = Models::new(GeminiConfig::new("test-key"));
+    let wire = Models {
+        provider: GeminiConfig::new("test-key"),
+    };
     let page = |page: &str| {
         let page = crate::test_utils::decode_reply(
             &wire,

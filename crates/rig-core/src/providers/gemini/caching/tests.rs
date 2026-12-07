@@ -692,7 +692,10 @@ async fn no_gemini_wire_puts_the_key_in_its_url() {
         ("cache delete", cache(CachedContentRequest::Delete(name()))),
         (
             "model listing",
-            Models::new(gemini.clone()).encode(None, Mode::Unary),
+            Models {
+                provider: gemini.clone(),
+            }
+            .encode(None, Mode::Unary),
         ),
     ];
     encoded.push((

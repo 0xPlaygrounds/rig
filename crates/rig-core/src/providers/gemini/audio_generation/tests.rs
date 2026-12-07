@@ -2,10 +2,10 @@ use super::*;
 use crate::audio_generation::AudioGenerationRequestBuilder;
 
 fn wire() -> Speech {
-    Speech::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        GEMINI_3_8_FLASH_LITE_TTS,
-    )
+    Speech {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_3_8_FLASH_LITE_TTS.to_owned(),
+    }
 }
 
 fn body(request: AudioGenerationRequest) -> Value {

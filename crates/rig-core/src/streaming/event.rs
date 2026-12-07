@@ -378,12 +378,6 @@ impl StreamRecord {
     }
 }
 
-impl From<StreamRecord> for Vec<Item<StreamEvent>> {
-    fn from(transcript: StreamRecord) -> Self {
-        transcript.items
-    }
-}
-
 /// Read as the item list it is, with no `Value` tree between.
 impl<'de> Deserialize<'de> for StreamRecord {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

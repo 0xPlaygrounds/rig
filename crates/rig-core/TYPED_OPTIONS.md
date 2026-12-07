@@ -829,37 +829,33 @@ breakpoints are out of scope: a content-level marker belongs to neither
 `GenerationOptions` nor a request-level `Options` type. Where a wire places
 them, they come from `CompletionRequest::cache_points`.
 
-**Field setters on the top-level `Options` type.** Where a common field
-sits two builder levels deep, the top-level type has a setter that writes
-the same leaf, through the nested builder, and a test pins it to the
-nested form's JSON:
-- Gemini `GeminiOptions` and Vertex `VertexOptions`: the
-  `generationConfig` entries `include_thoughts`, `top_k`,
-  `presence_penalty`, `frequency_penalty`, `response_logprobs`, `logprobs`,
-  `candidate_count`, `response_modalities`, `media_resolution`
-  (GenerateContent only);
-- OpenAI `OpenAiOptions`: `store`, `metadata`, `prompt_cache_key`,
-  `safety_identifier` (both routes); `reasoning_summary`, `include`,
-  `conversation`, `truncation`, `background`, `max_tool_calls` (Responses,
-  OpenAI's default route; each setter's rustdoc names its route). The
-  Chat-only fields (`logit_bias`, `prediction`, `frequency_penalty`,
-  `presence_penalty`) have no top-level setter: on the default Responses
-  route their section is skipped with only a `debug!`, so a shortcut would
-  silently do nothing. They stay on `ChatOptions` (`.chat(..)`) and on
-  `AzureOptions`, whose one route is Chat;
-- Azure `AzureOptions`: `logprobs`, `top_logprobs`, `frequency_penalty`,
-  `presence_penalty`, `logit_bias`, `prediction`;
-- Venice `VeniceOptions`: the `venice_parameters` entries `character_slug`,
-  `strip_thinking_response`, `enable_web_search`, `enable_web_citations`,
-  `include_venice_system_prompt`;
-- Z.AI, Moonshot and MiniMax: every field of their route sections.
+**One spelling per field.** A field that belongs to a section or a nested
+block is set on that section's builder only; the top-level `Options` type
+has no setter that forwards to it. The section a field is set on makes
+explicit which route sends it:
+- Gemini `GeminiOptions`: the `generationConfig` entries go on
+  `GenerationConfig`, through
+  `.generate_content(GenerateContentOptions::new().generation_config(..))`;
+- Vertex `VertexOptions`: the same entries, through
+  `.generation_config(GenerationConfig::new()..)`;
+- OpenAI `OpenAiOptions`: `store`, `metadata`, `prompt_cache_key` and
+  `safety_identifier` on `OpenAiShared` (`.shared(..)`, both routes); the
+  Responses fields on `OpenAiResponsesOptions` (`.responses(..)`, OpenAI's
+  default route); the Chat fields on `ChatOptions` (`.chat(..)`), which the
+  default Responses route skips with only a `debug!`;
+- Azure `AzureOptions`: OpenAI's Chat fields on `ChatOptions`
+  (`.chat(..)`);
+- Venice `VeniceOptions`: the `venice_parameters` entries on
+  `VeniceParameters` (`.venice_parameters(..)`);
+- Z.AI, Moonshot and MiniMax: every field on its route section
+  (`.chat(..)`, and MiniMax's `.messages(..)`).
 
-A field two routes spell differently stays on its section, because a
-setter on the top-level type would hide which route it writes: Gemini's
-safety settings (GenerateContent `safetySettings` vs Interactions
-`safety_settings`), OpenAI's `top_logprobs` (on both sections) and Chat's
-`logprobs` (Responses asks through `include`). A section setter replaces
-the whole section, including fields set before it.
+A top-level setter remains only where the field has no section builder of
+its own: Gemini's `store` and `label`, Venice's `prompt_cache_key`, Azure's
+`data_source` and Vertex AI's `routing`, `audio_timestamp`,
+`safety_setting`, `label` and `model_armor`. A section setter replaces the
+whole section, including fields set before it, so every field of a section
+is gathered into one call.
 
 ## 4. Catalog schema and the models.dev mapping
 

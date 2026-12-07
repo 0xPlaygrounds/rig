@@ -175,7 +175,7 @@ fn an_image_part_reads_back_and_names_its_events() {
             ..
         })
     ));
-    let items: Vec<Item<StreamEvent>> = transcript.into();
+    let items = transcript.into_items();
     assert_eq!(serde_json::to_value(&items).expect("serializes"), value);
 }
 

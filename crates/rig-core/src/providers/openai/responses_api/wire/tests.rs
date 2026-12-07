@@ -506,8 +506,10 @@ fn a_wire_store_is_sent_unless_the_request_sets_its_own() {
         "{body}"
     );
 
-    let own_options = prompt()
-        .provider_option(crate::providers::openai::extension::OpenAiOptions::default().store(true));
+    let own_options = prompt().provider_option(
+        crate::providers::openai::extension::OpenAiOptions::default()
+            .shared(crate::providers::openai::extension::OpenAiShared::default().store(true)),
+    );
     let own_params = prompt().additional_params(json!({"store": true}));
     for request in [own_options, own_params] {
         let body = encoded_body_of(&wire, request, Mode::Unary);

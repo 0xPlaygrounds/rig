@@ -71,12 +71,16 @@ fn parse_models_page(body: &[u8], path: &str) -> Result<ModelList, ProviderError
 impl super::GeminiConfig {
     /// The GenerateContent model-listing wire.
     pub(crate) fn models(&self) -> Models {
-        Models::new(self.clone())
+        Models {
+            provider: self.clone(),
+        }
     }
 
     /// The credential-check wire.
     pub(crate) fn verify(&self) -> VerifyKey {
-        VerifyKey::new(self.clone())
+        VerifyKey {
+            provider: self.clone(),
+        }
     }
 }
 
@@ -106,13 +110,6 @@ fn list_models_request(
 pub struct Models {
     /// The provider this wire speaks to.
     pub provider: super::GeminiConfig,
-}
-
-impl Models {
-    /// Build the wire over `provider`.
-    pub fn new(provider: super::GeminiConfig) -> Self {
-        Self { provider }
-    }
 }
 
 impl Wire for Models {
@@ -159,13 +156,6 @@ fn models_decoder() -> DocumentDecoder<ModelListing, String> {
 pub struct VerifyKey {
     /// The provider this wire speaks to.
     pub provider: super::GeminiConfig,
-}
-
-impl VerifyKey {
-    /// Build the wire over `provider`.
-    pub fn new(provider: super::GeminiConfig) -> Self {
-        Self { provider }
-    }
 }
 
 impl Wire for VerifyKey {
