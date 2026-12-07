@@ -620,6 +620,29 @@ fn a_peers_end_reaches_a_session_with_a_frame_queued_after_what_the_edge_held() 
 }
 
 #[test]
+fn a_refusal_that_waited_for_what_the_edge_held_outlives_the_frame_it_was_for() {
+    let mut w = World::new().up();
+    w.b.talk.tell(w.clock.now(), Say::Text("held".into()));
+    w.b.talk.tell(w.clock.now(), Say::Text("too".into()));
+    settle(&w.clock, &mut w.b.seats());
+    settle(&w.clock, &mut [&mut w.a.mic]);
+    assert_eq!(w.net.wires().waiting(0), 0, "the edge holds both");
+    drop(w.b);
+    let until = w.clock.now() + Duration::from_millis(1);
+    w.a.talk
+        .tell(w.clock.now(), Say::Until("queued".into(), until));
+    // One turn before the frame expires: it is refused, and the first message is read.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let turned = w.a.talk.session.poll_turn(&mut cx, &w.clock);
+    assert!(matches!(turned, std::task::Poll::Ready(Ok(flow)) if flow.is_continue()));
+    w.clock.set(until);
+    settle(&w.clock, &mut [&mut w.a.talk]);
+    assert_eq!(w.a.talk.session.stats().expired, 1);
+    assert_eq!(w.a.talk.events(), ["held", "too"]);
+    assert!(matches!(w.a.talk.failure(), Error::Closed));
+}
+
+#[test]
 fn a_close_with_a_frame_queued_after_the_peers_end_is_refused_at_once_and_reads_nothing() {
     let mut w = World::new().up();
     w.b.talk.tell(w.clock.now(), Say::Text("held".into()));

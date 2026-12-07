@@ -229,6 +229,9 @@ pub(super) struct Lanes<P: Protocol> {
     /// reset and a stop at their call, a finish by [`Lanes::next_end`].
     ends: VecDeque<(P::Lane, End)>,
     pub(super) limits: Limits,
+    /// The lane whose refusal at readiness waits for what the edge holds:
+    /// it is asked for again at each hand-over, with or without a frame.
+    pub(super) refused: Option<P::Lane>,
     /// What was taken and dropped. What is queued now is counted from the queues.
     pub(super) stats: LinkStats,
     /// The time of the step or turn in progress.
@@ -242,6 +245,7 @@ impl<P: Protocol> Default for Lanes<P> {
             rest: Vec::new(),
             ends: VecDeque::new(),
             limits: Limits::default(),
+            refused: None,
             stats: LinkStats::default(),
             now: At::default(),
         }

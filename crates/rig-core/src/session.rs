@@ -376,7 +376,8 @@ impl<P: Protocol, E> Tx<P, E> {
 
     /// Whether anything waits for the edge.
     fn pending(&self) -> bool {
-        self.lanes.waits() || !self.datagrams.is_empty() || self.close.asked()
+        let refused = self.lanes.refused.is_some();
+        self.lanes.waits() || !self.datagrams.is_empty() || self.close.asked() || refused
     }
 }
 

@@ -161,6 +161,8 @@ impl Protocol for Chat {
 
 pub enum Say {
     Text(String),
+    /// A text the edge must take before the time, or never.
+    Until(String, Duration),
     Close(Option<Close>),
 }
 
@@ -180,6 +182,7 @@ impl Machine for Talk {
         match input {
             Input::Opened(meta) => (self.opened, self.id) = (true, meta.request_id),
             Input::Command(Say::Text(text)) => out.send(Sole, text)?,
+            Input::Command(Say::Until(text, until)) => out.send_until(Sole, text, until)?,
             Input::Command(Say::Close(status)) => out.close(status),
             Input::Frame(Sole, text) => out.emit(text)?,
             Input::Closed(None) => return Ok(ControlFlow::Break(())),

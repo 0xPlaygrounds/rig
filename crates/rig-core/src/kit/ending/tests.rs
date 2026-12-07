@@ -1000,3 +1000,34 @@ fn a_refusal_at_readiness_waits_for_what_an_edge_that_knows_of_its_end_still_hol
     assert_eq!(calls.get(2..), Some(&[Went::Continue, Went::Continue][..]));
     assert_eq!(real.edge(), (vec![(false, false)], 0, None));
 }
+
+#[test]
+fn a_refusal_that_waited_for_what_the_edge_held_outlives_the_frame_it_was_for() {
+    let says = Do {
+        expirable: 1,
+        ..Do::default()
+    };
+    let asks = Do {
+        close: Some(None),
+        ..Do::default()
+    };
+    let held = Op::Deliver(Do::default());
+    let begun = [Op::Turn, Op::Command(says), held];
+    // The turn reads one frame and leaves the refusal for the next: a close drops the frame it was for.
+    let clock = Manual::capped(READS);
+    let ops = [&begun[..], &[held, Op::Ends, Op::Turn]].concat();
+    let (mut real, mut model, calls) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
+    assert_eq!(calls.last(), Some(&Went::Continue));
+    assert_eq!((real.close(), model.close()), (Went::Failed, Went::Failed));
+    assert_eq!(real.seen.len(), 3);
+    // So does the close a step asks for, in the hand-over after that step.
+    let clock = Manual::capped(READS);
+    let ops = [
+        &begun[..],
+        &[Op::Deliver(asks), held, Op::Ends, Op::Turn, Op::Turn],
+    ]
+    .concat();
+    let (real, _, calls) = pinned::<Wire>(Setup::open(Kind::Lanes), &clock, &ops);
+    assert_eq!(calls.get(2..), Some(&[Went::Continue, Went::Failed][..]));
+    assert_eq!(real.edge(), (Vec::new(), 0, None));
+}

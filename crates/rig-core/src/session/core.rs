@@ -336,16 +336,23 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
                     self.given(now, run, due, input)
                 }
             },
-            Resume::Ready(Offering(hand, lane, next), ready, held) => match ready {
-                Poll::Pending => self.renew(now, hand, |core, hand| core.frames(now, hand, next)),
+            Resume::Ready(Offering(hand, lane, next), ready, held) => {
                 // A session that reads again reads what the edge holds first: the refusal comes back.
-                Poll::Ready(Err(_)) if held && self.reads(hand.why) => self.rest(now, hand),
-                Poll::Ready(Err(error)) => self.ended(Err(error)),
-                // The bound is asked before the frame leaves its lane.
-                Poll::Ready(Ok(())) => {
-                    self.renew(now, hand, |core, hand| core.admit(now, hand, lane, next))
+                let refused = matches!(ready, Poll::Ready(Err(_)));
+                let waits = refused && held && self.reads(hand.why);
+                self.tx.lanes.refused = waits.then_some(lane);
+                match ready {
+                    Poll::Ready(Err(_)) if waits => self.rest(now, hand),
+                    Poll::Ready(Err(error)) => self.ended(Err(error)),
+                    Poll::Pending => {
+                        self.renew(now, hand, |core, hand| core.frames(now, hand, next))
+                    }
+                    // The bound is asked before the frame leaves its lane.
+                    Poll::Ready(Ok(())) => {
+                        self.renew(now, hand, |core, hand| core.admit(now, hand, lane, next))
+                    }
                 }
-            },
+            }
             Resume::Sent(Handing(hand, receipt), sent) => match sent {
                 Ok(()) => {
                     self.tx.lanes.sent(receipt, now);
@@ -502,7 +509,9 @@ impl<'a, M: Machine, E: Edge> Core<'a, M, E> {
     /// full link is handed anything.
     fn frames(self, now: At, hand: Hand, scan: Scan) -> Act<'a, M, E> {
         let spent = hand.run.budget.is_zero();
-        let offer = self.tx.lanes.offer(scan).filter(|_| !spent);
+        // A refusal that waits is asked for again, though its frame is gone since.
+        let again = self.tx.lanes.refused.map(|lane| (lane, scan));
+        let offer = self.tx.lanes.offer(scan).or(again).filter(|_| !spent);
         match offer {
             Some((lane, next)) => match self.full() {
                 Ok((link, _)) => Act::Ready(link, lane, Offering(hand, lane, next)),

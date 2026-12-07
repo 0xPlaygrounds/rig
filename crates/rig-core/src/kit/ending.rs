@@ -285,6 +285,8 @@ pub struct Model {
     cut: bool,
     broken: bool,
     gone: bool,
+    /// A refusal at readiness waits for what the edge holds.
+    refused: bool,
     settles: bool,
     flushes: bool,
     /// A folded link's sink, whether it holds a frame its flush has not
@@ -330,6 +332,7 @@ impl Model {
             cut: setup.once == Some(false),
             broken: false,
             gone: false,
+            refused: false,
             settles: true,
             flushes: true,
             sink: Sink::Open,
@@ -484,7 +487,7 @@ impl Model {
 
     /// Anything waits for the edge: a hand-over has something to do.
     fn pending(&self) -> bool {
-        self.waits() || self.datagrams > 0 || self.close.is_some()
+        self.waits() || self.datagrams > 0 || self.close.is_some() || self.refused
     }
 
     fn abort(&mut self) {
@@ -687,11 +690,13 @@ impl Model {
             // one whose sink closed asks nothing more of it. A frame is
             // offered only inside the budget: past it, it waits for the next poll.
             let queued = self.lanes.iter().any(|lane| !lane.queue.is_empty());
-            let offered = queued && *budget > 0;
+            let offered = (queued || self.refused) && *budget > 0;
             if self.gone && offered {
-                // A session that reads again reads what the edge holds first: the refusal comes back.
+                // A session that reads again reads what the edge holds first: the refusal comes
+                // back, for a frame that is gone since too.
                 let held = matches!(self.inbound.front(), Some(Peer::Frame(_) | Peer::Stray));
-                return (closing || self.over || !held).then_some(Went::Failed);
+                self.refused = !closing && !self.over && held;
+                return (!self.refused).then_some(Went::Failed);
             }
             match self.sink {
                 Sink::Shutting { .. } | Sink::Closed if offered => return Some(Went::Unsupported),
