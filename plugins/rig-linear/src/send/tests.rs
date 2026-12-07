@@ -668,6 +668,45 @@ fn a_session_attached_to_claims_its_issue_and_a_failed_claim_stops_nothing() {
     );
 }
 
+/// Claims ENG-1 on a stand-in that answers the first `limited` claiming
+/// updates with a 429: how the claim ended, and the updates sent.
+fn claim_rate_limited(limited: usize) -> (Option<Result<(), ApiError>>, usize) {
+    let updates_seen = std::sync::atomic::AtomicUsize::new(0);
+    let linear = StandIn::scripted(move |request, _| {
+        (request.query().contains("issueUpdate")
+            && updates_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < limited)
+            .then(|| (429, vec![("retry-after", "0".to_owned())], "{}".to_owned()))
+    });
+    let config = config(
+        &linear.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Issue("ENG-1".to_owned()),
+    );
+    let redactor = Redactor::new(Vec::new());
+    let claimed = tokio::runtime::Runtime::new().ok().and_then(|runtime| {
+        runtime.block_on(async {
+            let (mut connected, _) = start(&config, &rig_reqwest::shared(), &redactor)
+                .await
+                .ok()?;
+            Some(connected.claim().await)
+        })
+    });
+    (claimed, updates(&linear).len())
+}
+
+#[test]
+fn a_claim_is_sent_again_after_a_429_and_fails_once_its_retries_are_spent() {
+    let (claimed, sent) = claim_rate_limited(1);
+    assert!(matches!(claimed, Some(Ok(()))), "{claimed:?}");
+    assert_eq!(sent, 2);
+    let (claimed, sent) = claim_rate_limited(RETRIES + 1);
+    assert!(
+        matches!(claimed, Some(Err(ApiError::RateLimited(_)))),
+        "{claimed:?}"
+    );
+    assert_eq!(sent, RETRIES + 1);
+}
+
 #[test]
 fn startup_requests_respect_minimum_spacing() {
     let linear = StandIn::start();

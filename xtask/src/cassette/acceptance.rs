@@ -494,8 +494,19 @@ pub(crate) fn render(index: &Index) -> String {
     out
 }
 
+/// `text` as a TOML basic string, which may hold no raw control character.
 fn quote(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' | '"' => write!(out, "\\{c}"),
+            c if c.is_control() => write!(out, "\\u{:04X}", u32::from(c)),
+            c => write!(out, "{c}"),
+        }
+        .ok();
+    }
+    out.push('"');
+    out
 }
 
 /// Parse an index written by [`render`].

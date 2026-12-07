@@ -262,7 +262,6 @@ pub(crate) async fn run(
     for news in unanswered {
         told.send(news).await.ok();
     }
-    sender.pacer.pace().await;
     sender
         .send(Job::Activity(Activity::Note(WORKING.to_owned())))
         .await;
@@ -272,11 +271,15 @@ pub(crate) async fn run(
     if let Some(plan) = config.plan.clone()
         && matches!(config.target, Target::Issue(_))
     {
-        sender.pacer.pace().await;
         sender.send(Job::Plan(plan)).await;
     }
-    if config.claim {
-        sender.claim().await;
+    if config.claim
+        && let Err(why) = sender.claim().await
+    {
+        warn!(
+            "Linear: the issue was not claimed: {}",
+            sender.redactor.text(&why.to_string())
+        );
     }
     sender.serve(jobs, config.heartbeat, &told).await;
 }
@@ -524,25 +527,19 @@ impl Connected {
 
     /// Delegates the session's issue to the app when it has no delegate,
     /// and moves it to its team's first `started` state unless it is
-    /// started, completed or canceled. A failure warns.
-    async fn claim(&mut self) {
+    /// started, completed or canceled, each request again after each 429
+    /// up to [`RETRIES`] times.
+    async fn claim(&mut self) -> Result<(), ApiError> {
         let Some(issue) = self.session.issue_id.clone() else {
-            return;
+            return Ok(());
         };
         let api = &self.api;
-        let state = paced_retry(&mut self.pacer, || api.issue_state(&issue)).await;
-        let claimed = match state.map(|state| state.claim()) {
-            Ok(Some(input)) => {
+        let state = paced_retry(&mut self.pacer, || api.issue_state(&issue)).await?;
+        match state.claim() {
+            Some(input) => {
                 paced_retry(&mut self.pacer, || api.update_issue(&issue, input.clone())).await
             }
-            Ok(None) => Ok(()),
-            Err(why) => Err(why),
-        };
-        if let Err(why) = claimed {
-            warn!(
-                "Linear: the issue was not claimed: {}",
-                self.redactor.text(&why.to_string())
-            );
+            None => Ok(()),
         }
     }
 

@@ -417,6 +417,7 @@ fn failed_required_command_stops_later_checks() {
     assert!(repo.0.join("target/later").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_step_that_cannot_spawn_fails_only_its_check_when_keeping_going() {
     let repo = Repo::new();

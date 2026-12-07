@@ -369,9 +369,10 @@ fn run_agent(
         launch.carry.build_failure = None;
         // A trial becomes the good build as soon as it is ready and the
         // build lock is free, so a launcher killed later (a closed
-        // terminal) keeps it. Once the agent exited, the launcher polls for
-        // the lock until a signal asks it to end; an unpromoted trial is
-        // staged again by the next start's build.
+        // terminal) keeps it. A failed promote is retried while the agent
+        // runs and reported once it exited. Once the agent exited, the
+        // launcher polls for the lock until a signal asks it to end; an
+        // unpromoted trial is staged again by the next start's build.
         let mut started = false;
         let mut promoting = false;
         let mut promoted: Result<()> = Ok(());
@@ -389,10 +390,9 @@ fn run_agent(
                 promoting = running.current.is_trial();
             }
             if promoting {
-                match promote(home, &mut running.current) {
-                    Ok(done) => promoting = !done,
-                    Err(failure) => (promoting, promoted) = (false, Err(failure)),
-                }
+                let outcome = promote(home, &mut running.current);
+                promoting = outcome.as_ref().map_or(exited.is_none(), |done| !done);
+                promoted = outcome.map(drop);
             }
             match exited {
                 Some(status) if !promoting || stop::heard().is_some() => break status,

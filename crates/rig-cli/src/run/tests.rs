@@ -1511,32 +1511,72 @@ cp {newer} \"$RIG_HOME/bin/newer\" && mv \"$RIG_HOME/bin/newer\" \"$RIG_HOME/bin
     assert_eq!(good, Ok("#!/bin/sh\necho newer\n".to_owned()));
 }
 
-/// A promote that fails leaves the build a trial, so the next poll tries
-/// again and makes it good.
+/// Runs `home`'s staged build, a ready trial running `then`, as a one-shot
+/// session while `good.tmp` is a directory, which makes a promote fail.
+/// Returns how long the run took, and what it ended with.
+#[cfg(unix)]
+fn promote_blocked(home: &Home, then: &str) -> (Duration, Result<()>) {
+    let started = std::time::Instant::now();
+    let ended = locks::hold_run(home).and_then(|run| {
+        fs::create_dir_all(home.bin().join("good.tmp").join("x"))?;
+        script(
+            &home.staged(),
+            &format!(
+                "[ -n \"$RIG_DESCRIBE\" ] && exit 0
+echo trial >/dev/null
+{}{then}",
+                fake_agent::commands(&[Step::Ready]),
+            ),
+        )?;
+        let print = Invocation {
+            print: Some("hi".to_owned()),
+            ..Invocation::default()
+        };
+        let (claimed, _) = claim(home, Start::New, None)?;
+        let running = select(
+            &at(home, Path::new(NO_LAUNCHER))?,
+            &claimed.id,
+            run.dir(),
+            None,
+        )?;
+        run_agent(
+            &mut at(home, Path::new(NO_LAUNCHER))?,
+            run.dir(),
+            &print,
+            true,
+            claimed,
+            running,
+        )
+        .map(drop)
+    });
+    (started.elapsed(), ended)
+}
+
+/// A promote that fails while the ready trial runs is retried, so the
+/// trial becomes good once the obstruction is gone and the run ends well.
 #[cfg(unix)]
 #[test]
-fn a_failed_promote_is_retried() {
+fn a_failed_promote_is_retried_while_the_agent_runs() {
     let home = builds("promote-retry", "", "exit 0");
-    let good = build::stamp_if_any(&home.good()).ok().flatten();
-    let mut trial = BuildRef {
-        executable: home.staged(),
-        description: AgentDescription::default(),
-        role: Role::Trial { good },
-    };
-    // A directory where the copy goes makes the promote fail.
-    let blocker = home.bin().join("good.tmp");
-    let blocked = fs::create_dir_all(blocker.join("x"));
-    let failed = promote(&home, &mut trial);
-    let still_trial = matches!(trial.role, Role::Trial { .. });
-    let unblocked = fs::remove_dir_all(&blocker);
-    let retried = promote(&home, &mut trial);
-    let proven = matches!(trial.role, Role::Proven);
-    let now_good = fs::read_to_string(home.good()).unwrap_or_default();
+    let (_, ended) = promote_blocked(&home, "sleep 1\nrm -rf \"$RIG_HOME/bin/good.tmp\"\nsleep 1");
+    let good = fs::read_to_string(home.good()).unwrap_or_default();
     fs::remove_dir_all(home.root()).ok();
-    assert!(blocked.is_ok() && unblocked.is_ok());
-    assert!(failed.is_err() && still_trial, "{:?}", failed.err());
-    assert!(retried.is_ok_and(|done| done) && proven);
-    assert!(now_good.contains("echo trial"), "{now_good}");
+    assert!(ended.is_ok(), "{:?}", ended.err());
+    assert!(good.contains("echo trial"), "{good}");
+}
+
+/// A promote that still fails once the agent exited ends the launcher
+/// with that failure rather than waiting.
+#[cfg(unix)]
+#[test]
+fn a_promote_failing_after_the_agent_exited_is_reported() {
+    let home = builds("promote-fails", "", "exit 0");
+    let (took, ended) = promote_blocked(&home, "");
+    let good = fs::read_to_string(home.good()).unwrap_or_default();
+    fs::remove_dir_all(home.root()).ok();
+    assert!(ended.is_err());
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(!good.contains("echo trial"), "{good}");
 }
 
 /// A launcher whose ready trial ended while another launcher holds the

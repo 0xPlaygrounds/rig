@@ -111,11 +111,18 @@ fn the_index_round_trips() {
             },
             recording: "gemini/a \"b\".yaml#2".into(),
         }],
-        unrecorded: vec![Pin {
-            recording: "openai/t.yaml#0".into(),
-            fixture: "fedcba9876543210".into(),
-            fact: fact("multipart[file,model]"),
-        }],
+        unrecorded: vec![
+            Pin {
+                recording: "openai/t.yaml#0".into(),
+                fixture: "fedcba9876543210".into(),
+                fact: fact("multipart[file,model]"),
+            },
+            Pin {
+                recording: "openai/c.yaml#0".into(),
+                fixture: "0123456789abcdef".into(),
+                fact: fact("{\"a\u{1}\\b\nc\u{7f}\":str}"),
+            },
+        ],
     };
     let rendered = render(&index);
     assert_eq!(parse(&rendered), Ok(index));

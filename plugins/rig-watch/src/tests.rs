@@ -79,16 +79,17 @@ fn a_look_reads_each_watched_file_once() {
     let pipe = dir.join("state");
     let made = std::process::Command::new("mkfifo").arg(&pipe).status();
     assert!(made.is_ok_and(|status| status.success()));
-    // The first reader sees "done", every later one an empty file.
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let empty = dir.join("empty");
+    assert!(fs::write(&empty, "").is_ok());
+    // The writer's open returns once the look opened the FIFO. It then puts
+    // an empty file in its place, so a second reading would see "".
     let writer = std::thread::spawn({
-        let (pipe, stop) = (pipe.clone(), std::sync::Arc::clone(&stop));
-        move || {
-            let mut text = "done";
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) && fs::write(&pipe, text).is_ok()
-            {
-                text = "";
-            }
+        let pipe = pipe.clone();
+        move || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut writing = fs::OpenOptions::new().write(true).open(&pipe)?;
+            fs::rename(&empty, &pipe)?;
+            writing.write_all(b"done")
         }
     });
     let path = pipe.to_string_lossy();
@@ -96,15 +97,11 @@ fn a_look_reads_each_watched_file_once() {
     let watches = vec![watch("state", Kind::Has, &path, "done")];
     assert!(apply(&mut watching, add(watches), 1000).is_ok());
     let said = wake(&mut watching, 1010).unwrap_or_default();
-    assert!(said.contains("Fired:\n  state: has"), "{said}");
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    // Opened for reading and writing, a FIFO does not wait for a writer, and
-    // it lets the writer's last open through.
-    let held = fs::OpenOptions::new().read(true).write(true).open(&pipe);
-    assert!(held.is_ok());
-    assert!(writer.join().is_ok());
-    drop(held);
+    let written = writer.join();
     fs::remove_dir_all(dir).ok();
+    assert!(written.is_ok_and(|written| written.is_ok()));
+    assert!(said.contains("Fired:\n  state: has"), "{said}");
+    assert!(watching.watches.is_empty(), "{watching:?}");
 }
 
 #[test]
