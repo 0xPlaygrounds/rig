@@ -5,10 +5,14 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::gemini::extension::GeminiOptions;
+//! use rig_core::providers::gemini::extension::{
+//!     GeminiOptions, GenerateContentOptions, GenerationConfig,
+//! };
 //! use rig_gemini_grpc::extension::GeminiGrpcOptions;
 //!
-//! let options = GeminiOptions::new().top_k(40);
+//! let options = GeminiOptions::new().generate_content(
+//!     GenerateContentOptions::new().generation_config(GenerationConfig::new().top_k(40)),
+//! );
 //! let request =
 //!     CompletionRequest::new("hi").provider_option(GeminiGrpcOptions::from(options));
 //! # let _ = request;

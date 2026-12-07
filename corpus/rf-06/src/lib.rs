@@ -21,7 +21,9 @@ use rig_core::embeddings::{EmbedError, TextEmbedder};
 use rig_core::error::ErrorReport;
 use rig_core::message::{DocumentSourceKind, MimeType as _};
 use rig_core::providers::gemini::GeminiConfig;
-use rig_core::providers::gemini::extension::{GeminiOptions, ResponseModality};
+use rig_core::providers::gemini::extension::{
+    GeminiOptions, GenerateContentOptions, GenerationConfig, ResponseModality,
+};
 use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::{ToolContext, ToolExecutionError};
 use rig_core::vector_store::in_memory_store::InMemoryVectorIndex;
@@ -280,7 +282,10 @@ impl Gem {
             .tool(SearchNotes { notes });
         if settings.thinking != Some(Reasoning::Off) {
             builder = builder.provider_option(GeminiGrpcOptions::from(
-                GeminiOptions::new().include_thoughts(true),
+                GeminiOptions::new().generate_content(
+                    GenerateContentOptions::new()
+                        .generation_config(GenerationConfig::new().include_thoughts(true)),
+                ),
             ));
         }
         Chat {
@@ -296,13 +301,15 @@ impl Gem {
         prompt: &str,
         thinking: Option<Reasoning>,
     ) -> Result<Drawing, GemError> {
-        let mut options = GeminiOptions::new()
+        let mut config = GenerationConfig::new()
             .response_modalities([ResponseModality::Text, ResponseModality::Image]);
         let mut request = CompletionRequest::new(prompt);
         if let Some(thinking) = thinking {
             request = request.reasoning(thinking);
-            options = options.include_thoughts(thinking != Reasoning::Off);
+            config = config.include_thoughts(thinking != Reasoning::Off);
         }
+        let options = GeminiOptions::new()
+            .generate_content(GenerateContentOptions::new().generation_config(config));
         let request = request.provider_option(GeminiGrpcOptions::from(options));
         let response = self
             .transport

@@ -37,7 +37,9 @@ use rig_core::message::{
 };
 use rig_core::providers::anthropic;
 use rig_core::providers::anthropic::extension::AnthropicExt;
-use rig_core::providers::openai::extension::{Include, OpenAiOptions};
+use rig_core::providers::openai::extension::{
+    Include, OpenAiOptions, OpenAiResponsesOptions, OpenAiShared,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -371,7 +373,7 @@ impl RequestOptions {
     fn stateless() -> Self {
         Self::openai(
             GenerationOptions::default(),
-            OpenAiOptions::new().store(false),
+            OpenAiOptions::new().shared(OpenAiShared::default().store(false)),
         )
     }
 
@@ -1359,13 +1361,17 @@ pub async fn openai(
     // Low effort, so every model reasons and its encrypted reasoning rides
     // the history; the pro models keep their default effort and ask for the
     // encrypted reasoning themselves (rig adds it only beside `reasoning`).
-    let shared = OpenAiOptions::new()
-        .prompt_cache_key(cache_key(profile.model))
-        .store(false);
+    let shared = OpenAiOptions::new().shared(
+        OpenAiShared::default()
+            .prompt_cache_key(cache_key(profile.model))
+            .store(false),
+    );
     let options = if profile.pro {
         RequestOptions::openai(
             GenerationOptions::default(),
-            shared.include([Include::ReasoningEncryptedContent]),
+            shared.responses(
+                OpenAiResponsesOptions::default().include([Include::ReasoningEncryptedContent]),
+            ),
         )
     } else {
         RequestOptions::openai(GenerationOptions::default().reasoning(Effort::Low), shared)

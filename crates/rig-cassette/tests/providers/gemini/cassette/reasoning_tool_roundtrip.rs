@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use rig::completion::{Message, Reasoning};
-use rig::providers::gemini::extension::GeminiOptions;
+use rig::providers::gemini::extension::{GeminiOptions, GenerateContentOptions, GenerationConfig};
 
 use crate::reasoning::{self, WeatherTool};
 
@@ -39,5 +39,8 @@ async fn nonstreaming() {
 
 /// `includeThoughts`, beside the typed thinking budget.
 fn include_thoughts() -> GeminiOptions {
-    GeminiOptions::new().include_thoughts(true)
+    GeminiOptions::new().generate_content(
+        GenerateContentOptions::new()
+            .generation_config(GenerationConfig::new().include_thoughts(true)),
+    )
 }

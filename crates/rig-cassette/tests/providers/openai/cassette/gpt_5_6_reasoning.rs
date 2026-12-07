@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 use super::super::support::with_openai_cassette;
 use rig::completion::{CompletionRequest, Effort, ProviderOptions};
 use rig::providers::openai::extension::{
-    OpenAiExt, OpenAiExtras, OpenAiOptions, OpenAiResponsesOptions, ReasoningContext, ReasoningMode,
+    OpenAiExt, OpenAiExtras, OpenAiOptions, OpenAiResponsesOptions, OpenAiShared, ReasoningContext,
+    ReasoningMode,
 };
 
 const PROMPT: &str = "Reply with exactly: OK";
@@ -177,11 +178,13 @@ async fn five_turn_reasoning_metadata_roundtrip() {
                     .iter()
                     .flat_map(|turn| [turn.user.clone(), turn.assistant.clone()]);
                 let user_message = Message::user(prompt);
-                let options = OpenAiOptions::default().store(false).responses(
-                    OpenAiResponsesOptions::default()
-                        .reasoning_mode(ReasoningMode::Pro)
-                        .reasoning_context(ReasoningContext::AllTurns),
-                );
+                let options = OpenAiOptions::default()
+                    .shared(OpenAiShared::default().store(false))
+                    .responses(
+                        OpenAiResponsesOptions::default()
+                            .reasoning_mode(ReasoningMode::Pro)
+                            .reasoning_context(ReasoningContext::AllTurns),
+                    );
                 let request = CompletionRequest::new(user_message.clone())
                     .messages(history)
                     .reasoning(Effort::Low)
