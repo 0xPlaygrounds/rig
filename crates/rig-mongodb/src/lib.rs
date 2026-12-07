@@ -150,45 +150,6 @@ impl<C> MongoDbVectorIndex<C>
 where
     C: Send + Sync,
 {
-    /// Builds the `$vectorSearch` stage. Any request threshold becomes a
-    /// `score >= threshold` condition combined with the request filter, and
-    /// `numCandidates` defaults to ten times the requested sample count.
-    fn pipeline_search_stage(
-        &self,
-        prompt_embedding: &Embedding,
-        req: &VectorSearchRequest<MongoDbSearchFilter>,
-    ) -> bson::Document {
-        let SearchParams {
-            exact,
-            num_candidates,
-        } = &self.search_params;
-
-        let samples = req.samples() as usize;
-
-        let thresh = req
-            .threshold()
-            .map(|thresh| MongoDbSearchFilter::gte("score", thresh.into()));
-
-        let filter = match (thresh, req.filter()) {
-            (Some(thresh), Some(filt)) => thresh.and(filt.clone()).into_inner(),
-            (Some(thresh), _) => thresh.into_inner(),
-            (_, Some(filt)) => filt.clone().into_inner(),
-            _ => Default::default(),
-        };
-
-        doc! {
-          "$vectorSearch": {
-            "index": &self.index_name,
-            "path": self.embedded_field.clone(),
-            "queryVector": &prompt_embedding.vec,
-            "numCandidates": num_candidates.unwrap_or((samples * 10) as u32),
-            "limit": samples as u32,
-            "filter": filter,
-            "exact": exact.unwrap_or(false)
-          }
-        }
-    }
-
     /// Embeds the query and runs the pipeline with the given `$project` stage.
     /// Errors when a result lacks a numeric `score` or an `_id`, whose BSON
     /// rendering (including quotes for strings) becomes the returned id.
@@ -197,13 +158,10 @@ where
         req: &VectorSearchRequest<MongoDbSearchFilter>,
         project_stage: bson::Document,
     ) -> Result<Vec<(f64, String, serde_json::Value)>, VectorStoreError> {
+        let bounds = search_bounds(&self.search_params, req.samples())?;
         let prompt_embedding = self.model.embed_text(req.query()).await?;
-
-        let pipeline = vec![
-            self.pipeline_search_stage(&prompt_embedding, req),
-            self.pipeline_score_stage(),
-            project_stage,
-        ];
+        let search = (self.index_name.as_str(), self.embedded_field.as_str());
+        let pipeline = search_pipeline(search, bounds, prompt_embedding.vec, req, project_stage);
 
         let mut cursor = self
             .collection
@@ -244,15 +202,77 @@ where
 
         Ok(results)
     }
+}
 
-    /// Builds the stage exposing the vector search score as a `score` field.
-    fn pipeline_score_stage(&self) -> bson::Document {
-        doc! {
-          "$addFields": {
-            "score": { "$meta": "vectorSearchScore" }
-          }
-        }
+/// The `$vectorSearch` limit for `samples` and, for approximate search, its
+/// candidate count: the configured one, else ten times the limit. Errors when
+/// either does not fit the stage's 32-bit counts.
+fn search_bounds(
+    params: &SearchParams,
+    samples: u64,
+) -> Result<(u32, Option<u32>), VectorStoreError> {
+    let too_many = || {
+        let reason = format!("MongoDB vector search cannot take {samples} samples");
+        VectorStoreError::DatastoreError(reason.into())
+    };
+    let limit = u32::try_from(samples).map_err(|_| too_many())?;
+    let candidates = match (params.exact, params.num_candidates) {
+        (Some(true), _) => None,
+        (_, Some(candidates)) => Some(candidates),
+        (_, None) => Some(limit.checked_mul(10).ok_or_else(too_many)?),
+    };
+    Ok((limit, candidates))
+}
+
+/// The aggregation pipeline over the index and vector path `search`:
+/// `$vectorSearch` with the request's filter, the score exposed as `score`,
+/// a `$match` keeping scores at or above any request threshold, then
+/// `project_stage`. A search with no candidate count is exact.
+fn search_pipeline(
+    (index_name, path): (&str, &str),
+    (limit, candidates): (u32, Option<u32>),
+    query_vector: Vec<f64>,
+    req: &VectorSearchRequest<MongoDbSearchFilter>,
+    project_stage: Document,
+) -> Vec<Document> {
+    let filter = req.filter().cloned().map(MongoDbSearchFilter::into_inner);
+    let mut search = doc! {
+        "index": index_name,
+        "path": path,
+        "queryVector": query_vector,
+        "limit": limit,
+        "filter": filter.unwrap_or_default(),
+        "exact": candidates.is_none(),
+    };
+    search.extend(candidates.map(|candidates| ("numCandidates".to_owned(), candidates.into())));
+    let score = doc! { "$addFields": { "score": { "$meta": "vectorSearchScore" } } };
+    let threshold = req.threshold();
+    let reaches = threshold.map(|least| doc! { "$match": { "score": { "$gte": least } } });
+    let stages = [doc! { "$vectorSearch": search }, score].into_iter();
+    stages.chain(reaches).chain([project_stage]).collect()
+}
+
+/// What is stored for one embedding of `document`: the document, the embedded
+/// text, and the vector at `path`, whose dots nest it in subdocuments.
+fn embedded_document(
+    path: &str,
+    document: Bson,
+    embedding: Embedding,
+) -> Result<Document, VectorStoreError> {
+    let mut stored = doc! { "document": document, "embedded_text": embedding.document };
+    let (parents, leaf) = path.rsplit_once('.').unwrap_or(("", path));
+    let mut holder = &mut stored;
+    for key in parents.split('.').filter(|key| !key.is_empty()) {
+        let inner = holder
+            .entry(key.to_owned())
+            .or_insert_with(|| doc! {}.into());
+        holder = inner.as_document_mut().ok_or_else(|| {
+            let reason = format!("vector path `{path}` passes through non-document `{key}`");
+            VectorStoreError::DatastoreError(reason.into())
+        })?;
     }
+    holder.insert(leaf, embedding.vec);
+    Ok(stored)
 }
 
 impl<C> MongoDbVectorIndex<C>
@@ -325,8 +345,8 @@ impl SearchParams {
         self
     }
 
-    /// Sets how many nearest neighbors approximate search considers. MongoDB
-    /// rejects this alongside exact search.
+    /// Sets how many nearest neighbors approximate search considers. Exact
+    /// search ignores it, as MongoDB rejects the two together.
     pub fn num_candidates(mut self, num_candidates: u32) -> Self {
         self.num_candidates = Some(num_candidates);
         self
@@ -475,16 +495,11 @@ where
         &self,
         documents: Vec<(Doc, Vec<Embedding>)>,
     ) -> Result<(), VectorStoreError> {
-        let mongo_documents = rig_core::vector_store::flatten_embedded(
-            documents,
-            |json_doc, embedding| {
-                Ok(doc! {
-                    "document": mongodb::bson::to_bson(json_doc).map_err(VectorStoreError::datastore)?,
-                    "embedding": embedding.vec,
-                    "embedded_text": embedding.document,
-                })
-            },
-        )?;
+        let mongo_documents =
+            rig_core::vector_store::flatten_embedded(documents, |json_doc, embedding| {
+                let document = to_bson(json_doc).map_err(VectorStoreError::datastore)?;
+                embedded_document(&self.embedded_field, document, embedding)
+            })?;
 
         let collection = self.collection.clone_with_type::<mongodb::bson::Document>();
 
