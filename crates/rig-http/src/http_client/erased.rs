@@ -17,7 +17,7 @@ use bytes::Bytes;
 use http::{Request, Response};
 
 use super::middleware::{Exchange, HttpMiddleware};
-use super::{HttpClientExt, LazyBody, MultipartForm, Result, StreamingResponse};
+use super::{Error, HttpClientExt, LazyBody, MultipartForm, Result, StreamingResponse};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 
 /// Object-safe mirror of [`HttpClientExt`] with boxed futures. Private: the
@@ -184,26 +184,22 @@ impl DynHttpClient {
             uri: &uri,
             extensions: &extensions,
         };
-        let error = match send(Request::from_parts(parts, body)).await {
-            Ok(response) => {
-                for mw in &self.middleware {
-                    mw.after_response(exchange, response.status(), response.headers())
-                        .await?;
-                }
-                return Ok(response);
-            }
-            Err(error) => error,
+        let sent = send(Request::from_parts(parts, body)).await;
+        let reply = match &sent {
+            Ok(response) => Some((response.status(), response.headers())),
+            Err(Error::InvalidStatusCodeWithDetails {
+                status, headers, ..
+            }) => Some((*status, headers)),
+            Err(_) => None,
         };
-        if let (Some(status), Some(headers)) =
-            (error.non_success_status(), error.non_success_headers())
-        {
+        if let Some((status, headers)) = reply {
             for mw in &self.middleware {
-                if mw.after_response(exchange, status, headers).await.is_err() {
-                    break;
+                if let Err(error) = mw.after_response(exchange, status, headers).await {
+                    return sent.and(Err(error));
                 }
             }
         }
-        Err(error)
+        sent
     }
 }
 

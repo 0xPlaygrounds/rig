@@ -34,27 +34,26 @@ use crate::generation::{
 #[cfg(test)]
 use crate::generation::{
     IncrementalTextDecoder, effective_generation, effective_output_limit, max_tokens_to_usize,
-    next_cache_position, recent_tokens, sampling,
+    recent_tokens, sampling,
 };
 #[cfg(test)]
 use crate::loader::*;
 use crate::loader::{LoadedModel, load_gguf_model, load_model_with_family};
 #[cfg(test)]
-use crate::profile::{ArtifactFormat, LoaderBackend, definition_for};
+use crate::profile::{ArtifactFormat, definition_for};
 #[cfg(test)]
 use crate::profile::{BEGIN_OF_TEXT, END_HEADER, END_OF_TURN, IM_END, IM_START, START_HEADER};
 use crate::profile::{ConversationProtocol, ModelArchitecture, Quantization};
 #[cfg(all(test, not(target_family = "wasm")))]
+use crate::runtime::STREAM_CHANNEL_CAPACITY;
+#[cfg(all(test, not(target_family = "wasm")))]
 use crate::runtime::TestControl;
 #[cfg(not(target_family = "wasm"))]
-use crate::runtime::{CancelOnDrop, ReceiverStream};
+use crate::runtime::{CancelOnDrop, Sender, spawn_stream};
 use crate::runtime::{CancellationSignal, ConcurrencyGate};
 use crate::types::*;
 #[cfg(test)]
 use crate::validation::*;
-
-#[cfg(not(target_family = "wasm"))]
-const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 /// Cloneable CPU completion model sharing validated, loaded weights.
 /// Each inference owns its cache and sampler.
@@ -276,14 +275,11 @@ fn render_prompt_for(
 }
 
 #[cfg(not(target_family = "wasm"))]
-type CandleStreamItem = Result<GenerationEvent, ProviderError>;
-
-#[cfg(not(target_family = "wasm"))]
 fn stream_infer(
     loaded: &LoadedModel,
     request: &CandleRequest,
     cancellation: &CancellationSignal,
-    sender: &tokio::sync::mpsc::Sender<CandleStreamItem>,
+    sender: &Sender<GenerationEvent>,
 ) -> Result<(), CandleError> {
     let response = stream_generate(loaded, request, cancellation, |event| {
         #[cfg(test)]
@@ -643,10 +639,10 @@ impl CandleModel {
         #[cfg(not(target_family = "wasm"))]
         {
             let cancellation = CancellationSignal::default();
-            let mut cancel_on_drop = CancelOnDrop::new(cancellation.clone());
+            let _cancel_on_drop = CancelOnDrop(cancellation.clone());
             let permit = loaded.concurrency.acquire().await?;
             let loaded = Arc::clone(loaded);
-            let result = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let result = loaded
                     .runtime
                     .device()
@@ -655,9 +651,8 @@ impl CandleModel {
                 result
             })
             .await
-            .map_err(|error| CandleError::BlockingTaskJoin(error.to_string()));
-            cancel_on_drop.disarm();
-            result?.map_err(ProviderError::from)
+            .map_err(|error| CandleError::BlockingTaskJoin(error.to_string()))?
+            .map_err(ProviderError::from)
         }
 
         #[cfg(target_family = "wasm")]
@@ -679,31 +674,20 @@ impl CandleModel {
 
         #[cfg(not(target_family = "wasm"))]
         {
-            let cancellation = CancellationSignal::default();
-            let mut cancel_on_drop = CancelOnDrop::new(cancellation.clone());
             let permit = loaded.concurrency.acquire().await?;
             let loaded = Arc::clone(loaded);
-            let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
-            let producer_sender = sender.clone();
-            let producer_cancellation = cancellation.clone();
-            let task = tokio::task::spawn_blocking(move || {
-                let result = loaded.runtime.device().with_context(|| {
-                    stream_infer(&loaded, &request, &producer_cancellation, &producer_sender)
-                });
-                if let Err(error) = result {
-                    let _ = producer_sender.blocking_send(Err(error.into()));
-                }
-                drop(permit);
-            });
-            tokio::spawn(async move {
-                if let Err(error) = task.await {
-                    let error = CandleError::BlockingTaskJoin(error.to_string());
-                    let _ = sender.send(Err(error.into())).await;
-                }
-            });
-            // Dropping the receiver signals cancellation.
-            cancel_on_drop.disarm();
-            Ok(Box::pin(ReceiverStream::new(receiver, cancellation)))
+            Ok(Box::pin(spawn_stream(
+                permit,
+                move |cancellation, sender| {
+                    let result = loaded
+                        .runtime
+                        .device()
+                        .with_context(|| stream_infer(&loaded, &request, cancellation, sender));
+                    if let Err(error) = result {
+                        let _ = sender.blocking_send(Err(error.into()));
+                    }
+                },
+            )))
         }
 
         #[cfg(target_family = "wasm")]

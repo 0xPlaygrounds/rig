@@ -294,3 +294,51 @@ fn a_middleware_error_keeps_the_class_of_what_it_passed_on() {
         assert!(error.to_string().contains("refreshing the key"), "{error}");
     }
 }
+
+/// A text part sends its filename and content type, as Rig's own encoder does.
+#[tokio::test]
+async fn a_text_part_keeps_its_filename_and_content_type() {
+    use rig_http::http_client::multipart::Part;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("an address"));
+    let received = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("a connection");
+        let mut request = Vec::new();
+        let mut chunk = [0; 4096];
+        while !request.ends_with(b"--\r\n") {
+            let read = socket.read(&mut chunk).await.expect("a read");
+            match chunk.get(..read) {
+                Some(bytes) if read > 0 => request.extend_from_slice(bytes),
+                _ => break,
+            }
+        }
+        let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        socket.write_all(reply).await.expect("a reply");
+        String::from_utf8_lossy(&request).into_owned()
+    });
+    let typed = Part::text("metadata", "{}")
+        .filename("metadata.json")
+        .content_type("application/json".parse().expect("a MIME type"));
+    let plain = Part::text("note", "hello");
+    let form = multipart_form(MultipartForm::new().part(typed).part(plain)).expect("a form");
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a client")
+        .post(url)
+        .multipart(form)
+        .send()
+        .await
+        .expect("sent");
+    let request = received.await.expect("the server ran").to_ascii_lowercase();
+    assert!(request.contains("filename=\"metadata.json\""), "{request}");
+    assert!(
+        request.contains("content-type: application/json"),
+        "{request}"
+    );
+    assert!(request.contains("name=\"note\"\r\n\r\nhello"), "{request}");
+}

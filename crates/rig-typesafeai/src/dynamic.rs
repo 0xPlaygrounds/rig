@@ -31,15 +31,11 @@ impl Query for DynamicQuery {
                 "response question IDs differ from request".into(),
             ));
         }
+        // Equal ordered key sets pair each question with its answer.
         self.definitions
-            .iter()
-            .map(|(id, question)| {
-                let answer = response
-                    .get(id)
-                    .ok_or_else(|| ProviderError::Response(format!("missing answer: {id}")))?;
-                crate::questions::validate(question, answer)?;
-                Ok((id.clone(), answer.clone()))
-            })
-            .collect()
+            .values()
+            .zip(response.values())
+            .try_for_each(|(question, answer)| crate::questions::validate(question, answer))?;
+        Ok(response)
     }
 }

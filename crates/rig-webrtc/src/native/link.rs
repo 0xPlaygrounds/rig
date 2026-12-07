@@ -54,10 +54,13 @@ impl Channel {
             if L::MAIN.dir() != Dir::Both {
                 return refuse(L::MAIN, "a data channel on a lane that goes one way");
             }
+            // One drive can see the channel open and then close: the close
+            // wins, unless the channel holds messages its reader takes first.
             let opened = |cx: &mut Context<'_>| {
                 self.shared.poll(cx, |peer| match &peer.stack.state {
-                    state if state.open => Poll::Ready(Ok(())),
+                    state if state.open && !state.messages.is_empty() => Poll::Ready(Ok(())),
                     state if state.ended || state.shut => Poll::Ready(Err(Error::Closed)),
+                    state if state.open => Poll::Ready(Ok(())),
                     _ => Poll::Pending,
                 })
             };

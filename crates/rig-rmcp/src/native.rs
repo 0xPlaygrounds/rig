@@ -359,37 +359,29 @@ fn image_or_json(
 /// Build the model presentation without flattening or reparsing MCP blocks.
 pub fn mcp_result_output(result: &CallToolResult) -> Result<ToolOutput, ToolExecutionError> {
     let structured = result.structured_content.as_ref();
-    let canonical_fallback = structured.map(serde_json::Value::to_string);
-    let mut replaced_fallback = false;
-    let mut mapped = Vec::with_capacity(result.content.len());
-
-    for block in &result.content {
-        let fallback_structured = if !replaced_fallback {
-            match (block, canonical_fallback.as_deref(), structured) {
-                (ContentBlock::Text(text), Some(fallback), Some(structured))
-                    if text.text == fallback =>
-                {
-                    Some(structured)
-                }
-                _ => None,
+    // rmcp's `structured`/`structured_error` constructors include this text
+    // block solely for older clients. Replace its first copy in place with
+    // the typed value; do not duplicate it as model-visible text.
+    let replaced = structured
+        .map(serde_json::Value::to_string)
+        .and_then(|fallback| {
+            result.content.iter().position(
+                |block| matches!(block, ContentBlock::Text(text) if text.text == fallback),
+            )
+        });
+    let mut mapped = result
+        .content
+        .iter()
+        .enumerate()
+        .map(|(index, block)| match structured {
+            Some(structured) if replaced == Some(index) => {
+                Ok(ToolResultContent::json(structured.clone()))
             }
-        } else {
-            None
-        };
-        if let Some(structured) = fallback_structured {
-            // rmcp's `structured`/`structured_error` constructors include this
-            // text block solely for older clients. Replace it in place with the
-            // typed value; do not duplicate it as model-visible text.
-            mapped.push(ToolResultContent::json(structured.clone()));
-            replaced_fallback = true;
-        } else {
-            mapped.push(mcp_content_block_to_tool_content(block)?);
-        }
-    }
+            _ => mcp_content_block_to_tool_content(block),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
-    if let Some(structured) = structured
-        && !replaced_fallback
-    {
+    if let (Some(structured), None) = (structured, replaced) {
         // A server may provide genuine text/rich content in addition to its
         // structured result. Keep every real block and place the typed value
         // first deterministically; only the canonical compatibility text is

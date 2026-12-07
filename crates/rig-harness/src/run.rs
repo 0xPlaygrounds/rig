@@ -77,22 +77,33 @@ pub struct KeepRunning;
 /// `--tools` names only registered tools, or refused for a name that is
 /// not one.
 #[derive(Resource, Debug, Default)]
-pub struct RunStart {
-    over: bool,
-    refused: Option<String>,
+pub struct RunStart(Phase);
+
+/// The phases of a run's start. A refused start stays refused once its
+/// reason is taken.
+#[derive(Debug, Default)]
+enum Phase {
+    #[default]
+    Pending,
+    /// Why `--tools` was refused, until a front or the harness takes it.
+    Refused(Option<String>),
+    Over,
 }
 
 impl RunStart {
     /// Whether the start is over and `--tools` passed.
     pub fn is_over(&self) -> bool {
-        self.over
+        matches!(self.0, Phase::Over)
     }
 
     /// Why `--tools` was refused, for a front that ends the run itself
     /// with it; the harness refuses a run whose refusal nobody took by
     /// `PostUpdate`.
     pub fn take_refusal(&mut self) -> Option<String> {
-        self.refused.take()
+        match &mut self.0 {
+            Phase::Refused(why) => why.take(),
+            Phase::Pending | Phase::Over => None,
+        }
     }
 }
 
@@ -255,7 +266,10 @@ impl AppRunExt for App {
         }
         start(self);
         self.insert_resource(LoopAfterStart)
-            .configure_sets(Update, AgentLoop.run_if(|start: Res<RunStart>| start.over))
+            .configure_sets(
+                Update,
+                AgentLoop.run_if(|start: Res<RunStart>| start.is_over()),
+            )
             // A run refused at build exits through the launcher's own system.
             .add_systems(
                 PostUpdate,
@@ -305,7 +319,7 @@ fn exit_unstarted(
     mut exits: MessageWriter<AppExit>,
     mut exited: Local<bool>,
 ) {
-    if let Some(reason) = reason.filter(|_| !start.over && !*exited) {
+    if let Some(reason) = reason.filter(|_| !start.is_over() && !*exited) {
         *exited = true;
         exits.write(reason.exit());
     }
@@ -334,7 +348,7 @@ pub(crate) fn keep_restored(
 /// ends itself first, as on a refused `--tools`, stops its restored turns
 /// as any exit does.
 fn signalled_unstarted(start: Res<RunStart>, reason: Option<Res<ExitReason>>) -> bool {
-    !start.over && matches!(reason.as_deref(), Some(ExitReason::Signal))
+    !start.is_over() && matches!(reason.as_deref(), Some(ExitReason::Signal))
 }
 
 /// The names `--tools` gives, until the start checks them.
@@ -388,14 +402,14 @@ fn check_start(
 ) {
     // A run asked to exit never starts, though its last start ended in the
     // same frame.
-    if start.over || start.refused.is_some() || !starting.is_empty() || exit.is_some() {
+    if !matches!(start.0, Phase::Pending) || !starting.is_empty() || exit.is_some() {
         return;
     }
     let names = defs.iter().map(|tool| tool.0.name.as_str());
     match tools.as_ref().and_then(|tools| tools.unknown(names)) {
-        Some(why) => start.refused = Some(why),
+        Some(why) => start.0 = Phase::Refused(Some(why)),
         None => {
-            start.over = true;
+            start.0 = Phase::Over;
             if let Some(tools) = tools {
                 commands.insert_resource(RunTools::new(tools.0.iter().map(String::as_str)));
             }
@@ -407,7 +421,7 @@ fn check_start(
 /// Refuses the run whose `--tools` was refused when no front took the
 /// refusal.
 fn refuse_untaken(mut start: ResMut<RunStart>, mut commands: Commands) {
-    if let Some(why) = start.refused.take() {
+    if let Some(why) = start.take_refusal() {
         commands.queue(move |world: &mut World| launcher::refuse_running(world, &why));
     }
 }

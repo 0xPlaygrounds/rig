@@ -59,13 +59,6 @@ pub(crate) enum ArtifactFormat {
     Gguf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LoaderBackend {
-    LlamaSafetensors,
-    LlamaGguf,
-    Qwen3Gguf,
-}
-
 #[derive(Debug)]
 pub(crate) struct ConfigIdentity {
     pub(crate) model_type: &'static str,
@@ -124,7 +117,6 @@ pub(crate) struct ProfileDefinition {
     pub(crate) architecture: ModelArchitecture,
     pub(crate) protocol: ConversationProtocol,
     pub(crate) artifact_format: ArtifactFormat,
-    pub(crate) loader: LoaderBackend,
     pub(crate) quantization: Option<Quantization>,
     pub(crate) config_identity: ConfigIdentity,
     pub(crate) config_dimensions: &'static [DimensionRequirement],
@@ -142,7 +134,6 @@ const LLAMA3_PROFILE: ProfileDefinition = ProfileDefinition {
     architecture: ModelArchitecture::Llama,
     protocol: ConversationProtocol::Llama3,
     artifact_format: ArtifactFormat::Safetensors,
-    loader: LoaderBackend::LlamaSafetensors,
     quantization: None,
     config_identity: ConfigIdentity {
         model_type: "llama",
@@ -179,7 +170,6 @@ const SMOLLM2_PROFILE: ProfileDefinition = ProfileDefinition {
     architecture: ModelArchitecture::Llama,
     protocol: ConversationProtocol::SmolLm2,
     artifact_format: ArtifactFormat::Gguf,
-    loader: LoaderBackend::LlamaGguf,
     quantization: Some(Quantization::Q4K),
     config_identity: ConfigIdentity {
         model_type: "llama",
@@ -270,7 +260,6 @@ const QWEN3_PROFILE: ProfileDefinition = ProfileDefinition {
     architecture: ModelArchitecture::Qwen3,
     protocol: ConversationProtocol::Qwen3,
     artifact_format: ArtifactFormat::Gguf,
-    loader: LoaderBackend::Qwen3Gguf,
     quantization: Some(Quantization::Q4K),
     config_identity: ConfigIdentity {
         model_type: "qwen3",

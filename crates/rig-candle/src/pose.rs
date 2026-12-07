@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::CandleError;
 #[cfg(not(target_family = "wasm"))]
-use crate::runtime::{CancelOnDrop, ReceiverStream};
+use crate::runtime::spawn_stream;
 use crate::runtime::{CancellationSignal, ConcurrencyGate, RuntimeDevice, check_cancellation};
 use crate::types::PROVIDER_NAME;
 use network::{Multiples, YoloV8Pose};
@@ -423,8 +423,6 @@ const KEYPOINT_VALUES: usize = 17 * 3;
 const PREDICTION_ROWS: usize = 4 + 1 + KEYPOINT_VALUES;
 /// The network's coarsest stride; input sides are multiples of it.
 const STRIDE: u32 = 32;
-#[cfg(not(target_family = "wasm"))]
-const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 /// How frames are resized and detections filtered.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -672,35 +670,24 @@ impl CandlePoseModel {
         &self,
         request: PoseRequest,
     ) -> Result<WasmBoxedStream<'static, PoseItem>, ProviderError> {
-        let cancellation = CancellationSignal::default();
-        let mut cancel_on_drop = CancelOnDrop::new(cancellation.clone());
         let permit = self.state.concurrency.acquire().await?;
         let state = Arc::clone(&self.state);
-        let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        let producer = sender.clone();
-        let producer_cancellation = cancellation.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let result = state.runtime.device().with_context(|| {
-                state.estimate_frames(request, &producer_cancellation, |event| {
-                    producer
-                        .blocking_send(Ok(Step::Event(event)))
-                        .map_err(|_| CandleError::StreamingChannelClosed)
-                })
-            });
-            let _ = producer.blocking_send(match result {
-                Ok(()) => Ok(Step::End(())),
-                Err(error) => Err(error.into()),
-            });
-            drop(permit);
-        });
-        tokio::spawn(async move {
-            if let Err(error) = task.await {
-                let error = CandleError::BlockingTaskJoin(error.to_string());
-                let _ = sender.send(Err(error.into())).await;
-            }
-        });
-        cancel_on_drop.disarm();
-        Ok(Box::pin(ReceiverStream::new(receiver, cancellation)))
+        Ok(Box::pin(spawn_stream(
+            permit,
+            move |cancellation, sender| {
+                let result = state.runtime.device().with_context(|| {
+                    state.estimate_frames(request, cancellation, |event| {
+                        sender
+                            .blocking_send(Ok(Step::Event(event)))
+                            .map_err(|_| CandleError::StreamingChannelClosed)
+                    })
+                });
+                let _ = sender.blocking_send(match result {
+                    Ok(()) => Ok(Step::End(())),
+                    Err(error) => Err(error.into()),
+                });
+            },
+        )))
     }
 
     /// Estimate every frame synchronously; the reply is complete when it

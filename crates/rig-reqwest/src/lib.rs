@@ -386,36 +386,40 @@ struct InvalidPartContentType {
 
 /// Render a [`MultipartForm`] as a `reqwest::multipart::Form`.
 ///
-/// Returns an error when a binary part has a content type reqwest rejects.
+/// Returns an error when a part has a content type reqwest rejects.
 pub fn multipart_form(value: MultipartForm) -> Result<reqwest::multipart::Form> {
     let mut form = reqwest::multipart::Form::new();
 
     for part in value.into_parts() {
         let (name, content, filename, content_type) = part.into_pieces();
-        match content {
-            PartContent::Text(text) => {
-                form = form.text(name, text);
+        let mut req_part = match content {
+            // reqwest's WASM form overwrites any non-`text/plain` MIME on `Part::text`,
+            // so send those as bytes while keeping plain text fields as strings.
+            PartContent::Text(text)
+                if cfg!(target_family = "wasm")
+                    && content_type
+                        .as_ref()
+                        .is_some_and(|ct| ct.as_ref() != "text/plain") =>
+            {
+                reqwest::multipart::Part::bytes(text.into_bytes())
             }
-            PartContent::Binary(bytes) => {
-                // A `Bytes` body is the same reusable part `Part::bytes` makes, uncopied.
-                let mut req_part = reqwest::multipart::Part::stream(bytes);
-                if let Some(content_type) = content_type.as_ref() {
-                    req_part = req_part.mime_str(content_type.as_ref()).map_err(|source| {
-                        Error::permanent(InvalidPartContentType {
-                            part: name.clone(),
-                            content_type: content_type.as_ref().to_string(),
-                            source,
-                        })
-                    })?;
-                }
-
-                if let Some(filename) = filename {
-                    req_part = req_part.file_name(filename);
-                }
-
-                form = form.part(name, req_part);
-            }
+            PartContent::Text(text) => reqwest::multipart::Part::text(text),
+            // A `Bytes` body is the same reusable part `Part::bytes` makes, uncopied.
+            PartContent::Binary(bytes) => reqwest::multipart::Part::stream(bytes),
+        };
+        if let Some(content_type) = content_type.as_ref() {
+            req_part = req_part.mime_str(content_type.as_ref()).map_err(|source| {
+                Error::permanent(InvalidPartContentType {
+                    part: name.clone(),
+                    content_type: content_type.as_ref().to_string(),
+                    source,
+                })
+            })?;
         }
+        if let Some(filename) = filename {
+            req_part = req_part.file_name(filename);
+        }
+        form = form.part(name, req_part);
     }
 
     Ok(form)
