@@ -328,14 +328,8 @@ impl<D: Serialize> PartialEq for RankingItem<'_, D> {
 
 impl<D: Serialize> Eq for RankingItem<'_, D> {}
 
-/// Orders results by descending score and ascending document ID for ties.
-/// Explicit ordering keeps retrieval independent of hash-map iteration order.
-fn ranked<D: Serialize>(docs: EmbeddingRanking<'_, D>) -> Vec<RankingItem<'_, D>> {
-    let mut items: Vec<RankingItem<'_, D>> = docs.into_iter().map(|Reverse(item)| item).collect();
-    items.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
-    items
-}
-
+/// Greater is a higher score, or the lesser document ID at an equal score, so
+/// retrieval is independent of hash-map iteration order.
 impl<D: Serialize> Ord for RankingItem<'_, D> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.cmp(&other.0).then_with(|| other.1.cmp(self.1))
@@ -399,6 +393,23 @@ impl<D: Serialize> InMemoryVectorIndex<D> {
     pub fn is_empty(&self) -> bool {
         self.store.is_empty()
     }
+
+    /// The documents `req` selects, by descending score, then ascending ID.
+    async fn search(
+        &self,
+        req: &VectorSearchRequest,
+    ) -> Result<Vec<Reverse<RankingItem<'_, D>>>, VectorStoreError> {
+        let samples =
+            usize::try_from(req.samples()).map_err(|_| VectorStoreError::SamplesOutOfRange {
+                requested: req.samples(),
+                max: usize::MAX as u64,
+            })?;
+        let prompt_embedding = self.model.embed_text(req.query()).await?;
+        let docs =
+            self.store
+                .vector_search(&prompt_embedding, samples, req.filter(), req.threshold())?;
+        Ok(docs.into_sorted_vec())
+    }
 }
 
 impl<D> VectorStoreIndex for InMemoryVectorIndex<D>
@@ -411,18 +422,8 @@ where
         &self,
         req: VectorSearchRequest,
     ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let prompt_embedding = &self.model.embed_text(req.query()).await?;
-
-        let docs = self.store.vector_search(
-            prompt_embedding,
-            req.samples() as usize,
-            req.filter(),
-            req.threshold(),
-        )?;
-
-        ranked(docs)
-            .into_iter()
-            .map(|RankingItem(distance, id, doc)| {
+        (self.search(&req).await?.into_iter())
+            .map(|Reverse(RankingItem(distance, id, doc))| {
                 Ok(VectorSearchResult {
                     score: distance.0,
                     id: id.clone(),
@@ -436,21 +437,13 @@ where
         &self,
         req: VectorSearchRequest,
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let prompt_embedding = &self.model.embed_text(req.query()).await?;
-
-        let docs = self.store.vector_search(
-            prompt_embedding,
-            req.samples() as usize,
-            req.filter(),
-            req.threshold(),
-        )?;
-
-        Ok(ranked(docs)
-            .into_iter()
-            .map(|RankingItem(distance, id, _)| VectorSearchIdResult {
-                score: distance.0,
-                id: id.clone(),
-            })
+        Ok((self.search(&req).await?.into_iter())
+            .map(
+                |Reverse(RankingItem(distance, id, _))| VectorSearchIdResult {
+                    score: distance.0,
+                    id: id.clone(),
+                },
+            )
             .collect())
     }
 }
