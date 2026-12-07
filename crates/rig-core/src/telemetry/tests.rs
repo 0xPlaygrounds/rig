@@ -321,3 +321,32 @@ fn user_parts_keep_a_document_text_apart_from_media_sources() {
         ]))
     );
 }
+
+/// Every canonical completion span declares `gen_ai.tool.definitions`, so
+/// the tools record on a span the builder made, not only on an agent's.
+#[test]
+fn tool_definitions_record_on_a_span_the_builder_made() {
+    let request = crate::completion::CompletionRequest {
+        tools: vec![std::sync::Arc::new(crate::completion::ToolDefinition::new(
+            crate::message::ToolName::new("lookup").expect("a tool name"),
+            "looks things up",
+            json!({ "type": "object" }),
+        ))],
+        ..crate::completion::CompletionRequest::new("q")
+    };
+    let capture = TraceCapture::default();
+    let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
+    tracing::subscriber::with_default(capture.subscriber(), || {
+        let span = SpanBuilder::new("prov", "model", GenAiOperation::Chat).build();
+        record_tool_definitions(&span, &request, true);
+    });
+    let recorded = capture
+        .last_span()
+        .and_then(|span| span.text("gen_ai.tool.definitions"));
+    assert!(
+        recorded
+            .as_deref()
+            .is_some_and(|text| text.contains("lookup")),
+        "{recorded:?}"
+    );
+}

@@ -19,7 +19,6 @@ macro_rules! build_chat_span {
             operation: "chat",
             system_instructions: system_instructions.as_deref(),
             gen_ai.agent.name = $runner.agent_name_or_default(),
-            gen_ai.tool.definitions = $crate::__core::telemetry::Empty,
         )
     }};
 }
