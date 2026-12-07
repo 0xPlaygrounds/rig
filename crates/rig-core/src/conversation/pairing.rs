@@ -283,29 +283,24 @@ pub fn normalize(entries: Vec<Entry>) -> Normalized {
                 merged.push((into, gone));
             }
         }
-        let entry = match kept {
-            Some((author, id, made, _)) => Entry {
-                message: Arc::new(message),
-                author: author.clone(),
-                id: *id,
-                made: *made,
-                facts,
-            },
+        let (author, id, made) = match kept {
+            Some((author, id, made, _)) => (author.clone(), *id, *made),
             // Part of an entry already kept, by its author, or results
             // made up, by rig.
             None => {
                 let first = sources.first().and_then(|source| metas.get(*source));
-                Entry {
-                    message: Arc::new(message),
-                    author: first
-                        .map_or_else(|| Some(Author::rig()), |(author, ..)| author.clone()),
-                    id: None,
-                    made: None,
-                    facts,
-                }
+                let author =
+                    first.map_or_else(|| Some(Author::rig()), |(author, ..)| author.clone());
+                (author, None, None)
             }
         };
-        entries.push(entry);
+        entries.push(Entry {
+            message: Arc::new(message),
+            author,
+            id,
+            made,
+            facts,
+        });
     }
     let dropped = metas.iter().enumerate();
     let dropped = dropped.filter(|(source, _)| !used.contains(source));
@@ -879,21 +874,15 @@ pub(crate) fn pending<M: Borrow<Message>>(
 /// its call is cut off, with any text or system message among them. Paired
 /// results later on are left alone. `at` past the end is the end.
 pub fn safe_start(messages: &[impl Borrow<Message>], at: usize) -> usize {
-    let mut start = at.min(messages.len());
-    for (index, message) in messages.iter().enumerate().skip(at) {
-        match message.borrow() {
-            Message::Assistant(_) => break,
-            Message::User { content }
-                if content
-                    .iter()
-                    .any(|item| matches!(item, UserContent::ToolResult(_))) =>
-            {
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    start
+    messages
+        .iter()
+        .map(Borrow::borrow)
+        .enumerate()
+        .skip(at)
+        .take_while(|(_, message)| !matches!(message, Message::Assistant(_)))
+        .filter(|(_, message)| message.results().next().is_some())
+        .last()
+        .map_or(at.min(messages.len()), |(index, _)| index + 1)
 }
 
 #[cfg(test)]
