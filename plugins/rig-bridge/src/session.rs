@@ -248,16 +248,16 @@ impl Bridge {
     }
 
     /// The kept directory of a saved session that `history` goes on from,
-    /// with the program's name for the session and what to send it. The
-    /// session is one of the same model and system prompt, and of the same
-    /// tools unless a saved session takes others (`retools`).
+    /// with its saved stand and what to send it. The session is one of the
+    /// same model and system prompt, and of the same tools unless a saved
+    /// session takes others (`retools`).
     fn saved(
         &self,
         vendor: Vendor,
         retools: bool,
         setup: &Setup,
         history: &[Arc<Message>],
-    ) -> Option<(SessionDir, String, Vec<Part>)> {
+    ) -> Option<(SessionDir, Resumed, Vec<Part>)> {
         let system = saved::digest(&setup.system);
         let tools = setup.tools_digest();
         let keys = std::cell::OnceCell::new();
@@ -282,8 +282,32 @@ impl Bridge {
                 && (retools || record.tools == tools)
                 && asked(stands).is_some()
         })?;
-        let parts = asked(record.stands.as_ref()?)?;
-        Some((dir, record.session, parts))
+        let stands = record.stands.as_ref()?;
+        let parts = asked(stands)?;
+        let seen = history.get(..stands.seen)?.to_vec();
+        let (said, cut) = match &stands.said {
+            Replied::Whole(_) => match history.get(stands.seen).map(Arc::as_ref) {
+                Some(Message::Assistant(reply)) => (Said::of(&reply.content), false),
+                _ => return None,
+            },
+            Replied::Cut(text) => (
+                Said {
+                    text: text.clone(),
+                    calls: Vec::new(),
+                },
+                true,
+            ),
+        };
+        Some((
+            dir,
+            Resumed {
+                name: record.session,
+                seen,
+                said,
+                cut,
+            },
+            parts,
+        ))
     }
 
     /// Stops every warm idle harness process. What each saved stays.
@@ -716,8 +740,9 @@ impl Model {
             }
         }
         let retools = self.harness.retools_saved();
-        if let Some((dir, name, prompt)) = self.bridge.saved(self.vendor, retools, setup, history)
-            && let Ok(session) = self.launch(setup.clone(), dir, Some(name), prompt).await
+        if let Some((dir, resumed, prompt)) =
+            self.bridge.saved(self.vendor, retools, setup, history)
+            && let Ok(session) = self.launch(setup.clone(), dir, Some(resumed), prompt).await
         {
             let note = "went on from a saved session".to_owned();
             self.bridge.record_note(self.vendor, note);
@@ -743,12 +768,12 @@ impl Model {
     }
 
     /// A session in `dir`, sent `prompt`: on the session the harness saved
-    /// there as `saved`, or on a new one.
+    /// there as `resumed`, or on a new one.
     async fn launch(
         &self,
         setup: Setup,
         dir: SessionDir,
-        saved: Option<String>,
+        resumed: Option<Resumed>,
         prompt: Vec<Part>,
     ) -> Result<Session, String> {
         let server = self
@@ -763,6 +788,10 @@ impl Model {
             (system, "") => system.to_owned(),
             ("", note) => note.to_owned(),
             (system, note) => format!("{system}\n\n{note}"),
+        };
+        let (saved, seen, said, cut) = match resumed {
+            Some(resumed) => (Some(resumed.name), resumed.seen, resumed.said, resumed.cut),
+            None => (None, Vec::new(), Said::default(), false),
         };
         let running = self.harness.start(Launch {
             command: self.bridge.processes.launcher().command(&setup.program),
@@ -787,9 +816,9 @@ impl Model {
             warned_cache_drop: false,
             last_context_tokens: None,
             context_limit: self.context_limit,
-            seen: Vec::new(),
-            said: Said::default(),
-            cut: false,
+            seen,
+            said,
+            cut,
             open: Vec::new(),
             queued: Vec::new(),
             unread: Vec::new(),
@@ -920,6 +949,14 @@ impl From<String> for Failed {
     fn from(why: String) -> Self {
         Self::Ended(why)
     }
+}
+
+/// A saved session ready to reopen from disk, at the stand it left off on.
+struct Resumed {
+    name: String,
+    seen: Vec<Arc<Message>>,
+    said: Said,
+    cut: bool,
 }
 
 /// What a waiting session is sent to go on.

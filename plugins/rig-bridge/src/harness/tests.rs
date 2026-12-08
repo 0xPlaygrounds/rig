@@ -15,6 +15,7 @@ async fn a_line_whose_read_was_cancelled_is_read_whole() {
         () = std::future::ready(()) => true,
     };
     assert!(cancelled);
+    assert_eq!(lines.line, b"half a ");
     assert!(theirs.write_all(b"line").await.is_ok());
     drop(theirs);
 

@@ -1251,6 +1251,124 @@ async fn a_prompt_the_harness_refuses_fails_alone_and_its_session_takes_the_next
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_refused_prompt_after_reopening_a_saved_session_restores_its_stand() {
+    struct SavedHarness {
+        starts: Arc<AtomicUsize>,
+        resumes: Arc<Mutex<Vec<Option<String>>>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+    impl Harness for SavedHarness {
+        fn note(&self, _: Option<&std::path::Path>) -> String {
+            String::new()
+        }
+        fn start(&self, launch: Launch<'_>) -> Result<Running, String> {
+            let run = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.resumes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(launch.resume.map(str::to_owned));
+            let (prompts, mut prompted) = mpsc::unbounded_channel::<Prompt>();
+            let (events, reported) = mpsc::unbounded_channel();
+            let seen = self.prompts.clone();
+            tokio::spawn(async move {
+                let _ = events.send(Event::Saved("thread-1".to_owned()));
+                while let Some(prompt) = prompted.recv().await {
+                    let text: Vec<String> = prompt
+                        .parts
+                        .into_iter()
+                        .filter_map(|part| match part {
+                            Part::Text(text) => Some(text),
+                            Part::Image { .. } => None,
+                        })
+                        .collect();
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(text.join("\n"));
+                    if run == 2 {
+                        let _ = events.send(Event::Refused("rate limited".to_owned()));
+                    } else {
+                        let _ = events.send(Event::Text(format!("run-{run}")));
+                        let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                    }
+                }
+            });
+            Ok(Running {
+                prompts,
+                steers: None,
+                stops: mpsc::unbounded_channel().0,
+                events: reported,
+                _alive: Box::new(()),
+            })
+        }
+    }
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let scratch =
+        std::env::temp_dir().join(format!("rig-bridge-test-{}", uuid::Uuid::new_v4().simple()));
+    let bridge = Arc::new(Bridge::new(
+        tokio::runtime::Handle::current(),
+        Processes::default(),
+        2,
+        None,
+        scratch.join("scratch"),
+        scratch.join("kept"),
+    ));
+    let model = Model {
+        bridge: bridge.clone(),
+        harness: Arc::new(SavedHarness {
+            starts: starts.clone(),
+            resumes: resumes.clone(),
+            prompts: prompts.clone(),
+        }),
+        program: "test".into(),
+        vendor: Vendor::Codex,
+        model: "model-1".to_owned(),
+        context_limit: Some(200_000),
+    };
+
+    let mut history = vec![Message::user("first")];
+    let first = answer(&model, asks("", &history)).await;
+    assert_eq!(said(first.as_ref()).0, "run-1");
+    assert_eq!(bridge.reset(), 1);
+
+    // Reopen from disk; the harness refuses the prompt without taking it.
+    history.extend([turn(first.as_ref()), Message::user("second")]);
+    let refused = reply(&model, asks("", &history)).await.into_outcome().await;
+    let refused = refused.err().map(|report| format!("{report:?}"));
+    assert!(refused.is_some_and(|why| why.contains("rate limited")));
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(bridge.snapshot().warm.len(), 1);
+
+    // Drop the live process so the next request must reopen the restored
+    // on-disk checkpoint rather than replaying history in a fresh thread.
+    assert_eq!(bridge.reset(), 1);
+    history.push(Message::user("third"));
+    let third = answer(&model, asks("", &history)).await;
+    assert_eq!(said(third.as_ref()).0, "run-3");
+
+    let resumes = resumes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let prompts = prompts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        resumes,
+        [
+            None,
+            Some("thread-1".to_owned()),
+            Some("thread-1".to_owned())
+        ]
+    );
+    assert_eq!(prompts, ["first", "second", "second\nthird"]);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reply_that_counts_nothing_leaves_the_context_last_counted() {
     let (model, _, _) = model(4);
     let mut history = vec![Message::user("hello")];
