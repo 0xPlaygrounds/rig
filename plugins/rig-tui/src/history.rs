@@ -10,7 +10,7 @@ use rig_harness::prelude::{Files, PluginData, ShownAgent};
 use rig_tools::attach::typed_prompts;
 
 use super::editor::Editor;
-use super::jsonl::{self, Kept};
+use super::jsonl::{self, FailedAppend, Kept};
 
 /// The file of the history in its [`PromptHistory::file`].
 const HISTORY_FILE: &str = "tui/history.jsonl";
@@ -56,9 +56,9 @@ pub struct PromptHistory {
     pub file: Option<Arc<dyn Files>>,
     /// The prompts recorded since the last save.
     unsaved: Vec<String>,
-    /// How long the file was before the last append, when that failed: it
-    /// may have left some of its lines after there, the last one partial.
-    failed_from: Option<usize>,
+    /// Exact byte range left behind when the last append failed, so a
+    /// retry reconciles only what this session wrote.
+    failed: Option<FailedAppend>,
 }
 
 impl PromptHistory {
@@ -84,7 +84,7 @@ impl PromptHistory {
             entries,
             file: Some(files),
             unsaved: Vec::new(),
-            failed_from: None,
+            failed: None,
         }
     }
 
@@ -240,21 +240,24 @@ pub(crate) fn save(mut history: ResMut<PromptHistory>) {
             .filter(|text| history.entries.contains(text))
             .collect();
         let target = Kept(file, HISTORY_FILE);
-        let mut failed_from = history.failed_from;
-        let result = match failed_from {
-            Some(from) => jsonl::append_rest(&target, kept, from),
+        let mut failed = history.failed.clone();
+        let result = match &mut failed {
+            Some(failed) => jsonl::append_rest(&target, kept, failed),
             None if kept.is_empty() => Ok(()),
-            None => jsonl::len(&target).and_then(|from| {
-                failed_from = Some(from);
-                jsonl::append(&target, kept)
-            }),
+            None => match jsonl::append_tracked(&target, kept) {
+                Ok(()) => Ok(()),
+                Err((failure, recorded)) => {
+                    failed = recorded;
+                    Err(failure)
+                }
+            },
         };
         if let Err(failure) = result {
-            history.bypass_change_detection().failed_from = failed_from;
+            history.bypass_change_detection().failed = failed;
             warn!("could not save the prompt history: {failure}");
             return;
         }
-        history.failed_from = None;
+        history.failed = None;
     }
     history.unsaved.clear();
 }

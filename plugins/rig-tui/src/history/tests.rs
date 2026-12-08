@@ -289,7 +289,7 @@ fn a_resumed_conversations_prompts_come_first_filtered_and_are_not_saved_again()
         entries: vec!["older".into(), "fix the build".into()],
         file: Some(files.clone()),
         unsaved: Vec::new(),
-        failed_from: None,
+        failed: None,
     };
     app.add_systems(
         TuiKeys,
@@ -374,7 +374,7 @@ fn rewriting_history_deduplicates_entries_by_last_occurrence() {
         entries: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
         file: Some(files.clone()),
         unsaved: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
-        failed_from: None,
+        failed: None,
     };
     history.rewrite(|prompt| prompt.contains("sk-").then(|| "use ‹SECRET›".to_owned()));
     assert_eq!(history.entries, ["middle", "use ‹SECRET›"]);
@@ -440,7 +440,7 @@ fn a_failed_save_retains_pending_entries_for_retry() {
         entries: vec!["keep me".into()],
         file: Some(files.clone()),
         unsaved: vec!["keep me".into()],
-        failed_from: None,
+        failed: None,
     });
 
     let mut schedule = Schedule::default();
@@ -488,7 +488,7 @@ fn a_failed_save_is_tried_once_more_as_the_app_exits() {
             entries: vec!["keep me".into()],
             file: Some(files.clone()),
             unsaved: vec!["keep me".into()],
-            failed_from: None,
+            failed: None,
         });
         app.update();
         app.update();
@@ -523,7 +523,7 @@ fn a_retry_adds_only_what_a_failed_save_left_out() {
             entries: vec!["zero".into(), "one".into(), "two".into()],
             file: Some(files.clone()),
             unsaved: vec!["one".into(), "two".into()],
-            failed_from: None,
+            failed: None,
         });
         app.update();
         flaky.fail_append.store(false, Ordering::SeqCst);
@@ -620,4 +620,101 @@ fn a_retry_replaces_what_a_failed_save_left_of_prompts_changed_since() {
     let (raw, loaded) = retried("\"zer", &["one"], "\"on".len(), |_| {});
     assert_eq!(raw, "\"zer\n\"one\"\n");
     assert_eq!(loaded, ["one"]);
+}
+
+/// Another session appending between a failed save and its retry keeps its
+/// saved prompts, whether the failed save wrote zero bytes or a partial
+/// prefix; an externally rewritten file whose recorded range no longer
+/// matches is left untouched.
+#[test]
+fn a_retry_preserves_prompts_another_session_saved_meanwhile() {
+    // 1. Session A fails with 0 bytes written; Session B appends; A retries.
+    let flaky = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: 0,
+    });
+    let files: Arc<dyn Files> = flaky.clone();
+    assert!(files.write_file(HISTORY_FILE, b"\"zero\"\n").is_ok());
+    let mut history = PromptHistory::load(files.clone());
+    history.entries.push("from A".into());
+    history.unsaved.push("from A".into());
+    let mut world = World::new();
+    world.insert_resource(history);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(save_system());
+    schedule.run(&mut world);
+
+    // Session B appends directly to the shared history file.
+    flaky.fail_append.store(false, Ordering::SeqCst);
+    assert!(files.append_file(HISTORY_FILE, b"\"from B\"\n").is_ok());
+
+    // Session A retries.
+    world.resource_mut::<PromptHistory>().set_changed();
+    schedule.run(&mut world);
+    let raw =
+        String::from_utf8_lossy(&files.read_file(HISTORY_FILE).unwrap_or_default()).into_owned();
+    assert_eq!(raw, "\"zero\"\n\"from B\"\n\"from A\"\n");
+    assert_eq!(
+        PromptHistory::load(files).entries,
+        ["zero", "from B", "from A"]
+    );
+
+    // 2. Session A fails after writing partial `"sec`, Session B appends, A retries rewritten.
+    let flaky2 = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: "\"sec".len(),
+    });
+    let files2: Arc<dyn Files> = flaky2.clone();
+    assert!(files2.write_file(HISTORY_FILE, b"\"zero\"\n").is_ok());
+    let mut h2 = PromptHistory::load(files2.clone());
+    h2.entries.push("secret".into());
+    h2.unsaved.push("secret".into());
+    let mut w2 = World::new();
+    w2.insert_resource(h2);
+    let mut s2 = Schedule::default();
+    s2.add_systems(save_system());
+    s2.run(&mut w2);
+
+    flaky2.fail_append.store(false, Ordering::SeqCst);
+    assert!(files2.append_file(HISTORY_FILE, b"\n\"from B\"\n").is_ok());
+    w2.resource_mut::<PromptHistory>()
+        .rewrite(|p| (p == "secret").then(|| "redacted".to_owned()));
+    s2.run(&mut w2);
+    let raw2 =
+        String::from_utf8_lossy(&files2.read_file(HISTORY_FILE).unwrap_or_default()).into_owned();
+    assert_eq!(raw2, "\"zero\"\n\"from B\"\n\"redacted\"\n");
+    assert_eq!(
+        PromptHistory::load(files2).entries,
+        ["zero", "from B", "redacted"]
+    );
+
+    // 3. Unverifiable range (file externally replaced) is left untouched.
+    let flaky3 = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: "\"sec".len(),
+    });
+    let files3: Arc<dyn Files> = flaky3.clone();
+    assert!(files3.write_file(HISTORY_FILE, b"\"zero\"\n").is_ok());
+    let mut h3 = PromptHistory::load(files3.clone());
+    h3.entries.push("secret".into());
+    h3.unsaved.push("secret".into());
+    let mut w3 = World::new();
+    w3.insert_resource(h3);
+    let mut s3 = Schedule::default();
+    s3.add_systems(save_system());
+    s3.run(&mut w3);
+
+    flaky3.fail_append.store(false, Ordering::SeqCst);
+    assert!(files3.write_file(HISTORY_FILE, b"\"rewritten\"\n").is_ok());
+    w3.resource_mut::<PromptHistory>().set_changed();
+    s3.run(&mut w3);
+    let raw3 =
+        String::from_utf8_lossy(&files3.read_file(HISTORY_FILE).unwrap_or_default()).into_owned();
+    assert_eq!(raw3, "\"rewritten\"\n");
 }

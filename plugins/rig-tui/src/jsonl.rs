@@ -32,18 +32,6 @@ fn lines<'a, T: Serialize + 'a>(values: impl IntoIterator<Item = &'a T>) -> Stri
         .collect()
 }
 
-/// Appends `values` to `file`, one per line.
-pub(crate) fn append<'a, T: Serialize + 'a>(
-    file: &Kept,
-    values: impl IntoIterator<Item = &'a T>,
-) -> io::Result<()> {
-    let payload = lines(values);
-    if payload.is_empty() {
-        return Ok(());
-    }
-    file.0.append_file(file.1, payload.as_bytes())
-}
-
 /// What `file` holds, a missing one holding nothing.
 fn read(file: &Kept) -> io::Result<Vec<u8>> {
     match file.0.read_file(file.1) {
@@ -52,41 +40,133 @@ fn read(file: &Kept) -> io::Result<Vec<u8>> {
     }
 }
 
-/// How many bytes `file` holds: where the next append to it starts.
-pub(crate) fn len(file: &Kept) -> io::Result<usize> {
-    read(file).map(|had| had.len())
+/// What a failed append to a JSONL file left behind, so a retry can
+/// reconcile only the exact byte range that attempt wrote without
+/// overwriting lines another session appended in between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailedAppend {
+    from: usize,
+    left: Vec<u8>,
 }
 
-/// Leaves `file` as an append of `values` at `from`, its length before an
-/// append that failed, would have: what that append left after `from` is
-/// completed when `values` start with it on a line of their own, and is
-/// replaced by them otherwise, as when they changed since or are none now.
-/// A file shorter than `from` gets them all. Nothing before `from` is read
-/// as theirs, and they start on a new line.
+/// Appends `values` to `file`, one per line, returning the exact byte range
+/// left behind when the append fails.
+pub(crate) fn append_tracked<'a, T: Serialize + 'a>(
+    file: &Kept,
+    values: impl IntoIterator<Item = &'a T>,
+) -> Result<(), (io::Error, Option<FailedAppend>)> {
+    let payload = lines(values);
+    if payload.is_empty() {
+        return Ok(());
+    }
+    let from = read(file).map_err(|failure| (failure, None))?.len();
+    let payload = payload.as_bytes();
+    if let Err(failure) = file.0.append_file(file.1, payload) {
+        let left = read(file)
+            .ok()
+            .and_then(|had| {
+                had.get(from..)
+                    .filter(|tail| payload.starts_with(tail))
+                    .map(<[u8]>::to_vec)
+            })
+            .unwrap_or_default();
+        return Err((failure, Some(FailedAppend { from, left })));
+    }
+    Ok(())
+}
+
+/// Appends `payload` to `file`, starting on a new line when `had` does not
+/// end with one.
+fn append_on_new_line(file: &Kept, had: &[u8], payload: &[u8]) -> io::Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    if had.last().is_some_and(|last| *last != b'\n') {
+        file.0.append_file(file.1, &[b"\n", payload].concat())
+    } else {
+        file.0.append_file(file.1, payload)
+    }
+}
+
+/// Reconciles `failed` against `file` and saves `values` without deleting
+/// lines another session appended since the failure. Only the exact byte
+/// range recorded in `failed` is completed or spliced out; when that range
+/// is empty or can no longer be verified, existing bytes stay untouched.
 pub(crate) fn append_rest<'a, T: Serialize + 'a>(
     file: &Kept,
     values: impl IntoIterator<Item = &'a T>,
-    from: usize,
+    failed: &mut FailedAppend,
 ) -> io::Result<()> {
     let payload = lines(values);
     let payload = payload.as_bytes();
     let had = read(file)?;
-    let (before, left) = had.split_at_checked(from).unwrap_or((&had, &[]));
-    let broken = before.last().is_some_and(|last| *last != b'\n');
-    let rest = payload.strip_prefix(left).filter(|_| !broken);
-    match rest {
-        Some([]) => Ok(()),
-        Some(rest) if had.len() >= from => file.0.append_file(file.1, rest),
-        _ if left.is_empty() && payload.is_empty() => Ok(()),
-        _ => {
-            let line: &[u8] = if broken && !payload.is_empty() {
-                b"\n"
-            } else {
-                b""
-            };
-            file.0.write_file(file.1, &[before, line, payload].concat())
-        }
+    if failed.left.is_empty() {
+        let from = had.len();
+        return append_on_new_line(file, &had, payload).inspect_err(|_| {
+            if let Ok(after) = read(file)
+                && let Some(tail) = after.get(from..)
+                && payload.starts_with(tail)
+            {
+                failed.from = from;
+                failed.left = tail.to_vec();
+            }
+        });
     }
+    let end = failed.from.saturating_add(failed.left.len());
+    if had.get(failed.from..end) != Some(failed.left.as_slice()) {
+        // The recorded range can no longer be verified (for example another
+        // process trimmed or rewrote the file): leave existing bytes untouched.
+        return Ok(());
+    }
+    let before = had.get(..failed.from).unwrap_or_default();
+    let after = had.get(end..).unwrap_or_default();
+    let broken = before.last().is_some_and(|last| *last != b'\n');
+    if after.is_empty() {
+        let rest = payload
+            .strip_prefix(failed.left.as_slice())
+            .filter(|_| !broken);
+        return match rest {
+            Some([]) => Ok(()),
+            Some(rest) => file.0.append_file(file.1, rest).inspect_err(|_| {
+                if let Ok(now) = read(file)
+                    && let Some(tail) = now.get(failed.from..)
+                    && payload.starts_with(tail)
+                {
+                    failed.left = tail.to_vec();
+                }
+            }),
+            None => {
+                let line: &[u8] = if broken && !payload.is_empty() {
+                    b"\n"
+                } else {
+                    b""
+                };
+                file.0.write_file(file.1, &[before, line, payload].concat())
+            }
+        };
+    }
+    // Another session appended `after` past our partial write: splice out
+    // only our verified partial range, preserving both `before` and `after`.
+    let after = if before.is_empty() || !broken {
+        after.strip_prefix(b"\n").unwrap_or(after)
+    } else {
+        after
+    };
+    let sep_before: &[u8] = if broken && !after.starts_with(b"\n") {
+        b"\n"
+    } else {
+        b""
+    };
+    let sep_after: &[u8] = if !payload.is_empty() && after.last().is_some_and(|last| *last != b'\n')
+    {
+        b"\n"
+    } else {
+        b""
+    };
+    file.0.write_file(
+        file.1,
+        &[before, sep_before, after, sep_after, payload].concat(),
+    )
 }
 
 /// Replaces `file` with `values`, one per line.
