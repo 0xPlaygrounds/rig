@@ -214,7 +214,12 @@ fn markers_in(dir: &Path) -> usize {
                 return 0;
             }
             std::fs::read_to_string(&path)
-                .map(|text| text.matches("impl ProviderExtension for ").count())
+                .map(|text| {
+                    text.lines()
+                        .filter(|line| !line.trim_start().starts_with("//"))
+                        .map(|line| line.matches("impl ProviderExtension for ").count())
+                        .sum()
+                })
                 .unwrap_or(0)
         })
         .sum()
