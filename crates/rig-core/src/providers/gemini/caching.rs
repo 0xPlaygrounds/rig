@@ -164,7 +164,7 @@ impl Lease {
 
 /// When a cache given `ttl_secs` at `now` expires, or `None` past the last
 /// second a clock can read.
-fn deadline(now: u64, ttl_secs: u64) -> Option<u64> {
+pub(crate) fn deadline(now: u64, ttl_secs: u64) -> Option<u64> {
     now.checked_add(ttl_secs)
 }
 
@@ -811,7 +811,9 @@ impl CacheBook {
             .iter()
             .sum();
         let coverable = match &read {
-            Some(lease) => lease.tokens + (tail as f64 * calibration) as u64,
+            Some(lease) => lease
+                .tokens
+                .saturating_add((tail as f64 * calibration) as u64),
             None => ((prefix_estimate + tail) as f64 * calibration) as u64,
         };
 
@@ -885,7 +887,9 @@ impl CacheBook {
         let expires = deadline(now, ttl_secs).is_some();
         let may_create = expires
             && ttl_secs > next_call + EXPIRY_MARGIN_SECS
-            && !line.failed_at.is_some_and(|at| coverable < at + p.min_gain);
+            && !line
+                .failed_at
+                .is_some_and(|at| coverable < at.saturating_add(p.min_gain));
         if read.is_none()
             && shared
             && !prefix_leased

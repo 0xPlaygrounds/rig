@@ -523,32 +523,26 @@ pub struct EmbeddingsDecoder {
     requires_usage: bool,
     provider: &'static str,
     model: String,
-    /// Each entry's `index` as the reply spelled it, kept while classifying
-    /// because the typed event reads an absent one as zero.
-    indices: std::sync::Mutex<Vec<Option<usize>>>,
 }
 
-/// A reply's vectors in request order. Entries that all omit `index` keep
-/// their arrival order; otherwise each entry must name a different input.
+/// A reply's vectors in request order. Every entry must name a distinct input
+/// position `0..n`; dialects that omit `index` on every entry are normalized
+/// to arrival positions in [`EmbeddingsDecoder::classify`].
 fn in_request_order(
-    vectors: Vec<Vec<f64>>,
-    indices: &[Option<usize>],
+    data: Vec<super::super::embedding::EmbeddingData>,
     provider: &str,
 ) -> Result<Vec<Vec<f64>>, ProviderError> {
-    if indices.iter().all(Option::is_none) {
-        return Ok(vectors);
-    }
-    let mut ordered: Vec<Option<Vec<f64>>> = vec![None; vectors.len()];
-    for (vector, index) in vectors.into_iter().zip(indices) {
-        let slot = index
-            .and_then(|index| ordered.get_mut(index))
+    let mut ordered: Vec<Option<Vec<f64>>> = vec![None; data.len()];
+    for datum in data {
+        let slot = ordered
+            .get_mut(datum.index)
             .filter(|slot| slot.is_none())
             .ok_or_else(|| {
                 ProviderError::Response(format!(
                     "{provider} embedding response has a missing, repeated or out-of-range index"
                 ))
             })?;
-        *slot = Some(vector);
+        *slot = Some(datum.embedding);
     }
     Ok(ordered.into_iter().flatten().collect())
 }
@@ -566,12 +560,27 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
             index: Option<usize>,
         }
         let frame = frame.as_str();
-        let indexed = match serde_json::from_str::<Indexed>(&frame) {
-            Ok(indexed) => indexed,
-            Err(error) => return WireEvent::Corrupt(error),
+        let mut event = match classify_untyped_line::<Self::Event>(frame.as_bytes()) {
+            WireEvent::Known(event) => event,
+            other => return other,
         };
-        *crate::lock(&self.indices) = indexed.data.iter().map(|entry| entry.index).collect();
-        classify_untyped_line(frame.as_bytes())
+        if let WireEvent::Known(indexed) = classify_untyped_line::<Indexed>(frame.as_bytes())
+            && indexed.data.len() == event.data.len()
+        {
+            if indexed.data.iter().all(|entry| entry.index.is_none()) {
+                for (position, datum) in event.data.iter_mut().enumerate() {
+                    datum.index = position;
+                }
+            } else {
+                let invalid = event.data.len();
+                for (datum, entry) in event.data.iter_mut().zip(indexed.data) {
+                    if entry.index.is_none() {
+                        datum.index = invalid;
+                    }
+                }
+            }
+        }
+        WireEvent::Known(event)
     }
 
     fn decode(
@@ -586,9 +595,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
             )));
         }
         let usage = event.usage.as_ref().map(Into::into).unwrap_or_default();
-        let vectors = event.data.into_iter().map(|datum| datum.embedding);
-        let indices = std::mem::take(&mut *crate::lock(&self.indices));
-        let vectors = in_request_order(vectors.collect(), &indices, self.provider)?;
+        let vectors = in_request_order(event.data, self.provider)?;
         let model = if event.model.is_empty() {
             self.model.clone()
         } else {
@@ -653,7 +660,6 @@ impl Wire for Embeddings {
             requires_usage: self.provider.dialect.quirks.embedding.requires_usage,
             provider: self.provider.dialect.name,
             model: self.model.clone(),
-            indices: std::sync::Mutex::default(),
         }
     }
 }

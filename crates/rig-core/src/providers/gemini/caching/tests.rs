@@ -945,7 +945,7 @@ fn an_unrepresentable_deadline_is_neither_planned_nor_a_panic() {
         "cachedContents/prefix",
         digested.d.first().expect("a digest"),
         0,
-        u64::MAX,
+        u64::MAX - 1,
     );
     book.restore(vec![prefix.clone()]);
     assert_eq!(
@@ -957,5 +957,31 @@ fn an_unrepresentable_deadline_is_neither_planned_nor_a_panic() {
     assert_eq!(plan.read, Some(prefix.clone()));
     assert!(plan.extend.is_none(), "no extension can outlive the clock");
     assert!(book.extended(&prefix, 3600));
-    assert_eq!(book.leases(), vec![prefix]);
+    let mut updated = prefix;
+    updated.expires_at = u64::MAX;
+    assert_eq!(book.leases(), vec![updated]);
+
+    // A lease holding u64::MAX tokens plus a positive tail saturates without overflow.
+    let two_turn_body = serde_json::json!({
+        "contents": [
+            {"parts": [{"text": "a".repeat(2048)}], "role": "user"},
+            {"parts": [{"text": "two"}], "role": "user"}
+        ],
+        "systemInstruction": {"parts": [{"text": "x".repeat(8192)}]},
+    });
+    let two_turn = digests(
+        model,
+        &parse(two_turn_body.to_string().as_bytes()).expect("two-turn parses"),
+    );
+    let huge_book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let mut huge = lease(
+        "cachedContents/huge",
+        two_turn.d.first().expect("a digest"),
+        0,
+        5000,
+    );
+    huge.tokens = u64::MAX;
+    huge_book.restore(vec![huge]);
+    let plan = huge_book.plan(model, &two_turn, false);
+    assert_eq!(plan.coverable, u64::MAX);
 }

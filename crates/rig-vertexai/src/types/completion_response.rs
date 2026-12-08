@@ -68,14 +68,23 @@ pub fn rest_chunk(
                 spell(json, "modality", detail.modality.name());
             }
         }
+        let has_negative_tool_use = usage
+            .tool_use_prompt_tokens_details
+            .iter()
+            .any(|detail| detail.token_count < 0);
         let tool_use: i64 = usage
             .tool_use_prompt_tokens_details
             .iter()
             .map(|detail| i64::from(detail.token_count))
             .sum();
-        if let (Some(json), true) = (json.as_object_mut(), tool_use > 0) {
-            json.entry("toolUsePromptTokenCount")
-                .or_insert_with(|| tool_use.into());
+        if let Some(json) = json.as_object_mut() {
+            if has_negative_tool_use {
+                json.entry("toolUsePromptTokenCount")
+                    .or_insert_with(|| (-1_i64).into());
+            } else if tool_use > 0 {
+                json.entry("toolUsePromptTokenCount")
+                    .or_insert_with(|| tool_use.into());
+            }
         }
     }
     Ok(GenerateContentChunk(chunk))

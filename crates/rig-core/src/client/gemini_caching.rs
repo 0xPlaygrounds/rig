@@ -169,6 +169,9 @@ where
 
     /// Extend `lease`. Returns whether it can still be read.
     async fn extend(&self, lease: &Lease, ttl_secs: u64) -> bool {
+        if crate::providers::gemini::caching::deadline(self.book.now(), ttl_secs).is_none() {
+            return self.book.owns(lease) && lease.live_at(self.book.now());
+        }
         let body = format!("{{\"ttl\":\"{ttl_secs}s\"}}").into_bytes();
         let reply = self
             .resource(
@@ -207,12 +210,14 @@ where
         }
         // Checked again under the lock: another request may have created it,
         // or the one the plan saw may have expired while this one waited.
+        let now = self.book.now();
         let existing = self.book.book().leases.get(&create.digest).cloned();
         if let Some(existing) = existing
-            && existing.live_at(self.book.now())
+            && existing.live_at(now)
         {
             return Some(existing);
         }
+        crate::providers::gemini::caching::deadline(now, create.ttl_secs)?;
         let display_name = format!(
             "{}{}",
             self.book.display_prefix,

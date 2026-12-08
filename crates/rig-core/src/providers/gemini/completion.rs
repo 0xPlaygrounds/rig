@@ -939,9 +939,12 @@ pub(crate) fn classify_reply(body: &str) -> crate::wire::WireEvent<Value> {
 /// and the total unreported. The REST, Vertex AI and gRPC wires all read
 /// usage here.
 pub fn usage_of(usage: &Value) -> crate::completion::Usage {
+    if !usage.is_object() {
+        return crate::completion::Usage::default();
+    }
     let count = |key: &str| usage.get(key).and_then(Value::as_u64);
     let operand = |key: &str| match usage.get(key) {
-        None | Some(Value::Null) => Some(0),
+        None => Some(0),
         Some(value) => value.as_u64(),
     };
     let sum = |a: &str, b: &str| Some(operand(a)?.saturating_add(operand(b)?));

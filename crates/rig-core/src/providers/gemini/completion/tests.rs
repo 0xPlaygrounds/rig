@@ -1198,13 +1198,30 @@ fn an_omitted_usage_count_is_zero() {
 }
 
 /// A count that is present but no count leaves its side and the total
-/// unreported, not a measured zero.
+/// unreported, not a measured zero, and a non-object container is unreported.
 #[test]
 fn a_malformed_usage_count_is_unreported() {
-    for malformed in [json!("invalid"), json!(-1), json!(1.5), json!({})] {
+    for malformed in [
+        json!("invalid"),
+        json!(null),
+        json!(-1),
+        json!(1.5),
+        json!({}),
+    ] {
         let usage = usage_of(&json!({"promptTokenCount": malformed, "candidatesTokenCount": 7}));
         assert_eq!(usage.input_tokens, None, "{malformed}");
         assert_eq!(usage.output_tokens, Some(7), "{malformed}");
         assert_eq!(usage.total_tokens, None, "{malformed}");
     }
+    for container in [json!(null), json!("invalid"), json!([]), json!(42)] {
+        assert_eq!(
+            usage_of(&container),
+            crate::completion::Usage::default(),
+            "{container}"
+        );
+    }
+    let empty_obj = usage_of(&json!({}));
+    assert_eq!(empty_obj.input_tokens, Some(0));
+    assert_eq!(empty_obj.output_tokens, Some(0));
+    assert_eq!(empty_obj.total_tokens, Some(0));
 }

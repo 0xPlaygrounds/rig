@@ -125,10 +125,12 @@ async fn an_indexless_embedding_reply_keeps_arrival_order() {
 }
 
 /// Indices that do not name each input exactly once fail the call: some
-/// absent, one repeated, or one past the end.
+/// absent (even when defaulting to zero would look valid), one repeated, or
+/// one past the end.
 #[tokio::test]
 async fn embedding_indices_that_are_no_permutation_fail_the_call() {
     for data in [
+        r#"[{"embedding":[1.0]},{"index":1,"embedding":[2.0]}]"#,
         r#"[{"index":0,"embedding":[1.0]},{"embedding":[2.0]}]"#,
         r#"[{"index":0,"embedding":[1.0]},{"index":0,"embedding":[2.0]}]"#,
         r#"[{"index":0,"embedding":[1.0]},{"index":2,"embedding":[2.0]}]"#,
@@ -137,6 +139,72 @@ async fn embedding_indices_that_are_no_permutation_fail_the_call() {
         assert!(
             matches!(outcome, Err(ProviderError::Response(_))),
             "{data}: {outcome:?}"
+        );
+    }
+}
+
+/// Direct `decode` without a prior `classify` still reorders by `datum.index`
+/// and rejects duplicate indices, and interleaved `classify` calls never
+/// bleed order between events.
+#[test]
+fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
+    use crate::providers::openai::embedding::{
+        CompatibleEmbeddingResponse, EmbeddingData, EmbeddingUsage,
+    };
+    use crate::wire::{Decoder, WireEvent, WireFrame};
+
+    let wire = OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None);
+    let decoder = wire.decoder();
+
+    let first = decoder.classify(WireFrame::from_bytes(
+        br#"{"object":"list","model":"m","data":[{"index":1,"embedding":[2.0]},{"index":0,"embedding":[1.0]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#.to_vec(),
+    ));
+    let _other = decoder.classify(WireFrame::from_bytes(
+        br#"{"object":"list","model":"m","data":[{"embedding":[9.0]},{"embedding":[8.0]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#.to_vec(),
+    ));
+    assert!(matches!(first, WireEvent::Known(_)));
+    if let WireEvent::Known(event) = first {
+        let ordered = in_request_order(event.data, "openai");
+        assert_eq!(ordered.ok(), Some(vec![vec![1.0], vec![2.0]]));
+    }
+
+    // Direct decode without classify still enforces permutation order.
+    let direct = CompatibleEmbeddingResponse {
+        object: "list".to_owned(),
+        data: vec![
+            EmbeddingData {
+                object: "embedding".to_owned(),
+                embedding: vec![20.0],
+                index: 1,
+            },
+            EmbeddingData {
+                object: "embedding".to_owned(),
+                embedding: vec![10.0],
+                index: 0,
+            },
+        ],
+        model: "m".to_owned(),
+        usage: Some(EmbeddingUsage {
+            prompt_tokens: 2,
+            total_tokens: 2,
+            num_cached_tokens: None,
+            prompt_tokens_details: None,
+        }),
+    };
+    assert_eq!(
+        in_request_order(direct.data, "openai").ok(),
+        Some(vec![vec![10.0], vec![20.0]])
+    );
+
+    // Error envelope with bad `usage` preserves typed-classifier error diagnostic.
+    let corrupt = decoder.classify(WireFrame::from_bytes(
+        br#"{"error":{"message":"quota"},"usage":"unavailable"}"#.to_vec(),
+    ));
+    assert!(matches!(corrupt, WireEvent::Corrupt(_)));
+    if let WireEvent::Corrupt(err) = corrupt {
+        assert!(
+            err.to_string().contains("EmbeddingUsage"),
+            "expected typed classifier error on EmbeddingUsage, got: {err}"
         );
     }
 }
