@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use rig_core::catalog::Catalog;
 use rig_core::completion::message::Origin;
 use rig_core::completion::{CompletionRequest, CompletionResponse, Message, Usage};
 use rig_core::conversation::Author;
-use rig_core::effect::{Answered, Decider};
+use rig_core::effect::{Answered, Decider, EffectKind, EffectRecord};
 use rig_core::message::{AssistantContent, ToolResultContent, UserContent};
 use rig_core::operation::Completion;
 use rig_core::serve::ErasedHandler;
@@ -29,8 +29,8 @@ use crate::inbox::{Deliver, DeliveryMode, Incoming};
 use crate::model::Connection;
 use crate::spawn::spawn_root;
 use crate::stage::{
-    Admitted, AgentPass, Decision, Effect, ForAgent, HoldOf, Outcome, ReadyToStart, Settled, Stage,
-    SupersededBy, Supersedes, ToolCalls,
+    Admitted, AgentPass, Decision, Effect, EffectRecorded, ForAgent, HoldOf, Outcome, ReadyToStart,
+    Settled, Stage, Started, SupersededBy, Supersedes, ToolCalls,
 };
 use crate::tasks::Wake;
 use crate::tools::{AppToolsExt, InReply, ResultFilter, ToolCalled, ToolOptions, ToolRequest};
@@ -1002,9 +1002,23 @@ fn a_parentless_superseding_tool_call_survives_across_frames_while_sibling_is_he
     );
 }
 
+/// Every `EffectRecorded` message captured in `Last`.
+#[derive(Resource, Default)]
+struct RecordedEffects(Vec<EffectRecord>);
+
+fn capture_recorded(
+    mut records: MessageReader<EffectRecorded>,
+    mut captured: ResMut<RecordedEffects>,
+) {
+    captured
+        .0
+        .extend(records.read().map(|recorded| recorded.0.clone()));
+}
+
 /// Stopping an unsettled running tool call evaluates `ResultFilter` once and
 /// writes that exact filtered text to both the saved conversation and
-/// settlement observers.
+/// settlement observers, while preserving raw provenance and the reviewed split
+/// in `EffectRecord`.
 #[test]
 fn stopper_evaluates_result_filter_once_per_unsettled_stopped_call() {
     let model = MockCompletionModel::from_stream_turns([vec![
@@ -1027,7 +1041,9 @@ fn stopper_evaluates_result_filter_once_per_unsettled_stopped_call() {
     };
     app.insert_resource(ResultFilter(Arc::new(filter)))
         .init_resource::<SettledTexts>()
-        .add_observer(record_settled);
+        .init_resource::<RecordedEffects>()
+        .add_observer(record_settled)
+        .add_systems(Last, capture_recorded);
 
     app.world_mut()
         .trigger(Deliver::new(agent, "run a step", DeliveryMode::Steer));
@@ -1056,6 +1072,277 @@ fn stopper_evaluates_result_filter_once_per_unsettled_stopped_call() {
     );
     let settled = &app.world().resource::<SettledTexts>().0;
     assert_eq!(settled, &kept);
+
+    let tool_record = app
+        .world()
+        .resource::<RecordedEffects>()
+        .0
+        .iter()
+        .find(|record| matches!(record.kind, EffectKind::ToolCall { .. }));
+    assert!(
+        tool_record.is_some(),
+        "expected an EffectRecord for the stopped tool call"
+    );
+    let Some(record) = tool_record else {
+        return;
+    };
+    assert!(
+        record.outcome.is_err(),
+        "record.outcome must preserve raw stopped answer: {record:?}"
+    );
+    let raw_text = Outcome(record.outcome.clone())
+        .tool_result()
+        .output()
+        .render();
+    assert!(
+        !raw_text.starts_with("pass-1: "),
+        "record.outcome must not be overwritten with filtered answer: {raw_text:?}"
+    );
+    let reviewed_text = record
+        .reviewed
+        .as_ref()
+        .map(|reviewed| Outcome(reviewed.clone()).tool_result().output().render());
+    assert_eq!(
+        reviewed_text.as_deref(),
+        Some(format!("pass-1: {raw_text}").as_str()),
+        "record.reviewed must hold the filtered answer: {record:?}"
+    );
+    assert_eq!(reviewed_text.as_deref(), kept.first().map(String::as_str));
+}
+
+/// Replaces both `c1` and `c2` with a single unsettled superseding winner
+/// entity in Gate.
+fn supersede_pair_with_single_winner(
+    calls: Query<
+        (Entity, &ToolRequest, &CallOf, &ForAgent),
+        (
+            With<Admitted>,
+            Without<Started>,
+            Without<Outcome>,
+            Without<Settled>,
+            Without<SupersededBy>,
+            Without<Supersedes>,
+        ),
+    >,
+    mut done: Local<bool>,
+    mut commands: Commands,
+) {
+    if *done {
+        return;
+    }
+    let mut c1 = None;
+    let mut c2 = None;
+    for (entity, request, &CallOf(turn), &ForAgent(agent)) in &calls {
+        match request.call.id.to_string().as_str() {
+            "c1" => c1 = Some((entity, request.clone(), turn, agent)),
+            "c2" => c2 = Some(entity),
+            _ => {}
+        }
+    }
+    if let (Some((first, request, turn, agent)), Some(second)) = (c1, c2) {
+        *done = true;
+        let winner = commands
+            .spawn((request, Effect::default(), CallOf(turn), ForAgent(agent)))
+            .id();
+        commands
+            .entity(winner)
+            .add_related::<SupersededBy>(&[first, second]);
+    }
+}
+
+/// When two original reply call slots share one unsettled superseding winner
+/// entity, stopping evaluates `ResultFilter` once and reuses that single
+/// filtered answer for both saved conversation slots.
+#[test]
+fn stopper_evaluates_result_filter_once_for_shared_superseding_winner() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    let evaluations = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&evaluations);
+    let filter = move |outcome: &Outcome| {
+        let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let text = outcome.tool_result().output().render();
+        Some(Outcome::from(ToolResult::success(
+            format!("pass-{count}: {text}").into(),
+        )))
+    };
+    app.insert_resource(ResultFilter(Arc::new(filter)))
+        .init_resource::<SettledTexts>()
+        .add_observer(record_settled)
+        .add_systems(
+            AgentPass,
+            supersede_pair_with_single_winner.in_set(Stage::Gate),
+        );
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run two steps", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+
+    assert_eq!(
+        evaluations.load(Ordering::SeqCst),
+        1,
+        "ResultFilter must run exactly once per unique superseding winner entity"
+    );
+    let kept: Vec<String> = results_of(&app, agent)
+        .into_iter()
+        .map(|(_, _, text)| text)
+        .collect();
+    assert_eq!(kept.len(), 2, "both reply slots must be answered: {kept:?}");
+    assert!(
+        kept.first()
+            .is_some_and(|text| text.starts_with("pass-1: ")),
+        "{kept:?}"
+    );
+    assert_eq!(
+        kept.first(),
+        kept.get(1),
+        "both reply slots must receive the same filtered answer: {kept:?}"
+    );
+    let settled = &app.world().resource::<SettledTexts>().0;
+    assert_eq!(
+        settled.len(),
+        1,
+        "only the shared winner settles with a result"
+    );
+    assert_eq!(settled.first(), kept.first());
+}
+
+/// Stopping two unsettled reply calls must not overwrite a live
+/// observer-installed `Outcome` on call B with a cached review of B's
+/// discarded stop fallback.
+#[test]
+fn stopper_does_not_overwrite_observer_outcome_with_discarded_fallback_review() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    let filter = |outcome: &Outcome| {
+        let text = outcome.tool_result().output().render();
+        Some(Outcome::from(ToolResult::success(
+            format!("filtered: {text}").into(),
+        )))
+    };
+    #[derive(Resource, Default)]
+    struct SettledByCall(Vec<(String, String)>);
+
+    let observer_fired = Arc::new(AtomicBool::new(false));
+    let fired = Arc::clone(&observer_fired);
+    app.insert_resource(ResultFilter(Arc::new(filter)))
+        .init_resource::<SettledByCall>()
+        .init_resource::<RecordedEffects>()
+        .add_observer(
+            move |added: On<bevy_ecs::lifecycle::Add<Outcome>>,
+                  calls: Query<(Entity, &ToolRequest), Without<Settled>>,
+                  mut commands: Commands| {
+                let Ok((_, request)) = calls.get(added.entity) else {
+                    return;
+                };
+                if request.call.id.to_string() != "c1" {
+                    return;
+                }
+                if let Some((c2, _)) = calls
+                    .iter()
+                    .find(|(_, req)| req.call.id.to_string() == "c2")
+                {
+                    fired.store(true, Ordering::SeqCst);
+                    commands
+                        .entity(c2)
+                        .insert(Outcome::from(ToolResult::success(
+                            "observer live answer".into(),
+                        )));
+                }
+            },
+        )
+        .add_observer(
+            |settled: On<bevy_ecs::lifecycle::Add<Settled>>,
+             calls: Query<(&ToolRequest, &Outcome)>,
+             mut out: ResMut<SettledByCall>| {
+                if let Ok((request, outcome)) = calls.get(settled.entity) {
+                    out.0.push((
+                        request.call.id.to_string(),
+                        outcome.tool_result().output().render(),
+                    ));
+                }
+            },
+        )
+        .add_systems(Last, capture_recorded);
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run two steps", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+
+    assert!(
+        observer_fired.load(Ordering::SeqCst),
+        "observer on c1's Outcome must have installed a live Outcome on c2"
+    );
+    let settled = &app.world().resource::<SettledByCall>().0;
+    let c1_text = settled
+        .iter()
+        .find(|(id, _)| id == "c1")
+        .map(|(_, t)| t.as_str());
+    let c2_text = settled
+        .iter()
+        .find(|(id, _)| id == "c2")
+        .map(|(_, t)| t.as_str());
+    assert!(
+        c1_text.is_some_and(|text| text.starts_with("filtered: ")),
+        "c1 should receive the filtered stop fallback: {settled:?}"
+    );
+    assert_eq!(
+        c2_text,
+        Some("observer live answer"),
+        "c2 must keep the observer's live Outcome, not the cached review of its discarded fallback"
+    );
+
+    let c2_record = app
+        .world()
+        .resource::<RecordedEffects>()
+        .0
+        .iter()
+        .find(|record| {
+            matches!(record.kind, EffectKind::ToolCall { .. })
+                && record.call.is_some_and(|at| at.index == 1)
+        });
+    assert!(c2_record.is_some(), "expected EffectRecord for c2");
+    if let Some(record) = c2_record {
+        assert_eq!(
+            Outcome(record.outcome.clone())
+                .tool_result()
+                .output()
+                .render(),
+            "observer live answer"
+        );
+        assert!(
+            record.reviewed.is_none(),
+            "discarded fallback review must not be applied to c2: {record:?}"
+        );
+    }
 }
 
 /// Two unbuilt `TurnCall`s for one agent admitted in the same pass deliver a
@@ -1263,5 +1550,112 @@ fn failing_turn_does_not_consume_waiting_inbox_message_when_text_reply_settles()
     assert!(
         !appended,
         "waiting carry-on message must not be appended into a failing turn"
+    );
+}
+
+/// Two text `TurnCall`s for one agent settling in the same `Commit` pass
+/// consume a waiting accepted `Queue` message once and spawn one continuation.
+#[test]
+fn two_text_turn_calls_settling_in_one_commit_pass_consume_queued_message_once() {
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("continued"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+
+    #[derive(Resource, Default)]
+    struct SpawnedContinuations {
+        active: bool,
+        count: usize,
+    }
+
+    app.init_resource::<SpawnedContinuations>().add_systems(
+        AgentPass,
+        (|calls: Query<Entity, (With<TurnCall>, Added<Admitted>, Without<Outcome>)>,
+          mut spawned: ResMut<SpawnedContinuations>| {
+            if spawned.active {
+                spawned.count += calls.iter().count();
+            }
+        })
+        .in_set(Stage::Admit),
+    );
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run a step", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+
+    // Accept one Queue message while the turn is active so it waits in the inbox.
+    app.world_mut()
+        .trigger(Deliver::new(agent, "queued once", DeliveryMode::Queue));
+    app.update();
+
+    let active_turn = app.world().get::<ActiveTurn>(agent).map(ActiveTurn::turn);
+    assert!(active_turn.is_some(), "agent should have an active turn");
+    let Some(turn) = active_turn else {
+        return;
+    };
+
+    app.world_mut()
+        .resource_mut::<SpawnedContinuations>()
+        .active = true;
+    // Spawn two answered text TurnCalls so both settle in the same Commit pass.
+    app.world_mut().spawn((
+        TurnCall,
+        CallOf(turn),
+        ForAgent(agent),
+        Effect::default(),
+        Admitted,
+        replied("first text reply"),
+    ));
+    app.world_mut().spawn((
+        TurnCall,
+        CallOf(turn),
+        ForAgent(agent),
+        Effect::default(),
+        Admitted,
+        replied("second text reply"),
+    ));
+    app.update();
+
+    let queued_count = app
+        .world()
+        .get::<Conversation>(agent)
+        .map(|conversation| {
+            conversation
+                .messages()
+                .iter()
+                .filter(|message| {
+                    matches!(
+                        &***message,
+                        Message::User { content }
+                            if content.iter().any(|part| matches!(
+                                part,
+                                UserContent::Text(text) if text.text == "queued once"
+                            ))
+                    )
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        queued_count, 1,
+        "waiting Queue message must be appended exactly once across simultaneous text TurnCalls"
+    );
+    assert_eq!(
+        app.world().resource::<SpawnedContinuations>().count,
+        1,
+        "only one continuation TurnCall should spawn"
     );
 }

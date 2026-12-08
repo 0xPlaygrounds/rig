@@ -757,7 +757,7 @@ impl Stopper<'_, '_> {
         let filter = self.filter.as_deref();
         let mut stopped_calls: HashMap<Entity, StoppedCall> = HashMap::new();
         for call in &reply {
-            if call.settled {
+            if call.settled || stopped_calls.contains_key(&call.entity) {
                 continue;
             }
             let (source, raw) = match call.outcome {
@@ -861,18 +861,25 @@ impl Stopper<'_, '_> {
                         .get_entity(call)
                         .is_ok_and(|e| e.contains::<Effect>() && !e.contains::<Settled>());
                     if unsettled {
-                        match stopped.source {
-                            StopSource::Existing => {}
-                            StopSource::Decided => apply_decision(world, call),
+                        let installed = match stopped.source {
+                            StopSource::Existing => true,
+                            StopSource::Decided => {
+                                let had = world.get::<Outcome>(call).is_some();
+                                apply_decision(world, call);
+                                !had && world.get::<Outcome>(call).is_some()
+                            }
                             StopSource::Fallback => {
                                 if let Ok(mut entity) = world.get_entity_mut(call)
                                     && !entity.contains::<Outcome>()
                                 {
                                     entity.insert(stopped.raw);
+                                    true
+                                } else {
+                                    false
                                 }
                             }
-                        }
-                        if let Some(reviewed) = stopped.reviewed {
+                        };
+                        if installed && let Some(reviewed) = stopped.reviewed {
                             deferred_reviews.push((call, reviewed));
                         }
                     }
@@ -1866,6 +1873,7 @@ pub(crate) fn commit_turn_calls(
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
+    let mut delivered = HashSet::new();
     for (call, effect, outcome, verdict, &CallOf(turn), superseded) in &calls {
         // What it streamed is in the conversation now, or never goes there.
         commands.entity(call).try_remove::<(Partial, Feed)>();
@@ -1882,7 +1890,7 @@ pub(crate) fn commit_turn_calls(
         let report = match outcome {
             Ok(effect::Answered::Completion(response)) => {
                 recovery.retries = 0;
-                let inbox = (&inboxes, &mut commands);
+                let inbox = (&inboxes, &mut delivered, &mut commands);
                 let next = commit_reply(
                     (agent, turn),
                     response,
@@ -1952,7 +1960,7 @@ fn commit_reply(
     (agent, turn): (Entity, Entity),
     response: &CompletionResponse,
     answered: &mut AnsweredItem,
-    (inboxes, commands): (&Inboxes, &mut Commands),
+    (inboxes, delivered, commands): (&Inboxes, &mut HashSet<Entity>, &mut Commands),
     notices: &mut MessageWriter<Notice>,
     can_continue: bool,
 ) -> Next {
@@ -1986,12 +1994,20 @@ fn commit_reply(
     }
     // What was sent meanwhile carries the turn on. Inform messages go along
     // but carry nothing on. A turn already failing or stopping takes no more.
-    if can_continue && let Some(next) = carry_on(inboxes.of(agent)) {
-        let connection = answered.connection;
-        let conversation = &mut *answered.conversation;
-        let into = (Some(turn), commands);
-        deliver(agent, connection, next, conversation, notices, into);
-        return Next::Call;
+    if can_continue {
+        let waiting: Vec<_> = inboxes
+            .of(agent)
+            .into_iter()
+            .filter(|(entity, _)| !delivered.contains(entity))
+            .collect();
+        if let Some(next) = carry_on(waiting) {
+            delivered.extend(next.iter().map(|&(entity, _)| entity));
+            let connection = answered.connection;
+            let conversation = &mut *answered.conversation;
+            let into = (Some(turn), commands);
+            deliver(agent, connection, next, conversation, notices, into);
+            return Next::Call;
+        }
     }
     match answered
         .conversation

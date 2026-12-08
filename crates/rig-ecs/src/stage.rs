@@ -672,7 +672,7 @@ struct Passes {
     /// `moved` when the loop last ended quiet.
     quiet_at: u64,
     /// Whether the final pass of the last frame had a stage failure, so the
-    /// next frame retries blocked work once without waiting for another move.
+    /// next frame retries blocked work without waiting for another move.
     blocked: bool,
     /// What moved last, for the warning when the loop does not settle.
     last: Option<(&'static str, Entity)>,
