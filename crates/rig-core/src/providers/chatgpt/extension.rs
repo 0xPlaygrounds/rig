@@ -1,4 +1,4 @@
-//! ChatGPT's typed request options and reply extras, keyed by
+//! ChatGPT's typed request options and reply keys, keyed by
 //! [`PROVIDER_NAME`](crate::providers::chatgpt::PROVIDER_NAME). The backend
 //! speaks only the Responses format, so its keys go to the
 //! `"openai.responses"` section. An `openai` entry is not read here. The
@@ -13,11 +13,8 @@
 //! # let _ = request;
 //! ```
 
-use serde_json::Value;
-
-use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
-use crate::message::Api;
-use crate::providers::openai::extension::{AccessPrograms, Envelope, ItemPhase};
+use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, Supports};
+use crate::providers::openai::extension::{AccessPrograms, OpenAiReply, OpenAiResponsesReply};
 
 /// ChatGPT's provider extension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,7 +22,6 @@ pub struct ChatGptExt;
 
 impl ProviderExtension for ChatGptExt {
     const PROVIDER: &'static str = crate::providers::chatgpt::PROVIDER_NAME;
-    type Extras = ChatGptExtras;
 }
 
 /// The keys the ChatGPT backend takes at the top level of a Responses
@@ -52,45 +48,41 @@ pub const CLIENT_METADATA: MapOpt<ChatGptResponses, String, String> =
 pub const ACCESS_PROGRAMS: Opt<ChatGptResponses, AccessPrograms> =
     Opt::new(ChatGptResponses(()), &["access_programs"]);
 
-/// The typed view of a ChatGPT reply: the terminal response object of its
-/// event stream. A field the reply does not carry is `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ChatGptExtras {
-    /// `/service_tier`: the tier that served the request.
-    pub service_tier: Option<String>,
-    /// `/reasoning/effort`: the effort the model used.
-    pub reasoning_effort: Option<String>,
-    /// `/reasoning/summary`: `auto`, `concise` or `detailed`.
-    pub reasoning_summary: Option<String>,
-    /// `/reasoning/mode`: `standard` or `pro`.
-    pub reasoning_mode: Option<String>,
-    /// `/reasoning/context`: `auto`, `all_turns` or `current_turn`.
-    pub reasoning_context: Option<String>,
-    /// `/prompt_cache_retention`: the backend keeps prompts for `24h`.
-    pub prompt_cache_retention: Option<String>,
-    /// `/incomplete_details/reason`, such as `max_output_tokens`.
-    pub incomplete_reason: Option<String>,
-    /// The `phase` of each `message` item in `/output`, which the reply's
-    /// `raw` rebuilds from the items the stream finished; `None` when the
-    /// output holds no message.
-    pub phases: Option<Vec<ItemPhase>>,
+impl Supports<OpenAiReply> for ChatGptExt {
+    const SECTION: &'static str = "openai.responses";
 }
 
-impl ReplyExtras for ChatGptExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        let envelope = Envelope::from_reply(raw)?;
-        Ok(Self {
-            service_tier: envelope.service_tier,
-            reasoning_effort: envelope.reasoning_effort,
-            reasoning_summary: envelope.reasoning_summary,
-            reasoning_mode: envelope.reasoning_mode,
-            reasoning_context: envelope.reasoning_context,
-            prompt_cache_retention: envelope.prompt_cache_retention,
-            incomplete_reason: envelope.incomplete_reason,
-            phases: envelope.phases,
-        })
-    }
+impl Supports<OpenAiResponsesReply> for ChatGptExt {
+    const SECTION: &'static str = "openai.responses";
+}
+
+/// ChatGPT's reply keys: OpenAI's Responses ones bound to [`ChatGptExt`],
+/// read from the terminal response object of its event stream.
+pub mod reply {
+    use super::ChatGptExt;
+    use crate::completion::BoundExtra;
+    use crate::providers::openai::extension::ItemPhase;
+    use crate::providers::openai::extension::reply as openai;
+
+    /// OpenAI's [`SERVICE_TIER`](openai::SERVICE_TIER) on ChatGPT.
+    pub const SERVICE_TIER: BoundExtra<ChatGptExt, String> = openai::SERVICE_TIER.on();
+    /// OpenAI's [`REASONING_EFFORT`](openai::REASONING_EFFORT) on ChatGPT.
+    pub const REASONING_EFFORT: BoundExtra<ChatGptExt, String> = openai::REASONING_EFFORT.on();
+    /// OpenAI's [`REASONING_SUMMARY`](openai::REASONING_SUMMARY) on ChatGPT.
+    pub const REASONING_SUMMARY: BoundExtra<ChatGptExt, String> = openai::REASONING_SUMMARY.on();
+    /// OpenAI's [`REASONING_MODE`](openai::REASONING_MODE) on ChatGPT.
+    pub const REASONING_MODE: BoundExtra<ChatGptExt, String> = openai::REASONING_MODE.on();
+    /// OpenAI's [`REASONING_CONTEXT`](openai::REASONING_CONTEXT) on ChatGPT.
+    pub const REASONING_CONTEXT: BoundExtra<ChatGptExt, String> = openai::REASONING_CONTEXT.on();
+    /// OpenAI's [`PROMPT_CACHE_RETENTION`](openai::PROMPT_CACHE_RETENTION)
+    /// on ChatGPT; the backend keeps prompts for `24h`.
+    pub const PROMPT_CACHE_RETENTION: BoundExtra<ChatGptExt, String> =
+        openai::PROMPT_CACHE_RETENTION.on();
+    /// OpenAI's [`INCOMPLETE_REASON`](openai::INCOMPLETE_REASON) on ChatGPT.
+    pub const INCOMPLETE_REASON: BoundExtra<ChatGptExt, String> = openai::INCOMPLETE_REASON.on();
+    /// OpenAI's [`PHASES`](openai::PHASES) on ChatGPT, read from the items
+    /// the stream finished.
+    pub const PHASES: BoundExtra<ChatGptExt, Vec<ItemPhase>> = openai::PHASES.on();
 }
 
 #[cfg(test)]

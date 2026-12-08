@@ -200,19 +200,7 @@ async fn the_agents_options_reach_the_request_and_a_runs_options_overlay_them() 
 
 /// Test-only providers: `alpha` and `beta`, each with one shared key.
 mod extension {
-    use rig_core::completion::{
-        Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
-    };
-    use rig_core::message::Api;
-    use serde_json::Value;
-
-    pub(super) struct NoExtras;
-
-    impl ReplyExtras for NoExtras {
-        fn from_reply(_api: &Api, _raw: &Value) -> Result<Self, serde_json::Error> {
-            Ok(Self)
-        }
-    }
+    use rig_core::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
     pub(super) struct Alpha;
     #[derive(Clone, Copy)]
@@ -220,7 +208,6 @@ mod extension {
 
     impl ProviderExtension for Alpha {
         const PROVIDER: &'static str = "alpha";
-        type Extras = NoExtras;
     }
     impl Supports<AlphaKeys> for Alpha {
         const SECTION: &'static str = SHARED;
@@ -235,7 +222,6 @@ mod extension {
 
     impl ProviderExtension for Beta {
         const PROVIDER: &'static str = "beta";
-        type Extras = NoExtras;
     }
     impl Supports<BetaKeys> for Beta {
         const SECTION: &'static str = SHARED;

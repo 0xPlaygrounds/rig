@@ -6,11 +6,11 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::completion::{CompletionRequest, CompletionResponse, ProviderOptions, Reasoning};
-use crate::providers::anthropic::extension::AnthropicExt;
+use crate::providers::anthropic::extension::reply as anthropic;
 use crate::providers::anthropic::wire::{AnthropicConfig, Messages, ZAI as MESSAGES_ZAI};
 use crate::providers::openai::wire::{Chat, OpenAIConfig, ZAI};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, chat_reply, encoded_body, reply_of,
+    assert_keys_reserve_no_leaf, body_of, chat_reply, encoded_body, extra_of, reply_of,
 };
 use crate::wire::{Mode, WireFrame};
 
@@ -67,11 +67,11 @@ fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
 #[tokio::test]
 async fn extras_from_a_built_reply() {
     let reply = reply_of(chat_wire(), chat_reply(json!({"request_id": "req-9"}))).await;
-    let extras = reply
-        .extras::<ZaiExt>()
-        .unwrap_or_else(|| panic!("a Z.AI reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.request_id.as_deref(), Some("req-9"));
+    assert_eq!(
+        extra_of(&reply, reply::REQUEST_ID).as_deref(),
+        Some("req-9")
+    );
+    assert_eq!(extra_of(&reply, reply::STOP_REASON), None);
 }
 
 fn messages_wire() -> Messages {
@@ -100,11 +100,14 @@ fn extras_read_the_messages_stop_fields() {
         "usage": {"input_tokens": 1, "output_tokens": 1}
     });
     let response = folded(&reply);
-    let extras = response
-        .extras::<ZaiExt>()
-        .expect("a Z.AI reply")
-        .expect("the extras read");
-    assert_eq!(extras.stop_reason.as_deref(), Some("stop_sequence"));
-    assert_eq!(extras.stop_sequence.as_deref(), Some("alpha"));
-    assert!(response.extras::<AnthropicExt>().is_none());
+    assert_eq!(
+        extra_of(&response, reply::STOP_REASON).as_deref(),
+        Some("stop_sequence")
+    );
+    assert_eq!(
+        extra_of(&response, reply::STOP_SEQUENCE).as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(extra_of(&response, reply::REQUEST_ID), None);
+    assert!(matches!(response.extra(anthropic::STOP_REASON), Ok(None)));
 }

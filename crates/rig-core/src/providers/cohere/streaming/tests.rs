@@ -881,7 +881,6 @@ fn the_cost_prices_the_billed_units() {
 /// (`cohere/native/documents_ground_a_streamed_answer_with_citations.yaml`).
 #[test]
 fn a_streamed_reply_without_a_plan_rebuilds_no_tool_plan() {
-    use crate::completion::ReplyExtras;
     let start = json!({"id": "c1", "type": "message-start", "delta": {"message": {
         "citations": [], "content": [], "role": "assistant", "tool_calls": [], "tool_plan": ""}}});
     let frames = vec![
@@ -895,11 +894,16 @@ fn a_streamed_reply_without_a_plan_rebuilds_no_tool_plan() {
     assert_eq!(streamed.pointer("/message/tool_plan"), None, "{streamed}");
     let unary = json!({"id": "c1", "finish_reason": "COMPLETE", "usage": usage(),
         "message": {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}});
-    let api = crate::message::Api::from_static(crate::providers::cohere::chat::API);
     let extras = |raw: &Value| {
-        crate::providers::cohere::extension::CohereExtras::from_reply(&api, raw)
-            .expect("the extras read")
-            .tool_plan
+        let reply = crate::test_utils::provider_extensions::raw_reply(
+            crate::providers::cohere::chat::API,
+            crate::providers::cohere::PROVIDER_NAME,
+            raw.clone(),
+        );
+        crate::test_utils::provider_extensions::extra_of(
+            &reply,
+            crate::providers::cohere::extension::reply::TOOL_PLAN,
+        )
     };
     assert_eq!(extras(&streamed), None);
     assert_eq!(extras(&streamed), extras(&unary));

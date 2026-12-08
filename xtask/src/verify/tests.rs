@@ -830,14 +830,14 @@ fn a_decoder_names_no_extension_module_in_any_import_form() {
         "use crate::providers::openrouter::{extension as ext};",
         "use crate::providers::openrouter::{self, extension::*};",
         "use super::super::openrouter::extension;",
-        "use crate::providers::openrouter::extension::OpenRouterExtras as Extras;",
+        "use crate::providers::openrouter::extension::reply::COST as Cost;",
         "use crate::providers::openrouter as or;
-         fn read(extras: or::extension::OpenRouterExtras) {}",
+         fn read(schema: or::extension::OpenRouterShared) {}",
         "use crate::providers::*;
-         fn read(extras: openrouter::extension::OpenRouterExtras) {}",
-        "type Extras = crate::providers::openrouter::extension::OpenRouterExtras;",
+         fn read(schema: openrouter::extension::OpenRouterShared) {}",
+        "type Schema = crate::providers::openrouter::extension::OpenRouterShared;",
         "fn read(reply: &CompletionResponse) {
-             let extras = reply.extras::<crate::providers::openrouter::extension::OpenRouterExt>();
+             let cost = reply.extra(crate::providers::openrouter::extension::reply::COST);
          }",
         "macro_rules! extras { ($i:ident) => { crate::providers::openrouter::extension::$i } }",
         "macro_rules! extras { ($i:ident) => { super::extension::$i } }",
@@ -858,13 +858,13 @@ fn a_decoder_names_no_extension_module_in_any_import_form() {
 fn a_decoder_names_no_extension_trait_in_any_import_form() {
     for source in [
         "use crate::completion::provider_options::ProviderExtension as Ext;",
-        "use crate::completion::{ReplyExtras, CompletionResponse};",
+        "use crate::completion::{ProviderExtension, CompletionResponse};",
         "use crate::completion::provider_options::{self as po};
          fn read<P: po::ProviderExtension>(raw: &Value) {}",
         "use crate::completion::*;
          fn read<P: ProviderExtension>(raw: &Value) {}",
         "use crate::completion::*;
-         impl ReplyExtras for Usage {}",
+         impl ProviderExtension for Usage {}",
     ] {
         assert!(!decoding(CHAT, source).is_empty(), "{source}");
     }
@@ -875,6 +875,35 @@ fn a_decoder_names_no_extension_trait_in_any_import_form() {
          fn read<P: Ext>(raw: &Value) {}",
     );
     assert_eq!(aliased.len(), 2, "{aliased:?}");
+}
+
+#[test]
+fn a_decoder_reads_no_reply_key_through_a_generic_helper() {
+    for source in [
+        "use crate::completion::ExtraKey;
+         fn read(response: &CompletionResponse, key: impl ExtraKey) { let _ = response.extra(key); }",
+        "fn read<K: crate::completion::ExtraKey>(response: &CompletionResponse, key: K) {
+             let _ = response.extra(key);
+         }",
+        "use crate::completion::{BoundExtra, Extra};
+         fn read<S, V>(key: Extra<S, V>, bound: BoundExtra<S, V>) {}",
+    ] {
+        assert!(!decoding(CHAT, source).is_empty(), "{source}");
+    }
+    // A test module reads reply keys freely.
+    assert_eq!(
+        decoding(
+            CHAT,
+            "#[cfg(test)]
+             mod tests {
+                 use crate::completion::ExtraKey;
+                 fn read(response: &CompletionResponse, key: impl ExtraKey) {
+                     let _ = response.extra(key);
+                 }
+             }",
+        ),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -945,7 +974,7 @@ fn what_the_decode_path_may_still_write() {
     for source in [
         "pub mod extension;",
         "mod extension {
-             use crate::completion::{ProviderExtension, ReplyExtras};
+             use crate::completion::ProviderExtension;
              pub struct OpenRouter;
          }",
         "fn suffix(path: &std::path::Path) -> bool {
@@ -976,7 +1005,7 @@ fn an_extension_item_is_re_exported_nowhere() {
     }
     for source in [
         "use rig_core::providers::openrouter::extension::OpenRouterExt;",
-        "pub use rig_core::completion::{ProviderExtension, ReplyExtras};",
+        "pub use rig_core::completion::{Extra, ProviderExtension};",
         "pub use rig_core::providers;",
     ] {
         assert!(reexports(source).is_empty(), "{source}");

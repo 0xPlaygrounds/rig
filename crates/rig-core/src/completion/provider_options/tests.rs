@@ -1,4 +1,4 @@
-//! The provider-options layer and typed reply extras, through test-only
+//! The provider-options layer and typed reply keys, through test-only
 //! keys for a fake provider with two routes, `fake.chat` and
 //! `fake.responses`, and the typed keys of real providers.
 
@@ -62,29 +62,12 @@ const TRUNCATION: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["tr
 const SUMMARY: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["reasoning", "summary"]);
 const MODE: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["reasoning", "mode"]);
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
-struct FakeExtras {
-    route: String,
-    cost: Option<f64>,
-}
-
-impl ReplyExtras for FakeExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            route: api.as_str().to_owned(),
-            cost: Option::<f64>::deserialize(raw.get("cost").unwrap_or(&Value::Null))?,
-        })
-    }
-}
-
 impl ProviderExtension for Fake {
     const PROVIDER: &'static str = "fake";
-    type Extras = FakeExtras;
 }
 
 impl ProviderExtension for Other {
     const PROVIDER: &'static str = "other";
-    type Extras = FakeExtras;
 }
 
 /// A value whose `Serialize` fails.
@@ -651,52 +634,81 @@ fn reply(provider: &str, raw: Value) -> CompletionResponse {
     )
 }
 
+const COST: Extra<FakeShared, f64> = Extra::new(FakeShared(()), &["usage", "cost"]);
+const FIRST_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "0"]);
+const ALL_TAGS: Extra<FakeShared, Vec<String>> = Extra::new(FakeShared(()), &["tags"]);
+const CHAT_ONLY: Extra<FakeChat, String> = Extra::new(FakeChat(()), &["other"]);
+const TAG_COUNT: Extra<FakeShared, usize> =
+    Extra::with_decoder(FakeShared(()), &["tags"], |tags| {
+        Ok(tags.as_array().map(Vec::len))
+    });
+
+/// A reply key reads its one field of its own provider's reply on its own
+/// routes: `None` for another provider, another route, or an absent,
+/// `null` or empty value, and an error for a value of another type.
 #[test]
-fn extras_are_read_only_from_the_providers_own_reply() {
-    let reply = reply("fake", json!({"cost": 0.25}));
-    let extras = reply
-        .extras::<Fake>()
-        .map(|extras| extras.unwrap_or_else(|error| panic!("{error}")));
-    assert_eq!(
-        extras,
-        Some(FakeExtras {
-            route: "fake.responses".to_owned(),
-            cost: Some(0.25),
-        })
+fn a_reply_key_reads_its_field_of_its_providers_reply_on_its_routes() {
+    let own = reply(
+        "fake",
+        json!({"usage": {"cost": 0.25}, "tags": ["a", "b"], "other": "broken"}),
     );
-    assert!(reply.extras::<Other>().is_none());
+    assert_eq!(own.extra(COST).ok().flatten(), Some(0.25));
+    assert_eq!(own.extra(COST.on::<Fake>()).ok().flatten(), Some(0.25));
+    assert_eq!(own.extra(FIRST_TAG).ok().flatten().as_deref(), Some("a"));
+    assert_eq!(own.extra(TAG_COUNT).ok().flatten(), Some(2));
+    assert!(matches!(own.extra(CHAT_ONLY), Ok(None)));
+    assert!(matches!(own.extra(COST.on::<Other>()), Ok(None)));
+    assert_eq!(
+        reply("other", json!({"usage": {"cost": 0.5}}))
+            .extra(COST.on::<Other>())
+            .ok()
+            .flatten(),
+        Some(0.5)
+    );
+
+    for raw in [
+        json!({}),
+        json!({"usage": null}),
+        json!({"usage": {"cost": null}}),
+    ] {
+        assert!(matches!(reply("fake", raw).extra(COST), Ok(None)));
+    }
+    let empty = reply("fake", json!({"tags": []}));
+    assert!(matches!(empty.extra(ALL_TAGS), Ok(None)));
+    assert!(matches!(empty.extra(FIRST_TAG), Ok(None)));
+    assert!(matches!(empty.extra(TAG_COUNT), Ok(None)));
+    assert!(matches!(
+        reply("fake", json!({"usage": "bad"})).extra(COST),
+        Ok(None)
+    ));
+    assert!(
+        reply("fake", json!({"usage": {"cost": "free"}}))
+            .extra(COST)
+            .is_err()
+    );
 }
 
-#[test]
-fn extras_of_the_wrong_shape_are_an_error() {
-    let reply = reply("fake", json!({"cost": "free"}));
-    assert!(matches!(reply.extras::<Fake>(), Some(Err(_))));
-}
+const ODD_KEY: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["a~b", "c/d"]);
+const LEADING_ZERO: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "01"]);
+const SIGNED: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "+1"]);
+const SECOND_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "1"]);
 
+/// A path segment is an object key as written, `~` and `/` included, and
+/// indexes a list only as an RFC 6901 array index.
 #[test]
-fn lossy_extras_are_the_view_or_the_empty_one() {
-    let own = reply("fake", json!({"cost": 0.25}));
+fn a_reply_key_reads_literal_keys_and_only_canonical_indices() {
+    let odd = reply("fake", json!({"a~b": {"c/d": "found"}}));
+    assert_eq!(odd.extra(ODD_KEY).ok().flatten().as_deref(), Some("found"));
+    let tags = reply("fake", json!({"tags": ["a", "b"]}));
+    assert_eq!(tags.extra(SECOND_TAG).ok().flatten().as_deref(), Some("b"));
+    assert!(matches!(tags.extra(LEADING_ZERO), Ok(None)));
+    assert!(matches!(tags.extra(SIGNED), Ok(None)));
+    let keyed = reply("fake", json!({"tags": {"01": "x", "+1": "y"}}));
     assert_eq!(
-        own.extras_lossy::<Fake>(),
-        FakeExtras {
-            route: "fake.responses".to_owned(),
-            cost: Some(0.25),
-        }
+        keyed.extra(LEADING_ZERO).ok().flatten().as_deref(),
+        Some("x")
     );
-    assert_eq!(own.extras_lossy::<Other>(), FakeExtras::default());
-
-    let capture = crate::test_utils::TraceCapture::default();
-    let wrong = reply("fake", json!({"cost": "free"}));
-    let extras =
-        tracing::subscriber::with_default(capture.subscriber(), || wrong.extras_lossy::<Fake>());
-    assert_eq!(extras, FakeExtras::default());
-    let logged = capture
-        .events()
-        .into_iter()
-        .filter(|event| event.level == tracing::Level::DEBUG)
-        .filter(|event| event.fields.get("provider") == Some(&json!("fake")))
-        .count();
-    assert_eq!(logged, 1);
+    assert_eq!(keyed.extra(SIGNED).ok().flatten().as_deref(), Some("y"));
 }
 
 /// A request and what carries one stay unwind safe with provider options

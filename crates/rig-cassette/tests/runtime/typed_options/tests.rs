@@ -1458,15 +1458,15 @@ mod catalog_validation {
 }
 
 mod typed_extras_unary {
-    //! Vendor reply fields read through `extras::<P>()` from recorded unary
+    //! Vendor reply fields read through `extra(key)` from recorded unary
     //! replies, with no indexing into `raw`.
 
     use rig::completion::{CompletionRequest, CompletionResponse};
     use rig::driver::Transport;
     use rig::providers::deepseek::DEEPSEEK_FLASH;
-    use rig::providers::deepseek::extension::DeepSeekExt;
+    use rig::providers::deepseek::extension::reply as deepseek_keys;
     use rig::providers::openai::wire::{Chat, DEEPSEEK, OPENROUTER, OpenAIConfig};
-    use rig::providers::openrouter::extension::OpenRouterExt;
+    use rig::providers::openrouter::extension::reply;
     use rig::test_utils::RecordingHttpClient;
     use rig_core::operation::Completion;
     use rig_core::wire::Wire;
@@ -1524,14 +1524,23 @@ mod typed_extras_unary {
             prompt(),
         )
         .await;
-        let extras = openrouter_reply
-            .extras::<OpenRouterExt>()
-            .expect("an OpenRouter reply has OpenRouter extras")
-            .expect("the extras deserialize");
-        assert_eq!(extras.provider.as_deref(), Some("Azure"));
-        assert_eq!(extras.cost, Some(2.7e-6));
-        assert_eq!(extras.native_finish_reason.as_deref(), Some("stop"));
-        assert!(openrouter_reply.extras::<DeepSeekExt>().is_none());
+        let read = |key| openrouter_reply.extra(key).expect("the field reads");
+        assert_eq!(read(reply::PROVIDER).as_deref(), Some("Azure"));
+        assert_eq!(
+            openrouter_reply.extra(reply::COST).ok().flatten(),
+            Some(2.7e-6)
+        );
+        assert_eq!(
+            openrouter_reply
+                .extra(reply::NATIVE_FINISH_REASON)
+                .expect("the field reads")
+                .as_deref(),
+            Some("stop")
+        );
+        assert!(matches!(
+            openrouter_reply.extra(deepseek_keys::PROMPT_CACHE_HIT_TOKENS),
+            Ok(None)
+        ));
 
         let deepseek_reply = unary(
             deepseek(),
@@ -1539,26 +1548,28 @@ mod typed_extras_unary {
             prompt(),
         )
         .await;
-        let extras = deepseek_reply
-            .extras::<DeepSeekExt>()
-            .expect("a DeepSeek reply has DeepSeek extras")
-            .expect("the extras deserialize");
-        assert_eq!(extras.prompt_cache_hit_tokens, Some(256));
-        assert_eq!(extras.prompt_cache_miss_tokens, Some(247));
-        assert!(deepseek_reply.extras::<OpenRouterExt>().is_none());
+        assert_eq!(
+            [
+                deepseek_keys::PROMPT_CACHE_HIT_TOKENS,
+                deepseek_keys::PROMPT_CACHE_MISS_TOKENS,
+            ]
+            .map(|key| deepseek_reply.extra(key).expect("the field reads")),
+            [Some(256), Some(247)]
+        );
+        assert!(matches!(deepseek_reply.extra(reply::COST), Ok(None)));
     }
 }
 
 mod anthropic_extras_both_ways {
-    //! Anthropic's extras from recorded pairs, one prompt answered unary and
-    //! streamed: a streamed reply's `raw` is the unary `Message`, so one
-    //! `Extras` type reads both.
+    //! Anthropic's reply keys from recorded pairs, one prompt answered unary
+    //! and streamed: a streamed reply's `raw` is the unary `Message`, so one
+    //! key reads both.
 
     use bytes::Bytes;
     use futures::StreamExt;
     use rig::completion::{CompletionRequest, CompletionResponse};
     use rig::providers::anthropic::completion::{CLAUDE_HAIKU_4_5, CLAUDE_SONNET_4_6};
-    use rig::providers::anthropic::extension::{AnthropicExt, AnthropicExtras, CacheCreation};
+    use rig::providers::anthropic::extension::{CacheCreation, reply};
     use rig::providers::anthropic::wire::AnthropicConfig;
     use rig::test_utils::MockStreamingClient;
     use rig_test_support::cassette_models::AnthropicModels;
@@ -1591,12 +1602,12 @@ mod anthropic_extras_both_ways {
         stream.finish().await.expect("the recorded stream ends")
     }
 
-    /// The extras of the unary and the streamed recording of one turn.
-    async fn both_ways(
-        model: &str,
-        unary_scenario: &str,
-        streamed_scenario: &str,
-    ) -> [AnthropicExtras; 2] {
+    /// The text fields read: stop reason and sequence, service tier and
+    /// inference geography, then the cache writes.
+    type Fields = ([Option<String>; 4], Option<CacheCreation>);
+
+    /// The fields of the unary and the streamed recording of one turn.
+    async fn both_ways(model: &str, unary_scenario: &str, streamed_scenario: &str) -> [Fields; 2] {
         let from_body = unary(
             messages(model),
             recorded_body("anthropic", unary_scenario, 0),
@@ -1608,11 +1619,18 @@ mod anthropic_extras_both_ways {
             recorded_body("anthropic", streamed_scenario, 0),
         )
         .await;
-        [from_body, from_stream].map(|reply| {
-            reply
-                .extras::<AnthropicExt>()
-                .expect("an Anthropic reply has Anthropic extras")
-                .expect("the extras deserialize")
+        [from_body, from_stream].map(|response| {
+            let text = [
+                reply::STOP_REASON,
+                reply::STOP_SEQUENCE,
+                reply::SERVICE_TIER,
+                reply::INFERENCE_GEO,
+            ]
+            .map(|key| response.extra(key).expect("the field reads"));
+            let cache = response
+                .extra(reply::CACHE_CREATION)
+                .expect("the field reads");
+            (text, cache)
         })
     }
 
@@ -1624,11 +1642,12 @@ mod anthropic_extras_both_ways {
             "raw_stream_capture_matrix/raw_exposes_stop_sequence",
         )
         .await;
-        assert_eq!(from_stream.stop_reason.as_deref(), Some("stop_sequence"));
-        assert_eq!(from_stream.stop_sequence.as_deref(), Some("alpha"));
-        assert_eq!(from_stream.service_tier.as_deref(), Some("standard"));
-        assert_eq!(from_stream.inference_geo.as_deref(), Some("not_available"));
-        assert_eq!(from_stream.cache_creation, Some(CacheCreation::default()));
+        let text = |fields: &Fields| fields.0.clone().map(|field| field.unwrap_or_default());
+        assert_eq!(
+            text(&from_stream),
+            ["stop_sequence", "alpha", "standard", "not_available"]
+        );
+        assert_eq!(from_stream.1, Some(CacheCreation::default()));
         assert_eq!(from_stream, from_body);
 
         let [from_body, from_stream] = both_ways(
@@ -1637,22 +1656,23 @@ mod anthropic_extras_both_ways {
             "raw_stream_capture_matrix/terminal_raw_round_trips_for_thinking_stream",
         )
         .await;
-        assert_eq!(from_stream.stop_reason.as_deref(), Some("end_turn"));
-        assert_eq!(from_stream.inference_geo.as_deref(), Some("global"));
+        let [stop_reason, _, _, inference_geo] = &from_stream.0;
+        assert_eq!(stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(inference_geo.as_deref(), Some("global"));
         assert_eq!(from_stream, from_body);
     }
 }
 
 mod typed_extras_streamed {
-    //! The same extras from recorded streams: a streamed reply's `raw` is the
-    //! unary document, so one `Extras` type reads both.
+    //! The same reply keys from recorded streams: a streamed reply's `raw` is
+    //! the unary document, so one key reads both.
 
     use bytes::Bytes;
     use futures::StreamExt;
     use rig::completion::{CompletionRequest, CompletionResponse};
     use rig::driver::Transport;
-    use rig::providers::deepseek::extension::DeepSeekExt;
-    use rig::providers::openrouter::extension::OpenRouterExt;
+    use rig::providers::deepseek::extension::reply as deepseek_keys;
+    use rig::providers::openrouter::extension::reply;
     use rig::test_utils::MockStreamingClient;
     use rig_core::operation::Completion;
     use rig_core::wire::Wire;
@@ -1690,27 +1710,36 @@ mod typed_extras_streamed {
 
     #[tokio::test]
     async fn the_same_extras_from_streamed_recordings() {
-        let from_stream = streamed(
-            openrouter(),
-            recorded_body("openrouter", OPENROUTER_STREAMED, 0),
-            prompt(),
-        )
-        .await
-        .extras::<OpenRouterExt>()
-        .expect("an OpenRouter reply has OpenRouter extras")
-        .expect("the extras deserialize");
-        let from_body = unary(
-            openrouter(),
-            recorded_body("openrouter", OPENROUTER_UNARY, 0),
-            prompt(),
-        )
-        .await
-        .extras::<OpenRouterExt>()
-        .expect("an OpenRouter reply has OpenRouter extras")
-        .expect("the extras deserialize");
-        assert_eq!(from_stream.provider.as_deref(), Some("Azure"));
-        assert_eq!(from_stream.cost, Some(2.7e-6));
-        assert_eq!(from_stream.native_finish_reason.as_deref(), Some("stop"));
+        let fields = |response: CompletionResponse| {
+            let text = [
+                response.extra(reply::PROVIDER),
+                response.extra(reply::NATIVE_FINISH_REASON),
+                response.extra(reply::SERVICE_TIER),
+                response.extra(reply::SYSTEM_FINGERPRINT),
+            ]
+            .map(|field| field.expect("the field reads"));
+            (text, response.extra(reply::COST).expect("the field reads"))
+        };
+        let from_stream = fields(
+            streamed(
+                openrouter(),
+                recorded_body("openrouter", OPENROUTER_STREAMED, 0),
+                prompt(),
+            )
+            .await,
+        );
+        let from_body = fields(
+            unary(
+                openrouter(),
+                recorded_body("openrouter", OPENROUTER_UNARY, 0),
+                prompt(),
+            )
+            .await,
+        );
+        let [provider, native_finish_reason, _, _] = &from_stream.0;
+        assert_eq!(provider.as_deref(), Some("Azure"));
+        assert_eq!(from_stream.1, Some(2.7e-6));
+        assert_eq!(native_finish_reason.as_deref(), Some("stop"));
         assert_eq!(from_stream, from_body);
 
         let deepseek_reply = streamed(
@@ -1719,12 +1748,14 @@ mod typed_extras_streamed {
             prompt(),
         )
         .await;
-        let extras = deepseek_reply
-            .extras::<DeepSeekExt>()
-            .expect("a DeepSeek reply has DeepSeek extras")
-            .expect("the extras deserialize");
-        assert_eq!(extras.prompt_cache_hit_tokens, Some(4864));
-        assert_eq!(extras.prompt_cache_miss_tokens, Some(202));
+        assert_eq!(
+            [
+                deepseek_keys::PROMPT_CACHE_HIT_TOKENS,
+                deepseek_keys::PROMPT_CACHE_MISS_TOKENS,
+            ]
+            .map(|key| deepseek_reply.extra(key).expect("the field reads")),
+            [Some(4864), Some(202)]
+        );
     }
 }
 

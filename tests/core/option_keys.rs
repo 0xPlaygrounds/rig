@@ -8,10 +8,18 @@
 //! The keys are `pub const` items of type `Opt<S, _>` or `MapOpt<S, _, _>`,
 //! so no type lists them. This guard walks the provider sources, reads each
 //! key's schema and path and each `impl Supports<S> for P` section, and
-//! checks every provider's keys pairwise. A section it cannot resolve, or a
-//! schema a provider supports with no key, fails the guard.
+//! checks every provider's keys pairwise. A section is a literal, `SHARED`,
+//! or a string constant declared once with one value anywhere in the
+//! sources. A section it cannot resolve, or a schema a provider supports
+//! with no key, fails the guard.
+//!
+//! Reply keys, `pub const` items of type `Extra<S, _>`, read rather than
+//! write, so they may overlap; each needs a literal path of non-empty
+//! segments and a schema some provider supports, and every provider reads
+//! some. Every schema is a witness only its own crate can make: a `Copy`
+//! tuple struct of one `()` field that is not `pub`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use syn::visit::Visit;
@@ -37,10 +45,17 @@ struct Key {
 #[derive(Default)]
 struct Declared {
     keys: Vec<Key>,
+    /// The reply keys.
+    extras: Vec<Key>,
     /// `(provider, schema, section expression)`.
     supports: Vec<(String, String, syn::Expr)>,
-    /// The file's `const NAME: &str = "..."` items.
-    strings: BTreeMap<String, String>,
+    /// The `const NAME: &str = "..."` items.
+    strings: Vec<(String, String)>,
+    /// The providers with an `impl ProviderExtension`.
+    providers: Vec<String>,
+    /// Each tuple struct, and whether it is a witness: it derives `Copy`
+    /// and holds one `()` field that is not `pub`.
+    witnesses: BTreeMap<String, bool>,
 }
 
 impl<'ast> Visit<'ast> for Declared {
@@ -51,14 +66,44 @@ impl<'ast> Visit<'ast> for Declared {
             ..
         }) = item.expr.as_ref()
         {
-            self.strings.insert(name.clone(), value.value());
+            self.strings.push((name.clone(), value.value()));
         }
-        if let Some(schema) = key_schema(&item.ty) {
+        if let Some((kind, schema)) = key_schema(&item.ty) {
             let path = key_path(&item.expr)
                 .unwrap_or_else(|| panic!("key `{name}`: its path is not a literal array"));
             assert!(!path.is_empty(), "key `{name}` has an empty path");
-            self.keys.push(Key { name, schema, path });
+            assert!(
+                path.iter().all(|segment| !segment.is_empty()),
+                "key `{name}` has an empty segment"
+            );
+            let key = Key { name, schema, path };
+            if kind == "Extra" {
+                self.extras.push(key);
+            } else {
+                self.keys.push(key);
+            }
         }
+    }
+
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        let syn::Fields::Unnamed(fields) = &item.fields else {
+            return;
+        };
+        let unit_field = fields.unnamed.len() == 1
+            && fields.unnamed.iter().all(|field| {
+                !matches!(field.vis, syn::Visibility::Public(_))
+                    && matches!(&field.ty, syn::Type::Tuple(unit) if unit.elems.is_empty())
+            });
+        let copy = item.attrs.iter().any(|attr| {
+            attr.path().is_ident("derive")
+                && attr
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                    )
+                    .is_ok_and(|derives| derives.iter().any(|path| path.is_ident("Copy")))
+        });
+        self.witnesses
+            .insert(item.ident.to_string(), unit_field && copy);
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
@@ -68,6 +113,11 @@ impl<'ast> Visit<'ast> for Declared {
         let Some(last) = trait_path.segments.last() else {
             return;
         };
+        if last.ident == "ProviderExtension" {
+            self.providers
+                .extend(type_name(&item.self_ty).filter(|name| !name.is_empty()));
+            return;
+        }
         if last.ident != "Supports" {
             return;
         }
@@ -108,21 +158,24 @@ fn first_type_arg(arguments: &syn::PathArguments) -> Option<String> {
     })
 }
 
-/// The schema of a key's type, `Opt<S, _>` or `MapOpt<S, _, _>`.
-fn key_schema(ty: &syn::Type) -> Option<String> {
+/// The kind and schema of a key's type, `Opt<S, _>`, `MapOpt<S, _, _>` or
+/// `Extra<S, _>`.
+fn key_schema(ty: &syn::Type) -> Option<(String, String)> {
     let syn::Type::Path(path) = ty else {
         return None;
     };
     let last = path.path.segments.last()?;
-    if last.ident != "Opt" && last.ident != "MapOpt" {
+    let kind = last.ident.to_string();
+    if !["Opt", "MapOpt", "Extra"].contains(&kind.as_str()) {
         return None;
     }
-    first_type_arg(&last.arguments)
+    Some((kind, first_type_arg(&last.arguments)?))
 }
 
 /// The path array a key's constructor takes after its schema, as in
 /// `Opt::new(Schema(()), &["a", "b"])`, `Opt::with_encoder(Schema(()),
-/// &["a"], encode)` or `MapOpt::new(Schema(()), &["a"])`.
+/// &["a"], encode)`, `MapOpt::new(Schema(()), &["a"])` or
+/// `Extra::with_decoder(Schema(()), &["a"], decode)`.
 fn key_path(expr: &syn::Expr) -> Option<Vec<String>> {
     let syn::Expr::Call(call) = expr else {
         return None;
@@ -146,9 +199,13 @@ fn key_path(expr: &syn::Expr) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The section `expr` names: a literal, `SHARED`, or a string constant of
-/// the same file.
-fn section(expr: &syn::Expr, strings: &BTreeMap<String, String>) -> Option<String> {
+/// The section `expr` names: a literal, `SHARED`, a string constant of the
+/// same file, or one declared with one value in all the sources.
+fn section(
+    expr: &syn::Expr,
+    local: &BTreeMap<String, String>,
+    strings: &BTreeMap<String, Option<String>>,
+) -> Option<String> {
     match expr {
         syn::Expr::Lit(syn::ExprLit {
             lit: syn::Lit::Str(value),
@@ -159,7 +216,10 @@ fn section(expr: &syn::Expr, strings: &BTreeMap<String, String>) -> Option<Strin
             if name == "SHARED" {
                 return Some("*".to_owned());
             }
-            strings.get(&name).cloned()
+            local
+                .get(&name)
+                .cloned()
+                .or_else(|| strings.get(&name).cloned().flatten())
         }
         _ => None,
     }
@@ -201,7 +261,12 @@ fn overlap(a: &[String], b: &[String]) -> bool {
 fn every_providers_keys_are_prefix_free() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut keys: BTreeMap<String, Vec<Key>> = BTreeMap::new();
-    let mut supports: Vec<(String, String, String)> = Vec::new();
+    let mut extras: BTreeMap<String, Vec<Key>> = BTreeMap::new();
+    let mut sections = Vec::new();
+    // A name declared with two values resolves to none.
+    let mut strings: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut providers: Vec<String> = Vec::new();
+    let mut witnesses: BTreeMap<String, bool> = BTreeMap::new();
     for dir in SOURCES {
         for file in rust_files(&root.join(dir)) {
             let text = std::fs::read_to_string(&file)
@@ -213,28 +278,92 @@ fn every_providers_keys_are_prefix_free() {
             for key in declared.keys {
                 keys.entry(key.schema.clone()).or_default().push(key);
             }
-            for (provider, schema, expr) in declared.supports {
-                let section = section(&expr, &declared.strings).unwrap_or_else(|| {
-                    panic!(
-                        "{}: the SECTION of `impl Supports<{schema}> for {provider}` does not resolve",
-                        file.display()
-                    )
-                });
-                supports.push((provider, schema, section));
+            for key in declared.extras {
+                extras.entry(key.schema.clone()).or_default().push(key);
             }
+            let local: BTreeMap<String, String> = declared.strings.iter().cloned().collect();
+            for (name, value) in declared.strings {
+                strings
+                    .entry(name)
+                    .and_modify(|known| {
+                        if known.as_ref() != Some(&value) {
+                            *known = None;
+                        }
+                    })
+                    .or_insert(Some(value));
+            }
+            for (provider, schema, expr) in declared.supports {
+                sections.push((file.clone(), local.clone(), provider, schema, expr));
+            }
+            providers.extend(declared.providers);
+            witnesses.extend(declared.witnesses);
         }
     }
+    let supports: Vec<(String, String, String)> = sections
+        .into_iter()
+        .map(|(file, local, provider, schema, expr)| {
+            let section = section(&expr, &local, &strings).unwrap_or_else(|| {
+                panic!(
+                    "{}: the SECTION of `impl Supports<{schema}> for {provider}` does not resolve",
+                    file.display()
+                )
+            });
+            (provider, schema, section)
+        })
+        .collect();
+
+    let forgeable: BTreeSet<&str> = keys
+        .keys()
+        .chain(extras.keys())
+        .chain(supports.iter().map(|(_, schema, _)| schema))
+        .filter(|schema| witnesses.get(*schema) != Some(&true))
+        .map(String::as_str)
+        .collect();
+    assert!(
+        forgeable.is_empty(),
+        "schemas that are not a `Copy` struct of one private `()`: {forgeable:?}"
+    );
+    let silent: Vec<&str> = providers
+        .iter()
+        .filter(|provider| {
+            !supports
+                .iter()
+                .any(|(reader, schema, _)| reader == *provider && extras.contains_key(schema))
+        })
+        .map(String::as_str)
+        .collect();
+    assert!(silent.is_empty(), "providers with no reply key: {silent:?}");
+    assert!(
+        providers.len() >= 25,
+        "only {} providers found",
+        providers.len()
+    );
 
     let mut by_provider: BTreeMap<&str, Vec<(&str, &Key)>> = BTreeMap::new();
     for (provider, schema, section) in &supports {
-        let schema_keys = keys
-            .get(schema)
-            .unwrap_or_else(|| panic!("{provider} supports `{schema}`, which declares no key"));
-        by_provider
-            .entry(provider)
-            .or_default()
-            .extend(schema_keys.iter().map(|key| (section.as_str(), key)));
+        assert!(
+            keys.contains_key(schema) || extras.contains_key(schema),
+            "{provider} supports `{schema}`, which declares no key"
+        );
+        by_provider.entry(provider).or_default().extend(
+            keys.get(schema)
+                .into_iter()
+                .flatten()
+                .map(|key| (section.as_str(), key)),
+        );
     }
+    let unread: Vec<&str> = extras
+        .values()
+        .flatten()
+        .filter(|key| !supports.iter().any(|(_, schema, _)| *schema == key.schema))
+        .map(|key| key.name.as_str())
+        .collect();
+    assert!(
+        unread.is_empty(),
+        "reply keys no provider reads: {unread:?}"
+    );
+    let replies: usize = extras.values().map(Vec::len).sum();
+    assert!(replies >= 120, "only {replies} reply keys found");
     let declared: usize = keys.values().map(Vec::len).sum();
     assert!(declared >= 150, "only {declared} keys found");
     assert!(

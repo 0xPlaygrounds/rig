@@ -17,8 +17,7 @@ use rig::completion::{CompletionRequest, CompletionResponse};
 use rig::message::{AssistantContent, SourceLocation};
 use rig::providers::gemini::Gemini;
 use rig::providers::gemini::extension::{
-    self as gemini, DeepResearchConfig, GeminiExt, InteractionStatus, ThinkingSummaries,
-    Visualization,
+    self as gemini, DeepResearchConfig, InteractionStatus, ThinkingSummaries, Visualization, reply,
 };
 use rig::providers::gemini::interactions_api::streaming::StreamCursor;
 use rig::providers::gemini::interactions_api::{
@@ -111,10 +110,7 @@ async fn stream(gemini: &Gemini, id: &str) -> Result<()> {
 async fn poll(gemini: &Gemini, id: &str) -> Result<CompletionResponse> {
     loop {
         let interaction = gemini.interaction(id).call(read()).await?;
-        let status = interaction
-            .extras::<GeminiExt>()
-            .transpose()?
-            .and_then(|extras| extras.status);
+        let status = interaction.extra(reply::STATUS)?;
         match status {
             Some(InteractionStatus::InProgress | InteractionStatus::Queued) => {
                 println!("Still researching; polling again in {POLL_INTERVAL:?}");

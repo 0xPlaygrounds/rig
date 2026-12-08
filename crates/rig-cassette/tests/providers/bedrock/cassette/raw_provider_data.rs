@@ -7,7 +7,7 @@
 //! only the trace says which policy fired and on what text.
 
 use rig::bedrock;
-use rig::bedrock::extension::{self as bedrock_ext, BedrockExt, Guardrail, GuardrailTrace};
+use rig::bedrock::extension::{self as bedrock_ext, Guardrail, GuardrailTrace, reply};
 use rig::completion::CompletionRequest;
 use serde_json::Value;
 
@@ -21,8 +21,7 @@ const GUARDRAIL_VERSION: &str = "DRAFT";
 
 /// Recorded against a guardrail that blocks a specific phrase: Bedrock stops
 /// the turn with `guardrail_intervened` and explains itself in `trace`,
-/// which `raw` carries as Bedrock sent it, and the typed extras
-/// read.
+/// which `raw` carries as Bedrock sent it, and the reply keys read.
 #[tokio::test]
 async fn guardrail_trace_survives_into_raw() {
     with_bedrock_cassette(
@@ -56,13 +55,17 @@ async fn guardrail_trace_survives_into_raw() {
                 "expected the input assessment naming the policy that fired"
             );
 
-            let extras = response
-                .extras::<BedrockExt>()
-                .expect("a Bedrock reply")
-                .expect("the extras read");
-            assert_eq!(extras.stop_reason.as_deref(), Some("guardrail_intervened"));
-            assert_eq!(extras.latency_ms, Some(271));
-            let trace = extras.trace.expect("the guardrail trace");
+            let read = |key| response.extra(key).expect("the field reads");
+            assert_eq!(
+                read(reply::STOP_REASON).as_deref(),
+                Some("guardrail_intervened")
+            );
+            assert_eq!(response.extra(reply::LATENCY_MS).ok().flatten(), Some(271));
+            let trace = response
+                .extra(reply::TRACE)
+                .ok()
+                .flatten()
+                .expect("the guardrail trace");
             assert_eq!(
                 trace.pointer("/guardrail/actionReason"),
                 Some(&Value::from("Guardrail blocked."))
@@ -73,11 +76,14 @@ async fn guardrail_trace_survives_into_raw() {
                     .is_some(),
                 "{trace}"
             );
-            assert_eq!(extras.service_tier, None);
-            assert_eq!(extras.performance_latency, None);
-            assert_eq!(extras.cache_details, None);
-            assert_eq!(extras.invoked_model_id, None);
-            assert_eq!(extras.additional_model_response_fields, None);
+            assert_eq!(read(reply::SERVICE_TIER), None);
+            assert_eq!(read(reply::PERFORMANCE_LATENCY), None);
+            assert_eq!(read(reply::INVOKED_MODEL_ID), None);
+            assert!(matches!(response.extra(reply::CACHE_DETAILS), Ok(None)));
+            assert!(matches!(
+                response.extra(reply::ADDITIONAL_MODEL_RESPONSE_FIELDS),
+                Ok(None)
+            ));
         },
     )
     .await;

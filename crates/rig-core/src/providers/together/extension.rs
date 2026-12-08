@@ -1,4 +1,4 @@
-//! Together AI's typed request options and reply extras
+//! Together AI's typed request options and reply keys
 //! (<https://docs.together.ai/reference/chat-completions-1>).
 //!
 //! ```
@@ -13,11 +13,7 @@
 
 use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{
-    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
-};
-use crate::message::Api;
+use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
 /// Together AI's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,7 +21,6 @@ pub struct TogetherExt;
 
 impl ProviderExtension for TogetherExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = TogetherExtras;
 }
 
 /// The keys Together AI takes, on every route.
@@ -57,23 +52,21 @@ pub const REPETITION_PENALTY: Opt<TogetherShared, f64> =
 pub const SAFETY_MODEL: Opt<TogetherShared, String> =
     Opt::new(TogetherShared(()), &["safety_model"]);
 
-/// Together AI's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TogetherExtras {
-    /// Warnings about the request.
-    pub warnings: Option<Vec<Value>>,
-    /// The first choice's reasoning.
-    pub reasoning: Option<String>,
-}
+/// Together AI's reply keys.
+pub mod reply {
+    use serde_json::Value;
 
-impl ReplyExtras for TogetherExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            warnings: reply_field(raw, "/warnings")?,
-            reasoning: reply_field(raw, "/choices/0/message/reasoning")?,
-        })
-    }
+    use super::TogetherShared;
+    use crate::completion::Extra;
+
+    /// `warnings`: warnings about the request.
+    pub const WARNINGS: Extra<TogetherShared, Vec<Value>> =
+        Extra::new(TogetherShared(()), &["warnings"]);
+    /// The first choice's `message.reasoning`.
+    pub const REASONING: Extra<TogetherShared, String> = Extra::new(
+        TogetherShared(()),
+        &["choices", "0", "message", "reasoning"],
+    );
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use super::*;
 use crate::completion::ProviderOptions;
 use crate::providers::openai::wire::{Chat, OpenAIConfig, TOGETHER};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, chat_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, chat_reply, extra_of, reply_of,
 };
 
 const MODEL: &str = "Qwen/Qwen3-235B-A22B-Thinking-2507";
@@ -56,13 +56,12 @@ async fn extras_from_a_built_reply() {
         })),
     )
     .await;
-    let extras = reply
-        .extras::<TogetherExt>()
-        .unwrap_or_else(|| panic!("a Together reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
-        extras.warnings,
+        extra_of(&reply, reply::WARNINGS),
         Some(vec![json!({"message": "max_tokens was reduced"})])
     );
-    assert_eq!(extras.reasoning.as_deref(), Some("The user greets."));
+    assert_eq!(
+        extra_of(&reply, reply::REASONING).as_deref(),
+        Some("The user greets.")
+    );
 }

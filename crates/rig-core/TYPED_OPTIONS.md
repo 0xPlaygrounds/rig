@@ -3,7 +3,7 @@
 This reference records what rig-core's typed generation options promise and
 how each completion wire answers them. `GenerationOptions` carries the
 portable knobs, the model catalog holds the per-model facts the encoders
-read, each provider's typed keys and `Extras` type carry its own body keys
+read, each provider's typed request and reply keys carry its own body keys
 and reply fields, every wire's streamed `raw` rebuilds its unary document,
 and citations and cost live in core types. The rustdoc of each type is the
 API reference; this file holds the cross-wire tables.
@@ -26,7 +26,7 @@ mechanism is listed in section 1.1.
 |---|---|---|---|
 | 1 | No wire can silently drop an option. | Every completion wire's `ReplayTarget` must implement `fn map_options(&self, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap`, which has no default, so a missing one is E0046. `Completion::prepare`, which the driver runs before every completion encode and which already refuses a wire that names no replay target, calls it on the routed target and reports each `Unsupported` slot through `on_unsupported` and fails a set option whose slot is `Nothing`, before `encode` runs. This holds for every wire, SDK-backed and local ones included, whatever its `encode` does. `map_options` destructures `OptionFields` with no `..` and returns an `OptionMap` struct literal with one `Mapping` per option. `GenerationOptions::fields` destructures `GenerationOptions` with no `..` inside rig-core. A new option breaks `fields` (E0027), then every wire's pattern (E0027) and every wire's `OptionMap` literal (E0063). The result is typed per field, so a wire cannot answer for one option in another option's slot. | The `options-mapping` guard rejects `..`, `_` and `_`-prefixed bindings in an `OptionFields` pattern, and a `..base` in an `OptionMap` literal. The `option_matrix` golden checks each slot against its section 2 cell and the body the wire sends, so `Omit` passes only where the cell says "omit", and a `Send` the wire never writes into its request fails. |
 | 2 | Precedence lives in one place. | `options::request_params` is the one merge: base body, mapped options, provider options and `additional_params`, in that order. It returns a `FinalBody`, whose field is private to `completion::options`, so no wire can construct one. `FinalBody` has no `&mut` access, and `FinalBody::into_body` is how a completion wire gets its request bytes. | The `options-precedence` guard, over the completion-wire files, rejects reading `additional_params` as a field or through a struct pattern, any path to `Body::Bytes` or `Body::Multipart` (an expression or a pattern), an `impl` on `Body` (whose `Self::Bytes` it cannot resolve), a qualified `<Body>::..` path, `Body` itself in a macro's tokens, a `.body_mut()` call, any `.body(..)` call whose argument is not `FinalBody::into_body()` or `Body::empty()`, `FinalBody::deserialize` turbofished to `Value` or `Map`, and `serde_json::to_value`, `to_vec` or `to_string` of a function parameter typed `CompletionRequest`. It sees only the listed files and names, not types, so it does not stop every copy of a `FinalBody` or of the request into JSON, nor a `Body` built by a helper or macro in an unlisted file (section 1.1). |
-| 3 | The decoding path cannot depend on typed views. | Each provider's keys and `Extras` live in `providers::<p>::extension`, a module no other provider module names. Rust has no visibility that hides a module from its siblings while keeping it public, so the prompt makes a source guard this guarantee's mechanism. | The `extras-off-decode-path` guard parses each file with `syn` and resolves every `use` tree (grouped, aliased, glob, `self`, `super`) before matching. Outside an `extension` module, no non-test file under rig-core's `providers` tree or a companion provider crate's `src` may name a path through an `extension` module, or `ReplyExtras` or `ProviderExtension`. A `pub use` or `pub type` of an extension item is rejected everywhere. The guard's own tests cover each import form. |
+| 3 | The decoding path cannot depend on typed views. | Each provider's request and reply keys live in `providers::<p>::extension`, a module no other provider module names. Rust has no visibility that hides a module from its siblings while keeping it public, so the prompt makes a source guard this guarantee's mechanism. | The `extras-off-decode-path` guard parses each file with `syn` and resolves every `use` tree (grouped, aliased, glob, `self`, `super`) before matching. Outside an `extension` module, no non-test file under rig-core's `providers` tree or a companion provider crate's `src` may name a path through an `extension` module, or `ProviderExtension`. A `pub use` or `pub type` of an extension item is rejected everywhere. The guard's own tests cover each import form. |
 | 4 | Every public model constant has a catalog entry. | The catalog is data, and the constants are `pub const`. No type links them, so this guarantee is a guard test, as the prompt specifies. | A guard test walks every public string model constant in rig-core's provider modules and the companion provider crates (a `pub const` or `pub static`, a `pub` associated `const`, any `const` in a trait impl, a `pub` trait's default `const`, and a `pub use` of any of these, named or glob, a glob followed through its target module's own `pub use` items, filed under the re-exporting module's vendor, with `rig_core::` paths resolved in rig-core) and looks it up in `Catalog::builtin()`. An item is a string constant when its type is a reference to `str` by any path or a `type` alias of one, or when its value is a string literal or resolves to a string constant, whatever its type is spelled as. An item-level macro call the guard has not read fails it. A `pub use` whose target the guard cannot resolve to a constant (an external crate's item) is read as no constant. |
 | 5 | Streamed and unary `raw` agree for every API. | `Out::raw` moves behind `Emit = Free`, so a completion decoder cannot write `raw` (E0599). Every `Wire` names an associated `type Reassembler: Reassemble<Self::Event> + Serves<Self::Op>`, over its decoder's classified event. `Unreassembled`, which records nothing, serves only `Emit = Free` operations, so a completion wire must name a reassembler that rebuilds its document. The driver, not the decoder, feeds it every known event of a stream and records its `finish()` as `raw`, so no decoder can skip one. | A whole-document parity test runs over every recorded unary and streamed pair, and a guard test fails when the corpus records a turn both ways (the same request body, streaming switches aside, to the same endpoint) that has no parity row. |
 
@@ -118,8 +118,8 @@ listed with what covers it.
 - **Guarantee 3.** The guard reads every path only on the decode path
   (rig-core's `providers` tree and the companion provider crates' `src`).
   Elsewhere it checks `pub use` and `pub type` alone, so a crate-private
-  helper outside those roots (for example under `completion/`) may call
-  `extras::<P>()` or name a marker, and a decoder could call that helper.
+  helper outside those roots (for example under `completion/`) may read
+  a reply key or name a marker, and a decoder could call that helper.
   Nothing but review stops it.
 - **Guarantee 4.** The guard reads source, not types. A model id held in a
   constant of another type (an `Option<&str>`, an array, a struct) is not
@@ -793,7 +793,7 @@ unsupported; `service_tier`, `verbosity`, `parallel_tool_calls` unsupported;
 ## 3. Provider extensions
 
 Sources: the 0.43 typed types (`git show v0.43.0:<path>`) and current
-provider docs. Every `Extras` type reads `raw`. Sections are `"*"`
+provider docs. Every reply key reads `raw`. Sections are `"*"`
 (`SHARED`) and the route `Api` names.
 
 A provider's request options are typed keys, each a `pub const` in its
@@ -859,11 +859,67 @@ keys bound to its own marker: `azure::extension::LOGPROBS` is
 `rig_vertexai::extension` do the same for Gemini's GenerateContent keys.
 `.on::<P>()` stays for a crate that binds a schema to its own marker.
 
+A provider's reply fields are reply keys, each a `pub const` in the
+`reply` submodule of its `extension` module, so a reply key may share a
+request key's name: `openrouter::extension::PROVIDER` sets routing
+preferences, and `openrouter::extension::reply::PROVIDER` reads the
+upstream that served the reply. `Extra<S, V>` is the value of type `V` at
+one path of a reply's `raw` document, declared like a request key with a
+value of its schema, `Extra::new(OpenAiChat(()), &["system_fingerprint"])`,
+so no other crate forges a built-in reply key either. A path segment is an
+object key, or a list index where the value is a list. `.on::<P>()` gives a
+`BoundExtra<P, V>`, and a provider that reads another provider's reply
+schema re-exports its keys bound to its own marker: Azure's OpenAI keys, the
+Messages dialects' `STOP_REASON` and `STOP_SEQUENCE`, ChatGPT's Responses
+keys, and the gRPC and Vertex GenerateContent keys. Where a provider reads
+a reply schema but must not take its request keys, the reply keys have a
+reply-only schema: `OpenAiReply` (both OpenAI routes, both Azure routes, ChatGPT),
+`OpenAiResponsesReply` (OpenAI and ChatGPT Responses), `AnthropicReply`
+(Anthropic and the four Messages dialects on `"anthropic.messages"`) and
+`GenerateContentReply` (Gemini, gRPC, Vertex). DeepSeek, Copilot,
+Perplexity and Xiaomi MiMo, which take no request key, declare a reply
+schema of their own, and OpenRouter splits its reply keys into a shared,
+a Chat and a Responses schema. `ExtraKey` is sealed like `OptionKey`.
+
+`CompletionResponse::extra(key)` returns `Result<Option<V>,
+serde_json::Error>` and decodes only the key's own field. It is `Ok(None)`
+when another provider produced the reply, when the key's section is
+neither `"*"` nor the reply's route, or when the value is absent, `null` or
+an empty list, and `Err` when the value is present but is not a `V`. A
+mistyped field fails its own key alone, and a path through a value that is
+not an object or a list reads `None`. Two keys derive their value from
+what is at their path: `openai::extension::reply::PHASES` (the `phase` of
+each `message` item of `output`) and
+`anthropic::extension::reply::FALLBACK_MODEL` (the model a leading
+`fallback` block switched to). There is no lossy read: `.ok().flatten()`
+drops the error.
+
+```rust
+use rig_core::completion::CompletionResponse;
+use rig_core::providers::openai::extension::{OpenAiExt, reply};
+
+fn tier(response: &CompletionResponse) -> Result<Option<String>, serde_json::Error> {
+    response.extra(reply::SERVICE_TIER)
+}
+
+// Keys of two schemas are one type once bound to one provider.
+fn effort_and_tier(response: &CompletionResponse) -> [Option<String>; 2] {
+    [reply::REASONING_EFFORT.on::<OpenAiExt>(), reply::SERVICE_TIER.on()]
+        .map(|key| response.extra(key).ok().flatten())
+}
+```
+
 No two keys a provider takes write overlapping pointers into one body: one
 pointer is never equal to or a prefix of another in the same section or in
 `"*"` beside a route section. The facade guard `core::option_keys` reads
 every key and `Supports` impl from the provider sources and checks this
-pairwise.
+pairwise. Reply keys read rather than write, so they may overlap; the guard
+checks that each has a literal path of non-empty segments and a schema some
+provider supports, and that every provider reads some reply key. It checks
+that every schema is a `Copy` tuple struct of one `()` field that is not
+`pub`, and it resolves a `SECTION` from a literal, `SHARED`, a string
+constant of the same file, or one declared with one value in all the
+sources.
 
 The stored entries are plain data. A field a wire cannot send is the wire's
 answer, `ReplayTarget::refused_fields`, read from the `"*"` and route
@@ -875,13 +931,13 @@ proto's gaps on the gRPC wire. Wire code reads body keys, never an
 before and after serialization, and `check` under `OnUnsupported::Ignore`
 leaves no empty section or entry behind.
 
-| provider key | route sections | keys | Extras fields | sources |
+| provider key | route sections | keys | reply keys | sources |
 |---|---|---|---|---|
 | `anthropic` | `"*"` | `top_k` (refused where the model fixes its sampling), `metadata_user_id`, `inference_geo`, `speed` (`fast` + beta; refused off Fable 5.2 and Opus 5.5, 5 and 4.8), `task_budget` (`output_config.task_budget` + beta), `fallbacks` (`"default"` or `[{"model"}]`) + beta, `container` (an id or `{id?, skills}`), `context_management` + beta, `mcp_servers` + beta, `diagnostics_previous_message_id` + beta | `stop_reason`, `stop_sequence`, `stop_details`, `cache_creation { ephemeral_5m_input_tokens, ephemeral_1h_input_tokens }`, `service_tier`, `inference_geo`, `speed`, `server_tool_use`, `container`, `fallback_model` | v0.43 `crates/rig-core/src/providers/anthropic/completion.rs` 57-121, 212-230, 350-355; [AM] |
-| `zai`, `minimax`, `moonshot`, `xiaomimimo` | `"openai.chat"`, `"anthropic.messages"` | Z.AI Chat: `do_sample`, `request_id`, `user_id`, `thinking.clear_thinking`. MiniMax Chat: `reasoning_split`; Messages: `metadata_user_id` (`metadata.user_id`). Moonshot Chat: `thinking.keep`, `prompt_cache_key`. MiMo: none (web search is a server tool). The Messages route takes no other documented field of these vendors' own | one flat type per vendor. Chat: Z.AI `request_id`; MiniMax `reasoning_details`, `base_resp`; MiMo `message.annotations`; Moonshot choice-level `usage`, `prompt_tokens_details`. Messages: `stop_reason`, `stop_sequence` | dialect docs in 6.1 and 6.2 |
-| `openai` | `"*"`, `"openai.chat"`, `"openai.responses"` | `"*"`: `store`, `metadata`, `prompt_cache_key`, `safety_identifier`. Chat: `logit_bias`, `prediction`, `logprobs`, `top_logprobs`, penalties, `modalities`, `audio`, `web_search_options`. Responses: `input` (caller-built items, which the wire claims and places ahead of the request's own), `reasoning.{summary, mode, context}`, `include`, `conversation`, `truncation`, `context_management`, `prompt_cache_options.comparison_response_id`, `background` (refused on the WebSocket route), `max_tool_calls`, `top_logprobs`, `access_programs`. Not added: `n` (the decoder folds candidate 0), `include_obfuscation` (mode-only), `previous_response_id` (the WebSocket chain owns it), `prompt_cache_options.mode`/`.ttl` (`cache` owns them), `.prewarm` (the WebSocket warm-up), `service_tier_extra` (writes `service_tier`) | `OpenAiExtras`, flat: `service_tier` on both routes. Chat: `system_fingerprint`, `prompt_tokens_details`, `completion_tokens_details`, `annotations`. Responses: effective `reasoning` effort, summary, mode and context, `prompt_cache_retention`, `incomplete_details.reason`, `phase` per message item, `billing.payer` (unary only) | v0.43 `crates/rig-core/src/providers/openai/responses_api/mod.rs` 1378-1422, 1563-1610, 1659-1895; [OC], [RC] |
+| `zai`, `minimax`, `moonshot`, `xiaomimimo` | `"openai.chat"`, `"anthropic.messages"` | Z.AI Chat: `do_sample`, `request_id`, `user_id`, `thinking.clear_thinking`. MiniMax Chat: `reasoning_split`; Messages: `metadata_user_id` (`metadata.user_id`). Moonshot Chat: `thinking.keep`, `prompt_cache_key`. MiMo: none (web search is a server tool). The Messages route takes no other documented field of these vendors' own | Chat: Z.AI `request_id`; MiniMax `reasoning_details`, `base_resp`; MiMo `message.annotations`; Moonshot choice-level `usage`, `prompt_tokens_details`. Messages: Anthropic's `STOP_REASON` and `STOP_SEQUENCE`, bound to each dialect | dialect docs in 6.1 and 6.2 |
+| `openai` | `"*"`, `"openai.chat"`, `"openai.responses"` | `"*"`: `store`, `metadata`, `prompt_cache_key`, `safety_identifier`. Chat: `logit_bias`, `prediction`, `logprobs`, `top_logprobs`, penalties, `modalities`, `audio`, `web_search_options`. Responses: `input` (caller-built items, which the wire claims and places ahead of the request's own), `reasoning.{summary, mode, context}`, `include`, `conversation`, `truncation`, `context_management`, `prompt_cache_options.comparison_response_id`, `background` (refused on the WebSocket route), `max_tool_calls`, `top_logprobs`, `access_programs`. Not added: `n` (the decoder folds candidate 0), `include_obfuscation` (mode-only), `previous_response_id` (the WebSocket chain owns it), `prompt_cache_options.mode`/`.ttl` (`cache` owns them), `.prewarm` (the WebSocket warm-up), `service_tier_extra` (writes `service_tier`) | `service_tier` on both routes. Chat: `system_fingerprint`, `prompt_tokens_details`, `completion_tokens_details`, `annotations`. Responses: effective `reasoning` effort, summary, mode and context, `prompt_cache_retention`, `incomplete_details.reason`, `phase` per message item, `billing.payer` (unary only) | v0.43 `crates/rig-core/src/providers/openai/responses_api/mod.rs` 1378-1422, 1563-1610, 1659-1895; [OC], [RC] |
 | `azure.openai` | `"openai.chat"` | the `openai` Chat keys, re-exported bound to `AzureExt`, and `data_sources`; no Responses section (unverified, and every option is refused there) | `service_tier`, `system_fingerprint`, token details, `prompt_filter_results`, `content_filter_results` | Azure docs in 6.2 |
-| `openrouter` | `"*"` | `provider: ProviderPreferences { order, only, ignore, allow_fallbacks, require_parameters, data_collection, zdr, sort, preferred_min_throughput, preferred_max_latency, max_price, quantizations }`, `models` (fallbacks, never empty), `plugins`, `session_id`, `metadata`, `reasoning.exclude`, `reasoning.summary`, `top_k`, `min_p`, `top_a`, `repetition_penalty`, `user`. Not added: `route` (deprecated in the current docs), `trace` (unverified schema), `service_tier_extra` (writes `service_tier`) | `provider`, `native_finish_reason`, `service_tier`, `system_fingerprint`, `cost`, `cost_details`, `is_byok`, `prompt_tokens_details`, `server_tool_use_details`, `openrouter_metadata`, `annotations`, each read per route | v0.43 `crates/rig-core/src/providers/openrouter/completion.rs` 30-621; [OR], https://openrouter.ai/docs/guides/routing/provider-selection |
+| `openrouter` | `"*"` | `provider: ProviderPreferences { order, only, ignore, allow_fallbacks, require_parameters, data_collection, zdr, sort, preferred_min_throughput, preferred_max_latency, max_price, quantizations }`, `models` (fallbacks, never empty), `plugins`, `session_id`, `metadata`, `reasoning.exclude`, `reasoning.summary`, `top_k`, `min_p`, `top_a`, `repetition_penalty`, `user`. Not added: `route` (deprecated in the current docs), `trace` (unverified schema), `service_tier_extra` (writes `service_tier`) | `provider`, `native_finish_reason`, `service_tier`, `system_fingerprint`, `cost`, `cost_details`, `is_byok`, `prompt_tokens_details`, `server_tool_use_details`, `openrouter_metadata`, `annotations`, `input_tokens_details` (Responses). `provider`, `service_tier`, `cost`, `cost_details` and `is_byok` read on both routes, `input_tokens_details` on Responses alone, the rest on Chat alone | v0.43 `crates/rig-core/src/providers/openrouter/completion.rs` 30-621; [OR], https://openrouter.ai/docs/guides/routing/provider-selection |
 | `deepseek` | `"*"` | none: `thinking` and `reasoning_effort` are portable | `prompt_cache_hit_tokens`, `prompt_cache_miss_tokens`, `reasoning_tokens`, `system_fingerprint` | v0.43 `crates/rig-core/src/providers/deepseek.rs` 20-55; [DS] |
 | `mistral` | `"*"` | `prompt_mode`, `safe_prompt`, `prompt_cache_key`, penalties, `prediction`. Not added: `n` (candidate 0 only), `guardrails` (unverified schema) | `usage.service_tier`, `prompt_audio_seconds`, `num_cached_tokens`, `prompt_tokens_details` | v0.43 `crates/rig-core/src/providers/mistral/completion.rs` 120-160 |
 | `groq` | `"*"` | `reasoning_format`, `include_reasoning` (Groq refuses the two together), `search_settings`, `citation_options`. Not added: `compound_custom` (unverified) | `x_groq`, `queue_time`, `prompt_time`, `completion_time`, `total_time`, `usage_breakdown`, `service_tier`, `executed_tools`, `system_fingerprint` | https://console.groq.com/docs/api-reference |
@@ -893,12 +949,12 @@ leaves no empty section or entry behind.
 | `ollama` | `"*"`, `"ollama.chat"` | `"*"`: `keep_alive` (`/v1` takes it too). `"ollama.chat"`: `options { num_ctx, num_keep, top_k, min_p, repeat_penalty, repeat_last_n, num_gpu, num_thread }` (typed fields, never an open map), `logprobs`, `top_logprobs`. Not added: `truncate`, `shift` (unverified) | native: `model`, `created_at`, `done_reason`, durations, `prompt_eval_count`, `prompt_eval_cached_count`, `eval_count`, `logprobs` | v0.43 `crates/rig-core/src/providers/ollama.rs` 124-294; [OL] |
 | `cohere` | `"*"`, `"cohere.chat"` | `"*"`: `frequency_penalty`, `presence_penalty`. `"cohere.chat"`: `citation_mode` (`citation_options.mode`), `safety_mode`, `priority`, `top_k` (`k`), `logprobs`. `strict_tools` stays `with_strict_tools` (an encoder directive) | `id` (both APIs); native: `finish_reason`, `billed_units`, `tokens`, `cached_tokens`, `tool_plan`, `logprobs` | v0.43 `crates/rig-core/src/providers/cohere/completion.rs` 26-305; [CO] |
 | `copilot` | none | none: `intent` and `copilot_cache_control` are headers | `copilot_usage` (both routes), `prompt_filter_results` (Chat) | recorded parity snapshot `crates/rig-cassette/fixtures/parity/copilot.json` |
-| `chatgpt` | `"openai.responses"` | `prompt_cache_key`, `client_metadata`, `access_programs`; no `store` (the wire forces `false`); `session_id` is a header | as `openai` Responses but `billing` | `references/codex/codex-rs/codex-api/src/common.rs` |
-| `gcp.gemini` | `"*"`, `"gemini.generate_content"`, `"gemini.interactions"` | `"*"`: `store`, `labels` (both routes spell them the same). GenerateContent: `generationConfig` entries `include_thoughts`, `top_k`, penalties, `response_logprobs`, `logprobs`, `candidate_count` (only 1), `response_modalities`, `image_config`, `speech_config`, `media_resolution`, `enable_enhanced_civic_answers`; `safety_settings`. Interactions: `agent`, `agent_config`, `background`, `previous_interaction_id`, `safety_settings` (`type`/`threshold`), `thinking_summaries`, speech. Not added: `cached_content` (`with_cached_content` stays the one typed way), Interactions `response_modalities` (no longer in [IX-REF]), `response_format`/`response_mime_type` (they duplicate `output_schema`), transcription and video config (no verified shape), `service_tier_deferred` (it writes `service_tier`, which `ServiceTier` owns) | `GeminiExtras`, flat: GenerateContent `model_version`, `response_id`, `service_tier`, the four `usageMetadata` token details, `safety_ratings`, `prompt_feedback`, `finish_message`, `citation_metadata`, `grounding_metadata`, `url_context_metadata`, `avg_logprobs`, `logprobs_result`; Interactions `id`, `status`, `service_tier`, `created`, `updated`, per-modality usage, `grounding_tool_count` | v0.43 `crates/rig-core/src/providers/gemini/completion.rs` 622-680, 1314-1700, 2138-2155; v0.43 `gemini/interactions_api/mod.rs` 378-430, 1727-1935; [GR], [GX] |
-| `vertexai` | `"vertexai.generate_content"` | the `generationConfig` entries every GenerateContent route takes, re-exported bound to `VertexExt`, `routing_config`, `audio_timestamp`, `safety_settings` with `method`, `labels`, `model_armor_config`; no `store`, `enableEnhancedCivicAnswers` or `cached_content` | the GenerateContent extras but `service_tier` and `citation_metadata`, plus `traffic_type`, `create_time`, `citationMetadata.citations` | `google-cloud-aiplatform-v1` 1.11.0 `model.rs` |
-| `gemini-grpc` | `"*"`, `"gemini.generate_content"` (`GeminiGrpcExt` supports Gemini's shared, `generationConfig` and GenerateContent schemas; the gRPC wire refuses what its proto lacks, in the gRPC crate) | the GenerateContent keys the proto declares, re-exported bound to `GeminiGrpcExt`; `store`, `labels` and a `HARM_CATEGORY_JAILBREAK` safety setting go through `on_unsupported` | GenerateContent extras minus `service_tier`, `grounding_metadata` and `url_context_metadata` (rig's proto omits the first and last, `crates/rig-gemini-grpc/proto/gemini.proto`, and declares of `groundingMetadata` only the chunks and supports the decoder cites, which reach `raw` and `Text::citations()`) | [GPR] |
+| `chatgpt` | `"openai.responses"` | `prompt_cache_key`, `client_metadata`, `access_programs`; no `store` (the wire forces `false`); `session_id` is a header | `openai`'s Responses reply keys but `billing.payer`, bound to `ChatGptExt` | `references/codex/codex-rs/codex-api/src/common.rs` |
+| `gcp.gemini` | `"*"`, `"gemini.generate_content"`, `"gemini.interactions"` | `"*"`: `store`, `labels` (both routes spell them the same). GenerateContent: `generationConfig` entries `include_thoughts`, `top_k`, penalties, `response_logprobs`, `logprobs`, `candidate_count` (only 1), `response_modalities`, `image_config`, `speech_config`, `media_resolution`, `enable_enhanced_civic_answers`; `safety_settings`. Interactions: `agent`, `agent_config`, `background`, `previous_interaction_id`, `safety_settings` (`type`/`threshold`), `thinking_summaries`, speech. Not added: `cached_content` (`with_cached_content` stays the one typed way), Interactions `response_modalities` (no longer in [IX-REF]), `response_format`/`response_mime_type` (they duplicate `output_schema`), transcription and video config (no verified shape), `service_tier_deferred` (it writes `service_tier`, which `ServiceTier` owns) | GenerateContent `model_version`, `response_id`, `service_tier`, the four `usageMetadata` token details, `safety_ratings`, `prompt_feedback`, `finish_message`, `citation_metadata`, `grounding_metadata`, `url_context_metadata`, `avg_logprobs`, `logprobs_result`; Interactions `id`, `status`, `service_tier`, `created`, `updated`, per-modality usage, `grounding_tool_count` | v0.43 `crates/rig-core/src/providers/gemini/completion.rs` 622-680, 1314-1700, 2138-2155; v0.43 `gemini/interactions_api/mod.rs` 378-430, 1727-1935; [GR], [GX] |
+| `vertexai` | `"vertexai.generate_content"` | the `generationConfig` entries every GenerateContent route takes, re-exported bound to `VertexExt`, `routing_config`, `audio_timestamp`, `safety_settings` with `method`, `labels`, `model_armor_config`; no `store`, `enableEnhancedCivicAnswers` or `cached_content` | the GenerateContent reply keys but `service_tier` and `citation_metadata`, plus `traffic_type`, `create_time`, `citationMetadata.citations` | `google-cloud-aiplatform-v1` 1.11.0 `model.rs` |
+| `gemini-grpc` | `"*"`, `"gemini.generate_content"` (`GeminiGrpcExt` supports Gemini's shared, `generationConfig` and GenerateContent schemas; the gRPC wire refuses what its proto lacks, in the gRPC crate) | the GenerateContent keys the proto declares, re-exported bound to `GeminiGrpcExt`; `store`, `labels` and a `HARM_CATEGORY_JAILBREAK` safety setting go through `on_unsupported` | GenerateContent reply keys minus `service_tier` and `url_context_metadata` (rig's proto omits both, `crates/rig-gemini-grpc/proto/gemini.proto`); `grounding_metadata` holds only the chunks and supports the proto declares, which the decoder also cites into `Text::citations()` | [GPR] |
 | `aws_bedrock` | `"*"` | `guardrail { identifier, version, trace }` (`guardrailConfig`, sent on both modes), `performance_latency` (`performanceConfig.latency`), `request_metadata`, `additional_response_field_paths`, `anthropic_beta` and `top_k` (under `additionalModelRequestFields`). Not added: `stream_processing_mode` (mode-only), `service_tier_reserved` (writes `serviceTier`), `thinking_display` | `stop_reason`, `latency_ms`, `cache_details`, `service_tier`, `performance_latency`, `trace`, `invoked_model_id`, `additional_model_response_fields` | v0.43 `crates/rig-bedrock/src/types/converse_output.rs` 26-297, v0.43 `crates/rig-bedrock/src/completion.rs` 128-189; [CV], [CS] |
-| `candle` | `"*"` | `top_k`, `repeat_penalty`, `repeat_last_n`. Not added: `disable_top_p` (`top_p` owns the leaf) | `CandleExtras`: the ten `CandleCompletionResponse` fields | `crates/rig-candle/src/generation.rs` |
+| `candle` | `"*"` | `top_k`, `repeat_penalty`, `repeat_last_n`. Not added: `disable_top_p` (`top_p` owns the leaf) | the ten `CandleCompletionResponse` fields | `crates/rig-candle/src/generation.rs` |
 | `huggingface`, `hyperbolic`, `doubleword`, `mira` | `"*"` | none beyond generic OpenAI fields | none | |
 
 Every field here is a body key. Headers and encoder directives are not

@@ -1,4 +1,4 @@
-//! Ollama's typed request options and reply extras. The shared section
+//! Ollama's typed request options and reply keys. The shared section
 //! goes to the OpenAI-compatible `/v1` and the native `/api/chat`, and is
 //! refused on the Anthropic-compatible `/v1/messages`, which reads none of
 //! it; the `"ollama.chat"` section, with the model parameters, goes to the
@@ -15,18 +15,16 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
-use crate::message::Api;
+use crate::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
-/// The `ollama` provider: its key and [`OllamaExtras`].
+/// The `ollama` provider: its key, which its options and [`reply`] keys
+/// name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OllamaExt;
 
 impl ProviderExtension for OllamaExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = OllamaExtras;
 }
 
 /// The keys the OpenAI-compatible and native routes take.
@@ -79,7 +77,7 @@ pub const NUM_GPU: Opt<OllamaChat, i32> = Opt::new(OllamaChat(()), &["options", 
 /// `options.num_thread`: the CPU threads generation uses.
 pub const NUM_THREAD: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["options", "num_thread"]);
 /// `logprobs`: return each generated token's log probability, read back
-/// as [`OllamaExtras::logprobs`].
+/// as [`reply::LOGPROBS`].
 pub const LOGPROBS: Opt<OllamaChat, bool> = Opt::new(OllamaChat(()), &["logprobs"]);
 /// `top_logprobs`: the most likely alternatives returned beside each
 /// token.
@@ -112,33 +110,42 @@ impl KeepAlive {
 
 /// The fields of an `/api/chat` reply Rig does not normalize, read from
 /// the whole reply or a stream's final record. A `/v1` reply carries only
-/// [`Self::model`] and leaves the rest `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct OllamaExtras {
+/// [`MODEL`](reply::MODEL), and every other key reads `None` of it.
+pub mod reply {
+    use super::{Logprob, OllamaShared};
+    use crate::completion::Extra;
+
     /// `model`, on both routes.
-    pub model: Option<String>,
+    pub const MODEL: Extra<OllamaShared, String> = Extra::new(OllamaShared(()), &["model"]);
     /// `created_at`.
-    pub created_at: Option<String>,
+    pub const CREATED_AT: Extra<OllamaShared, String> =
+        Extra::new(OllamaShared(()), &["created_at"]);
     /// `done_reason` as the daemon spells it (`stop`, `length`, ...).
-    pub done_reason: Option<String>,
+    pub const DONE_REASON: Extra<OllamaShared, String> =
+        Extra::new(OllamaShared(()), &["done_reason"]);
     /// `total_duration`, in nanoseconds.
-    pub total_duration: Option<u64>,
+    pub const TOTAL_DURATION: Extra<OllamaShared, u64> =
+        Extra::new(OllamaShared(()), &["total_duration"]);
     /// `load_duration`, in nanoseconds.
-    pub load_duration: Option<u64>,
+    pub const LOAD_DURATION: Extra<OllamaShared, u64> =
+        Extra::new(OllamaShared(()), &["load_duration"]);
     /// `prompt_eval_duration`, in nanoseconds.
-    pub prompt_eval_duration: Option<u64>,
+    pub const PROMPT_EVAL_DURATION: Extra<OllamaShared, u64> =
+        Extra::new(OllamaShared(()), &["prompt_eval_duration"]);
     /// `eval_duration`, in nanoseconds.
-    pub eval_duration: Option<u64>,
+    pub const EVAL_DURATION: Extra<OllamaShared, u64> =
+        Extra::new(OllamaShared(()), &["eval_duration"]);
     /// `prompt_eval_count`.
-    pub prompt_eval_count: Option<u64>,
+    pub const PROMPT_EVAL_COUNT: Extra<OllamaShared, u64> =
+        Extra::new(OllamaShared(()), &["prompt_eval_count"]);
     /// `prompt_eval_cached_count`: the prompt tokens read from the cache.
-    pub prompt_eval_cached_count: Option<u64>,
+    pub const PROMPT_EVAL_CACHED_COUNT: Extra<OllamaShared, u64> =
+        Extra::new(OllamaShared(()), &["prompt_eval_cached_count"]);
     /// `eval_count`.
-    pub eval_count: Option<u64>,
-    /// `logprobs`, when [`LOGPROBS`] asked for them.
-    pub logprobs: Option<Vec<Logprob>>,
+    pub const EVAL_COUNT: Extra<OllamaShared, u64> = Extra::new(OllamaShared(()), &["eval_count"]);
+    /// `logprobs`, when [`LOGPROBS`](super::LOGPROBS) asked for them.
+    pub const LOGPROBS: Extra<OllamaShared, Vec<Logprob>> =
+        Extra::new(OllamaShared(()), &["logprobs"]);
 }
 
 /// One generated token's log probability.
@@ -155,12 +162,6 @@ pub struct Logprob {
     /// `top_logprobs`, the likeliest alternatives, when [`TOP_LOGPROBS`]
     /// asked for them.
     pub top_logprobs: Option<Vec<Logprob>>,
-}
-
-impl ReplyExtras for OllamaExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        crate::json_utils::from_value(raw)
-    }
 }
 
 #[cfg(test)]

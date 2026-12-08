@@ -1,4 +1,4 @@
-//! Moonshot's typed request options and reply extras. One entry serves its
+//! Moonshot's typed request options and reply keys. One entry serves its
 //! OpenAI-format API (<https://platform.kimi.ai/docs/api/chat>) and its
 //! Anthropic-format Messages API, which takes no Moonshot field of its own.
 //!
@@ -11,12 +11,9 @@
 //! ```
 
 use serde::Serialize;
-use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
-use crate::message::Api;
-use crate::providers::anthropic::extension::MessagesStop;
+use crate::completion::{Opt, OptionSchema, ProviderExtension, Supports};
+use crate::providers::anthropic::extension::AnthropicReply;
 
 /// Moonshot's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,7 +21,6 @@ pub struct MoonshotExt;
 
 impl ProviderExtension for MoonshotExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = MoonshotExtras;
 }
 
 /// The keys Moonshot's OpenAI-format API takes; the Messages API takes
@@ -58,38 +54,29 @@ pub enum ThinkingKeep {
     All,
 }
 
-/// Moonshot's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MoonshotExtras {
-    /// The first choice's own usage. OpenAI-format API only.
-    pub choice_usage: Option<Value>,
-    /// Prompt token details. OpenAI-format API only.
-    pub prompt_tokens_details: Option<Value>,
-    /// `stop_reason`, verbatim. Messages route.
-    pub stop_reason: Option<String>,
-    /// `stop_sequence`: the stop sequence the turn ended on. Messages route.
-    pub stop_sequence: Option<String>,
+impl Supports<AnthropicReply> for MoonshotExt {
+    const SECTION: &'static str = "anthropic.messages";
 }
 
-impl ReplyExtras for MoonshotExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if let Some(stop) = MessagesStop::of(api, raw)? {
-            return Ok(Self {
-                stop_reason: stop.stop_reason,
-                stop_sequence: stop.stop_sequence,
-                ..Self::default()
-            });
-        }
-        if api.as_str() != "openai.chat" {
-            return Ok(Self::default());
-        }
-        Ok(Self {
-            choice_usage: reply_field(raw, "/choices/0/usage")?,
-            prompt_tokens_details: reply_field(raw, "/usage/prompt_tokens_details")?,
-            ..Self::default()
-        })
-    }
+/// Moonshot's reply keys: its own on the OpenAI-format API, and Anthropic's
+/// stop fields on the Messages API.
+pub mod reply {
+    use serde_json::Value;
+
+    use super::{MoonshotChat, MoonshotExt};
+    use crate::completion::{BoundExtra, Extra};
+    use crate::providers::anthropic::extension::reply as anthropic;
+
+    /// The first choice's own `usage`.
+    pub const CHOICE_USAGE: Extra<MoonshotChat, Value> =
+        Extra::new(MoonshotChat(()), &["choices", "0", "usage"]);
+    /// `usage.prompt_tokens_details`.
+    pub const PROMPT_TOKENS_DETAILS: Extra<MoonshotChat, Value> =
+        Extra::new(MoonshotChat(()), &["usage", "prompt_tokens_details"]);
+    /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Moonshot.
+    pub const STOP_REASON: BoundExtra<MoonshotExt, String> = anthropic::STOP_REASON.on();
+    /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Moonshot.
+    pub const STOP_SEQUENCE: BoundExtra<MoonshotExt, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]

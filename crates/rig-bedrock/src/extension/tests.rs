@@ -10,14 +10,13 @@ use rig_core::completion::{
 use rig_core::message::{ToolChoice, ToolName};
 use rig_core::operation::Completion;
 use rig_core::wire::{Mode, Operation, Wire};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// A provider that is not Bedrock but takes Bedrock's keys.
 enum Other {}
 
 impl ProviderExtension for Other {
     const PROVIDER: &'static str = "other";
-    type Extras = BedrockExtras;
 }
 
 impl Supports<BedrockShared> for Other {
@@ -239,34 +238,56 @@ fn extras_read_every_field_of_a_converse_document() {
         "trace": {"promptRouter": {"invokedModelId": "arn:model/claude"}},
         "additionalModelResponseFields": {"stop_sequence": null}
     });
-    let api = Api::from_static("bedrock.converse");
-    let extras = BedrockExtras::from_reply(&api, &raw).expect("the document reads");
-    assert_eq!(extras.stop_reason.as_deref(), Some("end_turn"));
-    assert_eq!(extras.latency_ms, Some(321));
+    let reply = converse_reply(raw.clone());
+    let read = |key| reply.extra(key).expect("the field reads");
+    assert_eq!(read(reply::STOP_REASON).as_deref(), Some("end_turn"));
+    assert_eq!(reply.extra(reply::LATENCY_MS).ok().flatten(), Some(321));
     assert_eq!(
-        extras.cache_details,
+        reply.extra(reply::CACHE_DETAILS).ok().flatten(),
         Some(vec![CacheDetail {
             input_tokens: Some(1024),
             ttl: Some("1h".to_owned()),
         }])
     );
-    assert_eq!(extras.service_tier.as_deref(), Some("priority"));
-    assert_eq!(extras.performance_latency.as_deref(), Some("optimized"));
-    assert_eq!(extras.invoked_model_id.as_deref(), Some("arn:model/claude"));
-    assert_eq!(extras.trace, Some(raw["trace"].clone()));
+    assert_eq!(read(reply::SERVICE_TIER).as_deref(), Some("priority"));
     assert_eq!(
-        extras.additional_model_response_fields,
+        read(reply::PERFORMANCE_LATENCY).as_deref(),
+        Some("optimized")
+    );
+    assert_eq!(
+        read(reply::INVOKED_MODEL_ID).as_deref(),
+        Some("arn:model/claude")
+    );
+    assert_eq!(
+        reply.extra(reply::TRACE).ok().flatten(),
+        Some(raw["trace"].clone())
+    );
+    assert_eq!(
+        reply
+            .extra(reply::ADDITIONAL_MODEL_RESPONSE_FIELDS)
+            .ok()
+            .flatten(),
         Some(json!({"stop_sequence": null}))
     );
 
-    let bare = BedrockExtras::from_reply(&api, &json!({"stopReason": "end_turn"}))
-        .expect("the document reads");
-    assert_eq!(
-        bare,
-        BedrockExtras {
-            stop_reason: Some("end_turn".to_owned()),
-            ..BedrockExtras::default()
-        }
+    let bare = converse_reply(json!({"stopReason": "end_turn", "usage": {"cacheDetails": []}}));
+    assert_eq!(bare.extra(reply::CACHE_DETAILS).ok().flatten(), None);
+    assert_eq!(bare.extra(reply::TRACE).ok().flatten(), None);
+    let mistyped = converse_reply(json!({"metrics": {"latencyMs": "fast"}}));
+    assert!(mistyped.extra(reply::LATENCY_MS).is_err());
+    assert!(
+        mistyped
+            .extra(reply::STOP_REASON.on::<Other>())
+            .is_ok_and(|read| read.is_none())
     );
-    assert!(BedrockExtras::from_reply(&api, &json!({"metrics": {"latencyMs": "fast"}})).is_err());
+}
+
+/// A Converse reply whose `raw` document is `raw`.
+fn converse_reply(raw: Value) -> rig_core::completion::CompletionResponse {
+    rig_core::completion::CompletionResponse::new(
+        Vec::new(),
+        rig_core::completion::Usage::new(),
+        rig_core::message::Origin::new("bedrock.converse", BedrockExt::PROVIDER, "model"),
+        raw,
+    )
 }

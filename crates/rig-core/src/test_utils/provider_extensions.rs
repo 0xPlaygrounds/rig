@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::completion::{CacheRetention, Effort, Reasoning, ServiceTier, Verbosity};
 use crate::completion::{
-    CompletionRequest, CompletionResponse, GenerationOptions, OnUnsupported, ProviderOptions,
-    ToolDefinition,
+    CompletionRequest, CompletionResponse, ExtraKey, GenerationOptions, OnUnsupported,
+    ProviderOptions, ToolDefinition,
 };
 use crate::error::ProviderError;
 use crate::message::{ToolChoice, ToolName};
@@ -62,6 +62,23 @@ pub(crate) fn recorded_reply(provider: &str, scenario: &str, index: usize) -> St
         .unwrap_or_else(|| panic!("{} should record reply {index}", file.display()));
     String::from_utf8(body.to_vec())
         .unwrap_or_else(|error| panic!("{} should record a text body: {error}", file.display()))
+}
+
+/// The value reply key `key` reads from `reply`, which must decode.
+pub(crate) fn extra_of<K: ExtraKey>(reply: &CompletionResponse, key: K) -> Option<K::Value> {
+    reply
+        .extra(key)
+        .unwrap_or_else(|error| panic!("the reply field decodes: {error}"))
+}
+
+/// A reply of `provider` on route `api` whose `raw` document is `raw`.
+pub(crate) fn raw_reply(api: &'static str, provider: &str, raw: Value) -> CompletionResponse {
+    CompletionResponse::new(
+        Vec::new(),
+        crate::completion::Usage::new(),
+        crate::completion::message::Origin::new(api, provider, "model"),
+        raw,
+    )
 }
 
 /// `body`, a unary reply, decoded by `wire` as a live call decodes it.

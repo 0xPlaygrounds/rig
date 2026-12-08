@@ -1,4 +1,4 @@
-//! OpenAI's typed request options and reply extras. [`OpenAiExt`] keys one
+//! OpenAI's typed request options and reply keys. [`OpenAiExt`] keys one
 //! entry that serves both routes. Each key belongs to one schema, which
 //! names the section it is sent from: [`OpenAiShared`] keys (`"*"`) go to
 //! whichever route the request takes, [`OpenAiChat`] keys
@@ -8,7 +8,8 @@
 //! `TOP_LOGPROBS`, which both routes take and which is reached only as
 //! `chat::TOP_LOGPROBS` or `responses::TOP_LOGPROBS`. Another provider
 //! speaking Chat Completions, such as Azure, implements
-//! `Supports<OpenAiChat>` and sets the same keys with `.on::<P>()`.
+//! `Supports<OpenAiChat>` and sets the same keys with `.on::<P>()`. The
+//! reply keys in [`reply`] read a reply the same way, by route.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
@@ -20,13 +21,7 @@
 //! # let _ = request;
 //! ```
 
-use serde_json::Value;
-
-use crate::completion::provider_options::reply_field;
-use crate::completion::{
-    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
-};
-use crate::message::Api;
+use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
 pub mod chat;
 pub mod responses;
@@ -37,7 +32,6 @@ pub use chat::{
     PRESENCE_PENALTY, Prediction, PromptTokensDetails, SearchContextSize, UserLocation,
     WEB_SEARCH_OPTIONS, WebSearchOptions,
 };
-pub(crate) use responses::Envelope;
 pub use responses::{
     ACCESS_PROGRAMS, AccessPrograms, BACKGROUND, CONTEXT_MANAGEMENT, CONVERSATION,
     ContextManagement, CyberAccess, INCLUDE, INPUT, Include, ItemPhase, MAX_TOOL_CALLS,
@@ -52,7 +46,6 @@ pub struct OpenAiExt;
 
 impl ProviderExtension for OpenAiExt {
     const PROVIDER: &'static str = crate::providers::openai::PROVIDER_NAME;
-    type Extras = OpenAiExtras;
 }
 
 /// The keys both OpenAI routes take at the top level of the body.
@@ -96,68 +89,103 @@ pub const PROMPT_CACHE_KEY: Opt<OpenAiShared, String> =
 pub const SAFETY_IDENTIFIER: Opt<OpenAiShared, String> =
     Opt::new(OpenAiShared(()), &["safety_identifier"]);
 
-/// The typed view of an OpenAI reply. A field the reply does not carry,
-/// including one only the other route returns, is `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct OpenAiExtras {
-    /// `/service_tier`: the tier that served the request, on both routes.
-    pub service_tier: Option<String>,
-    /// `/reasoning/effort` on Responses: the effort the model used.
-    pub reasoning_effort: Option<String>,
-    /// `/reasoning/summary` on Responses: `auto`, `concise` or `detailed`.
-    pub reasoning_summary: Option<String>,
-    /// `/reasoning/mode` on Responses: `standard` or `pro`.
-    pub reasoning_mode: Option<String>,
-    /// `/reasoning/context` on Responses: `auto`, `all_turns` or
-    /// `current_turn`.
-    pub reasoning_context: Option<String>,
-    /// `/prompt_cache_retention` on Responses: `in_memory` or `24h`.
-    pub prompt_cache_retention: Option<String>,
-    /// `/incomplete_details/reason` on Responses, such as
-    /// `max_output_tokens`.
-    pub incomplete_reason: Option<String>,
-    /// The `phase` of each `message` item in `/output` on Responses, in
-    /// order; `None` when the output holds no message.
-    pub phases: Option<Vec<ItemPhase>>,
-    /// `/billing/payer` on a unary Responses reply: who pays for it.
-    pub billing_payer: Option<String>,
-    /// `/system_fingerprint` on Chat: the backend configuration's
-    /// fingerprint.
-    pub system_fingerprint: Option<String>,
-    /// `/usage/prompt_tokens_details` on Chat.
-    pub prompt_tokens_details: Option<PromptTokensDetails>,
-    /// `/usage/completion_tokens_details` on Chat.
-    pub completion_tokens_details: Option<CompletionTokensDetails>,
-    /// `/choices/0/message/annotations` on Chat, such as URL citations.
-    pub annotations: Option<Vec<Value>>,
+/// The reply fields both OpenAI routes return. Azure reads them on both
+/// as well.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenAiReply(());
+
+impl Supports<OpenAiReply> for OpenAiExt {
+    const SECTION: &'static str = SHARED;
 }
 
-impl ReplyExtras for OpenAiExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if api.as_str() == "openai.chat" {
-            return Ok(Self {
-                service_tier: reply_field(raw, "/service_tier")?,
-                system_fingerprint: reply_field(raw, "/system_fingerprint")?,
-                prompt_tokens_details: reply_field(raw, "/usage/prompt_tokens_details")?,
-                completion_tokens_details: reply_field(raw, "/usage/completion_tokens_details")?,
-                annotations: reply_field(raw, "/choices/0/message/annotations")?,
-                ..Self::default()
-            });
-        }
-        let envelope = responses::Envelope::from_reply(raw)?;
-        Ok(Self {
-            service_tier: envelope.service_tier,
-            reasoning_effort: envelope.reasoning_effort,
-            reasoning_summary: envelope.reasoning_summary,
-            reasoning_mode: envelope.reasoning_mode,
-            reasoning_context: envelope.reasoning_context,
-            prompt_cache_retention: envelope.prompt_cache_retention,
-            incomplete_reason: envelope.incomplete_reason,
-            phases: envelope.phases,
-            billing_payer: reply_field(raw, "/billing/payer")?,
-            ..Self::default()
-        })
+impl OptionSchema for OpenAiReply {
+    type Provider = OpenAiExt;
+}
+
+/// The reply fields only a Responses reply carries. ChatGPT reads them
+/// without taking OpenAI's Responses request keys.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenAiResponsesReply(());
+
+impl Supports<OpenAiResponsesReply> for OpenAiExt {
+    const SECTION: &'static str = "openai.responses";
+}
+
+impl OptionSchema for OpenAiResponsesReply {
+    type Provider = OpenAiExt;
+}
+
+/// OpenAI's reply keys, read with
+/// [`CompletionResponse::extra`](crate::completion::CompletionResponse::extra).
+/// A key of one route reads `None` on a reply of the other.
+pub mod reply {
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    use super::{
+        CompletionTokensDetails, ItemPhase, OpenAiChat, OpenAiReply, OpenAiResponsesReply,
+        PromptTokensDetails,
+    };
+    use crate::completion::Extra;
+
+    /// `service_tier`: the tier that served the request.
+    pub const SERVICE_TIER: Extra<OpenAiReply, String> =
+        Extra::new(OpenAiReply(()), &["service_tier"]);
+    /// `system_fingerprint` on Chat: the backend configuration's
+    /// fingerprint.
+    pub const SYSTEM_FINGERPRINT: Extra<OpenAiChat, String> =
+        Extra::new(OpenAiChat(()), &["system_fingerprint"]);
+    /// `usage.prompt_tokens_details` on Chat.
+    pub const PROMPT_TOKENS_DETAILS: Extra<OpenAiChat, PromptTokensDetails> =
+        Extra::new(OpenAiChat(()), &["usage", "prompt_tokens_details"]);
+    /// `usage.completion_tokens_details` on Chat.
+    pub const COMPLETION_TOKENS_DETAILS: Extra<OpenAiChat, CompletionTokensDetails> =
+        Extra::new(OpenAiChat(()), &["usage", "completion_tokens_details"]);
+    /// The first choice's `message.annotations` on Chat, such as URL
+    /// citations.
+    pub const ANNOTATIONS: Extra<OpenAiChat, Vec<Value>> =
+        Extra::new(OpenAiChat(()), &["choices", "0", "message", "annotations"]);
+    /// `reasoning.effort` on Responses: the effort the model used.
+    pub const REASONING_EFFORT: Extra<OpenAiResponsesReply, String> =
+        Extra::new(OpenAiResponsesReply(()), &["reasoning", "effort"]);
+    /// `reasoning.summary` on Responses: `auto`, `concise` or `detailed`.
+    pub const REASONING_SUMMARY: Extra<OpenAiResponsesReply, String> =
+        Extra::new(OpenAiResponsesReply(()), &["reasoning", "summary"]);
+    /// `reasoning.mode` on Responses: `standard` or `pro`.
+    pub const REASONING_MODE: Extra<OpenAiResponsesReply, String> =
+        Extra::new(OpenAiResponsesReply(()), &["reasoning", "mode"]);
+    /// `reasoning.context` on Responses: `auto`, `all_turns` or
+    /// `current_turn`.
+    pub const REASONING_CONTEXT: Extra<OpenAiResponsesReply, String> =
+        Extra::new(OpenAiResponsesReply(()), &["reasoning", "context"]);
+    /// `prompt_cache_retention` on Responses: `in_memory` or `24h`.
+    pub const PROMPT_CACHE_RETENTION: Extra<OpenAiResponsesReply, String> =
+        Extra::new(OpenAiResponsesReply(()), &["prompt_cache_retention"]);
+    /// `incomplete_details.reason` on Responses, such as
+    /// `max_output_tokens`.
+    pub const INCOMPLETE_REASON: Extra<OpenAiResponsesReply, String> =
+        Extra::new(OpenAiResponsesReply(()), &["incomplete_details", "reason"]);
+    /// `billing.payer` on a unary Responses reply: who pays for it.
+    pub const BILLING_PAYER: Extra<OpenAiResponsesReply, String> =
+        Extra::new(OpenAiResponsesReply(()), &["billing", "payer"]);
+    /// The `phase` of each `message` item in `output` on Responses, in
+    /// order; `None` when the output holds no message.
+    pub const PHASES: Extra<OpenAiResponsesReply, Vec<ItemPhase>> =
+        Extra::with_decoder(OpenAiResponsesReply(()), &["output"], phases);
+
+    fn phases(output: &Value) -> Result<Option<Vec<ItemPhase>>, serde_json::Error> {
+        let Some(items) = output.as_array() else {
+            return Err(serde::de::Error::invalid_type(
+                serde::de::Unexpected::Other("a value other than a list"),
+                &"a list of output items",
+            ));
+        };
+        let phases = items
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+            .map(ItemPhase::deserialize)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((!phases.is_empty()).then_some(phases))
     }
 }
 

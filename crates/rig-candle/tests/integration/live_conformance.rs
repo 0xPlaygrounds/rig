@@ -8,22 +8,20 @@ use rig_agent::test_utils::{
     sequential_tools, streaming_structured_after_tool, streaming_tool, structured_after_tool,
     structured_extraction, tool_output_serialization, zero_argument_tool,
 };
-use rig_candle::extension::{CandleExt, CandleExtras};
+use rig_candle::extension::reply;
 use rig_candle::{CandleModel, Generation, ModelArtifacts, ModelData};
 use rig_core::Model;
-use rig_core::completion::CompletionRequest;
+use rig_core::completion::{CompletionRequest, CompletionResponse};
 
 static MODEL: OnceLock<Result<CandleModel, String>> = OnceLock::new();
 
-/// One unary completion's local generation record, read from its reply extras.
-async fn completion_extras(
+/// One unary completion's reply, whose local generation record its reply
+/// keys read.
+async fn completion(
     model: &Model<Generation, CandleModel>,
     request: CompletionRequest,
-) -> Result<CandleExtras, Box<dyn std::error::Error + Send + Sync>> {
-    let response = model.call(request).await?;
-    Ok(response
-        .extras::<CandleExt>()
-        .ok_or("the reply did not come from Candle")??)
+) -> Result<CompletionResponse, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(model.call(request).await?)
 }
 
 fn model() -> Result<Model<Generation, CandleModel>, Box<dyn std::error::Error + Send + Sync>> {
@@ -80,7 +78,7 @@ async fn pinned_qwen3_model_contract() -> Result<(), Box<dyn std::error::Error +
     let loaded_model = model()?;
 
     let simple = tokio::time::timeout(Duration::from_secs(300), async {
-        completion_extras(
+        completion(
             &loaded_model,
             CompletionRequest::new("Answer with only the capital of France.")
                 .temperature(0.0)
@@ -89,16 +87,16 @@ async fn pinned_qwen3_model_contract() -> Result<(), Box<dyn std::error::Error +
         .await
     })
     .await??;
-    let text = simple.text.unwrap_or_default();
+    let text = simple.extra(reply::TEXT)?.unwrap_or_default();
     if !text.contains("Paris") {
         return Err(format!("model-quality failure in simple completion: {text:?}").into());
     }
     println!(
         "PASS simple_buffered prompt_tokens={:?} generated_tokens={:?} tool_calls=0 duration={:?}ms throughput={:?} output={text:?}",
-        simple.prompt_tokens,
-        simple.generated_tokens,
-        simple.generation_duration_ms,
-        simple.tokens_per_second,
+        simple.extra(reply::PROMPT_TOKENS)?,
+        simple.extra(reply::GENERATED_TOKENS)?,
+        simple.extra(reply::GENERATION_DURATION_MS)?,
+        simple.extra(reply::TOKENS_PER_SECOND)?,
     );
 
     let text_parity = tokio::time::timeout(

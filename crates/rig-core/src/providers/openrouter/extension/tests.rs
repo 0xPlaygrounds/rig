@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::completion::{CompletionRequest, Effort, ProviderOptions};
-use crate::providers::deepseek::extension::DeepSeekExt;
 use crate::providers::openai::wire::{Chat, OPENROUTER, OpenAIConfig};
+use crate::test_utils::provider_extensions::extra_of;
 use crate::test_utils::provider_extensions::{
     assert_keys_reserve_no_leaf, body_of, encoded_body, recorded_reply, reply_of,
 };
@@ -247,32 +247,31 @@ async fn chat_extras_from_a_unary_recording() {
         ),
     )
     .await;
-    let extras = reply
-        .extras::<OpenRouterExt>()
-        .unwrap_or_else(|| panic!("an OpenRouter reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.provider.as_deref(), Some("Azure"));
-    assert_eq!(extras.cost, Some(2.7e-6));
-    assert_eq!(extras.native_finish_reason.as_deref(), Some("stop"));
-    assert_eq!(extras.system_fingerprint.as_deref(), Some("fp_369e662417"));
-    assert_eq!(extras.service_tier, None);
-    assert_eq!(extras.is_byok, Some(false));
+    assert_eq!(extra_of(&reply, reply::PROVIDER).as_deref(), Some("Azure"));
+    assert_eq!(extra_of(&reply, reply::COST), Some(2.7e-6));
     assert_eq!(
-        extras
-            .cost_details
+        extra_of(&reply, reply::NATIVE_FINISH_REASON).as_deref(),
+        Some("stop")
+    );
+    assert_eq!(
+        extra_of(&reply, reply::SYSTEM_FINGERPRINT).as_deref(),
+        Some("fp_369e662417")
+    );
+    assert_eq!(extra_of(&reply, reply::SERVICE_TIER), None);
+    assert_eq!(extra_of(&reply, reply::IS_BYOK), Some(false));
+    assert_eq!(
+        extra_of(&reply, reply::COST_DETAILS)
             .as_ref()
             .and_then(|details| details.get("upstream_inference_cost")),
         Some(&json!(2.7e-6))
     );
     assert_eq!(
-        extras
-            .prompt_tokens_details
+        extra_of(&reply, reply::PROMPT_TOKENS_DETAILS)
             .as_ref()
             .and_then(|details| details.get("cached_tokens")),
         Some(&json!(0))
     );
-    assert_eq!(extras.annotations, None);
-    assert!(reply.extras::<DeepSeekExt>().is_none());
+    assert_eq!(extra_of(&reply, reply::ANNOTATIONS), None);
 }
 
 #[tokio::test]
@@ -286,18 +285,17 @@ async fn responses_extras_from_a_unary_recording() {
         ),
     )
     .await;
-    let extras = reply
-        .extras::<OpenRouterExt>()
-        .unwrap_or_else(|| panic!("an OpenRouter reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.cost, Some(2.85e-5));
-    assert_eq!(extras.service_tier.as_deref(), Some("default"));
-    assert_eq!(extras.is_byok, Some(false));
-    assert_eq!(extras.provider, None);
-    assert_eq!(extras.native_finish_reason, None);
+    assert_eq!(extra_of(&reply, reply::COST), Some(2.85e-5));
     assert_eq!(
-        extras
-            .prompt_tokens_details
+        extra_of(&reply, reply::SERVICE_TIER).as_deref(),
+        Some("default")
+    );
+    assert_eq!(extra_of(&reply, reply::IS_BYOK), Some(false));
+    assert_eq!(extra_of(&reply, reply::PROVIDER), None);
+    assert_eq!(extra_of(&reply, reply::NATIVE_FINISH_REASON), None);
+    assert_eq!(extra_of(&reply, reply::PROMPT_TOKENS_DETAILS), None);
+    assert_eq!(
+        extra_of(&reply, reply::INPUT_TOKENS_DETAILS)
             .as_ref()
             .and_then(|details| details.get("cache_write_tokens")),
         Some(&json!(0))
@@ -311,13 +309,29 @@ async fn responses_extras_from_a_unary_recording() {
 async fn chat_extras_read_alike_from_a_recorded_stream() {
     use crate::test_utils::provider_extensions::{recorded_reply, streamed_reply_of};
 
-    let read = |reply: crate::completion::CompletionResponse| {
-        reply
-            .extras::<OpenRouterExt>()
-            .unwrap_or_else(|| panic!("an OpenRouter reply"))
-            .unwrap_or_else(|error| panic!("{error}"))
+    let fields = |reply: crate::completion::CompletionResponse| {
+        let text = [
+            extra_of(&reply, reply::PROVIDER),
+            extra_of(&reply, reply::NATIVE_FINISH_REASON),
+            extra_of(&reply, reply::SERVICE_TIER),
+            extra_of(&reply, reply::SYSTEM_FINGERPRINT),
+        ];
+        let values = [
+            reply::PROMPT_TOKENS_DETAILS,
+            reply::SERVER_TOOL_USE_DETAILS,
+            reply::OPENROUTER_METADATA,
+        ]
+        .map(|key| extra_of(&reply, key));
+        (
+            text,
+            values,
+            extra_of(&reply, reply::COST),
+            extra_of(&reply, reply::COST_DETAILS),
+            extra_of(&reply, reply::IS_BYOK),
+            extra_of(&reply, reply::ANNOTATIONS),
+        )
     };
-    let streamed = read(
+    let streamed = fields(
         streamed_reply_of(
             chat(MODEL),
             recorded_reply(
@@ -328,7 +342,7 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
         )
         .await,
     );
-    let unary = read(
+    let unary = fields(
         reply_of(
             chat(MODEL),
             recorded_reply(
@@ -340,9 +354,59 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
         .await,
     );
     assert_eq!(streamed, unary);
-    assert_eq!(streamed.provider.as_deref(), Some("Azure"));
-    assert_eq!(streamed.cost, Some(2.7e-6));
-    assert_eq!(streamed.native_finish_reason.as_deref(), Some("stop"));
+    let [provider, native_finish_reason, _, _] = &streamed.0;
+    assert_eq!(provider.as_deref(), Some("Azure"));
+    assert_eq!(streamed.2, Some(2.7e-6));
+    assert_eq!(native_finish_reason.as_deref(), Some("stop"));
+}
+
+/// One document read on each route: the shared keys read on both, and each
+/// route-only key only on its own route.
+#[test]
+fn route_only_keys_read_on_their_route_alone() {
+    use crate::test_utils::provider_extensions::raw_reply;
+
+    let raw = json!({
+        "provider": "Azure",
+        "service_tier": "default",
+        "system_fingerprint": "fp_1",
+        "usage": {
+            "cost": 0.5,
+            "prompt_tokens_details": {"cached_tokens": 1},
+            "input_tokens_details": {"cached_tokens": 2}
+        }
+    });
+    let chat = raw_reply("openai.chat", "openrouter", raw.clone());
+    let responses = raw_reply("openai.responses", "openrouter", raw);
+    for reply in [&chat, &responses] {
+        assert_eq!(extra_of(reply, reply::COST), Some(0.5));
+        assert_eq!(extra_of(reply, reply::PROVIDER).as_deref(), Some("Azure"));
+        assert_eq!(
+            extra_of(reply, reply::SERVICE_TIER).as_deref(),
+            Some("default")
+        );
+    }
+    assert_eq!(
+        extra_of(&chat, reply::SYSTEM_FINGERPRINT).as_deref(),
+        Some("fp_1")
+    );
+    assert_eq!(
+        extra_of(&chat, reply::PROMPT_TOKENS_DETAILS),
+        Some(json!({"cached_tokens": 1}))
+    );
+    assert!(matches!(chat.extra(reply::INPUT_TOKENS_DETAILS), Ok(None)));
+    assert_eq!(
+        extra_of(&responses, reply::INPUT_TOKENS_DETAILS),
+        Some(json!({"cached_tokens": 2}))
+    );
+    assert!(matches!(
+        responses.extra(reply::SYSTEM_FINGERPRINT),
+        Ok(None)
+    ));
+    assert!(matches!(
+        responses.extra(reply::PROMPT_TOKENS_DETAILS),
+        Ok(None)
+    ));
 }
 
 /// A threshold refuses a short array and a repeated percentile, and reads

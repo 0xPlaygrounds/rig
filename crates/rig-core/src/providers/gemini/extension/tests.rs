@@ -19,6 +19,7 @@ use crate::providers::gemini::interactions_api::{
     DEEP_RESEARCH_PREVIEW_04_2026, InteractionResume, InteractionSpeech, InteractionSpeechConfig,
     Interactions,
 };
+use crate::test_utils::provider_extensions::extra_of;
 use crate::wire::{Body, Mode, Operation, Wire};
 
 /// The body `wire` sends for `request`, prepared as a model call prepares
@@ -494,83 +495,117 @@ fn extras_read_a_generate_content_reply() {
         "responseId": "r1",
         "usageMetadata": {"serviceTier": "standard", "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 3}]}
     });
-    let extras = GeminiExtras::from_reply(&Api::from_static(GENERATE_CONTENT), &raw)
-        .expect("a generateContent reply");
-    assert_eq!(extras.model_version.as_deref(), Some("gemini-2.5-flash"));
-    assert_eq!(extras.response_id.as_deref(), Some("r1"));
-    assert_eq!(extras.service_tier.as_deref(), Some("standard"));
-    assert_eq!(extras.finish_message.as_deref(), Some("done"));
-    assert_eq!(extras.avg_logprobs, Some(-0.5));
+    let reply = on(GENERATE_CONTENT, raw);
     assert_eq!(
-        extras
-            .prompt_feedback
+        extra_of(&reply, reply::MODEL_VERSION).as_deref(),
+        Some("gemini-2.5-flash")
+    );
+    assert_eq!(extra_of(&reply, reply::RESPONSE_ID).as_deref(), Some("r1"));
+    assert_eq!(
+        extra_of(&reply, reply::SERVICE_TIER).as_deref(),
+        Some("standard")
+    );
+    assert_eq!(
+        extra_of(&reply, reply::FINISH_MESSAGE).as_deref(),
+        Some("done")
+    );
+    assert_eq!(extra_of(&reply, reply::AVG_LOGPROBS), Some(-0.5));
+    assert_eq!(
+        extra_of(&reply, reply::PROMPT_FEEDBACK)
             .and_then(|feedback| feedback.block_reason)
             .as_deref(),
         Some("SAFETY")
     );
-    let ratings = extras.safety_ratings.unwrap_or_default();
+    let ratings = extra_of(&reply, reply::SAFETY_RATINGS).unwrap_or_default();
     assert_eq!(
         ratings.first().and_then(|r| r.probability.as_deref()),
         Some("NEGLIGIBLE")
     );
-    let sources = extras
-        .citation_metadata
+    let sources = extra_of(&reply, reply::CITATION_METADATA)
         .and_then(|m| m.citation_sources)
         .unwrap_or_default();
     assert_eq!(sources.first().and_then(|s| s.end_index), Some(5));
-    let grounding = extras.grounding_metadata.expect("grounding");
+    let grounding = extra_of(&reply, reply::GROUNDING_METADATA).expect("grounding");
     assert_eq!(grounding.web_search_queries, Some(vec!["q".to_owned()]));
-    let url = extras
-        .url_context_metadata
+    let url = extra_of(&reply, reply::URL_CONTEXT_METADATA)
         .and_then(|m| m.url_metadata)
         .unwrap_or_default();
     assert_eq!(
         url.first().and_then(|u| u.retrieved_url.as_deref()),
         Some("https://c")
     );
-    let chosen = extras
-        .logprobs_result
+    let chosen = extra_of(&reply, reply::LOGPROBS_RESULT)
         .and_then(|r| r.chosen_candidates)
         .unwrap_or_default();
     assert_eq!(chosen.first().and_then(|c| c.token.as_deref()), Some("hi"));
-    assert_eq!(extras.id, None);
+    assert_eq!(extra_of(&reply, reply::ID), None);
+    assert_eq!(extra_of(&reply, reply::INTERACTION_SERVICE_TIER), None);
 }
 
-#[test]
-fn extras_refuse_another_api() {
-    let result = GeminiExtras::from_reply(&Api::from_static("openai.chat"), &json!({}));
-    assert!(result.is_err());
+/// A reply of `api` from the Gemini API, with `raw` as its document.
+fn on(api: &'static str, raw: Value) -> crate::completion::CompletionResponse {
+    crate::completion::CompletionResponse::new(
+        Vec::new(),
+        crate::completion::Usage::new(),
+        crate::message::Origin::new(api, GeminiExt::PROVIDER, "gemini-2.5-flash"),
+        raw,
+    )
 }
 
-/// A reply of another shape is refused, never read as stating nothing: a
-/// parent of another type, a list where a string belongs, candidates keyed
-/// by index in an object, a null candidate, and a mistyped field in a
-/// candidate after the first.
+/// The value `key` reads from `reply`.
 #[test]
-fn extras_refuse_a_mistyped_parent_or_field() {
-    let api = Api::from_static(GENERATE_CONTENT);
-    for raw in [
-        json!({"modelVersion": []}),
-        json!({"candidates": {"0": {"finishMessage": "x"}}}),
-        json!({"candidates": [null]}),
-        json!({"candidates": [{}, {"finishMessage": []}]}),
-        json!({"usageMetadata": "x"}),
-        json!({"usageMetadata": {"serviceTier": 7}}),
+fn extras_read_none_on_another_api() {
+    let raw = json!({"modelVersion": "m", "id": "i"});
+    assert_eq!(
+        extra_of(&on("openai.chat", raw.clone()), reply::MODEL_VERSION),
+        None
+    );
+    assert_eq!(
+        extra_of(&on(GENERATE_CONTENT, raw.clone()), reply::ID),
+        None
+    );
+    assert_eq!(
+        extra_of(&on(INTERACTIONS, raw), reply::ID).as_deref(),
+        Some("i")
+    );
+}
+
+/// A mistyped field is refused, never read as stating nothing; a field of
+/// a later candidate, or under a parent of another type, is not read.
+#[test]
+fn extras_refuse_a_mistyped_field() {
+    for (raw, refused) in [
+        (json!({"modelVersion": {}}), true),
+        (json!({"candidates": [{"finishMessage": 7}]}), true),
+        (json!({"usageMetadata": {"serviceTier": 7}}), true),
+        (json!({"candidates": [null]}), false),
+        (json!({"candidates": [{}, {"finishMessage": []}]}), false),
+        (json!({"usageMetadata": "x"}), false),
     ] {
-        assert!(GeminiExtras::from_reply(&api, &raw).is_err(), "{raw}");
+        let reply = on(GENERATE_CONTENT, raw.clone());
+        let results = [
+            reply.extra(reply::MODEL_VERSION),
+            reply.extra(reply::FINISH_MESSAGE),
+            reply.extra(reply::SERVICE_TIER),
+        ];
+        assert_eq!(results.iter().any(Result::is_err), refused, "{raw}");
     }
-    let api = Api::from_static(INTERACTIONS);
-    assert!(GeminiExtras::from_reply(&api, &json!({"usage": "x"})).is_err());
+    let reply = on(
+        INTERACTIONS,
+        json!({"usage": {"grounding_tool_count": "x"}}),
+    );
+    assert!(reply.extra(reply::GROUNDING_TOOL_COUNT).is_err());
 }
 
 #[test]
 fn an_empty_list_reads_none_as_reply_field_documents() {
-    let raw = json!({
-        "candidates": [{"safetyRatings": []}],
-        "usageMetadata": {"promptTokensDetails": []}
-    });
-    let extras = GeminiExtras::from_reply(&Api::from_static(GENERATE_CONTENT), &raw)
-        .expect("a generateContent reply");
-    assert_eq!(extras.prompt_tokens_details, None);
-    assert_eq!(extras.safety_ratings, None);
+    let reply = on(
+        GENERATE_CONTENT,
+        json!({
+            "candidates": [{"safetyRatings": []}],
+            "usageMetadata": {"promptTokensDetails": []}
+        }),
+    );
+    assert_eq!(extra_of(&reply, reply::PROMPT_TOKENS_DETAILS), None);
+    assert_eq!(extra_of(&reply, reply::SAFETY_RATINGS), None);
 }

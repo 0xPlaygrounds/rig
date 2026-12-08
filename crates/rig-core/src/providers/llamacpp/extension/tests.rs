@@ -8,7 +8,7 @@ use super::*;
 use crate::completion::ProviderOptions;
 use crate::providers::openai::wire::{Chat, LLAMACPP, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, extra_of, recorded_reply, reply_of,
 };
 
 fn chat_wire() -> Chat {
@@ -64,11 +64,7 @@ async fn extras_from_a_unary_recording() {
         recorded_reply("llamacpp", "agent/completion_smoke", 0),
     )
     .await;
-    let extras = reply
-        .extras::<LlamaCppExt>()
-        .unwrap_or_else(|| panic!("a llama.cpp reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    let timings = extras.timings.unwrap_or_default();
+    let timings = extra_of(&reply, reply::TIMINGS).unwrap_or_default();
     assert_eq!(timings.cache_n, Some(0));
     assert_eq!(timings.prompt_n, Some(40));
     assert_eq!(timings.prompt_ms, Some(84.787));
@@ -84,12 +80,7 @@ async fn extras_read_alike_from_a_recorded_stream() {
     use crate::test_utils::provider_extensions::{recorded_reply, streamed_reply_of};
 
     let read = |reply: crate::completion::CompletionResponse| {
-        reply
-            .extras::<LlamaCppExt>()
-            .unwrap_or_else(|| panic!("a llama.cpp reply"))
-            .unwrap_or_else(|error| panic!("{error}"))
-            .timings
-            .unwrap_or_default()
+        extra_of(&reply, reply::TIMINGS).unwrap_or_default()
     };
     let streamed = read(
         streamed_reply_of(

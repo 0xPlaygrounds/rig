@@ -1,7 +1,7 @@
 //! Claude on Vertex AI: Anthropic's Messages wire, sent to the `anthropic`
 //! publisher's `rawPredict` endpoint (`streamRawPredict` when streamed) with
 //! Google credentials. Requests and replies are the Messages API's, so the
-//! Anthropic typed options, extras and history rules apply unchanged; the
+//! Anthropic typed options, reply keys and history rules apply unchanged; the
 //! model is named in the URL and `anthropic_version` travels in the body.
 //!
 //! ```no_run

@@ -1,12 +1,12 @@
 //! The `extras-off-decode-path` guard, run by `verify --check source-guards`.
 //!
-//! A provider's typed options and reply extras live in its `extension`
+//! A provider's typed options and reply keys live in its `extension`
 //! module, which no other provider code may name, so no decoder can come to
 //! need a typed view to decode a reply. Under rig-core's `providers` tree and
 //! the companion provider crates' `src`, outside `extension` modules, a
 //! non-test file may not name a path through a module named `extension`
 //! (in a `use`, an expression, a type, a pattern or a macro's tokens), nor
-//! `ReplyExtras` or `ProviderExtension`. Elsewhere in rig-core and the
+//! `ProviderExtension`. Elsewhere in rig-core and the
 //! facade, no `pub use` or `pub type` re-exports an extension item. Files are
 //! parsed with `syn`, and `use` trees (grouped, renamed, `self`, `super`,
 //! glob) and `type` aliases resolve names before they are matched.
@@ -31,7 +31,7 @@ use super::guards::{
 const EXTENSION: &str = "extension";
 
 /// The names only extension modules may use.
-const EXTENSION_TRAITS: &[&str] = &["ReplyExtras", "ProviderExtension"];
+const EXTENSION_TRAITS: &[&str] = &["ProviderExtension", "ExtraKey", "Extra", "BoundExtra"];
 
 /// The types whose values only the completion fold and `Text` build.
 const CITATION_TYPES: &[&str] = &["Citation", "Span"];

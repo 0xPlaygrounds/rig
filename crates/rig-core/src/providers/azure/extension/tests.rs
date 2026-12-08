@@ -11,7 +11,7 @@ use crate::completion::{CompletionRequest, ProviderOptions};
 use crate::providers::openai::extension::{self as openai, OpenAiExt};
 use crate::providers::openai::wire::{AZURE, Chat, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, raw_reply, recorded_reply, reply_of,
 };
 
 fn chat_wire(api_version: &str) -> Chat {
@@ -69,27 +69,62 @@ async fn extras_from_a_recorded_content_filtered_reply() {
         recorded_reply("copilot", "agent/completion_smoke", 0),
     )
     .await;
-    let extras = reply
-        .extras::<AzureExt>()
-        .unwrap_or_else(|| panic!("an Azure reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    let prompt_filter = extras.prompt_filter_results.unwrap_or_default();
+    let prompt_filter = reply
+        .extra(reply::PROMPT_FILTER_RESULTS)
+        .unwrap_or_else(|error| panic!("{error}"))
+        .unwrap_or_default();
     assert_eq!(
         prompt_filter.first().map(|result| &result["prompt_index"]),
         Some(&json!(0))
     );
+    let content_filter = reply.extra(reply::CONTENT_FILTER_RESULTS).ok().flatten();
     assert_eq!(
-        extras
-            .content_filter_results
+        content_filter
             .as_ref()
             .and_then(|results| results.pointer("/hate/filtered")),
         Some(&json!(false))
     );
-    assert_eq!(extras.service_tier.as_deref(), Some("default"));
     assert_eq!(
-        extras
-            .completion_tokens_details
+        reply.extra(reply::SERVICE_TIER).ok().flatten().as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        reply
+            .extra(reply::COMPLETION_TOKENS_DETAILS)
+            .ok()
+            .flatten()
             .and_then(|details| details.rejected_prediction_tokens),
         Some(0)
+    );
+}
+
+/// `SERVICE_TIER` reads on an Azure Responses reply too; the content filter
+/// keys read on Chat alone.
+#[test]
+fn service_tier_reads_on_responses_and_filters_on_chat_alone() {
+    let raw = json!({
+        "service_tier": "default",
+        "prompt_filter_results": [{"prompt_index": 0}]
+    });
+    let responses = raw_reply("openai.responses", AzureExt::PROVIDER, raw.clone());
+    assert_eq!(
+        responses
+            .extra(reply::SERVICE_TIER)
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("default")
+    );
+    assert!(matches!(
+        responses.extra(reply::PROMPT_FILTER_RESULTS),
+        Ok(None)
+    ));
+    let chat = raw_reply("openai.chat", AzureExt::PROVIDER, raw);
+    assert_eq!(
+        chat.extra(reply::PROMPT_FILTER_RESULTS)
+            .ok()
+            .flatten()
+            .map(|results| results.len()),
+        Some(1)
     );
 }

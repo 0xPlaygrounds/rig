@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::Opt;
-use crate::completion::provider_options::reply_field;
 
 /// The keys only OpenAI's Responses route sends.
 #[derive(Clone, Copy, Debug)]
@@ -200,49 +199,6 @@ pub struct ItemPhase {
     pub id: String,
     /// The item's `phase`, such as `final_answer`, when it names one.
     pub phase: Option<String>,
-}
-
-/// The fields a Responses reply's envelope carries, as the OpenAI and
-/// ChatGPT extras read them.
-pub(crate) struct Envelope {
-    pub(crate) service_tier: Option<String>,
-    pub(crate) reasoning_effort: Option<String>,
-    pub(crate) reasoning_summary: Option<String>,
-    pub(crate) reasoning_mode: Option<String>,
-    pub(crate) reasoning_context: Option<String>,
-    pub(crate) prompt_cache_retention: Option<String>,
-    pub(crate) incomplete_reason: Option<String>,
-    pub(crate) phases: Option<Vec<ItemPhase>>,
-}
-
-impl Envelope {
-    /// The envelope of `raw`. A `reasoning` that is not an object, as a
-    /// compatible server's text reasoning, gives no reasoning fields.
-    pub(crate) fn from_reply(raw: &Value) -> Result<Self, serde_json::Error> {
-        let reasoning = raw.get("reasoning").filter(|value| value.is_object());
-        let reasoning = |key: &str| match reasoning {
-            Some(reasoning) => reply_field::<String>(reasoning, &format!("/{key}")),
-            None => Ok(None),
-        };
-        let messages = raw
-            .get("output")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
-            .map(ItemPhase::deserialize)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            service_tier: reply_field(raw, "/service_tier")?,
-            reasoning_effort: reasoning("effort")?,
-            reasoning_summary: reasoning("summary")?,
-            reasoning_mode: reasoning("mode")?,
-            reasoning_context: reasoning("context")?,
-            prompt_cache_retention: reply_field(raw, "/prompt_cache_retention")?,
-            incomplete_reason: reply_field(raw, "/incomplete_details/reason")?,
-            phases: (!messages.is_empty()).then_some(messages),
-        })
-    }
 }
 
 #[cfg(test)]

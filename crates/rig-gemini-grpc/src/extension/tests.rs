@@ -286,24 +286,22 @@ fn extras_read_a_grpc_reply() {
     }))
     .expect("a proto reply");
     let response = crate::completion::tests::complete(reply).expect("the reply decodes");
-    let extras = response
-        .extras::<GeminiGrpcExt>()
-        .expect("a gRPC reply has gRPC extras")
-        .expect("the reply holds the extras' shape");
+    let read = |key| response.extra(key).expect("the field reads");
     assert_eq!(
-        extras.model_version.as_deref(),
+        read(reply::MODEL_VERSION).as_deref(),
         Some("gemini-2.5-flash-lite")
     );
     assert_eq!(
-        extras.response_id.as_deref(),
+        read(reply::RESPONSE_ID).as_deref(),
         Some("Ag7BauSXOKisz7IPlZS6iAg")
     );
     assert_eq!(
-        extras.finish_message.as_deref(),
+        read(reply::FINISH_MESSAGE).as_deref(),
         Some("Model generated function call(s).")
     );
-    let detail = extras
-        .prompt_tokens_details
+    let detail = response
+        .extra(reply::PROMPT_TOKENS_DETAILS)
+        .expect("the field reads")
         .unwrap_or_default()
         .into_iter()
         .next()
@@ -311,9 +309,10 @@ fn extras_read_a_grpc_reply() {
     assert_eq!(detail.modality.as_deref(), Some("TEXT"));
     assert_eq!(detail.token_count, Some(67));
     assert!(
-        response
-            .extras::<rig_core::providers::gemini::extension::GeminiExt>()
-            .is_none(),
+        matches!(
+            response.extra(rig_core::providers::gemini::extension::reply::MODEL_VERSION),
+            Ok(None)
+        ),
         "a gRPC reply is not the Gemini API's"
     );
 }
@@ -336,11 +335,10 @@ fn extras_keep_the_grounding_metadata() {
     }))
     .expect("a proto reply");
     let response = crate::completion::tests::complete(reply).expect("the reply decodes");
-    let extras = response
-        .extras::<GeminiGrpcExt>()
-        .expect("a gRPC reply has gRPC extras")
-        .expect("the reply holds the extras' shape");
-    let grounding = extras.grounding_metadata.expect("grounding metadata");
+    let grounding = response
+        .extra(reply::GROUNDING_METADATA)
+        .expect("the field reads")
+        .expect("grounding metadata");
     assert_eq!(
         grounding.grounding_chunks.map(|chunks| chunks.len()),
         Some(1)

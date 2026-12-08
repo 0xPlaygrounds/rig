@@ -1,4 +1,4 @@
-//! Mistral's typed request options and reply extras
+//! Mistral's typed request options and reply keys
 //! (<https://docs.mistral.ai/api/endpoint/chat>).
 //!
 //! ```
@@ -12,11 +12,8 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
-use crate::message::Api;
+use crate::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 use crate::providers::openai::extension::Prediction;
 
 /// Mistral's extension marker.
@@ -25,7 +22,6 @@ pub struct MistralExt;
 
 impl ProviderExtension for MistralExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = MistralExtras;
 }
 
 /// The keys Mistral takes, on every route.
@@ -66,20 +62,6 @@ pub enum PromptMode {
     Reasoning,
 }
 
-/// Mistral's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MistralExtras {
-    /// The service tier that served the request.
-    pub service_tier: Option<String>,
-    /// Seconds of audio in the prompt.
-    pub prompt_audio_seconds: Option<u64>,
-    /// Prompt tokens read from the cache, as older replies report them.
-    pub num_cached_tokens: Option<u64>,
-    /// Prompt token details.
-    pub prompt_tokens_details: Option<MistralPromptTokens>,
-}
-
 /// Where a Mistral reply's prompt tokens went.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -90,15 +72,24 @@ pub struct MistralPromptTokens {
     pub audio_tokens: Option<u64>,
 }
 
-impl ReplyExtras for MistralExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            service_tier: reply_field(raw, "/usage/service_tier")?,
-            prompt_audio_seconds: reply_field(raw, "/usage/prompt_audio_seconds")?,
-            num_cached_tokens: reply_field(raw, "/usage/num_cached_tokens")?,
-            prompt_tokens_details: reply_field(raw, "/usage/prompt_tokens_details")?,
-        })
-    }
+/// Mistral's reply keys, from `usage`.
+pub mod reply {
+    use super::{MistralPromptTokens, MistralShared};
+    use crate::completion::Extra;
+
+    /// `usage.service_tier`: the service tier that served the request.
+    pub const SERVICE_TIER: Extra<MistralShared, String> =
+        Extra::new(MistralShared(()), &["usage", "service_tier"]);
+    /// `usage.prompt_audio_seconds`: seconds of audio in the prompt.
+    pub const PROMPT_AUDIO_SECONDS: Extra<MistralShared, u64> =
+        Extra::new(MistralShared(()), &["usage", "prompt_audio_seconds"]);
+    /// `usage.num_cached_tokens`: prompt tokens read from the cache, as
+    /// older replies report them.
+    pub const NUM_CACHED_TOKENS: Extra<MistralShared, u64> =
+        Extra::new(MistralShared(()), &["usage", "num_cached_tokens"]);
+    /// `usage.prompt_tokens_details`.
+    pub const PROMPT_TOKENS_DETAILS: Extra<MistralShared, MistralPromptTokens> =
+        Extra::new(MistralShared(()), &["usage", "prompt_tokens_details"]);
 }
 
 #[cfg(test)]

@@ -1,26 +1,23 @@
-//! Xiaomi MiMo's typed reply extras on its OpenAI-format and Messages APIs.
+//! Xiaomi MiMo's typed reply keys on its OpenAI-format and Messages APIs.
 //! MiMo has no typed request option: its web search is a server tool,
 //! declared in `additional_params.tools`.
 //!
 //! ```
 //! use rig_core::completion::CompletionResponse;
-//! use rig_core::providers::xiaomimimo::extension::XiaomiMimoExt;
+//! use rig_core::providers::xiaomimimo::extension::reply;
 //!
-//! fn annotations(reply: &CompletionResponse) -> usize {
-//!     reply
-//!         .extras_lossy::<XiaomiMimoExt>()
-//!         .annotations
+//! fn annotations(response: &CompletionResponse) -> usize {
+//!     response
+//!         .extra(reply::ANNOTATIONS)
+//!         .ok()
+//!         .flatten()
 //!         .map_or(0, |annotations| annotations.len())
 //! }
 //! # let _ = annotations;
 //! ```
 
-use serde_json::Value;
-
-use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
-use crate::message::Api;
-use crate::providers::anthropic::extension::MessagesStop;
+use crate::completion::{OptionSchema, ProviderExtension, Supports};
+use crate::providers::anthropic::extension::AnthropicReply;
 
 /// Xiaomi MiMo's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,39 +25,44 @@ pub struct XiaomiMimoExt;
 
 impl ProviderExtension for XiaomiMimoExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = XiaomiMimoExtras;
 }
 
-/// Xiaomi MiMo's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct XiaomiMimoExtras {
-    /// The message's annotations, such as web-search citations.
-    /// OpenAI-format API only.
-    pub annotations: Option<Vec<Value>>,
-    /// `stop_reason`, verbatim. Messages route.
-    pub stop_reason: Option<String>,
-    /// `stop_sequence`: the stop sequence the turn ended on. Messages route.
-    pub stop_sequence: Option<String>,
+/// The reply fields of MiMo's OpenAI-format API.
+#[derive(Clone, Copy, Debug)]
+pub struct XiaomiMimoChat(());
+
+impl Supports<XiaomiMimoChat> for XiaomiMimoExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-impl ReplyExtras for XiaomiMimoExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if let Some(stop) = MessagesStop::of(api, raw)? {
-            return Ok(Self {
-                stop_reason: stop.stop_reason,
-                stop_sequence: stop.stop_sequence,
-                ..Self::default()
-            });
-        }
-        if api.as_str() != "openai.chat" {
-            return Ok(Self::default());
-        }
-        Ok(Self {
-            annotations: reply_field(raw, "/choices/0/message/annotations")?,
-            ..Self::default()
-        })
-    }
+impl OptionSchema for XiaomiMimoChat {
+    type Provider = XiaomiMimoExt;
+}
+
+impl Supports<AnthropicReply> for XiaomiMimoExt {
+    const SECTION: &'static str = "anthropic.messages";
+}
+
+/// Xiaomi MiMo's reply keys: its own on the OpenAI-format API, and
+/// Anthropic's stop fields on the Messages API.
+pub mod reply {
+    use serde_json::Value;
+
+    use super::{XiaomiMimoChat, XiaomiMimoExt};
+    use crate::completion::{BoundExtra, Extra};
+    use crate::providers::anthropic::extension::reply as anthropic;
+
+    /// The first choice's `message.annotations`, such as web-search
+    /// citations.
+    pub const ANNOTATIONS: Extra<XiaomiMimoChat, Vec<Value>> = Extra::new(
+        XiaomiMimoChat(()),
+        &["choices", "0", "message", "annotations"],
+    );
+    /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Xiaomi MiMo.
+    pub const STOP_REASON: BoundExtra<XiaomiMimoExt, String> = anthropic::STOP_REASON.on();
+    /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Xiaomi
+    /// MiMo.
+    pub const STOP_SEQUENCE: BoundExtra<XiaomiMimoExt, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]
