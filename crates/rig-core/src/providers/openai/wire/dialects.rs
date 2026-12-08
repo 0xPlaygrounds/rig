@@ -146,6 +146,23 @@ pub const HYPERBOLIC: Dialect = Dialect {
     )
 };
 
+/// Inference.net's OpenAI-compatible API.
+pub const INFERENCE_NET: Dialect = Dialect {
+    base_url_env: Some("INFERENCE_NET_API_BASE"),
+    quirks: Quirks {
+        option_policy: &options::UNVERIFIED,
+        // The model listing is public, and nothing else checks a
+        // credential without spending tokens.
+        verify_path: "",
+        ..Quirks::openai()
+    },
+    ..Dialect::gateway(
+        crate::providers::inference_net::PROVIDER_NAME,
+        "https://api.inference.net/v1",
+        "INFERENCE_API_KEY",
+    )
+};
+
 /// Mira's gateway.
 pub const MIRA: Dialect = Dialect {
     quirks: Quirks {

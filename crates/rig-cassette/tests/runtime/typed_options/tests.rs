@@ -359,9 +359,9 @@ mod option_matrix {
     use rig::providers::gemini::interactions_api::{InteractionResume, Interactions};
     use rig::providers::openai::responses_api::wire::Responses;
     use rig::providers::openai::wire::{
-        AZURE, Chat, DOUBLEWORD, Dialect, GROQ, HUGGINGFACE, HYPERBOLIC, LLAMACPP, MINIMAX, MIRA,
-        MISTRAL, MOONSHOT, OLLAMA, OPENAI, OPENROUTER, OpenAIConfig, PERPLEXITY, TOGETHER, VENICE,
-        XIAOMIMIMO, ZAI,
+        AZURE, Chat, DOUBLEWORD, Dialect, GROQ, HUGGINGFACE, HYPERBOLIC, INFERENCE_NET, LLAMACPP,
+        MINIMAX, MIRA, MISTRAL, MOONSHOT, OLLAMA, OPENAI, OPENROUTER, OpenAIConfig, PERPLEXITY,
+        TOGETHER, VENICE, XIAOMIMIMO, ZAI,
     };
     use rig_core::error::ProviderError;
     use rig_core::wire::{Body, Mode, Wire};
@@ -813,6 +813,11 @@ mod option_matrix {
             (
                 "hyperbolic",
                 chat(&HYPERBOLIC, "meta-llama/Llama-3.3-70B-Instruct"),
+                refused(),
+            ),
+            (
+                "inference_net",
+                chat(&INFERENCE_NET, "deepseek-v4.1-flash-1017"),
                 refused(),
             ),
             (
