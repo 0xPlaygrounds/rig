@@ -11,7 +11,7 @@ use rig_harness::rig_core::completion::{Effort, Usage};
 use serde_json::{Value, json};
 
 use crate::acp::{Agent, Opening, SERVER, Steering};
-use crate::harness::{Part, effort_wire, env_path, sum_io};
+use crate::harness::{Part, effort_wire, env_path, parse_usage};
 
 #[cfg(test)]
 mod tests;
@@ -277,21 +277,7 @@ impl Agent for Grok {
         let update = params.get("update")?;
         let reported = method.ends_with("x.ai/session_notification")
             && update.get("sessionUpdate").and_then(Value::as_str) == Some(COUNTED);
-        let counted = update.get("usage").filter(|_| reported)?;
-        let count = |name: &str| counted.get(name).and_then(Value::as_u64);
-        let (read, written) = (
-            count("cache_read_input_tokens"),
-            count("cache_creation_input_tokens"),
-        );
-        let mut usage = Usage::new();
-        usage.input_tokens =
-            count("input_tokens").map(|fresh| fresh + read.unwrap_or(0) + written.unwrap_or(0));
-        usage.output_tokens = count("output_tokens");
-        usage.cached_input_tokens = read;
-        usage.cache_creation_input_tokens = written;
-        usage.reasoning_tokens = count("reasoning_tokens");
-        usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens);
-        Some(usage)
+        parse_usage(update.get("usage").filter(|_| reported)?, true)
     }
 }
 

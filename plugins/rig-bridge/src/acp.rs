@@ -17,9 +17,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::harness::{
     ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, arm,
-    parse_effort, spawn, sum_io,
+    parse_effort, parse_usage, spawn, sum_io,
 };
-use crate::rpc::{Transport, method_not_found, positive_u32};
+use crate::rpc::{
+    Incoming, RpcError, Transport, incoming, method_not_found, parse_response, positive_u32,
+};
 
 #[cfg(test)]
 mod tests;
@@ -259,24 +261,6 @@ pub(crate) struct Opening {
     pub tools: Vec<String>,
 }
 
-/// Why a request failed.
-#[derive(Debug)]
-enum Failed {
-    /// The agent is gone.
-    Closed,
-    /// The agent answered with an error.
-    Refused { code: i64, message: String },
-}
-
-impl std::fmt::Display for Failed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Closed => f.write_str("the program exited"),
-            Self::Refused { code, message } => write!(f, "{message} ({code})"),
-        }
-    }
-}
-
 /// The client's end of the connection.
 pub(crate) struct Peer<R, W> {
     transport: Transport<R, W>,
@@ -320,23 +304,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
         }
     }
 
-    async fn read(&mut self) -> Result<Value, Failed> {
-        self.transport
-            .next_object()
-            .await
-            .map_err(|()| Failed::Closed)
-    }
-
     /// Sends a request and waits for its answer, handling what the agent
     /// sends meanwhile.
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, Failed> {
-        let id = self
-            .transport
-            .send_request(method, params, true)
-            .await
-            .map_err(|()| Failed::Closed)?;
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let id = self.transport.send_request(method, params, true).await?;
         loop {
-            let message = self.read().await?;
+            let message = self.transport.next_object().await?;
             let answers = message.get("method").is_none()
                 && message.get("id").and_then(Value::as_u64) == Some(id);
             if !answers {
@@ -351,7 +324,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                 self.incoming(&message).await?;
                 continue;
             }
-            return answered(&message);
+            return parse_response(&message);
         }
     }
 
@@ -359,22 +332,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
     /// as [`request`](Self::request) does. A steer that comes meanwhile is
     /// given to the agent its own way, and told whether the agent took it;
     /// a stop for this prompt, the `turn`th, cancels it, as one that came
-    /// before the prompt did (`stopped`) does at once, and the agent then
-    /// answers it as cancelled.
+    /// before the prompt did does at once, and the agent then answers it as
+    /// cancelled. `stopped` is the number of the last prompt stopped.
     async fn prompted(
         &mut self,
         session: &str,
         asked: Value,
         steers: &mut mpsc::UnboundedReceiver<Steer>,
-        (turn, stopped, stops): (u64, bool, &mut mpsc::UnboundedReceiver<u64>),
-    ) -> Result<Value, Failed> {
-        let closed = |()| Failed::Closed;
+        (turn, stopped, stops): (u64, &mut u64, &mut mpsc::UnboundedReceiver<u64>),
+    ) -> Result<Value, RpcError> {
         let send = self.transport.send_request("session/prompt", asked, true);
-        let mut id = send.await.map_err(closed)?;
+        let mut id = send.await?;
         // The steer the agent has not answered: its request's id, who waits
         // to hear of it, and whether it is a prompt.
         let mut steering: Option<(u64, oneshot::Sender<Result<(), String>>, bool)> = None;
-        let mut cancelled = stopped;
+        let mut cancelled = turn <= *stopped;
         loop {
             if std::mem::take(&mut cancelled) {
                 let cancel = json!({
@@ -382,11 +354,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                     "method": "session/cancel",
                     "params": { "sessionId": session },
                 });
-                self.transport.write(&cancel).await.map_err(closed)?;
+                self.transport.write(&cancel).await?;
             }
             let message = tokio::select! {
-                message = self.read() => message?,
+                message = self.transport.next_object() => message?,
                 Some(stop) = stops.recv() => {
+                    *stopped = (*stopped).max(stop);
                     cancelled = stop == turn;
                     continue;
                 }
@@ -406,7 +379,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                             }
                         };
                     let send = self.transport.send_request(method, params, true);
-                    steering = Some((send.await.map_err(closed)?, steer.taken, prompt));
+                    steering = Some((send.await?, steer.taken, prompt));
                     continue;
                 }
             };
@@ -416,7 +389,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                 .then(|| message.get("id").and_then(Value::as_u64))
                 .flatten();
             if answers == Some(id) {
-                match (steering.take(), answered(&message)) {
+                match (steering.take(), parse_response(&message)) {
                     // The agent ended this prompt to go on under the next.
                     (Some((next, taken, true)), Ok(result)) => {
                         self.count(&result);
@@ -430,7 +403,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
             if let Some((_, taken, prompt)) =
                 steering.take_if(|(steer, ..)| answers == Some(*steer))
             {
-                let _ = taken.send(match answered(&message) {
+                let _ = taken.send(match parse_response(&message) {
                     Ok(result) if prompt || self.agent.steered(&result) => Ok(()),
                     Ok(_) => Err(format!("{} did not take the message", self.agent.name())),
                     Err(refused) => Err(refused.to_string()),
@@ -454,12 +427,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
     fn count(&mut self, result: &Value) {
         let was_counted = std::mem::take(&mut self.counted);
         let cache_apart = self.agent.input_leaves_out_cache();
-        let Some(reported) = usage(result, cache_apart).filter(|_| !was_counted) else {
+        let counted = result
+            .get("usage")
+            .or_else(|| result.get("_meta").and_then(|meta| meta.get("usage")));
+        let reported = counted.and_then(|counted| parse_usage(counted, cache_apart));
+        let Some(reported) = reported.filter(|_| !was_counted) else {
             return;
         };
         let counted = if self.agent.cumulative_usage() {
-            let since = usage_delta(&self.totals, reported);
-            self.totals = reported;
+            let (totals, since) = step_cumulative(self.totals, reported);
+            self.totals = totals;
             since
         } else {
             reported
@@ -471,23 +448,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
 
     /// Handles a message that answers nothing: an update is reported, a
     /// permission is decided, any other request is refused.
-    async fn incoming(&mut self, message: &Value) -> Result<(), Failed> {
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
-            return Ok(());
-        };
-        let params = message.get("params").unwrap_or(&Value::Null);
-        let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
-            if method == "session/update" {
-                if !self.loading {
-                    self.update(params.get("update").unwrap_or(&Value::Null));
+    async fn incoming(&mut self, message: &Value) -> Result<(), RpcError> {
+        let (id, method, params) = match incoming(message) {
+            Incoming::Answer(_) => return Ok(()),
+            Incoming::Asked { id, method, params } => (id, method, params),
+            // What a loaded session reports again was said and counted before.
+            Incoming::Told { .. } if self.loading => return Ok(()),
+            Incoming::Told { method, params } => {
+                let event = if method == "session/update" {
+                    self.update(params.get("update").unwrap_or(&Value::Null))
+                } else {
+                    let counted = self.agent.counted(method, params);
+                    self.counted |= counted.is_some();
+                    counted.map(Event::Usage)
+                };
+                if let Some(event) = event {
+                    let _ = self.events.send(event);
                 }
-            } else if self.loading {
-                // What a loaded session counts again was counted before.
-            } else if let Some(usage) = self.agent.counted(method, params) {
-                self.counted = true;
-                let _ = self.events.send(Event::Usage(usage));
+                return Ok(());
             }
-            return Ok(());
         };
         let answer = match method {
             "session/request_permission" => {
@@ -502,43 +481,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
             }
             _ => method_not_found(method),
         };
-        self.transport
-            .reply(id, answer, true)
-            .await
-            .map_err(|()| Failed::Closed)
+        self.transport.reply(id, answer, true).await
     }
 
-    /// Reports the text of a `session/update`.
-    fn update(&mut self, update: &Value) {
-        let kind = update.get("sessionUpdate").and_then(Value::as_str);
-        if kind == Some("tool_call") {
-            if let (Some(id), Some(title)) = (
-                update.get("toolCallId").and_then(Value::as_str),
-                update.get("title").and_then(Value::as_str),
-            ) {
-                self.call_titles.insert(id.to_owned(), title.to_owned());
-            }
-            return;
-        }
-        if kind == Some("usage_update") {
-            let used = self
-                .prompt
-                .is_some()
-                .then(|| {
-                    update
-                        .get("used")
-                        .and_then(Value::as_u64)
-                        .filter(|used| *used > 0)
-                })
-                .flatten();
-            let window = positive_u32(update.get("size"));
-            if used.is_some() || window.is_some() {
-                let _ = self
-                    .events
-                    .send(Event::Context(ContextSnapshot { used, window }));
-            }
-            return;
-        }
+    /// The event a `session/update` stands for, if any.
+    fn update(&mut self, update: &Value) -> Option<Event> {
         let text = || {
             update
                 .get("content")
@@ -547,15 +494,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned)
         };
-        let event = match kind {
-            Some("agent_message_chunk") => text()
+        match update.get("sessionUpdate").and_then(Value::as_str)? {
+            "tool_call" => {
+                let text = |name: &str| update.get(name).and_then(Value::as_str);
+                let (id, title) = (text("toolCallId")?, text("title")?);
+                self.call_titles.insert(id.to_owned(), title.to_owned());
+                None
+            }
+            "usage_update" => {
+                let used = update.get("used").and_then(Value::as_u64);
+                let used = used.filter(|used| *used > 0 && self.prompt.is_some());
+                let window = positive_u32(update.get("size"));
+                (used.is_some() || window.is_some())
+                    .then_some(Event::Context(ContextSnapshot { used, window }))
+            }
+            "agent_message_chunk" => text()
                 .filter(|text| self.agent.keep_text(text))
                 .map(Event::Text),
-            Some("agent_thought_chunk") => text().map(Event::Reasoning),
+            "agent_thought_chunk" => text().map(Event::Reasoning),
             _ => None,
-        };
-        if let Some(event) = event {
-            let _ = self.events.send(event);
         }
     }
 }
@@ -569,24 +526,6 @@ fn blocks(parts: &[Part]) -> Vec<Value> {
         }
     };
     parts.iter().map(block).collect()
-}
-
-/// What a response says: its result, or how the agent refused.
-fn answered(message: &Value) -> Result<Value, Failed> {
-    match message.get("error") {
-        Some(error) => Err(Failed::Refused {
-            code: error
-                .get("code")
-                .and_then(Value::as_i64)
-                .unwrap_or_default(),
-            message: error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("the request failed")
-                .to_owned(),
-        }),
-        None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-    }
 }
 
 /// The outcome of a permission request: the first option that allows the
@@ -672,10 +611,7 @@ where
                     let _ = steer.taken.send(Err("no prompt is being answered".to_owned()));
                 }
                 Some(stop) = stops.recv() => stopped = stopped.max(stop),
-                message = peer.read() => {
-                    let message = message.map_err(|why| why.to_string())?;
-                    peer.incoming(&message).await.map_err(|why| why.to_string())?;
-                }
+                message = peer.transport.next_object() => peer.incoming(&message?).await?,
             }
         };
         let Some(prompt) = prompt else {
@@ -692,7 +628,7 @@ where
             let (method, params) = set_effort_request(&session, value);
             match peer.request(method, params).await {
                 Ok(_) => current_effort = prompt.effort,
-                Err(Failed::Closed) => return Err(Failed::Closed.to_string()),
+                Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
                 Err(refused) => {
                     let _ = peer.events.send(Event::Done(Err(refused.to_string())));
                     continue;
@@ -719,7 +655,7 @@ where
                 &session,
                 asked,
                 &mut steers,
-                (turn, turn <= stopped, &mut stops),
+                (turn, &mut stopped, &mut stops),
             )
             .await;
         peer.prompt = None;
@@ -733,7 +669,7 @@ where
                     _ => Event::Done(Ok(FinishReason::Stop)),
                 }
             }
-            Err(Failed::Closed) => return Err(Failed::Closed.to_string()),
+            Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
             Err(refused) => {
                 peer.counted = false;
                 Event::Done(Err(refused.to_string()))
@@ -755,7 +691,7 @@ where
 {
     let failed = |what: &str| {
         let what = what.to_owned();
-        move |why: Failed| format!("{what}: {why}")
+        move |why: RpcError| format!("{what}: {why}")
     };
     let agent = peer.agent.clone();
     let mut hello = json!({
@@ -811,7 +747,7 @@ where
     };
     peer.loading = open == "session/load";
     let opened = match peer.request(open, new.clone()).await {
-        Err(Failed::Refused {
+        Err(RpcError::Refused {
             code: AUTH_REQUIRED,
             ..
         }) => {
@@ -910,51 +846,17 @@ fn model_context_window(opened: &Value, model: &str) -> Option<u32> {
     )
 }
 
-/// The token counters of a `session/prompt` result: the turn's totals.
-fn usage(result: &Value, cache_apart: bool) -> Option<Usage> {
-    let counted = result
-        .get("usage")
-        .or_else(|| result.get("_meta").and_then(|meta| meta.get("usage")))?;
-    let count = |names: &[&str]| {
-        names
-            .iter()
-            .find_map(|name| counted.get(name).and_then(Value::as_u64))
-    };
-    let mut usage = Usage::new();
-    usage.input_tokens = count(&["inputTokens", "input_tokens"]);
-    usage.output_tokens = count(&["outputTokens", "output_tokens"]);
-    usage.cached_input_tokens = count(&[
-        "cachedReadTokens",
-        "cacheReadTokens",
-        "cache_read_input_tokens",
-    ]);
-    usage.cache_creation_input_tokens = count(&[
-        "cachedWriteTokens",
-        "cacheCreationTokens",
-        "cache_creation_input_tokens",
-    ]);
-    usage.reasoning_tokens = count(&["thoughtTokens", "reasoningTokens", "reasoning_tokens"]);
-    if cache_apart {
-        let cached =
-            usage.cached_input_tokens.unwrap_or(0) + usage.cache_creation_input_tokens.unwrap_or(0);
-        usage.input_tokens = usage.input_tokens.map(|fresh| fresh + cached);
-    }
-    usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens)
-        .or_else(|| count(&["totalTokens", "total_tokens"]));
-    usage.is_reported().then_some(usage)
-}
-
-/// Subtracts the prior session-cumulative [`Usage`] from `current` to obtain
-/// this turn's delta. If the primary counters decreased (for example after a
-/// backend reset or a CLI change to per-turn reporting), returns `current`
-/// unchanged instead of clamping to zero.
-fn usage_delta(prev: &Usage, current: Usage) -> Usage {
+/// One step of counters that count a whole session: the totals to keep, and
+/// what `current` adds to `prev`. A counter `current` leaves out keeps its
+/// total. Primary counters that went down (a backend reset, or a change to
+/// per-turn reporting) start the totals over at `current`, which is the step.
+fn step_cumulative(prev: Usage, current: Usage) -> (Usage, Usage) {
     let decreased =
         |cur: Option<u64>, old: Option<u64>| matches!((cur, old), (Some(c), Some(o)) if c < o);
     if decreased(current.input_tokens, prev.input_tokens)
         || decreased(current.output_tokens, prev.output_tokens)
     {
-        return current;
+        return (current, current);
     }
     let sub = |cur: Option<u64>, old: Option<u64>| cur.map(|c| c.saturating_sub(old.unwrap_or(0)));
     let mut delta = Usage::new();
@@ -968,5 +870,14 @@ fn usage_delta(prev: &Usage, current: Usage) -> Usage {
     delta.reasoning_tokens = sub(current.reasoning_tokens, prev.reasoning_tokens);
     delta.total_tokens = sum_io(delta.input_tokens, delta.output_tokens)
         .or_else(|| sub(current.total_tokens, prev.total_tokens));
-    delta
+    let mut totals = current;
+    totals.input_tokens = current.input_tokens.or(prev.input_tokens);
+    totals.output_tokens = current.output_tokens.or(prev.output_tokens);
+    totals.cached_input_tokens = current.cached_input_tokens.or(prev.cached_input_tokens);
+    totals.cache_creation_input_tokens = current
+        .cache_creation_input_tokens
+        .or(prev.cache_creation_input_tokens);
+    totals.reasoning_tokens = current.reasoning_tokens.or(prev.reasoning_tokens);
+    totals.total_tokens = current.total_tokens.or(prev.total_tokens);
+    (totals, delta)
 }

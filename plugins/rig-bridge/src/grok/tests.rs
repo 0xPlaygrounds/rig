@@ -74,6 +74,17 @@ fn an_inference_is_counted_from_grok_s_own_report_with_the_cache_in_its_input() 
 }
 
 #[test]
+fn a_report_with_no_counter_counts_nothing_and_a_huge_one_saturates() {
+    let report = |usage: serde_json::Value| json!({ "update": { "sessionUpdate": "response_completed", "usage": usage } });
+    // The prompt's result then counts the turn.
+    let empty = Grok.counted("_x.ai/session_notification", &report(json!({})));
+    assert_eq!(empty, None);
+    let huge = json!({ "input_tokens": u64::MAX, "cache_read_input_tokens": 1 });
+    let huge = Grok.counted("_x.ai/session_notification", &report(huge));
+    assert_eq!(huge.and_then(|usage| usage.input_tokens), Some(u64::MAX));
+}
+
+#[test]
 fn a_prompt_ends_when_grok_says_so_for_that_prompt() {
     let complete = json!({ "sessionId": "s", "promptId": "p1", "stopReason": "end_turn" });
     let turn = json!({ "sessionId": "s", "update": {

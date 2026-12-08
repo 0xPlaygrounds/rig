@@ -307,3 +307,29 @@ fn a_result_after_a_stop_says_the_turn_was_stopped_and_no_line_stays_held() {
         [Event::Done(Err(_))]
     ));
 }
+
+#[test]
+fn a_turn_s_input_is_not_the_next_turn_s_and_a_huge_counter_saturates() {
+    let mut reader = Reader::default();
+    let start = stream(
+        json!({ "type": "message_start", "message": { "id": "msg_1", "usage": {
+        "input_tokens": u64::MAX, "cache_read_input_tokens": 1,
+    } } }),
+    );
+    let delta = || {
+        stream(json!({ "type": "message_delta", "delta": {}, "usage": { "output_tokens": 10 } }))
+    };
+    let counted = |events: Vec<Event>| match events.as_slice() {
+        [Event::Usage(usage)] => Some((usage.input_tokens, usage.output_tokens)),
+        _ => None,
+    };
+
+    read(&mut reader, start);
+    assert_eq!(
+        counted(read(&mut reader, delta())),
+        Some((Some(u64::MAX), Some(10)))
+    );
+    read(&mut reader, result());
+    // A message whose start was not seen has no input counter.
+    assert_eq!(counted(read(&mut reader, delta())), Some((None, Some(10))));
+}

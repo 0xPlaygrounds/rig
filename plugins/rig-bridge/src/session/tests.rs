@@ -16,7 +16,7 @@ use rig_harness::rig_core::serve::{Dispatch, Reply, Serve};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
-use super::{Bridge, Model, STOPPED, apply_context, budgeted_opening, digested};
+use super::{Bridge, Model, STOPPED, SettleState, TurnUsage, budgeted_opening, digested};
 use crate::harness::{Event, Harness, Launch, Part, Prompt, Running, Steer, Vendor};
 use crate::mcp::tests::{post, request};
 
@@ -37,7 +37,9 @@ struct Seen {
 /// `call read <path>` calls Rig's `read` tool once for each such phrase, at
 /// once, and then says what came back; one containing `wait` says so and
 /// goes on until it is stopped, and one containing `crash` fails then; any
-/// other prompt is echoed.
+/// other prompt is echoed. One containing `uncounted` says its inference
+/// began only once its tools are called, and never counts it; one
+/// containing `nothing` counts zeros.
 #[derive(Default)]
 struct Scripted {
     seen: Arc<Mutex<Seen>>,
@@ -204,7 +206,10 @@ impl Harness for Scripted {
                     let _ = events.send(Event::Done(Err("no such session".to_owned())));
                     return;
                 }
-                let _ = events.send(Event::Began);
+                let uncounted = asked.contains("uncounted");
+                if !uncounted {
+                    let _ = events.send(Event::Began);
+                }
                 let _ = events.send(Event::Reasoning("thinking".to_owned()));
                 if asked.contains("wait") || asked.contains("crash") {
                     let _ = events.send(Event::Text("Waiting.".to_owned()));
@@ -232,6 +237,11 @@ impl Harness for Scripted {
                     // inference that asked for them is counted.
                     let counted = events.clone();
                     tokio::spawn(async move {
+                        if uncounted {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            let _ = counted.send(Event::Began);
+                            return;
+                        }
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                         let mut usage = Usage::new();
                         usage.input_tokens = Some(7);
@@ -257,8 +267,9 @@ impl Harness for Scripted {
                     let _ = events.send(Event::Text(format!("read said: {}", said.join(" | "))));
                 }
                 let mut usage = Usage::new();
-                usage.input_tokens = Some(10);
-                usage.output_tokens = Some(2);
+                let nothing = asked.contains("nothing");
+                usage.input_tokens = Some(if nothing { 0 } else { 10 });
+                usage.output_tokens = Some(if nothing { 0 } else { 2 });
                 let _ = events.send(Event::Usage(usage));
                 let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
             }
@@ -1082,14 +1093,19 @@ async fn bridge_reset_stops_waiting_sessions() {
 }
 
 #[test]
-fn apply_context_prefers_per_inference_context_over_summed_totals() {
+fn a_reply_s_context_is_its_last_inference_s_not_the_sum() {
     // Multi-round ACP turn: turn totals have 3.5M input, but latest
     // usage_update says 105k context.
-    let turn_totals = Usage::new()
-        .input_tokens(3_500_000)
-        .output_tokens(40_000)
-        .total_tokens(3_540_000);
-    let fixed = apply_context(turn_totals, Some(105_000), Some(3_540_000), 1);
+    let mut turn = TurnUsage::default();
+    turn.count(
+        Usage::new()
+            .input_tokens(3_500_000)
+            .output_tokens(40_000)
+            .total_tokens(3_540_000),
+    );
+    assert_eq!(turn.total().context_tokens(), Some(3_540_000));
+    turn.context_used = Some(105_000);
+    let fixed = turn.total();
     assert_eq!(fixed.context_tokens(), Some(105_000));
     assert_eq!(fixed.input_tokens, Some(3_500_000));
     assert_eq!(fixed.output_tokens, Some(40_000));
@@ -1097,17 +1113,68 @@ fn apply_context_prefers_per_inference_context_over_summed_totals() {
     // Delayed multi-report harness (e.g. Codex): two per-inference usages
     // landed in one answer() call, summing input_tokens to 5,736; context
     // must reflect only the last inference (2,921), not the sum (5,761).
-    let mut summed = Usage::new()
-        .input_tokens(2_830)
-        .output_tokens(10)
-        .total_tokens(2_840);
-    summed += Usage::new()
-        .input_tokens(2_906)
-        .output_tokens(15)
-        .total_tokens(2_921);
-    let fixed = apply_context(summed, None, Some(2_921), 2);
+    let mut turn = TurnUsage::default();
+    for (input, output) in [(2_830, 10), (2_906, 15)] {
+        let counted = Usage::new().input_tokens(input).output_tokens(output);
+        turn.count(counted.total_tokens(input + output));
+    }
+    // An inference that counts nothing leaves the context as it was.
+    turn.count(Usage::new().input_tokens(0).output_tokens(0));
+    let fixed = turn.total();
     assert_eq!(fixed.context_tokens(), Some(2_921));
     assert_eq!(fixed.input_tokens, Some(5_736));
+}
+
+#[test]
+fn a_reply_with_a_call_open_always_has_a_time_to_be_over_by() {
+    let now = tokio::time::Instant::now();
+    let (settle, count) = (now + super::SETTLE, now + super::COUNT_SETTLE);
+    let idle = SettleState::Idle { counting: false };
+    assert_eq!(idle.deadline(), None);
+    assert_eq!(idle.began(now).deadline(), None);
+    assert_eq!(idle.began(now).counted(), idle);
+
+    // Counted before its call, the reply waits for the calls beside it.
+    let waiting = idle.called(now);
+    assert_eq!(waiting.deadline(), Some(settle));
+    assert_eq!(waiting.called(count), waiting);
+    // Not yet counted, it waits for the counters, but not for ever:
+    // whether the inference began before the call or after it.
+    for counting in [idle.began(now).called(now), idle.called(now).began(now)] {
+        assert_eq!(counting.deadline(), Some(count));
+        assert_eq!(counting.began(count).called(count), counting);
+        assert_eq!(counting.counted(), waiting);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_made_before_its_inference_is_said_to_begin_still_ends_the_reply() {
+    let (model, _, _) = model(4);
+    let history = [Message::user("uncounted call read a.txt")];
+
+    let called = answer(&model, asks("", &history));
+    let called = tokio::time::timeout(std::time::Duration::from_secs(10), called).await;
+
+    assert_eq!(
+        called.ok().map(|called| said(called.as_ref()).2),
+        Some(Some(FinishReason::ToolCalls))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_counts_nothing_leaves_the_context_last_counted() {
+    let (model, _, _) = model(4);
+    let mut history = vec![Message::user("hello")];
+    let first = answer(&model, asks("", &history)).await;
+    history.extend([turn(first.as_ref()), Message::user("nothing")]);
+    let second = answer(&model, asks("", &history)).await;
+
+    assert_eq!(said(second.as_ref()).0, "echo: nothing");
+    let snapshot = model.bridge.snapshot();
+    let warm = snapshot.warm.first().map(|warm| warm.context_tokens);
+    let stats = snapshot.vendors.get(&Vendor::ClaudeCode);
+    assert_eq!(warm, Some(Some(12)));
+    assert_eq!(stats.and_then(|stats| stats.last_context_tokens), Some(12));
 }
 
 #[test]
