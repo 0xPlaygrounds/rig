@@ -154,7 +154,27 @@ fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
     use crate::wire::{Decoder, WireEvent, WireFrame};
 
     let wire = OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None);
-    let decoder = wire.decoder();
+    let mut decoder = wire.decoder();
+
+    let desc = crate::wire::Descriptor::new("openai");
+    let decode_one = |decoder: &mut EmbeddingsDecoder, event: CompatibleEmbeddingResponse| {
+        let mut call = crate::wire::Call::new(&desc, Mode::Unary);
+        let mut state = crate::wire::State::<Embedding>::new(
+            <Embedding as crate::wire::Operation>::fold(&Vec::new(), &mut call),
+        );
+        let mut items = std::collections::VecDeque::new();
+        decoder
+            .decode(event, crate::wire::Out::new(&mut state, &mut items))
+            .map(|_| {
+                state
+                    .end
+                    .expect("embeddings decode ends the reply")
+                    .embeddings
+                    .into_iter()
+                    .map(|e| e.vec)
+                    .collect::<Vec<_>>()
+            })
+    };
 
     let first = decoder.classify(WireFrame::from_bytes(
         br#"{"object":"list","model":"m","data":[{"index":1,"embedding":[2.0]},{"index":0,"embedding":[1.0]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#.to_vec(),
@@ -164,11 +184,12 @@ fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
     ));
     assert!(matches!(first, WireEvent::Known(_)));
     if let WireEvent::Known(event) = first {
-        let ordered = in_request_order(event.data, "openai");
+        let ordered = decode_one(&mut decoder, event);
         assert_eq!(ordered.ok(), Some(vec![vec![1.0], vec![2.0]]));
     }
 
-    // Direct decode without classify still enforces permutation order.
+    // Fresh decoder decoding a directly constructed event enforces permutation order and rejects duplicates.
+    let mut fresh = wire.decoder();
     let direct = CompatibleEmbeddingResponse {
         object: "list".to_owned(),
         data: vec![
@@ -192,9 +213,40 @@ fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
         }),
     };
     assert_eq!(
-        in_request_order(direct.data, "openai").ok(),
+        decode_one(&mut fresh, direct).ok(),
         Some(vec![vec![10.0], vec![20.0]])
     );
+
+    let mut dup_decoder = wire.decoder();
+    let duplicate = CompatibleEmbeddingResponse {
+        object: "list".to_owned(),
+        data: vec![
+            EmbeddingData {
+                object: "embedding".to_owned(),
+                embedding: vec![10.0],
+                index: 0,
+            },
+            EmbeddingData {
+                object: "embedding".to_owned(),
+                embedding: vec![20.0],
+                index: 0,
+            },
+        ],
+        model: "m".to_owned(),
+        usage: Some(EmbeddingUsage {
+            prompt_tokens: 2,
+            total_tokens: 2,
+            num_cached_tokens: None,
+            prompt_tokens_details: None,
+        }),
+    };
+    assert!(decode_one(&mut dup_decoder, duplicate).is_err());
+
+    // Positional JSON array entry that fails the Indexed presence check must be rejected as Corrupt.
+    let positional = decoder.classify(WireFrame::from_bytes(
+        br#"{"object":"list","model":"m","data":[{"embedding":[1.0]},["embedding",[2.0],1]],"usage":{"prompt_tokens":2,"total_tokens":2}}"#.to_vec(),
+    ));
+    assert!(matches!(positional, WireEvent::Corrupt(_)));
 
     // Error envelope with bad `usage` preserves typed-classifier error diagnostic.
     let corrupt = decoder.classify(WireFrame::from_bytes(

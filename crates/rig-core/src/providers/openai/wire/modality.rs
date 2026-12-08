@@ -564,19 +564,27 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
             WireEvent::Known(event) => event,
             other => return other,
         };
-        if let WireEvent::Known(indexed) = classify_untyped_line::<Indexed>(frame.as_bytes())
-            && indexed.data.len() == event.data.len()
-        {
-            if indexed.data.iter().all(|entry| entry.index.is_none()) {
-                for (position, datum) in event.data.iter_mut().enumerate() {
-                    datum.index = position;
-                }
-            } else {
-                let invalid = event.data.len();
-                for (datum, entry) in event.data.iter_mut().zip(indexed.data) {
-                    if entry.index.is_none() {
-                        datum.index = invalid;
-                    }
+        let indexed = match classify_untyped_line::<Indexed>(frame.as_bytes()) {
+            WireEvent::Known(indexed) => indexed,
+            WireEvent::Corrupt(err) => return WireEvent::Corrupt(err),
+            WireEvent::Unknown { event_type, value } => {
+                return WireEvent::Unknown { event_type, value };
+            }
+        };
+        if indexed.data.len() != event.data.len() {
+            let invalid = event.data.len();
+            for datum in &mut event.data {
+                datum.index = invalid;
+            }
+        } else if indexed.data.iter().all(|entry| entry.index.is_none()) {
+            for (position, datum) in event.data.iter_mut().enumerate() {
+                datum.index = position;
+            }
+        } else {
+            let invalid = event.data.len();
+            for (datum, entry) in event.data.iter_mut().zip(indexed.data) {
+                if entry.index.is_none() {
+                    datum.index = invalid;
                 }
             }
         }
