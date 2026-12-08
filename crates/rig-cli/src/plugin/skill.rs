@@ -6,6 +6,7 @@
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rig_harness_protocol::Home;
 use rig_harness_protocol::fs;
@@ -26,20 +27,37 @@ pub fn write_if_new(home: &Home) -> Option<String> {
     write(home)
 }
 
-/// Writes the skill unless a file is there, or the warning saying why it
-/// could not.
+/// Writes the skill to a sibling temporary file and links it into place
+/// atomically without overwriting an existing file, or returns the warning
+/// saying why it could not.
 fn write(home: &Home) -> Option<String> {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
     let file = file(home);
-    let written = (file.parent())
-        .map_or(Ok(()), fs::create_dir_all)
-        .and_then(
-            |()| match fs::open(OpenOptions::new().write(true).create_new(true), &file) {
+    let Some(parent) = file.parent() else {
+        return Some(format!(
+            "warning: could not write the skill: {} has no parent directory",
+            file.display()
+        ));
+    };
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let staged = parent.join(format!(".SKILL.md.{}.{call}", std::process::id()));
+    let written = fs::create_dir_all(parent).and_then(|()| {
+        fs::optional(fs::remove_file(&staged))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let published = fs::open(&options, &staged)
+            .and_then(|mut new| {
+                new.write_all(SKILL.as_bytes())
+                    .map_err(fs::named("write", &staged))?;
+                new.sync_all().map_err(fs::named("sync", &staged))
+            })
+            .and_then(|()| match fs::hard_link(&staged, &file) {
                 Err(there) if there.kind() == ErrorKind::AlreadyExists => Ok(()),
-                new => new.and_then(|mut new| {
-                    (new.write_all(SKILL.as_bytes())).map_err(fs::named("write", &file))
-                }),
-            },
-        );
+                other => other,
+            });
+        let _ = fs::remove_file(&staged);
+        published
+    });
     Some(format!(
         "warning: could not write the skill: {}",
         written.err()?

@@ -1278,7 +1278,8 @@ fn recover_kept_locks_handles_missing_project_empty_backup_and_failure() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            // 6. Dangling backup symlink fails recovery instead of looking absent.
+            // 6. Dangling backup symlink fails recovery instead of looking absent,
+            // and leaves project/ uncreated so first-home skill setup still runs.
             let h6 = Home::at(root.join("dangling-backup"));
             fs::create_dir_all(h6.root().join("kept-locks"))?;
             symlink(
@@ -1287,6 +1288,7 @@ fn recover_kept_locks_handles_missing_project_empty_backup_and_failure() {
             )?;
             assert!(recover_kept_locks(&h6).is_err());
             assert!(h6.root().join("kept-locks").exists());
+            assert!(!h6.project().exists());
 
             // 7. Destination symlink is replaced whole rather than overwritten through.
             let h7 = Home::at(root.join("dest-symlink"));
@@ -1303,19 +1305,58 @@ fn recover_kept_locks_handles_missing_project_empty_backup_and_failure() {
                 "restored"
             );
 
-            // 8. Aliased safe-project -> project is refused before writing.
+            // 8. Aliased safe-project -> project with active empty kept-locks is
+            // rejected by compile() before recovery touches locks or the backup.
             let h8 = Home::at(root.join("aliased-projects"));
             fs::create_dir_all(h8.project())?;
+            fs::write(h8.project().join("Cargo.lock"), "keep me")?;
+            fs::create_dir_all(h8.root().join("kept-locks"))?;
             symlink(h8.project(), project::safe_project(&h8))?;
-            let Err(err) = check_distinct_projects(&h8) else {
-                return Err("aliased projects must fail".into());
+            let launch8 = crate::test_launch(&h8, Path::new("/opt/rig/bin/rig"))?;
+            let Err(err8) = compile(
+                &launch8,
+                &h8.staged(),
+                Staging::Always,
+                BuildOutput::LogOnly,
+                None,
+            ) else {
+                return Err("aliased projects must fail compile".into());
             };
-            let msg = err.to_string();
             assert!(
-                msg.contains(&project::safe_project(&h8).display().to_string())
-                    && msg.contains(&h8.project().display().to_string()),
-                "{msg}"
+                err8.reason
+                    .contains(&project::safe_project(&h8).display().to_string())
+                    && err8.reason.contains(&h8.project().display().to_string()),
+                "{}",
+                err8.reason
             );
+            assert_eq!(
+                fs::read_to_string(h8.project().join("Cargo.lock"))?,
+                "keep me"
+            );
+            assert!(h8.root().join("kept-locks").exists());
+
+            // 9. Dangling project -> safe-project symlink is rejected by compile_safe()
+            // before safe-project/ is created.
+            let h9 = Home::at(root.join("dangling-alias"));
+            fs::create_dir_all(h9.root())?;
+            symlink(project::safe_project(&h9), h9.project())?;
+            let mut launch9 = crate::test_launch(&h9, Path::new("/opt/rig/bin/rig"))?;
+            launch9.source = Some(rig_harness_protocol::launch::AbsPath::new(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .canonicalize()?,
+            )?);
+            let Err(err9) = compile_safe(&launch9, BuildOutput::LogOnly) else {
+                return Err("dangling project alias must fail compile_safe".into());
+            };
+            assert!(
+                err9.reason
+                    .contains(&project::safe_project(&h9).display().to_string())
+                    && err9.reason.contains(&h9.project().display().to_string()),
+                "{}",
+                err9.reason
+            );
+            assert!(!project::safe_project(&h9).exists());
         }
         Ok(())
     })();

@@ -169,6 +169,9 @@ pub fn compile(
     let home = &launch.home();
     let mut log = BuildLog::create(home.build_log(), output, Box::new(std::io::stderr()));
     log.headers.extend(header.map(str::to_owned));
+    if let Err(why) = check_distinct_projects(home) {
+        return Err(log.fail(FailedAt::Build, &*why));
+    }
     if let Err(why) = recover_kept_locks(home) {
         let error: Box<dyn std::error::Error> =
             format!("the lock files an older safe build kept could not be put back: {why}").into();
@@ -177,7 +180,7 @@ pub fn compile(
     for leftover in ["kept-locks.old", "kept-locks.tmp"] {
         if let Err(why) = fs::optional(fs::remove_dir_all(home.root().join(leftover))) {
             let warning = format!("warning: could not remove {leftover}: {why}");
-            eprintln!("{warning}");
+            let _ = writeln!(std::io::stderr(), "{warning}");
             log.record(&warning);
         }
     }
@@ -327,20 +330,39 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
     recorded(log, built)
 }
 
-/// Rejects aliased `project/` and `safe-project/` paths (for example a
-/// symlink between them) before either build writes into the other.
+/// Rejects aliased or dangling `project/` and `safe-project/` symlinks
+/// before recovery or generation touches either path.
 fn check_distinct_projects(home: &Home) -> Result<()> {
+    let project_dir = home.project();
     let safe_dir = project::safe_project(home);
-    if let (Some(project), Some(safe)) = (
-        fs::optional(fs::canonicalize(home.project()))?,
-        fs::optional(fs::canonicalize(&safe_dir))?,
-    ) && project == safe
+    let resolve = |path: &Path| -> Result<Option<PathBuf>> {
+        let Some(meta) = fs::optional(fs::symlink_metadata(path))? else {
+            return Ok(None);
+        };
+        if meta.file_type().is_symlink() {
+            match fs::optional(fs::canonicalize(path))? {
+                Some(target) => Ok(Some(target)),
+                None => Err(format!(
+                    "project path {} is a dangling symlink (agent project: {}, safe project: {}); \
+                     remove the link before building",
+                    path.display(),
+                    project_dir.display(),
+                    safe_dir.display(),
+                )
+                .into()),
+            }
+        } else {
+            Ok(Some(fs::canonicalize(path)?))
+        }
+    };
+    if let (Some(project), Some(safe)) = (resolve(&project_dir)?, resolve(&safe_dir)?)
+        && project == safe
     {
         return Err(format!(
             "the safe build project {} points to the agent project {}; \
              remove the link so safe builds stay apart",
             safe_dir.display(),
-            home.project().display(),
+            project_dir.display(),
         )
         .into());
     }
@@ -365,8 +387,9 @@ fn recover_kept_locks(home: &Home) -> Result<()> {
         let from = kept.join(name);
         let to = project.join(name);
         if fs::optional(fs::symlink_metadata(&from))?.is_some() {
+            let bytes = fs::read(&from)?;
             fs::create_dir_all(&project)?;
-            fs::replace(&to, &fs::read(&from)?)?;
+            fs::replace(&to, &bytes)?;
         } else {
             fs::optional(fs::remove_file(&to))?;
         }
