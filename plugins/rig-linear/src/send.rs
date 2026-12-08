@@ -95,6 +95,26 @@ pub(crate) enum Job {
     Close(std::sync::mpsc::Sender<()>),
 }
 
+/// Initial plan supplied at startup, either static `[linear] plan` or
+/// owned by another plugin via [`crate::SessionPlan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InitialPlan {
+    Static(Value),
+    External(Value),
+}
+
+impl InitialPlan {
+    fn is_external(&self) -> bool {
+        matches!(self, Self::External(_))
+    }
+
+    fn value(&self) -> &Value {
+        match self {
+            Self::Static(plan) | Self::External(plan) => plan,
+        }
+    }
+}
+
 /// Who to send to and how.
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
@@ -105,9 +125,7 @@ pub(crate) struct Config {
     /// The session to create or attach to.
     pub(crate) target: Target,
     /// The plan as it starts, if there is one.
-    pub(crate) plan: Option<Value>,
-    /// Whether `plan` comes from [`crate::SessionPlan`].
-    pub(crate) external_plan: bool,
+    pub(crate) plan: Option<InitialPlan>,
     /// Whether the caller passed the initial prompt via `-p`, so a
     /// never-answered session's creation prompt is not told again.
     pub(crate) skip_creation_prompt: bool,
@@ -323,29 +341,23 @@ pub(crate) async fn run(
     if let Some(listener) = listener {
         sender.prompts = Some((listener, prompts));
     }
-    let empty_plan = config
-        .plan
-        .as_ref()
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty);
-    let send_initial_plan = match &config.target {
-        Target::Issue(_) => !empty_plan,
-        Target::Session(_) => match (config.external_plan, empty_plan) {
-            (true, true) => sender.session.has_plan,
-            (true, false) => true,
-            (false, _) => !sender.session.has_plan && !empty_plan,
-        },
-        Target::Saved(_) => false,
-    };
-    if let Some(plan) = config.plan.clone()
-        && send_initial_plan
-    {
-        sender
-            .send(Job::Plan {
-                plan,
-                external: config.external_plan,
-            })
-            .await;
+    let send_initial_plan = config.plan.as_ref().and_then(|initial| {
+        let empty = initial.value().as_array().is_some_and(Vec::is_empty);
+        let should_send = match &config.target {
+            Target::Issue(_) => !empty,
+            Target::Session(_) => match initial {
+                InitialPlan::External(_) => !empty || sender.session.has_plan,
+                InitialPlan::Static(_) => !sender.session.has_plan && !empty,
+            },
+            Target::Saved(_) => false,
+        };
+        should_send.then(|| Job::Plan {
+            plan: initial.value().clone(),
+            external: initial.is_external(),
+        })
+    });
+    if let Some(plan_job) = send_initial_plan {
+        sender.send(plan_job).await;
     }
     if config.claim
         && let Err(why) = sender.claim().await
@@ -661,7 +673,6 @@ impl Connected {
                     api.update_session(session, Some(&plan), &[])
                 })
                 .await
-            }
             }
             Job::Links(mut links) => {
                 for link in &mut links {

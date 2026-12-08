@@ -42,7 +42,7 @@ pub use rig_basics::external_session::{
 use crate::activity::{Activity, Call, Redactor, Reply, head, pull_request};
 use crate::api::Credentials;
 use crate::plan::Plan;
-use crate::send::{Config, Job, Listen, Started, Target, Told};
+use crate::send::{Config, InitialPlan, Job, Listen, Started, Target, Told};
 
 mod activity;
 mod api;
@@ -557,7 +557,7 @@ fn configure(
         },
         None => settings.plan.clone(),
     };
-    let plan_json = (!plan.is_empty()).then(|| Plan::new(plan.clone()).json());
+    let plan_json = (!plan.is_empty()).then(|| InitialPlan::Static(Plan::new(plan.clone()).json()));
     let listen = match (
         given(env(LISTEN_ENV)).or_else(|| given(settings.listen.clone())),
         webhook_secret,
@@ -578,7 +578,6 @@ fn configure(
             credentials,
             target,
             plan: plan_json,
-            external_plan: false,
             skip_creation_prompt: false,
             model: None,
             heartbeat: Duration::from_secs(settings.heartbeat_minutes.max(1) * 60),
@@ -690,10 +689,11 @@ fn start(
     } else if let Some(plan) = plan {
         let value = plan::external_json(&plan.0);
         linear.last_external_plan = Some(plan.0.clone());
-        config.external_plan = true;
         config.plan = match &config.target {
-            Target::Session(_) => Some(value),
-            Target::Issue(_) | Target::Saved(_) => (!plan.0.is_empty()).then_some(value),
+            Target::Session(_) => Some(InitialPlan::External(value)),
+            Target::Issue(_) | Target::Saved(_) => {
+                (!plan.0.is_empty()).then_some(InitialPlan::External(value))
+            }
         };
     }
     runtime.0.spawn(send::run(

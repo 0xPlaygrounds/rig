@@ -126,7 +126,6 @@ fn config(url: &str, credentials: Credentials, target: Target) -> Config {
         credentials,
         target,
         plan: None,
-        external_plan: false,
         skip_creation_prompt: false,
         model: None,
         heartbeat: Duration::from_secs(3600),
@@ -242,7 +241,9 @@ fn an_issue_gets_a_session_then_the_plan_then_the_coalesced_activities() {
         Credentials::Token("lin_api_key".to_owned()),
         Target::Issue("ENG-1".to_owned()),
     );
-    config.plan = Some(json!([{ "content": "Fix it", "status": "pending" }]));
+    config.plan = Some(InitialPlan::Static(
+        json!([{ "content": "Fix it", "status": "pending" }]),
+    ));
     let started = run_with(config, vec![note("Looking."), action("ls"), action("make")]);
     assert_eq!(
         started,
@@ -502,7 +503,9 @@ fn token_is_redacted_from_both_plan_and_activities() {
         Credentials::Token("lin_api_key_of_the_test".to_owned()),
         Target::Issue("ENG-1".to_owned()),
     );
-    config.plan = Some(json!([{ "content": "use lin_api_key_of_the_test", "status": "pending" }]));
+    config.plan = Some(InitialPlan::Static(
+        json!([{ "content": "use lin_api_key_of_the_test", "status": "pending" }]),
+    ));
     let jobs = vec![
         note("the key is lin_api_key_of_the_test"),
         link("lin_api_key_of_the_test"),
@@ -553,7 +556,9 @@ fn attaching_initializes_plan_only_when_remote_session_has_none() {
         Credentials::Token("lin_api_key".to_owned()),
         Target::Session(SESSION_ID.to_owned()),
     );
-    keep_cfg.plan = Some(json!([{ "content": "Reset step", "status": "pending" }]));
+    keep_cfg.plan = Some(InitialPlan::Static(
+        json!([{ "content": "Reset step", "status": "pending" }]),
+    ));
     let started = run_with(
         keep_cfg,
         vec![
@@ -577,7 +582,9 @@ fn attaching_initializes_plan_only_when_remote_session_has_none() {
         Credentials::Token("lin_api_key".to_owned()),
         Target::Session(SESSION_ID.to_owned()),
     );
-    init_cfg.plan = Some(json!([{ "content": "Initial step", "status": "pending" }]));
+    init_cfg.plan = Some(InitialPlan::Static(
+        json!([{ "content": "Initial step", "status": "pending" }]),
+    ));
     init_cfg.model = Some("gcp.gemini/gemini-4-neon".to_owned());
     let started = run_with(init_cfg, vec![note("Diagnosing.")]);
     assert_eq!(started.map(|s| s.has_plan), Some(false));
@@ -616,8 +623,7 @@ fn attaching_initializes_plan_only_when_remote_session_has_none() {
         Credentials::Token("lin_api_key".to_owned()),
         Target::Session(SESSION_ID.to_owned()),
     );
-    clear_cfg.external_plan = true;
-    clear_cfg.plan = Some(json!([]));
+    clear_cfg.plan = Some(InitialPlan::External(json!([])));
     run_with(clear_cfg, Vec::new());
     assert_eq!(
         clear_remote
@@ -1075,6 +1081,37 @@ fn skip_creation_prompt_omits_delegation_prompt_at_creation_but_keeps_follow_ups
         run_while(resume_cfg, || ()).0,
         [Told::Prompt {
             body: "Proceed with option A.".to_owned(),
+            by: Some("Ana".to_owned()),
+        }]
+    );
+
+    let missing_created_at = StandIn::scripted(|request, _| {
+        request.query().starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "createdAt": Value::Null,
+                    "url": SESSION_URL,
+                    "plan": false,
+                    "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
+                    "activities": { "nodes": [
+                        prompt("p1", "2026-01-01T00:00:05.000Z", Some("Ana"), "Real follow-up.", false),
+                    ] },
+                    "answers": { "nodes": [] },
+                }
+            }))
+        })
+    });
+    let mut missing_cfg = config(
+        &missing_created_at.url,
+        Credentials::Token("lin_api_key".to_owned()),
+        Target::Session(SESSION_ID.to_owned()),
+    );
+    missing_cfg.skip_creation_prompt = true;
+    assert_eq!(
+        run_while(missing_cfg, || ()).0,
+        [Told::Prompt {
+            body: "Real follow-up.".to_owned(),
             by: Some("Ana".to_owned()),
         }]
     );
