@@ -289,7 +289,7 @@ fn a_resumed_conversations_prompts_come_first_filtered_and_are_not_saved_again()
         entries: vec!["older".into(), "fix the build".into()],
         file: Some(files.clone()),
         unsaved: Vec::new(),
-        append_failed: false,
+        failed_from: None,
     };
     app.add_systems(
         TuiKeys,
@@ -374,7 +374,7 @@ fn rewriting_history_deduplicates_entries_by_last_occurrence() {
         entries: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
         file: Some(files.clone()),
         unsaved: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
-        append_failed: false,
+        failed_from: None,
     };
     history.rewrite(|prompt| prompt.contains("sk-").then(|| "use ‹SECRET›".to_owned()));
     assert_eq!(history.entries, ["middle", "use ‹SECRET›"]);
@@ -440,7 +440,7 @@ fn a_failed_save_retains_pending_entries_for_retry() {
         entries: vec!["keep me".into()],
         file: Some(files.clone()),
         unsaved: vec!["keep me".into()],
-        append_failed: false,
+        failed_from: None,
     });
 
     let mut schedule = Schedule::default();
@@ -488,7 +488,7 @@ fn a_failed_save_is_tried_once_more_as_the_app_exits() {
             entries: vec!["keep me".into()],
             file: Some(files.clone()),
             unsaved: vec!["keep me".into()],
-            append_failed: false,
+            failed_from: None,
         });
         app.update();
         app.update();
@@ -523,7 +523,7 @@ fn a_retry_adds_only_what_a_failed_save_left_out() {
             entries: vec!["zero".into(), "one".into(), "two".into()],
             file: Some(files.clone()),
             unsaved: vec!["one".into(), "two".into()],
-            append_failed: false,
+            failed_from: None,
         });
         app.update();
         flaky.fail_append.store(false, Ordering::SeqCst);
@@ -535,4 +535,89 @@ fn a_retry_adds_only_what_a_failed_save_left_out() {
         assert_eq!(lines, ["\"zero\"", "\"one\"", "\"two\""], "left {left}");
         assert_eq!(PromptHistory::load(files).entries, ["zero", "one", "two"]);
     }
+}
+
+/// Saves `unsaved` to a file holding `saved`, the append failing after
+/// `left` bytes, then again, working, once `filter` has had the history.
+/// Returns the file and the prompts it loads.
+fn retried(
+    saved: &str,
+    unsaved: &[&str],
+    left: usize,
+    filter: impl FnOnce(&mut PromptHistory),
+) -> (String, Vec<String>) {
+    let flaky = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left,
+    });
+    let files: Arc<dyn Files> = flaky.clone();
+    if !saved.is_empty() {
+        let _ = files.write_file(HISTORY_FILE, saved.as_bytes());
+    }
+    let unsaved: Vec<String> = unsaved.iter().map(|prompt| (*prompt).to_owned()).collect();
+    let mut history = PromptHistory::load(files.clone());
+    history.entries.extend(unsaved.iter().cloned());
+    history.unsaved = unsaved;
+    let mut world = World::new();
+    world.insert_resource(history);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(save_system());
+    schedule.run(&mut world);
+    flaky.fail_append.store(false, Ordering::SeqCst);
+    filter(&mut world.resource_mut::<PromptHistory>());
+    schedule.run(&mut world);
+    let raw = files.read_file(HISTORY_FILE).unwrap_or_default();
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    (raw, PromptHistory::load(files).entries)
+}
+
+/// A prompt whose line is how an earlier line ends is not taken for
+/// written by an append that wrote none of it: the retry adds it.
+#[test]
+fn a_retry_adds_a_prompt_an_earlier_line_ends_in() {
+    let (raw, loaded) = retried("\"say \\\"one\"\n", &["one"], 0, |_| {});
+    assert_eq!(raw, "\"say \\\"one\"\n\"one\"\n");
+    assert_eq!(loaded, ["say \"one", "one"]);
+}
+
+/// What a failed append left of prompts a filter has rewritten or dropped
+/// since is replaced by what is kept now: the file holds no part of the
+/// old line, alone or run into a new one.
+#[test]
+fn a_retry_replaces_what_a_failed_save_left_of_prompts_changed_since() {
+    let rewrite = |from: &'static str, to: &'static str| {
+        move |history: &mut PromptHistory| {
+            history.rewrite(|prompt| (prompt == from).then(|| to.to_owned()));
+        }
+    };
+    let leave_out = |gone: &'static str| {
+        move |history: &mut PromptHistory| history.entries.retain(|prompt| prompt != gone)
+    };
+    let zero = "\"zero\"\n";
+
+    let redact = rewrite("secret", "redacted");
+    let (raw, loaded) = retried(zero, &["secret"], "\"sec".len(), redact);
+    assert_eq!(raw, "\"zero\"\n\"redacted\"\n");
+    assert_eq!(loaded, ["zero", "redacted"]);
+
+    let (raw, loaded) = retried("", &["hello"], "\"hel".len(), rewrite("hello", "hi"));
+    assert_eq!(raw, "\"hi\"\n");
+    assert_eq!(loaded, ["hi"]);
+
+    let (raw, loaded) = retried(zero, &["secret"], "\"sec".len(), leave_out("secret"));
+    assert_eq!(raw, zero);
+    assert_eq!(loaded, ["zero"]);
+
+    // A whole line but its end, which every other line starts as.
+    let left = "\"secret\"".len();
+    let (raw, loaded) = retried(zero, &["secret", "ok"], left, leave_out("secret"));
+    assert_eq!(raw, "\"zero\"\n\"ok\"\n");
+    assert_eq!(loaded, ["zero", "ok"]);
+
+    // One that started in a line broken off before it starts a new line.
+    let (raw, loaded) = retried("\"zer", &["one"], "\"on".len(), |_| {});
+    assert_eq!(raw, "\"zer\n\"one\"\n");
+    assert_eq!(loaded, ["one"]);
 }

@@ -397,12 +397,12 @@ pub(crate) struct Choices<'w, 's> {
 }
 
 impl Choices<'_, '_> {
-    /// Whether the open question `ask` is one whose answer `agent` takes
-    /// its next line for: a question about it that takes text and does not
-    /// wait beside the work.
+    /// Whether the open question `ask`, answered in the input, is one a
+    /// line sent to `agent` waits for: a question about it that takes
+    /// text, one first shown beside the work too.
     pub(crate) fn takes_line_of(&self, ask: Entity, agent: Option<Entity>) -> bool {
         let about = self.agents.get(ask).ok().map(|about| about.0);
-        let takes = |ask: &Ask| ask.free_text && !ask.inline;
+        let takes = |ask: &Ask| ask.free_text;
         agent.is_some() && about == agent && self.asks.get(ask).is_ok_and(takes)
     }
 
@@ -463,11 +463,10 @@ fn listing<'a>(ask: &'a Ask, keys: &'a [(KeyCode, ChoiceAction)]) -> Listing<'a>
         multiple: ask.multiple,
         selected: 0,
         // One beside the work is answered in the input once the user
-        // chooses to type the answer.
-        edit: ask
-            .initial
-            .as_deref()
-            .or((ask.multiline || ask.inline).then_some("")),
+        // chooses to type the answer, which one of choices only never takes.
+        edit: (ask.initial.as_deref())
+            .or((ask.multiline || ask.inline).then_some(""))
+            .filter(|_| ask.free_text),
         keys,
         finds_more: false,
     }
@@ -553,9 +552,10 @@ pub(crate) fn queue_choices(
         if let (Some((old, _)), Some((next, new))) = (old, new)
             && let Some(listed) = choices.shown(next)
         {
-            // A successor that is not answered in the input is shown from
-            // the start, below, which gives the draft back.
-            if shown.in_input() && listed.edit.is_none() {
+            // A successor answered elsewhere than the one shown, in the
+            // input or over the transcript, is shown from the start, below,
+            // which gives the draft back or takes the input.
+            if shown.in_input() != listed.edit.is_some() {
                 continue;
             }
             commands

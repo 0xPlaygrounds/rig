@@ -44,33 +44,49 @@ pub(crate) fn append<'a, T: Serialize + 'a>(
     file.0.append_file(file.1, payload.as_bytes())
 }
 
-/// Appends to `file` what an append of `values` that failed left out, so
-/// each is there once: the lines after those the file ends in, the one it
-/// broke off in completed. A file that ends in none of them gets them all,
-/// from a new line.
+/// What `file` holds, a missing one holding nothing.
+fn read(file: &Kept) -> io::Result<Vec<u8>> {
+    match file.0.read_file(file.1) {
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    }
+}
+
+/// How many bytes `file` holds: where the next append to it starts.
+pub(crate) fn len(file: &Kept) -> io::Result<usize> {
+    read(file).map(|had| had.len())
+}
+
+/// Leaves `file` as an append of `values` at `from`, its length before an
+/// append that failed, would have: what that append left after `from` is
+/// completed when `values` start with it on a line of their own, and is
+/// replaced by them otherwise, as when they changed since or are none now.
+/// A file shorter than `from` gets them all. Nothing before `from` is read
+/// as theirs, and they start on a new line.
 pub(crate) fn append_rest<'a, T: Serialize + 'a>(
     file: &Kept,
     values: impl IntoIterator<Item = &'a T>,
+    from: usize,
 ) -> io::Result<()> {
     let payload = lines(values);
-    let had = match file.0.read_file(file.1) {
-        Ok(had) => had,
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(failure) => return Err(failure),
-    };
     let payload = payload.as_bytes();
-    // The longest end of the file that the lines start with.
-    let from = had.len().saturating_sub(payload.len());
-    let written = (from..had.len())
-        .find(|at| had.get(*at..).is_some_and(|end| payload.starts_with(end)))
-        .map_or(0, |at| had.len() - at);
-    let rest = payload.get(written..).unwrap_or_default();
-    if rest.is_empty() {
-        return Ok(());
+    let had = read(file)?;
+    let (before, left) = had.split_at_checked(from).unwrap_or((&had, &[]));
+    let broken = before.last().is_some_and(|last| *last != b'\n');
+    let rest = payload.strip_prefix(left).filter(|_| !broken);
+    match rest {
+        Some([]) => Ok(()),
+        Some(rest) if had.len() >= from => file.0.append_file(file.1, rest),
+        _ if left.is_empty() && payload.is_empty() => Ok(()),
+        _ => {
+            let line: &[u8] = if broken && !payload.is_empty() {
+                b"\n"
+            } else {
+                b""
+            };
+            file.0.write_file(file.1, &[before, line, payload].concat())
+        }
     }
-    let broken = written == 0 && had.last().is_some_and(|last| *last != b'\n');
-    let rest = [if broken { &b"\n"[..] } else { &[] }, rest].concat();
-    file.0.append_file(file.1, &rest)
 }
 
 /// Replaces `file` with `values`, one per line.

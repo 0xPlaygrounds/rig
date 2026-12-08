@@ -1487,28 +1487,68 @@ fn a_picker_filled_again_finds_each_ticked_item_once() {
 }
 
 /// A question of choices only that takes the place of one answered in the
-/// input is picked over the transcript, and the input has the draft back.
+/// input, one shown beside the work too, is picked over the transcript
+/// with Enter, and the input has the draft back.
 #[test]
 fn a_choice_question_taking_the_place_of_one_in_the_input_is_picked() {
     use rig_ecs::stage::SupersededBy;
 
     use crate::tests::{input, typed};
 
-    let (mut app, agent) = view_app();
-    type_text(&mut app, "my draft");
-    let old = Ask::new("Title?").initial("Fix the parser");
-    let old = app.world_mut().spawn((old, ForAgent(agent))).id();
-    app.update();
-    assert_eq!(typed(&app), "Fix the parser");
-    let new = Ask::new("Which?")
-        .with(Choice::new("a", "A"))
+    let which = Ask::new("Which?")
+        .with(Choice::new("yes", "A"))
         .with(Choice::new("b", "B"));
+    for new in [which, Ask::yes_no("Continue?").inline()] {
+        let (mut app, agent) = view_app();
+        app.init_resource::<Answered>().add_observer(record_answers);
+        type_text(&mut app, "my draft");
+        let old = Ask::new("Title?").initial("Fix the parser");
+        let old = app.world_mut().spawn((old, ForAgent(agent))).id();
+        app.update();
+        assert_eq!(typed(&app), "Fix the parser");
+        let title = new.title.clone();
+        let new = app.world_mut().spawn((new, ForAgent(agent))).id();
+        app.world_mut().entity_mut(old).insert(SupersededBy(new));
+        app.update();
+        let state = app.world().get::<PickerInput>(new);
+        assert_eq!(state.map(PickerInput::in_input), Some(false), "{title}");
+        assert_eq!(input(&app).answering(), None, "{title}");
+        assert_eq!(typed(&app), "my draft", "{title}");
+        press(&mut app, "enter");
+        let answer = Some(Answer::choice("yes".to_owned()));
+        let answered = app.world().resource::<Answered>().0.last().cloned();
+        assert_eq!(answered, Some((title, answer)));
+        assert_eq!(typed(&app), "my draft");
+    }
+}
+
+/// A question answered in the input that takes the place of one picked
+/// over the transcript takes the input with its own text, and Enter
+/// answers it with that.
+#[test]
+fn a_question_in_the_input_taking_the_place_of_a_choice_question_takes_the_input() {
+    use rig_ecs::stage::SupersededBy;
+
+    use crate::tests::{input, typed};
+
+    let (mut app, agent) = view_app();
+    app.init_resource::<Answered>().add_observer(record_answers);
+    type_text(&mut app, "my draft");
+    let old = app.world_mut();
+    let old = old.spawn((Ask::yes_no("Continue?"), ForAgent(agent))).id();
+    app.update();
+    let new = Ask::new("Title?").initial("Fix the parser");
     let new = app.world_mut().spawn((new, ForAgent(agent))).id();
     app.world_mut().entity_mut(old).insert(SupersededBy(new));
     app.update();
     let state = app.world().get::<PickerInput>(new);
-    assert_eq!(state.map(PickerInput::in_input), Some(false));
-    assert_eq!(input(&app).answering(), None);
+    assert_eq!(state.map(PickerInput::in_input), Some(true));
+    assert_eq!(input(&app).answering(), Some(new));
+    assert_eq!(typed(&app), "Fix the parser");
+    press(&mut app, "enter");
+    let answer = Some(Answer::text("Fix the parser"));
+    let answered = app.world().resource::<Answered>().0.last().cloned();
+    assert_eq!(answered, Some(("Title?".to_owned(), answer)));
     assert_eq!(typed(&app), "my draft");
 }
 

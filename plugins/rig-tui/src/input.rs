@@ -888,8 +888,9 @@ fn act(
         }
         _ => {}
     }
-    // The agent takes its next line as the answer to a question another
-    // editor holds: a panel's editor keeps its text and says where to answer.
+    // The agent's question is being answered in another editor, however it
+    // was first shown: a panel's editor keeps its text and says where to
+    // answer.
     let answered_elsewhere = !*main
         && editing.is_some_and(|ask| {
             answering.is_none() && context.choices.takes_line_of(ask, context.agent)
@@ -956,11 +957,12 @@ fn act(
                 accept_completion(view, input);
                 return;
             }
-            if input.continue_line() {
-                return;
-            }
+            // Refused before a trailing `\` is made a new line.
             if answered_elsewhere {
                 commands.write_message(Notice::info(context.agent, ANSWER_FIRST));
+                return;
+            }
+            if input.continue_line() {
                 return;
             }
             let state = pane.as_mut().map(|(_, state)| &mut **state);

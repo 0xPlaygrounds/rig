@@ -963,48 +963,92 @@ fn a_question_after_a_picker_closed_from_a_panel_goes_to_the_main_input() {
 #[derive(Resource, Default)]
 struct Told(Vec<String>);
 
-/// The shown agent takes its next line as the answer to its question in
-/// the main input, so a panel's editor does not send while that question
-/// waits: it keeps its text and says where to answer. The question is the
-/// keys' only while the main input has them.
-#[test]
-fn a_panels_send_waits_for_the_shown_agents_question_in_the_main_input() {
+/// Notes in [`Told`] what the view tells the user.
+fn note_told(app: &mut App) {
     use rig_ecs::agent::Notice;
-    use rig_ecs::stage::{ForAgent, Outcome};
-    use rig_harness::ask::Ask;
 
-    use crate::{InputAction, InputContext, KeyFocus};
-
-    let (mut app, agent) = view_app();
     let tell = |mut notices: MessageReader<Notice>, mut told: ResMut<Told>| {
         told.0
             .extend(notices.read().map(|notice| notice.text.clone()));
     };
     app.init_resource::<Told>().add_systems(Last, tell);
+}
+
+/// Types `text` in the panel editor `search`, which has the keys, then
+/// sends it and, the agent busy, queues it: each time the editor keeps the
+/// text as typed, the question `ask` stays open, nothing reaches the
+/// agent and the user is told where to answer.
+fn refused_from_the_panel(app: &mut App, search: Entity, ask: Entity, text: &str) {
+    use rig_ecs::stage::Outcome;
+
+    use crate::{InputAction, InputContext};
+
+    type_text(app, text);
+    assert_eq!(app.world().resource::<InputContext>().answering(), None);
+    for (action, times) in [(InputAction::Send, 1), (InputAction::Tab, 2)] {
+        push(app, KeyInput::Action(action));
+        app.update();
+        app.update();
+        assert!(app.world().get::<Outcome>(ask).is_none(), "{action:?}");
+        let held = app.world().get::<Editor>(search).map(Editor::text);
+        assert_eq!(held, Some(text), "{action:?}");
+        let told = &app.world().resource::<Told>().0;
+        let told_where = told.iter().filter(|told| told.contains("main input"));
+        assert_eq!(told_where.count(), times, "{action:?}: {told:?}");
+    }
+    assert!(app.world().resource::<Accepted>().0.is_empty());
+}
+
+/// The shown agent takes its next line as the answer to its question in
+/// the main input, so a panel's editor neither sends nor, the agent busy,
+/// queues while that question waits: it keeps its text and says where to
+/// answer. The question is the keys' only while the main input has them.
+#[test]
+fn a_panels_send_waits_for_the_shown_agents_question_in_the_main_input() {
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+
+    use crate::{InputContext, KeyFocus};
+
+    let (mut app, agent) = view_app();
+    note_told(&mut app);
+    app.world_mut().spawn(TurnOf(agent));
     let search = search_panel(&mut app);
     let title = Ask::new("PR title").initial("Fix the parser");
     let ask = app.world_mut().spawn((title, ForAgent(agent))).id();
     app.update();
-    let answering = |app: &App| app.world().resource::<InputContext>().answering();
-    assert_eq!(answering(&app), Some(ask));
+    let answering = app.world().resource::<InputContext>().answering();
+    assert_eq!(answering, Some(ask));
     app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
-    type_text(&mut app, "flaky");
-    assert_eq!(answering(&app), None);
-    for action in [InputAction::Send, InputAction::Tab] {
-        push(&mut app, KeyInput::Action(action));
-        app.update();
-        app.update();
-        assert!(app.world().get::<Outcome>(ask).is_none(), "{action:?}");
-        let text = app.world().get::<Editor>(search).map(Editor::text);
-        assert_eq!(text, Some("flaky"), "{action:?}");
-    }
-    assert!(app.world().resource::<Accepted>().0.is_empty());
-    let told = &app.world().resource::<Told>().0;
-    assert!(
-        told.iter().any(|told| told.contains("main input")),
-        "{told:?}"
-    );
+    refused_from_the_panel(&mut app, search, ask, "flaky");
     app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    press(&mut app, "enter");
+    assert!(app.world().get::<Outcome>(ask).is_some());
+}
+
+/// A question shown beside the work that the user chose to answer in the
+/// main input holds a panel's send too, and one that ends in `\` is
+/// refused as typed, not given a new line.
+#[test]
+fn a_panels_send_waits_for_a_question_beside_the_work_taken_to_the_main_input() {
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+
+    use crate::KeyFocus;
+
+    let (mut app, agent) = view_app();
+    note_told(&mut app);
+    app.world_mut().spawn(TurnOf(agent));
+    let search = search_panel(&mut app);
+    let offer = Ask::yes_no("Save the rule?").free_text().inline();
+    let ask = app.world_mut().spawn((offer, ForAgent(agent))).id();
+    app.update();
+    press(&mut app, "alt+3");
+    assert_eq!(input(&app).answering(), Some(ask));
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    refused_from_the_panel(&mut app, search, ask, "flaky\\");
+    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    type_text(&mut app, "only in Go");
     press(&mut app, "enter");
     assert!(app.world().get::<Outcome>(ask).is_some());
 }

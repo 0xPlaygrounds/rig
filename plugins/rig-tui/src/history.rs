@@ -56,9 +56,9 @@ pub struct PromptHistory {
     pub file: Option<Arc<dyn Files>>,
     /// The prompts recorded since the last save.
     unsaved: Vec<String>,
-    /// Whether the last append failed and may have left some of its lines
-    /// on disk, the last one partial.
-    append_failed: bool,
+    /// How long the file was before the last append, when that failed: it
+    /// may have left some of its lines after there, the last one partial.
+    failed_from: Option<usize>,
 }
 
 impl PromptHistory {
@@ -84,7 +84,7 @@ impl PromptHistory {
             entries,
             file: Some(files),
             unsaved: Vec::new(),
-            append_failed: false,
+            failed_from: None,
         }
     }
 
@@ -227,7 +227,8 @@ pub(crate) fn record(
 /// the file. Pending prompts stay queued when the write fails, so a later
 /// save retries them against the current filter: the next one that records
 /// a prompt, and one last try as the app exits. A retry adds only what the
-/// failed write left out, so the file holds each line once.
+/// failed write left out, so the file holds each line once, and takes out
+/// what it left of a prompt the filter has changed or dropped since.
 pub(crate) fn save(mut history: ResMut<PromptHistory>) {
     if history.unsaved.is_empty() {
         return;
@@ -238,20 +239,22 @@ pub(crate) fn save(mut history: ResMut<PromptHistory>) {
             .iter()
             .filter(|text| history.entries.contains(text))
             .collect();
-        if !kept.is_empty() {
-            let target = Kept(file, HISTORY_FILE);
-            let result = if history.append_failed {
-                jsonl::append_rest(&target, kept)
-            } else {
+        let target = Kept(file, HISTORY_FILE);
+        let mut failed_from = history.failed_from;
+        let result = match failed_from {
+            Some(from) => jsonl::append_rest(&target, kept, from),
+            None if kept.is_empty() => Ok(()),
+            None => jsonl::len(&target).and_then(|from| {
+                failed_from = Some(from);
                 jsonl::append(&target, kept)
-            };
-            if let Err(failure) = result {
-                history.bypass_change_detection().append_failed = true;
-                warn!("could not save the prompt history: {failure}");
-                return;
-            }
-            history.append_failed = false;
+            }),
+        };
+        if let Err(failure) = result {
+            history.bypass_change_detection().failed_from = failed_from;
+            warn!("could not save the prompt history: {failure}");
+            return;
         }
+        history.failed_from = None;
     }
     history.unsaved.clear();
 }
