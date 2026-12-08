@@ -1,7 +1,10 @@
+use super::super::Result;
 use super::*;
 
 /// The same whether a home's first build is of its own project or of the
-/// safe one, and a later first build of the other writes no skill.
+/// safe one: writing the skill before creating the first project directory
+/// survives an interruption before the directory exists, and a later build
+/// never recreates a deleted skill.
 #[test]
 fn a_new_home_gets_the_skill_once_and_a_deleted_one_stays_deleted() {
     let root = std::env::temp_dir().join(format!("rig-skill-{}", std::process::id()));
@@ -13,18 +16,26 @@ fn a_new_home_gets_the_skill_once_and_a_deleted_one_stays_deleted() {
     ] {
         fs::remove_dir_all(&root).ok();
         let result = (|| -> Result<_> {
-            // A first build that fails before it writes the project.
-            let failed = set_up(&home, || Err("bad settings".into())).is_err() && !file.exists();
-            let first = set_up(&home, || fs::create_dir_all(&opened).map_err(Into::into))?;
+            // Interrupted after skill write, before the first project directory exists:
+            // retrying on the other build path preserves the skill without error.
+            let before_dir = write_if_new(&home);
+            let retry = write_if_new(&home);
+            fs::create_dir_all(&opened)?;
             let written = fs::read_to_string(&file)?;
             fs::remove_file(&file)?;
-            let again = set_up(&home, || fs::create_dir_all(&next).map_err(Into::into))?;
-            Ok((failed, first, written, again, file.exists()))
+            // Once either project exists, deleting the skill stays deleted across builds.
+            let again = write_if_new(&home);
+            fs::create_dir_all(&next)?;
+            let after_next = write_if_new(&home);
+            Ok((before_dir, retry, written, again, after_next, file.exists()))
         })();
         fs::remove_dir_all(&root).ok();
         assert!(result.is_ok(), "{result:?}");
-        let (failed, first, written, again, back) = result.unwrap_or_default();
-        assert_eq!((failed, first, again, back), (true, None, None, false));
+        let (before_dir, retry, written, again, after_next, back) = result.unwrap_or_default();
+        assert_eq!(
+            (before_dir, retry, again, after_next, back),
+            (None, None, None, None, false)
+        );
         assert!(
             written.starts_with("---\nname: writing-rig-plugins\n"),
             "{written}"

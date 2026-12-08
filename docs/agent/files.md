@@ -102,11 +102,11 @@ The settings tables this guide describes:
 | Path | What it holds |
 | --- | --- |
 | `project/` | The generated agent project, regenerated before each build. |
+| `safe-project/` | The generated default-plugins project for `rig --safe`, apart from `project/`. |
 | `target/` | cargo's build of the agent project, a few gigabytes. |
 | `bin/` | The builds, listed below. |
 | `build.log` | The last build's whole output. |
 | `safe-build.log` | The last `rig --safe` build's whole output. |
-| `kept-locks/` | The project's lock files while a `rig --safe` build runs, and after one was stopped, until the next build puts them back. |
 | `run/<pid>/` | One per running `rig`, named by its process id: its lock, the process groups its agent started, the builds it holds, and `agent.log` when a run with no saved session failed. |
 
 What `bin/` holds:
@@ -128,7 +128,8 @@ Rig cleans up after itself in these places only.
 
 **Rewritten by builds**
 
-- `project/` is rewritten by every build.
+- `project/` is rewritten by every build of your plugins, and
+  `safe-project/` by every `rig --safe` build.
 - `build.log` is rewritten by every build of your plugins.
 - `safe-build.log` is rewritten by every safe build that runs. With rig
   from crates.io a current safe build is started as it is. A safe build

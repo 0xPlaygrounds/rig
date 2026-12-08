@@ -265,7 +265,8 @@ fn the_lock_is_seeded_again_when_the_checkouts_changes() {
     let lock = home.project().join("Cargo.lock");
     let generated = |checkouts: &str| {
         fs::write(checkout.join("Cargo.lock"), checkouts).ok();
-        generate(&home, &home.project(), &only(&[]), &source).map_err(|why| why.to_string())?;
+        generate(&home, &home.project(), &only(&[]), &source, || {})
+            .map_err(|why| why.to_string())?;
         Ok::<_, String>(fs::read_to_string(&lock).unwrap_or_default())
     };
     let first = generated("first");
@@ -273,8 +274,14 @@ fn the_lock_is_seeded_again_when_the_checkouts_changes() {
     let kept = generated("first");
     let pulled = generated("pulled");
     // A start from crates.io in between resolves the lock to its graph.
-    let registry = generate(&home, &home.project(), &only(&[]), &RigSource::Registry)
-        .map_err(|why| why.to_string());
+    let registry = generate(
+        &home,
+        &home.project(),
+        &only(&[]),
+        &RigSource::Registry,
+        || {},
+    )
+    .map_err(|why| why.to_string());
     fs::write(&lock, "crates.io's").ok();
     let back = generated("pulled");
     fs::remove_dir_all(&root).ok();
@@ -380,8 +387,14 @@ fn a_home_with_a_line_break_is_refused_before_building() {
     let root = std::env::temp_dir().join(format!("rig-line\nbreak-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
-    let generated = generate(&home, &home.project(), &only(&[]), &RigSource::Registry)
-        .map_err(|why| why.to_string());
+    let generated = generate(
+        &home,
+        &home.project(),
+        &only(&[]),
+        &RigSource::Registry,
+        || {},
+    )
+    .map_err(|why| why.to_string());
     let written = home.project().exists();
     fs::remove_dir_all(&root).ok();
     assert!(

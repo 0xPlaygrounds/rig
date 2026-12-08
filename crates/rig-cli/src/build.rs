@@ -170,9 +170,16 @@ pub fn compile(
     let mut log = BuildLog::create(home.build_log(), output, Box::new(std::io::stderr()));
     log.headers.extend(header.map(str::to_owned));
     if let Err(why) = recover_kept_locks(home) {
-        log.say(&format!(
-            "warning: the lock files an older safe build kept could not be put back: {why}"
-        ));
+        let error: Box<dyn std::error::Error> =
+            format!("the lock files an older safe build kept could not be put back: {why}").into();
+        return Err(log.fail(FailedAt::Build, &*error));
+    }
+    for leftover in ["kept-locks.old", "kept-locks.tmp"] {
+        if let Err(why) = fs::optional(fs::remove_dir_all(home.root().join(leftover))) {
+            let warning = format!("warning: could not remove {leftover}: {why}");
+            eprintln!("{warning}");
+            log.record(&warning);
+        }
     }
     let wanted = (|| -> Result<_> {
         let plugins = config::chosen(home)?;
@@ -212,10 +219,12 @@ fn compile_logged(
     // build still starts where a failed build lets it.
     source.check(COMMIT)?;
     let home = &launch.home();
-    let generate = || project::generate(home, dir, plugins, source);
-    if let Some(warning) = super::plugin::skill::set_up(home, generate)? {
-        log.say(&warning);
-    }
+    check_distinct_projects(home)?;
+    project::generate(home, dir, plugins, source, || {
+        if let Some(warning) = super::plugin::skill::write_if_new(home) {
+            log.say(&warning);
+        }
+    })?;
     let rig_crates = project::rig_crates(plugins, source)?;
     check_bevy(
         launch,
@@ -318,20 +327,53 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
     recorded(log, built)
 }
 
+/// Rejects aliased `project/` and `safe-project/` paths (for example a
+/// symlink between them) before either build writes into the other.
+fn check_distinct_projects(home: &Home) -> Result<()> {
+    let safe_dir = project::safe_project(home);
+    if let (Some(project), Some(safe)) = (
+        fs::optional(fs::canonicalize(home.project()))?,
+        fs::optional(fs::canonicalize(&safe_dir))?,
+    ) && project == safe
+    {
+        return Err(format!(
+            "the safe build project {} points to the agent project {}; \
+             remove the link so safe builds stay apart",
+            safe_dir.display(),
+            home.project().display(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Puts back the lock files a safe build of an older launcher, which built
 /// in [`Home::project`], kept in `kept-locks` and was stopped before it put
-/// them back, then removes what it left. Each kept file is the user's, so
-/// copying again after a stop part way is harmless.
+/// them back, then retires `kept-locks` to `kept-locks.old` before cleanup.
+/// Present entries replace destination files whole; absent entries remove
+/// stale lock files so an empty backup from a new home leaves none behind.
 fn recover_kept_locks(home: &Home) -> Result<()> {
     let kept = home.root().join("kept-locks");
+    let Some(meta) = fs::optional(fs::symlink_metadata(&kept))? else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", kept.display()).into());
+    }
+    let project = home.project();
     for name in ["Cargo.lock", "Cargo.lock.seed"] {
-        if fs::optional(fs::metadata(kept.join(name)))?.is_some() {
-            fs::copy(kept.join(name), home.project().join(name))?;
+        let from = kept.join(name);
+        let to = project.join(name);
+        if fs::optional(fs::symlink_metadata(&from))?.is_some() {
+            fs::create_dir_all(&project)?;
+            fs::replace(&to, &fs::read(&from)?)?;
+        } else {
+            fs::optional(fs::remove_file(&to))?;
         }
     }
-    for leftover in ["kept-locks", "kept-locks.old", "kept-locks.tmp"] {
-        fs::optional(fs::remove_dir_all(home.root().join(leftover)))?;
-    }
+    let old = home.root().join("kept-locks.old");
+    fs::optional(fs::remove_dir_all(&old))?;
+    fs::rename(&kept, &old)?;
     Ok(())
 }
 

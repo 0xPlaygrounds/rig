@@ -1191,6 +1191,138 @@ fn an_older_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build
     assert_eq!(after, Ok((true, "user's lock".to_owned(), [false, false])));
 }
 
+/// Edge cases of legacy `kept-locks` recovery: missing `project/` with a
+/// populated backup, empty active backup clearing stale safe-build locks
+/// (or leaving a new home without `project/`), `.old`/`.tmp` without an
+/// active backup leaving `project/` untouched, and a failed active backup
+/// failing closed without discarding `kept-locks/`.
+#[test]
+fn recover_kept_locks_handles_missing_project_empty_backup_and_failure() {
+    let root = std::env::temp_dir().join(format!("rig-recover-edges-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let result = (|| -> Result<()> {
+        // 1. Populated kept-locks with project/ absent creates project/ and restores both files.
+        let h1 = Home::at(root.join("missing-project"));
+        fs::create_dir_all(h1.root().join("kept-locks"))?;
+        fs::create_dir_all(h1.root().join("kept-locks.tmp"))?;
+        fs::write(h1.root().join("kept-locks/Cargo.lock"), "restored lock")?;
+        fs::write(
+            h1.root().join("kept-locks/Cargo.lock.seed"),
+            "restored seed",
+        )?;
+        recover_kept_locks(&h1)?;
+        assert_eq!(
+            fs::read_to_string(h1.project().join("Cargo.lock"))?,
+            "restored lock"
+        );
+        assert_eq!(
+            fs::read_to_string(h1.project().join("Cargo.lock.seed"))?,
+            "restored seed"
+        );
+        assert!(!h1.root().join("kept-locks").exists());
+        assert!(h1.root().join("kept-locks.old").exists());
+
+        // 2. Empty active kept-locks removes stale project locks (safe-build pins on a new home).
+        let h2 = Home::at(root.join("empty-clears-stale"));
+        fs::create_dir_all(h2.root().join("kept-locks"))?;
+        fs::create_dir_all(h2.project())?;
+        fs::write(h2.project().join("Cargo.lock"), "stale safe lock")?;
+        fs::write(h2.project().join("Cargo.lock.seed"), "stale safe seed")?;
+        recover_kept_locks(&h2)?;
+        assert!(!h2.project().join("Cargo.lock").exists());
+        assert!(!h2.project().join("Cargo.lock.seed").exists());
+        assert!(!h2.root().join("kept-locks").exists());
+
+        // 3. Empty active kept-locks on a home without project/ does not create project/.
+        let h3 = Home::at(root.join("empty-new-home"));
+        fs::create_dir_all(h3.root().join("kept-locks"))?;
+        recover_kept_locks(&h3)?;
+        assert!(!h3.project().exists());
+        assert!(!h3.root().join("kept-locks").exists());
+
+        // 4. Only .old/.tmp without active kept-locks leaves project/ locks untouched.
+        let h4 = Home::at(root.join("only-retired"));
+        fs::create_dir_all(h4.root().join("kept-locks.old"))?;
+        fs::create_dir_all(h4.root().join("kept-locks.tmp"))?;
+        fs::create_dir_all(h4.project())?;
+        fs::write(h4.project().join("Cargo.lock"), "current lock")?;
+        recover_kept_locks(&h4)?;
+        assert_eq!(
+            fs::read_to_string(h4.project().join("Cargo.lock"))?,
+            "current lock"
+        );
+
+        // 5. Failed active recovery (non-directory kept-locks) fails compile closed at Build.
+        let h5 = Home::at(root.join("fail-closed"));
+        fs::create_dir_all(h5.root())?;
+        fs::write(h5.root().join("kept-locks"), "not a dir")?;
+        let launch = crate::test_launch(&h5, Path::new("/opt/rig/bin/rig"))?;
+        let Err(failure) = compile(
+            &launch,
+            &h5.staged(),
+            Staging::Always,
+            BuildOutput::LogOnly,
+            None,
+        ) else {
+            return Err("failed active recovery must fail closed".into());
+        };
+        assert_eq!(failure.at, FailedAt::Build);
+        assert!(
+            failure.reason.contains("could not be put back"),
+            "{}",
+            failure.reason
+        );
+        assert!(h5.root().join("kept-locks").exists());
+        assert!(!h5.project().exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 6. Dangling backup symlink fails recovery instead of looking absent.
+            let h6 = Home::at(root.join("dangling-backup"));
+            fs::create_dir_all(h6.root().join("kept-locks"))?;
+            symlink(
+                root.join("does-not-exist"),
+                h6.root().join("kept-locks/Cargo.lock"),
+            )?;
+            assert!(recover_kept_locks(&h6).is_err());
+            assert!(h6.root().join("kept-locks").exists());
+
+            // 7. Destination symlink is replaced whole rather than overwritten through.
+            let h7 = Home::at(root.join("dest-symlink"));
+            fs::create_dir_all(h7.root().join("kept-locks"))?;
+            fs::create_dir_all(h7.project())?;
+            let outside = root.join("outside-file");
+            fs::write(&outside, "untouched")?;
+            fs::write(h7.root().join("kept-locks/Cargo.lock"), "restored")?;
+            symlink(&outside, h7.project().join("Cargo.lock"))?;
+            recover_kept_locks(&h7)?;
+            assert_eq!(fs::read_to_string(&outside)?, "untouched");
+            assert_eq!(
+                fs::read_to_string(h7.project().join("Cargo.lock"))?,
+                "restored"
+            );
+
+            // 8. Aliased safe-project -> project is refused before writing.
+            let h8 = Home::at(root.join("aliased-projects"));
+            fs::create_dir_all(h8.project())?;
+            symlink(h8.project(), project::safe_project(&h8))?;
+            let Err(err) = check_distinct_projects(&h8) else {
+                return Err("aliased projects must fail".into());
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&project::safe_project(&h8).display().to_string())
+                    && msg.contains(&h8.project().display().to_string()),
+                "{msg}"
+            );
+        }
+        Ok(())
+    })();
+    fs::remove_dir_all(&root).ok();
+    assert!(result.is_ok(), "{result:?}");
+}
+
 /// A safe build that fails logs to its own log, and the failed build's
 /// `build.log` stays as it was.
 #[test]
