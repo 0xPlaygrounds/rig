@@ -347,8 +347,9 @@ fn whatever_comes_in_is_redacted_as_it_comes() {
         .and_then(|change| change.hunks.first())
         .and_then(|hunk| hunk.lines.first());
     assert_eq!(line.map(HunkLine::text), Some("‹SECRET_1›\n"));
-    // A key block is in no one line: the change keeps no hunks.
-    assert_eq!(changed.0.get(1).map(|change| change.hunks.len()), Some(0));
+    // A key block is in no one line: the change keeps no hunk lines.
+    let hunks = changed.0.get(1).map(|change| change.hunks.as_slice());
+    assert!(hunks.is_some_and(|hunks| hunks.iter().all(|hunk| hunk.lines.is_empty())));
     // A file named after a secret.
     let named = changed.0.get(2).map(|change| change.path.as_str());
     assert_eq!(named, Some("‹SECRET_1›.txt"));
@@ -521,8 +522,8 @@ fn a_spilled_commands_output_holds_no_key() {
     }
 }
 
-/// A key block across a diff's lines takes its hunks, whatever the lines
-/// end with, and an old last line with no ending runs into nothing.
+/// A key block across a diff's lines takes its hunks' lines, whatever the
+/// lines end with, and an old last line with no ending runs into nothing.
 #[test]
 fn a_key_block_takes_the_hunks_whatever_its_lines_end_with() {
     for end in ["\n", "\r\n", "\r"] {
@@ -539,7 +540,8 @@ fn a_key_block_takes_the_hunks_whatever_its_lines_end_with() {
             lines: [old].into_iter().chain(added).collect(),
         }];
         assert!(redact_hunks(&mut hunks, &Secrets::default()));
-        assert!(hunks.is_empty(), "{end:?}");
+        let lines: Vec<_> = hunks.iter().map(|hunk| hunk.lines.len()).collect();
+        assert_eq!(lines, [0], "{end:?}");
     }
 }
 
@@ -1619,8 +1621,9 @@ fn streamed_arguments_are_redacted_as_their_raw_text() {
 }
 
 /// A changed file's every field is redacted, an extra one too, but its old
-/// text, and an extra field with no secret is kept; one that no longer reads
-/// as a changed file is left out of the facts, which then say so.
+/// text, and an extra field with no secret is kept, on a hunk whose lines a
+/// key block took too; one that no longer reads as a changed file is left
+/// out of the facts, which then say so.
 #[test]
 fn a_changed_files_fact_is_redacted_whole_but_its_old_text() {
     let secrets = Secrets::default();
@@ -1670,6 +1673,36 @@ fn a_changed_files_fact_is_redacted_whole_but_its_old_text() {
         Some(&json!("+‹SECRET_1›\n"))
     );
 
+    let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----\n";
+    let hunk = Hunk {
+        old: Lines { start: 1, count: 0 },
+        new: Lines { start: 1, count: 3 },
+        lines: block
+            .lines()
+            .map(|line| HunkLine::Added(format!("{line}\n")))
+            .collect(),
+    };
+    let change = FileChange::created("id_rsa", 3).with_hunks(vec![hunk]);
+    let mut files = serde_json::to_value(FilesChanged(vec![change])).unwrap_or_default();
+    let hunk = files
+        .pointer_mut("/0/hunks/0")
+        .and_then(Value::as_object_mut);
+    if let Some(hunk) = hunk {
+        hunk.insert("by".to_owned(), json!("someone"));
+    }
+    let redacted = match redacted_files(&files, &secrets) {
+        Redaction::Redacted(files) => files.pointer("/0/hunks/0").cloned(),
+        _ => None,
+    };
+    assert_eq!(
+        redacted.as_ref().and_then(|hunk| hunk.get("by")),
+        Some(&json!("someone"))
+    );
+    assert_eq!(
+        redacted.as_ref().and_then(|hunk| hunk.get("lines")),
+        Some(&json!([]))
+    );
+
     let _ = secrets.text("DB_PASSWORD=modified");
     // A known word of the withheld marker leaves the marker as it is.
     let _ = secrets.text("DB_PASSWORD=redacted");
@@ -1689,4 +1722,35 @@ fn a_changed_files_fact_is_redacted_whole_but_its_old_text() {
     let fact = |key: &str| facts.as_ref().and_then(|facts| facts.get(key)).cloned();
     assert_eq!(fact(FilesChanged::KEY), None);
     assert_eq!(fact(WITHHELD_FACT), Some(json!(WITHHELD)));
+}
+
+/// A `data:` URL under a key named as a secret keeps its base64 whole
+/// through both passes, typed and streamed, though a key's shape is in it,
+/// and its header is no secret learned: another URL with it is unchanged.
+#[test]
+fn a_data_url_under_a_secret_name_keeps_its_base64_through_both_passes() {
+    let secrets = Secrets::default();
+    let url = "data:image/png;base64,AKIA0123456789ABCDEF";
+    let given = json!({ "API_KEY": url, "DB_PASSWORD": "correct-horse-battery" });
+    let shown = json!({ "API_KEY": url, "DB_PASSWORD": "‹SECRET_1›" });
+    assert_eq!(secrets.redacted(&given), Redaction::Redacted(shown.clone()));
+    let mut held = Held::Arguments(given.to_string());
+    let sent = held.finish(&secrets);
+    let sent = sent.and_then(|sent| serde_json::from_str::<Value>(&sent).ok());
+    assert_eq!(sent, Some(shown));
+    let other = json!({ "API_KEY": "data:image/png;base64,ghp0123456789abcdefABCDEF" });
+    assert_eq!(secrets.redacted(&other), Redaction::Unchanged);
+}
+
+/// Streamed arguments that are a JSON string are redacted as the text it
+/// reads as: an escape hides a key from their raw text.
+#[test]
+fn streamed_arguments_that_are_a_json_string_are_redacted_as_it_reads() {
+    let secrets = Secrets::default();
+    let mut held =
+        Held::Arguments(r#""key \u0067hp_abcdefghijklmnopqrstuvwxyz0123456789""#.to_owned());
+    assert_eq!(
+        held.finish(&secrets).as_deref(),
+        Some(r#""key ‹SECRET_1›""#)
+    );
 }

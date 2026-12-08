@@ -329,10 +329,11 @@ impl Secrets {
                 if let Some(string) = alone.pointer_mut(&at) {
                     *string = Value::from(new.as_str());
                 }
-                // Serde's own words for a name no variant has.
-                let unknown = format!("unknown variant `{new}`");
+                // Serde's own words for a name no variant has, whole from
+                // their start: `de::Error::unknown_variant`.
+                let unknown = format!("unknown variant `{new}`, expected ");
                 let variant = rig_core::json_utils::from_value::<T>(&alone)
-                    .is_err_and(|error| error.to_string().contains(&unknown));
+                    .is_err_and(|error| error.to_string().starts_with(&unknown));
                 if variant
                     && let (Some(string), Some(old)) =
                         (redacted.pointer_mut(&at), given.pointer(&at))
@@ -749,31 +750,27 @@ fn redacted_files(value: &Value, secrets: &Secrets) -> Redaction<Value> {
             changed = true;
         }
         if redact_hunks(&mut change.hunks, secrets) {
-            // Each hunk's lines in place, so the hunk's other fields stay;
-            // every hunk when a secret across lines took them all.
+            // Each hunk's lines in place, so the hunk's other fields stay.
             let given = fields
                 .get_mut("hunks")
                 .and_then(Value::as_array_mut)
                 .filter(|given| given.len() == change.hunks.len());
-            let patched = match given {
-                Some(given) => change
-                    .hunks
-                    .iter()
-                    .zip(given)
-                    .try_for_each(|(hunk, given)| {
-                        match given {
-                            Value::Object(given) => {
-                                given
-                                    .insert("lines".to_owned(), serde_json::to_value(&hunk.lines)?);
-                            }
-                            given => *given = serde_json::to_value(hunk)?,
-                        }
-                        Ok(())
-                    }),
-                None => serde_json::to_value(&change.hunks).map(|hunks| {
-                    fields.insert("hunks".to_owned(), hunks);
-                }),
+            let Some(given) = given else {
+                return Redaction::Unrepresentable;
             };
+            let patched = change
+                .hunks
+                .iter()
+                .zip(given)
+                .try_for_each(|(hunk, given)| {
+                    match given {
+                        Value::Object(given) => {
+                            given.insert("lines".to_owned(), serde_json::to_value(&hunk.lines)?);
+                        }
+                        given => *given = serde_json::to_value(hunk)?,
+                    }
+                    Ok::<_, serde_json::Error>(())
+                });
             if patched.is_err() {
                 return Redaction::Unrepresentable;
             }
@@ -825,9 +822,9 @@ fn redact_fields(
 }
 
 /// Redacts each line of `hunks` alone, as its JSON form's diff sign would
-/// hide a secret at its start; a secret across lines takes every hunk.
-/// Whether any changed.
-fn redact_hunks(hunks: &mut Vec<Hunk>, secrets: &Secrets) -> bool {
+/// hide a secret at its start; a secret across lines takes every hunk's
+/// lines. Whether any changed.
+fn redact_hunks(hunks: &mut [Hunk], secrets: &Secrets) -> bool {
     // Each line ends in a break, so one without its ending (the file's
     // last) does not run into the next.
     let mut joined = String::new();
@@ -842,7 +839,9 @@ fn redact_hunks(hunks: &mut Vec<Hunk>, secrets: &Secrets) -> bool {
         text.trim_end().contains(['\n', '\r'])
     });
     if across {
-        hunks.clear();
+        for hunk in hunks.iter_mut() {
+            hunk.lines.clear();
+        }
         return true;
     }
     let mut changed = false;
@@ -1132,9 +1131,10 @@ impl Held {
 
     /// What it still holds, redacted: arguments as the JSON text a string
     /// holds is ([`redact::json_with`]), so a secret only their raw text
-    /// holds or their syntax splits is found too; arguments that are no
-    /// JSON, of a call that fails, as text. `None` when arguments that read
-    /// as JSON no longer do once redacted.
+    /// holds or their syntax splits is found too, and a JSON string as the
+    /// text it reads as too; arguments that are no JSON, of a call that
+    /// fails, as text. `None` when arguments that read as JSON no longer do
+    /// once redacted.
     fn finish(&mut self, secrets: &Secrets) -> Option<String> {
         match self {
             Self::Text(text, start) | Self::Reasoning(text, start) => {
@@ -1151,9 +1151,17 @@ impl Held {
                 if json(secrets, &mut arguments) {
                     json(secrets, &mut arguments);
                 }
-                let Value::String(arguments) = arguments else {
+                let Value::String(mut arguments) = arguments else {
                     return None;
                 };
+                // A JSON string's escapes, such as `\u0041`, hide from its
+                // raw text a secret it reads as.
+                if let Ok(mut scalar @ Value::String(_)) = serde_json::from_str(&arguments)
+                    && json(secrets, &mut scalar)
+                {
+                    json(secrets, &mut scalar);
+                    arguments = scalar.to_string();
+                }
                 (!read || reads(&arguments)).then_some(arguments)
             }
         }

@@ -585,6 +585,10 @@ impl Redactor for Watching {
         }
     }
 
+    fn keeps(&self, object: &Map<String, Value>, key: &str) -> bool {
+        key == "value" && object.get("type").and_then(Value::as_str) == Some("base64")
+    }
+
     fn kept(&self, text: &str) -> Option<Range<usize>> {
         Knowing("").kept(text)
     }
@@ -592,8 +596,10 @@ impl Redactor for Watching {
 
 /// A `data:` URL's base64 is never searched, however its JSON is written,
 /// however deep JSON in a string holds it, and under a key named as a
-/// secret; only the base64 is kept, so a known secret across JSON's syntax
-/// and the URL's header is found.
+/// secret, and where it is written in more than one form, as `/` and `\/`;
+/// only the base64 is kept, so a known secret across JSON's syntax and the
+/// URL's header is found. Where the raw JSON is not what is written, the
+/// written form goes.
 #[test]
 fn json_with_searches_only_around_the_kept_base64() {
     let body = "AKIA0123456789ABCDEF";
@@ -605,7 +611,13 @@ fn json_with_searches_only_around_the_kept_base64() {
     })
     .to_string();
     let named = json!({ "API_KEY": url, "said": "swordfish" }).to_string();
-    let mut value = json!({ "spaced": spaced, "deep": deep, "named": named });
+    let slashed = format!(r#"{{"a":"{url}/x","b":"{}\/x"}}"#, url.replace('/', r"\/"));
+    let mut value = json!({
+        "spaced": spaced,
+        "deep": deep,
+        "named": named,
+        "slashed": slashed,
+    });
     let mut watching = Watching {
         known: "swordfish",
         seen: Vec::new(),
@@ -616,10 +628,18 @@ fn json_with_searches_only_around_the_kept_base64() {
         "{:?}",
         watching.seen
     );
-    assert_eq!(value.get("spaced"), Some(&json!(spaced)));
     let read = |text: Option<&Value>| -> Value {
         serde_json::from_str(text.and_then(Value::as_str).unwrap_or_default()).unwrap_or_default()
     };
+    assert_eq!(
+        value.get("spaced"),
+        Some(&json!(json!({ "url": url }).to_string()))
+    );
+    let slashed = format!("{url}/x");
+    assert_eq!(
+        read(value.get("slashed")),
+        json!({ "a": slashed, "b": slashed })
+    );
     let deep = read(value.get("deep"));
     assert_eq!(deep.get("said"), Some(&json!("<known>")));
     assert_eq!(
@@ -628,7 +648,7 @@ fn json_with_searches_only_around_the_kept_base64() {
     );
     assert_eq!(
         read(value.get("named")),
-        json!({ "API_KEY": format!("{REDACTED}{body}"), "said": "<known>" })
+        json!({ "API_KEY": url, "said": "<known>" })
     );
 
     let mut across = json!({ "args": json!({ "url": url }).to_string() });
@@ -644,5 +664,37 @@ fn json_with_searches_only_around_the_kept_base64() {
     assert!(
         !args.contains(r#"url":"data:text"#) && args.contains(body),
         "{args}"
+    );
+}
+
+/// What the redactor keeps stays kept in the JSON text around it when what
+/// told it so is redacted: a field whose sibling `type` changed, and a
+/// `data:` URL's base64 whose header changed.
+#[test]
+fn what_is_kept_stays_kept_when_what_told_it_is_redacted() {
+    let body = "AKIA0123456789ABCDEF";
+    let media = json!({ "type": "base64", "value": body }).to_string();
+    let url = json!({ "url": format!("data:text/base64;base64,{body}") }).to_string();
+    let mut value = json!({ "media": media, "url": url });
+    let mut watching = Watching {
+        known: "base64",
+        seen: Vec::new(),
+    };
+    assert!(json_with(&mut value, &mut watching));
+    assert!(
+        watching.seen.iter().all(|seen| !seen.contains(body)),
+        "{:?}",
+        watching.seen
+    );
+    let read = |text: Option<&Value>| -> Value {
+        serde_json::from_str(text.and_then(Value::as_str).unwrap_or_default()).unwrap_or_default()
+    };
+    assert_eq!(
+        read(value.get("media")),
+        json!({ "type": "<known>", "value": body })
+    );
+    assert_eq!(
+        read(value.get("url")),
+        json!({ "url": format!("data:text/<known>;<known>,{body}") })
     );
 }
