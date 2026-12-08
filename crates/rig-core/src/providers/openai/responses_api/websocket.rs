@@ -22,6 +22,7 @@ use crate::providers::openai::responses_api::streaming::{
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::session::{Clock, Input, Machine, Session, Turn, Tx};
 use crate::streaming::Item;
+use crate::wire::reply::Note;
 use crate::wire::{Call, Mode, Operation, Wire, WireFrame};
 use crate::ws_client::{ConnectOptions, WebSocketClientExt};
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,7 @@ const WEBSOCKET_PATH: &str = "responses";
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Request-ID header read from rejected WebSocket upgrades.
+/// Request-ID header read from the reply an error preserved.
 const REQUEST_ID_HEADER: Option<&'static str> =
     crate::providers::openai::wire::OPENAI.request_id_header;
 
@@ -339,10 +340,12 @@ pub enum ResponsesAsk {
     Forget,
 }
 
-/// A `response.create` ready to send, with the fold of its reply.
+/// A `response.create` ready to send, with the fold of its reply and the
+/// span of its turn.
 pub struct ResponsesCreate {
     payload: String,
     fold: ReplyFold,
+    span: tracing::Span,
 }
 
 /// One server event. The event that ends a turn carries that turn's reply.
@@ -358,6 +361,7 @@ pub struct ResponsesReply {
     folding: Result<Folding, ProviderError>,
     ended: bool,
     provider: String,
+    span: tracing::Span,
 }
 
 impl ResponsesReply {
@@ -366,9 +370,20 @@ impl ResponsesReply {
     /// error event, a frame the decoder refused and a terminal event with
     /// no response body are each the error.
     pub fn response(self) -> Result<completion::CompletionResponse, ProviderError> {
+        let _entered = self.span.enter();
         let (reply, out) = self.folding?;
         let fed = self.ended.then_some(()).ok_or(ProviderError::Truncated);
         crate::driver::settle(reply.state, out.events, fed, &self.provider, Value::Null).outcome
+    }
+
+    /// Log what the reply noted, under the turn's span, for a caller who
+    /// read the turn by hand and folds no response. A failed turn logged
+    /// them when it failed.
+    fn log_notes(self) {
+        let _entered = self.span.enter();
+        if let Ok((mut reply, _)) = self.folding {
+            reply.state.notes.drain(..).for_each(Note::log);
+        }
     }
 }
 
@@ -384,12 +399,15 @@ struct Flight {
     folding: Result<Folding, ProviderError>,
     /// When the create was queued, or the turn's last event was read.
     last_event: Duration,
+    /// The turn's span, which every step of its reply runs under.
+    span: tracing::Span,
 }
 
 impl Flight {
     /// Step the reply with the frame of one event, or fail it with why the
     /// event fails the turn. Returns whether the frame ended the reply.
     fn feed(&mut self, frame: Result<String, ProviderError>) -> bool {
+        let _entered = self.span.enter();
         let fed = frame.and_then(|payload| {
             let (reply, out) = self.folding.as_mut().map_err(|error| error.clone())?;
             let frame = Input::Frame(Sole, WireFrame::Text(payload));
@@ -397,11 +415,30 @@ impl Flight {
         });
         match fed {
             Ok(turn) => turn.is_break(),
-            Err(error) => {
+            Err(mut error) => {
+                // The error replaces the reply, so what the reply noted is
+                // logged here and the request id it carried moves over.
+                if let Ok((reply, _)) = &mut self.folding {
+                    reply.state.notes.drain(..).for_each(Note::log);
+                    error = error.with_provider_request_id(reply.state.request_id.take());
+                }
                 self.folding = Err(error);
                 false
             }
         }
+    }
+
+    /// Name the turn by the handshake's `request_id` where it has none of
+    /// its own, on its reply or its error and on its span.
+    fn identify(&mut self, request_id: Option<&String>) {
+        match &mut self.folding {
+            Ok((reply, _)) if reply.state.request_id.is_none() => {
+                reply.state.request_id = request_id.cloned();
+            }
+            Ok(_) => {}
+            Err(error) => *error = error.clone().with_provider_request_id(request_id.cloned()),
+        }
+        crate::driver::record_request_id(&self.span, request_id.map(String::as_str));
     }
 }
 
@@ -425,6 +462,8 @@ pub struct ResponsesTurns {
     /// Set by a create and taken only by [`Self::land`], at a terminal event.
     flight: Option<Flight>,
     event_timeout: Option<Duration>,
+    /// The request id the handshake gave, which every turn's reply carries.
+    request_id: Option<String>,
 }
 
 fn in_flight() -> ProviderError {
@@ -444,6 +483,7 @@ impl ResponsesTurns {
             pending_done: None,
             flight: None,
             event_timeout: event_timeout.filter(|idle| *idle <= crate::driver::LONGEST_TIMER),
+            request_id: None,
         }
     }
 
@@ -498,10 +538,9 @@ impl ResponsesTurns {
         // for the model the way the driver does.
         let describe = self.wire.describe();
         let completion_request = Completion::prepare(completion_request, &describe)?;
-        let fold = Completion::fold(
-            &completion_request,
-            &mut Call::new(&describe, Mode::Streaming),
-        );
+        // The fold opens the turn's span, which the call keeps for the session.
+        let mut call = Call::new(&describe, Mode::Streaming);
+        let fold = Completion::fold(&completion_request, &mut call);
         // The HTTP body, without the `stream` and `background` flags an
         // event-driven session ignores.
         let payload = ClientEvent::Create(
@@ -514,7 +553,12 @@ impl ResponsesTurns {
             &payload,
         );
         let payload = serde_json::to_string(&payload)?;
-        Ok(ResponsesCreate { payload, fold })
+        let span = call.span;
+        Ok(ResponsesCreate {
+            payload,
+            fold,
+            span,
+        })
     }
 
     /// Read one message. A trailing `response.done` of a turn that already
@@ -552,6 +596,7 @@ impl ResponsesTurns {
             folding: flight.folding,
             ended,
             provider,
+            span: flight.span,
         });
         out.emit(ResponsesTold { event, reply })?;
         Ok(ControlFlow::Continue(()))
@@ -614,10 +659,13 @@ impl Machine for ResponsesTurns {
                 out.send(Sole, create.payload)?;
                 let (decoder, document) = (self.wire.decoder(), self.wire.reassembler());
                 let reply = crate::driver::Reply::new(create.fold, decoder, Some(document));
-                self.flight = Some(Flight {
+                let flight = self.flight.insert(Flight {
                     folding: Ok((Box::new(reply), Default::default())),
                     last_event: now,
+                    span: create.span,
                 });
+                // A turn has no reply of its own to name: the handshake's id names it.
+                flight.identify(self.request_id.as_ref());
             }
             Input::Command(ResponsesAsk::Forget) => self.previous_response_id = None,
             Input::Frame(Sole, payload) => return self.read(now, payload, out),
@@ -638,7 +686,18 @@ impl Machine for ResponsesTurns {
                     return Err(ProviderError::Stalled(idle));
                 }
             }
-            Input::Opened(_) | Input::Datagram(_) | Input::Lane(..) => {}
+            Input::Opened(meta) => {
+                let header = self.wire.provider.dialect.request_id_header;
+                self.request_id = meta.request_id.or_else(|| {
+                    let headers = meta.headers.as_ref()?;
+                    crate::driver::http_transport::request_id_from(headers, header)
+                });
+                // A create commanded before the link's opening was read is in flight unnamed.
+                if let Some(flight) = &mut self.flight {
+                    flight.identify(self.request_id.as_ref());
+                }
+            }
+            Input::Datagram(_) | Input::Lane(..) => {}
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -789,7 +848,11 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
     /// frame has failed it. Dropping this call leaves the turn in flight
     /// with its reply: read on with this method, or close.
     pub async fn next_event(&mut self) -> Result<ResponsesWebSocketEvent, ProviderError> {
-        Ok(self.told().await?.event)
+        let told = self.told().await?;
+        if let Some(reply) = told.reply {
+            reply.log_notes();
+        }
+        Ok(told.event)
     }
 
     /// The next event the machine emitted, turning the session until it has

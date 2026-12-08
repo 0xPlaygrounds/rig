@@ -1047,15 +1047,13 @@ impl ReplyFold {
         let mut response =
             self.response(end.cloned().unwrap_or_default(), reply.clone(), Vec::new());
         if end.is_none() {
-            match failure {
-                Some(error) => {
-                    response.error.get_or_insert_with(|| error.to_string());
-                }
-                None => {
-                    response.aborted = Some(
-                        "the caller stopped reading before the provider ended the reply".to_owned(),
-                    );
-                }
+            // No end arrived to state an error, so the one the fold gives a
+            // wire's end with no finish reason does not stand.
+            response.error = failure.map(ToString::to_string);
+            if failure.is_none() {
+                response.aborted = Some(
+                    "the caller stopped reading before the provider ended the reply".to_owned(),
+                );
             }
         }
         // A turn the consumer has not wholly taken replays only its canonical

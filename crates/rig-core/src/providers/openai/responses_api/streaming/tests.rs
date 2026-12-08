@@ -1175,7 +1175,7 @@ fn every_documented_status_maps_explicitly() {
     let incomplete =
         |reason: &str| json!({"status": "incomplete", "incomplete_details": {"reason": reason}});
     let failed = |status: &str| json!({"status": status, "error": {"code": "server_error", "message": "boom"}});
-    let cases: [(serde_json::Value, Option<FinishReason>, bool); 11] = [
+    let cases: [(serde_json::Value, Option<FinishReason>, bool); 10] = [
         (
             json!({"status": "completed"}),
             Some(FinishReason::Stop),
@@ -1199,11 +1199,6 @@ fn every_documented_status_maps_explicitly() {
         (
             json!({"status": "incomplete"}),
             Some(FinishReason::Other("incomplete".into())),
-            true,
-        ),
-        (
-            failed("failed"),
-            Some(FinishReason::Other("failed".into())),
             true,
         ),
         (
@@ -1920,4 +1915,50 @@ fn an_incomplete_call_in_a_completed_reply_is_not_unfinished() {
     );
     assert!(!response.stop().is_failure(), "{:?}", response.stop());
     assert_eq!(response.tool_calls().count(), 1, "{:?}", response.choice);
+}
+
+/// A whole body that states `failed` and holds the provider's error is that
+/// error, classified as the stream's `response.failed` is: a rate limit is
+/// transient in both.
+#[test]
+fn a_failed_unary_body_is_the_provider_error_its_stream_event_is() {
+    let mut body = sample_response("failed");
+    body["error"] = json!({"code": "rate_limit_exceeded", "message": "slow down"});
+    let event = json!({"type": "response.failed", "sequence_number": 1, "response": body});
+    let report = |mode, frame: &serde_json::Value| {
+        let decoded = crate::test_utils::decode_reply(
+            &wire(),
+            &CompletionRequest::new("hello"),
+            mode,
+            vec![WireFrame::Text(frame.to_string())],
+            serde_json::Value::Null,
+        );
+        ErrorReport::from(&decoded.expect_err("a failed reply is an error"))
+    };
+    let (unary, streamed) = (report(Mode::Unary, &body), report(Mode::Streaming, &event));
+    assert_eq!(unary.kind, ErrorKind::ProviderResponse);
+    assert_eq!(unary.code.as_deref(), Some("rate_limit_exceeded"));
+    assert!(unary.retryable, "{unary:?}");
+    assert_eq!(
+        (unary.kind, &unary.code, unary.retryable, unary.http_status),
+        (
+            streamed.kind,
+            &streamed.code,
+            streamed.retryable,
+            streamed.http_status
+        )
+    );
+    let preserved: serde_json::Value = serde_json::from_str(
+        unary
+            .provider_response_body()
+            .expect("the provider's body is kept"),
+    )
+    .expect("the body is JSON");
+    assert_eq!(preserved, body);
+
+    // A failed unary reply that did produce output still folds into a failed
+    // completion so history conformance can inspect and drop it explicitly.
+    body["output"] = json!([message("msg_1", "partial")]);
+    let folded = decode(Mode::Unary, frames(&[body]));
+    assert!(folded.stop().is_failure(), "{:?}", folded.stop());
 }

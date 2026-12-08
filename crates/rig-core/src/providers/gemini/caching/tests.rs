@@ -761,3 +761,120 @@ fn restore_reports_a_lease_with_a_retargeting_name_lost() {
     let lost: Vec<String> = bad.into_iter().map(|lease| lease.name).collect();
     assert_eq!(book.report().lost, lost);
 }
+
+const CAMEL_PREFIX: &[u8] = br#"{"contents":[{"parts":[{"text":"Hi"}],"role":"user"},{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0},"systemInstruction":{"parts":[{"text":"Be brief."}]},"tools":[{"functionDeclarations":[{"name":"read"}]}],"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}"#;
+const SNAKE_PREFIX: &[u8] = br#"{"contents":[{"parts":[{"text":"Hi"}],"role":"user"},{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0},"system_instruction":{"parts":[{"text":"Be brief."}]},"tools":[{"functionDeclarations":[{"name":"read"}]}],"tool_config":{"functionCallingConfig":{"mode":"AUTO"}}}"#;
+
+fn lease(name: &str, digest: &str, covers: usize, expires_at: u64) -> Lease {
+    Lease {
+        name: name.to_owned(),
+        digest: digest.to_owned(),
+        covers,
+        tokens: 4096,
+        expires_at,
+        model: "gemini-2.5-flash".to_owned(),
+    }
+}
+
+/// A prefix field in its proto spelling is the prefix its camelCase one is:
+/// it is hashed, moves to the cache under the camelCase key, and leaves the
+/// request that reads the cache.
+#[test]
+fn a_snake_case_prefix_field_is_the_prefix_its_camel_case_one_is() {
+    let camel = parse(CAMEL_PREFIX).expect("the body parses");
+    let snake = parse(SNAKE_PREFIX).expect("the body parses");
+    let model = "gemini-2.5-flash";
+    let unprefixed = parse(br#"{"contents":[{"parts":[{"text":"Hi"}],"role":"user"},{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0}}"#)
+        .expect("the body parses");
+    let digest = |parsed: &Parsed| digests(model, parsed).d;
+    assert_eq!(digest(&snake), digest(&camel));
+    assert_ne!(digest(&snake), digest(&unprefixed));
+    assert_eq!(digests(model, &snake).prefix, digests(model, &camel).prefix);
+
+    let body = |parsed: &Parsed| cache_body(model, parsed, 1, "rig", 300).expect("a cache body");
+    assert_eq!(body(&snake), body(&camel));
+    let cache = String::from_utf8(body(&snake)).expect("utf-8");
+    assert!(
+        cache.contains(r#""systemInstruction":{"parts":[{"text":"Be brief."}]}"#)
+            && cache.contains(r#""toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}"#)
+            && !cache.contains("system_instruction")
+            && !cache.contains("tool_config"),
+        "{cache}"
+    );
+
+    let held = lease("cachedContents/c", "d", 1, 4600);
+    let read = stripped(&snake, &held).expect("a stripped body");
+    assert_eq!(read, stripped(&camel, &held).expect("a stripped body"));
+    assert_eq!(
+        String::from_utf8(read).expect("utf-8"),
+        r#"{"cachedContent":"cachedContents/c","contents":[{"parts":[{"text":"Yo"}],"role":"model"}],"generationConfig":{"temperature":0.0}}"#
+    );
+}
+
+/// A `cached_content` handle marks the body cached as `cachedContent` does,
+/// and a null one of either spelling never goes beside the cache a request reads.
+#[test]
+fn a_snake_case_cache_handle_marks_the_body_cached() {
+    let explicit =
+        parse(br#"{"contents":[],"cached_content":"cachedContents/c"}"#).expect("the body parses");
+    assert!(explicit.has_cached_content);
+    let null = parse(br#"{"contents":[],"cached_content":null,"cachedContent":null}"#)
+        .expect("the body parses");
+    assert!(!null.has_cached_content);
+    let read = stripped(&null, &lease("cachedContents/c", "d", 0, 4600)).expect("a stripped body");
+    assert_eq!(
+        String::from_utf8(read).expect("utf-8"),
+        r#"{"cachedContent":"cachedContents/c","contents":[]}"#
+    );
+}
+
+/// A body that sets one prefix field in both spellings is not read: which
+/// one the provider takes is its to say, so the request goes as it is. A
+/// null spelling sets nothing.
+#[test]
+fn conflicting_prefix_spellings_are_not_cached() {
+    for body in [
+        r#"{"contents":[],"systemInstruction":{"parts":[{"text":"a"}]},"system_instruction":{"parts":[{"text":"b"}]}}"#,
+        r#"{"contents":[],"tool_config":{"functionCallingConfig":{"mode":"ANY"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}"#,
+    ] {
+        assert!(parse(body.as_bytes()).is_none(), "{body}");
+    }
+    let one = parse(
+        br#"{"contents":[],"systemInstruction":null,"system_instruction":{"parts":[{"text":"b"}]}}"#,
+    )
+    .expect("a null spelling sets nothing");
+    let alone = parse(br#"{"contents":[],"systemInstruction":{"parts":[{"text":"b"}]}}"#)
+        .expect("the body parses");
+    let model = "gemini-2.5-flash";
+    assert_eq!(digests(model, &one).d, digests(model, &alone).d);
+    assert!(one.rest.is_empty());
+}
+
+/// A conversation cache that is live but idle is retired, and the request
+/// reads the shorter live cache it also starts with, not nothing.
+#[test]
+fn an_idle_longest_cache_falls_back_to_a_shorter_live_one() {
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(1000));
+    let clock = now.clone();
+    let book = CacheBook::new(AutoCache::default())
+        .with_clock(move || clock.load(std::sync::atomic::Ordering::Relaxed));
+    let parsed = parse(CAMEL_PREFIX).expect("the body parses");
+    let model = "gemini-2.5-flash";
+    let digested = digests(model, &parsed);
+    let at = |k: usize| digested.d.get(k).expect("a digest").as_str();
+    let prefix = lease("cachedContents/prefix", at(0), 0, 100_000);
+    let conversation = lease("cachedContents/conversation", at(1), 1, 100_000);
+    book.restore(vec![prefix.clone(), conversation.clone()]);
+    assert_eq!(
+        book.plan(model, &digested, false).read,
+        Some(conversation.clone()),
+        "the longest live cache is read while it is not idle"
+    );
+    now.store(
+        1000 + MIN_IDLE_SECS + 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let plan = book.plan(model, &digested, false);
+    assert_eq!(plan.retire, vec![conversation]);
+    assert_eq!(plan.read, Some(prefix));
+}

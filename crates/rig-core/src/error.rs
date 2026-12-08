@@ -523,6 +523,7 @@ impl fmt::Display for ProviderError {
 impl std::error::Error for ProviderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Http(error) => Some(&**error),
             Self::Json(error) => Some(&**error),
             Self::Url(error) => Some(error),
             Self::Request(error) => Some(&**error),

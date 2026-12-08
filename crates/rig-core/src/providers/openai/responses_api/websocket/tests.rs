@@ -894,3 +894,285 @@ async fn an_error_after_the_upgrade_keeps_the_providers_request_id() {
         );
     }
 }
+
+/// The span each event was logged under, by the event's message.
+#[derive(Clone, Default)]
+struct EventSpans(std::sync::Arc<std::sync::Mutex<Vec<(String, Option<&'static str>)>>>);
+
+impl<S> tracing_subscriber::Layer<S> for EventSpans
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        let span = ctx.event_span(event).map(|span| span.name());
+        crate::lock(&self.0).push((message.0, span));
+    }
+}
+
+const UNMODELED: &str = "skipping unmodeled wire payload";
+
+/// What `run` logged, and the span of each report of an unmodeled payload.
+/// It runs twice, so a callsite another test disabled is live for the second.
+fn logged(run: impl AsyncFn()) -> (crate::test_utils::TraceCapture, Vec<Option<&'static str>>) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
+    let (capture, spans) = (
+        crate::test_utils::TraceCapture::default(),
+        EventSpans::default(),
+    );
+    let subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .with(spans.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        futures::executor::block_on(run());
+        tracing::callsite::rebuild_interest_cache();
+        capture.clear();
+        crate::lock(&spans.0).clear();
+        futures::executor::block_on(run());
+    });
+    let unmodeled = crate::lock(&spans.0)
+        .iter()
+        .filter(|(message, _)| message == UNMODELED)
+        .map(|(_, span)| *span)
+        .collect();
+    (capture, unmodeled)
+}
+
+/// One turn whose second event is of a kind the wire does not model, read
+/// to its end by `read`, with what was logged and under which span.
+fn logged_by(
+    read: impl AsyncFn(&mut ResponsesWebSocketSession<Manual>),
+) -> (crate::test_utils::TraceCapture, Vec<Option<&'static str>>) {
+    logged(async || {
+        let (mut session, link) = caller(&Manual::default());
+        session.send(prompt("ping")).await.expect("queued");
+        for event in [
+            lifecycle("response.created", "resp_1", "in_progress"),
+            json!({"type": "response.brand_new", "sequence_number": 1}),
+            lifecycle("response.completed", "resp_1", "completed"),
+        ] {
+            let frame = Recv::Frame(Sole, event.to_string());
+            link.script().inbound.push_back(frame);
+        }
+        read(&mut session).await;
+    })
+}
+
+/// The headers of an upgrade that names its request, in the case a server writes.
+fn handshake_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::HeaderName::from_bytes(b"X-Request-Id").expect("header name should be valid"),
+        http::HeaderValue::from_static("req_handshake"),
+    );
+    headers
+}
+
+/// A caller's session on a memory link whose upgrade named its request.
+fn named_caller() -> (ResponsesWebSocketSession<Manual>, Memory<ResponsesSocket>) {
+    let (link, wire) = (Memory::default(), test_wire("wss://api.openai.com/v1"));
+    let opened = link
+        .folded()
+        .with_http(StatusCode::SWITCHING_PROTOCOLS, handshake_headers());
+    let session = ResponsesWebSocketSession::from_opened(wire, opened, None, Manual::default());
+    (session, link)
+}
+
+/// A turn read by hand logs what its reply noted, as the reply's fold
+/// does, when the terminal event's reply is let go of.
+#[test]
+fn a_turn_read_by_hand_logs_what_its_reply_noted() {
+    let (capture, unmodeled) = logged_by(async |session| {
+        for _ in 0..3 {
+            session.next_event().await.expect("an event");
+        }
+    });
+    let warnings = capture.warnings();
+    assert_eq!(unmodeled.len(), 1, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains(UNMODELED) && warning.contains("response.brand_new")),
+        "{warnings:?}"
+    );
+}
+
+/// A turn's reply is decoded and logged under the turn's own span, whether
+/// the reply is folded or read by hand.
+#[test]
+fn a_turns_reply_is_logged_under_the_turns_span() {
+    let folded = logged_by(async |session| {
+        let (_, reply) = session.ended().await.expect("the turn ends");
+        reply.response().expect("the turn folds");
+    });
+    let by_hand = logged_by(async |session| {
+        for _ in 0..3 {
+            session.next_event().await.expect("an event");
+        }
+    });
+    for (capture, unmodeled) in [folded, by_hand] {
+        let turn = capture.spans().into_iter().next().expect("the turn's span");
+        assert_eq!(unmodeled, [Some(turn.name)], "{:?}", capture.warnings());
+    }
+}
+
+/// Every turn's reply carries the request id the handshake gave, stated
+/// by the transport or in the upgrade's headers, and records it on its span.
+#[test]
+fn a_turns_reply_carries_the_handshakes_request_id() {
+    let headers = handshake_headers();
+    let openings: [fn(Opened<String, String>, HeaderMap) -> Opened<String, String>; 2] = [
+        |opened, _| opened.with_request_id(Some("req_handshake".to_owned())),
+        |opened, headers| opened.with_http(StatusCode::SWITCHING_PROTOCOLS, headers),
+    ];
+    for open in openings {
+        let link = Memory::default();
+        let machine = ResponsesTurns::new(test_wire("wss://api.openai.com/v1"), None);
+        let opened = open(link.folded(), headers.clone());
+        let capture = crate::test_utils::TraceCapture::default();
+        let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
+        let _default = tracing::subscriber::set_default(capture.subscriber());
+        let mut session = Session::from_opened(machine, opened);
+        let clock = Manual::default();
+        assert!(poll(&mut session, &clock).is_ready());
+        for id in ["resp_1", "resp_2"] {
+            assert!(ask(&mut session, Duration::ZERO, "ping").is_ok());
+            let done = lifecycle("response.completed", id, "completed");
+            read(&mut session, &link, &clock, [done]);
+            let reply = std::iter::from_fn(|| session.event()).find_map(|told| told.reply);
+            let response = reply.expect("the turn ended").response();
+            assert_eq!(
+                response
+                    .expect("the turn folds")
+                    .provider_request_id
+                    .as_deref(),
+                Some("req_handshake"),
+                "{id}"
+            );
+        }
+        let recorded = capture.values_of(crate::telemetry::PROVIDER_REQUEST_ID_FIELD);
+        assert_eq!(recorded, [json!("req_handshake"), json!("req_handshake")]);
+    }
+    // A caller's session reads its opening after its first create is in flight.
+    let capture = crate::test_utils::TraceCapture::default();
+    let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
+    let _default = tracing::subscriber::set_default(capture.subscriber());
+    let (mut session, link) = named_caller();
+    for id in ["resp_1", "resp_2"] {
+        let done = lifecycle("response.completed", id, "completed");
+        let frame = Recv::Frame(Sole, done.to_string());
+        link.script().inbound.push_back(frame);
+        let response = futures::executor::block_on(session.completion(prompt("ping")));
+        assert_eq!(
+            response
+                .expect("the turn folds")
+                .provider_request_id
+                .as_deref(),
+            Some("req_handshake"),
+            "{id}"
+        );
+    }
+    let recorded = capture.values_of(crate::telemetry::PROVIDER_REQUEST_ID_FIELD);
+    assert_eq!(recorded, [json!("req_handshake"), json!("req_handshake")]);
+}
+
+/// One turn on a named socket that fails after an event the wire does not
+/// model, read to its end by `read`, and a second turn that completes.
+/// Returns what `read` gave on each run, having checked that the note was
+/// logged once under the failed turn's span and both spans name the request.
+fn failed_turn(
+    read: impl AsyncFn(&mut ResponsesWebSocketSession<Manual>) -> Option<ProviderError>,
+) -> Vec<Option<ProviderError>> {
+    let errors = std::sync::Mutex::new(Vec::new());
+    let (capture, unmodeled) = logged(async || {
+        let (mut session, link) = named_caller();
+        let mut failed = lifecycle("response.failed", "resp_1", "failed");
+        failed["response"]["error"] = json!({"code": "server_error", "message": "it broke"});
+        for event in [
+            lifecycle("response.created", "resp_1", "in_progress"),
+            json!({"type": "response.brand_new", "sequence_number": 1}),
+            failed,
+        ] {
+            let frame = Recv::Frame(Sole, event.to_string());
+            link.script().inbound.push_back(frame);
+        }
+        let error = read(&mut session).await;
+        crate::lock(&errors).push(error);
+        let done = lifecycle("response.completed", "resp_2", "completed");
+        let frame = Recv::Frame(Sole, done.to_string());
+        link.script().inbound.push_back(frame);
+        let next = session.completion(prompt("again")).await;
+        let next = next.expect("the next turn folds");
+        assert_eq!(next.provider_request_id.as_deref(), Some("req_handshake"));
+    });
+    let turn = capture.spans().into_iter().next().expect("the turn's span");
+    let warnings = capture.warnings();
+    assert_eq!(unmodeled, [Some(turn.name)], "{warnings:?}");
+    let reports = warnings
+        .iter()
+        .filter(|warning| warning.contains(UNMODELED));
+    assert_eq!(reports.count(), 1, "{warnings:?}");
+    let recorded = capture.values_of(crate::telemetry::PROVIDER_REQUEST_ID_FIELD);
+    assert_eq!(recorded, [json!("req_handshake"), json!("req_handshake")]);
+    errors.into_inner().expect("not poisoned")
+}
+
+/// A turn that fails after its reply noted an unmodeled event logs the note
+/// once under its span, however it is read, and its error carries the
+/// handshake's request id. The session takes the next turn.
+#[test]
+fn a_failed_turn_logs_what_its_reply_noted_and_keeps_the_handshakes_request_id() {
+    let by_hand = failed_turn(async |session| {
+        session.send(prompt("ping")).await.expect("queued");
+        for _ in 0..3 {
+            session.next_event().await.expect("an event");
+        }
+        None
+    });
+    assert_eq!(by_hand.len(), 2);
+    let ended = failed_turn(async |session| {
+        session.send(prompt("ping")).await.expect("queued");
+        let (_, reply) = session.ended().await.expect("the turn ends");
+        reply.response().err()
+    });
+    let completion = failed_turn(async |session| session.completion(prompt("ping")).await.err());
+    for error in ended.into_iter().chain(completion) {
+        let error = error.expect("the turn failed");
+        assert_eq!(error.report().code.as_deref(), Some("server_error"));
+        assert_eq!(error.provider_request_id(), Some("req_handshake"));
+    }
+}
+
+/// A request id an error states itself is kept over the handshake's, when
+/// the error fails the turn and when the handshake's id arrives later.
+#[test]
+fn an_error_that_names_its_request_keeps_that_name() {
+    let wire = test_wire("wss://api.openai.com/v1");
+    let machine = ResponsesTurns::new(wire.clone(), None);
+    let create = machine.create(prompt("ping"), Default::default());
+    let create = create.expect("no turn is in flight");
+    let reply = crate::driver::Reply::new(create.fold, wire.decoder(), Some(wire.reassembler()));
+    let mut flight = Flight {
+        folding: Ok((Box::new(reply), Default::default())),
+        last_event: Duration::ZERO,
+        span: create.span,
+    };
+    let handshake = "req_handshake".to_owned();
+    flight.identify(Some(&handshake));
+    let own = ProviderError::from_provider_body("{}".to_owned())
+        .with_provider_request_id(Some("req_own".to_owned()));
+    assert!(!flight.feed(Err(own)));
+    flight.identify(Some(&handshake));
+    let error = flight.folding.err().expect("the turn failed");
+    assert_eq!(error.provider_request_id(), Some("req_own"));
+}

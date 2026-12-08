@@ -398,6 +398,28 @@ fn wrapped_document_error_retains_nested_sources() {
     assert_eq!(report.message, error.to_string());
 }
 
+/// A transport failure keeps its cause: the client's error is the source,
+/// and what it wraps follows in the report's chain, each link once.
+#[test]
+fn a_transport_error_keeps_its_cause_chain() {
+    let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
+    let error = ProviderError::Http(H::transient(NestedBackendError(refused)).into());
+    assert!(std::error::Error::source(&error).is_some_and(|source| source.is::<H>()));
+    let report = ErrorReport::from(&error);
+    assert_eq!(
+        report.source_chain,
+        vec![
+            "Http client error: backend failed",
+            "backend failed",
+            "connection refused"
+        ]
+    );
+    assert_eq!(
+        report.message,
+        "HttpError: Http client error: backend failed"
+    );
+}
+
 /// Reports captured from the per-operation error enums `ProviderError`
 /// replaced, one row per former variant whose report is unchanged. The
 /// completion, embedding, rerank, transcription, image, audio and cached
@@ -410,17 +432,17 @@ fn reports_match_the_replaced_error_enums() {
         (
             "*::HttpError(StreamEnded)",
             ProviderError::Http(H::StreamEnded.into()),
-            r#"{"code":null,"http_status":null,"kind":"http","message":"HttpError: Stream ended","refusal":false,"retryable":true,"source_chain":[]}"#,
+            r#"{"code":null,"http_status":null,"kind":"http","message":"HttpError: Stream ended","refusal":false,"retryable":true,"source_chain":["Stream ended"]}"#,
         ),
         (
             "*::HttpError(Transient)",
             ProviderError::Http(H::transient(std::io::Error::other("conn reset")).into()),
-            r#"{"code":null,"http_status":null,"kind":"http","message":"HttpError: Http client error: conn reset","refusal":false,"retryable":true,"source_chain":[]}"#,
+            r#"{"code":null,"http_status":null,"kind":"http","message":"HttpError: Http client error: conn reset","refusal":false,"retryable":true,"source_chain":["Http client error: conn reset","conn reset"]}"#,
         ),
         (
             "*::HttpError(Permanent)",
             ProviderError::Http(H::permanent(std::io::Error::other("not logged in")).into()),
-            r#"{"code":null,"http_status":null,"kind":"http","message":"HttpError: Http client error: not logged in","refusal":false,"retryable":false,"source_chain":[]}"#,
+            r#"{"code":null,"http_status":null,"kind":"http","message":"HttpError: Http client error: not logged in","refusal":false,"retryable":false,"source_chain":["Http client error: not logged in","not logged in"]}"#,
         ),
         (
             "*::JsonError",

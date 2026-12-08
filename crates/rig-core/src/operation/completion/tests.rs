@@ -1530,3 +1530,38 @@ fn calls_closed_unfinished_at_one_index_both_end_with_the_reply() {
         .collect();
     assert_eq!(unfinished, ["call_a", "call_b"], "{:?}", response.choice);
 }
+
+/// A fold on a wire that states a finish reason, as a real provider's is.
+fn wire_fold() -> ReplyFold {
+    ReplyFold {
+        wire: true,
+        ..ReplyFold::relayed("test")
+    }
+}
+
+/// A reply a transport error ended keeps that error as why it failed, on a
+/// wire that states a finish reason too.
+#[test]
+fn a_wire_reply_its_transport_failed_keeps_the_transports_error() {
+    let failure = ProviderError::Provider("connection reset by peer".to_owned());
+    let response = wire_fold().partial(None, &reply(), Some(&failure));
+    assert_eq!(response.error, Some(failure.to_string()));
+    assert_eq!(response.aborted, None);
+    assert_eq!(
+        response.stop(),
+        crate::message::StopReason::Error(failure.to_string())
+    );
+}
+
+/// A reply the caller stopped reading is aborted, not failed, on a wire
+/// that states a finish reason too: history then replays what it had sent.
+#[test]
+fn a_wire_reply_the_caller_stopped_is_aborted() {
+    let response = wire_fold().partial(None, &reply(), None);
+    assert_eq!(response.error, None);
+    assert!(
+        matches!(response.stop(), crate::message::StopReason::Aborted(_)),
+        "{:?}",
+        response.stop()
+    );
+}
