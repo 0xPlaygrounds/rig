@@ -1,5 +1,6 @@
 //! The generated agent project: `Cargo.toml`, `src/main.rs` and
-//! `.cargo/config.toml` under `$RIG_HOME/project`. It holds exactly the
+//! `.cargo/config.toml` under `$RIG_HOME/project` (or `$RIG_HOME/safe-project`
+//! for `rig --safe`). It holds exactly the
 //! plugins `RIG_HOME/settings.toml` turns on, added as one `PluginGroup`,
 //! so turning a plugin on or off rewrites it and the next start rebuilds
 //! the agent: only this crate compiles again, and a plugin's own crate the
@@ -302,16 +303,31 @@ pub fn rig_version(source: &RigSource) -> String {
     version.unwrap_or_else(|| VERSION.to_owned())
 }
 
-/// Writes the agent project with the plugins on of `plugins`.
+/// The agent project `rig --safe` builds rig's default plugins in, apart
+/// from [`Home::project`] so neither build changes the other's lock files.
+/// Both build into [`Home::target`], so each reuses the other's dependencies.
+pub fn safe_project(home: &Home) -> PathBuf {
+    home.root().join("safe-project")
+}
+
+/// Writes the agent project at `project` with the plugins on of `plugins`,
+/// calling `before_write` once inputs are validated and before creating
+/// `project`.
 ///
 /// # Errors
 ///
 /// When the project or its target directory holds a line break, where
 /// cargo cannot build (build scripts' paths pass through line-based
-/// output), or a file cannot be written.
-pub fn generate(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<()> {
-    let project = home.project();
-    let broken = [project.clone(), home.target()]
+/// output), or a file cannot be read or written.
+pub fn generate(
+    home: &Home,
+    project: &Path,
+    plugins: &Plugins,
+    source: &RigSource,
+    before_write: impl FnOnce(),
+) -> Result<()> {
+    let target = home.target();
+    let broken = [project, target.as_path()]
         .into_iter()
         .find(|path| path.to_string_lossy().contains(['\n', '\r']));
     if let Some(path) = broken {
@@ -321,10 +337,13 @@ pub fn generate(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<()
         )
         .into());
     }
-    write_if_changed(
-        &project.join("Cargo.toml"),
-        &manifest(home, plugins, source)?,
-    )?;
+    let manifest = manifest(home, plugins, source)?;
+    let checkout_lock = match source {
+        RigSource::Local(checkout) => Some(fs::read(checkout.join("Cargo.lock"))?),
+        RigSource::Registry => None,
+    };
+    before_write();
+    write_if_changed(&project.join("Cargo.toml"), &manifest)?;
     write_if_changed(
         &project.join("src/main.rs"),
         &main_rs(home, plugins, source),
@@ -336,15 +355,14 @@ pub fn generate(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<()
     // The seed records the checkout lock the project's lock started from;
     // a build from crates.io resolves the lock anew, so it drops the seed.
     let seed = project.join("Cargo.lock.seed");
-    match source {
-        RigSource::Local(checkout) => {
-            let checkouts = fs::read(checkout.join("Cargo.lock"))?;
+    match checkout_lock {
+        Some(checkouts) => {
             if !lock.exists() || fs::read(&seed).ok().as_deref() != Some(checkouts.as_slice()) {
                 fs::write(&lock, &checkouts)?;
                 fs::write(&seed, checkouts)?;
             }
         }
-        RigSource::Registry => {
+        None => {
             fs::optional(fs::remove_file(&seed))?;
         }
     }
