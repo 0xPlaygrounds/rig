@@ -20,7 +20,7 @@ use futures::StreamExt as _;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use rig_agent::test_utils::MockHttpResponse;
 use rig_core::http_client::{
-    DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
+    BoxedStream, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_core::wasm_compat::WasmCompatSend;
 use serde::Deserialize;
@@ -125,18 +125,13 @@ impl Entry {
         (status, self.body(), headers)
     }
 
-    /// The reply as the bundled transport delivers it: a success with its
-    /// headers, or a status error carrying the body and headers.
+    /// The reply as a transport delivers it: its status, body and headers.
     pub fn response(&self) -> MockHttpResponse {
         let (status, body, headers) = self.parts();
         if status.is_success() {
             MockHttpResponse::SuccessWithHeaders(body, headers)
         } else {
-            MockHttpResponse::ErrorWithHeaders(
-                status,
-                String::from_utf8_lossy(&body).into_owned(),
-                headers,
-            )
+            MockHttpResponse::ErrorResponseWithHeaders(status, body, headers)
         }
     }
 
@@ -367,51 +362,22 @@ pub fn frames(body: &[u8]) -> Vec<bytes::Bytes> {
     chunks
 }
 
-/// `entry`'s status, body and headers; a non-success status is the status
-/// error the bundled transport reports.
-fn delivered(
-    entry: Option<Entry>,
-) -> rig_core::http_client::Result<(Entry, bytes::Bytes, HeaderMap)> {
+/// `entry` as a transport delivers it: a server-sent event stream arrives
+/// one event per chunk.
+fn reply(entry: Option<Entry>) -> rig_core::http_client::Result<Response<BoxedStream>> {
     let entry = entry.ok_or_else(exhausted)?;
     let (status, body, headers) = entry.parts();
-    if !status.is_success() {
-        return Err(rig_core::http_client::Error::InvalidStatusCodeWithDetails {
-            status,
-            body: String::from_utf8_lossy(&body).into_owned(),
-            headers,
-        });
-    }
-    Ok((entry, body, headers))
-}
-
-/// `entry` as the bundled transport delivers a unary reply.
-fn unary(entry: Option<Entry>) -> rig_core::http_client::Result<Response<LazyBody>> {
-    let (_, body, headers) = delivered(entry)?;
-    let body: LazyBody = Box::pin(async move { Ok(body) });
-    let mut response = Response::builder()
-        .status(StatusCode::OK)
-        .body(body)
-        .map_err(rig_core::http_client::Error::Protocol)?;
-    *response.headers_mut() = headers;
-    Ok(response)
-}
-
-/// `entry` as the bundled transport delivers a streamed reply: a success
-/// arrives one server-sent event per chunk.
-fn streamed(entry: Option<Entry>) -> rig_core::http_client::Result<StreamingResponse> {
-    let (entry, body, headers) = delivered(entry)?;
     let chunks = if entry.is_sse() {
         frames(&body)
     } else {
         vec![body]
     };
-    let chunks: rig_core::http_client::BoxedStream =
-        Box::pin(futures::stream::iter(chunks).then(|chunk| async move {
-            tokio::task::yield_now().await;
-            Ok::<_, rig_core::http_client::Error>(chunk)
-        }));
+    let chunks: BoxedStream = Box::pin(futures::stream::iter(chunks).then(|chunk| async move {
+        tokio::task::yield_now().await;
+        Ok::<_, rig_core::http_client::Error>(chunk)
+    }));
     let mut response = Response::builder()
-        .status(StatusCode::OK)
+        .status(status)
         .body(chunks)
         .map_err(rig_core::http_client::Error::Protocol)?;
     *response.headers_mut() = headers;
@@ -421,26 +387,11 @@ fn streamed(entry: Option<Entry>) -> rig_core::http_client::Result<StreamingResp
 impl HttpClientExt for BankHttpClient {
     fn send(
         &self,
-        _req: Request<bytes::Bytes>,
-    ) -> impl Future<Output = rig_core::http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        std::future::ready(unary(self.next()))
-    }
-
-    fn send_multipart(
-        &self,
-        _req: Request<MultipartForm>,
-    ) -> impl Future<Output = rig_core::http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        std::future::ready(unary(self.next()))
-    }
-
-    fn send_streaming(
-        &self,
-        _req: Request<bytes::Bytes>,
-    ) -> impl Future<Output = rig_core::http_client::Result<StreamingResponse>> + WasmCompatSend
-    {
-        std::future::ready(streamed(self.next()))
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = rig_core::http_client::Result<Response<BoxedStream>>>
+    + WasmCompatSend
+    + 'static {
+        std::future::ready(reply(self.next()))
     }
 }
 

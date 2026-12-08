@@ -1,13 +1,15 @@
 use super::*;
+use crate::http_client::read_all;
 use crate::test_utils::RecordingHttpClient;
+use bytes::Bytes;
 use futures::executor::block_on;
 
-fn request(body: &'static str) -> Request<Bytes> {
+fn request(body: &'static str) -> Request<RequestBody> {
     Request::builder()
         .method(http::Method::POST)
         .uri("https://example.test/v1/echo?x=1")
         .header("x-probe", "yes")
-        .body(Bytes::from_static(body.as_bytes()))
+        .body(RequestBody::Bytes(Bytes::from_static(body.as_bytes())))
         .expect("valid request")
 }
 
@@ -17,7 +19,7 @@ fn unary_request_and_reply_pass_through_unchanged() {
     let erased = DynHttpClient::new(inner.clone());
 
     let response = block_on(erased.send(request("hello"))).expect("send");
-    let body = block_on(response.into_body()).expect("body");
+    let body = block_on(read_all(response.into_body())).expect("body");
     assert_eq!(body, Bytes::from_static(br#"{"ok":true}"#));
 
     let captured = inner.requests();
@@ -259,9 +261,9 @@ mod middleware {
             sse_bytes: Bytes::from_static(b"data: hi\n\n"),
         };
         let erased = DynHttpClient::new(inner).with_middleware(CaptureContentType(seen.clone()));
-        // The hook has run by the time `send_streaming` resolves — before
-        // any of the body stream is polled.
-        let response = block_on(erased.send_streaming(request(""))).expect("stream");
+        // The hook has run by the time `send` resolves, before any of the
+        // body stream is polled.
+        let response = block_on(erased.send(request(""))).expect("stream");
         assert_eq!(
             seen.lock().expect("seen").as_deref(),
             Some("200:text/event-stream")
@@ -294,24 +296,49 @@ mod middleware {
     }
 
     #[test]
-    fn an_error_reply_reaches_the_response_hooks_and_still_fails_the_request() {
+    fn an_error_reply_reaches_the_response_hooks_as_a_response() {
         let mut headers = HeaderMap::new();
         headers.insert(http::header::RETRY_AFTER, HeaderValue::from_static("7"));
         let inner =
             RecordingHttpClient::with_error_headers(StatusCode::TOO_MANY_REQUESTS, "slow", headers);
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let erased = DynHttpClient::new(inner).with_middleware(SeeReplies(seen.clone()));
+        let response = block_on(erased.send(request("hello"))).expect("a reply");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(seen.lock().expect("seen").as_slice(), ["429:7"]);
+    }
+
+    #[test]
+    fn a_response_hook_error_supersedes_an_error_reply() {
+        let inner = RecordingHttpClient::with_error(StatusCode::INTERNAL_SERVER_ERROR, "boom");
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let erased = DynHttpClient::new(inner)
             .with_middleware(SeeReplies(seen.clone()))
             .with_middleware(FailAt("response"));
         let Err(err) = block_on(erased.send(request("hello"))) else {
-            panic!("an error reply fails the request")
+            panic!("the hook error fails the request")
         };
-        assert_eq!(seen.lock().expect("seen").as_slice(), ["429:7"]);
+        assert_eq!(seen.lock().expect("seen").as_slice(), ["500:-"]);
         assert_eq!(
-            err.non_success_body(),
-            Some("slow"),
-            "the reply's own error"
+            err.non_success_status(),
+            Some(StatusCode::TOO_MANY_REQUESTS)
         );
+        assert_eq!(err.non_success_body(), Some("rejected response"));
+    }
+
+    /// A transport that fails with no reply.
+    struct Reset;
+
+    impl HttpClientExt for Reset {
+        fn send(
+            &self,
+            _req: Request<RequestBody>,
+        ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+        {
+            std::future::ready(Err(crate::http_client::Error::transient(
+                std::io::Error::other("connection reset"),
+            )))
+        }
     }
 
     /// A transport error that kept no reply, such as a reset connection, has
@@ -320,15 +347,10 @@ mod middleware {
     #[test]
     fn a_transport_error_without_a_reply_runs_no_response_hook() {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let erased = DynHttpClient::new(RecordingHttpClient::new(""))
-            .with_middleware(SeeReplies(seen.clone()));
-        let (parts, body) = request("hello").into_parts();
-        let failed = block_on(erased.observe(parts, body, |_| async {
-            Err::<Response<Bytes>, _>(crate::http_client::Error::transient(std::io::Error::other(
-                "connection reset",
-            )))
-        }));
-        let err = failed.err().map(|err| err.to_string());
+        let erased = DynHttpClient::new(Reset).with_middleware(SeeReplies(seen.clone()));
+        let err = block_on(erased.send(request("hello")))
+            .err()
+            .map(|err| err.to_string());
         assert!(
             err.is_some_and(|err| err.contains("connection reset")),
             "the transport's error"
@@ -420,14 +442,11 @@ mod middleware {
 }
 
 #[test]
-fn transport_errors_surface_unchanged() {
+fn non_success_replies_pass_through_as_responses() {
     let inner = RecordingHttpClient::with_error(http::StatusCode::TOO_MANY_REQUESTS, "slow");
     let erased = DynHttpClient::new(inner);
-    let Err(err) = block_on(erased.send(request(""))) else {
-        panic!("expected a transport error")
-    };
-    assert_eq!(
-        err.non_success_status(),
-        Some(http::StatusCode::TOO_MANY_REQUESTS)
-    );
+    let response = block_on(erased.send(request(""))).expect("a reply");
+    assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+    let body = block_on(read_all(response.into_body())).expect("body");
+    assert_eq!(body, Bytes::from_static(b"slow"));
 }

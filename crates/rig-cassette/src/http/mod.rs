@@ -990,8 +990,8 @@ impl ProviderCassette {
     /// The client for a [`RecordVia::Direct`] session. While recording, it
     /// sends through the session's transport, the one the proxy forwards
     /// through, so the recorder keeps every reply as the provider sent it,
-    /// binary, streamed and error replies included; on top, a non-success
-    /// reply becomes the error providers expect of rig-reqwest. In replay it
+    /// binary, streamed and error replies included, each read to its end.
+    /// In replay it
     /// is rig-reqwest's client for the replay server. Recording follows no
     /// redirect, so a 3xx is a provider error here while replay would follow
     /// it: an endpoint that redirects must record with [`RecordVia::Proxy`].
@@ -999,7 +999,7 @@ impl ProviderCassette {
         match &self.server {
             CassetteServer::Recording(RecordingSession {
                 proxy: None, http, ..
-            }) => DynHttpClient::new(proxy::ProviderErrors(http.clone())),
+            }) => DynHttpClient::new(proxy::ReadWhole(http.clone())),
             _ => DynHttpClient::new(rig_reqwest::ReqwestClient::default()),
         }
     }

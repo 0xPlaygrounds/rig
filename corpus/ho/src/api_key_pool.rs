@@ -30,8 +30,7 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::{
-    self, Bytes, DynHttpClient, HeaderValue, HttpClientExt, LazyBody, MultipartForm, Request,
-    Response, StreamingResponse,
+    self, BoxedStream, DynHttpClient, HeaderValue, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_harness::rig_core::providers::registry::{ConnectOptions, Format};
 use rig_harness::rig_core::serve::Serving;
@@ -166,26 +165,21 @@ impl Pool {
             .min_by_key(|&(_, until)| until)
     }
 
-    /// Reads a request's failure on the key `index`, after it `tried`
-    /// those: a rate limit or a spent quota cools the key, a refusal
-    /// disables it (noted in `call`), and either sends the request on to
-    /// the next key, if one it did not try is usable.
+    /// Reads a request's non-success `reply` with `body` on the key `index`,
+    /// after it `tried` those: a rate limit or a spent quota cools the key,
+    /// a refusal disables it (noted in `call`), and either sends the request
+    /// on to the next key, if one it did not try is usable.
     fn failed(
         &mut self,
         index: usize,
         tried: &[usize],
-        error: &http_client::Error,
+        reply: &Response<()>,
+        body: &[u8],
         call: &mut Served,
         now: Instant,
     ) -> Failed {
-        let (Some(status), Some(headers), Some(body)) = (
-            error.non_success_status(),
-            error.non_success_headers(),
-            error.non_success_body(),
-        ) else {
-            return Failed::Up;
-        };
-        let reply = ProviderError::from_http_response(status, body);
+        let (status, headers) = (reply.status(), reply.headers());
+        let reply = ProviderError::from_http_response(status, String::from_utf8_lossy(body));
         let report = ErrorReport::from(reply.with_response_headers(Some(headers.clone())));
         let Some(key) = self.keys.get_mut(index) else {
             return Failed::Up;
@@ -197,8 +191,13 @@ impl Pool {
                 .is_some_and(|code| code.contains("quota"));
         if rate_limited {
             let doubled = FIRST_COOLDOWN.saturating_mul(1 << key.strikes.min(8));
+            let fallback = doubled.min(MAX_COOLDOWN);
             let wait = report.retry_after(SystemTime::now());
-            key.health = Health::Cooling(now + wait.unwrap_or(doubled.min(MAX_COOLDOWN)));
+            let until = wait
+                .and_then(|wait| now.checked_add(wait))
+                .or_else(|| now.checked_add(fallback))
+                .unwrap_or(now);
+            key.health = Health::Cooling(until);
             key.strikes += 1;
         } else if matches!(report.http_status, Some(401 | 403)) {
             if key.health != Health::Disabled {
@@ -408,17 +407,15 @@ struct Rotating {
 }
 
 impl Rotating {
-    /// Sends `request` with `send`, on the keys of the pool of the
-    /// provider its [`Serving`] names until one answers or the failure is
-    /// given up; any other request goes as it is.
-    async fn send_keyed<R, F>(
+    /// Sends `request` on the keys of the pool of the provider its
+    /// [`Serving`] names until one answers or the failure is given up, and
+    /// answers the last reply; any other request goes as it is. A multipart
+    /// body is sent once, on the current key: it cannot be sent again, and
+    /// no model call sends one.
+    async fn send_keyed(
         self,
-        request: Request<Bytes>,
-        send: impl Fn(DynHttpClient, Request<Bytes>) -> F,
-    ) -> http_client::Result<R>
-    where
-        F: Future<Output = http_client::Result<R>>,
-    {
+        request: Request<RequestBody>,
+    ) -> http_client::Result<Response<BoxedStream>> {
         let serving = request.extensions().get::<Serving>();
         let call = serving.and_then(|serving| Some((serving.effect, serving.provider?)));
         let pool = call.and_then(|(effect, provider)| {
@@ -430,8 +427,8 @@ impl Rotating {
             shared.calls.entry(effect).or_default().pool = pool;
             Some((effect, pool))
         });
-        let Some((effect, pool)) = pool else {
-            return send(self.inner, request).await;
+        let (Some((effect, pool)), RequestBody::Bytes(_)) = (pool, request.body()) else {
+            return self.inner.send(request).await;
         };
         let mut tried = Vec::new();
         loop {
@@ -454,33 +451,40 @@ impl Rotating {
                 return Err(http_client::Error::transient(why));
             };
             tried.push(index);
-            let error = match send(self.inner.clone(), keyed(&request, &stand_in, &key)?).await {
-                Ok(reply) => {
-                    let mut shared = self.pools.lock();
-                    let Shared { pools, calls } = &mut *shared;
-                    if let Some(key) = pools.get_mut(pool).and_then(|p| p.keys.get_mut(index)) {
-                        key.strikes = 0;
-                    }
-                    if let Some(call) = calls.get_mut(&effect) {
-                        call.answered = Some(index);
-                    }
-                    return Ok(reply);
+            let response = self.inner.send(keyed(&request, &stand_in, &key)?).await?;
+            if response.status().is_success() {
+                let mut shared = self.pools.lock();
+                let Shared { pools, calls } = &mut *shared;
+                if let Some(key) = pools.get_mut(pool).and_then(|p| p.keys.get_mut(index)) {
+                    key.strikes = 0;
                 }
-                Err(error) => error,
-            };
-            let mut shared = self.pools.lock();
-            let Shared { pools, calls } = &mut *shared;
-            let call = calls.entry(effect).or_default();
-            let failed = pools
-                .get_mut(pool)
-                .map(|pool| pool.failed(index, &tried, &error, call, Instant::now()));
-            match failed {
-                Some(Failed::Next) => {}
-                Some(Failed::Wait(until)) => {
+                if let Some(call) = calls.get_mut(&effect) {
+                    call.answered = Some(index);
+                }
+                return Ok(response);
+            }
+            // A cut-short rejection still rotates the key: what arrived of
+            // its body is the reply.
+            let (reply, body) = response.into_parts();
+            let reply = Response::from_parts(reply, ());
+            let read = http_client::read_bounded(body, http_client::DEFAULT_ERROR_BODY_LIMIT).await;
+            let failed = {
+                let mut shared = self.pools.lock();
+                let Shared { pools, calls } = &mut *shared;
+                let call = calls.entry(effect).or_default();
+                let failed = pools.get_mut(pool).map(|pool| {
+                    pool.failed(index, &tried, &reply, &read.bytes, call, Instant::now())
+                });
+                if let Some(Failed::Wait(until)) = failed {
                     call.wait = Some(until);
-                    return Err(error);
                 }
-                Some(Failed::Up) | None => return Err(error),
+                failed
+            };
+            if !matches!(failed, Some(Failed::Next)) {
+                let bytes = (!read.bytes.is_empty()).then_some(Ok(read.bytes));
+                let chunks = bytes.into_iter().chain(read.failure.map(Err));
+                let body: BoxedStream = Box::pin(futures::stream::iter(chunks));
+                return Ok(reply.map(|()| body));
             }
         }
     }
@@ -488,10 +492,10 @@ impl Rotating {
 
 /// `request` with `key` wherever it carries `stand_in`, marked sensitive.
 fn keyed(
-    request: &Request<Bytes>,
+    request: &Request<RequestBody>,
     stand_in: &str,
     key: &Secret,
-) -> http_client::Result<Request<Bytes>> {
+) -> http_client::Result<Request<RequestBody>> {
     let mut keyed = request.clone();
     let uri = request.uri().to_string();
     if uri.contains(stand_in) {
@@ -513,33 +517,10 @@ fn keyed(
 impl HttpClientExt for Rotating {
     fn send(
         &self,
-        request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        self.clone()
-            .send_keyed(request, |inner, request| async move {
-                inner.send(request).await
-            })
-    }
-
-    /// A multipart body is sent once, on the current key: it cannot be
-    /// sent again. No model call sends one.
-    fn send_multipart(
-        &self,
-        request: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        self.inner.send_multipart(request)
-    }
-
-    fn send_streaming(
-        &self,
-        request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        self.clone()
-            .send_keyed(request, |inner, request| async move {
-                inner.send_streaming(request).await
-            })
+        self.clone().send_keyed(request)
     }
 }
 

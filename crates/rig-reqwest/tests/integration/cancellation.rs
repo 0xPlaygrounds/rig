@@ -2,8 +2,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use bytes::Bytes;
-use futures::FutureExt;
-use rig_http::http_client::{HttpClientExt, Request};
+use futures::{FutureExt, StreamExt};
+use rig_http::http_client::{HttpClientExt, Request, RequestBody, read_all};
 use rig_reqwest::ReqwestClient;
 use std::{
     io::{Read, Write},
@@ -93,7 +93,7 @@ fn dropping_a_pending_request_releases_the_connection() {
     );
     let request = Request::builder()
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let mut send = Box::pin(client.send(request));
     block_on(async {
@@ -126,7 +126,7 @@ fn the_supplied_timeout_releases_a_pending_request() {
     let started = std::time::Instant::now();
     let request = Request::builder()
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let error = block_on(client.send(request))
         .err()
@@ -164,7 +164,7 @@ fn dropping_before_first_poll_never_connects() {
             "http://{}/",
             listener.local_addr().expect("address")
         ))
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     drop(client.send(request));
     assert_eq!(
@@ -184,7 +184,7 @@ fn dropping_a_lazy_unary_body_releases_the_connection() {
     );
     let request = Request::builder()
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let response = block_on(client.send(request)).expect("headers without waiting for body");
     block_on(received).expect("request reached server");
@@ -207,12 +207,12 @@ fn dropping_a_polled_unary_body_releases_the_connection() {
     );
     let request = Request::builder()
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let response = block_on(client.send(request)).expect("response");
     block_on(received).expect("request reached server");
     assert!(
-        response.into_body().now_or_never().is_none(),
+        read_all(response.into_body()).now_or_never().is_none(),
         "body is pending and dropped"
     );
     assert!(
@@ -234,7 +234,7 @@ fn a_host_runtime_allows_body_drop_from_a_foreign_executor() {
     );
     let request = Request::builder()
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let response = runtime
         .block_on(rig_http::wasm_compat::timeout(
@@ -266,7 +266,7 @@ fn host_runtime_shutdown_releases_io_and_late_body_polling_returns_an_error() {
     );
     let request = Request::builder()
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let response = runtime
         .block_on(rig_http::wasm_compat::timeout(
@@ -282,7 +282,7 @@ fn host_runtime_shutdown_releases_io_and_late_body_polling_returns_an_error() {
             .recv_timeout(Duration::from_secs(4))
             .expect("server finished")
     );
-    assert!(block_on(response.into_body()).is_err());
+    assert!(block_on(read_all(response.into_body())).is_err());
 }
 
 #[test]
@@ -296,10 +296,14 @@ fn dropping_an_idle_stream_releases_the_connection_without_another_chunk() {
     );
     let request = Request::builder()
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
-    let response = block_on(client.send_streaming(request)).expect("response");
+    let mut response = block_on(client.send(request)).expect("response");
     block_on(received).expect("request reached server");
+    assert!(
+        response.body_mut().next().now_or_never().is_none(),
+        "the stream waits for its next chunk"
+    );
     drop(response);
     assert!(
         disconnected

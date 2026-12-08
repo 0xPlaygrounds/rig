@@ -30,8 +30,8 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub type BoxError = Box<dyn std::error::Error + 'static>;
 
 /// Why an HTTP request failed: a protocol or header error, a non-success
-/// reply, or the transport's own error, which says whether sending the same
-/// request again may work.
+/// reply a caller rejected ([`reject_non_success`]), or the transport's own
+/// error, which says whether sending the same request again may work.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -161,14 +161,29 @@ pub const fn retryable_status(status: Option<u16>) -> bool {
     }
 }
 
-/// A response body that is read when awaited.
-pub type LazyBody = WasmBoxedFuture<'static, Result<Bytes>>;
-
-/// The body of a streaming response: the transport's own chunks, boxed.
+/// A response body: the transport's own chunks, boxed.
 pub type BoxedStream = WasmBoxedStream<'static, Result<Bytes>>;
 
-/// A response whose body streams.
-pub type StreamingResponse = Response<BoxedStream>;
+/// What a request carries: bytes, or a multipart form.
+#[derive(Clone, Debug)]
+pub enum RequestBody {
+    /// A serialized body; a request with no body sends `Bytes::new()`.
+    Bytes(Bytes),
+    /// A multipart form, encoded by the transport.
+    Multipart(MultipartForm),
+}
+
+impl From<Bytes> for RequestBody {
+    fn from(bytes: Bytes) -> Self {
+        Self::Bytes(bytes)
+    }
+}
+
+impl From<MultipartForm> for RequestBody {
+    fn from(form: MultipartForm) -> Self {
+        Self::Multipart(form)
+    }
+}
 
 /// The empty body of a WebSocket handshake request. An HTTP request with no
 /// body sends `Bytes::new()`.
@@ -181,13 +196,115 @@ impl From<NoBody> for Bytes {
     }
 }
 
-/// Reads `response`'s body as text, replacing invalid UTF-8.
-pub async fn text(response: Response<LazyBody>) -> Result<String> {
-    let text = response.into_body().await?;
-    Ok(String::from(String::from_utf8_lossy(&text)))
+/// The most of a non-success reply's body its error keeps.
+pub const DEFAULT_ERROR_BODY_LIMIT: usize = 64 * 1024;
+
+/// Reads `body` to its end. A body of one chunk is returned uncopied.
+pub async fn read_all(mut body: BoxedStream) -> Result<Bytes> {
+    use futures::StreamExt;
+    let Some(first) = body.next().await.transpose()? else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = body.next().await.transpose()? else {
+        return Ok(first);
+    };
+    let mut all = [first, second].concat();
+    while let Some(chunk) = body.next().await {
+        all.extend_from_slice(&chunk?);
+    }
+    Ok(all.into())
 }
 
-/// An HTTP client Rig sends through: unary, multipart and streaming requests.
+/// The head of a body, read by [`read_bounded`].
+#[derive(Debug)]
+pub struct BoundedBody {
+    /// At most the limit's bytes, in order.
+    pub bytes: Bytes,
+    /// Whether the body held more than the limit.
+    pub truncated: bool,
+    /// The error that ended the read, after `bytes` arrived.
+    pub failure: Option<Error>,
+}
+
+/// The most empty chunks [`read_bounded`] accepts before it gives up on a
+/// body that never makes progress.
+const MAX_EMPTY_CHUNKS: usize = 4096;
+
+/// Reads at most `limit` bytes of `body`, and one more to learn whether it
+/// was longer. A read error ends the read and keeps the bytes before it, as
+/// does a body that sends more than 4096 empty chunks.
+pub async fn read_bounded(mut body: BoxedStream, limit: usize) -> BoundedBody {
+    use futures::StreamExt;
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let mut empty = 0;
+    while let Some(chunk) = body.next().await {
+        match chunk {
+            Ok(chunk) if chunk.is_empty() => {
+                empty += 1;
+                if empty > MAX_EMPTY_CHUNKS {
+                    failure = Some(Error::transient("response body sent too many empty chunks"));
+                    break;
+                }
+            }
+            Ok(chunk) => {
+                let room = limit.saturating_add(1).saturating_sub(bytes.len());
+                bytes.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
+                if bytes.len() > limit {
+                    break;
+                }
+            }
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
+    BoundedBody {
+        bytes: bytes.into(),
+        truncated,
+        failure,
+    }
+}
+
+/// The error a non-success reply becomes: its status and headers, and at
+/// most the first [`DEFAULT_ERROR_BODY_LIMIT`] bytes of its body as UTF-8
+/// text (a leading BOM dropped, invalid bytes replaced), with a truncation
+/// marker when there was more. The bytes read before a read error are kept;
+/// with none, the error is the text. Every caller builds the error here, so
+/// the same reply gives the same error whichever transport carried it.
+pub async fn into_status_error(status: StatusCode, headers: HeaderMap, body: BoxedStream) -> Error {
+    let read = read_bounded(body, DEFAULT_ERROR_BODY_LIMIT).await;
+    let mut text = match read.failure {
+        Some(failure) if read.bytes.is_empty() => {
+            format!("failed to read error response body: {failure}")
+        }
+        _ => {
+            let bytes = read
+                .bytes
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&read.bytes);
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    };
+    if read.truncated {
+        text.push_str("\n[Response body truncated after 64 KiB]");
+    }
+    Error::non_success_with_details(status, headers, text)
+}
+
+/// `response` when its status is a success, else its [`into_status_error`].
+pub async fn reject_non_success(response: Response<BoxedStream>) -> Result<Response<BoxedStream>> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let (parts, body) = response.into_parts();
+    Err(into_status_error(parts.status, parts.headers, body).await)
+}
+
+/// An HTTP client Rig sends through.
 ///
 /// `rig-reqwest`'s `ReqwestClient` is the bundled implementation; a provider
 /// configuration takes any implementation with `connect(client)`.
@@ -197,23 +314,13 @@ pub async fn text(response: Response<LazyBody>) -> Result<String> {
     note = "use `rig_reqwest::ReqwestClient` (wrap a configured `reqwest::Client` with `ReqwestClient::from(client)`), erase a client with `DynHttpClient::new(client)`, or implement `HttpClientExt`; a provider configuration takes it with `.connect(client)`"
 )]
 pub trait HttpClientExt: WasmCompatSend + WasmCompatSync {
-    /// Sends a request and returns headers with a lazy body.
+    /// Sends `req` and returns the reply's head with its body's chunks.
+    /// Every status, a 4xx or 5xx included, is `Ok`: a caller rejects one
+    /// with [`reject_non_success`]. `Err` is a failure with no reply.
     fn send(
         &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static;
-
-    /// Sends a multipart request and returns headers with a lazy body.
-    fn send_multipart(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static;
-
-    /// Sends a request and returns headers with a stream of transport byte chunks.
-    fn send_streaming(
-        &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend;
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static;
 }
 
 #[cfg(test)]

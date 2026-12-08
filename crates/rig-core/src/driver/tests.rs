@@ -421,6 +421,44 @@ async fn a_non_success_streaming_response_is_rejected_as_the_streams_only_item()
     );
 }
 
+/// A response hook that refuses every reply as a 429 carrying a request id.
+struct RefuseWithId;
+
+impl crate::http_client::HttpMiddleware for RefuseWithId {
+    fn after_response<'a>(
+        &'a self,
+        _exchange: crate::http_client::Exchange<'a>,
+        _status: http::StatusCode,
+        _headers: &'a http::HeaderMap,
+    ) -> crate::wasm_compat::WasmBoxedFuture<'a, crate::http_client::Result<()>> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("request-id", http::HeaderValue::from_static("req_mw"));
+        Box::pin(async move {
+            Err(crate::http_client::Error::non_success_with_details(
+                http::StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                "refused".to_owned(),
+            ))
+        })
+    }
+}
+
+/// A middleware's refusal carries the provider's request id from the
+/// headers it reports, as a reply's own rejection does.
+#[tokio::test]
+async fn a_middleware_refusal_keeps_its_request_id() {
+    let http = crate::http_client::DynHttpClient::new(RecordingHttpClient::new(UNARY_BODY))
+        .with_middleware(RefuseWithId);
+    let error = call(&Echo::unary(), &http, prompt())
+        .await
+        .expect_err("the hook refuses the reply");
+    assert_eq!(
+        error.provider_response_status(),
+        Some(http::StatusCode::TOO_MANY_REQUESTS)
+    );
+    assert_eq!(error.provider_request_id(), Some("req_mw"));
+}
+
 /// A transport whose reply sends `frames`, then fails.
 #[derive(Clone)]
 struct Broken(Vec<&'static str>);

@@ -13,32 +13,19 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use http::{Request, Response};
 
 use super::middleware::{Exchange, HttpMiddleware};
-use super::{Error, HttpClientExt, LazyBody, MultipartForm, Result, StreamingResponse};
+use super::{BoxedStream, HttpClientExt, RequestBody, Result};
 use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
 
-/// Object-safe mirror of [`HttpClientExt`] with boxed futures. Private: the
+/// Object-safe mirror of [`HttpClientExt`] with a boxed future. Private: the
 /// only way to reach it is through [`DynHttpClient`].
 pub(crate) trait ErasedHttpClient: WasmCompatSend + WasmCompatSync {
     fn send_boxed(
         &self,
-        req: Request<Bytes>,
-    ) -> WasmBoxedFuture<'static, Result<Response<LazyBody>>>;
-
-    fn send_multipart_boxed(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> WasmBoxedFuture<'static, Result<Response<LazyBody>>>;
-
-    /// Borrows `self`: [`HttpClientExt::send_streaming`] does not promise a
-    /// `'static` future, so neither can its erasure.
-    fn send_streaming_boxed(
-        &self,
-        req: Request<Bytes>,
-    ) -> WasmBoxedFuture<'_, Result<StreamingResponse>>;
+        req: Request<RequestBody>,
+    ) -> WasmBoxedFuture<'static, Result<Response<BoxedStream>>>;
 }
 
 impl<H> ErasedHttpClient for H
@@ -47,23 +34,9 @@ where
 {
     fn send_boxed(
         &self,
-        req: Request<Bytes>,
-    ) -> WasmBoxedFuture<'static, Result<Response<LazyBody>>> {
+        req: Request<RequestBody>,
+    ) -> WasmBoxedFuture<'static, Result<Response<BoxedStream>>> {
         Box::pin(self.send(req))
-    }
-
-    fn send_multipart_boxed(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> WasmBoxedFuture<'static, Result<Response<LazyBody>>> {
-        Box::pin(self.send_multipart(req))
-    }
-
-    fn send_streaming_boxed(
-        &self,
-        req: Request<Bytes>,
-    ) -> WasmBoxedFuture<'_, Result<StreamingResponse>> {
-        Box::pin(self.send_streaming(req))
     }
 }
 
@@ -124,30 +97,13 @@ impl DynHttpClient {
     }
 
     /// Run the request-side middleware phases: all header hooks in order,
-    /// then all body hooks in order (each seeing the final headers).
+    /// then, for a byte body, all body hooks in order (each seeing the final
+    /// headers). A multipart form has no single serialized body to hand them.
     async fn apply_request_middleware(
         &self,
         parts: &mut http::request::Parts,
-        body: Bytes,
-    ) -> Result<Bytes> {
-        self.apply_header_middleware(parts).await?;
-        let exchange = Exchange {
-            method: &parts.method,
-            uri: &parts.uri,
-            extensions: &parts.extensions,
-        };
-        let mut body = body;
-        for mw in &self.middleware {
-            body = mw
-                .before_request_body(exchange, &parts.headers, body)
-                .await?;
-        }
-        Ok(body)
-    }
-
-    /// Run only the header hooks (the multipart path, which has no single
-    /// serialized body to hand to the body hooks).
-    async fn apply_header_middleware(&self, parts: &mut http::request::Parts) -> Result<()> {
+        body: RequestBody,
+    ) -> Result<RequestBody> {
         for mw in &self.middleware {
             let exchange = Exchange {
                 method: &parts.method,
@@ -157,49 +113,20 @@ impl DynHttpClient {
             mw.before_request_headers(exchange, &mut parts.headers)
                 .await?;
         }
-        Ok(())
-    }
-
-    /// Send `parts` and `body` through `send`, then run the response hooks
-    /// in attachment order on its reply: a response, or an error that kept
-    /// a non-success reply's status and headers. A hook's error fails a
-    /// response with that error; an error reply stops at a failing hook and
-    /// still fails with its own error.
-    async fn observe<T, B, F>(
-        &self,
-        parts: http::request::Parts,
-        body: T,
-        send: impl FnOnce(Request<T>) -> F,
-    ) -> Result<Response<B>>
-    where
-        F: Future<Output = Result<Response<B>>>,
-    {
-        let (method, uri, extensions) = (
-            parts.method.clone(),
-            parts.uri.clone(),
-            parts.extensions.clone(),
-        );
+        let RequestBody::Bytes(mut body) = body else {
+            return Ok(body);
+        };
         let exchange = Exchange {
-            method: &method,
-            uri: &uri,
-            extensions: &extensions,
+            method: &parts.method,
+            uri: &parts.uri,
+            extensions: &parts.extensions,
         };
-        let sent = send(Request::from_parts(parts, body)).await;
-        let reply = match &sent {
-            Ok(response) => Some((response.status(), response.headers())),
-            Err(Error::InvalidStatusCodeWithDetails {
-                status, headers, ..
-            }) => Some((*status, headers)),
-            Err(_) => None,
-        };
-        if let Some((status, headers)) = reply {
-            for mw in &self.middleware {
-                if let Err(error) = mw.after_response(exchange, status, headers).await {
-                    return sent.and(Err(error));
-                }
-            }
+        for mw in &self.middleware {
+            body = mw
+                .before_request_body(exchange, &parts.headers, body)
+                .await?;
         }
-        sent
+        Ok(RequestBody::Bytes(body))
     }
 }
 
@@ -212,44 +139,35 @@ impl fmt::Debug for DynHttpClient {
 impl HttpClientExt for DynHttpClient {
     fn send(
         &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static {
+        if self.middleware.is_empty() {
+            return futures::future::Either::Left(self.inner.send_boxed(req));
+        }
         let this = self.clone();
         let (mut parts, body) = req.into_parts();
-        async move {
+        futures::future::Either::Right(async move {
             let body = this.apply_request_middleware(&mut parts, body).await?;
-            this.observe(parts, body, |request| this.inner.send_boxed(request))
-                .await
-        }
-    }
-
-    fn send_multipart(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
-        let this = self.clone();
-        let (mut parts, body) = req.into_parts();
-        async move {
-            this.apply_header_middleware(&mut parts).await?;
-            this.observe(parts, body, |request| {
-                this.inner.send_multipart_boxed(request)
-            })
-            .await
-        }
-    }
-
-    fn send_streaming(
-        &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
-        let (mut parts, body) = req.into_parts();
-        async move {
-            let body = self.apply_request_middleware(&mut parts, body).await?;
-            self.observe(parts, body, |request| {
-                self.inner.send_streaming_boxed(request)
-            })
-            .await
-        }
+            let (method, uri, extensions) = (
+                parts.method.clone(),
+                parts.uri.clone(),
+                parts.extensions.clone(),
+            );
+            let response = this
+                .inner
+                .send_boxed(Request::from_parts(parts, body))
+                .await?;
+            let exchange = Exchange {
+                method: &method,
+                uri: &uri,
+                extensions: &extensions,
+            };
+            for mw in &this.middleware {
+                mw.after_response(exchange, response.status(), response.headers())
+                    .await?;
+            }
+            Ok(response)
+        })
     }
 }
 

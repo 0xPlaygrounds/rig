@@ -38,9 +38,8 @@ pub use reqwest;
 ///
 /// [`Default`] is the process-wide client, built once and shared by every
 /// clone; `From<reqwest::Client>` wraps a configured client and keeps its
-/// connection pool. Non-success responses retain at most 64 KiB of body bytes,
-/// with a truncation marker only after observing excess data. Partial diagnostic
-/// text survives body read failures; the client's timeout policy governs reads.
+/// connection pool. Every status is a response; the client's timeout policy
+/// governs body reads.
 ///
 /// On native targets, [`Default`]'s client follows a redirect to another origin
 /// (scheme, host or port) with only harmless headers, so no credential reaches
@@ -182,8 +181,8 @@ impl From<reqwest::Client> for ReqwestClient {
 
 use bytes::Bytes;
 use rig_http::http_client::{
-    BoxedStream, DynHttpClient, Error, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    Result, StreamingResponse, multipart::PartContent, retryable_status,
+    BoxedStream, DynHttpClient, Error, HttpClientExt, MultipartForm, Request, RequestBody,
+    Response, Result, multipart::PartContent, retryable_status,
 };
 use rig_http::wasm_compat::*;
 use std::sync::Arc;
@@ -225,10 +224,6 @@ impl std::error::Error for TransportBuildError {
 /// status [`retryable_status`] does not retry (from `error_for_status`) are
 /// [`Error::Permanent`]; every other failure (connecting, a timeout, a body
 /// cut short, a retried status) is [`Error::Transient`].
-///
-/// A non-success reply this transport reads itself goes through
-/// [`non_success_body_error`] instead, which keeps its status, headers and
-/// body.
 pub fn from_reqwest(err: reqwest::Error) -> Error {
     if is_transient(&err) {
         Error::transient(err)
@@ -244,100 +239,6 @@ fn is_transient(err: &reqwest::Error) -> bool {
         Some(status) => retryable_status(Some(status.as_u16())),
         None => !(err.is_builder() || err.is_redirect()),
     }
-}
-
-/// The most of a non-success reply's body its error keeps.
-const ERROR_BODY_LIMIT: usize = 64 * 1024;
-
-/// Read at most 64 KiB of a failed response, retaining status and headers.
-/// The client's timeout policy still governs body reads.
-async fn non_success_status_error(response: reqwest::Response) -> Error {
-    let status = response.status();
-    let headers = response.headers().clone();
-    non_success_body_error(status, headers, &mut Box::pin(response.bytes_stream())).await
-}
-
-/// The error a non-success reply becomes, read from its body's chunks: its
-/// status and headers, and at most the first 64 KiB of the body decoded as
-/// text by its charset, with a truncation marker when there was more. The
-/// body is read until one byte past the limit or its first error; the bytes
-/// read before an error are kept, and with none the error is the text. The
-/// rest of `body` is left unread for the caller. Every transport that gives
-/// providers rig-reqwest's errors builds them here, so the same reply gives
-/// the same error whichever reads it.
-pub async fn non_success_body_error<S, B, E>(
-    status: http::StatusCode,
-    headers: http::HeaderMap,
-    body: &mut S,
-) -> Error
-where
-    S: futures::Stream<Item = std::result::Result<B, E>> + Unpin,
-    B: AsRef<[u8]>,
-    E: std::fmt::Display,
-{
-    use futures::StreamExt;
-
-    let mut bytes = Vec::new();
-    let mut failure = None;
-    while let Some(chunk) = body.next().await {
-        match chunk {
-            Ok(chunk) => {
-                // One byte past the limit is enough to know the body was cut.
-                let remaining = ERROR_BODY_LIMIT + 1 - bytes.len();
-                bytes.extend(chunk.as_ref().iter().take(remaining));
-                if bytes.len() > ERROR_BODY_LIMIT {
-                    break;
-                }
-            }
-            Err(error) => {
-                failure = Some(error.to_string());
-                break;
-            }
-        }
-    }
-    let kept = bytes.get(..ERROR_BODY_LIMIT).unwrap_or(&bytes);
-    let mut text = if kept.is_empty() {
-        failure
-            .map(|failure| format!("failed to read error response body: {failure}"))
-            .unwrap_or_default()
-    } else {
-        decode_error_body(kept.to_vec(), &headers).await
-    };
-    if bytes.len() > ERROR_BODY_LIMIT {
-        text.push_str("\n[Response body truncated after 64 KiB]");
-    }
-    Error::non_success_with_details(status, headers, text)
-}
-
-/// Keep reqwest's charset decoding for the bounded, in-memory body.
-#[cfg(not(target_family = "wasm"))]
-async fn decode_error_body(bytes: Vec<u8>, headers: &http::HeaderMap) -> String {
-    let mut response = http::Response::new(bytes);
-    *response.headers_mut() = headers.clone();
-    reqwest::Response::from(response)
-        .text()
-        .await
-        .unwrap_or_else(|error| format!("failed to read error response body: {error}"))
-}
-
-#[cfg(target_family = "wasm")]
-async fn decode_error_body(bytes: Vec<u8>, _headers: &http::HeaderMap) -> String {
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// Keep successful bodies lazy and owned by the response on every executor.
-async fn into_response(mut response: reqwest::Response) -> Result<Response<LazyBody>> {
-    if !response.status().is_success() {
-        return Err(non_success_status_error(response).await);
-    }
-
-    let res = response_head(&mut response);
-    let body = async { response.bytes().await.map_err(from_reqwest) };
-    #[cfg(not(target_family = "wasm"))]
-    let body = rig_http::runtime::bind(body)?;
-    let body: LazyBody = Box::pin(body);
-    res.body(body).map_err(Error::Protocol)
 }
 
 /// The status, headers (moved out) and, on native, HTTP version of `response`.
@@ -356,13 +257,9 @@ fn response_head(response: &mut reqwest::Response) -> http::response::Builder {
     res
 }
 
-/// Convert an already-sent streaming response into the transport-agnostic
-/// [`StreamingResponse`], rejecting non-success statuses with the
-/// headers-preserving error. The body retains the request's reactor context.
-async fn into_streaming_response(mut response: reqwest::Response) -> Result<StreamingResponse> {
-    if !response.status().is_success() {
-        return Err(non_success_status_error(response).await);
-    }
+/// `response` as a transport-agnostic response whose body streams with the
+/// request's reactor context. Every status is a response.
+async fn into_response(mut response: reqwest::Response) -> Result<Response<BoxedStream>> {
     let res = response_head(&mut response);
 
     use futures::StreamExt;
@@ -580,29 +477,16 @@ macro_rules! http_client_ext {
         impl HttpClientExt for $client {
             fn send(
                 &self,
-                req: Request<Bytes>,
-            ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
+                req: Request<RequestBody>,
+            ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+            {
                 let (parts, body) = req.into_parts();
-                send_with(self, parts, Ok(Payload::Bytes(body)), into_response)
-            }
-
-            fn send_multipart(
-                &self,
-                req: Request<MultipartForm>,
-            ) -> impl Future<Output = Result<Response<LazyBody>>> + WasmCompatSend + 'static {
-                let (parts, form) = req.into_parts();
                 // Reject invalid MIME types locally rather than sending incomplete metadata.
-                let payload = multipart_form(form).map(Payload::Form);
+                let payload = match body {
+                    RequestBody::Bytes(bytes) => Ok(Payload::Bytes(bytes)),
+                    RequestBody::Multipart(form) => multipart_form(form).map(Payload::Form),
+                };
                 send_with(self, parts, payload, into_response)
-            }
-
-            fn send_streaming(
-                &self,
-                req: Request<Bytes>,
-            ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend {
-                let (parts, body) = req.into_parts();
-                let payload = Ok(Payload::Bytes(body));
-                send_with(self, parts, payload, into_streaming_response)
             }
         }
     };

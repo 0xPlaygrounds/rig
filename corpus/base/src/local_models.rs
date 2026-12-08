@@ -27,7 +27,7 @@ use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::effect::{EffectId, EffectKind};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::http_client::{
-    Bytes, DynHttpClient, HttpClientExt, LazyBody, Method, Request, Response,
+    self, Bytes, DynHttpClient, HttpClientExt, Method, Request, RequestBody,
 };
 use rig_harness::rig_core::operation::Completion;
 use rig_harness::rig_core::providers::registry::{ConnectError, ConnectOptions, ProviderId};
@@ -357,17 +357,16 @@ async fn fetch(
         .method(method)
         .uri(url)
         .header("content-type", "application/json")
-        .body(Bytes::from(bytes))
+        .body(RequestBody::Bytes(Bytes::from(bytes)))
         .map_err(|error| error.to_string())?;
-    let response: Response<LazyBody> = http
+    let response = http
         .send(request)
         .await
         .map_err(|error| error.to_string())?;
     if !response.status().is_success() {
         return Err(format!("{url} answered {}", response.status()));
     }
-    let body = response
-        .into_body()
+    let body = http_client::read_all(response.into_body())
         .await
         .map_err(|error| error.to_string())?;
     serde_json::from_slice(&body).map_err(|error| error.to_string())

@@ -111,7 +111,7 @@ pub(crate) struct Replying(
     pub(crate) &'static str,
 );
 
-type Replied = crate::http_client::Result<http::Response<crate::http_client::LazyBody>>;
+type Replied = crate::http_client::Result<http::Response<crate::http_client::BoxedStream>>;
 
 thread_local! {
     /// The last request a [`Replying`] was sent on this thread: its method
@@ -132,40 +132,35 @@ impl Replying {
         let reply = http::Response::builder()
             .status(self.0)
             .header(http::header::LOCATION, self.1);
-        let body: crate::http_client::LazyBody = Box::pin(std::future::ready(Ok(body)));
+        let body: crate::http_client::BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
         std::future::ready(reply.body(body).map_err(Into::into))
     }
 }
 
 impl crate::http_client::HttpClientExt for Replying {
-    fn send(&self, sent: Request<bytes::Bytes>) -> impl Future<Output = Replied> + Send + 'static {
-        asked(
-            &sent,
-            serde_json::from_slice(sent.body()).unwrap_or_default(),
-        );
-        self.reply()
-    }
-
-    fn send_multipart(
+    fn send(
         &self,
-        sent: Request<crate::http_client::MultipartForm>,
+        sent: Request<crate::http_client::RequestBody>,
     ) -> impl Future<Output = Replied> + Send + 'static {
         let text = |part: &crate::http_client::multipart::Part| match part.content() {
             crate::http_client::multipart::PartContent::Text(text) => text.clone().into(),
             crate::http_client::multipart::PartContent::Binary(_) => Value::Null,
         };
-        let parts = sent.body().parts().iter();
-        let parts = parts.map(|part| (part.name().to_owned(), text(part)));
-        asked(&sent, Value::Object(parts.collect()));
+        let body = match sent.body() {
+            crate::http_client::RequestBody::Bytes(bytes) => {
+                serde_json::from_slice(bytes).unwrap_or_default()
+            }
+            crate::http_client::RequestBody::Multipart(form) => {
+                let parts = form.parts().iter();
+                Value::Object(
+                    parts
+                        .map(|part| (part.name().to_owned(), text(part)))
+                        .collect(),
+                )
+            }
+        };
+        asked(&sent, body);
         self.reply()
-    }
-
-    fn send_streaming(
-        &self,
-        _: Request<bytes::Bytes>,
-    ) -> impl Future<Output = crate::http_client::Result<crate::http_client::StreamingResponse>> + Send
-    {
-        std::future::ready(Err(crate::http_client::Error::StreamEnded))
     }
 }
 

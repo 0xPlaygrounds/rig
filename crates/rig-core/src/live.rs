@@ -46,7 +46,7 @@ use serde_json::Value;
 
 use crate::completion::ToolDefinition;
 use crate::error::ProviderError;
-use crate::http_client::{HttpClientExt, MultipartForm, NoBody, Request};
+use crate::http_client::{self, HttpClientExt, MultipartForm, NoBody, Request, RequestBody};
 use crate::link::{Close, Lane, Ordered, Protocol};
 use crate::session::{Machine, Turn, Tx};
 
@@ -177,18 +177,16 @@ impl Offer {
     /// The provider's refusal, with its status and body, the transport's
     /// error, or a reply that holds no answer.
     pub async fn post<H: HttpClientExt>(self, http: &H) -> Result<Answer, ProviderError> {
-        let sent = match self.request {
-            Offered::Form(request) => http.send_multipart(request).await,
-            Offered::Json(request) => http.send(request).await,
+        let request = match self.request {
+            Offered::Form(request) => request.map(RequestBody::Multipart),
+            Offered::Json(request) => request.map(RequestBody::Bytes),
         };
-        let (reply, body) = sent
-            .map_err(ProviderError::from_transport_error)?
-            .into_parts();
-        let body = body.await.map_err(ProviderError::from_transport_error)?;
-        if !reply.status.is_success() {
-            let body = String::from_utf8_lossy(&body).into_owned();
-            return Err(ProviderError::from_http_response(reply.status, body));
-        }
+        let sent = async {
+            let response = http_client::reject_non_success(http.send(request).await?).await?;
+            let (reply, body) = response.into_parts();
+            Ok::<_, http_client::Error>((reply, http_client::read_all(body).await?))
+        };
+        let (reply, body) = sent.await.map_err(ProviderError::from_transport_error)?;
         let answer = (self.read)(&reply.headers, &body)?;
         let blank = "an offer's reply holds no answer";
         if answer.sdp.trim().is_empty() {

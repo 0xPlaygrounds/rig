@@ -267,8 +267,8 @@ where
 }
 
 /// Send `req` through the transport and return the raw success body. A
-/// non-success reply the transport returned as `Ok` is the same
-/// [`AuthError::Http`] the bundled transport reports for it.
+/// non-success reply is [`AuthError::Http`] with its status, headers and
+/// bounded body.
 pub(crate) async fn send_bytes<H>(
     http: &H,
     req: http::Result<http::Request<bytes::Bytes>>,
@@ -277,17 +277,9 @@ where
     H: HttpClientExt,
 {
     let req = req.map_err(http_client::Error::Protocol)?;
-    let (parts, body) = http.send(req).await?.into_parts();
-    let body = body.await?;
-    if !parts.status.is_success() {
-        return Err(http_client::Error::InvalidStatusCodeWithDetails {
-            status: parts.status,
-            body: String::from_utf8_lossy(&body).into_owned(),
-            headers: parts.headers,
-        }
-        .into());
-    }
-    Ok(body)
+    let response = http.send(req.map(Into::into)).await?;
+    let response = http_client::reject_non_success(response).await?;
+    Ok(http_client::read_all(response.into_body()).await?)
 }
 
 /// `summary`, with the trimmed `description` in parentheses when it has text.

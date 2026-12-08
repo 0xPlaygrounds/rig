@@ -1,8 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rig_core::http_client::{
-    self, Bytes, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
-};
+use rig_core::http_client::{self, BoxedStream, HttpClientExt, Request, RequestBody, Response};
 use rig_core::wasm_compat::WasmCompatSend;
 
 use super::*;
@@ -39,24 +37,9 @@ impl PendingHttp {
 impl HttpClientExt for PendingHttp {
     fn send(
         &self,
-        _request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        _request: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        self.hang()
-    }
-
-    fn send_multipart(
-        &self,
-        _request: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        self.hang()
-    }
-
-    fn send_streaming(
-        &self,
-        _request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
         self.hang()
     }
 }

@@ -16,11 +16,10 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::StreamExt;
 use serde::Deserialize;
 
 use crate::error::ProviderError;
-use crate::http_client::{DynHttpClient, HttpClientExt};
+use crate::http_client::{self, DynHttpClient, HttpClientExt, RequestBody};
 use crate::providers::auth::AuthContext;
 use crate::providers::chatgpt::signed_in_config;
 
@@ -54,54 +53,40 @@ pub(crate) async fn account_models_with_limits(
     crate::wasm_compat::timeout(timeout, async {
         let config = signed_in_config(context).map_err(ProviderError::request)?;
         let uri = config.uri(&format!("/models?client_version={CLIENT_VERSION}"), None);
-        let request = config
+        let mut request = config
             .headers_in_session(http::Request::get(uri), None)
-            .body(Bytes::new())?;
-        let response = http
-            .send_streaming(request)
-            .await
-            .map_err(|error| match error {
-                crate::http_client::Error::InvalidStatusCodeWithDetails {
-                    status,
-                    mut body,
-                    headers,
-                } => {
-                    if body.len() > limit {
-                        body.truncate(body.floor_char_boundary(limit));
-                        body.push_str(&format!(
-                            "\nChatGPT model list is larger than the {limit}-byte limit"
-                        ));
-                    }
-                    ProviderError::from_http_response(status, body)
-                        .with_response_headers(Some(headers))
-                }
-                other => other.into(),
-            })?;
-        let (parts, mut stream) = response.into_parts();
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if chunk.len() > limit - body.len() {
-                let why = format!("ChatGPT model list is larger than the {limit}-byte limit");
-                if !parts.status.is_success() {
-                    body.extend(chunk.iter().take(limit - body.len()));
-                    return Err(ProviderError::from_http_response(
-                        parts.status,
-                        format!("{}\n{why}", String::from_utf8_lossy(&body)),
-                    )
-                    .with_response_headers(Some(parts.headers)));
-                }
-                return Err(ProviderError::Response(why));
-            }
-            body.extend_from_slice(&chunk);
-        }
+            .body(RequestBody::Bytes(Bytes::new()))?;
+        // Stream a successful reply as it arrives, so direct cassette
+        // recording does not buffer a large model list past `limit` first;
+        // non-success replies are still drained by `ReadWhole` so error
+        // fixtures record byte-for-byte.
+        request
+            .extensions_mut()
+            .insert(crate::wire::Mode::Streaming);
+        let response = http.send(request).await?;
+        let (parts, stream) = response.into_parts();
+        let read = http_client::read_bounded(stream, limit).await;
+        let why = format!("ChatGPT model list is larger than the {limit}-byte limit");
         if !parts.status.is_success() {
-            return Err(ProviderError::from_http_response(
-                parts.status,
-                String::from_utf8_lossy(&body),
-            )
-            .with_response_headers(Some(parts.headers)));
+            let mut text = match read.failure {
+                Some(error) if read.bytes.is_empty() => {
+                    format!("failed to read error response body: {error}")
+                }
+                _ => String::from_utf8_lossy(&read.bytes).into_owned(),
+            };
+            if read.truncated {
+                text = format!("{text}\n{why}");
+            }
+            return Err(ProviderError::from_http_response(parts.status, text)
+                .with_response_headers(Some(parts.headers)));
         }
+        if read.truncated {
+            return Err(ProviderError::Response(why));
+        }
+        if let Some(error) = read.failure {
+            return Err(error.into());
+        }
+        let body = read.bytes;
         let list: ModelList = serde_json::from_slice(&body)?;
         if list.models.len() > 1024 {
             return Err(ProviderError::Response(

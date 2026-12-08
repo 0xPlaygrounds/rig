@@ -1,4 +1,5 @@
 use super::*;
+use crate::traffic::tests::Checked as _;
 #[cfg(feature = "bedrock")]
 use aws_smithy_eventstream::frame::{read_message_from, write_message_to};
 #[cfg(feature = "bedrock")]
@@ -344,7 +345,6 @@ fn gemini_interactions_policy_requires_api_key_header() {
 #[tokio::test]
 async fn direct_recording_keeps_a_streamed_reply() {
     use futures::StreamExt;
-    use rig_core::http_client::HttpClientExt;
 
     let interactions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ledger_dir = assert_fs::TempDir::new().expect("ledger directory");
@@ -375,7 +375,7 @@ async fn direct_recording_keeps_a_streamed_reply() {
         .body(Bytes::from_static(br#"{"stream":true}"#))
         .expect("a request");
 
-    let response = http.send_streaming(request).await.expect("a reply");
+    let response = http.streamed(request).await.expect("a reply");
     let _: Vec<_> = response.into_body().collect().await;
 
     let interactions: Vec<_> = interactions

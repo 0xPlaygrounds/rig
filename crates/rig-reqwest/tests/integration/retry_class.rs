@@ -5,7 +5,7 @@
 
 use bytes::Bytes;
 use futures::StreamExt;
-use rig_http::http_client::{Error, HttpClientExt, Request};
+use rig_http::http_client::{Error, HttpClientExt, Request, RequestBody, read_all};
 use rig_reqwest::ReqwestClient;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -48,20 +48,19 @@ fn cut_short() -> String {
 async fn a_body_cut_short_is_transient() {
     let request = Request::builder()
         .uri(cut_short())
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let response = client().send(request).await.expect("headers");
-    let error = response
-        .into_body()
+    let error = read_all(response.into_body())
         .await
         .expect_err("the body is cut short");
     assert!(matches!(error, Error::Transient(_)), "{error:?}");
 
     let request = Request::builder()
         .uri(cut_short())
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
-    let response = client().send_streaming(request).await.expect("headers");
+    let response = client().send(request).await.expect("headers");
     let mut body = response.into_body();
     let mut failure = None;
     while let Some(chunk) = body.next().await {
@@ -78,7 +77,7 @@ async fn a_body_cut_short_is_transient() {
 async fn a_request_reqwest_cannot_build_is_permanent() {
     let request = Request::builder()
         .uri("/relative")
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let Err(error) = client().send(request).await else {
         panic!("a relative URL has no host");

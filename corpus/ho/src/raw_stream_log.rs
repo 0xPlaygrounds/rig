@@ -23,8 +23,7 @@ use futures::StreamExt as _;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::http_client::{
-    self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request,
-    Response, StreamingResponse,
+    self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_harness::rig_core::redact;
 use rig_harness::rig_core::serve::Serving;
@@ -307,7 +306,7 @@ struct Sending {
 impl Tap {
     /// Starts recording `request` when the call it serves is recorded,
     /// naming the call's file on the first send's model.
-    fn begin(recorded: &Recorded, request: &Request<Bytes>) -> Self {
+    fn begin<B>(recorded: &Recorded, request: &Request<B>, body: &Bytes) -> Self {
         let Some(serving) = request.extensions().get::<Serving>() else {
             return Self(None);
         };
@@ -335,7 +334,7 @@ impl Tap {
         tap.send(|| Entry::Request {
             method: request.method().to_string(),
             uri: request.uri().to_string(),
-            body: request.body().clone(),
+            body: body.clone(),
         });
         tap
     }
@@ -411,42 +410,17 @@ struct Tee {
 }
 
 impl HttpClientExt for Tee {
+    /// A multipart body is not a model call's, so it goes untapped.
     fn send(
         &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        let tap = Tap::begin(&self.recorded, &req);
+        let tap = match req.body() {
+            RequestBody::Bytes(body) => Tap::begin(&self.recorded, &req, body),
+            RequestBody::Multipart(_) => Tap(None),
+        };
         let sent = self.inner.send(req);
-        async move {
-            let sent = sent.await;
-            tap.sent(&sent);
-            sent.map(|response| {
-                response.map(|body| -> LazyBody {
-                    Box::pin(async move {
-                        let body = body.await;
-                        tap.chunk(&body);
-                        body
-                    })
-                })
-            })
-        }
-    }
-
-    fn send_multipart(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        self.inner.send_multipart(req)
-    }
-
-    fn send_streaming(
-        &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        let tap = Tap::begin(&self.recorded, &req);
-        let sent = self.inner.send_streaming(req);
         async move {
             let sent = sent.await;
             tap.sent(&sent);

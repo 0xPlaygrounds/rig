@@ -2,9 +2,9 @@
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use rig::completion::CompletionRequest;
-use rig_core::http_client::{Request, Response, StatusCode};
+use rig_core::http_client::{Request, RequestBody, Response};
 use rig_core::{
-    http_client::{self, BoxedStream, HttpClientExt, LazyBody, MultipartForm, StreamingResponse},
+    http_client::{self, BoxedStream, HttpClientExt},
     providers::{anthropic::wire::AnthropicConfig, openai::OpenAIConfig},
     streaming::Relayed,
     wasm_compat::{WasmBoxedStream, WasmCompatSend},
@@ -46,30 +46,9 @@ impl Stream for Chunks {
 impl HttpClientExt for Replay {
     fn send(
         &self,
-        _: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        _: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        std::future::ready(Err(http_client::Error::non_success_with_details(
-            StatusCode::NOT_IMPLEMENTED,
-            rig::http_client::HeaderMap::new(),
-            String::new(),
-        )))
-    }
-    fn send_multipart(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        std::future::ready(Err(http_client::Error::non_success_with_details(
-            StatusCode::NOT_IMPLEMENTED,
-            rig::http_client::HeaderMap::new(),
-            String::new(),
-        )))
-    }
-    fn send_streaming(
-        &self,
-        _: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
         let body: BoxedStream = Box::pin(Chunks {
             replay: self.clone(),
             offset: 0,

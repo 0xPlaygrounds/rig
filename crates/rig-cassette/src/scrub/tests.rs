@@ -1,4 +1,5 @@
 use super::*;
+use crate::traffic::tests::Checked as _;
 use serde_json::json;
 
 impl Scrubber {
@@ -416,7 +417,7 @@ fn one_sse_parser_handles_crlf_multiline_fields_offsets_and_partial_events() {
 #[tokio::test]
 async fn traffic_recognizes_sse_without_a_content_type_hint() {
     use futures::StreamExt;
-    use rig_core::http_client::{Bytes, HttpClientExt, Request};
+    use rig_core::http_client::{Bytes, Request};
     let secret = "opaque-described-secret-12345";
     let upstream = httpmock::MockServer::start_async().await;
     upstream.mock_async(|when, then| {
@@ -442,7 +443,7 @@ async fn traffic_recognizes_sse_without_a_content_type_hint() {
                 .to_string(),
         ))
         .expect("request");
-    let response = client.send_streaming(request).await.expect("reply");
+    let response = client.streamed(request).await.expect("reply");
     let _: Vec<_> = response.into_body().collect().await;
     log.flush();
     let text = std::fs::read_to_string(path).expect("written line");
@@ -592,7 +593,7 @@ fn bare_token_and_cookie_values_do_not_erase_ordinary_text() {
 #[tokio::test]
 async fn a_utf8_cut_withholds_the_entire_stream() {
     use futures::StreamExt;
-    use rig_core::http_client::{Bytes, HttpClientExt, Request};
+    use rig_core::http_client::{Bytes, Request};
     let secret = "opaque-prefix-credential";
     let mut bytes = format!("\u{feff}id: 7\rdata: {{\"echo\":\"{secret}\"}}\r\rdata: {{\"client_secret\":\"{secret}\"}}\r\r").into_bytes();
     bytes.extend_from_slice(&[0xe2, 0x82]);
@@ -616,7 +617,7 @@ async fn a_utf8_cut_withholds_the_entire_stream() {
             .expect("client"),
     ));
     let response = client
-        .send_streaming(
+        .streamed(
             Request::post(upstream.url("/events"))
                 .body(Bytes::new())
                 .expect("request"),
@@ -875,7 +876,7 @@ fn malformed_multipart_is_redacted_instead_of_treated_as_ordinary_text() {
 #[tokio::test]
 async fn url_keys_and_json_authorization_are_private_in_live_and_cassette_output() {
     use crate::http::{CassetteMode, CassetteSpec, ProviderCassette, RecordVia};
-    use rig_core::http_client::{HttpClientExt, Request};
+    use rig_core::http_client::Request;
     let key_password = "opaque-only-key-password-97531";
     let signed = "opaque-only-key-signature-97531";
     let nested = "opaque-only-nested-fragment-97531";
@@ -920,7 +921,7 @@ async fn url_keys_and_json_authorization_are_private_in_live_and_cassette_output
     let client = log.wrap_http(rig_reqwest::ReqwestClient::from(raw.clone()));
     let request = json!({"authorization":auth,"headers":{"Authorization":format!("Bearer {header_auth}")},"echo":format!("{key_password} {signed} {nested}"),"fingerprint":"local"});
     let response = client
-        .send(
+        .checked(
             Request::post(format!("{}/submit", session.base_url()))
                 .header("authorization", "Bearer local")
                 .body(Bytes::from(request.to_string()))
@@ -928,7 +929,9 @@ async fn url_keys_and_json_authorization_are_private_in_live_and_cassette_output
         )
         .await
         .expect("reply");
-    response.into_body().await.expect("body");
+    rig_core::http_client::read_all(response.into_body())
+        .await
+        .expect("body");
     log.flush();
     session.try_finish().await.expect("safe recording");
     for output in [
@@ -1070,7 +1073,7 @@ fn cassette_query_values_preserve_numeric_and_json_spelling() {
 #[tokio::test]
 async fn raw_multipart_capture_keeps_only_metadata_and_omits_request_bytes() {
     use crate::http::{CassetteMode, CassetteSpec, ProviderCassette, RecordVia};
-    use rig_core::http_client::{HttpClientExt, Request};
+    use rig_core::http_client::Request;
     let secret = "opaque-review-credential-97531";
     for payload in [b"hello".as_slice(), b"\xff\x00".as_slice()] {
         let mut raw = format!(
@@ -1110,7 +1113,7 @@ async fn raw_multipart_capture_keeps_only_metadata_and_omits_request_bytes() {
                 .expect("client"),
         ));
         let response = client
-            .send(
+            .checked(
                 Request::post(format!("{}/submit", session.base_url()))
                     .header("content-type", "multipart/form-data; boundary=sample")
                     .header("authorization", format!("Bearer {secret}"))
@@ -1120,7 +1123,10 @@ async fn raw_multipart_capture_keeps_only_metadata_and_omits_request_bytes() {
             .await
             .expect("reply");
         assert_eq!(
-            response.into_body().await.expect("body").as_ref(),
+            rig_core::http_client::read_all(response.into_body())
+                .await
+                .expect("body")
+                .as_ref(),
             raw.as_slice()
         );
         log.flush();
@@ -1237,7 +1243,7 @@ fn secret_names_and_url_authorities_are_shared_across_surfaces() {
 async fn short_password_and_header_echoes_are_private_in_both_output_files() {
     use crate::http::{AccountFailure, CassetteMode, CassetteSpec, ProviderCassette, RecordVia};
     use futures::StreamExt;
-    use rig_core::http_client::{HttpClientExt, Request, framing::Framing};
+    use rig_core::http_client::{Request, framing::Framing};
     let reply = json!({"error":{"message":"invalid q7Z2p9 hunter2"},"longer":"xq7Z2p9y hunter2ish","ordinary":"main"});
     for streaming in [false, true] {
         let upstream = httpmock::MockServer::start_async().await;
@@ -1289,10 +1295,10 @@ async fn short_password_and_header_echoes_are_private_in_both_output_files() {
             ))
             .expect("request");
         if streaming {
-            let response = client.send_streaming(request).await.expect("reply");
+            let response = client.streamed(request).await.expect("reply");
             let _: Vec<_> = response.into_body().collect().await;
         } else {
-            assert!(client.send(request).await.is_err());
+            assert!(client.checked(request).await.is_err());
         }
         log.flush();
         session.try_finish().await.expect("safe recording");
@@ -1527,7 +1533,7 @@ async fn capture_scrub_request_with_header_map(
 ) -> CapturedScrubCase {
     use crate::http::{CassetteMode, CassetteSpec, ProviderCassette, RecordVia};
     use futures::StreamExt;
-    use rig_core::http_client::{HttpClientExt, Request};
+    use rig_core::http_client::Request;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener");
@@ -1607,27 +1613,27 @@ async fn capture_scrub_request_with_header_map(
                 .body(Bytes::copy_from_slice(bytes))
                 .expect("request");
             if streaming {
-                let reply = client.send_streaming(request).await.expect("reply");
+                let reply = client.streamed(request).await.expect("reply");
                 let _: Vec<_> = reply.into_body().collect().await;
             } else {
                 client
-                    .send(request)
+                    .checked(request)
                     .await
                     .expect("reply")
                     .into_body()
-                    .await
-                    .expect("body");
+                    .collect::<Vec<_>>()
+                    .await;
             }
         }
         RequestBodyRef::Multipart(form) => {
             assert!(!streaming, "typed multipart uses unary replies");
             client
-                .send_multipart(builder.body(form.clone()).expect("request"))
+                .checked(builder.body(form.clone()).expect("request"))
                 .await
                 .expect("reply")
                 .into_body()
-                .await
-                .expect("body");
+                .collect::<Vec<_>>()
+                .await;
         }
     }
     log.flush();

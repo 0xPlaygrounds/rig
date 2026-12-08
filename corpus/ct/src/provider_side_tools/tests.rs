@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use rig_core::catalog::Catalog;
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    StatusCode, StreamingResponse,
+    self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
+    StatusCode,
 };
 use rig_core::providers::registry::ConnectOptions;
 use rig_core::test_utils::MockCompletionModel;
@@ -52,25 +52,13 @@ impl Fake {
 impl HttpClientExt for Fake {
     fn send(
         &self,
-        _: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        future::ready(Err(http_client::Error::permanent("not scripted")))
-    }
-
-    fn send_multipart(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        future::ready(Err(http_client::Error::permanent("not scripted")))
-    }
-
-    fn send_streaming(
-        &self,
-        request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        let body = request.into_body();
+        let body = match request.into_body() {
+            RequestBody::Bytes(body) => body,
+            RequestBody::Multipart(_) => Bytes::new(),
+        };
         let script = {
             let mut api = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             api.1
@@ -84,7 +72,7 @@ impl HttpClientExt for Fake {
                 why,
             ))),
         });
-        let stream: http_client::BoxedStream = Box::pin(futures::stream::iter(chunks));
+        let stream: BoxedStream = Box::pin(futures::stream::iter(chunks));
         let response = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream")

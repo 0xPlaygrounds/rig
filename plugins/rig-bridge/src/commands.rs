@@ -16,7 +16,7 @@ use bevy_ecs::message::Messages;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::catalog::ModelSpec;
 use rig_harness::rig_core::completion::ContextUse;
-use rig_harness::rig_core::http_client::{DynHttpClient, HttpClientExt};
+use rig_harness::rig_core::http_client::{self, DynHttpClient, HttpClientExt};
 use rig_harness::rig_core::providers::registry::ProviderId;
 use rig_harness::rig_ecs::stage::AgentLoop;
 use rig_harness::rig_ecs::tasks::Wake;
@@ -705,7 +705,9 @@ fn fetch_json(
     } else {
         Bytes::new()
     };
-    let request = builder.body(payload).map_err(|_| FetchError::Failed)?;
+    let request = builder
+        .body(http_client::RequestBody::Bytes(payload))
+        .map_err(|_| FetchError::Failed)?;
     let http = http.clone();
     runtime.block_on(async move {
         tokio::time::timeout(remaining, async move {
@@ -717,7 +719,9 @@ fn fetch_json(
             if !status.is_success() {
                 return Err(FetchError::Failed);
             }
-            let bytes = response.into_body().await.map_err(|_| FetchError::Failed)?;
+            let bytes = http_client::read_all(response.into_body())
+                .await
+                .map_err(|_| FetchError::Failed)?;
             serde_json::from_slice(&bytes).map_err(|_| FetchError::Failed)
         })
         .await

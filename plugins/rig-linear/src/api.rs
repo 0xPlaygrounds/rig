@@ -4,7 +4,10 @@
 
 use std::time::Duration;
 
-use rig_core::http_client::{Bytes, DynHttpClient, HttpClientExt, Request, StatusCode};
+use rig_core::http_client::{
+    Bytes, DEFAULT_ERROR_BODY_LIMIT, DynHttpClient, HttpClientExt, Request, RequestBody,
+    StatusCode, read_all, read_bounded,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -506,30 +509,19 @@ impl IssueState {
 /// [`ApiError::RateLimited`] with its `Retry-After` in seconds.
 async fn send(http: &DynHttpClient, request: Request<Bytes>) -> Result<Bytes, ApiError> {
     let exchange = async {
-        let response = match http.send(request).await {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(match error.non_success_status() {
-                    Some(status) => failed(
-                        status,
-                        error.non_success_headers(),
-                        error.non_success_body().unwrap_or_default(),
-                    ),
-                    None => ApiError::Http(error),
-                });
-            }
-        };
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = response.into_body().await?;
-        match status.is_success() {
-            true => Ok(body),
-            false => Err(failed(
-                status,
-                Some(&headers),
-                &String::from_utf8_lossy(&body),
-            )),
+        let response = http.send(request.map(RequestBody::Bytes)).await?;
+        let (reply, body) = response.into_parts();
+        if reply.status.is_success() {
+            return Ok(read_all(body).await?);
         }
+        let read = read_bounded(body, DEFAULT_ERROR_BODY_LIMIT).await;
+        let text = match read.failure {
+            Some(error) if read.bytes.is_empty() => {
+                format!("failed to read error response body: {error}")
+            }
+            _ => String::from_utf8_lossy(&read.bytes).into_owned(),
+        };
+        Err(failed(reply.status, &reply.headers, &text))
     };
     tokio::time::timeout(TIMEOUT, exchange)
         .await
@@ -537,18 +529,17 @@ async fn send(http: &DynHttpClient, request: Request<Bytes>) -> Result<Bytes, Ap
 }
 
 /// The error a reply of `status` is.
-fn failed(
+pub(crate) fn failed(
     status: StatusCode,
-    headers: Option<&rig_core::http_client::HeaderMap>,
+    headers: &rig_core::http_client::HeaderMap,
     body: &str,
 ) -> ApiError {
     if status == StatusCode::TOO_MANY_REQUESTS {
         let wait = headers
-            .and_then(|headers| headers.get("retry-after"))
+            .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<f64>().ok())
-            .filter(|secs| secs.is_finite() && *secs >= 0.0)
-            .map(Duration::from_secs_f64);
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
         return ApiError::RateLimited(wait);
     }
     ApiError::Status {

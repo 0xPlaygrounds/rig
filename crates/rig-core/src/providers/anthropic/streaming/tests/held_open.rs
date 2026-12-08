@@ -1,6 +1,5 @@
 use super::*;
-use crate::http_client::{self, HttpClientExt, LazyBody, MultipartForm, StreamingResponse};
-use crate::test_utils::MockStreamingClient;
+use crate::http_client::{self, BoxedStream, HttpClientExt, RequestBody};
 use crate::wasm_compat::WasmCompatSend;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -12,34 +11,18 @@ struct HeldOpenClient(Bytes);
 impl HttpClientExt for HeldOpenClient {
     fn send(
         &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        let client = MockStreamingClient {
-            sse_bytes: self.0.clone(),
-        };
-        async move { client.send(req).await }
-    }
-
-    fn send_multipart(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        let client = MockStreamingClient {
-            sse_bytes: self.0.clone(),
-        };
-        async move { client.send_multipart(req).await }
-    }
-
-    async fn send_streaming(&self, _req: Request<Bytes>) -> http_client::Result<StreamingResponse> {
         let stream = futures::stream::iter([Ok(self.0.clone())]).chain(futures::stream::pending());
-        let body: http_client::BoxedStream = Box::pin(stream);
-        Response::builder()
-            .status(http::StatusCode::OK)
-            .header(http::header::CONTENT_TYPE, "text/event-stream")
-            .body(body)
-            .map_err(http_client::Error::Protocol)
+        let body: BoxedStream = Box::pin(stream);
+        std::future::ready(
+            Response::builder()
+                .status(http::StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                .body(body)
+                .map_err(http_client::Error::Protocol),
+        )
     }
 }
 

@@ -148,8 +148,9 @@ fn the_refusal_names_the_request_but_not_its_query() {
     use rig_harness_test_support::Offline;
 
     let request =
-        Request::post("https://example.test:8443/v1/models/m:generate?key=sentinel-secret")
-            .body(rig_core::http_client::Bytes::new());
+        Request::post("https://example.test:8443/v1/models/m:generate?key=sentinel-secret").body(
+            rig_core::http_client::RequestBody::Bytes(rig_core::http_client::Bytes::new()),
+        );
     assert!(request.is_ok());
     let Ok(request) = request else {
         return;

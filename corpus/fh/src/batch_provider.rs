@@ -22,7 +22,9 @@ use rig_harness::rig_core::catalog::{Catalog, ModelFacts, ModelSpec, Transport};
 use rig_harness::rig_core::completion::{CompletionRequest, ModelRef};
 use rig_harness::rig_core::effect::{self, FamilyDescriptor, HandlerDescriptor, model_key};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
-use rig_harness::rig_core::http_client::{Bytes, DynHttpClient, HeaderMap, HttpClientExt, Request};
+use rig_harness::rig_core::http_client::{
+    self, Bytes, DynHttpClient, HeaderMap, HttpClientExt, Request, RequestBody,
+};
 use rig_harness::rig_core::providers::anthropic::wire::Messages;
 use rig_harness::rig_core::providers::anthropic::{self, AnthropicConfig};
 use rig_harness::rig_core::providers::registry::ProviderId;
@@ -443,22 +445,26 @@ async fn send(
     }
     let body = body.map(|body| Bytes::from(body.to_string()));
     let request = request
-        .body(body.unwrap_or_default())
+        .body(RequestBody::Bytes(body.unwrap_or_default()))
         .map_err(|error| error.to_string())?;
     let response = http
         .send(request)
         .await
         .map_err(|error| error.to_string())?;
-    let status = response.status();
-    let body = response
-        .into_body()
-        .await
-        .map_err(|error| error.to_string())?;
-    if status.is_success() {
-        Ok(body)
-    } else {
-        Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
+    let (reply, body) = response.into_parts();
+    if reply.status.is_success() {
+        return http_client::read_all(body)
+            .await
+            .map_err(|error| error.to_string());
     }
+    let read = http_client::read_bounded(body, http_client::DEFAULT_ERROR_BODY_LIMIT).await;
+    let text = match read.failure {
+        Some(error) if read.bytes.is_empty() => {
+            format!("failed to read error response body: {error}")
+        }
+        _ => String::from_utf8_lossy(&read.bytes).into_owned(),
+    };
+    Err(format!("{}: {text}", reply.status))
 }
 
 /// A batch as the API describes it.
