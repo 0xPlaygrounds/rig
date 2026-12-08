@@ -671,6 +671,9 @@ struct Passes {
     moved: u64,
     /// `moved` when the loop last ended quiet.
     quiet_at: u64,
+    /// Whether the final pass of the last frame had a stage failure, so the
+    /// next frame retries blocked work without waiting for another move.
+    blocked: bool,
     /// What moved last, for the warning when the loop does not settle.
     last: Option<(&'static str, Entity)>,
     /// The failed systems already named in a notice.
@@ -877,10 +880,11 @@ fn entering(stage: Stage) -> impl Fn() + Clone + Send + Sync + 'static {
     move || STAGE.set(Some(stage))
 }
 
-/// Whether anything moved since the loop last ended quiet: the stages after
-/// Arrive have nothing to do otherwise.
+/// Whether anything moved since the loop last ended quiet, or the last frame
+/// ended blocked by a stage failure: the stages after Arrive have nothing to
+/// do otherwise.
 fn moved_since_quiet(passes: Res<Passes>) -> bool {
-    passes.moved != passes.quiet_at
+    passes.moved != passes.quiet_at || passes.blocked
 }
 
 /// Despawns what settled last frame, but the calls of a reply still
@@ -899,6 +903,7 @@ fn run_passes(world: &mut World, settled: &mut QueryState<Entity, With<Settled>>
     let app_handler = world.get_resource::<FallbackErrorHandler>().copied();
     APP_HANDLER.set(Some(world.fallback_error_handler()));
     world.insert_resource(FallbackErrorHandler(fail_closed));
+    let mut blocked = false;
     let quiet = world.try_schedule_scope(AgentPass, |world, pass| {
         (0..MAX_PASSES).any(|n| {
             if n == 1 {
@@ -911,6 +916,7 @@ fn run_passes(world: &mut World, settled: &mut QueryState<Entity, With<Settled>>
             FAILED.with_borrow_mut(Vec::clear);
             let before = moves(world);
             pass.run(world);
+            blocked = FAILED.with_borrow(|failed| !failed.is_empty());
             moves(world) == before
         })
     });
@@ -931,6 +937,7 @@ fn run_passes(world: &mut World, settled: &mut QueryState<Entity, With<Settled>>
     let Some(mut passes) = world.get_resource_mut::<Passes>() else {
         return;
     };
+    passes.blocked = blocked;
     match quiet {
         Ok(true) => passes.quiet_at = passes.moved,
         Ok(false) => match passes.last {
@@ -1116,29 +1123,32 @@ fn answered(mut world: DeferredWorld, context: HookContext) {
 /// effects were spawned, unless it was answered meanwhile. The decision
 /// stays, so it still reads as decided.
 fn apply_decisions(
-    mut decided: Query<
-        (Entity, &mut Effect, &Decision),
+    decided: Query<
+        (Entity, &Effect, &Decision),
         (Changed<Decision>, Without<Outcome>, Without<Settled>),
     >,
     mut commands: Commands,
 ) {
-    let mut decided: Vec<_> = decided
-        .iter_mut()
-        .filter_map(|(entity, effect, decision)| Some((entity, effect, decision.0.as_ref()?)))
+    let mut decided: Vec<(EffectId, Entity)> = decided
+        .iter()
+        .filter(|(_, _, decision)| decision.is_decided())
+        .map(|(entity, effect, _)| (effect.id(), entity))
         .collect();
-    decided.sort_unstable_by_key(|(_, effect, _)| effect.id());
-    for (entity, mut effect, (outcome, by)) in decided {
-        effect.decided_by = Some(by.clone());
-        commands.entity(entity).try_insert(outcome.clone());
+    decided.sort_unstable();
+    for (_, entity) in decided {
+        commands.queue(move |world: &mut World| apply_decision(world, entity));
     }
 }
 
 /// Applies `entity`'s decision as its [`Outcome`] at once, as Start
-/// would, unless it was answered or nobody decided it.
+/// would, unless it was answered, settled, or nobody decided it.
 pub(crate) fn apply_decision(world: &mut World, entity: Entity) {
     let Ok(mut effect) = world.get_entity_mut(entity) else {
         return;
     };
+    if effect.contains::<Settled>() {
+        return;
+    }
     let decided = effect
         .get::<Decision>()
         .and_then(|decision| decision.0.clone());

@@ -5750,3 +5750,130 @@ fn a_reply_a_plugin_puts_in_place_writes_the_events_a_handlers_whole_reply_does(
         .filter(|event| matches!(event, StreamEvent::End { .. }));
     assert_eq!(ends.count(), 3, "{from_handler:?}");
 }
+
+/// If an observer triggered by applying effect A's decision answers effect B,
+/// B's queued decision must not overwrite the observer's answer or stamp its
+/// decider.
+#[test]
+fn observer_answering_sibling_effect_is_not_overwritten_by_deferred_decision() {
+    #[derive(Resource)]
+    struct Pair {
+        first: Entity,
+        second: Entity,
+    }
+
+    let mut app = app();
+    let first = app.world_mut().spawn(open("first")).id();
+    let second = app.world_mut().spawn(open("second")).id();
+    app.insert_resource(Pair { first, second })
+        .add_systems(
+            AgentPass,
+            (|pair: Res<Pair>, mut decisions: Query<&mut Decision>, mut done: Local<bool>| {
+                if *done {
+                    return;
+                }
+                *done = true;
+                if let Ok(mut d) = decisions.get_mut(pair.first) {
+                    d.decide(Decider::plugin("decider-a"), Outcome::refused("from-a"));
+                }
+                if let Ok(mut d) = decisions.get_mut(pair.second) {
+                    d.decide(Decider::plugin("decider-b"), Outcome::refused("from-b"));
+                }
+            })
+            .in_set(Stage::Gate),
+        )
+        .add_observer(
+            |added: On<Add<Outcome>>, pair: Res<Pair>, mut commands: Commands| {
+                if added.entity == pair.first {
+                    commands
+                        .entity(pair.second)
+                        .try_insert(Outcome::custom("from-observer"));
+                }
+            },
+        );
+
+    let second_id = app.world().get::<Effect>(second).map(Effect::id);
+    app.update();
+
+    assert!(has::<Settled>(&app, first));
+    assert!(has::<Settled>(&app, second));
+    let record_b = records(&app)
+        .into_iter()
+        .find(|record| Some(record.id) == second_id);
+    assert!(record_b.is_some(), "expected record for second effect");
+    let Some(record_b) = record_b else {
+        return;
+    };
+    assert!(
+        matches!(
+            &record_b.outcome,
+            Ok(rig_core::effect::Answered::Custom { payload }) if payload == "from-observer"
+        ),
+        "observer-installed answer on B must not be overwritten by B's queued decision: {record_b:?}"
+    );
+    assert!(
+        record_b.reviewed.is_none(),
+        "observer-installed answer on B must not be overwritten as reviewed: {record_b:?}"
+    );
+    assert_eq!(
+        record_b.decided_by, None,
+        "unapplied decision's decider must not be recorded on B"
+    );
+}
+
+/// Repairing a fail-closed reviewer settles blocked work on the next
+/// `app.update()` without spawning unrelated moves, and a permanently broken
+/// reviewer does not spin multiple passes within one frame.
+#[test]
+fn repaired_reviewer_settles_blocked_effect_without_new_move_and_broken_reviewer_does_not_spin() {
+    #[derive(Resource, Default)]
+    struct ReviewRuns(usize);
+
+    fn counting_review_breaks(
+        broken: Res<Broken>,
+        mut runs: ResMut<ReviewRuns>,
+    ) -> bevy_ecs::error::Result {
+        runs.0 += 1;
+        breaks(&broken, Stage::Review)
+    }
+
+    let mut app = app();
+    app.init_resource::<Broken>()
+        .init_resource::<ReviewRuns>()
+        .add_systems(AgentPass, counting_review_breaks.in_set(Stage::Review));
+
+    app.world_mut().resource_mut::<Broken>().0 = Some(Stage::Review);
+    let reviewed = app
+        .world_mut()
+        .spawn((open("reviewed"), Outcome::refused("no")))
+        .id();
+    app.update();
+    assert!(!has::<Settled>(&app, reviewed));
+
+    // A permanently broken reviewer must not spin multiple inner passes in one frame.
+    app.world_mut().resource_mut::<ReviewRuns>().0 = 0;
+    app.update();
+    assert!(!has::<Settled>(&app, reviewed));
+    assert_eq!(
+        app.world().resource::<ReviewRuns>().0,
+        1,
+        "broken reviewer must run once per frame, not spin inner passes"
+    );
+
+    // Repair ONLY the reviewer's resource (no unrelated spawn!) and update.
+    app.world_mut().resource_mut::<Broken>().0 = None;
+    app.update();
+    assert!(
+        has::<Settled>(&app, reviewed),
+        "repaired reviewer must settle pending effect without an unrelated component move"
+    );
+
+    // Once recovered and settled, the loop returns to quiescence.
+    app.world_mut().resource_mut::<ReviewRuns>().0 = 0;
+    app.update();
+    assert_eq!(
+        app.world().resource::<ReviewRuns>().0,
+        0,
+        "recovered loop should return to quiescence"
+    );
+}
