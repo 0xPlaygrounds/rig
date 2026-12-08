@@ -244,18 +244,27 @@ fn overflowing_retry_after_falls_back_without_panicking() {
     };
     let reply = Response::builder()
         .status(429)
-        .header("retry-after", u64::MAX.to_string())
+        .header("retry-after", "10000000000000000000")
         .body(());
     assert!(reply.is_ok());
     let Ok(reply) = reply else {
         return;
     };
+    let report = ErrorReport::from(
+        ProviderError::from_http_response(reply.status(), "")
+            .with_response_headers(Some(reply.headers().clone())),
+    );
+    let wait = report.retry_after(SystemTime::now());
+    assert!(wait.is_some());
+    assert!(wait.is_some_and(|wait| now.checked_add(wait).is_none()));
+
     let mut call = Served::default();
     let failed = pool.failed(0, &[0], &reply, b"", &mut call, now);
-    assert!(matches!(failed, Failed::Wait(_)));
+    let expected = now + FIRST_COOLDOWN;
+    assert!(matches!(failed, Failed::Wait(until) if until == expected));
     assert!(matches!(
         pool.keys.first().map(|key| key.health),
-        Some(Health::Cooling(until)) if until >= now
+        Some(Health::Cooling(until)) if until == expected
     ));
 }
 
