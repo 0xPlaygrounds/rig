@@ -923,5 +923,10 @@ fn a_working_directory_written_under_a_lock_never_recreates_the_session() {
     assert_eq!((removed, recreated), (Some(false), false));
     assert_eq!((replaced, untouched), (Some(false), None));
     assert_eq!((discarded, survives), (Some(false), true));
+    // Only unix always renames a directory that holds an open lock file.
+    // Elsewhere the detach may be refused, which leaves the directory.
+    #[cfg(unix)]
     assert_eq!((own, gone), (Some(true), true));
+    #[cfg(not(unix))]
+    assert_eq!(own == Some(true), gone);
 }

@@ -3001,3 +3001,123 @@ fn a_resume_only_the_last_report_reads_is_not_refused_for_a_locked_session() {
     assert!(kept, "the refused resume must leave the staged build");
     assert_eq!((after_note, after_resume), (vec![id.clone()], vec![id]));
 }
+
+/// A resume of a session another rig has open, refused once the build
+/// this start made, newer than the one staged for any launcher, confirms
+/// it, leaves that staged build as it was and makes no session. A start
+/// the new build reads as a new session then stages and runs the new
+/// build. Run with a cargo that builds a script first on `PATH`, in a run
+/// of its own.
+#[cfg(unix)]
+#[test]
+fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
+    const PROBE: &str = "RIG_NEWER_BUILD_PROBE";
+    let Some(root) = std::env::var_os(PROBE).map(PathBuf::from) else {
+        let root = std::env::temp_dir().join(format!("rig-newer-build-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let path = format!(
+            "{}:{}",
+            root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let name = "run::tests::a_refused_resume_after_a_newer_build_leaves_the_staged_build";
+        let output = std::env::current_exe().and_then(|test| {
+            Command::new(test)
+                .args(["--exact", name, "--test-threads", "1"])
+                .env(PROBE, &root)
+                .env("PATH", path)
+                .output()
+        });
+        fs::remove_dir_all(&root).ok();
+        let output = output.map(|output| {
+            let said = String::from_utf8_lossy(&output.stdout).into_owned();
+            (output.status.success() && said.contains("1 passed"), said)
+        });
+        return assert!(matches!(output, Ok((true, _))), "{output:?}");
+    };
+    let home = Home::at(root.join("home"));
+    let here = root.join("here");
+    let describe = |flags: &str| {
+        format!(
+            "[ -n \"$RIG_DESCRIBE\" ] && {{ printf 'rig-describe 1\\n{flags}' > \"$RIG_DESCRIBE\"; exit 0; }}"
+        )
+    };
+    let old = format!("{}\nexit 0", describe(""));
+    let new = format!(
+        "{}\n: > \"$RIG_RUN/ready\"\necho new >> \"$RIG_HOME/ran\"\nexit 0",
+        describe("flag\\tnote\\tTEXT\\tAdd a note\\n")
+    );
+    let outcome = (|| -> Result<_> {
+        fs::create_dir_all(&here)?;
+        fs::create_dir_all(root.join("bin"))?;
+        let artifact = build::artifact(&home);
+        let target = artifact.parent().ok_or("no target directory")?;
+        let built = root.join("built");
+        script(&built, &new)?;
+        script(
+            &root.join("bin/cargo"),
+            &format!(
+                "[ \"$1\" = build ] || exit 0\nmkdir -p '{}' && cp '{}' '{}'",
+                target.display(),
+                built.display(),
+                artifact.display()
+            ),
+        )?;
+        let checkout = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))?;
+        let launch = || {
+            let envs = [
+                (rig_harness_protocol::env::HOME, home.root()),
+                (rig_harness_protocol::env::SOURCE, checkout.as_path()),
+            ]
+            .map(|(name, value)| (std::ffi::OsStr::new(name), Some(value.as_os_str())));
+            Launch::from_parts(Path::new(NO_LAUNCHER), false, envs, Some(&here), [])
+        };
+        let (id, session) = home.new_session()?;
+        session.mark_saved()?;
+        let _lock = session.hold_existing()?.ok_or("held elsewhere")?;
+        let sessions = || -> Result<Vec<String>> {
+            Ok(fs::read_dir(home.sessions())?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .collect())
+        };
+        fs::create_dir_all(home.bin())?;
+        script(&home.good(), &old)?;
+        script(&home.staged(), &format!("{old}\n# staged"))?;
+        let (staged, stamp) = (fs::read(home.staged())?, build::stamp(&home.staged())?);
+        let resumed = run(launch()?, &["--resume".to_owned(), id.to_string()], false);
+        let newer = build::stamp(&artifact)? != stamp;
+        let kept = fs::optional(fs::read(home.staged()))? == Some(staged);
+        let after_resume = sessions()?;
+        // The staged build's report does not know `--note` takes a value,
+        // so the scan before the build reads the next word as that resume.
+        let noted = run(
+            launch()?,
+            &["--note".to_owned(), format!("--resume={id}")],
+            false,
+        )?;
+        let ran = fs::optional(fs::read_to_string(home.root().join("ran")))?;
+        Ok((
+            resumed.is_err(),
+            newer,
+            kept,
+            after_resume,
+            noted,
+            ran,
+            sessions()?,
+            id.to_string(),
+        ))
+    })();
+    let outcome = outcome.map_err(|why| why.to_string());
+    let Ok((refused, newer, kept, after_resume, noted, ran, after_note, id)) = outcome else {
+        return assert!(outcome.is_ok(), "{outcome:?}");
+    };
+    assert!(refused, "a confirmed resume of a locked session must fail");
+    assert!(
+        newer,
+        "the start must have made a build newer than the staged one"
+    );
+    assert!(kept, "the refused resume must leave the staged build");
+    assert_eq!(noted, ExitCode::SUCCESS);
+    assert_eq!(ran.as_deref(), Some("new\n"), "the new build must run");
+    assert_eq!((after_resume, after_note), (vec![id.clone()], vec![id]));
+}

@@ -139,23 +139,27 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
             build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
             let reloaded = carried.reason == Some(StartReason::Reloaded);
             start_safe(&launch, session, run.dir(), reloaded, output)?
+        } else if let Some(claimed) = &claimed {
+            let failure = rebuild(&launch, Some(&claimed.id), output, print)?;
+            (failure, select(&launch, &claimed.id, run.dir(), None)?)
         } else {
-            let session = claimed.as_ref().map(|claimed| &claimed.id);
-            let failure = rebuild(&launch, session, output, print)?;
-            if claimed.is_none() {
-                // The build staged for any launcher stays where it is until
-                // the session it starts is claimed, so a resume refused
-                // here takes no build from the next start.
-                let resume = candidate(&launch)?.resume(args);
-                let start = match start_of(home, resume.as_deref()) {
-                    Ok(start) => start,
-                    Err(why) => return Ok(refused(&why)),
-                };
-                let (next, notice) = claim(home, start, launch.here.as_deref())?;
-                (claimed, claim_notice, asked) = (Some(next), notice, resume);
+            // The build is staged, and the one staged for any launcher
+            // replaced or taken, only once the session it starts is
+            // claimed, so a resume refused here takes no build from the
+            // next start.
+            let failure = rebuild(&launch, None, output, print)?;
+            let resume = candidate(&launch, failure.is_none())?.resume(args);
+            let start = match start_of(home, resume.as_deref()) {
+                Ok(start) => start,
+                Err(why) => return Ok(refused(&why)),
+            };
+            let (next, notice) = claim(home, start, launch.here.as_deref())?;
+            if failure.is_none() {
+                stage_built(&launch, &next.id)?;
             }
-            let session = claimed.as_ref().map(|claimed| &claimed.id);
-            (failure, select(&launch, session, run.dir(), None)?)
+            let running = select(&launch, &next.id, run.dir(), None)?;
+            (claimed, claim_notice, asked) = (Some(next), notice, resume);
+            (failure, running)
         };
         let failed = failure.as_ref().map(|failure| {
             format!("Building the agent failed, so the previous build is running: {failure}")
@@ -1242,14 +1246,17 @@ fn read_secret(input: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Builds before every start, staging for this launcher, its output as
-/// `output` says; cargo does no work when nothing changed. With no good
-/// build yet, the build is staged even if it was rejected before, so each
-/// start retries it. A build that failed with an older binary at hand is
-/// returned, for that binary to start with, unless the run is `print`'s
-/// (`-p`), whose caller asked for this build's answer. Settings that name no
-/// build ([`FailedAt::Settings`]) refuse the start too, since that binary
-/// was built from other settings.
+/// Builds before every start, staging for the launcher's `session`, its
+/// output as `output` says; cargo does no work when nothing changed. A
+/// launcher that has claimed no session stages nothing and leaves the
+/// build staged for any launcher as it is: [`stage_built`] stages its
+/// build once it has one. With no good build yet, the build is staged even
+/// if it was rejected before, so each start retries it. A build that
+/// failed with an older binary at hand is returned, for that binary to
+/// start with, unless the run is `print`'s (`-p`), whose caller asked for
+/// this build's answer. Settings that name no build
+/// ([`FailedAt::Settings`]) refuse the start too, since that binary was
+/// built from other settings.
 fn rebuild(
     launch: &Launch,
     session: Option<&SessionId>,
@@ -1257,27 +1264,21 @@ fn rebuild(
     print: bool,
 ) -> Result<Option<BuildFailure>> {
     let home = &launch.home();
-    let first_run = !home.staged().exists() && !home.good().exists();
+    let first_run = first_run(home);
     let header = if first_run {
         "Building the rig agent (first run)…"
     } else {
         "Building the rig agent…"
     };
-    let staging = if first_run {
-        Staging::Always
-    } else {
-        Staging::OnlyNew
-    };
     let staged = staged_by(home, session);
+    let staging = match session {
+        Some(_) => startup_staging(first_run),
+        None => Staging::Never,
+    };
     match build::compile(launch, &staged, staging, output, Some(header)) {
         Ok(()) => {
-            match build::passed_over(home, &staged) {
-                Ok(true) => eprintln!(
-                    "The new build stopped during startup before, so the previous build is \
-                     running; `rig build` tries it again."
-                ),
-                Ok(false) => {}
-                Err(why) => eprintln!("warning: which build runs is not known: {why}"),
+            if session.is_some() {
+                say_passed_over(home, &staged);
             }
             Ok(None)
         }
@@ -1289,6 +1290,49 @@ fn rebuild(
             Ok(Some(failure))
         }
     }
+}
+
+/// Whether `home` has no build to start yet.
+fn first_run(home: &Home) -> bool {
+    !home.staged().exists() && !home.good().exists()
+}
+
+/// How a start stages its build: only one not known already, unless no
+/// build can start yet (`first_run`).
+fn startup_staging(first_run: bool) -> Staging {
+    if first_run {
+        Staging::Always
+    } else {
+        Staging::OnlyNew
+    }
+}
+
+/// Says that the last build is passed over ([`build::passed_over`]) for the
+/// previous one, when `staged` does not replace it.
+fn say_passed_over(home: &Home, staged: &Path) {
+    match build::passed_over(home, staged) {
+        Ok(true) => eprintln!(
+            "The new build stopped during startup before, so the previous build is \
+             running; `rig build` tries it again."
+        ),
+        Ok(false) => {}
+        Err(why) => eprintln!("warning: which build runs is not known: {why}"),
+    }
+}
+
+/// Stages the build a [`rebuild`] without a session made, for `session`,
+/// as that rebuild would have with it. Call it holding the same
+/// [`locks::hold_build_lock`] as the rebuild.
+///
+/// # Errors
+///
+/// When a build's stamp cannot be read or the build cannot be copied.
+fn stage_built(launch: &Launch, session: &SessionId) -> Result<()> {
+    let home = &launch.home();
+    let staged = home.staged_for(session);
+    build::stage(launch, &staged, startup_staging(first_run(home)))?;
+    say_passed_over(home, &staged);
+    Ok(())
 }
 
 /// Where a launcher stages the build it makes: for its `session` alone or,
@@ -1385,21 +1429,33 @@ fn staged_build(staged: &Path) -> std::io::Result<Option<bool>> {
 }
 
 /// What the build [`select`] starts for a launcher that has claimed no
-/// session adds to the command line: the build staged for any launcher,
-/// else the good build. It is read where it is and nothing is claimed, so
-/// the staged build stays for the launcher that claims a session. Call it
-/// holding [`locks::hold_build_lock`], so [`select`] then finds that build.
+/// session adds to the command line, once it claims one. After a
+/// [`rebuild`] that `built`, that is the last build, which
+/// [`stage_built`] then stages or finds staged or good already, unless it
+/// was rejected for stopping at startup and is not the build staged for
+/// any launcher: the good build then. After one that failed, it is the
+/// build staged for any launcher, else the good build. Each is read where
+/// it is and nothing is staged or claimed, so the staged build stays for
+/// the launcher that claims a session. Call it holding
+/// [`locks::hold_build_lock`], so [`select`] then finds that build.
 ///
 /// # Errors
 ///
-/// When neither build exists, or the good build cannot be looked at.
-fn candidate(launch: &Launch) -> Result<AgentDescription> {
+/// When no such build exists, or a build cannot be looked at.
+fn candidate(launch: &Launch, built: bool) -> Result<AgentDescription> {
     let home = &launch.home();
     let staged = home.staged();
-    if matches!(staged_build(&staged), Ok(Some(true))) {
+    let good = home.good();
+    if built {
+        let artifact = build::artifact(home);
+        let last = Some(build::stamp(&artifact)?);
+        let rejected = fs::read_to_string(home.rejected()).ok() == last;
+        if first_run(home) || !rejected || build::stamp_if_any(&staged)? == last {
+            return Ok(description(launch, &artifact));
+        }
+    } else if matches!(staged_build(&staged), Ok(Some(true))) {
         return Ok(description(launch, &staged));
     }
-    let good = home.good();
     if fs::optional(fs::metadata(&good))?.is_none() {
         return Err("no agent build exists yet; run `rig build`".into());
     }
