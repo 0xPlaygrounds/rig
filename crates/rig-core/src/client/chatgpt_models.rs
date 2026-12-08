@@ -20,7 +20,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 
 use crate::error::ProviderError;
-use crate::http_client::{DynHttpClient, HttpClientExt};
+use crate::http_client::{DynHttpClient, HttpClientExt, RequestBody};
 use crate::providers::auth::AuthContext;
 use crate::providers::chatgpt::signed_in_config;
 
@@ -56,27 +56,8 @@ pub(crate) async fn account_models_with_limits(
         let uri = config.uri(&format!("/models?client_version={CLIENT_VERSION}"), None);
         let request = config
             .headers_in_session(http::Request::get(uri), None)
-            .body(Bytes::new())?;
-        let response = http
-            .send_streaming(request)
-            .await
-            .map_err(|error| match error {
-                crate::http_client::Error::InvalidStatusCodeWithDetails {
-                    status,
-                    mut body,
-                    headers,
-                } => {
-                    if body.len() > limit {
-                        body.truncate(body.floor_char_boundary(limit));
-                        body.push_str(&format!(
-                            "\nChatGPT model list is larger than the {limit}-byte limit"
-                        ));
-                    }
-                    ProviderError::from_http_response(status, body)
-                        .with_response_headers(Some(headers))
-                }
-                other => other.into(),
-            })?;
+            .body(RequestBody::Bytes(Bytes::new()))?;
+        let response = http.send(request).await?;
         let (parts, mut stream) = response.into_parts();
         let mut body = Vec::new();
         while let Some(chunk) = stream.next().await {

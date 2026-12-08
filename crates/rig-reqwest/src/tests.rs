@@ -4,38 +4,6 @@ use http::StatusCode;
 #[cfg(not(target_family = "wasm"))]
 mod error_body;
 
-/// rig#2210: the bundled transport's own error constructor is where the
-/// headers are captured, so drive it with a real `reqwest::Response`.
-#[tokio::test]
-async fn non_success_status_error_preserves_response_headers() {
-    let response = http::Response::builder()
-        .status(StatusCode::TOO_MANY_REQUESTS)
-        .header("retry-after", "20")
-        .header("x-ratelimit-remaining", "0")
-        .body(r#"{"error":{"message":"rate limited"}}"#)
-        .expect("valid response");
-
-    let error = non_success_status_error(reqwest::Response::from(response)).await;
-
-    assert!(matches!(
-        &error,
-        Error::InvalidStatusCodeWithDetails { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS
-    ));
-    let headers = error
-        .non_success_headers()
-        .expect("headers captured at error construction");
-    assert_eq!(
-        headers.get("retry-after").and_then(|v| v.to_str().ok()),
-        Some("20")
-    );
-    assert_eq!(
-        headers
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
-}
-
 /// Every `default()` is a clone of the one process-wide client.
 #[test]
 fn default_hands_out_clones_of_one_client() {
@@ -61,7 +29,7 @@ async fn an_unbuilt_client_reports_its_build_error_on_every_send() {
     let request = || {
         Request::builder()
             .uri("https://example.test/")
-            .body(Bytes::new())
+            .body(RequestBody::Bytes(Bytes::new()))
             .expect("a request")
     };
     for _ in 0..2 {
@@ -75,7 +43,6 @@ async fn an_unbuilt_client_reports_its_build_error_on_every_send() {
             "{error}"
         );
         assert!(matches!(error, Error::Permanent(_)), "{error:?}");
-        assert!(client.send_streaming(request()).await.is_err());
     }
 }
 
@@ -153,7 +120,9 @@ async fn only_a_redirect_on_the_same_origin_keeps_the_keys() {
         for name in KEY_HEADERS {
             request = request.header(name, "secret-key");
         }
-        let request = request.body(Bytes::from("the-body")).expect("a request");
+        let request = request
+            .body(RequestBody::Bytes(Bytes::from("the-body")))
+            .expect("a request");
         ReqwestClient::default()
             .send(request)
             .await
@@ -199,7 +168,7 @@ async fn only_a_redirect_on_the_same_origin_keeps_the_keys() {
         .uri(format!(
             "http://%FF:url-secret@127.0.0.1:{first}/to/{first}"
         ))
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("a request");
     ReqwestClient::default()
         .send(undecodable)

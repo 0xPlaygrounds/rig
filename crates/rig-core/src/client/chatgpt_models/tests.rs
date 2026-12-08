@@ -1,6 +1,6 @@
 //! Scripted streams exercise response limits and stalls without provider I/O.
 
-use std::future::{Future, ready};
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -8,7 +8,7 @@ use std::task::Poll;
 use futures::executor::block_on;
 
 use super::*;
-use crate::http_client::{self, LazyBody, MultipartForm, Request, Response, StreamingResponse};
+use crate::http_client::{self, BoxedStream, Request, Response};
 use crate::wasm_compat::WasmCompatSend;
 
 #[derive(Clone)]
@@ -17,7 +17,7 @@ struct Scripted {
     chunks: Vec<Bytes>,
     stall: bool,
     polls: Arc<AtomicUsize>,
-    requests: Arc<Mutex<Vec<Request<Bytes>>>>,
+    requests: Arc<Mutex<Vec<Request<RequestBody>>>>,
 }
 
 impl Scripted {
@@ -39,24 +39,9 @@ impl Scripted {
 impl HttpClientExt for Scripted {
     fn send(
         &self,
-        _: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_multipart(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_streaming(
-        &self,
-        request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
         let mut chunks = self.chunks.clone().into_iter();
         let polls = self.polls.clone();
         let stall = self.stall;
@@ -138,7 +123,7 @@ fn parses_slugs_in_order_and_sends_the_dialects_authenticated_request() {
     assert!(header("originator").is_some_and(|value| !value.is_empty()));
     assert!(header("user-agent").is_some_and(|value| !value.is_empty()));
     assert!(header("session-id").is_some_and(|value| !value.is_empty()));
-    assert!(request.body().is_empty());
+    assert!(matches!(request.body(), RequestBody::Bytes(body) if body.is_empty()));
 }
 
 #[test]

@@ -15,11 +15,8 @@
 //! `url`, `headers` and `body` (or a multipart request's `parts`); `response`
 //! with `status`, `headers`, and a unary `body` or the streamed `events`, each
 //! `{ms, event?, id?, data}`; `timings` with `headers_ms`, `first_byte_ms` (a
-//! stream's), `last_byte_ms` and `end_ms` from the request's start (a
-//! non-success reply reaches the recorder with its body, so it has no
-//! `headers_ms`, and that body is the one its transport kept: rig-reqwest
-//! keeps the first 64 KiB as text, with a marker where it cut); `error`; and
-//! `end`: `complete`, `error` or `stopped`, when
+//! stream's), `last_byte_ms` and `end_ms` from the request's start; `error`;
+//! and `end`: `complete`, `error` or `stopped`, when
 //! the caller dropped the reply first, as a stream reader does after the
 //! provider's final event. Every request asks for its reply uncompressed
 //! (`accept-encoding: identity`, written as sent), and nothing is
@@ -60,16 +57,18 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::Stream;
+pub(crate) use rig_core::http_client::RequestBody;
 use rig_core::http_client::{
-    self, BoxedStream, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, LazyBody,
-    MultipartForm, Request, Response, StatusCode, StreamingResponse,
+    self, BoxedStream, Bytes, DynHttpClient, HeaderMap, HeaderValue, HttpClientExt, Request,
+    Response, StatusCode,
 };
 use rig_core::serve::Serving;
 use rig_core::wasm_compat::WasmCompatSend;
+use rig_core::wire::Mode;
 
 mod line;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use line::LINE_VERSION;
 
@@ -201,7 +200,7 @@ pub(crate) struct Exchange {
     pub(crate) request_body: RequestBody,
     pub(crate) status: Option<StatusCode>,
     pub(crate) response_headers: Option<HeaderMap>,
-    /// A unary reply's body, or a non-success reply's that its error kept.
+    /// A unary reply's body.
     pub(crate) response_body: Option<Bytes>,
     /// A streamed reply's chunks, each with when it came.
     pub(crate) chunks: Option<Vec<(Duration, Bytes)>>,
@@ -211,6 +210,12 @@ pub(crate) struct Exchange {
     pub(crate) ended_at: Option<Duration>,
     pub(crate) error: Option<String>,
     pub(crate) end: End,
+}
+
+/// Whether the caller of `request` reads its reply as it arrives: what
+/// rig-core's driver marks with [`Mode::Streaming`].
+pub(crate) fn streamed<B>(request: &Request<B>) -> bool {
+    request.extensions().get::<Mode>() == Some(&Mode::Streaming)
 }
 
 /// How the reply with `headers` is framed ([`crate::scrub::reply_framing`]).
@@ -227,9 +232,8 @@ impl Exchange {
     /// it; `None` when it did. A stream that failed midway or was never read,
     /// one that stopped anywhere but at a frame boundary of its framing
     /// ([`crate::scrub::stopped_at_frame_boundary`]: a provider's reader stops
-    /// at its final event or record), a unary body that
-    /// failed or was never read, and no reply at all are not whole; a
-    /// non-success reply its transport captured with its body is.
+    /// at its final event or record), a unary body that failed or was never
+    /// read, and no reply at all are not whole.
     pub(crate) fn incomplete(&self) -> Option<&'static str> {
         if self.status.is_none() {
             return Some("got no reply");
@@ -250,12 +254,6 @@ impl Exchange {
                     &body,
                 ))
                 .then_some("stopped before it was complete")
-            }
-            (None, End::Error)
-                if self.response_body.is_some()
-                    && self.status.is_some_and(|status| !status.is_success()) =>
-            {
-                None
             }
             (None, End::Error) => Some("failed while its body was read"),
             (None, End::Stopped) => Some("was never read"),
@@ -292,11 +290,6 @@ pub(crate) enum End {
     Stopped,
 }
 
-pub(crate) enum RequestBody {
-    Bytes(Bytes),
-    Multipart(MultipartForm),
-}
-
 /// An exchange being recorded. It is handed on when it ends, or when it is
 /// dropped before, as a reply whose body was never read.
 struct Recording {
@@ -322,14 +315,14 @@ struct Opening {
 }
 
 impl Opening {
-    fn of<B>(sink: &Sink, request: &Request<B>, body: RequestBody) -> Self {
+    fn of(sink: &Sink, request: &Request<RequestBody>) -> Self {
         Self {
             sink: sink.clone(),
             serving: request.extensions().get::<Serving>().cloned(),
             method: request.method().to_string(),
             uri: request.uri().to_string(),
             headers: request.headers().clone(),
-            body,
+            body: request.body().clone(),
         }
     }
 
@@ -375,6 +368,8 @@ impl Recording {
         }
     }
 
+    /// Records the reply's head. A streamed reply is kept chunk by chunk;
+    /// any other body is kept whole.
     fn response<B>(&mut self, response: &Response<B>, streamed: bool) {
         self.update(|exchange, at| {
             exchange.status = Some(response.status());
@@ -390,59 +385,44 @@ impl Recording {
         }
     }
 
-    /// Records `error`, with the status, headers and body of a non-success
-    /// reply it kept, and ends the exchange.
+    /// Records `error`, which ended the exchange before its body did.
     fn failed(&mut self, error: &http_client::Error) {
-        self.update(|exchange, at| {
-            if let (Some(status), Some(headers)) =
-                (error.non_success_status(), error.non_success_headers())
-            {
-                exchange.status = Some(status);
-                exchange.response_headers = Some(headers.clone());
-            }
-            // A non-success reply's body is the response's, not the error's.
-            exchange.error = Some(match error.non_success_body() {
-                Some(body) => {
-                    exchange.response_body = Some(Bytes::copy_from_slice(body.as_bytes()));
-                    exchange.last_byte_at = Some(at);
-                    match error.non_success_status() {
-                        Some(status) => format!("non-success status {status}"),
-                        None => "non-success reply".to_owned(),
-                    }
-                }
-                None => error.to_string(),
-            });
+        self.update(|exchange, _| {
+            exchange.response_body = None;
+            exchange.error = Some(error.to_string());
         });
         self.end(End::Error);
     }
 
-    /// Records a unary reply's body, or why it could not be read, and ends
-    /// the exchange.
-    fn body(&mut self, body: &http_client::Result<Bytes>) {
-        match body {
-            Ok(bytes) => {
-                self.update(|exchange, at| {
-                    exchange.response_body = Some(bytes.clone());
-                    exchange.last_byte_at = Some(at);
-                });
-                self.end(End::Complete);
-            }
-            Err(error) => self.failed(error),
-        }
-    }
-
     fn chunk(&mut self, chunk: &Bytes) {
-        self.update(|exchange, at| {
-            exchange.first_byte_at.get_or_insert(at);
-            exchange.last_byte_at = Some(at);
-            if let Some(chunks) = &mut exchange.chunks {
+        self.update(|exchange, at| match &mut exchange.chunks {
+            Some(chunks) => {
+                exchange.first_byte_at.get_or_insert(at);
+                exchange.last_byte_at = Some(at);
                 chunks.push((at, chunk.clone()));
+            }
+            None => {
+                exchange.response_body = Some(match exchange.response_body.take() {
+                    Some(body) if !body.is_empty() => [body, chunk.clone()].concat().into(),
+                    _ => chunk.clone(),
+                });
             }
         });
         #[cfg(feature = "http")]
         if let Some(ledger) = &mut self.ledger {
             ledger.push(chunk);
         }
+    }
+
+    /// Records that the body ended whole, and ends the exchange.
+    fn complete(&mut self) {
+        self.update(|exchange, at| {
+            if exchange.chunks.is_none() {
+                exchange.response_body.get_or_insert_with(Bytes::new);
+                exchange.last_byte_at = Some(at);
+            }
+        });
+        self.end(End::Complete);
     }
 
     /// Hands the exchange on, once.
@@ -476,30 +456,6 @@ struct Recorded {
     sink: Sink,
 }
 
-/// The reply `sent` ended with, recorded: a unary body once it is read.
-async fn unary(
-    opening: Opening,
-    sent: impl Future<Output = http_client::Result<Response<LazyBody>>>,
-) -> http_client::Result<Response<LazyBody>> {
-    let mut recording = opening.begin();
-    match sent.await {
-        Ok(response) => {
-            recording.response(&response, false);
-            Ok(response.map(|body| -> LazyBody {
-                Box::pin(async move {
-                    let body = body.await;
-                    recording.body(&body);
-                    body
-                })
-            }))
-        }
-        Err(error) => {
-            recording.failed(&error);
-            Err(error)
-        }
-    }
-}
-
 /// `request` asking for its reply uncompressed, whatever its client asked
 /// for: a recorded reply is read and scrubbed as the provider sent it, and
 /// one that comes compressed all the same is kept by its size only. The
@@ -514,36 +470,18 @@ fn uncompressed<B>(mut request: Request<B>) -> Request<B> {
 impl HttpClientExt for Recorded {
     fn send(
         &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
         let req = uncompressed(req);
-        let opening = Opening::of(&self.sink, &req, RequestBody::Bytes(req.body().clone()));
-        unary(opening, self.inner.send(req))
-    }
-
-    fn send_multipart(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        let req = uncompressed(req);
-        let opening = Opening::of(&self.sink, &req, RequestBody::Multipart(req.body().clone()));
-        unary(opening, self.inner.send_multipart(req))
-    }
-
-    fn send_streaming(
-        &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        let req = uncompressed(req);
-        let opening = Opening::of(&self.sink, &req, RequestBody::Bytes(req.body().clone()));
-        let sent = self.inner.send_streaming(req);
+        let opening = Opening::of(&self.sink, &req);
+        let streamed = streamed(&req);
+        let sent = self.inner.send(req);
         async move {
             let mut recording = opening.begin();
             match sent.await {
                 Ok(response) => {
-                    recording.response(&response, true);
+                    recording.response(&response, streamed);
                     Ok(
                         response
                             .map(|body| -> BoxedStream { Box::pin(Tapped { body, recording }) }),
@@ -573,7 +511,7 @@ impl Stream for Tapped {
         match &polled {
             Poll::Ready(Some(Ok(chunk))) => this.recording.chunk(chunk),
             Poll::Ready(Some(Err(error))) => this.recording.failed(error),
-            Poll::Ready(None) => this.recording.end(End::Complete),
+            Poll::Ready(None) => this.recording.complete(),
             Poll::Pending => {}
         }
         polled

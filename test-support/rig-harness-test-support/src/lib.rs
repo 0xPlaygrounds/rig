@@ -16,8 +16,7 @@ use bevy_time::TimeUpdateStrategy;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::effect::EffectId;
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, LazyBody, Method, MultipartForm, Request, Response,
-    StreamingResponse, Uri,
+    self, BoxedStream, DynHttpClient, HttpClientExt, Method, Request, RequestBody, Response, Uri,
 };
 use rig_core::message::{Message as ChatMessage, ToolFunction, ToolName};
 use rig_core::operation::Completion;
@@ -230,24 +229,9 @@ impl Offline {
 impl HttpClientExt for Offline {
     fn send(
         &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        std::future::ready(Self::refuse(req.method(), req.uri()))
-    }
-
-    fn send_multipart(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        std::future::ready(Self::refuse(req.method(), req.uri()))
-    }
-
-    fn send_streaming(
-        &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
         std::future::ready(Self::refuse(req.method(), req.uri()))
     }
 }

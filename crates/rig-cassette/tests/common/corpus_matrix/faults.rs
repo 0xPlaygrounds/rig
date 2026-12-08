@@ -274,9 +274,9 @@ where
                 rig_core::http_client::HeaderValue::from_static("1"),
             );
         }
-        MockHttpResponse::ErrorWithHeaders(
+        MockHttpResponse::ErrorResponseWithHeaders(
             rig_core::http_client::StatusCode::from_u16(status).expect("a status"),
-            String::from_utf8_lossy(&recorded.body()).into_owned(),
+            recorded.body(),
             headers,
         )
     }

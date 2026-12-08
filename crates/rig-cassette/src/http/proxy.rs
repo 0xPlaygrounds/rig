@@ -37,9 +37,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::{Router, routing::any};
 use futures::{StreamExt, stream};
-use rig_core::http_client::{
-    self, BoxedStream, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, StreamingResponse,
-};
+use rig_core::http_client::{self, BoxedStream, DynHttpClient, HttpClientExt, RequestBody};
 use rig_core::wasm_compat::WasmCompatSend;
 use rig_reqwest::reqwest;
 use tokio::net::TcpListener;
@@ -108,11 +106,15 @@ async fn forward(
             request = request.header(name, value);
         }
     }
-    let request = match request.body(body) {
+    let mut request = match request.body(RequestBody::Bytes(body)) {
         Ok(request) => request,
         Err(error) => return failure(format!("the proxy could not build the request: {error}")),
     };
-    match forward.http.send_streaming(request).await {
+    // The proxy hands every reply on as it arrives.
+    request
+        .extensions_mut()
+        .insert(rig_core::wire::Mode::Streaming);
+    match forward.http.send(request).await {
         Ok(response) => {
             let (parts, body) = response.into_parts();
             let handing = Handing::of(&parts.headers);
@@ -277,85 +279,23 @@ fn head(response: &mut reqwest::Response) -> axum::http::response::Builder {
     head
 }
 
-/// Why a unary body could not be read whole, with the bytes that arrived
-/// first. It reads as the transport's error; [`ProviderErrors`] gives the
-/// bytes to rig-reqwest's error reader, as rig-reqwest's own client would.
-#[derive(Debug)]
-struct CutShort {
-    read: Bytes,
-    error: reqwest::Error,
-}
-
-impl std::fmt::Display for CutShort {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.error.fmt(f)
-    }
-}
-
-impl std::error::Error for CutShort {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
-/// `response`'s body read chunk by chunk, or why it stopped and what came
-/// first.
-async fn read_whole(mut response: reqwest::Response) -> http_client::Result<Bytes> {
-    let mut read = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => read.extend_from_slice(&chunk),
-            Ok(None) => return Ok(read.into()),
-            Err(error) => {
-                return Err(http_client::Error::transient(CutShort {
-                    read: read.into(),
-                    error,
-                }));
-            }
-        }
-    }
-}
-
-/// `request`'s reply, its body read whole when awaited.
-async fn unary(
-    request: http_client::Result<reqwest::RequestBuilder>,
-) -> http_client::Result<http_client::Response<LazyBody>> {
-    let mut response = request?.send().await.map_err(rig_reqwest::from_reqwest)?;
-    let head = head(&mut response);
-    let body: LazyBody = Box::pin(read_whole(response));
-    head.body(body).map_err(http_client::Error::Protocol)
-}
-
 impl HttpClientExt for Raw {
     fn send(
         &self,
-        req: http_client::Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>
+        req: http_client::Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<http_client::Response<BoxedStream>>>
     + WasmCompatSend
     + 'static {
         let (parts, body) = req.into_parts();
-        unary(Ok(self.request(parts).body(body)))
-    }
-
-    fn send_multipart(
-        &self,
-        req: http_client::Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>
-    + WasmCompatSend
-    + 'static {
-        let (parts, form) = req.into_parts();
         let request = self.request(parts);
-        unary(rig_reqwest::multipart_form(form).map(|form| request.multipart(form)))
-    }
-
-    fn send_streaming(
-        &self,
-        req: http_client::Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        let (parts, body) = req.into_parts();
-        let request = self.request(parts).body(body);
+        let request = match body {
+            RequestBody::Bytes(bytes) => Ok(request.body(bytes)),
+            RequestBody::Multipart(form) => {
+                rig_reqwest::multipart_form(form).map(|form| request.multipart(form))
+            }
+        };
         async move {
-            let mut response = request.send().await.map_err(rig_reqwest::from_reqwest)?;
+            let mut response = request?.send().await.map_err(rig_reqwest::from_reqwest)?;
             let head = head(&mut response);
             let body: BoxedStream = Box::pin(
                 response
@@ -367,81 +307,45 @@ impl HttpClientExt for Raw {
     }
 }
 
-/// `inner` with rig-reqwest's error semantics: a non-success reply becomes
-/// [`rig_reqwest::non_success_body_error`], the error replay's rig-reqwest
-/// client gives for the same reply. Every reply but a framed stream is read
-/// to its end before it is handed on, as the proxy reads it, so the recorder
-/// beneath keeps the exact bytes the provider sent whether or not the caller
-/// reads them.
-pub(crate) struct ProviderErrors(pub(crate) DynHttpClient);
+/// `inner`, every reply read to its end before it is handed on, as the proxy
+/// reads it, so the recorder beneath keeps the exact bytes the provider sent
+/// whether or not the caller reads them: a reply checked only by its status
+/// (a 204, a `HEAD`, an error whose reader stops at its limit) is recorded
+/// whole. A successful reply the caller streams, or a framed one, is read as
+/// its client reads it. A read that fails hands on the bytes before it, then
+/// its error.
+pub(crate) struct ReadWhole(pub(crate) DynHttpClient);
 
-/// `sent`'s reply, or the provider error of a non-success one.
-async fn checked(
-    sent: impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>,
-) -> http_client::Result<http_client::Response<LazyBody>> {
-    let (parts, body) = sent.await?.into_parts();
-    if !parts.status.is_success() {
-        // The body as it was read: its bytes, or those that came before the
-        // read failed and then the failure, as reqwest reported it.
-        let (read, failure) = match body.await {
-            Ok(bytes) => (Some(bytes), None),
-            Err(http_client::Error::Transient(error)) => (
-                error.downcast_ref::<CutShort>().map(|cut| cut.read.clone()),
-                Some(error.to_string()),
-            ),
-            Err(error) => (None, Some(error.to_string())),
-        };
-        let mut chunks = stream::iter(read.map(Ok).into_iter().chain(failure.map(Err)));
-        return Err(
-            rig_reqwest::non_success_body_error(parts.status, parts.headers, &mut chunks).await,
-        );
-    }
-    // A framed stream is read as its client reads it. Any other body is read
-    // to its end here, as the proxy reads it, so a reply checked only by its
-    // status (a 204, a `HEAD`) is recorded whole.
-    let body: LazyBody = if traffic::framing(&parts.headers).is_some() {
-        body
-    } else {
-        Box::pin(std::future::ready(body.await))
-    };
-    Ok(http_client::Response::from_parts(parts, body))
-}
-
-impl HttpClientExt for ProviderErrors {
+impl HttpClientExt for ReadWhole {
     fn send(
         &self,
-        req: http_client::Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>
+        req: http_client::Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<http_client::Response<BoxedStream>>>
     + WasmCompatSend
     + 'static {
-        checked(self.0.send(req))
-    }
-
-    fn send_multipart(
-        &self,
-        req: http_client::Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<LazyBody>>>
-    + WasmCompatSend
-    + 'static {
-        checked(self.0.send_multipart(req))
-    }
-
-    fn send_streaming(
-        &self,
-        req: http_client::Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        let sent = self.0.send_streaming(req);
+        let streamed = traffic::streamed(&req);
+        let sent = self.0.send(req);
         async move {
             let response = sent.await?;
-            if response.status().is_success() {
+            if response.status().is_success()
+                && (streamed || traffic::framing(response.headers()).is_some())
+            {
                 return Ok(response);
             }
             let (parts, mut body) = response.into_parts();
-            let error =
-                rig_reqwest::non_success_body_error(parts.status, parts.headers, &mut body).await;
-            // The recorder keeps a reply only when it was read to its end.
-            while let Some(Ok(_)) = body.next().await {}
-            Err(error)
+            let (mut read, mut failure) = (Vec::new(), None);
+            while let Some(chunk) = body.next().await {
+                match chunk {
+                    Ok(chunk) => read.extend_from_slice(&chunk),
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            let chunks = std::iter::once(Ok(read.into())).chain(failure.map(Err));
+            let body: BoxedStream = Box::pin(stream::iter(chunks));
+            Ok(http_client::Response::from_parts(parts, body))
         }
     }
 }

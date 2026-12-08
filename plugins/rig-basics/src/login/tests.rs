@@ -1,13 +1,12 @@
 use std::collections::VecDeque;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::{Catalog, Connector, ModelStatus};
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    StreamingResponse,
+    self, BoxedStream, Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_core::wasm_compat::WasmCompatSend;
 use rig_ecs::prelude::*;
@@ -54,33 +53,15 @@ const NOT_FOUND: &str = r#"{"detail":"The 'gpt-5.3-chat-latest' model is not sup
 impl HttpClientExt for Backend {
     fn send(
         &self,
-        _: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
         // A credential refresh.
+        let refresh = request.uri().host() == Some("auth.openai.com");
         let stalls = self.stalls;
-        async move {
-            if stalls {
-                std::future::pending::<()>().await;
-            }
-            Err(http_client::Error::StreamEnded)
-        }
-    }
-
-    fn send_multipart(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_streaming(
-        &self,
-        request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
         let listing = request.uri().path().ends_with("/models");
         let (status, body) = match listing {
+            _ if refresh => (500, ""),
             true => {
                 self.listed.fetch_add(1, Ordering::SeqCst);
                 let next = self
@@ -99,6 +80,12 @@ impl HttpClientExt for Backend {
             .and_then(|held| held.clone())
             .filter(|_| listing);
         async move {
+            if refresh {
+                if stalls {
+                    std::future::pending::<()>().await;
+                }
+                return Err(http_client::Error::StreamEnded);
+            }
             if let Some(held) = held {
                 held.recv().await.ok();
             }

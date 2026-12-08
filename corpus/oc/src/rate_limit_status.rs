@@ -20,8 +20,7 @@ use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::effect::EffectId;
 use rig_harness::rig_core::error::{self, RateLimits};
 use rig_harness::rig_core::http_client::{
-    self, Bytes, DynHttpClient, HeaderMap, HttpClientExt, LazyBody, MultipartForm, Request,
-    Response, StreamingResponse,
+    self, BoxedStream, DynHttpClient, HeaderMap, HttpClientExt, Request, RequestBody, Response,
 };
 use rig_harness::rig_core::serve::Serving;
 use rig_harness::rig_core::wasm_compat::WasmCompatSend;
@@ -230,25 +229,17 @@ struct Observing {
 }
 
 impl Observing {
-    /// Sends `request` with `send` and reads the reply's headers, or a
-    /// failed reply's, when the request serves a model call.
-    async fn observe<B, F>(
+    /// Sends `request` and reads the reply's headers, a non-success one's
+    /// included, when the request serves a model call.
+    async fn observe(
         self,
-        request: Request<Bytes>,
-        send: impl FnOnce(DynHttpClient, Request<Bytes>) -> F,
-    ) -> http_client::Result<Response<B>>
-    where
-        F: Future<Output = http_client::Result<Response<B>>>,
-    {
+        request: Request<RequestBody>,
+    ) -> http_client::Result<Response<BoxedStream>> {
         let effect = request.extensions().get::<Serving>().map(|s| s.effect);
         let key = key_of(request.headers());
-        let reply = send(self.inner, request).await;
-        let headers = match &reply {
-            Ok(reply) => Some(reply.headers()),
-            Err(error) => error.non_success_headers(),
-        };
-        if let (Some(effect), Some(headers)) = (effect, headers) {
-            let limits = RateLimits::from_headers(headers, SystemTime::now());
+        let reply = self.inner.send(request).await;
+        if let (Some(effect), Ok(reply)) = (effect, &reply) {
+            let limits = RateLimits::from_headers(reply.headers(), SystemTime::now());
             let reading = Reading { key, limits };
             self.seen.lock().insert(effect, reading);
         }
@@ -259,30 +250,10 @@ impl Observing {
 impl HttpClientExt for Observing {
     fn send(
         &self,
-        request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
     {
-        self.clone().observe(request, |inner, request| async move {
-            inner.send(request).await
-        })
-    }
-
-    /// No model call sends a multipart body.
-    fn send_multipart(
-        &self,
-        request: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        self.inner.send_multipart(request)
-    }
-
-    fn send_streaming(
-        &self,
-        request: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        self.clone().observe(request, |inner, request| async move {
-            inner.send_streaming(request).await
-        })
+        self.clone().observe(request)
     }
 }
 

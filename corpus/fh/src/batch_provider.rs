@@ -22,7 +22,9 @@ use rig_harness::rig_core::catalog::{Catalog, ModelFacts, ModelSpec, Transport};
 use rig_harness::rig_core::completion::{CompletionRequest, ModelRef};
 use rig_harness::rig_core::effect::{self, FamilyDescriptor, HandlerDescriptor, model_key};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
-use rig_harness::rig_core::http_client::{Bytes, DynHttpClient, HeaderMap, HttpClientExt, Request};
+use rig_harness::rig_core::http_client::{
+    self, Bytes, DynHttpClient, HeaderMap, HttpClientExt, Request, RequestBody,
+};
 use rig_harness::rig_core::providers::anthropic::wire::Messages;
 use rig_harness::rig_core::providers::anthropic::{self, AnthropicConfig};
 use rig_harness::rig_core::providers::registry::ProviderId;
@@ -443,15 +445,14 @@ async fn send(
     }
     let body = body.map(|body| Bytes::from(body.to_string()));
     let request = request
-        .body(body.unwrap_or_default())
+        .body(RequestBody::Bytes(body.unwrap_or_default()))
         .map_err(|error| error.to_string())?;
     let response = http
         .send(request)
         .await
         .map_err(|error| error.to_string())?;
     let status = response.status();
-    let body = response
-        .into_body()
+    let body = http_client::read_all(response.into_body())
         .await
         .map_err(|error| error.to_string())?;
     if status.is_success() {

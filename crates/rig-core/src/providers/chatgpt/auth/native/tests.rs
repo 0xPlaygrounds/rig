@@ -633,45 +633,25 @@ async fn a_zero_interval_is_clamped() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A transport that hands back a non-success reply as `Ok`, which the
-/// `HttpClientExt` contract does not forbid.
+/// A transport that answers every request with one reply.
 struct OkWithStatus(StatusCode, &'static str);
 
 impl crate::http_client::HttpClientExt for OkWithStatus {
     fn send(
         &self,
-        _req: http::Request<bytes::Bytes>,
+        _req: http::Request<crate::http_client::RequestBody>,
     ) -> impl Future<
-        Output = crate::http_client::Result<http::Response<crate::http_client::LazyBody>>,
+        Output = crate::http_client::Result<http::Response<crate::http_client::BoxedStream>>,
     > + crate::wasm_compat::WasmCompatSend
     + 'static {
-        let (status, body) = (self.0, self.1);
-        async move {
-            let body: crate::http_client::LazyBody =
-                Box::pin(async move { Ok(bytes::Bytes::from_static(body.as_bytes())) });
+        let body = bytes::Bytes::from_static(self.1.as_bytes());
+        let body: crate::http_client::BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
+        std::future::ready(
             http::Response::builder()
-                .status(status)
+                .status(self.0)
                 .body(body)
-                .map_err(crate::http_client::Error::Protocol)
-        }
-    }
-
-    fn send_multipart(
-        &self,
-        _req: http::Request<crate::http_client::MultipartForm>,
-    ) -> impl Future<
-        Output = crate::http_client::Result<http::Response<crate::http_client::LazyBody>>,
-    > + crate::wasm_compat::WasmCompatSend
-    + 'static {
-        std::future::ready(Err(crate::http_client::Error::StreamEnded))
-    }
-
-    fn send_streaming(
-        &self,
-        _req: http::Request<bytes::Bytes>,
-    ) -> impl Future<Output = crate::http_client::Result<crate::http_client::StreamingResponse>>
-    + crate::wasm_compat::WasmCompatSend {
-        std::future::ready(Err(crate::http_client::Error::StreamEnded))
+                .map_err(crate::http_client::Error::Protocol),
+        )
     }
 }
 

@@ -15,9 +15,7 @@ use rig_core::completion::{
     ToolDefinition,
 };
 use rig_core::error::ProviderError;
-use rig_core::http_client::{
-    self, Bytes, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
-};
+use rig_core::http_client::{self, Bytes, HttpClientExt, Request, RequestBody, Response};
 use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Origin, StopReason};
 use rig_core::operation::Completion;
 use rig_core::providers::anthropic::AnthropicConfig;
@@ -47,7 +45,7 @@ pub fn ensure(holds: bool, why: impl FnOnce() -> String) {
 
 // The transport.
 
-/// Answers every streaming request with `reply`'s chunks, after turning the
+/// Answers every request with `reply`'s chunks, after turning the
 /// request body into bytes as a real client does; with no reply it fails
 /// the request once the body is built. `sent` is the last body.
 #[derive(Clone, Default)]
@@ -57,36 +55,17 @@ pub struct Replay {
 }
 
 fn refused() -> http_client::Error {
-    http_client::Error::non_success_with_details(
-        http_client::StatusCode::NOT_IMPLEMENTED,
-        http_client::HeaderMap::new(),
-        String::new(),
-    )
+    http_client::Error::permanent("no reply is scripted")
 }
 
 impl HttpClientExt for Replay {
     fn send(
         &self,
-        _req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        std::future::ready(Err(refused()))
-    }
-
-    fn send_multipart(
-        &self,
-        _req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
-    {
-        std::future::ready(Err(refused()))
-    }
-
-    fn send_streaming(
-        &self,
-        req: Request<Bytes>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend {
-        let body = req.into_body();
-        if let Ok(mut sent) = self.sent.lock() {
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<http_client::BoxedStream>>>
+    + WasmCompatSend
+    + 'static {
+        if let (RequestBody::Bytes(body), Ok(mut sent)) = (req.into_body(), self.sent.lock()) {
             *sent = body;
         }
         let reply = self.reply.clone();

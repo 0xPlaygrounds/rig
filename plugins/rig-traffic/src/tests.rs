@@ -41,10 +41,12 @@ fn request(app: &mut App) -> bool {
         )));
     Request::post("https://example.com/v1/messages")
         .header("x-api-key", KEY)
-        .body(Bytes::from_static(b"{\"model\":\"m\"}"))
+        .body(Bytes::from_static(b"{\"model\":\"m\"}").into())
         .ok()
         .and_then(|request| bevy_tasks::block_on(http.send(request)).ok())
-        .and_then(|response| bevy_tasks::block_on(response.into_body()).ok())
+        .and_then(|response| {
+            bevy_tasks::block_on(rig_core::http_client::read_all(response.into_body())).ok()
+        })
         .is_some()
 }
 

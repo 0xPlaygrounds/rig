@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use rig_core::http_client::{Bytes, DynHttpClient, HttpClientExt, Request, StatusCode};
+use rig_core::http_client::{
+    Bytes, DynHttpClient, HttpClientExt, Request, RequestBody, StatusCode, read_all,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -506,27 +508,14 @@ impl IssueState {
 /// [`ApiError::RateLimited`] with its `Retry-After` in seconds.
 async fn send(http: &DynHttpClient, request: Request<Bytes>) -> Result<Bytes, ApiError> {
     let exchange = async {
-        let response = match http.send(request).await {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(match error.non_success_status() {
-                    Some(status) => failed(
-                        status,
-                        error.non_success_headers(),
-                        error.non_success_body().unwrap_or_default(),
-                    ),
-                    None => ApiError::Http(error),
-                });
-            }
-        };
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = response.into_body().await?;
-        match status.is_success() {
+        let response = http.send(request.map(RequestBody::Bytes)).await?;
+        let (reply, body) = response.into_parts();
+        let body = read_all(body).await?;
+        match reply.status.is_success() {
             true => Ok(body),
             false => Err(failed(
-                status,
-                Some(&headers),
+                reply.status,
+                &reply.headers,
                 &String::from_utf8_lossy(&body),
             )),
         }
@@ -537,14 +526,10 @@ async fn send(http: &DynHttpClient, request: Request<Bytes>) -> Result<Bytes, Ap
 }
 
 /// The error a reply of `status` is.
-fn failed(
-    status: StatusCode,
-    headers: Option<&rig_core::http_client::HeaderMap>,
-    body: &str,
-) -> ApiError {
+fn failed(status: StatusCode, headers: &rig_core::http_client::HeaderMap, body: &str) -> ApiError {
     if status == StatusCode::TOO_MANY_REQUESTS {
         let wait = headers
-            .and_then(|headers| headers.get("retry-after"))
+            .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<f64>().ok())
             .filter(|secs| secs.is_finite() && *secs >= 0.0)

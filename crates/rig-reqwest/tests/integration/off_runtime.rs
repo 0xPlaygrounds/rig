@@ -7,7 +7,7 @@
 
 use bytes::Bytes;
 use futures::StreamExt;
-use rig_http::http_client::{HttpClientExt, Request};
+use rig_http::http_client::{HttpClientExt, Request, RequestBody, read_all};
 use rig_reqwest::ReqwestClient;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -90,14 +90,14 @@ fn unary_request_without_a_tokio_runtime() {
     let request = Request::builder()
         .method(http::Method::GET)
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
 
     // No tokio runtime anywhere on this thread: `futures::executor` only.
     let body: Bytes = block_on(async {
         let response = client.send(request).await.expect("send");
         assert_eq!(response.status(), http::StatusCode::OK);
-        response.into_body().await.expect("body")
+        read_all(response.into_body()).await.expect("body")
     });
     assert_eq!(&body[..], b"hello from std");
 }
@@ -114,14 +114,11 @@ fn streamed_body_without_a_tokio_runtime() {
     let request = Request::builder()
         .method(http::Method::GET)
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
 
     let collected: Vec<u8> = block_on(async {
-        let response = client
-            .send_streaming(request)
-            .await
-            .expect("send_streaming");
+        let response = client.send(request).await.expect("send");
         assert_eq!(response.status(), http::StatusCode::OK);
         let mut body = response.into_body();
         let mut out = Vec::new();
@@ -145,11 +142,11 @@ async fn unary_request_inside_a_tokio_runtime() {
     let request = Request::builder()
         .method(http::Method::GET)
         .uri(url)
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let body = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let response = client.send(request).await.expect("send");
-        response.into_body().await.expect("body")
+        read_all(response.into_body()).await.expect("body")
     })
     .await
     .expect("request/body deadline");
@@ -171,7 +168,7 @@ fn bodies_can_move_off_the_request_executor() {
     );
     let request = Request::builder()
         .uri(serve_once("moved unary", 1))
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let response = runtime
         .block_on(rig_http::wasm_compat::timeout(
@@ -180,17 +177,17 @@ fn bodies_can_move_off_the_request_executor() {
         ))
         .expect("request deadline")
         .expect("response");
-    let body = block_on(response.into_body()).expect("body");
+    let body = block_on(read_all(response.into_body())).expect("body");
     assert_eq!(&body[..], b"moved unary");
 
     let request = Request::builder()
         .uri(serve_once("moved stream", 4))
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("request");
     let response = runtime
         .block_on(rig_http::wasm_compat::timeout(
             std::time::Duration::from_secs(10),
-            client.send_streaming(request),
+            client.send(request),
         ))
         .expect("request deadline")
         .expect("response");
