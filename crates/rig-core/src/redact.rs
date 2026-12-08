@@ -367,16 +367,55 @@ pub fn json_with(value: &mut Value, redactor: &mut impl Redactor) -> bool {
     value_with(value, redactor, false, &mut Written::default())
 }
 
-/// What was left whole that the redactor alone cannot tell once strings
-/// changed, so an enclosing JSON text leaves it whole too.
+/// What one JSON value left whole, by where in it, so an enclosing JSON
+/// text leaves it whole too: the redactor alone cannot tell once strings
+/// changed, and an equal value elsewhere is not left whole by it.
 #[derive(Default)]
 struct Written {
-    /// The spans left whole of each string written, by the string, such as
-    /// JSON a string holds or a `data:` URL whose header was redacted.
-    spans: HashMap<String, Vec<Range<usize>>>,
-    /// Each field [`Redactor::keeps`] left whole in an object that changed,
-    /// by key and value: a changed sibling may no longer tell it.
-    fields: Vec<(String, Value)>,
+    /// Where the value being redacted is.
+    at: Vec<Step>,
+    /// The spans left whole of each string with any, such as JSON a string
+    /// holds or a `data:` URL whose header was redacted.
+    spans: HashMap<Vec<Step>, Vec<Range<usize>>>,
+    /// Each field [`Redactor::keeps`] left whole: a changed sibling may no
+    /// longer tell it.
+    fields: HashSet<Vec<Step>>,
+}
+
+/// A step from a JSON value to one in it: a field by its key, or an item.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+impl Written {
+    /// Notes `spans` of the string at [`Self::at`]; none is noted when empty.
+    fn keep(&mut self, spans: Vec<Range<usize>>) {
+        if !spans.is_empty() {
+            self.spans.insert(self.at.clone(), spans);
+        }
+    }
+
+    /// Moves what is noted under each field of the object at [`Self::at`]
+    /// that `moved` renames to its new key.
+    fn rename(&mut self, moved: &HashMap<String, String>) {
+        let depth = self.at.len();
+        let at = self.at.clone();
+        let to = |mut path: Vec<Step>| {
+            if path.starts_with(&at)
+                && let Some(Step::Key(key)) = path.get_mut(depth)
+                && let Some(name) = moved.get(key.as_str())
+            {
+                key.clone_from(name);
+            }
+            path
+        };
+        let spans = std::mem::take(&mut self.spans);
+        self.spans = spans.into_iter().map(|(path, s)| (to(path), s)).collect();
+        let fields = std::mem::take(&mut self.fields);
+        self.fields = fields.into_iter().map(to).collect();
+    }
 }
 
 /// The [`Redactor`] of [`json`]: each secret becomes [`REDACTED`].
@@ -389,9 +428,9 @@ impl Redactor for Plain {
 }
 
 /// [`json_with`], and the object keys redacted too when `keys` says so: the
-/// keys of an object a string holds are text of that string. Each string
-/// written whose kept spans [`Redactor::kept`] cannot tell goes in
-/// `written`.
+/// keys of an object a string holds are text of that string. What is left
+/// whole goes in `written`, by where it is from `written.at`, the place of
+/// `value`.
 fn value_with(
     value: &mut Value,
     redactor: &mut impl Redactor,
@@ -409,10 +448,11 @@ fn value_with(
             if string.trim_start().starts_with(['{', '['])
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
             {
-                let changed = value_with(&mut inner, redactor, true, written);
+                let mut left = Written::default();
+                let changed = value_with(&mut inner, redactor, true, &mut left);
                 let mut cleaned = String::with_capacity(string.len());
                 let mut kept = Vec::new();
-                encode(&inner, redactor, written, &mut cleaned, &mut kept);
+                encode(&inner, &left, &mut Vec::new(), &mut cleaned, &mut kept);
                 if let Some((rescanned, spans)) = text_around(&cleaned, &kept, redactor) {
                     return write(string, rescanned, spans, written);
                 }
@@ -429,29 +469,38 @@ fn value_with(
                 if !raw {
                     return write(string, cleaned, kept, written);
                 }
-                if !kept.is_empty() {
-                    written.spans.insert(string.clone(), kept);
-                }
+                written.keep(kept);
                 return false;
             }
-            match text_around(string, redactor.kept(string).as_slice(), redactor) {
+            let kept = redactor.kept(string);
+            match text_around(string, kept.as_slice(), redactor) {
                 Some((redacted, spans)) => write(string, redacted, spans, written),
-                None => false,
+                None => {
+                    written.keep(kept.into_iter().collect());
+                    false
+                }
             }
         }
-        Value::Array(items) => items.iter_mut().fold(false, |any, item| {
-            value_with(item, redactor, keys, written) | any
+        Value::Array(items) => items.iter_mut().enumerate().fold(false, |any, (at, item)| {
+            written.at.push(Step::Index(at));
+            let changed = value_with(item, redactor, keys, written);
+            written.at.pop();
+            changed | any
         }),
         Value::Object(fields) => {
-            let exempt: Vec<String> = fields
+            let exempt: HashSet<String> = fields
                 .keys()
                 .filter(|key| redactor.keeps(fields, key))
                 .cloned()
                 .collect();
             let mut any = false;
             for (key, field) in fields.iter_mut() {
+                written.at.push(Step::Key(key.clone()));
                 any |= match field {
-                    _ if exempt.contains(key) => false,
+                    _ if exempt.contains(key) => {
+                        written.fields.insert(written.at.clone());
+                        false
+                    }
                     Value::String(value)
                         if secret_named(key)
                             && plausible(value)
@@ -462,6 +511,7 @@ fn value_with(
                     }
                     field => value_with(field, redactor, keys, written),
                 };
+                written.at.pop();
             }
             let renames: Vec<Option<String>> = match keys {
                 true => fields
@@ -473,15 +523,7 @@ fn value_with(
                     .collect(),
                 false => Vec::new(),
             };
-            let renamed = renames.iter().any(Option::is_some);
-            if any || renamed {
-                let exempt = exempt.into_iter().filter_map(|key| {
-                    let field = fields.get(&key)?.clone();
-                    Some((key, field))
-                });
-                written.fields.extend(exempt);
-            }
-            if renamed {
+            if renames.iter().any(Option::is_some) {
                 // A key is redacted as the string it is, so a secret cut
                 // off in it ends with the key. A key with no secret keeps
                 // its name; a redacted one that would take a name in use
@@ -492,6 +534,7 @@ fn value_with(
                     .filter(|(_, renamed)| renamed.is_none())
                     .map(|(key, _)| key.clone())
                     .collect();
+                let mut moved = HashMap::new();
                 let renamed = std::mem::take(fields)
                     .into_iter()
                     .zip(renames)
@@ -505,10 +548,12 @@ fn value_with(
                             name = format!("{redacted}_{n}");
                             n += 1;
                         }
+                        moved.insert(key, name.clone());
                         (name, field)
                     })
                     .collect();
                 *fields = renamed;
+                written.rename(&moved);
                 any = true;
             }
             any
@@ -525,64 +570,59 @@ fn write(
     spans: Vec<Range<usize>>,
     written: &mut Written,
 ) -> bool {
-    if !spans.is_empty() {
-        written.spans.insert(redacted.clone(), spans);
-    }
+    written.keep(spans);
     let changed = redacted != *string;
     *string = redacted;
     changed
 }
 
-/// Writes `value` to `out` as [`Value::to_string`] does, putting in `kept`
-/// where each value [`Redactor::keeps`] or `written` leaves whole is, and
-/// each span of a string that [`Redactor::kept`] or `written` leaves whole,
-/// escaped as it is written.
+/// Writes `value`, at `at`, to `out` as [`Value::to_string`] does, putting
+/// in `kept` where each field `written` leaves whole is, and each span of a
+/// string it leaves whole, escaped as it is written.
 fn encode(
     value: &Value,
-    redactor: &impl Redactor,
     written: &Written,
+    at: &mut Vec<Step>,
     out: &mut String,
     kept: &mut Vec<Range<usize>>,
 ) {
     match value {
         Value::Array(items) => {
             out.push('[');
-            for (at, item) in items.iter().enumerate() {
-                if at > 0 {
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
                     out.push(',');
                 }
-                encode(item, redactor, written, out, kept);
+                at.push(Step::Index(index));
+                encode(item, written, at, out, kept);
+                at.pop();
             }
             out.push(']');
         }
         Value::Object(fields) => {
             out.push('{');
-            for (at, (key, field)) in fields.iter().enumerate() {
-                if at > 0 {
+            for (index, (key, field)) in fields.iter().enumerate() {
+                if index > 0 {
                     out.push(',');
                 }
                 out.push_str(&Value::String(key.clone()).to_string());
                 out.push(':');
                 let start = out.len();
-                let exempt = || {
-                    let mut fields = written.fields.iter();
-                    fields.any(|(name, kept)| name == key && kept == field)
-                };
-                match redactor.keeps(fields, key) || exempt() {
+                at.push(Step::Key(key.clone()));
+                match written.fields.contains(at.as_slice()) {
                     true => {
                         out.push_str(&field.to_string());
                         kept.push(start..out.len());
                     }
-                    false => encode(field, redactor, written, out, kept),
+                    false => encode(field, written, at, out, kept),
                 }
+                at.pop();
             }
             out.push('}');
         }
         Value::String(string) => {
-            let spans = match written.spans.get(string) {
-                Some(spans) => valid(string, spans),
-                None => valid(string, redactor.kept(string).as_slice()),
-            };
+            let spans = written.spans.get(at.as_slice());
+            let spans = valid(string, spans.map_or(&[], Vec::as_slice));
             // JSON escapes each character alone, so the pieces escaped one
             // by one join as the whole string escaped.
             let escaped = |text: &str, out: &mut String| {

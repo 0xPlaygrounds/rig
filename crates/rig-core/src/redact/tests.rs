@@ -698,3 +698,34 @@ fn what_is_kept_stays_kept_when_what_told_it_is_redacted() {
         json!({ "url": format!("data:text/<known>;<known>,{body}") })
     );
 }
+
+/// What the redactor keeps is kept where it is, not wherever an equal value
+/// is: a plain field beside a kept one of the same value is searched in the
+/// JSON text around it. A kept field whose key is redacted stays kept.
+#[test]
+fn what_is_kept_is_kept_where_it_is_and_under_a_new_key() {
+    let known = r#":"YWJjZGVm"}"#;
+    let media = json!({ "type": "base64", "value": "YWJjZGVm", "DB_PASSWORD": "correct-horse" });
+    let mut value = json!({ "args": json!([media, { "value": "YWJjZGVm" }]).to_string() });
+    let mut watching = Watching {
+        known,
+        seen: Vec::new(),
+    };
+    assert!(json_with(&mut value, &mut watching));
+    let args = value
+        .get("args")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        args.matches("YWJjZGVm").count() == 1 && args.contains("<known>"),
+        "{args}"
+    );
+
+    let body = "AKIA0123456789ABCDEF";
+    let mut value = json!({ "args": json!({ "kept": body }).to_string() });
+    assert!(json_with(&mut value, &mut Knowing("kept")));
+    assert_eq!(
+        value,
+        json!({ "args": json!({ "<known>": body }).to_string() })
+    );
+}

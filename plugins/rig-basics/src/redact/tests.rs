@@ -1742,15 +1742,52 @@ fn a_data_url_under_a_secret_name_keeps_its_base64_through_both_passes() {
     assert_eq!(secrets.redacted(&other), Redaction::Unchanged);
 }
 
+/// A known secret that is a `data:` URL's header leaves its base64 whole
+/// on both passes, typed and streamed, under a key named as a secret and
+/// not: the second pass reads the data as given, header and all.
+#[test]
+fn a_known_header_leaves_the_base64_whole_on_both_passes() {
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=data:image/png");
+    let url = "data:image/png;base64,AKIA0123456789ABCDEF";
+    let shown = "‹SECRET_1›;base64,AKIA0123456789ABCDEF";
+    let given = json!({ "API_KEY": url, "url": url });
+    let redacted = json!({ "API_KEY": shown, "url": shown });
+    assert_eq!(
+        secrets.redacted(&given),
+        Redaction::Redacted(redacted.clone())
+    );
+    let mut held = Held::Arguments(given.to_string());
+    let sent = held.finish(&secrets);
+    let sent = sent.and_then(|sent| serde_json::from_str::<Value>(&sent).ok());
+    assert_eq!(sent, Some(redacted));
+}
+
 /// Streamed arguments that are a JSON string are redacted as the text it
-/// reads as: an escape hides a key from their raw text.
+/// reads as: an escape hides a key, or the rest of one, from their raw
+/// text, and their quote a `data:` URL, whose base64 stays whole.
 #[test]
 fn streamed_arguments_that_are_a_json_string_are_redacted_as_it_reads() {
-    let secrets = Secrets::default();
-    let mut held =
-        Held::Arguments(r#""key \u0067hp_abcdefghijklmnopqrstuvwxyz0123456789""#.to_owned());
-    assert_eq!(
-        held.finish(&secrets).as_deref(),
-        Some(r#""key ‹SECRET_1›""#)
-    );
+    let cases = [
+        (
+            r#""key \u0067hp_abcdefghijklmnopqrstuvwxyz0123456789""#,
+            r#""key ‹SECRET_1›""#,
+        ),
+        (
+            r#""ghp_abcdefghijklmnopqrstuvwxyz0123456789\u0061bcdef""#,
+            r#""‹SECRET_1›""#,
+        ),
+        (
+            r#""data:image/png;base64,AKIA0123456789ABCDEF""#,
+            r#""data:image/png;base64,AKIA0123456789ABCDEF""#,
+        ),
+    ];
+    for (given, sent) in cases {
+        let mut held = Held::Arguments(given.to_owned());
+        assert_eq!(
+            held.finish(&Secrets::default()).as_deref(),
+            Some(sent),
+            "{given}"
+        );
+    }
 }

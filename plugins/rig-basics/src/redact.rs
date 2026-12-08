@@ -311,13 +311,9 @@ impl Secrets {
         let Ok(given) = serde_json::to_value(data) else {
             return Redaction::Unrepresentable;
         };
-        let mut redacted = given.clone();
-        if !json(self, &mut redacted) {
+        let Some(mut redacted) = twice(self, &given) else {
             return Redaction::Unchanged;
-        }
-        // Again, for a secret a later string taught to show bare in an
-        // earlier one.
-        json(self, &mut redacted);
+        };
         if rig_core::json_utils::from_value::<T>(&redacted).is_err() {
             let mut strings = Vec::new();
             changed(&given, &redacted, String::new(), &mut strings);
@@ -523,6 +519,21 @@ fn changed(before: &Value, after: &Value, at: String, out: &mut Vec<String>) {
 /// known secret could match them by chance and break them.
 fn json(secrets: &Secrets, value: &mut Value) -> bool {
     redact::json_with(value, &mut &*secrets)
+}
+
+/// `given` redacted as [`json`] redacts it, and once more as given when
+/// that changed it, for a secret a later string taught to show bare in an
+/// earlier one: what told the first pass to leave a part whole, such as a
+/// `data:` URL's header, may itself have been redacted. `None` when it held
+/// no secret.
+fn twice(secrets: &Secrets, given: &Value) -> Option<Value> {
+    let mut redacted = given.clone();
+    if !json(secrets, &mut redacted) {
+        return None;
+    }
+    redacted.clone_from(given);
+    json(secrets, &mut redacted);
+    Some(redacted)
 }
 
 impl Redactor for &Secrets {
@@ -1131,10 +1142,10 @@ impl Held {
 
     /// What it still holds, redacted: arguments as the JSON text a string
     /// holds is ([`redact::json_with`]), so a secret only their raw text
-    /// holds or their syntax splits is found too, and a JSON string as the
-    /// text it reads as too; arguments that are no JSON, of a call that
-    /// fails, as text. `None` when arguments that read as JSON no longer do
-    /// once redacted.
+    /// holds or their syntax splits is found too, a JSON string as the item
+    /// of a JSON array, so it is redacted as the text it reads as first;
+    /// arguments that are no JSON, of a call that fails, as text. `None`
+    /// when arguments that read as JSON no longer do once redacted.
     fn finish(&mut self, secrets: &Secrets) -> Option<String> {
         match self {
             Self::Text(text, start) | Self::Reasoning(text, start) => {
@@ -1143,26 +1154,24 @@ impl Held {
                 Some(secrets.text(&rest).into_owned())
             }
             Self::Arguments(given) => {
-                let reads = |text: &str| serde_json::from_str::<Value>(text).is_ok();
-                let read = reads(given);
-                let mut arguments = Value::String(std::mem::take(given));
-                // Again, for a secret a later string taught to show bare in
-                // an earlier one.
-                if json(secrets, &mut arguments) {
-                    json(secrets, &mut arguments);
-                }
-                let Value::String(mut arguments) = arguments else {
-                    return None;
-                };
+                let given = std::mem::take(given);
                 // A JSON string's escapes, such as `\u0041`, hide from its
-                // raw text a secret it reads as.
-                if let Ok(mut scalar @ Value::String(_)) = serde_json::from_str(&arguments)
-                    && json(secrets, &mut scalar)
-                {
-                    json(secrets, &mut scalar);
-                    arguments = scalar.to_string();
+                // raw text a secret it reads as, and its quote a `data:` URL.
+                if serde_json::from_str::<String>(&given).is_ok() {
+                    let listed = Value::String(format!("[{given}]"));
+                    let Some(Value::String(listed)) = twice(secrets, &listed) else {
+                        return Some(given);
+                    };
+                    let item = listed.strip_prefix('[')?.strip_suffix(']')?;
+                    let reads = serde_json::from_str::<String>(item).is_ok();
+                    return reads.then(|| item.to_owned());
                 }
-                (!read || reads(&arguments)).then_some(arguments)
+                let reads = |text: &str| serde_json::from_str::<Value>(text).is_ok();
+                let Some(Value::String(arguments)) = twice(secrets, &Value::String(given.clone()))
+                else {
+                    return Some(given);
+                };
+                (!reads(&given) || reads(&arguments)).then_some(arguments)
             }
         }
     }
