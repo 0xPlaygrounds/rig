@@ -559,11 +559,12 @@ impl Redactor for &Secrets {
     /// placeholders across the URL so redacting a value again still leaves
     /// its base64 whole.
     fn kept(&self, text: &str) -> Option<Range<usize>> {
-        if let Some((header, encoded)) = text.split_once(";base64,")
-            && is_base64(encoded)
-            && (header.starts_with("data:") || self.reveal(header).starts_with("data:"))
-        {
-            return Some(text.len() - encoded.len()..text.len());
+        if let Some((header, encoded)) = text.split_once(";base64,") {
+            let is_data = header.starts_with("data:") || self.reveal(header).starts_with("data:");
+            return (is_data && is_base64(encoded)).then(|| text.len() - encoded.len()..text.len());
+        }
+        if !text.contains("‹SECRET_") {
+            return None;
         }
         let revealed = self.reveal(text);
         let (_, encoded) = revealed.strip_prefix("data:")?.split_once(";base64,")?;
