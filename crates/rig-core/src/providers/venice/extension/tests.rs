@@ -2,104 +2,72 @@
 //! a recorded reply. The encoder tests are unit tests because no recording
 //! sends typed provider options.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::*;
+use crate::completion::ProviderOptions;
 use crate::providers::openai::wire::{Chat, OpenAIConfig, VENICE};
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, recorded_reply, reply_of,
 };
 
 fn chat_wire() -> Chat {
     OpenAIConfig::with_key(&VENICE, "key").chat("qwen3-5-9b")
 }
 
-fn parameters(parameters: VeniceParameters) -> Value {
-    body_with::<VeniceExt, _>(
-        &chat_wire(),
-        &VeniceOptions::new().venice_parameters(parameters),
-    )["venice_parameters"]
-        .clone()
+/// Every key, set.
+fn every_key() -> ProviderOptions {
+    ProviderOptions::new()
+        .set(PROMPT_CACHE_KEY, "k1")
+        .set(CHARACTER_SLUG, "alan-watts")
+        .set(STRIP_THINKING_RESPONSE, true)
+        .set(ENABLE_WEB_SEARCH, WebSearchMode::On)
+        .set(ENABLE_WEB_SCRAPING, true)
+        .set(ENABLE_X_SEARCH, true)
+        .set(ENABLE_WEB_CITATIONS, true)
+        .set(INCLUDE_SEARCH_RESULTS_IN_STREAM, true)
+        .set(RETURN_SEARCH_RESULTS_AS_DOCUMENTS, true)
+        .set(INCLUDE_VENICE_SYSTEM_PROMPT, false)
 }
 
 #[test]
-fn character_slug_lands_under_venice_parameters() {
-    let sent = parameters(VeniceParameters::new().character_slug("alan-watts"));
-    assert_eq!(sent, json!({"character_slug": "alan-watts"}));
-}
-
-#[test]
-fn strip_thinking_response_lands_under_venice_parameters() {
-    let sent = parameters(VeniceParameters::new().strip_thinking_response(true));
-    assert_eq!(sent, json!({"strip_thinking_response": true}));
-}
-
-#[test]
-fn enable_web_search_lands_under_venice_parameters() {
-    let sent = parameters(VeniceParameters::new().enable_web_search(WebSearchMode::On));
-    assert_eq!(sent, json!({"enable_web_search": "on"}));
-}
-
-#[test]
-fn enable_web_scraping_lands_under_venice_parameters() {
-    let sent = parameters(VeniceParameters::new().enable_web_scraping(true));
-    assert_eq!(sent, json!({"enable_web_scraping": true}));
-}
-
-#[test]
-fn enable_x_search_lands_under_venice_parameters() {
-    let sent = parameters(VeniceParameters::new().enable_x_search(true));
-    assert_eq!(sent, json!({"enable_x_search": true}));
-}
-
-#[test]
-fn enable_web_citations_lands_under_venice_parameters() {
-    let sent = parameters(VeniceParameters::new().enable_web_citations(true));
-    assert_eq!(sent, json!({"enable_web_citations": true}));
-}
-
-#[test]
-fn include_search_results_in_stream_lands_under_venice_parameters() {
-    let sent = parameters(VeniceParameters::new().include_search_results_in_stream(true));
-    assert_eq!(sent, json!({"include_search_results_in_stream": true}));
-}
-
-#[test]
-fn return_search_results_as_documents_lands_under_venice_parameters() {
-    let sent = parameters(VeniceParameters::new().return_search_results_as_documents(true));
-    assert_eq!(sent, json!({"return_search_results_as_documents": true}));
-}
-
-#[test]
-fn include_venice_system_prompt_lands_under_venice_parameters() {
-    let sent = parameters(VeniceParameters::new().include_venice_system_prompt(false));
-    assert_eq!(sent, json!({"include_venice_system_prompt": false}));
-}
-
-#[test]
-fn prompt_cache_key_lands_at_top_level() {
-    let body =
-        body_with::<VeniceExt, _>(&chat_wire(), &VeniceOptions::new().prompt_cache_key("k1"));
+fn parameter_keys_land_under_venice_parameters() {
+    let body = body_of(&chat_wire(), every_key());
     assert_eq!(body["prompt_cache_key"], "k1");
+    assert_eq!(
+        body["venice_parameters"],
+        json!({
+            "character_slug": "alan-watts",
+            "strip_thinking_response": true,
+            "enable_web_search": "on",
+            "enable_web_scraping": true,
+            "enable_x_search": true,
+            "enable_web_citations": true,
+            "include_search_results_in_stream": true,
+            "return_search_results_as_documents": true,
+            "include_venice_system_prompt": false
+        })
+    );
+}
+
+/// A run's parameter replaces the agent's at its own pointer and keeps the
+/// agent's others in the same block.
+#[test]
+fn an_overlay_keeps_the_other_parameters() {
+    let agent = ProviderOptions::new()
+        .set(ENABLE_WEB_SEARCH, WebSearchMode::Auto)
+        .set(CHARACTER_SLUG, "alan-watts");
+    let run = ProviderOptions::new().set(ENABLE_WEB_SEARCH, WebSearchMode::Off);
+    let body = body_of(&chat_wire(), agent.overlay(&run));
+    assert_eq!(
+        body["venice_parameters"],
+        json!({"character_slug": "alan-watts", "enable_web_search": "off"})
+    );
 }
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let options = VeniceOptions::new()
-        .prompt_cache_key("k")
-        .venice_parameters(
-            VeniceParameters::new()
-                .character_slug("c")
-                .strip_thinking_response(true)
-                .enable_web_search(WebSearchMode::Auto)
-                .enable_web_scraping(true)
-                .enable_x_search(true)
-                .enable_web_citations(true)
-                .include_search_results_in_stream(true)
-                .return_search_results_as_documents(true)
-                .include_venice_system_prompt(true),
-        );
-    assert_no_reserved_leaf::<VeniceExt, _>(&[chat_wire()], &options);
+    assert_keys_reserve_no_leaf(&[chat_wire()], VeniceExt::PROVIDER, &every_key());
 }
 
 #[tokio::test]

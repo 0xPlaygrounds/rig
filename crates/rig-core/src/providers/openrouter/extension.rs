@@ -5,26 +5,28 @@
 //! ```
 //! use rig_core::completion::CompletionRequest;
 //! use rig_core::providers::openrouter::extension::{
-//!     ModelFallbacks, OpenRouterOptions, ProviderPreferences,
+//!     self as openrouter, ModelFallbacks, ProviderPreferences,
 //! };
 //!
 //! # fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let options = OpenRouterOptions::new()
-//!     .provider(ProviderPreferences::new().only(["anthropic"]).zdr(true))
-//!     .models(ModelFallbacks::new(["openai/gpt-4o-mini"])?);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .opt(
+//!         openrouter::PROVIDER,
+//!         ProviderPreferences::new().only(["anthropic"]).zdr(true),
+//!     )
+//!     .opt(openrouter::MODELS, ModelFallbacks::new(["openai/gpt-4o-mini"])?);
 //! # let _ = request;
 //! # Ok(())
 //! # }
 //! ```
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{
+    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
+};
 use crate::message::Api;
 
 /// OpenRouter's extension marker.
@@ -33,76 +35,56 @@ pub struct OpenRouterExt;
 
 impl ProviderExtension for OpenRouterExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = OpenRouterOptions;
     type Extras = OpenRouterExtras;
 }
 
-/// OpenRouter's request options, all sent on every route.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OpenRouterOptions {
-    /// The fields every route takes.
-    #[serde(rename = "*")]
-    pub shared: OpenRouterShared,
+/// The keys OpenRouter takes, on every route.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenRouterShared(());
+
+impl Supports<OpenRouterShared> for OpenRouterExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// The fields OpenRouter takes on every route.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OpenRouterShared {
-    /// Which upstream providers may serve the request, and in what order.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ProviderPreferences>,
-    /// The models tried after the request's own, in order.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub models: Option<ModelFallbacks>,
-    /// Plugins such as `{"id": "web"}`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub plugins: Vec<Value>,
-    /// Groups requests into one session in OpenRouter's logs.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// String pairs attached to the request.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, String>,
-    /// Reasoning fields sent beside the mapped effort.
-    #[serde(skip_serializing_if = "ReasoningExtra::is_empty")]
-    pub reasoning: ReasoningExtra,
-    /// Sample from the `k` most likely tokens.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<u32>,
-    /// The minimum probability of a token, relative to the most likely one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_p: Option<f64>,
-    /// Top-a sampling.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_a: Option<f64>,
-    /// Penalizes tokens already in the prompt and the output.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repetition_penalty: Option<f64>,
-    /// A stable id of the end user.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
+impl OptionSchema for OpenRouterShared {
+    type Provider = OpenRouterExt;
 }
 
-/// The `reasoning` fields OpenRouter takes beside the effort or budget the
-/// generation options map.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ReasoningExtra {
-    /// Reason, but leave the reasoning out of the reply.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exclude: Option<bool>,
-    /// How much of the reasoning the reply summarizes.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<ReasoningSummary>,
-}
-
-impl ReasoningExtra {
-    fn is_empty(&self) -> bool {
-        self.exclude.is_none() && self.summary.is_none()
-    }
-}
+/// `provider`: which upstream providers may serve the request, and in what
+/// order.
+pub const PROVIDER: Opt<OpenRouterShared, ProviderPreferences> =
+    Opt::new(OpenRouterShared(()), &["provider"]);
+/// `models`: the models tried after the request's own, in order.
+pub const MODELS: Opt<OpenRouterShared, ModelFallbacks> =
+    Opt::new(OpenRouterShared(()), &["models"]);
+/// `plugins`: plugins such as `{"id": "web"}`.
+pub const PLUGINS: Opt<OpenRouterShared, Vec<Value>> = Opt::new(OpenRouterShared(()), &["plugins"]);
+/// `session_id`: groups requests into one session in OpenRouter's logs.
+pub const SESSION_ID: Opt<OpenRouterShared, String> =
+    Opt::new(OpenRouterShared(()), &["session_id"]);
+/// `metadata`: string pairs attached to the request.
+pub const METADATA: MapOpt<OpenRouterShared, String, String> =
+    MapOpt::new(OpenRouterShared(()), &["metadata"]);
+/// `reasoning.exclude`: reason, but leave the reasoning out of the reply.
+/// Sent beside the effort or budget the generation options map.
+pub const REASONING_EXCLUDE: Opt<OpenRouterShared, bool> =
+    Opt::new(OpenRouterShared(()), &["reasoning", "exclude"]);
+/// `reasoning.summary`: how much of the reasoning the reply summarizes.
+pub const REASONING_SUMMARY: Opt<OpenRouterShared, ReasoningSummary> =
+    Opt::new(OpenRouterShared(()), &["reasoning", "summary"]);
+/// `top_k`: sample from the `k` most likely tokens.
+pub const TOP_K: Opt<OpenRouterShared, u32> = Opt::new(OpenRouterShared(()), &["top_k"]);
+/// `min_p`: the minimum probability of a token, relative to the most likely
+/// one.
+pub const MIN_P: Opt<OpenRouterShared, f64> = Opt::new(OpenRouterShared(()), &["min_p"]);
+/// `top_a`: top-a sampling.
+pub const TOP_A: Opt<OpenRouterShared, f64> = Opt::new(OpenRouterShared(()), &["top_a"]);
+/// `repetition_penalty`: penalizes tokens already in the prompt and the
+/// output.
+pub const REPETITION_PENALTY: Opt<OpenRouterShared, f64> =
+    Opt::new(OpenRouterShared(()), &["repetition_penalty"]);
+/// `user`: a stable id of the end user.
+pub const USER: Opt<OpenRouterShared, String> = Opt::new(OpenRouterShared(()), &["user"]);
 
 /// How much of the reasoning a reply summarizes.
 #[non_exhaustive]
@@ -115,89 +97,6 @@ pub enum ReasoningSummary {
     Concise,
     /// A detailed summary.
     Detailed,
-}
-
-impl OpenRouterOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Route by `preferences`.
-    pub fn provider(mut self, preferences: ProviderPreferences) -> Self {
-        self.shared.provider = Some(preferences);
-        self
-    }
-
-    /// Fall back to `models`, in order, after the request's own model.
-    pub fn models(mut self, models: ModelFallbacks) -> Self {
-        self.shared.models = Some(models);
-        self
-    }
-
-    /// Add `plugin`, such as `{"id": "web"}`.
-    pub fn plugin(mut self, plugin: Value) -> Self {
-        self.shared.plugins.push(plugin);
-        self
-    }
-
-    /// Group the request under session `id`.
-    pub fn session_id(mut self, id: impl Into<String>) -> Self {
-        self.shared.session_id = Some(id.into());
-        self
-    }
-
-    /// Attach the metadata pair `key`, `value`.
-    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.shared.metadata.insert(key.into(), value.into());
-        self
-    }
-
-    /// Reason but leave the reasoning out of the reply when `exclude`.
-    pub fn reasoning_exclude(mut self, exclude: bool) -> Self {
-        self.shared.reasoning.exclude = Some(exclude);
-        self
-    }
-
-    /// Summarize the reasoning at `summary`.
-    pub fn reasoning_summary(mut self, summary: ReasoningSummary) -> Self {
-        self.shared.reasoning.summary = Some(summary);
-        self
-    }
-
-    /// Sample from the `k` most likely tokens.
-    pub fn top_k(mut self, k: u32) -> Self {
-        self.shared.top_k = Some(k);
-        self
-    }
-
-    /// Set the minimum relative token probability.
-    pub fn min_p(mut self, p: f64) -> Self {
-        self.shared.min_p = Some(p);
-        self
-    }
-
-    /// Set top-a sampling.
-    pub fn top_a(mut self, a: f64) -> Self {
-        self.shared.top_a = Some(a);
-        self
-    }
-
-    /// Set the repetition penalty.
-    pub fn repetition_penalty(mut self, penalty: f64) -> Self {
-        self.shared.repetition_penalty = Some(penalty);
-        self
-    }
-
-    /// Name the end user.
-    pub fn user(mut self, user: impl Into<String>) -> Self {
-        self.shared.user = Some(user.into());
-        self
-    }
-}
-
-impl ExtensionOptions for OpenRouterOptions {
-    type Ext = OpenRouterExt;
 }
 
 /// A non-empty list of fallback models.

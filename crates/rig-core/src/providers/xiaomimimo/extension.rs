@@ -18,7 +18,7 @@
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{NoOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 use crate::providers::anthropic::extension::MessagesStop;
 
@@ -28,7 +28,6 @@ pub struct XiaomiMimoExt;
 
 impl ProviderExtension for XiaomiMimoExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = NoOptions<Self>;
     type Extras = XiaomiMimoExtras;
 }
 

@@ -113,6 +113,35 @@ impl rest::GenerateContentWire for GenerateContent {
     fn wire_facts(&self) -> &rig_core::catalog::ModelFacts {
         &self.facts
     }
+
+    /// The proto declares no `store` or `labels` and no
+    /// `HARM_CATEGORY_JAILBREAK`.
+    fn refused_fields(
+        &self,
+        _request: &CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        let jailbreak = fields
+            .get("safetySettings")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|settings| {
+                settings.iter().any(|setting| {
+                    setting.get("category").and_then(serde_json::Value::as_str)
+                        == Some("HARM_CATEGORY_JAILBREAK")
+                })
+            });
+        [
+            ("store", "the Gemini gRPC request declares no `store`"),
+            ("labels", "the Gemini gRPC request declares no `labels`"),
+        ]
+        .into_iter()
+        .chain(jailbreak.then_some((
+            "safetySettings",
+            "the Gemini gRPC proto declares no HARM_CATEGORY_JAILBREAK",
+        )))
+        .map(|(field, reason)| (field, reason.to_owned()))
+        .collect()
+    }
 }
 
 impl Transport<GenerateContent> for GeminiGrpc {

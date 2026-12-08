@@ -16,7 +16,10 @@ use crate::handlers::Handlers;
 use rig_core::serve::adapters::{ModelAdapter, RetrieveAdapter};
 use rig_core::serve::{ErasedHandler, Recorder};
 use rig_core::{
-    completion::{Document, ModelRef, ProviderToolDefinition},
+    completion::{
+        Document, IntoOpt, MapOptionKey, ModelRef, OptionKey, ProviderOptions,
+        ProviderToolDefinition,
+    },
     effect::{HandlerKey, Key, RetrieveQuery},
     vector_store::{VectorSearchRequest, VectorStoreIndex, request::DynamicSearchFilter},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
@@ -271,31 +274,46 @@ impl AgentBuilder {
     /// Set the typed per-provider options every request of this agent
     /// carries. A run's
     /// [`AgentRunner::provider_options`](crate::agent::AgentRunner::provider_options)
-    /// replaces the entry of each provider it names.
+    /// replaces each value it sets and keeps the others.
     ///
-    /// Calls apply in order: this replaces every entry, so an entry set by
-    /// an earlier [`Self::provider_option`] is lost, and a later
-    /// [`Self::provider_option`] replaces its provider's entry on top.
-    pub fn provider_options(mut self, options: rig_core::completion::ProviderOptions) -> Self {
+    /// Calls apply in order: this replaces every entry, so a value set by
+    /// an earlier [`Self::opt`] is lost, and a later [`Self::opt`] sets its
+    /// value on top.
+    pub fn provider_options(mut self, options: ProviderOptions) -> Self {
         self.config.spec_mut().provider_options = options;
         self
     }
 
-    /// Store `options` as the entry of their provider
-    /// ([`ExtensionOptions::Ext`](rig_core::completion::ExtensionOptions::Ext))
-    /// in the provider options every request of this agent carries,
-    /// replacing that provider's entry and keeping every other
-    /// ([`ProviderOptions::set`](rig_core::completion::ProviderOptions::set)).
-    /// Options that do not serialize fail each request's encode. A
-    /// third-party provider reusing a built-in options type needs
-    /// [`ProviderOptions::with::<P>`](rig_core::completion::ProviderOptions::with)
-    /// and [`Self::provider_options`]: this stores under the built-in key.
-    pub fn provider_option<O: rig_core::completion::ExtensionOptions>(
+    /// Set the typed provider option `key` to `value` on every request of
+    /// this agent ([`ProviderOptions::set`]). A value that does not
+    /// serialize fails each request's encode.
+    pub fn opt<K: OptionKey>(mut self, key: K, value: impl IntoOpt<K::Value>) -> Self {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).set(key, value);
+        self
+    }
+
+    /// Append `item` to the typed list option `key` on every request of
+    /// this agent ([`ProviderOptions::push`]).
+    pub fn push_opt<K, T>(mut self, key: K, item: impl IntoOpt<T>) -> Self
+    where
+        K: OptionKey<Value = Vec<T>>,
+    {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).push(key, item);
+        self
+    }
+
+    /// Set entry `name` of the typed map option `key` on every request of
+    /// this agent ([`ProviderOptions::insert`]).
+    pub fn insert_opt<M: MapOptionKey>(
         mut self,
-        options: O,
+        key: M,
+        name: impl IntoOpt<M::Key>,
+        value: impl IntoOpt<M::Value>,
     ) -> Self {
-        self.config.spec_mut().provider_options =
-            std::mem::take(&mut self.config.spec_mut().provider_options).set(options);
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
         self
     }
 

@@ -10,13 +10,13 @@ use serde_json::json;
 
 #[test]
 fn a_fully_set_section_serializes_under_the_responses_route() {
-    let options = ChatGptOptions::default()
-        .prompt_cache_key("conversation-1")
-        .client_metadata("originator", "rig")
-        .access_programs(AccessPrograms::cyber(CyberAccess::Standard));
     let entry = ProviderOptions::new()
-        .with::<ChatGptExt>(&options)
-        .expect("the options are sections");
+        .set(PROMPT_CACHE_KEY, "conversation-1")
+        .insert(CLIENT_METADATA, "originator", "rig")
+        .set(
+            ACCESS_PROGRAMS,
+            AccessPrograms::cyber(CyberAccess::Standard),
+        );
     let sections = serde_json::to_value(entry.get::<ChatGptExt>()).expect("the sections serialize");
     assert_eq!(
         sections,

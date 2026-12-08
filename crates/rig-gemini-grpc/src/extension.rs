@@ -1,99 +1,90 @@
 //! Typed request options and reply extras for the Gemini gRPC API, keyed by
-//! `"gemini-grpc"`. [`GeminiGrpcOptions`] carries the Gemini API's
-//! [`GeminiOptions`], of which the gRPC request sends the GenerateContent
-//! fields its proto declares; [`GeminiGrpcExtras`] reads its reply.
+//! `"gemini-grpc"`. It takes the Gemini API's shared, `generationConfig` and
+//! GenerateContent keys. The ones its proto declares are re-exported here,
+//! bound to [`GeminiGrpcExt`]; the wire refuses the shared `store` and
+//! `labels`, set with `.on::<GeminiGrpcExt>()`, and a
+//! `HARM_CATEGORY_JAILBREAK` safety setting through the request's
+//! unsupported-option policy. [`GeminiGrpcExtras`] reads its reply.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::gemini::extension::{
-//!     GeminiOptions, GenerateContentOptions, GenerationConfig,
-//! };
-//! use rig_gemini_grpc::extension::GeminiGrpcOptions;
+//! use rig_gemini_grpc::extension as grpc;
 //!
-//! let options = GeminiOptions::new().generate_content(
-//!     GenerateContentOptions::new().generation_config(GenerationConfig::new().top_k(40)),
-//! );
-//! let request =
-//!     CompletionRequest::new("hi").provider_option(GeminiGrpcOptions::from(options));
+//! let request = CompletionRequest::new("hi").opt(grpc::TOP_K, 40);
 //! # let _ = request;
 //! ```
 
-use rig_core::completion::{
-    CompletionRequest, ExtensionOptions, ProviderExtension, ReplayTarget, ReplyExtras,
-};
+use rig_core::completion::{BoundOpt, ProviderExtension, ReplyExtras, SHARED, Supports};
 use rig_core::message::Api;
 use rig_core::providers::gemini::extension::{
-    CitationMetadata, GeminiExtras, GeminiOptions, GroundingMetadata, HarmCategory, LogprobsResult,
-    ModalityTokenCount, PromptFeedback, SafetyRating,
+    self as gemini, CandidateCount, CitationMetadata, GeminiExtras, GeminiGenerateContent,
+    GeminiShared, GenerationConfig, GroundingMetadata, ImageConfig, LogprobsResult,
+    MediaResolution, ModalityTokenCount, PromptFeedback, ResponseModality, SafetyRating,
+    SafetySetting, SpeechConfig,
 };
 use rig_core::serde::de::Error as _;
-use rig_core::serde::{Serialize, Serializer};
 use serde_json::Value;
 
 /// The API name of the gRPC route, the GenerateContent one.
 const API: &str = "gemini.generate_content";
 
-/// The Gemini gRPC API's extension: [`GeminiGrpcOptions`] and
+/// The Gemini gRPC API's extension: the Gemini API's keys and
 /// [`GeminiGrpcExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GeminiGrpcExt;
 
 impl ProviderExtension for GeminiGrpcExt {
     const PROVIDER: &'static str = crate::completion::PROVIDER_NAME;
-    type Options = GeminiGrpcOptions;
     type Extras = GeminiGrpcExtras;
 }
 
-/// The Gemini API's options, sent over gRPC: its `"*"` and
-/// `gemini.generate_content` sections, serialized as they are. The proto
-/// declares no `store` or `labels` and no `HARM_CATEGORY_JAILBREAK`, so
-/// those go through the request's unsupported-option policy.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GeminiGrpcOptions(pub GeminiOptions);
-
-impl From<GeminiOptions> for GeminiGrpcOptions {
-    fn from(options: GeminiOptions) -> Self {
-        Self(options)
-    }
+impl Supports<GeminiShared> for GeminiGrpcExt {
+    const SECTION: &'static str = SHARED;
 }
 
-impl Serialize for GeminiGrpcOptions {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
+impl Supports<GenerationConfig> for GeminiGrpcExt {
+    const SECTION: &'static str = API;
 }
 
-impl ExtensionOptions for GeminiGrpcOptions {
-    type Ext = GeminiGrpcExt;
-
-    fn unsupported(
-        &self,
-        _target: &dyn ReplayTarget,
-        _request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        let mut refused = vec![
-            (
-                "store",
-                "the Gemini gRPC request declares no `store`".to_owned(),
-            ),
-            (
-                "labels",
-                "the Gemini gRPC request declares no `labels`".to_owned(),
-            ),
-        ];
-        let settings = &self.0.generate_content.safety_settings;
-        if settings
-            .iter()
-            .any(|setting| setting.category == HarmCategory::Jailbreak)
-        {
-            refused.push((
-                "safetySettings",
-                "the Gemini gRPC proto declares no HARM_CATEGORY_JAILBREAK".to_owned(),
-            ));
-        }
-        refused
-    }
+impl Supports<GeminiGenerateContent> for GeminiGrpcExt {
+    const SECTION: &'static str = API;
 }
+
+/// Gemini's [`INCLUDE_THOUGHTS`](gemini::INCLUDE_THOUGHTS) on the gRPC API.
+pub const INCLUDE_THOUGHTS: BoundOpt<GeminiGrpcExt, bool> = gemini::INCLUDE_THOUGHTS.on();
+/// Gemini's [`TOP_K`](gemini::TOP_K) on the gRPC API.
+pub const TOP_K: BoundOpt<GeminiGrpcExt, u32> = gemini::TOP_K.on();
+/// Gemini's [`PRESENCE_PENALTY`](gemini::PRESENCE_PENALTY) on the gRPC API.
+pub const PRESENCE_PENALTY: BoundOpt<GeminiGrpcExt, f64> = gemini::PRESENCE_PENALTY.on();
+/// Gemini's [`FREQUENCY_PENALTY`](gemini::FREQUENCY_PENALTY) on the gRPC API.
+pub const FREQUENCY_PENALTY: BoundOpt<GeminiGrpcExt, f64> = gemini::FREQUENCY_PENALTY.on();
+/// Gemini's [`RESPONSE_LOGPROBS`](gemini::RESPONSE_LOGPROBS) on the gRPC API.
+pub const RESPONSE_LOGPROBS: BoundOpt<GeminiGrpcExt, bool> = gemini::RESPONSE_LOGPROBS.on();
+/// Gemini's [`LOGPROBS`](gemini::LOGPROBS) on the gRPC API.
+pub const LOGPROBS: BoundOpt<GeminiGrpcExt, u32> = gemini::LOGPROBS.on();
+/// Gemini's [`CANDIDATE_COUNT`](gemini::CANDIDATE_COUNT) on the gRPC API.
+pub const CANDIDATE_COUNT: BoundOpt<GeminiGrpcExt, CandidateCount> = gemini::CANDIDATE_COUNT.on();
+/// Gemini's [`RESPONSE_MODALITIES`](gemini::RESPONSE_MODALITIES) on the gRPC
+/// API.
+pub const RESPONSE_MODALITIES: BoundOpt<GeminiGrpcExt, Vec<ResponseModality>> =
+    gemini::RESPONSE_MODALITIES.on();
+/// Gemini's [`IMAGE_CONFIG`](gemini::IMAGE_CONFIG) on the gRPC API.
+pub const IMAGE_CONFIG: BoundOpt<GeminiGrpcExt, ImageConfig> = gemini::IMAGE_CONFIG.on();
+/// Gemini's [`generate_content::SPEECH_CONFIG`](gemini::generate_content::SPEECH_CONFIG)
+/// on the gRPC API.
+pub const SPEECH_CONFIG: BoundOpt<GeminiGrpcExt, SpeechConfig> =
+    gemini::generate_content::SPEECH_CONFIG.on();
+/// Gemini's [`MEDIA_RESOLUTION`](gemini::MEDIA_RESOLUTION) on the gRPC API.
+pub const MEDIA_RESOLUTION: BoundOpt<GeminiGrpcExt, MediaResolution> =
+    gemini::MEDIA_RESOLUTION.on();
+/// Gemini's [`ENABLE_ENHANCED_CIVIC_ANSWERS`](gemini::ENABLE_ENHANCED_CIVIC_ANSWERS)
+/// on the gRPC API.
+pub const ENABLE_ENHANCED_CIVIC_ANSWERS: BoundOpt<GeminiGrpcExt, bool> =
+    gemini::ENABLE_ENHANCED_CIVIC_ANSWERS.on();
+/// Gemini's [`generate_content::SAFETY_SETTINGS`](gemini::generate_content::SAFETY_SETTINGS)
+/// on the gRPC API.
+pub const SAFETY_SETTINGS: BoundOpt<GeminiGrpcExt, Vec<SafetySetting>> =
+    gemini::generate_content::SAFETY_SETTINGS.on();
 
 /// The Gemini gRPC API's reply fields rig does not normalize. A candidate
 /// field is the first candidate's, the one rig reads. A field the reply

@@ -7,7 +7,7 @@
 //! only the trace says which policy fired and on what text.
 
 use rig::bedrock;
-use rig::bedrock::extension::{BedrockExt, BedrockOptions, Guardrail, GuardrailTrace};
+use rig::bedrock::extension::{self as bedrock_ext, BedrockExt, Guardrail, GuardrailTrace};
 use rig::completion::CompletionRequest;
 use serde_json::Value;
 
@@ -29,13 +29,12 @@ async fn guardrail_trace_survives_into_raw() {
         "raw_provider_data/guardrail_trace_survives_into_raw_completion",
         |client| async move {
             let model = client.completion(bedrock::completion::AMAZON_NOVA_LITE);
-            let guardrail = BedrockOptions::default().guardrail(
-                Guardrail::new(GUARDRAIL_ID, GUARDRAIL_VERSION).trace(GuardrailTrace::Enabled),
-            );
+            let guardrail =
+                Guardrail::new(GUARDRAIL_ID, GUARDRAIL_VERSION).trace(GuardrailTrace::Enabled);
             let request =
                 CompletionRequest::new("Explain a gravitational singularity in one sentence.")
                     .max_tokens(64)
-                    .provider_option(guardrail);
+                    .opt(bedrock_ext::GUARDRAIL, guardrail);
 
             let response = model
                 .call(request)

@@ -6,7 +6,7 @@ use rig::completion::{AssistantContent, FinishReason};
 use super::super::{CASSETTE_MODEL, support::with_cohere_cassette};
 use crate::support::{BASIC_PREAMBLE, BASIC_PROMPT, assert_nonempty_response};
 use rig::completion::CompletionRequest;
-use rig::providers::cohere::extension::CohereOptions;
+use rig::providers::cohere::extension as cohere;
 
 #[tokio::test]
 async fn completion_smoke() {
@@ -70,7 +70,7 @@ async fn sampling_parameters_are_forwarded() {
                 .seed(11)
                 .top_p(0.8)
                 // Cohere takes one penalty at a time.
-                .provider_option(CohereOptions::default().frequency_penalty(0.1));
+                .opt(cohere::FREQUENCY_PENALTY, 0.1);
 
             let response = model
                 .call(request)

@@ -4,10 +4,9 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::moonshot::extension::{MoonshotChat, MoonshotOptions};
+//! use rig_core::providers::moonshot::extension as moonshot;
 //!
-//! let options = MoonshotOptions::new().chat(MoonshotChat::new().prompt_cache_key("session-7"));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").opt(moonshot::PROMPT_CACHE_KEY, "session-7");
 //! # let _ = request;
 //! ```
 
@@ -15,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
 use crate::message::Api;
 use crate::providers::anthropic::extension::MessagesStop;
 
@@ -25,65 +24,30 @@ pub struct MoonshotExt;
 
 impl ProviderExtension for MoonshotExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = MoonshotOptions;
     type Extras = MoonshotExtras;
 }
 
-/// Moonshot's request options, by route. Each field is set on
-/// [`MoonshotChat`] through [`chat`](Self::chat), which replaces every
-/// field set before it; the Messages API takes none of them.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MoonshotOptions {
-    /// Sent on the OpenAI-format API only.
-    #[serde(rename = "openai.chat")]
-    pub chat: MoonshotChat,
+/// The keys Moonshot's OpenAI-format API takes; the Messages API takes
+/// none of them.
+#[derive(Clone, Copy, Debug)]
+pub struct MoonshotChat(());
+
+impl Supports<MoonshotChat> for MoonshotExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-impl MoonshotOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Send `chat` on the OpenAI-format API.
-    pub fn chat(mut self, chat: MoonshotChat) -> Self {
-        self.chat = chat;
-        self
-    }
+impl OptionSchema for MoonshotChat {
+    type Provider = MoonshotExt;
 }
 
-impl ExtensionOptions for MoonshotOptions {
-    type Ext = MoonshotExt;
-}
-
-/// The fields Moonshot's OpenAI-format API takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MoonshotChat {
-    /// Thinking fields sent beside the mapped thinking type.
-    #[serde(skip_serializing_if = "MoonshotThinking::is_empty")]
-    pub thinking: MoonshotThinking,
-    /// Routes requests that share a prefix to the same cache.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_key: Option<String>,
-}
-
-/// The `thinking` fields Moonshot takes beside the type the generation
-/// options map.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MoonshotThinking {
-    /// Which earlier turns' thinking the model keeps in context.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keep: Option<ThinkingKeep>,
-}
-
-impl MoonshotThinking {
-    fn is_empty(&self) -> bool {
-        self.keep.is_none()
-    }
-}
+/// `thinking.keep`: which earlier turns' thinking the model keeps in
+/// context, sent beside the thinking type the generation options map.
+pub const THINKING_KEEP: Opt<MoonshotChat, ThinkingKeep> =
+    Opt::new(MoonshotChat(()), &["thinking", "keep"]);
+/// `prompt_cache_key`: routes requests that share a prefix to the same
+/// cache.
+pub const PROMPT_CACHE_KEY: Opt<MoonshotChat, String> =
+    Opt::new(MoonshotChat(()), &["prompt_cache_key"]);
 
 /// Which earlier turns' thinking the model keeps in context.
 #[non_exhaustive]
@@ -92,25 +56,6 @@ impl MoonshotThinking {
 pub enum ThinkingKeep {
     /// Every turn's.
     All,
-}
-
-impl MoonshotChat {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Keep `keep` earlier turns' thinking in context.
-    pub fn thinking_keep(mut self, keep: ThinkingKeep) -> Self {
-        self.thinking.keep = Some(keep);
-        self
-    }
-
-    /// Route the prompt cache by `key`.
-    pub fn prompt_cache_key(mut self, key: impl Into<String>) -> Self {
-        self.prompt_cache_key = Some(key.into());
-        self
-    }
 }
 
 /// Moonshot's reply fields. Each is `None` when the reply lacks it.

@@ -29,6 +29,7 @@ mod golden_recovery;
 mod history_conformance;
 mod history_conformance_registry;
 mod loaders;
+mod option_keys;
 mod prompt_response_messages;
 mod provider_keys;
 mod reasoning_stream_stats;

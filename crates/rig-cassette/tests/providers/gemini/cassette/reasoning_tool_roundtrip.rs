@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use rig::completion::{Message, Reasoning};
-use rig::providers::gemini::extension::{GeminiOptions, GenerateContentOptions, GenerationConfig};
+use rig::providers::gemini::extension as gemini;
 
 use crate::reasoning::{self, WeatherTool};
 
@@ -22,7 +22,7 @@ async fn nonstreaming() {
                 .max_tokens(4096)
                 .tool(WeatherTool::new(call_count.clone()))
                 .reasoning(Reasoning::Budget { tokens: 4096 })
-                .provider_option(include_thoughts())
+                .opt(gemini::INCLUDE_THOUGHTS, true)
                 .default_max_turns(2)
                 .build();
 
@@ -35,12 +35,4 @@ async fn nonstreaming() {
         },
     )
     .await;
-}
-
-/// `includeThoughts`, beside the typed thinking budget.
-fn include_thoughts() -> GeminiOptions {
-    GeminiOptions::new().generate_content(
-        GenerateContentOptions::new()
-            .generation_config(GenerationConfig::new().include_thoughts(true)),
-    )
 }

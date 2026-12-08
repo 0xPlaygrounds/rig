@@ -5,48 +5,107 @@
 use serde_json::{Value, json};
 
 use super::*;
+use crate::completion::{CompletionRequest, OnUnsupported, ProviderOptions};
+use crate::error::ProviderError;
 use crate::providers::openai::wire::{Chat, GROQ, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, encoded_body, recorded_reply, reply_of,
 };
+use crate::wire::Mode;
 
 fn chat_wire(model: &str) -> Chat {
     OpenAIConfig::with_key(&GROQ, "key").chat(model)
 }
 
-fn body(options: &GroqOptions) -> Value {
-    body_with::<GroqExt, _>(&chat_wire("qwen/qwen3-32b"), options)
+fn body(options: ProviderOptions) -> Value {
+    body_of(&chat_wire("qwen/qwen3-32b"), options)
 }
 
 #[test]
-fn reasoning_format_lands_at_top_level() {
-    let body = body(&GroqOptions::new().reasoning_format(ReasoningFormat::Hidden));
+fn reasoning_keys_land_at_top_level() {
+    let body = body(ProviderOptions::new().set(REASONING_FORMAT, ReasoningFormat::Hidden));
     assert_eq!(body["reasoning_format"], "hidden");
-}
-
-#[test]
-fn include_reasoning_lands_at_top_level() {
-    let body = body(&GroqOptions::new().include_reasoning(false));
+    let body = self::body(ProviderOptions::new().set(INCLUDE_REASONING, false));
     assert_eq!(body["include_reasoning"], false);
 }
 
-/// Groq refuses both at once, so setting one clears the other.
+/// An agent's `reasoning_format` with a run's `include_reasoning` overlaid,
+/// which Groq rejects together.
+fn both_reasoning_keys(policy: OnUnsupported) -> CompletionRequest {
+    let agent = ProviderOptions::new().set(REASONING_FORMAT, ReasoningFormat::Parsed);
+    let run = ProviderOptions::new().set(INCLUDE_REASONING, true);
+    CompletionRequest::new("hi")
+        .provider_options(agent.overlay(&run))
+        .on_unsupported(policy)
+}
+
+/// What `request` gets: the option it is refused for with the reason, or
+/// the body it sends.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Refused(String, String),
+    Sent(Value),
+}
+
+fn answer(request: CompletionRequest) -> Answer {
+    match encoded_body(&chat_wire("qwen/qwen3-32b"), request, Mode::Unary) {
+        Ok(body) => Answer::Sent(body),
+        Err(ProviderError::UnsupportedOption(refused)) => {
+            Answer::Refused(refused.option.into_owned(), refused.reason)
+        }
+        Err(other) => panic!("{other}"),
+    }
+}
+
+/// The body `request` sends.
+fn sent(request: CompletionRequest) -> Value {
+    match answer(request) {
+        Answer::Sent(body) => body,
+        refused => panic!("{refused:?}"),
+    }
+}
+
+/// `request` after a serde round trip.
+fn round_trip(request: &CompletionRequest) -> CompletionRequest {
+    let value = serde_json::to_value(request).unwrap_or_else(|error| panic!("{error}"));
+    serde_json::from_value(value).unwrap_or_else(|error| panic!("{error}"))
+}
+
 #[test]
-fn include_reasoning_clears_reasoning_format() {
-    let body = body(
-        &GroqOptions::new()
-            .reasoning_format(ReasoningFormat::Parsed)
-            .include_reasoning(true),
+fn include_reasoning_beside_reasoning_format_is_refused() {
+    let request = both_reasoning_keys(OnUnsupported::Error);
+    let refused = Answer::Refused(
+        "groq.*.include_reasoning".to_owned(),
+        "Groq rejects `include_reasoning` together with `reasoning_format`".to_owned(),
     );
-    assert_eq!(body["include_reasoning"], true);
-    assert!(body.get("reasoning_format").is_none(), "{body}");
-    let body = self::body(
-        &GroqOptions::new()
-            .include_reasoning(true)
-            .reasoning_format(ReasoningFormat::Raw),
-    );
-    assert_eq!(body["reasoning_format"], "raw");
-    assert!(body.get("include_reasoning").is_none(), "{body}");
+    assert_eq!(answer(request.clone()), refused);
+    assert_eq!(answer(round_trip(&request)), refused);
+}
+
+#[test]
+fn under_ignore_reasoning_format_wins() {
+    let request = both_reasoning_keys(OnUnsupported::Ignore);
+    for request in [round_trip(&request), request] {
+        let body = sent(request);
+        assert_eq!(body["reasoning_format"], "parsed");
+        assert!(body.get("include_reasoning").is_none(), "{body}");
+    }
+}
+
+#[test]
+fn either_reasoning_key_alone_is_sent() {
+    for options in [
+        ProviderOptions::new().set(REASONING_FORMAT, ReasoningFormat::Raw),
+        ProviderOptions::new().set(INCLUDE_REASONING, true),
+    ] {
+        let request = CompletionRequest::new("hi").provider_options(options);
+        let body = sent(request);
+        assert_eq!(
+            body.get("reasoning_format").is_some(),
+            body.get("include_reasoning").is_none(),
+            "{body}"
+        );
+    }
 }
 
 #[test]
@@ -55,7 +114,7 @@ fn search_settings_land_at_top_level() {
         .exclude_domains(["example.com"])
         .include_domains(["rust-lang.org"])
         .country("canada");
-    let body = body(&GroqOptions::new().search_settings(settings));
+    let body = body(ProviderOptions::new().set(SEARCH_SETTINGS, settings));
     assert_eq!(
         body["search_settings"],
         json!({
@@ -68,26 +127,24 @@ fn search_settings_land_at_top_level() {
 
 #[test]
 fn citation_options_land_at_top_level() {
-    let body = body(&GroqOptions::new().citation_options(CitationOptions::Disabled));
+    let body = body(ProviderOptions::new().set(CITATION_OPTIONS, CitationOptions::Disabled));
     assert_eq!(body["citation_options"], "disabled");
 }
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let options = GroqOptions::new()
-        .include_reasoning(true)
-        .search_settings(SearchSettings::new().country("us"))
-        .citation_options(CitationOptions::Enabled);
-    assert_no_reserved_leaf::<GroqExt, _>(
+    let options = ProviderOptions::new()
+        .set(REASONING_FORMAT, ReasoningFormat::Parsed)
+        .set(INCLUDE_REASONING, true)
+        .set(SEARCH_SETTINGS, SearchSettings::new().country("us"))
+        .set(CITATION_OPTIONS, CitationOptions::Enabled);
+    assert_keys_reserve_no_leaf(
         &[
             chat_wire("qwen/qwen3-32b"),
             chat_wire("openai/gpt-oss-120b"),
         ],
+        GroqExt::PROVIDER,
         &options,
-    );
-    assert_no_reserved_leaf::<GroqExt, _>(
-        &[chat_wire("qwen/qwen3-32b")],
-        &GroqOptions::new().reasoning_format(ReasoningFormat::Parsed),
     );
 }
 

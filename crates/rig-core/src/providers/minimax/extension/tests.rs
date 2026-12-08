@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 
 use super::*;
+use crate::completion::ProviderOptions;
 use crate::completion::{CompletionRequest, CompletionResponse};
 use crate::error::ProviderError;
 use crate::operation::Completion;
@@ -14,7 +15,7 @@ use crate::providers::anthropic::wire::{AnthropicConfig, MINIMAX as MESSAGES_MIN
 use crate::providers::minimax::{MINIMAX_M2_5, MINIMAX_M2_7};
 use crate::providers::openai::wire::{Chat, MINIMAX, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, chat_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, chat_reply, reply_of,
 };
 use crate::wire::{Body, Mode, Operation, Wire, WireFrame};
 
@@ -22,26 +23,27 @@ fn chat_wire(model: &str) -> Chat {
     OpenAIConfig::with_key(&MINIMAX, "key").chat(model)
 }
 
-fn options() -> MiniMaxOptions {
-    MiniMaxOptions::new()
-        .chat(MiniMaxChat::new().reasoning_split(true))
-        .messages(MiniMaxMessages::new().metadata_user_id("u-1"))
+fn options() -> ProviderOptions {
+    ProviderOptions::new()
+        .set(REASONING_SPLIT, true)
+        .set(METADATA_USER_ID, "u-1")
 }
 
 #[test]
 fn reasoning_split_lands_at_top_level() {
-    let body = body_with::<MiniMaxExt, _>(&chat_wire(MINIMAX_M2_7), &options());
+    let body = body_of(&chat_wire(MINIMAX_M2_7), options());
     assert_eq!(body["reasoning_split"], true);
 }
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    assert_no_reserved_leaf::<MiniMaxExt, _>(
+    assert_keys_reserve_no_leaf(
         &[
             chat_wire(MINIMAX_M2_7),
             chat_wire(MINIMAX_M2_5),
             chat_wire("MiniMax-M3"),
         ],
+        MiniMaxExt::PROVIDER,
         &options(),
     );
 }
@@ -103,8 +105,7 @@ fn sent(request: CompletionRequest) -> Result<Value, ProviderError> {
 
 #[test]
 fn messages_metadata_user_id_is_sent_on_the_messages_route() {
-    let options = MiniMaxOptions::new().messages(MiniMaxMessages::new().metadata_user_id("u-1"));
-    let body = sent(CompletionRequest::new("hi").provider_option(options)).expect("encodes");
+    let body = sent(CompletionRequest::new("hi").opt(METADATA_USER_ID, "u-1")).expect("encodes");
     assert_eq!(body["metadata"], json!({"user_id": "u-1"}));
 }
 

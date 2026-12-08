@@ -142,20 +142,12 @@ pub(super) async fn with_openrouter_openai_cassette<F, Fut>(
     cassette.finish_after_test(result).await;
 }
 
-/// `options` as the typed provider options of an OpenRouter request.
-pub(super) fn openrouter_options(
-    options: rig::providers::openrouter::extension::OpenRouterOptions,
-) -> rig::completion::ProviderOptions {
-    rig::completion::ProviderOptions::new().set(options)
-}
-
 /// Provider preferences that pin `providers`, in order, with no fallback.
 pub(super) fn pinned_order(providers: &[&str]) -> rig::completion::ProviderOptions {
-    openrouter_options(
-        rig::providers::openrouter::extension::OpenRouterOptions::new().provider(
-            rig::providers::openrouter::extension::ProviderPreferences::new()
-                .order(providers.iter().copied())
-                .allow_fallbacks(false),
-        ),
+    rig::completion::ProviderOptions::new().set(
+        rig::providers::openrouter::extension::PROVIDER,
+        rig::providers::openrouter::extension::ProviderPreferences::new()
+            .order(providers.iter().copied())
+            .allow_fallbacks(false),
     )
 }

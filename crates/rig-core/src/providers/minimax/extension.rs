@@ -1,25 +1,22 @@
 //! MiniMax's typed request options and reply extras. One entry serves its
 //! OpenAI-format API
 //! (<https://platform.minimax.io/docs/api-reference/text-openai-api>) and its
-//! Anthropic-format Messages API; each section goes only to its route.
+//! Anthropic-format Messages API; each key goes only to its route.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::minimax::extension::{MiniMaxChat, MiniMaxOptions};
+//! use rig_core::providers::minimax::extension as minimax;
 //!
-//! let options = MiniMaxOptions::new().chat(MiniMaxChat::new().reasoning_split(true));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").opt(minimax::REASONING_SPLIT, true);
 //! # let _ = request;
 //! ```
 
-use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
 use crate::message::Api;
-use crate::providers::anthropic::extension::{MessagesStop, Nested};
+use crate::providers::anthropic::extension::MessagesStop;
 
 /// MiniMax's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,102 +24,39 @@ pub struct MiniMaxExt;
 
 impl ProviderExtension for MiniMaxExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = MiniMaxOptions;
     type Extras = MiniMaxExtras;
 }
 
-/// MiniMax's request options, by route. Each field is set on its section,
-/// which names the one route that sends it; a section setter replaces
-/// every field of its section set before it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MiniMaxOptions {
-    /// Sent on the OpenAI-format API only.
-    #[serde(rename = "openai.chat")]
-    pub chat: MiniMaxChat,
-    /// Sent on the Anthropic-format Messages API only.
-    #[serde(rename = "anthropic.messages")]
-    pub messages: MiniMaxMessages,
+/// The keys MiniMax's OpenAI-format API takes.
+#[derive(Clone, Copy, Debug)]
+pub struct MiniMaxChat(());
+
+impl Supports<MiniMaxChat> for MiniMaxExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-impl MiniMaxOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Send `chat` on the OpenAI-format API.
-    pub fn chat(mut self, chat: MiniMaxChat) -> Self {
-        self.chat = chat;
-        self
-    }
-
-    /// Send `messages` on the Messages API.
-    pub fn messages(mut self, messages: MiniMaxMessages) -> Self {
-        self.messages = messages;
-        self
-    }
+impl OptionSchema for MiniMaxChat {
+    type Provider = MiniMaxExt;
 }
 
-impl ExtensionOptions for MiniMaxOptions {
-    type Ext = MiniMaxExt;
+/// The keys MiniMax's Messages API takes.
+#[derive(Clone, Copy, Debug)]
+pub struct MiniMaxMessages(());
+
+impl Supports<MiniMaxMessages> for MiniMaxExt {
+    const SECTION: &'static str = "anthropic.messages";
 }
 
-/// The fields MiniMax's OpenAI-format API takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MiniMaxChat {
-    /// Whether the reasoning comes back in `reasoning_details` rather than
-    /// in `<think>` tags in the content.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_split: Option<bool>,
+impl OptionSchema for MiniMaxMessages {
+    type Provider = MiniMaxExt;
 }
 
-impl MiniMaxChat {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Return the reasoning apart from the content when `split`.
-    pub fn reasoning_split(mut self, split: bool) -> Self {
-        self.reasoning_split = Some(split);
-        self
-    }
-}
-
-/// The fields MiniMax's Messages API takes. Each unset field is left out
-/// of the body.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MiniMaxMessages {
-    /// `metadata.user_id`: an opaque id of the end user.
-    pub metadata_user_id: Option<String>,
-}
-
-impl MiniMaxMessages {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Send `user_id` as `metadata.user_id`.
-    pub fn metadata_user_id(mut self, user_id: impl Into<String>) -> Self {
-        self.metadata_user_id = Some(user_id.into());
-        self
-    }
-}
-
-impl Serialize for MiniMaxMessages {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self { metadata_user_id } = self;
-        let mut map = serializer.serialize_map(None)?;
-        if let Some(user_id) = metadata_user_id {
-            map.serialize_entry("metadata", &Nested("user_id", user_id))?;
-        }
-        map.end()
-    }
-}
+/// `reasoning_split`: whether the reasoning comes back in
+/// `reasoning_details` rather than in `<think>` tags in the content.
+pub const REASONING_SPLIT: Opt<MiniMaxChat, bool> = Opt::new(MiniMaxChat(()), &["reasoning_split"]);
+/// `metadata.user_id`: an opaque id of the end user.
+pub const METADATA_USER_ID: Opt<MiniMaxMessages, String> =
+    Opt::new(MiniMaxMessages(()), &["metadata", "user_id"]);
 
 /// MiniMax's reply fields. Each is `None` when the reply lacks it.
 #[non_exhaustive]

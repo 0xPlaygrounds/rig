@@ -15,7 +15,9 @@ use super::message::{
 use super::options::{
     CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
 };
-use super::provider_options::{ExtensionOptions, ProviderExtension, ProviderOptions, ReplyExtras};
+use super::provider_options::{
+    IntoOpt, MapOptionKey, OptionKey, ProviderExtension, ProviderOptions, ReplyExtras,
+};
 use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
 use crate::message::ToolChoice;
@@ -1805,39 +1807,52 @@ impl CompletionRequest {
 
     /// Replace the typed per-provider options.
     ///
-    /// Calls apply in order: this replaces every entry, so an entry set by
-    /// an earlier [`Self::provider_option`] is lost, and a later
-    /// [`Self::provider_option`] replaces its provider's entry on top.
+    /// Calls apply in order: this replaces every entry, so a value set by an
+    /// earlier [`Self::opt`] is lost, and a later [`Self::opt`] sets its
+    /// value on top.
     pub fn provider_options(mut self, options: ProviderOptions) -> Self {
         self.provider_options = options;
         self
     }
 
-    /// Store `options` as the entry of their provider
-    /// ([`ExtensionOptions::Ext`]), replacing that provider's entry and
-    /// keeping every other, as [`ProviderOptions::set`] does. Options that
-    /// do not serialize fail the request's encode.
-    ///
-    /// The entry is always stored under `O::Ext`'s key, the built-in
-    /// provider the options type belongs to. A third-party provider whose
-    /// extension reuses a built-in options type (say `OpenAiOptions` for an
-    /// OpenAI-compatible gateway) must store them with
-    /// [`ProviderOptions::with::<P>`](ProviderOptions::with) instead, or its
-    /// wire never reads them.
+    /// Set the typed provider option `key` to `value`
+    /// ([`ProviderOptions::set`]). An unbound key sets its schema's own
+    /// provider; `key.on::<P>()` sets provider `P`.
     ///
     /// ```
-    /// use rig_core::completion::{CompletionRequest, ProviderOptions};
-    /// use rig_core::providers::openrouter::extension::{
-    ///     OpenRouterExt, OpenRouterOptions, ProviderPreferences,
-    /// };
+    /// use rig_core::completion::CompletionRequest;
+    /// use rig_core::providers::azure::extension::AzureExt;
+    /// use rig_core::providers::openai::extension as openai;
     ///
-    /// let request = CompletionRequest::new("hi").provider_option(
-    ///     OpenRouterOptions::new().provider(ProviderPreferences::new().allow_fallbacks(false)),
-    /// );
-    /// assert!(request.provider_options.contains::<OpenRouterExt>());
+    /// let request = CompletionRequest::new("hi")
+    ///     .opt(openai::responses::TOP_LOGPROBS, 5)
+    ///     .opt(openai::LOGPROBS.on::<AzureExt>(), true);
+    /// assert!(request.provider_options.contains::<AzureExt>());
     /// ```
-    pub fn provider_option<O: ExtensionOptions>(mut self, options: O) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).set(options);
+    pub fn opt<K: OptionKey>(mut self, key: K, value: impl IntoOpt<K::Value>) -> Self {
+        self.provider_options = std::mem::take(&mut self.provider_options).set(key, value);
+        self
+    }
+
+    /// Append `item` to the typed list option `key`
+    /// ([`ProviderOptions::push`]).
+    pub fn push_opt<K, T>(mut self, key: K, item: impl IntoOpt<T>) -> Self
+    where
+        K: OptionKey<Value = Vec<T>>,
+    {
+        self.provider_options = std::mem::take(&mut self.provider_options).push(key, item);
+        self
+    }
+
+    /// Set entry `name` of the typed map option `key` to `value`
+    /// ([`ProviderOptions::insert`]).
+    pub fn insert_opt<M: MapOptionKey>(
+        mut self,
+        key: M,
+        name: impl IntoOpt<M::Key>,
+        value: impl IntoOpt<M::Value>,
+    ) -> Self {
+        self.provider_options = std::mem::take(&mut self.provider_options).insert(key, name, value);
         self
     }
 

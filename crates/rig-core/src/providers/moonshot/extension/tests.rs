@@ -6,13 +6,13 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::completion::{CompletionRequest, CompletionResponse, Reasoning};
+use crate::completion::{CompletionRequest, CompletionResponse, ProviderOptions, Reasoning};
 use crate::providers::anthropic::extension::AnthropicExt;
 use crate::providers::anthropic::wire::{AnthropicConfig, MOONSHOT as MESSAGES_MOONSHOT, Messages};
 use crate::providers::moonshot::{KIMI_K2_6, KIMI_K3};
 use crate::providers::openai::wire::{Chat, MOONSHOT, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, chat_reply, encoded_body, reply_of, request_with,
+    assert_keys_reserve_no_leaf, body_of, chat_reply, encoded_body, reply_of,
 };
 use crate::wire::{Mode, WireFrame};
 
@@ -20,16 +20,11 @@ fn chat_wire(model: &str) -> Chat {
     OpenAIConfig::with_key(&MOONSHOT, "key").chat(model)
 }
 
-fn options(chat: MoonshotChat) -> MoonshotOptions {
-    MoonshotOptions::new().chat(chat)
-}
-
 #[test]
 fn thinking_keep_joins_the_mapped_thinking() {
-    let request = request_with::<MoonshotExt>(&options(
-        MoonshotChat::new().thinking_keep(ThinkingKeep::All),
-    ))
-    .reasoning(Reasoning::Off);
+    let request = CompletionRequest::new("hi")
+        .opt(THINKING_KEEP, ThinkingKeep::All)
+        .reasoning(Reasoning::Off);
     let body = encoded_body(&chat_wire(KIMI_K2_6), request, Mode::Unary)
         .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(body["thinking"], json!({"type": "disabled", "keep": "all"}));
@@ -37,22 +32,21 @@ fn thinking_keep_joins_the_mapped_thinking() {
 
 #[test]
 fn prompt_cache_key_lands_at_top_level() {
-    let body = body_with::<MoonshotExt, _>(
+    let body = body_of(
         &chat_wire(KIMI_K3),
-        &options(MoonshotChat::new().prompt_cache_key("k")),
+        ProviderOptions::new().set(PROMPT_CACHE_KEY, "k"),
     );
     assert_eq!(body["prompt_cache_key"], "k");
 }
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let options = options(
-        MoonshotChat::new()
-            .thinking_keep(ThinkingKeep::All)
-            .prompt_cache_key("k"),
-    );
-    assert_no_reserved_leaf::<MoonshotExt, _>(
+    let options = ProviderOptions::new()
+        .set(THINKING_KEEP, ThinkingKeep::All)
+        .set(PROMPT_CACHE_KEY, "k");
+    assert_keys_reserve_no_leaf(
         &[chat_wire(KIMI_K2_6), chat_wire(KIMI_K3)],
+        MoonshotExt::PROVIDER,
         &options,
     );
 }

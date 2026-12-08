@@ -149,16 +149,13 @@ impl Serve for ModelAdapter<Completion> {
     /// built at all, which sending reports, or for another family. The
     /// check reads no messages but the system prompt, so the answer for
     /// the last request is kept for the next that differs only in its
-    /// messages. A request with provider options is always checked: two
-    /// equal entries can still refuse differently.
+    /// messages.
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
         let EffectKind::Completion { request, .. } = kind else {
             return Vec::new();
         };
-        let memo = request.provider_options.is_empty();
         let checked = without_messages(request);
-        if memo
-            && let Ok(last) = self.checked.lock()
+        if let Ok(last) = self.checked.lock()
             && let Some((last, refused)) = last.as_ref()
             && *last == checked
         {
@@ -168,7 +165,7 @@ impl Serve for ModelAdapter<Completion> {
             Err(crate::completion::CheckError::Unsupported(refused)) => refused,
             Ok(()) | Err(crate::completion::CheckError::Invalid(_)) => Vec::new(),
         };
-        if memo && let Ok(mut last) = self.checked.lock() {
+        if let Ok(mut last) = self.checked.lock() {
             *last = Some((checked, refused.clone()));
         }
         refused

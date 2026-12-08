@@ -17,9 +17,9 @@ use anyhow::{Context, Result};
 use futures::StreamExt as _;
 use serde_json::{Value, json};
 
-use rig::providers::openai::extension::{ChatOptions, OpenAiOptions};
+use rig::providers::openai::extension::{LOGPROBS, chat};
 
-use super::super::support::{OpenAiCassette, openai_options, with_openai_cassette_result};
+use super::super::support::{OpenAiCassette, with_openai_cassette_result};
 use rig::completion::CompletionRequest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,12 +62,11 @@ struct Observation {
 type SharedObservation = Arc<Mutex<Option<Observation>>>;
 
 fn options(cell: Cell) -> rig::completion::ProviderOptions {
-    let chat = ChatOptions::new().logprobs(true);
-    let chat = match cell.top {
-        Top::Absent => chat,
-        Top::Zero => chat.top_logprobs(0),
-    };
-    openai_options(OpenAiOptions::new().chat(chat))
+    let logprobs = rig::completion::ProviderOptions::new().set(LOGPROBS, true);
+    match cell.top {
+        Top::Absent => logprobs,
+        Top::Zero => logprobs.set(chat::TOP_LOGPROBS, 0),
+    }
 }
 
 fn prompt(cell: Cell) -> &'static str {

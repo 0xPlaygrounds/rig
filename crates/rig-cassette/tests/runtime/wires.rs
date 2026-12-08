@@ -15,7 +15,7 @@ use rig::providers::venice::MISTRAL_SMALL_3_2_24B;
 use rig_test_support::cassette_models::{AnthropicModels, GeminiModels, OpenAiModels};
 
 use rig::completion::{GenerationOptions, ProviderOptions, Reasoning};
-use rig::providers::openai::extension::{OpenAiOptions, OpenAiShared};
+use rig::providers::openai::extension::STORE;
 
 use crate::corpus_matrix::{Wire, cells, cells::ThinkingWire, corpus::TypedOptions};
 
@@ -89,7 +89,7 @@ pub(crate) fn openai_responses(http: DynHttpClient) -> OpenAi {
         route: Some(client.completion(GPT_5_NANO)),
         temperature: None,
         additional_params: None,
-        options: Some(|| openai_shared(OpenAiShared::default().store(false))),
+        options: Some(|| TypedOptions::provider(ProviderOptions::new().set(STORE, false))),
     }
 }
 
@@ -124,12 +124,6 @@ pub(crate) fn anthropic(
 
 fn thinking_disabled() -> TypedOptions {
     TypedOptions::generation(GenerationOptions::default().reasoning(Reasoning::Off))
-}
-
-/// `shared` as OpenAI's typed provider options.
-fn openai_shared(shared: OpenAiShared) -> TypedOptions {
-    let options = OpenAiOptions::new().shared(shared);
-    TypedOptions::provider(ProviderOptions::new().set(options))
 }
 
 pub(crate) fn deepseek_flash(http: DynHttpClient) -> OpenAi {

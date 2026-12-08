@@ -5,12 +5,12 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::completion::{CompletionRequest, CompletionResponse, Reasoning};
+use crate::completion::{CompletionRequest, CompletionResponse, ProviderOptions, Reasoning};
 use crate::providers::anthropic::extension::AnthropicExt;
 use crate::providers::anthropic::wire::{AnthropicConfig, Messages, ZAI as MESSAGES_ZAI};
 use crate::providers::openai::wire::{Chat, OpenAIConfig, ZAI};
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, chat_reply, encoded_body, reply_of, request_with,
+    assert_keys_reserve_no_leaf, body_of, chat_reply, encoded_body, reply_of,
 };
 use crate::wire::{Mode, WireFrame};
 
@@ -20,33 +20,25 @@ fn chat_wire() -> Chat {
     OpenAIConfig::with_key(&ZAI, "key").chat(MODEL)
 }
 
-fn body(chat: ZaiChat) -> Value {
-    body_with::<ZaiExt, _>(&chat_wire(), &ZaiOptions::new().chat(chat))
-}
-
 #[test]
-fn do_sample_lands_at_top_level() {
-    assert_eq!(body(ZaiChat::new().do_sample(false))["do_sample"], false);
-}
-
-#[test]
-fn request_id_lands_at_top_level() {
-    assert_eq!(
-        body(ZaiChat::new().request_id("req-1"))["request_id"],
-        "req-1"
+fn top_level_keys_land_at_top_level() {
+    let body = body_of(
+        &chat_wire(),
+        ProviderOptions::new()
+            .set(DO_SAMPLE, false)
+            .set(REQUEST_ID, "req-1")
+            .set(USER_ID, "user-1"),
     );
-}
-
-#[test]
-fn user_id_lands_at_top_level() {
-    assert_eq!(body(ZaiChat::new().user_id("user-1"))["user_id"], "user-1");
+    assert_eq!(body["do_sample"], false);
+    assert_eq!(body["request_id"], "req-1");
+    assert_eq!(body["user_id"], "user-1");
 }
 
 #[test]
 fn clear_thinking_joins_the_mapped_thinking() {
-    let request =
-        request_with::<ZaiExt>(&ZaiOptions::new().chat(ZaiChat::new().clear_thinking(false)))
-            .reasoning(Reasoning::Off);
+    let request = CompletionRequest::new("hi")
+        .opt(CLEAR_THINKING, false)
+        .reasoning(Reasoning::Off);
     let body =
         encoded_body(&chat_wire(), request, Mode::Unary).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
@@ -57,17 +49,18 @@ fn clear_thinking_joins_the_mapped_thinking() {
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let chat = ZaiChat::new()
-        .do_sample(true)
-        .request_id("r")
-        .user_id("u")
-        .clear_thinking(true);
-    assert_no_reserved_leaf::<ZaiExt, _>(
+    let options = ProviderOptions::new()
+        .set(DO_SAMPLE, true)
+        .set(REQUEST_ID, "r")
+        .set(USER_ID, "u")
+        .set(CLEAR_THINKING, true);
+    assert_keys_reserve_no_leaf(
         &[
             chat_wire(),
             OpenAIConfig::with_key(&ZAI, "key").chat("glm-5"),
         ],
-        &ZaiOptions::new().chat(chat),
+        ZaiExt::PROVIDER,
+        &options,
     );
 }
 

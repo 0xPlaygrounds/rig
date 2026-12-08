@@ -23,19 +23,19 @@ fn compatibility_wire() -> Chat {
     CohereConfig::new("key").completion(MODEL)
 }
 
-fn every_field() -> CohereOptions {
-    CohereOptions::default()
-        .frequency_penalty(0.25)
-        .presence_penalty(0.5)
-        .citation_mode(CitationMode::Accurate)
-        .safety_mode(SafetyMode::Strict)
-        .priority(3)
-        .top_k(40)
-        .logprobs(true)
+fn every_field() -> ProviderOptions {
+    ProviderOptions::new()
+        .set(FREQUENCY_PENALTY, 0.25)
+        .set(PRESENCE_PENALTY, 0.5)
+        .set(CITATION_MODE, CitationMode::Fast)
+        .set(SAFETY_MODE, SafetyMode::Strict)
+        .set(PRIORITY, 3)
+        .set(TOP_K, 40)
+        .set(LOGPROBS, true)
 }
 
-fn with(options: &CohereOptions) -> CompletionRequest {
-    CompletionRequest::new("q").provider_option(options.clone())
+fn with(options: ProviderOptions) -> CompletionRequest {
+    CompletionRequest::new("q").provider_options(options)
 }
 
 /// The path and body `wire` sends for `request`, prepared as the driver
@@ -54,13 +54,13 @@ fn sent<W: Wire<Op = Completion, Payload = Encoded>>(
     )
 }
 
-fn native(options: &CohereOptions) -> Value {
+fn native(options: ProviderOptions) -> Value {
     let (path, body) = sent(&native_wire(), with(options));
     assert_eq!(path, "/v2/chat");
     body
 }
 
-fn compatibility(options: &CohereOptions) -> Value {
+fn compatibility(options: ProviderOptions) -> Value {
     let (path, body) = sent(&compatibility_wire(), with(options));
     assert_eq!(path, "/compatibility/v1/chat/completions");
     body
@@ -75,60 +75,23 @@ fn documents() -> Vec<Document> {
 }
 
 #[test]
-fn frequency_penalty_goes_to_both_apis() {
-    let options = CohereOptions::default().frequency_penalty(0.25);
-    assert_eq!(native(&options)["frequency_penalty"], json!(0.25));
-    assert_eq!(compatibility(&options)["frequency_penalty"], json!(0.25));
-}
-
-#[test]
-fn presence_penalty_goes_to_both_apis() {
-    let options = CohereOptions::default().presence_penalty(0.5);
-    assert_eq!(native(&options)["presence_penalty"], json!(0.5));
-    assert_eq!(compatibility(&options)["presence_penalty"], json!(0.5));
-}
-
-#[test]
-fn citation_mode_goes_to_citation_options() {
-    let options = CohereOptions::default().citation_mode(CitationMode::Fast);
-    assert_eq!(
-        native(&options)["citation_options"],
-        json!({"mode": "FAST"})
-    );
-}
-
-#[test]
-fn safety_mode_is_sent() {
-    let options = CohereOptions::default().safety_mode(SafetyMode::Strict);
-    assert_eq!(native(&options)["safety_mode"], json!("STRICT"));
-}
-
-#[test]
-fn priority_is_sent() {
-    let options = CohereOptions::default().priority(3);
-    assert_eq!(native(&options)["priority"], json!(3));
-}
-
-#[test]
-fn top_k_is_sent_as_k() {
-    let options = CohereOptions::default().top_k(40);
-    let body = native(&options);
+fn every_key_lands_on_the_native_api() {
+    let body = native(every_field());
+    assert_eq!(body["frequency_penalty"], json!(0.25));
+    assert_eq!(body["presence_penalty"], json!(0.5));
+    assert_eq!(body["citation_options"], json!({"mode": "FAST"}));
+    assert_eq!(body["safety_mode"], json!("STRICT"));
+    assert_eq!(body["priority"], json!(3));
     assert_eq!(body["k"], json!(40));
     assert!(body.get("top_k").is_none(), "{body}");
-}
-
-#[test]
-fn logprobs_is_sent() {
-    let options = CohereOptions::default().logprobs(true);
-    assert_eq!(native(&options)["logprobs"], json!(true));
+    assert_eq!(body["logprobs"], json!(true));
 }
 
 /// The native section is skipped on a request the Compatibility API takes,
 /// with no error.
 #[test]
 fn the_native_section_goes_only_to_the_native_api() {
-    let options = every_field();
-    let body = compatibility(&options);
+    let body = compatibility(every_field());
     for key in [
         "citation_options",
         "safety_mode",
@@ -139,11 +102,16 @@ fn the_native_section_goes_only_to_the_native_api() {
         assert!(body.get(key).is_none(), "{key}: {body}");
     }
     assert_eq!(body["presence_penalty"], json!(0.5));
+    assert_eq!(body["frequency_penalty"], json!(0.25));
 }
 
 #[test]
 fn raw_beats_typed() {
-    let mut request = with(&CohereOptions::default().top_k(7).frequency_penalty(0.1));
+    let mut request = with(
+        ProviderOptions::new()
+            .set(TOP_K, 7)
+            .set(FREQUENCY_PENALTY, 0.1),
+    );
     request.additional_params = Some(json!({"k": 3, "frequency_penalty": 0.9}));
     let (_, body) = sent(&native_wire(), request);
     assert_eq!(body["k"], json!(3));
@@ -168,9 +136,7 @@ fn leaves(value: &Value, at: &str, out: &mut BTreeSet<String>) {
 /// write, or a leaf above or below one, on either API.
 #[test]
 fn no_field_writes_a_reserved_leaf() {
-    let options = ProviderOptions::new()
-        .with::<CohereExt>(&every_field())
-        .expect("the options serialize");
+    let options = every_field();
     let mut provider = BTreeSet::new();
     for section in options.get::<CohereExt>().expect("an entry").values() {
         leaves(section, "", &mut provider);

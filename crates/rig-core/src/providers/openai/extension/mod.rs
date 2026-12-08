@@ -1,43 +1,48 @@
 //! OpenAI's typed request options and reply extras. [`OpenAiExt`] keys one
-//! entry that serves both routes: [`OpenAiShared`] (`"*"`) goes to whichever
-//! route the request takes, [`ChatOptions`] (`"openai.chat"`) only to Chat
-//! Completions and [`OpenAiResponsesOptions`] (`"openai.responses"`) only to
-//! the Responses route.
+//! entry that serves both routes. Each key belongs to one schema, which
+//! names the section it is sent from: [`OpenAiShared`] keys (`"*"`) go to
+//! whichever route the request takes, [`OpenAiChat`] keys
+//! (`"openai.chat"`) only to Chat Completions and [`OpenAiResponses`] keys
+//! (`"openai.responses"`) only to the Responses route. Route keys are
+//! declared in [`chat`] and [`responses`] and re-exported here, but for
+//! `TOP_LOGPROBS`, which both routes take and which is reached only as
+//! `chat::TOP_LOGPROBS` or `responses::TOP_LOGPROBS`. Another provider
+//! speaking Chat Completions, such as Azure, implements
+//! `Supports<OpenAiChat>` and sets the same keys with `.on::<P>()`.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::openai::extension::{
-//!     OpenAiOptions, OpenAiResponsesOptions, OpenAiShared, ReasoningSummary,
-//! };
+//! use rig_core::providers::openai::extension::{self as openai, ReasoningSummary};
 //!
-//! let options = OpenAiOptions::new()
-//!     .shared(OpenAiShared::default().store(false))
-//!     .responses(OpenAiResponsesOptions::default().reasoning_summary(ReasoningSummary::Auto));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .opt(openai::STORE, false)
+//!     .opt(openai::REASONING_SUMMARY, ReasoningSummary::Auto);
 //! # let _ = request;
 //! ```
 
-use std::collections::BTreeMap;
-
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{
+    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
+};
 use crate::message::Api;
 
-mod chat;
-mod responses;
+pub mod chat;
+pub mod responses;
 
 pub use chat::{
-    ApproximateLocation, AudioFormat, AudioOutput, ChatOptions, CompletionTokensDetails, Modality,
-    Prediction, PromptTokensDetails, SearchContextSize, UserLocation, WebSearchOptions,
+    AUDIO, ApproximateLocation, AudioFormat, AudioOutput, CompletionTokensDetails,
+    FREQUENCY_PENALTY, LOGIT_BIAS, LOGPROBS, MODALITIES, Modality, OpenAiChat, PREDICTION,
+    PRESENCE_PENALTY, Prediction, PromptTokensDetails, SearchContextSize, UserLocation,
+    WEB_SEARCH_OPTIONS, WebSearchOptions,
 };
 pub(crate) use responses::Envelope;
 pub use responses::{
-    AccessPrograms, ContextManagement, CyberAccess, Include, ItemPhase, OpenAiResponsesOptions,
-    PromptCacheOptions, ReasoningContext, ReasoningMode, ReasoningOptions, ReasoningSummary,
-    Truncation,
+    ACCESS_PROGRAMS, AccessPrograms, BACKGROUND, CONTEXT_MANAGEMENT, CONVERSATION,
+    ContextManagement, CyberAccess, INCLUDE, INPUT, Include, ItemPhase, MAX_TOOL_CALLS,
+    OpenAiResponses, PROMPT_CACHE_COMPARISON, REASONING_CONTEXT, REASONING_MODE, REASONING_SUMMARY,
+    ReasoningContext, ReasoningMode, ReasoningSummary, TRUNCATION, Truncation,
 };
 
 /// OpenAI's provider extension, keyed by
@@ -47,113 +52,49 @@ pub struct OpenAiExt;
 
 impl ProviderExtension for OpenAiExt {
     const PROVIDER: &'static str = crate::providers::openai::PROVIDER_NAME;
-    type Options = OpenAiOptions;
     type Extras = OpenAiExtras;
 }
 
-/// OpenAI's request options, one section per route plus the shared one.
-/// Serialize-only; an unset field is not sent.
-///
-/// Each field is set on its section: the shared fields go to either route,
-/// the Responses fields only to the Responses route, OpenAI's default, and
-/// the Chat fields only to a Chat Completions client, so the default route
-/// skips them without an error. A section setter replaces every field of
-/// that section set before it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OpenAiOptions {
-    /// Fields both routes spell the same.
-    #[serde(rename = "*")]
-    pub shared: OpenAiShared,
-    /// Fields only Chat Completions sends.
-    #[serde(rename = "openai.chat")]
-    pub chat: ChatOptions,
-    /// Fields only the Responses route sends.
-    #[serde(rename = "openai.responses")]
-    pub responses: OpenAiResponsesOptions,
+/// The keys both OpenAI routes take at the top level of the body.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenAiShared(());
+
+impl Supports<OpenAiShared> for OpenAiExt {
+    const SECTION: &'static str = SHARED;
 }
 
-impl OpenAiOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// These options with `chat` as the Chat Completions section.
-    #[must_use]
-    pub fn chat(mut self, chat: ChatOptions) -> Self {
-        self.chat = chat;
-        self
-    }
-
-    /// These options with `shared` as the shared section.
-    #[must_use]
-    pub fn shared(mut self, shared: OpenAiShared) -> Self {
-        self.shared = shared;
-        self
-    }
-
-    /// These options with `responses` as the Responses section.
-    #[must_use]
-    pub fn responses(mut self, responses: OpenAiResponsesOptions) -> Self {
-        self.responses = responses;
-        self
-    }
+impl OptionSchema for OpenAiShared {
+    type Provider = OpenAiExt;
 }
 
-impl ExtensionOptions for OpenAiOptions {
-    type Ext = OpenAiExt;
+impl Supports<OpenAiChat> for OpenAiExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-/// The fields both OpenAI routes take at the top level of the body.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OpenAiShared {
-    /// `store`: whether the provider keeps the response. On Responses,
-    /// `false` also sends prior reasoning with its ciphertext instead of by
-    /// reference.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub store: Option<bool>,
-    /// `metadata`: string pairs the provider keeps with the response.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, String>,
-    /// `prompt_cache_key`: the key the provider routes cached prompts by.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_key: Option<String>,
-    /// `safety_identifier`: a stable, hashed id of the end user.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub safety_identifier: Option<String>,
+impl OptionSchema for OpenAiChat {
+    type Provider = OpenAiExt;
 }
 
-impl OpenAiShared {
-    /// Send `store`.
-    #[must_use]
-    pub fn store(mut self, store: bool) -> Self {
-        self.store = Some(store);
-        self
-    }
-
-    /// Add `key: value` to `metadata`.
-    #[must_use]
-    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.metadata.insert(key.into(), value.into());
-        self
-    }
-
-    /// Send `prompt_cache_key`.
-    #[must_use]
-    pub fn prompt_cache_key(mut self, key: impl Into<String>) -> Self {
-        self.prompt_cache_key = Some(key.into());
-        self
-    }
-
-    /// Send `safety_identifier`.
-    #[must_use]
-    pub fn safety_identifier(mut self, id: impl Into<String>) -> Self {
-        self.safety_identifier = Some(id.into());
-        self
-    }
+impl Supports<OpenAiResponses> for OpenAiExt {
+    const SECTION: &'static str = "openai.responses";
 }
+
+impl OptionSchema for OpenAiResponses {
+    type Provider = OpenAiExt;
+}
+
+/// `store`: whether the provider keeps the response. On Responses, `false`
+/// also sends prior reasoning with its ciphertext instead of by reference.
+pub const STORE: Opt<OpenAiShared, bool> = Opt::new(OpenAiShared(()), &["store"]);
+/// `metadata`: string pairs the provider keeps with the response.
+pub const METADATA: MapOpt<OpenAiShared, String, String> =
+    MapOpt::new(OpenAiShared(()), &["metadata"]);
+/// `prompt_cache_key`: the key the provider routes cached prompts by.
+pub const PROMPT_CACHE_KEY: Opt<OpenAiShared, String> =
+    Opt::new(OpenAiShared(()), &["prompt_cache_key"]);
+/// `safety_identifier`: a stable, hashed id of the end user.
+pub const SAFETY_IDENTIFIER: Opt<OpenAiShared, String> =
+    Opt::new(OpenAiShared(()), &["safety_identifier"]);
 
 /// The typed view of an OpenAI reply. A field the reply does not carry,
 /// including one only the other route returns, is `None`.

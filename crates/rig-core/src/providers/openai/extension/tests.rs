@@ -1,4 +1,4 @@
-//! OpenAI's Chat options as the bodies they encode to, its sections as they
+//! OpenAI's Chat keys as the bodies they encode to, its sections as they
 //! serialize, and its extras read from a recorded Chat reply and from built
 //! Responses bodies. The encoder tests are unit tests because no recording
 //! sends typed provider options; the recorded Responses replies are read in
@@ -7,13 +7,13 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::completion::{OnUnsupported, ProviderOptions, Reasoning};
+use crate::completion::{CompletionRequest, OnUnsupported, ProviderOptions, Reasoning};
 use crate::providers::openai::completion::{GPT_4_1_MINI, GPT_6_SOL};
 use crate::providers::openai::wire::{OPENAI, OpenAIConfig};
 use crate::providers::openrouter::extension::OpenRouterExt;
 use crate::test_utils::TraceCapture;
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, encoded_body, recorded_reply, reply_of, request_with,
+    assert_keys_reserve_no_leaf, body_of, encoded_body, recorded_reply, reply_of,
 };
 use crate::wire::Mode;
 
@@ -21,19 +21,27 @@ fn chat_wire(model: &str) -> crate::providers::openai::wire::Chat {
     OpenAIConfig::with_key(&OPENAI, "key").chat(model)
 }
 
-fn body(chat: ChatOptions) -> Value {
-    body_with::<OpenAiExt, _>(&chat_wire(GPT_4_1_MINI), &OpenAiOptions::new().chat(chat))
+fn body(options: ProviderOptions) -> Value {
+    body_of(&chat_wire(GPT_4_1_MINI), options)
+}
+
+fn request(options: ProviderOptions) -> CompletionRequest {
+    CompletionRequest::new("hi").provider_options(options)
 }
 
 #[test]
 fn logit_bias_lands_under_logit_bias() {
-    let body = body(ChatOptions::new().logit_bias(50256, -100).logit_bias(13, 5));
+    let body = body(
+        ProviderOptions::new()
+            .insert(LOGIT_BIAS, 50256, -100)
+            .insert(LOGIT_BIAS, 13, 5),
+    );
     assert_eq!(body["logit_bias"], json!({"13": 5, "50256": -100}));
 }
 
 #[test]
 fn prediction_lands_as_content_prediction() {
-    let body = body(ChatOptions::new().prediction("fn main() {}"));
+    let body = body(ProviderOptions::new().set(PREDICTION, Prediction::content("fn main() {}")));
     assert_eq!(
         body["prediction"],
         json!({"type": "content", "content": "fn main() {}"})
@@ -41,40 +49,21 @@ fn prediction_lands_as_content_prediction() {
 }
 
 #[test]
-fn logprobs_lands_at_top_level() {
-    assert_eq!(body(ChatOptions::new().logprobs(true))["logprobs"], true);
-}
-
-#[test]
-fn top_logprobs_lands_at_top_level() {
-    assert_eq!(body(ChatOptions::new().top_logprobs(5))["top_logprobs"], 5);
-}
-
-#[test]
-fn frequency_penalty_lands_at_top_level() {
-    assert_eq!(
-        body(ChatOptions::new().frequency_penalty(0.5))["frequency_penalty"],
-        0.5
+fn scalars_land_at_top_level() {
+    let body = body(
+        ProviderOptions::new()
+            .set(LOGPROBS, true)
+            .set(chat::TOP_LOGPROBS, 5)
+            .set(FREQUENCY_PENALTY, 0.5)
+            .set(PRESENCE_PENALTY, -0.5)
+            .set(MODALITIES, [Modality::Text, Modality::Audio])
+            .set(AUDIO, AudioOutput::new("alloy", AudioFormat::Pcm16)),
     );
-}
-
-#[test]
-fn presence_penalty_lands_at_top_level() {
-    assert_eq!(
-        body(ChatOptions::new().presence_penalty(-0.5))["presence_penalty"],
-        -0.5
-    );
-}
-
-#[test]
-fn modalities_land_at_top_level() {
-    let body = body(ChatOptions::new().modalities([Modality::Text, Modality::Audio]));
+    assert_eq!(body["logprobs"], true);
+    assert_eq!(body["top_logprobs"], 5);
+    assert_eq!(body["frequency_penalty"], 0.5);
+    assert_eq!(body["presence_penalty"], -0.5);
     assert_eq!(body["modalities"], json!(["text", "audio"]));
-}
-
-#[test]
-fn audio_lands_at_top_level() {
-    let body = body(ChatOptions::new().audio("alloy", AudioFormat::Pcm16));
     assert_eq!(body["audio"], json!({"voice": "alloy", "format": "pcm16"}));
 }
 
@@ -89,7 +78,7 @@ fn web_search_options_land_at_top_level() {
                 .region("Ile-de-France")
                 .timezone("Europe/Paris"),
         );
-    let body = body(ChatOptions::new().web_search_options(options));
+    let body = body(ProviderOptions::new().set(WEB_SEARCH_OPTIONS, options));
     assert_eq!(
         body["web_search_options"],
         json!({
@@ -112,10 +101,9 @@ fn web_search_options_land_at_top_level() {
 #[test]
 fn the_chat_section_is_not_sent_on_responses() {
     let wire = OpenAIConfig::with_key(&OPENAI, "key").responses(GPT_4_1_MINI);
-    let options = OpenAiOptions::new().chat(ChatOptions::new().logprobs(true));
     let capture = TraceCapture::default();
     let body = tracing::subscriber::with_default(capture.subscriber(), || {
-        body_with::<OpenAiExt, _>(&wire, &options)
+        body_of(&wire, ProviderOptions::new().set(LOGPROBS, true))
     });
     assert!(body.get("logprobs").is_none(), "{body}");
     assert!(capture.warnings().is_empty(), "{:?}", capture.warnings());
@@ -124,10 +112,9 @@ fn the_chat_section_is_not_sent_on_responses() {
 /// Raw `additional_params` rank above typed options.
 #[test]
 fn raw_additional_params_beat_typed_options() {
-    let request = request_with::<OpenAiExt>(
-        &OpenAiOptions::new().chat(ChatOptions::new().frequency_penalty(0.5)),
-    )
-    .additional_params(json!({"frequency_penalty": 1.0}));
+    let request = CompletionRequest::new("hi")
+        .opt(FREQUENCY_PENALTY, 0.5)
+        .additional_params(json!({"frequency_penalty": 1.0}));
     let body = encoded_body(&chat_wire(GPT_4_1_MINI), request, Mode::Unary)
         .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(body["frequency_penalty"], 1.0);
@@ -137,14 +124,14 @@ fn raw_additional_params_beat_typed_options() {
 /// default and then takes no `logprobs`, until reasoning is off.
 #[test]
 fn typed_logprobs_on_gpt_6_while_reasoning_fail_the_body_check() {
-    let options = OpenAiOptions::new().chat(ChatOptions::new().logprobs(true));
-    let strict = request_with::<OpenAiExt>(&options).reasoning(crate::completion::Effort::Medium);
+    let options = ProviderOptions::new().set(LOGPROBS, true);
+    let strict = request(options.clone()).reasoning(crate::completion::Effort::Medium);
     let error = encoded_body(&chat_wire(GPT_6_SOL), strict, Mode::Unary)
         .err()
         .map(|error| error.to_string())
         .unwrap_or_default();
     assert!(error.contains("`logprobs`"), "{error}");
-    let lenient = request_with::<OpenAiExt>(&options).on_unsupported(OnUnsupported::Ignore);
+    let lenient = request(options.clone()).on_unsupported(OnUnsupported::Ignore);
     let body = encoded_body(&chat_wire(GPT_6_SOL), lenient, Mode::Unary)
         .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
@@ -152,14 +139,10 @@ fn typed_logprobs_on_gpt_6_while_reasoning_fail_the_body_check() {
         None,
         "a typed field is left out: {body}"
     );
-    let unset = encoded_body(
-        &chat_wire(GPT_6_SOL),
-        request_with::<OpenAiExt>(&options),
-        Mode::Unary,
-    )
-    .unwrap_or_else(|error| panic!("{error}"));
+    let unset = encoded_body(&chat_wire(GPT_6_SOL), request(options.clone()), Mode::Unary)
+        .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(unset["logprobs"], true, "no option set: sent as built");
-    let off = request_with::<OpenAiExt>(&options)
+    let off = request(options)
         .reasoning(Reasoning::Off)
         .on_unsupported(OnUnsupported::Error);
     let body = encoded_body(&chat_wire(GPT_6_SOL), off, Mode::Unary)
@@ -169,23 +152,27 @@ fn typed_logprobs_on_gpt_6_while_reasoning_fail_the_body_check() {
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let chat = ChatOptions::new()
-        .logit_bias(1, 1)
-        .prediction("p")
-        .logprobs(true)
-        .top_logprobs(1)
-        .frequency_penalty(0.1)
-        .presence_penalty(0.1)
-        .modalities([Modality::Text])
-        .audio("alloy", AudioFormat::Mp3)
-        .web_search_options(WebSearchOptions::new().search_context_size(SearchContextSize::High));
-    assert_no_reserved_leaf::<OpenAiExt, _>(
+    let options = ProviderOptions::new()
+        .insert(LOGIT_BIAS, 1, 1)
+        .set(PREDICTION, Prediction::content("p"))
+        .set(LOGPROBS, true)
+        .set(chat::TOP_LOGPROBS, 1)
+        .set(FREQUENCY_PENALTY, 0.1)
+        .set(PRESENCE_PENALTY, 0.1)
+        .set(MODALITIES, [Modality::Text])
+        .set(AUDIO, AudioOutput::new("alloy", AudioFormat::Mp3))
+        .set(
+            WEB_SEARCH_OPTIONS,
+            WebSearchOptions::new().search_context_size(SearchContextSize::High),
+        );
+    assert_keys_reserve_no_leaf(
         &[
             chat_wire(GPT_4_1_MINI),
             chat_wire("gpt-5.6"),
             chat_wire(GPT_6_SOL),
         ],
-        &OpenAiOptions::new().chat(chat),
+        OpenAiExt::PROVIDER,
+        &options,
     );
 }
 
@@ -211,20 +198,15 @@ async fn chat_extras_from_a_unary_recording() {
     assert!(reply.extras::<OpenRouterExt>().is_none());
 }
 
-/// A fully set shared section serializes under `"*"`, and no section is
-/// sent for a route the options leave empty.
+/// The shared keys serialize under `"*"`, and no section is sent for a
+/// route the options leave empty.
 #[test]
 fn the_shared_section_serializes_under_the_shared_key() {
-    let options = OpenAiOptions::default().shared(
-        OpenAiShared::default()
-            .store(false)
-            .metadata("tenant", "acme")
-            .prompt_cache_key("k1")
-            .safety_identifier("u-1"),
-    );
     let entry = ProviderOptions::new()
-        .with::<OpenAiExt>(&options)
-        .expect("the options are sections");
+        .set(STORE, false)
+        .insert(METADATA, "tenant", "acme")
+        .set(PROMPT_CACHE_KEY, "k1")
+        .set(SAFETY_IDENTIFIER, "u-1");
     assert_eq!(
         serde_json::to_value(entry.get::<OpenAiExt>()).expect("the sections serialize"),
         json!({"*": {
@@ -234,15 +216,6 @@ fn the_shared_section_serializes_under_the_shared_key() {
             "safety_identifier": "u-1"
         }})
     );
-}
-
-/// Options that set nothing leave no entry.
-#[test]
-fn empty_options_leave_no_entry() {
-    let entry = ProviderOptions::new()
-        .with::<OpenAiExt>(&OpenAiOptions::default())
-        .expect("the options are sections");
-    assert!(entry.is_empty());
 }
 
 /// A compatible server's text `reasoning` gives no reasoning fields rather
@@ -301,4 +274,56 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
     );
     assert_eq!(streamed, unary);
     assert_eq!(streamed.service_tier.as_deref(), Some("default"));
+}
+
+/// A gateway that speaks OpenAI's Chat format under its own key.
+struct GatewayExt;
+
+impl ProviderExtension for GatewayExt {
+    const PROVIDER: &'static str = "gateway";
+    type Extras = OpenAiExtras;
+}
+
+impl Supports<OpenAiChat> for GatewayExt {
+    const SECTION: &'static str = "openai.chat";
+}
+
+/// A caller names the key and, for another provider, the provider's
+/// marker: one section, two sections of one provider, and the same key
+/// under Azure's and a gateway's key.
+#[test]
+fn a_caller_names_the_key_and_the_marker() {
+    use crate::providers::azure::extension::AzureExt;
+    let options = |request: CompletionRequest| {
+        let entry = |provider| request.provider_options.sections(provider);
+        json!({
+            "openai": entry("openai"),
+            "azure.openai": entry("azure.openai"),
+            "gateway": entry("gateway"),
+        })
+    };
+    let detailed = json!({"reasoning": {"summary": "detailed"}});
+
+    let one = CompletionRequest::new("hi").opt(REASONING_SUMMARY, ReasoningSummary::Detailed);
+    assert_eq!(
+        options(one),
+        json!({"openai": {"openai.responses": detailed}, "azure.openai": null, "gateway": null})
+    );
+    let azure = CompletionRequest::new("hi").opt(LOGPROBS.on::<AzureExt>(), true);
+    assert_eq!(
+        options(azure),
+        json!({"openai": null, "azure.openai": {"openai.chat": {"logprobs": true}}, "gateway": null})
+    );
+    let two = CompletionRequest::new("hi")
+        .opt(STORE, false)
+        .opt(REASONING_SUMMARY, ReasoningSummary::Detailed)
+        .opt(LOGPROBS.on::<GatewayExt>(), true);
+    assert_eq!(
+        options(two),
+        json!({
+            "openai": {"*": {"store": false}, "openai.responses": detailed},
+            "azure.openai": null,
+            "gateway": {"openai.chat": {"logprobs": true}},
+        })
+    );
 }

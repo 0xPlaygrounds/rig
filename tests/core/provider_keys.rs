@@ -9,17 +9,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use rig::catalog::Catalog;
-use rig::completion::{ExtensionOptions, ProviderExtension};
+use rig::completion::ProviderExtension;
 use rig::providers;
 
-/// `P`'s key. It compiles only when `P`'s options name `P` back
-/// ([`ExtensionOptions::Ext`]), so every marker listed here, which the
-/// count below makes every marker, takes its options by value through
-/// `ProviderOptions::set`.
-fn key<P: ProviderExtension>() -> &'static str
-where
-    P::Options: ExtensionOptions<Ext = P>,
-{
+/// `P`'s key.
+fn key<P: ProviderExtension>() -> &'static str {
     P::PROVIDER
 }
 
@@ -220,7 +214,12 @@ fn markers_in(dir: &Path) -> usize {
                 return 0;
             }
             std::fs::read_to_string(&path)
-                .map(|text| text.matches("impl ProviderExtension for ").count())
+                .map(|text| {
+                    text.lines()
+                        .filter(|line| !line.trim_start().starts_with("//"))
+                        .map(|line| line.matches("impl ProviderExtension for ").count())
+                        .sum()
+                })
                 .unwrap_or(0)
         })
         .sum()

@@ -22,8 +22,8 @@ fn scripted() -> Generation {
     }
 }
 
-fn with(options: &CandleOptions) -> CompletionRequest {
-    CompletionRequest::new("hello").provider_option(options.clone())
+fn with(options: ProviderOptions) -> CompletionRequest {
+    CompletionRequest::new("hello").provider_options(options)
 }
 
 /// The generation settings `request` gets over the default configuration.
@@ -35,22 +35,14 @@ fn settings(request: CompletionRequest) -> Result<GenerationConfig, crate::Candl
 }
 
 #[test]
-fn top_k_sets_the_sampler_top_k() {
-    let generation = settings(with(&CandleOptions::default().top_k(4))).expect("valid settings");
+fn every_key_sets_its_sampler_setting() {
+    let options = ProviderOptions::new()
+        .set(TOP_K, 4)
+        .set(REPEAT_PENALTY, 1.3)
+        .set(REPEAT_LAST_N, 9);
+    let generation = settings(with(options)).expect("valid settings");
     assert_eq!(generation.top_k, Some(4));
-}
-
-#[test]
-fn repeat_penalty_is_applied() {
-    let generation =
-        settings(with(&CandleOptions::default().repeat_penalty(1.3))).expect("valid settings");
     assert_eq!(generation.repeat_penalty, 1.3);
-}
-
-#[test]
-fn repeat_last_n_is_applied() {
-    let generation =
-        settings(with(&CandleOptions::default().repeat_last_n(9))).expect("valid settings");
     assert_eq!(generation.repeat_last_n, 9);
 }
 
@@ -58,7 +50,7 @@ fn repeat_last_n_is_applied() {
 /// replaces a typed one.
 #[test]
 fn the_options_join_the_mapped_ones_and_raw_beats_them() {
-    let mut request = with(&CandleOptions::default().top_k(4).repeat_last_n(9))
+    let mut request = with(ProviderOptions::new().set(TOP_K, 4).set(REPEAT_LAST_N, 9))
         .top_p(0.7)
         .seed(11);
     let generation = settings(request.clone()).expect("valid settings");
@@ -75,7 +67,7 @@ fn the_options_join_the_mapped_ones_and_raw_beats_them() {
 /// A `top_k` the vocabulary cannot hold is refused as a raw one is.
 #[test]
 fn an_invalid_top_k_is_refused() {
-    assert!(settings(with(&CandleOptions::default().top_k(65))).is_err());
+    assert!(settings(with(ProviderOptions::new().set(TOP_K, 65))).is_err());
 }
 
 /// Every key of `value`, at any depth.
@@ -94,13 +86,9 @@ fn keys(value: &Value, out: &mut BTreeSet<String>) {
 #[test]
 fn no_field_writes_a_reserved_key() {
     let options = ProviderOptions::new()
-        .with::<CandleExt>(
-            &CandleOptions::default()
-                .top_k(4)
-                .repeat_penalty(1.3)
-                .repeat_last_n(9),
-        )
-        .expect("the options serialize");
+        .set(TOP_K, 4)
+        .set(REPEAT_PENALTY, 1.3)
+        .set(REPEAT_LAST_N, 9);
     let mut provider = BTreeSet::new();
     for section in options.get::<CandleExt>().expect("an entry").values() {
         keys(section, &mut provider);

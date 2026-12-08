@@ -203,6 +203,24 @@ pub trait ReplayTarget: std::fmt::Debug + WasmCompatSync {
         fields: crate::completion::options::OptionFields<'_>,
     ) -> crate::completion::options::OptionMap;
 
+    /// The fields of `fields` this wire cannot send for `request`, each a
+    /// top-level body key with the reason. `fields` is the provider options
+    /// the wire reads: its provider's `"*"` section merged with the section
+    /// of its API. Each one set is reported through the request's
+    /// [`OnUnsupported`](crate::completion::OnUnsupported) policy under the
+    /// name `"<provider>.<section>.<field>"`; a key `fields` does not set is
+    /// ignored. It must not call
+    /// [`options::param`](crate::completion::options::param), which reads
+    /// it. By default every field is sent.
+    fn refused_fields(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        let _ = (request, fields);
+        Vec::new()
+    }
+
     /// The model facts this wire encodes with: the spec it was connected
     /// to and the catalog that answers for other models. `None`, the
     /// default, answers from the built-in catalog.

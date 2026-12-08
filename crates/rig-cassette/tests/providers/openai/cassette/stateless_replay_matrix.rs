@@ -539,7 +539,6 @@ const CALLER_SCENARIO: &str = "stateless_replay_matrix/caller_built_input_goes_f
 /// as returned, go ahead of the new prompt untouched.
 #[tokio::test]
 async fn caller_built_input_goes_first_as_given() {
-    use rig::providers::openai::extension::{OpenAiOptions, OpenAiResponsesOptions, OpenAiShared};
     let mut held = vec![serde_json::json!({
         "type": "message",
         "role": "user",
@@ -555,9 +554,7 @@ async fn caller_built_input_goes_first_as_given() {
                     .call(
                         CompletionRequest::new(TURN_ONE)
                             .max_tokens(256)
-                            .provider_option(
-                                OpenAiOptions::new().shared(OpenAiShared::default().store(false)),
-                            ),
+                            .opt(rig::providers::openai::extension::STORE, false),
                     )
                     .await
                     .expect("turn 1 answers");
@@ -566,14 +563,8 @@ async fn caller_built_input_goes_first_as_given() {
                     .call(
                         CompletionRequest::new(TURN_TWO)
                             .max_tokens(256)
-                            .provider_option(
-                                OpenAiOptions::new()
-                                    .shared(OpenAiShared::default().store(false))
-                                    .responses(
-                                        OpenAiResponsesOptions::default()
-                                            .input(held.iter().cloned()),
-                                    ),
-                            ),
+                            .opt(rig::providers::openai::extension::STORE, false)
+                            .opt(rig::providers::openai::extension::INPUT, held.clone()),
                     )
                     .await
                     .expect("turn 2 answers from the held items");

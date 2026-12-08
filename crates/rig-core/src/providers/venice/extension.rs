@@ -4,15 +4,11 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::venice::extension::{VeniceOptions, VeniceParameters, WebSearchMode};
+//! use rig_core::providers::venice::extension::{self as venice, WebSearchMode};
 //!
-//! let options = VeniceOptions::new().venice_parameters(
-//!     VeniceParameters::new()
-//!         .enable_web_search(WebSearchMode::On)
-//!         .enable_web_citations(true),
-//! );
 //! let request = CompletionRequest::new("Summarize today's Rust news.")
-//!     .provider_option(options);
+//!     .opt(venice::ENABLE_WEB_SEARCH, WebSearchMode::On)
+//!     .opt(venice::ENABLE_WEB_CITATIONS, true);
 //! # let _ = request;
 //! ```
 
@@ -20,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
 use crate::message::Api;
 
 /// Venice's extension marker.
@@ -29,56 +25,75 @@ pub struct VeniceExt;
 
 impl ProviderExtension for VeniceExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = VeniceOptions;
     type Extras = VeniceExtras;
 }
 
-/// Venice's request options. The `venice_parameters` entries are set on
-/// [`VeniceParameters`] through
-/// [`venice_parameters`](Self::venice_parameters), which replaces every
-/// entry set before it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct VeniceOptions {
-    /// The fields every route takes.
-    #[serde(rename = "*")]
-    pub shared: VeniceShared,
+/// The keys Venice takes, on every route. Each `venice_parameters` entry
+/// is its own key; an unset one keeps Venice's default
+/// (`include_venice_system_prompt` defaults to `true`).
+#[derive(Clone, Copy, Debug)]
+pub struct VeniceShared(());
+
+impl Supports<VeniceShared> for VeniceExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// The fields Venice takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct VeniceShared {
-    /// Venice's own parameter block.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub venice_parameters: Option<VeniceParameters>,
-    /// The prompt-cache routing key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_key: Option<String>,
+impl OptionSchema for VeniceShared {
+    type Provider = VeniceExt;
 }
 
-impl VeniceOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Send Venice's parameter block `parameters`.
-    pub fn venice_parameters(mut self, parameters: VeniceParameters) -> Self {
-        self.shared.venice_parameters = Some(parameters);
-        self
-    }
-
-    /// Route the prompt cache by `key`.
-    pub fn prompt_cache_key(mut self, key: impl Into<String>) -> Self {
-        self.shared.prompt_cache_key = Some(key.into());
-        self
-    }
-}
-
-impl ExtensionOptions for VeniceOptions {
-    type Ext = VeniceExt;
-}
+/// `prompt_cache_key`: the prompt-cache routing key.
+pub const PROMPT_CACHE_KEY: Opt<VeniceShared, String> =
+    Opt::new(VeniceShared(()), &["prompt_cache_key"]);
+/// `venice_parameters.character_slug`: a public character to converse
+/// with, by slug.
+pub const CHARACTER_SLUG: Opt<VeniceShared, String> =
+    Opt::new(VeniceShared(()), &["venice_parameters", "character_slug"]);
+/// `venice_parameters.strip_thinking_response`: strip `<think>` blocks
+/// from the reply.
+pub const STRIP_THINKING_RESPONSE: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "strip_thinking_response"],
+);
+/// `venice_parameters.enable_web_search`: the web-search mode.
+pub const ENABLE_WEB_SEARCH: Opt<VeniceShared, WebSearchMode> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "enable_web_search"],
+);
+/// `venice_parameters.enable_web_scraping`: scrape URLs found in the
+/// prompt.
+pub const ENABLE_WEB_SCRAPING: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "enable_web_scraping"],
+);
+/// `venice_parameters.enable_x_search`: use xAI's own search on Grok
+/// models.
+pub const ENABLE_X_SEARCH: Opt<VeniceShared, bool> =
+    Opt::new(VeniceShared(()), &["venice_parameters", "enable_x_search"]);
+/// `venice_parameters.enable_web_citations`: cite sources as `[REF]`
+/// markers.
+pub const ENABLE_WEB_CITATIONS: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "enable_web_citations"],
+);
+/// `venice_parameters.include_search_results_in_stream`: stream the search
+/// results too.
+pub const INCLUDE_SEARCH_RESULTS_IN_STREAM: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "include_search_results_in_stream"],
+);
+/// `venice_parameters.return_search_results_as_documents`: return the
+/// search results as tool-call documents.
+pub const RETURN_SEARCH_RESULTS_AS_DOCUMENTS: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "return_search_results_as_documents"],
+);
+/// `venice_parameters.include_venice_system_prompt`: include Venice's
+/// default system prompt.
+pub const INCLUDE_VENICE_SYSTEM_PROMPT: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "include_venice_system_prompt"],
+);
 
 /// How Venice's web search behaves for a request.
 #[non_exhaustive]
@@ -91,101 +106,6 @@ pub enum WebSearchMode {
     On,
     /// Let the model decide.
     Auto,
-}
-
-/// Venice's `venice_parameters` block. Unset fields keep Venice's defaults
-/// (`include_venice_system_prompt` defaults to `true`).
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct VeniceParameters {
-    /// A public character to converse with, by slug.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub character_slug: Option<String>,
-    /// Strip `<think>` blocks from the reply.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub strip_thinking_response: Option<bool>,
-    /// The web-search mode.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enable_web_search: Option<WebSearchMode>,
-    /// Scrape URLs found in the prompt.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enable_web_scraping: Option<bool>,
-    /// Use xAI's own search on Grok models.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enable_x_search: Option<bool>,
-    /// Cite sources as `[REF]` markers.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enable_web_citations: Option<bool>,
-    /// Stream the search results too.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_search_results_in_stream: Option<bool>,
-    /// Return the search results as tool-call documents.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub return_search_results_as_documents: Option<bool>,
-    /// Include Venice's default system prompt.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_venice_system_prompt: Option<bool>,
-}
-
-impl VeniceParameters {
-    /// No parameter set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Converse with the public character `slug`.
-    pub fn character_slug(mut self, slug: impl Into<String>) -> Self {
-        self.character_slug = Some(slug.into());
-        self
-    }
-
-    /// Strip `<think>` blocks from the reply.
-    pub fn strip_thinking_response(mut self, strip: bool) -> Self {
-        self.strip_thinking_response = Some(strip);
-        self
-    }
-
-    /// Set the web-search mode.
-    pub fn enable_web_search(mut self, mode: WebSearchMode) -> Self {
-        self.enable_web_search = Some(mode);
-        self
-    }
-
-    /// Scrape URLs found in the prompt.
-    pub fn enable_web_scraping(mut self, enable: bool) -> Self {
-        self.enable_web_scraping = Some(enable);
-        self
-    }
-
-    /// Use xAI's own search on Grok models.
-    pub fn enable_x_search(mut self, enable: bool) -> Self {
-        self.enable_x_search = Some(enable);
-        self
-    }
-
-    /// Cite sources as `[REF]` markers.
-    pub fn enable_web_citations(mut self, enable: bool) -> Self {
-        self.enable_web_citations = Some(enable);
-        self
-    }
-
-    /// Stream the search results too.
-    pub fn include_search_results_in_stream(mut self, include: bool) -> Self {
-        self.include_search_results_in_stream = Some(include);
-        self
-    }
-
-    /// Return the search results as tool-call documents.
-    pub fn return_search_results_as_documents(mut self, as_documents: bool) -> Self {
-        self.return_search_results_as_documents = Some(as_documents);
-        self
-    }
-
-    /// Include Venice's default system prompt.
-    pub fn include_venice_system_prompt(mut self, include: bool) -> Self {
-        self.include_venice_system_prompt = Some(include);
-        self
-    }
 }
 
 /// Venice's reply fields. Each is `None` when the reply lacks it.

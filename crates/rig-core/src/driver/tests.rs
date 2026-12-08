@@ -221,6 +221,19 @@ impl crate::completion::ReplayTarget for Echo {
         crate::test_utils::refuse_options(fields)
     }
 
+    /// `alpha` and `omega`, in the order `fields` lists them.
+    fn refused_fields(
+        &self,
+        _request: &crate::completion::CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        fields
+            .keys()
+            .filter_map(|key| ["alpha", "omega"].into_iter().find(|name| name == key))
+            .map(|name| (name, "the echo wire has no such field".to_owned()))
+            .collect()
+    }
+
     fn api(&self) -> crate::message::Api {
         crate::message::Api::from_static("echo.chat")
     }
@@ -808,6 +821,50 @@ async fn the_driver_records_the_folded_responses_metadata() {
         !capture.values_of("gen_ai.usage.output_tokens").is_empty(),
         "expected usage on the span"
     );
+}
+
+/// Provider options keep their pointers sorted, so two that differ only in
+/// the order they were written are equal, list their fields alike, and the
+/// adapter's last answer holds for both.
+#[test]
+fn a_served_check_is_kept_for_options_written_in_another_order() {
+    use crate::completion::ProviderOptions;
+    use crate::effect::EffectKind;
+    use crate::serve::{Serve, adapters::ModelAdapter};
+
+    let options = |shared: serde_json::Value| -> ProviderOptions {
+        serde_json::from_value(json!({"echo": {"*": shared}})).expect("pointers to values")
+    };
+    let model = || Model::new(Echo::unary(), RecordingHttpClient::new(UNARY_BODY));
+    let left_out = |adapter: &ModelAdapter<Completion>, options: &ProviderOptions| {
+        let kind = EffectKind::Completion {
+            request: prompt().provider_options(options.clone()).into(),
+            stream: false,
+        };
+        let refused = adapter.check(&kind);
+        let names = refused.iter().map(|refusal| refusal.option.to_string());
+        names.collect::<Vec<_>>()
+    };
+    let fresh =
+        |options: &ProviderOptions| left_out(&ModelAdapter::new("echo/echo-1", model()), options);
+
+    let forward = options(json!({"/alpha": 1, "/omega": 2}));
+    let reversed = options(json!({"/omega": 2, "/alpha": 1}));
+    assert_eq!(forward, reversed);
+
+    let adapter = ModelAdapter::new("echo/echo-1", model());
+    assert_eq!(
+        left_out(&adapter, &forward),
+        ["echo.*.alpha", "echo.*.omega"]
+    );
+    assert_eq!(left_out(&adapter, &reversed), fresh(&reversed));
+    assert_eq!(fresh(&reversed), ["echo.*.alpha", "echo.*.omega"]);
+    // Options that change are checked again.
+    assert_eq!(
+        left_out(&adapter, &options(json!({"/omega": 2}))),
+        ["echo.*.omega"]
+    );
+    assert!(left_out(&adapter, &ProviderOptions::new()).is_empty());
 }
 
 #[test]

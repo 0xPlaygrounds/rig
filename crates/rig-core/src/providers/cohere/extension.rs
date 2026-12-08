@@ -5,144 +5,75 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::cohere::extension::{CitationMode, CohereOptions};
+//! use rig_core::providers::cohere::extension::{self as cohere, CitationMode};
 //!
-//! let options = CohereOptions::default()
-//!     .frequency_penalty(0.2)
-//!     .citation_mode(CitationMode::Fast);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .opt(cohere::FREQUENCY_PENALTY, 0.2)
+//!     .opt(cohere::CITATION_MODE, CitationMode::Fast);
+//! # let _ = request;
 //! ```
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
 use crate::message::Api;
 
-/// The `cohere` provider: its key, [`CohereOptions`] and [`CohereExtras`].
+/// The `cohere` provider: its key and [`CohereExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CohereExt;
 
 impl ProviderExtension for CohereExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = CohereOptions;
     type Extras = CohereExtras;
 }
 
-/// Cohere's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CohereOptions {
-    /// The fields both APIs read.
-    #[serde(rename = "*")]
-    pub shared: CohereShared,
-    /// The fields only the native chat API reads.
-    #[serde(rename = "cohere.chat")]
-    pub chat: CohereNative,
+/// The keys both Cohere APIs take.
+#[derive(Clone, Copy, Debug)]
+pub struct CohereShared(());
+
+impl Supports<CohereShared> for CohereExt {
+    const SECTION: &'static str = SHARED;
 }
 
-impl ExtensionOptions for CohereOptions {
-    type Ext = CohereExt;
+impl OptionSchema for CohereShared {
+    type Provider = CohereExt;
 }
 
-impl CohereOptions {
-    /// Penalize tokens by how often they appeared (`frequency_penalty`,
-    /// 0.0 to 1.0).
-    pub fn frequency_penalty(mut self, penalty: f64) -> Self {
-        self.shared.frequency_penalty = Some(penalty);
-        self
-    }
+/// The keys only the native chat API takes.
+#[derive(Clone, Copy, Debug)]
+pub struct CohereChat(());
 
-    /// Penalize tokens that appeared at all (`presence_penalty`, 0.0 to
-    /// 1.0).
-    pub fn presence_penalty(mut self, penalty: f64) -> Self {
-        self.shared.presence_penalty = Some(penalty);
-        self
-    }
-
-    /// How the native API cites the documents (`citation_options.mode`).
-    pub fn citation_mode(mut self, mode: CitationMode) -> Self {
-        self.chat.citation_mode = Some(mode);
-        self
-    }
-
-    /// The safety instruction the native API adds (`safety_mode`).
-    pub fn safety_mode(mut self, mode: SafetyMode) -> Self {
-        self.chat.safety_mode = Some(mode);
-        self
-    }
-
-    /// The request's queue priority on the native API (`priority`): lower
-    /// is served first, and 0 is the default.
-    pub fn priority(mut self, priority: u32) -> Self {
-        self.chat.priority = Some(priority);
-        self
-    }
-
-    /// Sample from the `top_k` most likely tokens on the native API (`k`,
-    /// 0 to 500).
-    pub fn top_k(mut self, top_k: u32) -> Self {
-        self.chat.top_k = Some(top_k);
-        self
-    }
-
-    /// Return each generated token's log probability on the native API
-    /// (`logprobs`), read back as [`CohereExtras::logprobs`].
-    pub fn logprobs(mut self, logprobs: bool) -> Self {
-        self.chat.logprobs = Some(logprobs);
-        self
-    }
+impl Supports<CohereChat> for CohereExt {
+    const SECTION: &'static str = "cohere.chat";
 }
 
-/// The fields both Cohere APIs read.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CohereShared {
-    /// `frequency_penalty`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f64>,
-    /// `presence_penalty`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f64>,
+impl OptionSchema for CohereChat {
+    type Provider = CohereExt;
 }
 
-/// The fields only the native chat API reads.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CohereNative {
-    /// `citation_options.mode`.
-    #[serde(
-        rename = "citation_options",
-        serialize_with = "citation_options",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub citation_mode: Option<CitationMode>,
-    /// `safety_mode`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub safety_mode: Option<SafetyMode>,
-    /// `priority`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub priority: Option<u32>,
-    /// `k`.
-    #[serde(rename = "k", skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<u32>,
-    /// `logprobs`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<bool>,
-}
-
-/// `{"mode": <mode>}`, the `citation_options` object.
-fn citation_options<S: Serializer>(
-    mode: &Option<CitationMode>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct CitationOptions<'a> {
-        mode: &'a Option<CitationMode>,
-    }
-    CitationOptions { mode }.serialize(serializer)
-}
+/// `frequency_penalty`: penalizes tokens by how often they appeared, 0.0
+/// to 1.0.
+pub const FREQUENCY_PENALTY: Opt<CohereShared, f64> =
+    Opt::new(CohereShared(()), &["frequency_penalty"]);
+/// `presence_penalty`: penalizes tokens that appeared at all, 0.0 to 1.0.
+pub const PRESENCE_PENALTY: Opt<CohereShared, f64> =
+    Opt::new(CohereShared(()), &["presence_penalty"]);
+/// `citation_options.mode`: how the native API cites the documents.
+pub const CITATION_MODE: Opt<CohereChat, CitationMode> =
+    Opt::new(CohereChat(()), &["citation_options", "mode"]);
+/// `safety_mode`: the safety instruction the native API adds.
+pub const SAFETY_MODE: Opt<CohereChat, SafetyMode> = Opt::new(CohereChat(()), &["safety_mode"]);
+/// `priority`: the request's queue priority on the native API. Lower is
+/// served first, and 0 is the default.
+pub const PRIORITY: Opt<CohereChat, u32> = Opt::new(CohereChat(()), &["priority"]);
+/// `k`: sample from the `k` most likely tokens on the native API, 0 to
+/// 500.
+pub const TOP_K: Opt<CohereChat, u32> = Opt::new(CohereChat(()), &["k"]);
+/// `logprobs`: return each generated token's log probability on the native
+/// API, read back as [`CohereExtras::logprobs`].
+pub const LOGPROBS: Opt<CohereChat, bool> = Opt::new(CohereChat(()), &["logprobs"]);
 
 /// How the native API cites the documents a reply uses.
 #[non_exhaustive]
@@ -193,7 +124,7 @@ pub struct CohereExtras {
     pub cached_tokens: Option<f64>,
     /// `message.tool_plan`: the model's plan before its tool calls.
     pub tool_plan: Option<String>,
-    /// `logprobs`, when [`CohereOptions::logprobs`] asked for them.
+    /// `logprobs`, when [`LOGPROBS`] asked for them.
     pub logprobs: Option<Vec<Logprob>>,
 }
 

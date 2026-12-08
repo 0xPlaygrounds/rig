@@ -465,8 +465,8 @@ fn the_chatgpt_body_sends_the_model_requested_model_reads() {
         request.provider_options = serde_json::from_value(options).expect("the options read");
         request
     };
-    let terra = json!({ "model": "gpt-6.1-terra" });
-    let luna = json!({ "model": "gpt-6-luna" });
+    let terra = json!({ "/model": "gpt-6.1-terra" });
+    let luna = json!({ "/model": "gpt-6-luna" });
     let requests = [
         prompt(),
         prompt().model("gpt-6.1-terra"),
@@ -506,10 +506,7 @@ fn a_wire_store_is_sent_unless_the_request_sets_its_own() {
         "{body}"
     );
 
-    let own_options = prompt().provider_option(
-        crate::providers::openai::extension::OpenAiOptions::default()
-            .shared(crate::providers::openai::extension::OpenAiShared::default().store(true)),
-    );
+    let own_options = prompt().opt(crate::providers::openai::extension::STORE, true);
     let own_params = prompt().additional_params(json!({"store": true}));
     for request in [own_options, own_params] {
         let body = encoded_body_of(&wire, request, Mode::Unary);

@@ -1,174 +1,65 @@
-//! The Responses section of OpenAI's options, and the reply fields only a
+//! The Responses keys of OpenAI's options, and the reply fields only a
 //! Responses reply carries.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::completion::Opt;
 use crate::completion::provider_options::reply_field;
 
-/// The fields only OpenAI's Responses route sends, each at the top level of
-/// the body. Serialize-only; an unset field is not sent.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OpenAiResponsesOptions {
-    /// `input` items the caller built and holds, such as the window
-    /// `/responses/compact` returns, sent as given ahead of the items the
-    /// request's messages encode. The request's first tool results may
-    /// answer calls among them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub input: Vec<Value>,
-    /// `reasoning.summary`, `.mode` and `.context`, merged beside the
-    /// `reasoning.effort` that `GenerationOptions::reasoning` sends.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<ReasoningOptions>,
-    /// `include`: extra output to return. The wire adds
-    /// `reasoning.encrypted_content` itself when it replays reasoning.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub include: Vec<Include>,
-    /// `conversation`: the id of a stored conversation the request joins.
-    /// The history before it is then the provider's to hold.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conversation: Option<String>,
-    /// `truncation`: what the provider does when the input outgrows the
-    /// context window.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub truncation: Option<Truncation>,
-    /// `context_management`: server-side compaction of the context.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub context_management: Vec<ContextManagement>,
-    /// `prompt_cache_options.comparison_response_id`, merged beside the
-    /// `ttl` and `mode` that `GenerationOptions::cache` sends.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_options: Option<PromptCacheOptions>,
-    /// `background`: run the response asynchronously. HTTP only: a
-    /// WebSocket session refuses it through the request's
-    /// [`OnUnsupported`](crate::completion::OnUnsupported) policy.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub background: Option<bool>,
-    /// `max_tool_calls`: the most built-in tool calls the response makes.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tool_calls: Option<u32>,
-    /// `top_logprobs`: 0 to 20 most likely tokens per position. A model
-    /// that samples only without reasoning refuses it while it reasons.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_logprobs: Option<u8>,
-    /// `access_programs`: the access programs the request runs under.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub access_programs: Option<AccessPrograms>,
-}
+/// The keys only OpenAI's Responses route sends.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenAiResponses(());
 
-impl OpenAiResponsesOptions {
-    /// Add caller-built `input` items, sent ahead of the request's messages.
-    #[must_use]
-    pub fn input(mut self, items: impl IntoIterator<Item = Value>) -> Self {
-        self.input.extend(items);
-        self
-    }
-
-    /// Send `reasoning.summary`.
-    #[must_use]
-    pub fn reasoning_summary(mut self, summary: ReasoningSummary) -> Self {
-        self.reasoning.get_or_insert_with(Default::default).summary = Some(summary);
-        self
-    }
-
-    /// Send `reasoning.mode`.
-    #[must_use]
-    pub fn reasoning_mode(mut self, mode: ReasoningMode) -> Self {
-        self.reasoning.get_or_insert_with(Default::default).mode = Some(mode);
-        self
-    }
-
-    /// Send `reasoning.context`.
-    #[must_use]
-    pub fn reasoning_context(mut self, context: ReasoningContext) -> Self {
-        self.reasoning.get_or_insert_with(Default::default).context = Some(context);
-        self
-    }
-
-    /// Add `include` entries.
-    #[must_use]
-    pub fn include(mut self, include: impl IntoIterator<Item = Include>) -> Self {
-        self.include.extend(include);
-        self
-    }
-
-    /// Send `conversation`.
-    #[must_use]
-    pub fn conversation(mut self, id: impl Into<String>) -> Self {
-        self.conversation = Some(id.into());
-        self
-    }
-
-    /// Send `truncation`.
-    #[must_use]
-    pub fn truncation(mut self, truncation: Truncation) -> Self {
-        self.truncation = Some(truncation);
-        self
-    }
-
-    /// Add `context_management` entries.
-    #[must_use]
-    pub fn context_management(
-        mut self,
-        entries: impl IntoIterator<Item = ContextManagement>,
-    ) -> Self {
-        self.context_management.extend(entries);
-        self
-    }
-
-    /// Send `prompt_cache_options.comparison_response_id`.
-    #[must_use]
-    pub fn prompt_cache_comparison(mut self, response_id: impl Into<String>) -> Self {
-        self.prompt_cache_options = Some(PromptCacheOptions {
-            comparison_response_id: Some(response_id.into()),
-        });
-        self
-    }
-
-    /// Send `background`.
-    #[must_use]
-    pub fn background(mut self, background: bool) -> Self {
-        self.background = Some(background);
-        self
-    }
-
-    /// Send `max_tool_calls`.
-    #[must_use]
-    pub fn max_tool_calls(mut self, max: u32) -> Self {
-        self.max_tool_calls = Some(max);
-        self
-    }
-
-    /// Send `top_logprobs`.
-    #[must_use]
-    pub fn top_logprobs(mut self, count: u8) -> Self {
-        self.top_logprobs = Some(count);
-        self
-    }
-
-    /// Send `access_programs`.
-    #[must_use]
-    pub fn access_programs(mut self, programs: AccessPrograms) -> Self {
-        self.access_programs = Some(programs);
-        self
-    }
-}
-
-/// The `reasoning` fields beside its effort.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ReasoningOptions {
-    /// `reasoning.summary`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<ReasoningSummary>,
-    /// `reasoning.mode`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<ReasoningMode>,
-    /// `reasoning.context`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context: Option<ReasoningContext>,
-}
+/// `input` items the caller built and holds, such as the window
+/// `/responses/compact` returns, sent as given ahead of the items the
+/// request's messages encode. The request's first tool results may answer
+/// calls among them.
+pub const INPUT: Opt<OpenAiResponses, Vec<Value>> = Opt::new(OpenAiResponses(()), &["input"]);
+/// `reasoning.summary`, beside the `reasoning.effort` that
+/// `GenerationOptions::reasoning` sends.
+pub const REASONING_SUMMARY: Opt<OpenAiResponses, ReasoningSummary> =
+    Opt::new(OpenAiResponses(()), &["reasoning", "summary"]);
+/// `reasoning.mode`.
+pub const REASONING_MODE: Opt<OpenAiResponses, ReasoningMode> =
+    Opt::new(OpenAiResponses(()), &["reasoning", "mode"]);
+/// `reasoning.context`.
+pub const REASONING_CONTEXT: Opt<OpenAiResponses, ReasoningContext> =
+    Opt::new(OpenAiResponses(()), &["reasoning", "context"]);
+/// `include`: extra output to return. The wire adds
+/// `reasoning.encrypted_content` itself when it replays reasoning.
+pub const INCLUDE: Opt<OpenAiResponses, Vec<Include>> = Opt::new(OpenAiResponses(()), &["include"]);
+/// `conversation`: the id of a stored conversation the request joins. The
+/// history before it is then the provider's to hold.
+pub const CONVERSATION: Opt<OpenAiResponses, String> =
+    Opt::new(OpenAiResponses(()), &["conversation"]);
+/// `truncation`: what the provider does when the input outgrows the
+/// context window.
+pub const TRUNCATION: Opt<OpenAiResponses, Truncation> =
+    Opt::new(OpenAiResponses(()), &["truncation"]);
+/// `context_management`: server-side compaction of the context.
+pub const CONTEXT_MANAGEMENT: Opt<OpenAiResponses, Vec<ContextManagement>> =
+    Opt::new(OpenAiResponses(()), &["context_management"]);
+/// `prompt_cache_options.comparison_response_id`: an earlier response whose
+/// cache use this one is compared with, beside the `ttl` and `mode` that
+/// `GenerationOptions::cache` sends.
+pub const PROMPT_CACHE_COMPARISON: Opt<OpenAiResponses, String> = Opt::new(
+    OpenAiResponses(()),
+    &["prompt_cache_options", "comparison_response_id"],
+);
+/// `background`: run the response asynchronously. HTTP only: a WebSocket
+/// session refuses it through the request's
+/// [`OnUnsupported`](crate::completion::OnUnsupported) policy.
+pub const BACKGROUND: Opt<OpenAiResponses, bool> = Opt::new(OpenAiResponses(()), &["background"]);
+/// `max_tool_calls`: the most built-in tool calls the response makes.
+pub const MAX_TOOL_CALLS: Opt<OpenAiResponses, u32> =
+    Opt::new(OpenAiResponses(()), &["max_tool_calls"]);
+/// `top_logprobs`: 0 to 20 most likely tokens per position. A model that
+/// samples only without reasoning refuses it while it reasons.
+pub const TOP_LOGPROBS: Opt<OpenAiResponses, u8> = Opt::new(OpenAiResponses(()), &["top_logprobs"]);
+/// `access_programs`: the access programs the request runs under.
+pub const ACCESS_PROGRAMS: Opt<OpenAiResponses, AccessPrograms> =
+    Opt::new(OpenAiResponses(()), &["access_programs"]);
 
 /// How much of its reasoning the model summarizes.
 #[non_exhaustive]
@@ -271,17 +162,6 @@ impl ContextManagement {
             compact_threshold: threshold,
         }
     }
-}
-
-/// The `prompt_cache_options` fields `GenerationOptions::cache` does not
-/// send.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct PromptCacheOptions {
-    /// `comparison_response_id`: an earlier response whose cache use this
-    /// one is compared with.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub comparison_response_id: Option<String>,
 }
 
 /// The access programs a request runs under.

@@ -84,8 +84,10 @@ pub fn requested_model(request: &crate::completion::CompletionRequest) -> Option
     use crate::completion::provider_options::SHARED;
     let raw = request.additional_params.as_ref();
     let raw = raw.and_then(|params| params.get("model")?.as_str());
-    let sections = request.provider_options.sections(PROVIDER_NAME);
-    let section = |name: &str| sections.and_then(|it| it.get(name)?.get("model")?.as_str());
+    let section = |name: &str| {
+        let model = request.provider_options.leaf(PROVIDER_NAME, name, "/model");
+        model?.as_str()
+    };
     // An empty override is dropped when the request is prepared.
     let own = request.model.as_deref().filter(|model| !model.is_empty());
     raw.or_else(|| section("openai.responses"))

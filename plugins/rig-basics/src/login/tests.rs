@@ -907,8 +907,8 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         };
         matches!(before(&kind), BeforeServe::Proceed)
     };
-    let terra = json!({ "model": "gpt-6.1-terra" });
-    let sol = json!({ "model": "gpt-6.1-sol" });
+    let terra = json!({ "/model": "gpt-6.1-terra" });
+    let sol = json!({ "/model": "gpt-6.1-sol" });
     assert!(!optioned(
         json!({ "chatgpt": { "openai.responses": terra } })
     ));

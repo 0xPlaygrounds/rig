@@ -3,18 +3,21 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::llamacpp::extension::{LlamaCppOptions};
+//! use rig_core::providers::llamacpp::extension as llamacpp;
 //!
-//! let options = LlamaCppOptions::new().top_k(40).min_p(0.05);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .opt(llamacpp::TOP_K, 40)
+//!     .opt(llamacpp::MIN_P, 0.05);
 //! # let _ = request;
 //! ```
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{
+    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
+};
 use crate::message::Api;
 
 /// llama.cpp's extension marker.
@@ -23,60 +26,50 @@ pub struct LlamaCppExt;
 
 impl ProviderExtension for LlamaCppExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = LlamaCppOptions;
     type Extras = LlamaCppExtras;
 }
 
-/// llama.cpp's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct LlamaCppOptions {
-    /// The fields every route takes.
-    #[serde(rename = "*")]
-    pub shared: LlamaCppShared,
+/// The keys `llama-server` takes, on every route.
+#[derive(Clone, Copy, Debug)]
+pub struct LlamaCppShared(());
+
+impl Supports<LlamaCppShared> for LlamaCppExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// The fields `llama-server` takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct LlamaCppShared {
-    /// Arguments to the model's chat template, such as `enable_thinking`.
-    #[serde(skip_serializing_if = "Map::is_empty")]
-    pub chat_template_kwargs: Map<String, Value>,
-    /// How the reply carries the reasoning.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_format: Option<ReasoningFormat>,
-    /// How many of the most likely tokens to report per position.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub n_probs: Option<u32>,
-    /// The samplers, in the order they run.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub samplers: Vec<String>,
-    /// Sample from the `k` most likely tokens.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<i32>,
-    /// The minimum probability of a token, relative to the most likely one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_p: Option<f64>,
-    /// Locally typical sampling.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub typical_p: Option<f64>,
-    /// Mirostat sampling: 0 off, 1 Mirostat, 2 Mirostat 2.0.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mirostat: Option<u8>,
-    /// Mirostat's target entropy.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mirostat_tau: Option<f64>,
-    /// Mirostat's learning rate.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mirostat_eta: Option<f64>,
-    /// The server slot that runs the request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id_slot: Option<i32>,
-    /// Whether every streamed chunk carries timings.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timings_per_token: Option<bool>,
+impl OptionSchema for LlamaCppShared {
+    type Provider = LlamaCppExt;
 }
+
+/// `chat_template_kwargs`: arguments to the model's chat template, such as
+/// `enable_thinking`.
+pub const CHAT_TEMPLATE_KWARGS: MapOpt<LlamaCppShared, String, Value> =
+    MapOpt::new(LlamaCppShared(()), &["chat_template_kwargs"]);
+/// `reasoning_format`: how the reply carries the reasoning.
+pub const REASONING_FORMAT: Opt<LlamaCppShared, ReasoningFormat> =
+    Opt::new(LlamaCppShared(()), &["reasoning_format"]);
+/// `n_probs`: how many of the most likely tokens to report per position.
+pub const N_PROBS: Opt<LlamaCppShared, u32> = Opt::new(LlamaCppShared(()), &["n_probs"]);
+/// `samplers`: the samplers, in the order they run.
+pub const SAMPLERS: Opt<LlamaCppShared, Vec<String>> = Opt::new(LlamaCppShared(()), &["samplers"]);
+/// `top_k`: sample from the `k` most likely tokens.
+pub const TOP_K: Opt<LlamaCppShared, i32> = Opt::new(LlamaCppShared(()), &["top_k"]);
+/// `min_p`: the minimum probability of a token, relative to the most likely
+/// one.
+pub const MIN_P: Opt<LlamaCppShared, f64> = Opt::new(LlamaCppShared(()), &["min_p"]);
+/// `typical_p`: locally typical sampling.
+pub const TYPICAL_P: Opt<LlamaCppShared, f64> = Opt::new(LlamaCppShared(()), &["typical_p"]);
+/// `mirostat`: Mirostat sampling, 0 off, 1 Mirostat, 2 Mirostat 2.0.
+pub const MIROSTAT: Opt<LlamaCppShared, u8> = Opt::new(LlamaCppShared(()), &["mirostat"]);
+/// `mirostat_tau`: Mirostat's target entropy.
+pub const MIROSTAT_TAU: Opt<LlamaCppShared, f64> = Opt::new(LlamaCppShared(()), &["mirostat_tau"]);
+/// `mirostat_eta`: Mirostat's learning rate.
+pub const MIROSTAT_ETA: Opt<LlamaCppShared, f64> = Opt::new(LlamaCppShared(()), &["mirostat_eta"]);
+/// `id_slot`: the server slot that runs the request.
+pub const ID_SLOT: Opt<LlamaCppShared, i32> = Opt::new(LlamaCppShared(()), &["id_slot"]);
+/// `timings_per_token`: whether every streamed chunk carries timings.
+pub const TIMINGS_PER_TOKEN: Opt<LlamaCppShared, bool> =
+    Opt::new(LlamaCppShared(()), &["timings_per_token"]);
 
 /// How a reply carries the reasoning.
 #[non_exhaustive]
@@ -91,89 +84,6 @@ pub enum ReasoningFormat {
     DeepseekLegacy,
     /// As the server's template decides.
     Auto,
-}
-
-impl LlamaCppOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Pass `key`, `value` to the model's chat template.
-    pub fn chat_template_kwarg(mut self, key: impl Into<String>, value: Value) -> Self {
-        self.shared.chat_template_kwargs.insert(key.into(), value);
-        self
-    }
-
-    /// Carry the reasoning as `format`.
-    pub fn reasoning_format(mut self, format: ReasoningFormat) -> Self {
-        self.shared.reasoning_format = Some(format);
-        self
-    }
-
-    /// Report the `count` most likely tokens per position.
-    pub fn n_probs(mut self, count: u32) -> Self {
-        self.shared.n_probs = Some(count);
-        self
-    }
-
-    /// Run `samplers`, in order.
-    pub fn samplers(mut self, samplers: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.shared.samplers = samplers.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Sample from the `k` most likely tokens.
-    pub fn top_k(mut self, k: i32) -> Self {
-        self.shared.top_k = Some(k);
-        self
-    }
-
-    /// Set the minimum relative token probability.
-    pub fn min_p(mut self, p: f64) -> Self {
-        self.shared.min_p = Some(p);
-        self
-    }
-
-    /// Set locally typical sampling.
-    pub fn typical_p(mut self, p: f64) -> Self {
-        self.shared.typical_p = Some(p);
-        self
-    }
-
-    /// Set the Mirostat version: 0 off, 1 or 2.
-    pub fn mirostat(mut self, version: u8) -> Self {
-        self.shared.mirostat = Some(version);
-        self
-    }
-
-    /// Set Mirostat's target entropy.
-    pub fn mirostat_tau(mut self, tau: f64) -> Self {
-        self.shared.mirostat_tau = Some(tau);
-        self
-    }
-
-    /// Set Mirostat's learning rate.
-    pub fn mirostat_eta(mut self, eta: f64) -> Self {
-        self.shared.mirostat_eta = Some(eta);
-        self
-    }
-
-    /// Run the request on server slot `slot`.
-    pub fn id_slot(mut self, slot: i32) -> Self {
-        self.shared.id_slot = Some(slot);
-        self
-    }
-
-    /// Whether every streamed chunk carries timings.
-    pub fn timings_per_token(mut self, per_token: bool) -> Self {
-        self.shared.timings_per_token = Some(per_token);
-        self
-    }
-}
-
-impl ExtensionOptions for LlamaCppOptions {
-    type Ext = LlamaCppExt;
 }
 
 /// llama.cpp's reply fields. Each is `None` when the reply lacks it.

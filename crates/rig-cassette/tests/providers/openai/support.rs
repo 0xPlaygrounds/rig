@@ -309,27 +309,21 @@ pub(super) fn sse_json_frames(body: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// `options` as OpenAI's typed provider options.
-pub(super) fn openai_options(
-    options: rig::providers::openai::extension::OpenAiOptions,
-) -> rig::completion::ProviderOptions {
-    rig::completion::ProviderOptions::new().set(options)
-}
-
 /// OpenAI's shared provider options: `store`, and `prompt_cache_key` when
 /// given.
 pub(super) fn shared_options(
     store: Option<bool>,
     prompt_cache_key: Option<&str>,
 ) -> rig::completion::ProviderOptions {
-    let mut shared = rig::providers::openai::extension::OpenAiShared::default();
+    use rig::providers::openai::extension::{PROMPT_CACHE_KEY, STORE};
+    let mut options = rig::completion::ProviderOptions::new();
     if let Some(store) = store {
-        shared = shared.store(store);
+        options = options.set(STORE, store);
     }
     if let Some(key) = prompt_cache_key {
-        shared = shared.prompt_cache_key(key);
+        options = options.set(PROMPT_CACHE_KEY, key);
     }
-    openai_options(rig::providers::openai::extension::OpenAiOptions::new().shared(shared))
+    options
 }
 
 /// `store: false` as a typed provider option.

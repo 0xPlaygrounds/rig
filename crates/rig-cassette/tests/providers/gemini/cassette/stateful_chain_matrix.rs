@@ -22,7 +22,6 @@ use rig::message::{
 use rig::message::{ToolCall, ToolResultContent};
 use rig::providers::gemini;
 use rig::providers::gemini::cached_content::{CacheExpiry, NewCachedContent};
-use rig::providers::gemini::extension::{GeminiOptions, InteractionsOptions};
 use serde_json::{Value, json};
 
 use super::super::support::{always_deleting_cached_contents, with_gemini_cassette};
@@ -325,13 +324,13 @@ async fn interactions_chain_with_tool_call() {
             deleting_interactions(&client, &stored, async {
                 let model = client.clone().interactions(INTERACTIONS_MODEL);
                 let params = |previous: Option<String>| {
-                    let mut options = GeminiOptions::new().store(true);
-                    if let Some(previous) = previous {
-                        options = options.interactions(
-                            InteractionsOptions::new().previous_interaction_id(previous),
-                        );
+                    let options = ProviderOptions::new().set(gemini::extension::STORE, true);
+                    match previous {
+                        Some(previous) => {
+                            options.set(gemini::extension::PREVIOUS_INTERACTION_ID, previous)
+                        }
+                        None => options,
                     }
-                    ProviderOptions::new().set(options)
                 };
 
                 let first = model

@@ -198,22 +198,13 @@ async fn the_agents_options_reach_the_request_and_a_runs_options_overlay_them() 
     assert_eq!(second.options.seed, Some(9));
 }
 
-/// A test-only provider extension: a shared section of free-form fields.
+/// Test-only providers: `alpha` and `beta`, each with one shared key.
 mod extension {
-    use rig_core::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
+    use rig_core::completion::{
+        Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
+    };
     use rig_core::message::Api;
-    use serde_json::{Map, Value};
-
-    #[derive(Clone, Debug, serde::Serialize)]
-    pub(super) struct Shared {
-        #[serde(rename = "*")]
-        pub(super) fields: Map<String, Value>,
-    }
-
-    /// Alpha's options; [`Beta`] stores the same type with `with::<Beta>`.
-    impl ExtensionOptions for Shared {
-        type Ext = Alpha;
-    }
+    use serde_json::Value;
 
     pub(super) struct NoExtras;
 
@@ -224,43 +215,47 @@ mod extension {
     }
 
     pub(super) struct Alpha;
+    #[derive(Clone, Copy)]
+    pub(super) struct AlphaKeys(());
 
     impl ProviderExtension for Alpha {
         const PROVIDER: &'static str = "alpha";
-        type Options = Shared;
         type Extras = NoExtras;
+    }
+    impl Supports<AlphaKeys> for Alpha {
+        const SECTION: &'static str = SHARED;
+    }
+    impl OptionSchema for AlphaKeys {
+        type Provider = Alpha;
     }
 
     pub(super) struct Beta;
+    #[derive(Clone, Copy)]
+    pub(super) struct BetaKeys(());
 
     impl ProviderExtension for Beta {
         const PROVIDER: &'static str = "beta";
-        type Options = Shared;
         type Extras = NoExtras;
     }
-
-    pub(super) fn shared(fields: Value) -> Shared {
-        Shared {
-            fields: match fields {
-                Value::Object(fields) => fields,
-                _ => Map::new(),
-            },
-        }
+    impl Supports<BetaKeys> for Beta {
+        const SECTION: &'static str = SHARED;
     }
+    impl OptionSchema for BetaKeys {
+        type Provider = Beta;
+    }
+
+    pub(super) const TOP_K: Opt<AlphaKeys, u32> = Opt::new(AlphaKeys(()), &["top_k"]);
+    pub(super) const TAGS: Opt<AlphaKeys, Vec<String>> = Opt::new(AlphaKeys(()), &["tags"]);
+    pub(super) const MIN_P: Opt<BetaKeys, f64> = Opt::new(BetaKeys(()), &["min_p"]);
 }
 
 #[tokio::test]
-async fn the_agents_provider_options_reach_the_request_and_a_run_replaces_an_entry() {
-    use extension::{Alpha, Beta, shared};
+async fn the_agents_provider_options_reach_the_request_and_a_run_replaces_a_value() {
+    use extension::{Alpha, Beta, MIN_P, TOP_K};
     use rig_core::completion::ProviderOptions;
 
-    let agent_options = ProviderOptions::new()
-        .with::<Alpha>(&shared(json!({"top_k": 4})))
-        .and_then(|options| options.with::<Beta>(&shared(json!({"min_p": 0.1}))))
-        .expect("the agent's options serialize");
-    let run_options = ProviderOptions::new()
-        .with::<Alpha>(&shared(json!({"top_k": 8})))
-        .expect("the run's options serialize");
+    let agent_options = ProviderOptions::new().set(TOP_K, 4).set(MIN_P, 0.1);
+    let run_options = ProviderOptions::new().set(TOP_K, 8);
     let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let agent = AgentBuilder::new(model.clone())
         .provider_options(agent_options.clone())
@@ -293,13 +288,11 @@ async fn the_agents_provider_options_reach_the_request_and_a_run_replaces_an_ent
 }
 
 #[tokio::test]
-async fn provider_option_on_the_agent_and_the_run_equals_the_long_form() {
-    use extension::{Alpha, Beta, shared};
+async fn opt_on_the_agent_and_the_run_equals_the_long_form() {
+    use extension::{Beta, MIN_P, TAGS, TOP_K};
     use rig_core::completion::ProviderOptions;
 
-    let beta = ProviderOptions::new()
-        .with::<Beta>(&shared(json!({"min_p": 0.1})))
-        .expect("beta's options serialize");
+    let beta = ProviderOptions::new().set(MIN_P, 0.1);
     let requests = |short: bool| {
         let beta = beta.clone();
         async move {
@@ -307,21 +300,18 @@ async fn provider_option_on_the_agent_and_the_run_equals_the_long_form() {
                 MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
             let builder = AgentBuilder::new(model.clone()).provider_options(beta.clone());
             let agent = match short {
-                true => builder.provider_option(shared(json!({"top_k": 4}))),
-                false => builder.provider_options(
-                    beta.with::<Alpha>(&shared(json!({"top_k": 4})))
-                        .expect("alpha's options serialize"),
-                ),
+                true => builder.opt(TOP_K, 4).push_opt(TAGS, "a"),
+                false => builder.provider_options(beta.set(TOP_K, 4).push(TAGS, "a")),
             }
             .build();
             agent.prompt("go").run().await.expect("the agent's request");
             let run = agent.prompt("again");
             let run = match short {
-                true => run.provider_option(shared(json!({"top_k": 8}))),
+                true => run.opt(TOP_K, 8).push_opt(TAGS, "b"),
                 false => run.provider_options(
                     ProviderOptions::new()
-                        .with::<Alpha>(&shared(json!({"top_k": 8})))
-                        .expect("the run's options serialize"),
+                        .set(TOP_K, 8)
+                        .set(TAGS, ["a".to_owned(), "b".to_owned()]),
                 ),
             };
             run.run().await.expect("the run's request");
@@ -350,20 +340,18 @@ fn sent_provider_options(
 }
 
 /// On the agent `provider_options` replaces every entry, dropping an
-/// earlier `provider_option`; on a run it merges, keeping one.
+/// earlier `opt`; on a run it overlays, keeping it.
 #[tokio::test]
-async fn provider_option_and_provider_options_apply_in_order() {
-    use extension::{Beta, shared};
+async fn opt_and_provider_options_apply_in_order() {
+    use extension::{MIN_P, TOP_K};
     use rig_core::completion::ProviderOptions;
 
-    let beta = ProviderOptions::new()
-        .with::<Beta>(&shared(json!({"min_p": 0.1})))
-        .expect("beta's options serialize");
-    let with_alpha = beta.clone().set(shared(json!({"top_k": 4})));
+    let beta = ProviderOptions::new().set(MIN_P, 0.1);
+    let with_alpha = beta.clone().set(TOP_K, 4);
 
     let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
     let before = AgentBuilder::new(model.clone())
-        .provider_option(shared(json!({"top_k": 4})))
+        .opt(TOP_K, 4)
         .provider_options(beta.clone())
         .build();
     before
@@ -373,7 +361,7 @@ async fn provider_option_and_provider_options_apply_in_order() {
         .expect("the agent's request");
     let after = AgentBuilder::new(model.clone())
         .provider_options(beta.clone())
-        .provider_option(shared(json!({"top_k": 4})))
+        .opt(TOP_K, 4)
         .build();
     after.prompt("go").run().await.expect("the agent's request");
     assert_eq!(
@@ -385,7 +373,7 @@ async fn provider_option_and_provider_options_apply_in_order() {
     let agent = AgentBuilder::new(model.clone()).build();
     agent
         .prompt("go")
-        .provider_option(shared(json!({"top_k": 4})))
+        .opt(TOP_K, 4)
         .provider_options(beta.clone())
         .run()
         .await
@@ -393,7 +381,7 @@ async fn provider_option_and_provider_options_apply_in_order() {
     agent
         .prompt("go")
         .provider_options(beta.clone())
-        .provider_option(shared(json!({"top_k": 4})))
+        .opt(TOP_K, 4)
         .run()
         .await
         .expect("the run's request");
@@ -403,33 +391,80 @@ async fn provider_option_and_provider_options_apply_in_order() {
     );
 }
 
-/// A run's options that write no field hold no entry, so the agent's entry
-/// for that provider stays, through the shortcut and the long form alike.
+/// A run's value lands beside the agent's values of the same section,
+/// nested ones included, and a value both set is the run's.
 #[tokio::test]
-async fn a_runs_empty_provider_option_keeps_the_agents_entry() {
-    use extension::shared;
-    use rig_core::completion::ProviderOptions;
+async fn a_runs_value_keeps_the_agents_siblings_in_the_same_section() {
+    use rig_core::providers::openai::extension::{self as openai, ReasoningSummary};
 
     let model = MockCompletionModel::from_turns([MockTurn::text("one"), MockTurn::text("two")]);
-    let agent_options = ProviderOptions::new().set(shared(json!({"top_k": 4})));
     let agent = AgentBuilder::new(model.clone())
-        .provider_options(agent_options.clone())
+        .opt(openai::STORE, false)
+        .opt(openai::PROMPT_CACHE_KEY, "agent")
+        .opt(openai::REASONING_SUMMARY, ReasoningSummary::Detailed)
         .build();
     agent
-        .prompt("go")
-        .provider_option(shared(json!({})))
+        .prompt("hi")
+        .opt(openai::responses::TOP_LOGPROBS, 5)
         .run()
         .await
         .expect("the run's request");
     agent
-        .prompt("go")
-        .provider_options(ProviderOptions::new().set(shared(json!({}))))
+        .prompt("hi")
+        .opt(openai::STORE, true)
         .run()
         .await
         .expect("the run's request");
+    let sent: Vec<_> = sent_provider_options(&model)
+        .iter()
+        .map(|options| options.get::<openai::OpenAiExt>())
+        .collect();
     assert_eq!(
-        sent_provider_options(&model),
-        [agent_options.clone(), agent_options]
+        sent,
+        [
+            json!({
+                "*": {"store": false, "prompt_cache_key": "agent"},
+                "openai.responses": {"reasoning": {"summary": "detailed"}, "top_logprobs": 5},
+            })
+            .as_object()
+            .cloned(),
+            json!({
+                "*": {"store": true, "prompt_cache_key": "agent"},
+                "openai.responses": {"reasoning": {"summary": "detailed"}},
+            })
+            .as_object()
+            .cloned(),
+        ]
+    );
+}
+
+/// The request a run sends carries the agent's shared section and the
+/// run's route section of one provider, each as its builder wrote it.
+#[tokio::test]
+async fn the_sent_request_holds_the_agents_section_and_the_runs() {
+    use rig_core::providers::openai::extension::{self as openai, ReasoningSummary};
+
+    let model = MockCompletionModel::from_turns([MockTurn::text("one")]);
+    AgentBuilder::new(model.clone())
+        .opt(openai::STORE, false)
+        .build()
+        .prompt("hi")
+        .opt(openai::REASONING_SUMMARY, ReasoningSummary::Detailed)
+        .run()
+        .await
+        .expect("the run's request");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = requests
+        .first()
+        .map(|request| serde_json::to_value(request).expect("the request serializes"));
+    assert_eq!(
+        sent.as_ref()
+            .and_then(|request| request.get("provider_options")),
+        Some(&json!({"openai": {
+            "*": {"/store": false},
+            "openai.responses": {"/reasoning/summary": "detailed"},
+        }}))
     );
 }
 
