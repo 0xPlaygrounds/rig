@@ -1154,22 +1154,22 @@ fn a_safe_build_is_reused_only_from_crates_io_while_it_describes_itself() {
     assert_eq!(current, Ok(vec![true, false, false, false, false]));
 }
 
-/// The lock files a safe build changed are kept on disk, so after a safe
-/// build that a signal stopped, the next build of the user's plugins puts
-/// them back as they were before it builds (here it then fails on its
-/// settings), removing one that was not there.
+/// A safe build of an older launcher that a signal stopped kept the
+/// user's lock files in `kept-locks`. The next build of the user's plugins
+/// puts them back before it builds (here it then fails on its settings),
+/// and removes what that build left.
 #[test]
-fn a_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build() {
+fn an_older_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build() {
     let root = std::env::temp_dir().join(format!("rig-safe-locks-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
     let after = (|| -> Result<_> {
+        let kept = home.root().join("kept-locks");
+        fs::create_dir_all(&kept)?;
+        fs::create_dir_all(home.root().join("kept-locks.old"))?;
+        fs::write(kept.join("Cargo.lock"), "user's lock")?;
         fs::create_dir_all(home.project())?;
-        fs::write(home.project().join("Cargo.lock"), "user's lock")?;
-        keep_locks(&home)?;
-        for name in LOCKS {
-            fs::write(home.project().join(name), "the safe build's")?;
-        }
+        fs::write(home.project().join("Cargo.lock"), "the safe build's")?;
         fs::write(
             home.settings(),
             "[plugins]\nenable = [\"rig_basics::gone::GonePlugin\"]\n",
@@ -1182,15 +1182,13 @@ fn a_stopped_safe_build_leaves_the_projects_lock_files_for_the_next_build() {
             BuildOutput::LogOnly,
             None,
         );
-        let locks = LOCKS.map(|name| fs::read_to_string(home.project().join(name)).ok());
-        Ok((built.is_err(), locks, kept_locks(&home).exists()))
+        let lock = fs::read_to_string(home.project().join("Cargo.lock"))?;
+        let left = ["kept-locks", "kept-locks.old"].map(|name| home.root().join(name).exists());
+        Ok((built.is_err(), lock, left))
     })();
     fs::remove_dir_all(&root).ok();
     let after = after.map_err(|why| why.to_string());
-    assert_eq!(
-        after,
-        Ok((true, [Some("user's lock".to_owned()), None], false))
-    );
+    assert_eq!(after, Ok((true, "user's lock".to_owned(), [false, false])));
 }
 
 /// A safe build that fails logs to its own log, and the failed build's
@@ -1224,55 +1222,6 @@ fn a_safe_build_logs_apart_from_build_log() {
     assert!(
         safe_build_log.contains("is not a rig checkout"),
         "{safe_build_log}"
-    );
-}
-
-/// Keeping the lock files of a home that has no agent project yet makes
-/// none, so the build that follows still sees a new home and sets up the
-/// plugin-writing skill ([`super::super::plugin::skill::set_up`]).
-#[test]
-fn keeping_the_lock_files_of_a_new_home_makes_no_project() {
-    let root = std::env::temp_dir().join(format!("rig-safe-new-home-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let home = Home::at(&root);
-    let kept = (|| -> Result<_> {
-        fs::create_dir_all(home.root())?;
-        keep_locks(&home)?;
-        let project = home.project().exists();
-        put_back(&home)?;
-        Ok((project, home.project().exists()))
-    })();
-    fs::remove_dir_all(&root).ok();
-    assert_eq!(kept.map_err(|why| why.to_string()), Ok((false, false)));
-}
-
-/// A kill while a used backup is being removed leaves part of it. That
-/// part is never read as a backup: the next build leaves the user's
-/// restored lock files alone.
-#[test]
-fn a_partly_removed_backup_is_not_read_as_one() {
-    let root = std::env::temp_dir().join(format!("rig-safe-partial-{}", std::process::id()));
-    fs::remove_dir_all(&root).ok();
-    let home = Home::at(&root);
-    let after = (|| -> Result<_> {
-        fs::create_dir_all(home.project())?;
-        fs::write(home.project().join("Cargo.lock"), "user's lock")?;
-        fs::write(home.project().join("Cargo.lock.seed"), "commit A's lock")?;
-        keep_locks(&home)?;
-        // As `put_back` leaves it when killed while it removes the backup
-        // it restored from: retired, its kept Cargo.lock already gone.
-        fs::rename(kept_locks(&home), retired_locks(&home))?;
-        fs::remove_file(retired_locks(&home).join("Cargo.lock"))?;
-        put_back(&home)?;
-        if retired_locks(&home).exists() {
-            return Err("the retired backup is still there".into());
-        }
-        Ok(fs::read_to_string(home.project().join("Cargo.lock")).ok())
-    })();
-    fs::remove_dir_all(&root).ok();
-    assert_eq!(
-        after.map_err(|why| why.to_string()),
-        Ok(Some("user's lock".to_owned()))
     );
 }
 
@@ -1389,7 +1338,7 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
         let shown = Shown::default();
         let mut log =
             BuildLog::create(home.build_log(), BuildOutput::Live, Box::new(shown.clone()));
-        let built = compile_logged(&launch, &plugins, &source, &mut log);
+        let built = compile_logged(&launch, &home.project(), &plugins, &source, &mut log);
         let failure = built.err().map(|why| log.fail(FailedAt::Build, &*why));
         let calls = fs::read_to_string(bin.join("cargo.calls")).unwrap_or_default();
         let calls: Vec<String> = calls.lines().map(str::to_owned).collect();

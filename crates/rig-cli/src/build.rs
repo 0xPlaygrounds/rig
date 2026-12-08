@@ -156,9 +156,9 @@ impl std::error::Error for Explained {}
 
 /// Writes the agent project with the plugins `settings.toml` turns on,
 /// checks its Bevy version, builds it, and copies the binary to `staged` as
-/// `staging` says, after putting back lock files a stopped safe build kept
-/// ([`put_back`]). The build's output goes to [`Home::build_log`], and to
-/// stderr as `output` says.
+/// `staging` says, after putting back lock files an older launcher's
+/// stopped safe build kept ([`recover_kept_locks`]). The build's output
+/// goes to [`Home::build_log`], and to stderr as `output` says.
 pub fn compile(
     launch: &Launch,
     staged: &Path,
@@ -169,7 +169,11 @@ pub fn compile(
     let home = &launch.home();
     let mut log = BuildLog::create(home.build_log(), output, Box::new(std::io::stderr()));
     log.headers.extend(header.map(str::to_owned));
-    put_back_logged(home, &mut log);
+    if let Err(why) = recover_kept_locks(home) {
+        log.say(&format!(
+            "warning: the lock files an older safe build kept could not be put back: {why}"
+        ));
+    }
     let wanted = (|| -> Result<_> {
         let plugins = config::chosen(home)?;
         local_crates(home, &plugins)?;
@@ -179,7 +183,7 @@ pub fn compile(
         Ok(wanted) => wanted,
         Err(failure) => return Err(log.fail(FailedAt::Settings, &*failure)),
     };
-    let built = compile_logged(launch, &plugins, &source, &mut log)
+    let built = compile_logged(launch, &home.project(), &plugins, &source, &mut log)
         .and_then(|()| stage(launch, staged, staging));
     recorded(log, built)
 }
@@ -195,10 +199,11 @@ fn recorded(mut log: BuildLog, built: Result<()>) -> std::result::Result<(), Bui
     }
 }
 
-/// Writes the agent project with `plugins` from `source`, checks its Bevy
-/// version and builds it into [`artifact`], logging to `log`.
+/// Writes the agent project in `dir` with `plugins` from `source`,
+/// checks its Bevy version and builds it into [`artifact`], logging to `log`.
 fn compile_logged(
     launch: &Launch,
+    dir: &Path,
     plugins: &config::Plugins,
     source: &RigSource,
     log: &mut BuildLog,
@@ -207,13 +212,14 @@ fn compile_logged(
     // build still starts where a failed build lets it.
     source.check(COMMIT)?;
     let home = &launch.home();
-    let generate = || project::generate(home, plugins, source);
+    let generate = || project::generate(home, dir, plugins, source);
     if let Some(warning) = super::plugin::skill::set_up(home, generate)? {
         log.say(&warning);
     }
     let rig_crates = project::rig_crates(plugins, source)?;
     check_bevy(
         launch,
+        dir,
         plugins,
         &rig_crates,
         &project::rig_version(source),
@@ -221,7 +227,7 @@ fn compile_logged(
     )?;
     // `/reload` shows the latest of these lines and of cargo's.
     log.say("Compiling the agent…");
-    let mut command = cargo(launch);
+    let mut command = cargo(launch, dir);
     command.args(["build", "--package", PACKAGE]);
     log.show_progress(launch, &mut command);
     let status = log.run(command)?;
@@ -274,10 +280,8 @@ fn safe_is_current(launch: &Launch, source: &RigSource) -> bool {
 
 /// Makes [`safe`] the build of rig's default plugins, ignoring `[plugins]`
 /// in `settings.toml`, unless [`safe_is_current`]; from a checkout, cargo
-/// rebuilds only what changed. It builds in the agent project, keeping the
-/// project's lock files for the next build of the user's plugins
-/// ([`keep_locks`], [`put_back`]), and logs to [`safe_log`] and to stderr as
-/// `output` says.
+/// rebuilds only what changed. It builds in [`project::safe_project`], and
+/// logs to [`safe_log`] and to stderr as `output` says.
 pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result<(), BuildFailure> {
     let home = &launch.home();
     let source = RigSource::detect(launch.source.as_deref());
@@ -293,14 +297,14 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
         Err(failure) => return Err(log.fail(FailedAt::Settings, &*failure)),
     };
     log.say("Building rig's default plugins for safe mode…");
-    // Not built at all when the user's lock files cannot be kept.
-    if let Err(failure) = keep_locks(home) {
-        let failure: Box<dyn std::error::Error> =
-            format!("the project's lock files could not be kept: {failure}").into();
-        return Err(log.fail(FailedAt::Build, &*failure));
-    }
     let built = (|| -> Result<()> {
-        compile_logged(launch, &project::defaults(), &source, &mut log)?;
+        compile_logged(
+            launch,
+            &project::safe_project(home),
+            &project::defaults(),
+            &source,
+            &mut log,
+        )?;
         let artifact = artifact(home);
         described(launch, &artifact)
             .map_err(|why| format!("the safe build does not start: {why}"))?;
@@ -311,89 +315,24 @@ pub fn compile_safe(launch: &Launch, output: BuildOutput) -> std::result::Result
         fs::write(safe_version(home), safe_stamp(&source))?;
         Ok(())
     })();
-    put_back_logged(home, &mut log);
     recorded(log, built)
 }
 
-/// The agent project's lock files a safe build changes: its `Cargo.lock`
-/// and the checkout lock that one was seeded from.
-const LOCKS: [&str; 2] = ["Cargo.lock", "Cargo.lock.seed"];
-
-/// Where [`keep_locks`] keeps the project's lock files while a safe build
-/// runs. It is there only while one runs, or after one was stopped. It
-/// sits beside `project/`, not in it, so keeping the locks of a new home
-/// makes no project, and the build still sees a new home.
-fn kept_locks(home: &Home) -> PathBuf {
-    home.root().join("kept-locks")
-}
-
-/// A used [`kept_locks`], renamed before it is removed, so that a removal
-/// cut short leaves no partial backup to read.
-fn retired_locks(home: &Home) -> PathBuf {
-    home.root().join("kept-locks.old")
-}
-
-/// Copies the project's [`LOCKS`] that exist to [`kept_locks`], putting
-/// back first what a stopped safe build left there. The copy is made
-/// aside and renamed into place whole, and a used one is renamed away
-/// before it is removed, so [`kept_locks`] always holds a complete set.
-fn keep_locks(home: &Home) -> Result<()> {
-    put_back(home)?;
-    let keeping = home.root().join("kept-locks.tmp");
-    fs::optional(fs::remove_dir_all(&keeping))?;
-    fs::create_dir_all(&keeping)?;
-    for name in LOCKS {
-        let path = home.project().join(name);
-        if fs::optional(fs::metadata(&path))?.is_some() {
-            fs::copy(&path, keeping.join(name))?;
+/// Puts back the lock files a safe build of an older launcher, which built
+/// in [`Home::project`], kept in `kept-locks` and was stopped before it put
+/// them back, then removes what it left. Each kept file is the user's, so
+/// copying again after a stop part way is harmless.
+fn recover_kept_locks(home: &Home) -> Result<()> {
+    let kept = home.root().join("kept-locks");
+    for name in ["Cargo.lock", "Cargo.lock.seed"] {
+        if fs::optional(fs::metadata(kept.join(name)))?.is_some() {
+            fs::copy(kept.join(name), home.project().join(name))?;
         }
     }
-    fs::rename(&keeping, kept_locks(home))?;
+    for leftover in ["kept-locks", "kept-locks.old", "kept-locks.tmp"] {
+        fs::optional(fs::remove_dir_all(home.root().join(leftover)))?;
+    }
     Ok(())
-}
-
-/// Puts the lock files in [`kept_locks`] back as they were, removing one
-/// that was not there, then retires the kept directory; nothing when there
-/// is none. Every build calls it first, so the user's locks come back after
-/// a safe build that a signal stopped. When any of them cannot be put back,
-/// the seed is removed, so the next build reseeds from the checkout rather
-/// than trust a lock the safe build left.
-fn put_back(home: &Home) -> Result<()> {
-    let retired = retired_locks(home);
-    fs::optional(fs::remove_dir_all(&retired))?;
-    let kept = kept_locks(home);
-    if fs::optional(fs::metadata(&kept))?.is_none() {
-        return Ok(());
-    }
-    for name in LOCKS {
-        let path = home.project().join(name);
-        let restored = match fs::optional(fs::metadata(kept.join(name))) {
-            Ok(Some(_)) => fs::copy(kept.join(name), &path).map(drop),
-            Ok(None) => fs::optional(fs::remove_file(&path)).map(drop),
-            Err(why) => Err(why),
-        };
-        if let Err(why) = restored {
-            fs::optional(fs::remove_file(home.project().join("Cargo.lock.seed"))).ok();
-            return Err(why.into());
-        }
-    }
-    fs::rename(&kept, &retired)?;
-    fs::remove_dir_all(&retired)?;
-    Ok(())
-}
-
-/// [`put_back`], warning on stderr and in `log` when it fails: the next
-/// build of the user's plugins tries again, and may resolve anew.
-fn put_back_logged(home: &Home, log: &mut BuildLog) {
-    if let Err(why) = put_back(home) {
-        let warning = format!(
-            "warning: the project's lock files from before the safe build could not be put \
-             back from {}: {why}",
-            kept_locks(home).display()
-        );
-        eprintln!("{warning}");
-        log.record(&warning);
-    }
 }
 
 /// Checks that every `[[plugins.extra]]` crate that is on and comes from a
@@ -465,12 +404,13 @@ pub fn artifact(home: &Home) -> PathBuf {
         .join(format!("{PACKAGE}{}", std::env::consts::EXE_SUFFIX))
 }
 
-/// cargo in the agent project, with stdout discarded and stderr piped, for
-/// [`BuildLog::run`] to pass on. Without colors, so the log and the first
-/// errors read as plain text.
-fn cargo(launch: &Launch) -> Command {
+/// cargo in the agent project in `dir`, with stdout discarded and stderr
+/// piped, for [`BuildLog::run`] to pass on. Without colors, so the log and
+/// the first errors read as plain text.
+fn cargo(launch: &Launch, dir: &Path) -> Command {
     let mut command = launch.build_child(Purpose::Cargo);
     command
+        .current_dir(dir)
         // The project's own `.cargo/config.toml` names the target directory.
         .env_remove("CARGO_TARGET_DIR")
         .env("CARGO_TERM_COLOR", "never")
@@ -1100,18 +1040,19 @@ pub fn stamp(binary: &Path) -> std::io::Result<String> {
 /// rustc's errors for a foreign Bevy would say nothing of the cause.
 fn check_bevy(
     launch: &Launch,
+    dir: &Path,
     plugins: &config::Plugins,
     rig_crates: &BTreeSet<String>,
     rig_version: &str,
     log: &mut BuildLog,
 ) -> Result<()> {
-    let packages = tree(launch, &[], log).map_err(|failure| {
+    let packages = tree(launch, dir, &[], log).map_err(|failure| {
         let held = log.log_held();
         let local = plugins.extras_on().filter_map(|extra| match &extra.source {
             config::Source::Path(path) => Some(path.as_path()),
             _ => None,
         });
-        let lock = fs::read_to_string(launch.home().project().join("Cargo.lock"));
+        let lock = fs::read_to_string(dir.join("Cargo.lock"));
         let why = unresolved(failure, &log.lines, local, &lock.unwrap_or_default());
         if log.output == BuildOutput::Live && !why.is::<Explained>() {
             log.shown_held_errors = true;
@@ -1132,11 +1073,16 @@ fn check_bevy(
     };
     // Every package that depends on it, directly or not. cargo cannot say
     // when two sources have that version.
-    let dependents =
-        tree(launch, &["--invert", &format!("{bevy}@{version}")], log).unwrap_or_else(|_| {
-            log.log_held();
-            Vec::new()
-        });
+    let dependents = tree(
+        launch,
+        dir,
+        &["--invert", &format!("{bevy}@{version}")],
+        log,
+    )
+    .unwrap_or_else(|_| {
+        log.log_held();
+        Vec::new()
+    });
     let culprit = plugins.extras_on().find(|extra| {
         (dependents.iter()).any(|line| package(line).is_some_and(|(name, _)| name == extra.krate))
     });
@@ -1409,11 +1355,11 @@ fn check_rig(packages: &[String], rig_crates: &BTreeSet<String>, rig_version: &s
     Ok(())
 }
 
-/// The lines of `cargo tree` over the agent project with `args`, one
+/// The lines of `cargo tree` over the agent project in `dir` with `args`, one
 /// package per line, as `name vVERSION (source)`. `log` passes on cargo's
 /// progress and holds the rest ([`BuildLog::end_segment`]).
-fn tree(launch: &Launch, args: &[&str], log: &mut BuildLog) -> Result<Vec<String>> {
-    let mut command = cargo(launch);
+fn tree(launch: &Launch, dir: &Path, args: &[&str], log: &mut BuildLog) -> Result<Vec<String>> {
+    let mut command = cargo(launch, dir);
     command
         .args(["tree", "--prefix", "none", "--format", "{p}"])
         .args(args)

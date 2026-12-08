@@ -11,20 +11,21 @@ use rig_harness_protocol::Home;
 use rig_harness_protocol::fs;
 
 use super::super::Result;
+use super::super::project::safe_project;
 
 /// The skill's text.
 const SKILL: &str = include_str!("skill/SKILL.md");
 
-/// Writes the agent project with `generate` and, when that made a new
-/// home's first one, the skill unless a file is there. A skill that could
-/// not be written is the warning returned, naming the file and why: the
-/// skill is a help, so it never fails the build it comes with.
+/// Writes an agent project with `generate` and, when that made a new
+/// home's first one, its own or the safe one, the skill unless a file is
+/// there. A skill that could not be written is the warning returned,
+/// naming the file and why: the skill is a help, so it never fails the
+/// build it comes with.
 pub fn set_up(home: &Home, generate: impl FnOnce() -> Result<()>) -> Result<Option<String>> {
-    let new = !home.project().exists();
+    let any = || home.project().exists() || safe_project(home).exists();
+    let new = !any();
     let generated = generate();
-    let warning = (new && home.project().exists())
-        .then(|| write(home))
-        .flatten();
+    let warning = (new && any()).then(|| write(home)).flatten();
     generated.map(|()| warning)
 }
 

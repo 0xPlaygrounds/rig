@@ -302,16 +302,22 @@ pub fn rig_version(source: &RigSource) -> String {
     version.unwrap_or_else(|| VERSION.to_owned())
 }
 
-/// Writes the agent project with the plugins on of `plugins`.
+/// The agent project `rig --safe` builds rig's default plugins in, apart
+/// from [`Home::project`] so neither build changes the other's lock files.
+/// Both build into [`Home::target`], so each reuses the other's dependencies.
+pub fn safe_project(home: &Home) -> PathBuf {
+    home.root().join("safe-project")
+}
+
+/// Writes the agent project at `project` with the plugins on of `plugins`.
 ///
 /// # Errors
 ///
 /// When the project or its target directory holds a line break, where
 /// cargo cannot build (build scripts' paths pass through line-based
 /// output), or a file cannot be written.
-pub fn generate(home: &Home, plugins: &Plugins, source: &RigSource) -> Result<()> {
-    let project = home.project();
-    let broken = [project.clone(), home.target()]
+pub fn generate(home: &Home, project: &Path, plugins: &Plugins, source: &RigSource) -> Result<()> {
+    let broken = [project.to_path_buf(), home.target()]
         .into_iter()
         .find(|path| path.to_string_lossy().contains(['\n', '\r']));
     if let Some(path) = broken {
