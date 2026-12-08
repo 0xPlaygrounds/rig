@@ -29,6 +29,10 @@ const RETRIES: usize = 3;
 /// The wait after a 429 that names none.
 const RETRY_WAIT: Duration = Duration::from_secs(5);
 
+/// Maximum total time Linear startup (token exchange, issue/session lookup)
+/// may hold [`crate::LinearStarting`] before releasing `RunStart`.
+pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long a rate-limited request waits before trying again: honors the
 /// server's `Retry-After` in full and never goes below `spacing`.
 pub(crate) fn retry_delay(wait: Option<Duration>, spacing: Duration) -> Duration {
@@ -91,6 +95,8 @@ pub(crate) enum Job {
     },
     /// Add external links.
     Links(Vec<SessionLink>),
+    /// Transition the issue to a named workflow state (case-insensitive).
+    TransitionState(String),
     /// Send what came before, then end, telling `done`.
     Close(std::sync::mpsc::Sender<()>),
 }
@@ -135,10 +141,22 @@ pub(crate) struct Config {
     pub(crate) heartbeat: Duration,
     /// The least time between two requests.
     pub(crate) spacing: Duration,
+    /// Overall budget for [`start`] before failing startup.
+    pub(crate) startup_timeout: Duration,
     /// The port that hears of the session's new prompts; `None` for none.
     pub(crate) listen: Option<Listen>,
+    /// Whether to pre-fetch full issue context at startup.
+    pub(crate) prefetch_issue: bool,
     /// Whether the issue is delegated to the app and moved to started.
     pub(crate) claim: bool,
+    /// Workflow state name to transition into on claim or resume (e.g. `"In Progress"`).
+    pub(crate) started_state: Option<String>,
+    /// Workflow state name to transition into when reporting `needs_input`
+    /// (e.g. `"Needs Input"`).
+    pub(crate) needs_input_state: Option<String>,
+    /// Workflow state names that automated claim, resume, or outcome
+    /// transitions must never overwrite (case-insensitive).
+    pub(crate) protected_states: Vec<String>,
 }
 
 /// Where the webhooks of the session's prompts come in.
@@ -165,10 +183,12 @@ pub(crate) enum Target {
 }
 
 /// What the task tells the app.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Told {
     /// The session is there.
     Started(Started),
+    /// Starting or attaching to the session failed; nothing else will arrive.
+    StartFailed,
     /// A person wrote `body` in the session.
     Prompt {
         body: String,
@@ -183,7 +203,7 @@ pub(crate) enum Told {
 }
 
 /// What the task tells the app once the session is there.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Started {
     /// The agent session's id.
     pub(crate) id: String,
@@ -193,6 +213,14 @@ pub(crate) struct Started {
     pub(crate) issue: Option<String>,
     /// Whether the session already had a non-empty plan on Linear.
     pub(crate) has_plan: bool,
+    /// Pre-fetched issue details, when returned.
+    pub(crate) issue_details: Option<crate::api::IssueDetails>,
+    /// Comment that initiated the session, when Linear attached one.
+    pub(crate) source_comment: Option<crate::api::SourceComment>,
+    /// Frozen prior elicitation body when attaching to a waiting session.
+    pub(crate) last_elicitation: Option<String>,
+    /// Exchanged client-credentials access token to add to `Linear.redactor`.
+    pub(crate) exchanged_token: Option<String>,
 }
 
 /// The most non-ending activities kept ahead of [`Job::Close`], so the
@@ -222,7 +250,7 @@ pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
                 }
                 later_plan = true;
             }
-            Job::Links(_) => {}
+            Job::Links(_) | Job::TransitionState(_) => {}
         }
     }
     let mut kept = keep.into_iter();
@@ -269,16 +297,43 @@ pub(crate) fn coalesce(queue: &mut VecDeque<Job>) {
     }
 }
 
+/// Sends `event` on `told` and wakes the headless app runner if present.
+async fn tell_app(
+    told: &Sender<Told>,
+    wake: Option<&rig_harness::rig_ecs::tasks::Wake>,
+    event: Told,
+) {
+    if told.send(event).await.is_ok()
+        && let Some(wake) = wake
+    {
+        wake.wake();
+    }
+}
+
 /// The task: opens the webhook port when asked, starts the session, tells
 /// `told` so and the prompts no run answered yet, says it is working,
 /// claims the issue when asked, and sends `jobs` until the close or until
 /// the app is gone, telling `told` each new prompt the port hears of.
+#[cfg(test)]
 pub(crate) async fn run(
     config: Config,
     http: DynHttpClient,
     redactor: Redactor,
     jobs: Receiver<Job>,
     told: Sender<Told>,
+) {
+    run_with_wake(config, http, redactor, jobs, told, None).await;
+}
+
+/// Variant of [`run`] that wakes the headless ECS runner whenever an event is
+/// pushed on `told`.
+pub(crate) async fn run_with_wake(
+    config: Config,
+    http: DynHttpClient,
+    redactor: Redactor,
+    jobs: Receiver<Job>,
+    told: Sender<Told>,
+    wake: Option<rig_harness::rig_ecs::tasks::Wake>,
 ) {
     let (heard, prompts) = async_channel::unbounded();
     let listener = match &config.listen {
@@ -303,12 +358,13 @@ pub(crate) async fn run(
         }
         None => None,
     };
-    let (mut sender, unanswered) = match start(&config, &http, &redactor).await {
+    let (mut sender, unanswered, exchanged_token) = match start(&config, &http, &redactor).await {
         Ok(started) => started,
         Err(why) => {
             warn!("{}", redactor.text(&refused(&why)));
-            // Nothing more is sent this run: answer the close, if one comes,
-            // at once.
+            tell_app(&told, wake.as_ref(), Told::StartFailed).await;
+            // Nothing more is sent this run: fail pending follow-ups and answer
+            // the close, if one comes, at once.
             while let Ok(job) = jobs.recv().await {
                 if let Job::Close(done) = job {
                     done.send(()).ok();
@@ -322,16 +378,26 @@ pub(crate) async fn run(
     if let Some(url) = &link {
         eprintln!("Linear agent session: {url}");
     }
-    told.send(Told::Started(Started {
-        id: sender.session.id.clone(),
-        url: link,
-        issue: sender.session.issue.clone(),
-        has_plan: sender.session.has_plan,
-    }))
-    .await
-    .ok();
+    tell_app(
+        &told,
+        wake.as_ref(),
+        Told::Started(Started {
+            id: sender.session.id.clone(),
+            url: link,
+            issue: sender.session.issue.clone(),
+            has_plan: sender.session.has_plan,
+            issue_details: sender.session.issue_details.clone(),
+            source_comment: sender.session.source_comment.clone(),
+            last_elicitation: sender.session.last_elicitation.clone(),
+            exchanged_token,
+        }),
+    )
+    .await;
+    let has_unanswered_prompt = unanswered
+        .iter()
+        .any(|news| matches!(news, Told::Prompt { .. }));
     for news in unanswered {
-        told.send(news).await.ok();
+        tell_app(&told, wake.as_ref(), news).await;
     }
     sender
         .send(Job::Activity(Activity::Note(working_note(
@@ -359,15 +425,19 @@ pub(crate) async fn run(
     if let Some(plan_job) = send_initial_plan {
         sender.send(plan_job).await;
     }
-    if config.claim
-        && let Err(why) = sender.claim().await
-    {
-        warn!(
-            "Linear: the issue was not claimed: {}",
-            sender.redactor.text(&why.to_string())
-        );
+    if config.claim {
+        if let Err(why) = sender.claim().await {
+            warn!(
+                "Linear: the issue was not claimed: {}",
+                sender.redactor.text(&why.to_string())
+            );
+        }
+    } else if has_unanswered_prompt {
+        sender.resume_from_waiting(false).await;
     }
-    sender.serve(jobs, config.heartbeat, &told).await;
+    sender
+        .serve(jobs, config.heartbeat, &told, wake.as_ref())
+        .await;
 }
 
 /// The warning for a session that could not start: Linear's own words when
@@ -383,20 +453,47 @@ pub(crate) fn refused(why: &ApiError) -> String {
 }
 
 /// Runs `call`, pacing before it and retrying on 429 up to [`RETRIES`] times.
-async fn paced_retry<T, F, Fut>(pacer: &mut Pacer, mut call: F) -> Result<T, ApiError>
+/// When `deadline` is set, returns [`ApiError::Timeout`] if reached or the
+/// 429 error if the required retry wait would exceed `deadline`.
+async fn paced_retry<T, F, Fut>(
+    pacer: &mut Pacer,
+    deadline: Option<Instant>,
+    mut call: F,
+) -> Result<T, ApiError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, ApiError>>,
 {
     let mut tries = 0;
     loop {
-        pacer.pace().await;
-        let result = call().await;
-        pacer.mark();
+        let result = if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
+                return Err(ApiError::Timeout);
+            }
+            let inner = tokio::time::timeout_at(deadline, async {
+                pacer.pace().await;
+                call().await
+            })
+            .await;
+            pacer.mark();
+            match inner {
+                Ok(result) => result,
+                Err(_) => return Err(ApiError::Timeout),
+            }
+        } else {
+            pacer.pace().await;
+            let result = call().await;
+            pacer.mark();
+            result
+        };
         match result {
             Err(ApiError::RateLimited(wait)) if tries < RETRIES => {
+                let delay = retry_delay(wait, pacer.spacing);
+                if deadline.is_some_and(|limit| Instant::now() + delay >= limit) {
+                    return Err(ApiError::RateLimited(wait));
+                }
                 tries += 1;
-                tokio::time::sleep(retry_delay(wait, pacer.spacing)).await;
+                tokio::time::sleep(delay).await;
             }
             other => return other,
         }
@@ -404,35 +501,47 @@ where
 }
 
 /// Signs in and creates or attaches to the session, pacing every request
-/// and honoring 429 `Retry-After` up to [`RETRIES`] times: the task, and
-/// what the session's prompts no run answered yet tell.
+/// and honoring 429 `Retry-After` up to `config.startup_timeout`: the task,
+/// what the session's prompts no run answered yet tell, and any exchanged
+/// client-credentials access token.
 async fn start(
     config: &Config,
     http: &DynHttpClient,
     redactor: &Redactor,
-) -> Result<(Connected, Vec<Told>), ApiError> {
+) -> Result<(Connected, Vec<Told>, Option<String>), ApiError> {
     let mut pacer = Pacer::new(config.spacing);
-    let token = match &config.credentials {
-        Credentials::Token(token) => token.clone(),
+    let deadline = Instant::now() + config.startup_timeout;
+    let (token, exchanged_token) = match &config.credentials {
+        Credentials::Token(token) => (token.clone(), None),
         Credentials::Client { id, secret, scope } => {
             let token_url = crate::api::token_url(&config.api_url);
-            paced_retry(&mut pacer, || {
+            let token = paced_retry(&mut pacer, Some(deadline), || {
                 Api::exchange(http, &token_url, id, secret, scope)
             })
-            .await?
+            .await?;
+            (token.clone(), Some(token))
         }
     };
     let api = Api::new(http.clone(), config.api_url.clone(), authorization(&token));
     let session = match &config.target {
         Target::Issue(issue) => {
-            let (issue_id, identifier) = paced_retry(&mut pacer, || api.issue(issue)).await?;
-            paced_retry(&mut pacer, || {
-                api.create_session_on_issue(&issue_id, identifier.clone())
+            let details = paced_retry(&mut pacer, Some(deadline), || {
+                api.issue(issue, config.prefetch_issue)
             })
-            .await?
+            .await?;
+            let identifier = (!details.identifier.is_empty()).then(|| details.identifier.clone());
+            let mut created = paced_retry(&mut pacer, Some(deadline), || {
+                api.create_session_on_issue(&details.id, identifier.clone())
+            })
+            .await?;
+            created.issue_details = Some(details);
+            created
         }
         Target::Session(id) | Target::Saved(id) => {
-            paced_retry(&mut pacer, || api.session(id)).await?
+            paced_retry(&mut pacer, Some(deadline), || {
+                api.session(id, config.prefetch_issue)
+            })
+            .await?
         }
     };
     let mut redactor = redactor.clone();
@@ -446,13 +555,16 @@ async fn start(
         keep_existing_plan,
         redactor,
         pacer,
+        started_state: config.started_state.clone(),
+        needs_input_state: config.needs_input_state.clone(),
+        protected_states: config.protected_states.clone(),
         last_write: None,
         last_action: None,
         ended: false,
         inbox,
         prompts: None,
     };
-    Ok((connected, unanswered))
+    Ok((connected, unanswered, exchanged_token))
 }
 
 /// What the task knows of the session's prompts, to tell each new one
@@ -531,6 +643,12 @@ async fn next(prompts: Option<&Receiver<Prompted>>) -> Option<Prompted> {
     }
 }
 
+/// Which workflow status a state transition targets.
+enum StateTarget<'a> {
+    Named(&'a str),
+    Started(Option<&'a str>),
+}
+
 /// The task once the session is there.
 struct Connected {
     api: Api,
@@ -540,6 +658,9 @@ struct Connected {
     keep_existing_plan: bool,
     redactor: Redactor,
     pacer: Pacer,
+    started_state: Option<String>,
+    needs_input_state: Option<String>,
+    protected_states: Vec<String>,
     /// When the last request that adds to the session went, for the
     /// heartbeat.
     last_write: Option<Instant>,
@@ -556,13 +677,19 @@ struct Connected {
 impl Connected {
     /// Sends the jobs as they come, until the close, telling `told` the
     /// new prompts as the webhook port hears of them.
-    async fn serve(&mut self, jobs: Receiver<Job>, heartbeat: Duration, told: &Sender<Told>) {
+    async fn serve(
+        &mut self,
+        jobs: Receiver<Job>,
+        heartbeat: Duration,
+        told: &Sender<Told>,
+        wake: Option<&rig_harness::rig_ecs::tasks::Wake>,
+    ) {
         let mut queue = VecDeque::new();
         loop {
             while let Ok(job) = jobs.try_recv() {
                 queue.push_back(job);
             }
-            self.tell_heard(told).await;
+            self.tell_heard(told, wake).await;
             coalesce(&mut queue);
             if matches!(queue.front(), Some(Job::Close(_))) {
                 if let Some(Job::Close(done)) = queue.pop_front() {
@@ -584,7 +711,11 @@ impl Connected {
                     },
                     Some(prompted) = next(heard.as_ref()) => {
                         if let Some(news) = self.inbox.receive(prompted) {
-                            told.send(news).await.ok();
+                            let is_prompt = matches!(news, Told::Prompt { .. });
+                            tell_app(told, wake, news).await;
+                            if is_prompt {
+                                self.resume_from_waiting(true).await;
+                            }
                         }
                     }
                 }
@@ -607,32 +738,235 @@ impl Connected {
     }
 
     /// Tells `told` the new prompts the webhook port heard of so far.
-    async fn tell_heard(&mut self, told: &Sender<Told>) {
-        let Some((_, prompts)) = &self.prompts else {
+    async fn tell_heard(
+        &mut self,
+        told: &Sender<Told>,
+        wake: Option<&rig_harness::rig_ecs::tasks::Wake>,
+    ) {
+        let Some(prompts) = self.prompts.as_ref().map(|(_, prompts)| prompts.clone()) else {
             return;
         };
         while let Ok(prompted) = prompts.try_recv() {
             if let Some(news) = self.inbox.receive(prompted) {
-                told.send(news).await.ok();
+                let is_prompt = matches!(news, Told::Prompt { .. });
+                tell_app(told, wake, news).await;
+                if is_prompt {
+                    self.resume_from_waiting(true).await;
+                }
             }
         }
     }
 
     /// Delegates the session's issue to the app when it has no delegate,
-    /// and moves it to its team's first `started` state unless it is
-    /// started, completed or canceled, each request again after each 429
-    /// up to [`RETRIES`] times.
+    /// and moves it to the target started state unless already in a
+    /// protected or terminal state, each request retried after 429 up to
+    /// [`RETRIES`] times.
     async fn claim(&mut self) -> Result<(), ApiError> {
         let Some(issue) = self.session.issue_id.clone() else {
             return Ok(());
         };
+        if self
+            .session
+            .issue_details
+            .as_ref()
+            .is_none_or(|d| d.viewer_id.is_none())
+        {
+            let api = &self.api;
+            let details = paced_retry(&mut self.pacer, None, || api.issue(&issue, false)).await?;
+            self.session.issue_details = Some(details);
+        }
+        let input = self.session.issue_details.as_ref().and_then(|details| {
+            details.claim_input(self.started_state.as_deref(), &self.protected_states)
+        });
+        let Some(input) = input else {
+            return Ok(());
+        };
         let api = &self.api;
-        let state = paced_retry(&mut self.pacer, || api.issue_state(&issue)).await?;
-        match state.claim() {
-            Some(input) => {
-                paced_retry(&mut self.pacer, || api.update_issue(&issue, input.clone())).await
+        paced_retry(&mut self.pacer, None, || {
+            api.update_issue(&issue, input.clone())
+        })
+        .await?;
+        if let Some(details) = &mut self.session.issue_details {
+            if let Some(delegate_id) = input.get("delegateId").and_then(Value::as_str) {
+                details.delegate_id = Some(delegate_id.to_owned());
             }
-            None => Ok(()),
+            if let Some(state_id) = input.get("stateId").and_then(Value::as_str) {
+                details.state_id = Some(state_id.to_owned());
+                if let Some(matched) = details.team_states.iter().find(|s| s.id == state_id) {
+                    details.state_name = Some(matched.name.clone());
+                    details.state_type =
+                        (!matched.state_type.is_empty()).then(|| matched.state_type.clone());
+                } else if let Some(name) = &self.started_state {
+                    details.state_name = Some(name.clone());
+                    details.state_type = Some("started".to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads missing issue/team metadata or refreshes only the issue's current
+    /// mutable workflow state from Linear before evaluating a state change.
+    async fn ensure_issue_state(&mut self, issue_id: &str, refresh: bool) -> bool {
+        if self
+            .session
+            .issue_details
+            .as_ref()
+            .is_none_or(|d| d.team_states.is_empty())
+        {
+            match paced_retry(&mut self.pacer, None, || self.api.issue(issue_id, false)).await {
+                Ok(details) => {
+                    self.session.issue_details = Some(details);
+                    return true;
+                }
+                Err(why) => {
+                    warn!(
+                        "Linear: could not fetch team states for state transition: {}",
+                        self.redactor.text(&why.to_string())
+                    );
+                    return false;
+                }
+            }
+        }
+        if !refresh {
+            return true;
+        }
+        match paced_retry(&mut self.pacer, None, || {
+            self.api.issue_current_state(issue_id)
+        })
+        .await
+        {
+            Ok(current) => {
+                if let Some(details) = &mut self.session.issue_details {
+                    details.delegate_id = current.delegate_id;
+                    details.state_id = current.id;
+                    details.state_name = current.name;
+                    details.state_type = current.state_type;
+                }
+                true
+            }
+            Err(why) => {
+                warn!(
+                    "Linear: could not refresh issue state before transition: {}",
+                    self.redactor.text(&why.to_string())
+                );
+                false
+            }
+        }
+    }
+
+    /// Moves the issue out of the configured `needs_input_state` back to
+    /// `started_state` (or the team's first non-protected started state) when
+    /// a person replies. Stays a no-op when `needs_input_state` is unset.
+    async fn resume_from_waiting(&mut self, refresh: bool) {
+        let Some(waiting) = self
+            .needs_input_state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let waiting = waiting.to_owned();
+        let Some(issue_id) = self.session.issue_id.clone() else {
+            return;
+        };
+        if !self.ensure_issue_state(&issue_id, refresh).await {
+            return;
+        }
+        let is_waiting = self.session.issue_details.as_ref().is_some_and(|details| {
+            details
+                .state_name
+                .as_deref()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case(&waiting))
+        });
+        if is_waiting {
+            let started = self.started_state.clone();
+            self.transition_issue_state(StateTarget::Started(started.as_deref()), false)
+                .await;
+        }
+    }
+
+    /// Transitions the issue to `target` unless it is already there, terminal,
+    /// or in one of [`Self::protected_states`]. Refreshes current mutable issue
+    /// state when `refresh` is set so concurrent human transitions win.
+    async fn transition_issue_state(&mut self, target: StateTarget<'_>, refresh: bool) {
+        let Some(issue_id) = self.session.issue_id.clone() else {
+            return;
+        };
+        if !self.ensure_issue_state(&issue_id, refresh).await {
+            return;
+        }
+        let Some(details) = &self.session.issue_details else {
+            return;
+        };
+        if let (Some(viewer), Some(delegate)) = (&details.viewer_id, &details.delegate_id)
+            && delegate != viewer
+        {
+            return;
+        }
+        if crate::api::is_terminal_or_protected(
+            details.state_name.as_deref(),
+            details.state_type.as_deref(),
+            &self.protected_states,
+        ) {
+            return;
+        }
+        let matched = match target {
+            StateTarget::Named(target_name) => {
+                let matched = details
+                    .team_states
+                    .iter()
+                    .find(|s| s.name.trim().eq_ignore_ascii_case(target_name.trim()))
+                    .cloned();
+                if matched.is_none() {
+                    warn!("Linear: workflow state {target_name:?} not found on team");
+                }
+                matched
+            }
+            StateTarget::Started(wanted) => crate::api::resolve_started_state_id(
+                &details.team_states,
+                wanted,
+                &self.protected_states,
+            )
+            .and_then(|id| {
+                details
+                    .team_states
+                    .iter()
+                    .find(|state| state.id == id)
+                    .cloned()
+            }),
+        };
+        let Some(matched) = matched else {
+            return;
+        };
+        let already = details.state_id.as_deref() == Some(matched.id.as_str())
+            || details
+                .state_name
+                .as_deref()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(matched.name.trim()));
+        if already {
+            return;
+        }
+        let updated = paced_retry(&mut self.pacer, None, || {
+            self.api
+                .update_issue(&issue_id, serde_json::json!({ "stateId": matched.id }))
+        })
+        .await;
+        match updated {
+            Ok(()) => {
+                if let Some(details) = &mut self.session.issue_details {
+                    details.state_id = Some(matched.id);
+                    details.state_name = Some(matched.name);
+                    details.state_type =
+                        (!matched.state_type.is_empty()).then_some(matched.state_type);
+                }
+            }
+            Err(why) => warn!(
+                "Linear: workflow state transition to {:?} failed: {}",
+                matched.name,
+                self.redactor.text(&why.to_string())
+            ),
         }
     }
 
@@ -647,12 +981,19 @@ impl Connected {
     /// Sends `job`, again after each 429 up to [`RETRIES`] times; warns
     /// when it fails.
     async fn send(&mut self, job: Job) {
+        if let Job::TransitionState(target_name) = job {
+            self.transition_issue_state(StateTarget::Named(&target_name), true)
+                .await;
+            return;
+        }
         let (api, session, redactor) = (&self.api, self.session.id.as_str(), &self.redactor);
         let sent = match job {
             Job::Activity(activity) => {
                 let activity = redactor.activity(activity);
-                let sent =
-                    paced_retry(&mut self.pacer, || api.create_activity(session, &activity)).await;
+                let sent = paced_retry(&mut self.pacer, None, || {
+                    api.create_activity(session, &activity)
+                })
+                .await;
                 if sent.is_ok() {
                     self.ended = activity.outcome().is_some();
                     if let Activity::Action {
@@ -669,7 +1010,7 @@ impl Connected {
                     return;
                 }
                 redactor.json(&mut plan);
-                paced_retry(&mut self.pacer, || {
+                paced_retry(&mut self.pacer, None, || {
                     api.update_session(session, Some(&plan), &[])
                 })
                 .await
@@ -679,13 +1020,13 @@ impl Connected {
                     link.label = redactor.text(&link.label);
                     link.url = redactor.text(&link.url);
                 }
-                paced_retry(&mut self.pacer, || {
+                paced_retry(&mut self.pacer, None, || {
                     api.update_session(session, None, &links)
                 })
                 .await
             }
-            // `serve` ends at a close before it sends anything.
-            Job::Close(_) => return,
+            // `serve` handles `Close` before calling `send`, and `TransitionState` returns above.
+            Job::TransitionState(_) | Job::Close(_) => return,
         };
         self.last_write = self.pacer.last;
         if let Err(why) = sent {

@@ -49,6 +49,9 @@ impl Request {
 /// A status, extra headers and a body.
 pub(crate) type Reply = (u16, Vec<(&'static str, String)>, String);
 
+/// Tracked `(state_id, state_name, state_type)` for unscripted stand-in queries.
+type TrackedIssueState = Arc<Mutex<(String, String, String)>>;
+
 /// What answers each request: the request and how many came before it.
 type Answer = dyn Fn(&Request, usize) -> Option<Reply> + Send + Sync;
 
@@ -71,6 +74,11 @@ impl StandIn {
         script: impl Fn(&Request, usize) -> Option<Reply> + Send + Sync + 'static,
     ) -> Self {
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let issue_state: TrackedIssueState = Arc::new(Mutex::new((
+            "state-todo".to_owned(),
+            "Todo".to_owned(),
+            "unstarted".to_owned(),
+        )));
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
             return Self {
                 url: "http://127.0.0.1:9/graphql".to_owned(),
@@ -82,8 +90,14 @@ impl StandIn {
         let kept = Arc::clone(&seen);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (answer, kept) = (Arc::clone(&answer), Arc::clone(&kept));
-                std::thread::spawn(move || serve(stream, &*answer, &kept));
+                let (answer, kept, issue_state) = (
+                    Arc::clone(&answer),
+                    Arc::clone(&kept),
+                    Arc::clone(&issue_state),
+                );
+                std::thread::spawn(move || {
+                    serve(stream, &*answer, &kept, &issue_state);
+                });
             }
         });
         Self {
@@ -106,8 +120,61 @@ impl StandIn {
     }
 }
 
+/// Keeps `issue_state` synchronized with scripted startup snapshots and successful `issueUpdate`s.
+fn sync_tracked_state(request: &Request, status: u16, body: &str, issue_state: &TrackedIssueState) {
+    if status != 200 {
+        return;
+    }
+    let query = request.query();
+    if query.contains("issueUpdate")
+        && let Some(target_id) = request
+            .json()
+            .pointer("/variables/input/stateId")
+            .and_then(Value::as_str)
+        && let Some(matched) = team_states().as_array().and_then(|states| {
+            states
+                .iter()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(target_id))
+                .cloned()
+        })
+        && let (Some(name), Some(kind)) = (
+            matched.get("name").and_then(Value::as_str),
+            matched.get("type").and_then(Value::as_str),
+        )
+    {
+        let mut guard = issue_state.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = (target_id.to_owned(), name.to_owned(), kind.to_owned());
+        return;
+    }
+    if !query.contains("IssueCurrentState")
+        && let Ok(parsed) = serde_json::from_str::<Value>(body)
+    {
+        let state_node = parsed
+            .pointer("/data/agentSession/issue/state")
+            .or_else(|| parsed.pointer("/data/issue/state"));
+        if let Some(node) = state_node
+            && let (Some(id), Some(name)) = (
+                node.get("id").and_then(Value::as_str),
+                node.get("name").and_then(Value::as_str),
+            )
+        {
+            let kind = node
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("started");
+            let mut guard = issue_state.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = (id.to_owned(), name.to_owned(), kind.to_owned());
+        }
+    }
+}
+
 /// Answers the requests of one connection until it closes.
-fn serve(stream: TcpStream, answer: &Answer, seen: &Mutex<Vec<Request>>) {
+fn serve(
+    stream: TcpStream,
+    answer: &Answer,
+    seen: &Mutex<Vec<Request>>,
+    issue_state: &TrackedIssueState,
+) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -118,7 +185,14 @@ fn serve(stream: TcpStream, answer: &Answer, seen: &Mutex<Vec<Request>>) {
             seen.push(request.clone());
             seen.len() - 1
         };
-        let (status, headers, body) = answer(&request, index).unwrap_or_else(|| linear(&request));
+        let (status, headers, body) = answer(&request, index).unwrap_or_else(|| {
+            let state = issue_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            linear_with_state(&request, &state)
+        });
+        sync_tracked_state(&request, status, &body, issue_state);
         let mut head = format!(
             "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n",
             if status == 200 { "OK" } else { "Error" },
@@ -173,46 +247,107 @@ fn read(reader: &mut BufReader<TcpStream>) -> Option<Request> {
     Some(request)
 }
 
-/// What Linear answers `request`.
-pub(crate) fn linear(request: &Request) -> Reply {
+/// Default workflow states for the stand-in team.
+pub(crate) fn team_states() -> Value {
+    json!([
+        { "id": "state-triage", "name": "Triage", "type": "triage", "position": 0.0 },
+        { "id": "state-todo", "name": "Todo", "type": "unstarted", "position": 0.5 },
+        { "id": "state-progress", "name": "In Progress", "type": "started", "position": 1.0 },
+        { "id": "state-waiting", "name": "Waiting for Input", "type": "started", "position": 1.5 },
+        { "id": "state-diagnostic", "name": "Diagnostic Done", "type": "started", "position": 1.8 },
+        { "id": "state-review", "name": "In Review", "type": "started", "position": 2.0 },
+        { "id": "state-ready", "name": "Ready For Merge", "type": "started", "position": 3.0 },
+        { "id": "state-done", "name": "Done", "type": "completed", "position": 4.0 },
+        { "id": "state-canceled", "name": "Canceled", "type": "canceled", "position": 5.0 },
+    ])
+}
+
+/// What Linear answers `request` with the given tracked `(id, name, type)` workflow state.
+pub(crate) fn linear_with_state(request: &Request, state: &(String, String, String)) -> Reply {
     if request.path == "/oauth/token" {
         let token = json!({ "access_token": "app-token", "token_type": "Bearer" });
         return (200, Vec::new(), token.to_string());
     }
+    let (state_id, state_name, state_type) = state;
     let query = request.query();
     let data = if query.contains("issueUpdate") {
         json!({ "issueUpdate": { "success": true } })
-    } else if query.contains("query Claim") {
+    } else if query.contains("IssueCurrentState") {
+        json!({
+            "issue": {
+                "id": "issue-uuid",
+                "delegate": null,
+                "state": { "id": state_id, "name": state_name, "type": state_type },
+            }
+        })
+    } else if query.contains("issue(id:") {
         json!({
             "viewer": { "id": APP_USER },
             "issue": {
                 "id": "issue-uuid",
+                "identifier": "ENG-1",
+                "url": "https://linear.example/acme/issue/ENG-1",
+                "title": "Fix widget crash",
+                "description": null,
+                "branchName": null,
+                "priorityLabel": null,
                 "delegate": null,
-                "state": { "type": "unstarted" },
-                "team": { "states": { "nodes": [
-                    { "id": "state-review", "position": 2.0 },
-                    { "id": "state-progress", "position": 1.0 },
-                ] } },
+                "state": { "id": state_id, "name": state_name, "type": state_type },
+                "assignee": null,
+                "parent": null,
+                "project": { "id": "proj-1", "name": "Core" },
+                "labels": { "nodes": [] },
+                "attachments": { "nodes": [] },
+                "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                "children": { "nodes": [] },
+                "relations": { "nodes": [] },
+                "inverseRelations": { "nodes": [] },
+                "team": {
+                    "id": "team-1",
+                    "states": { "nodes": team_states() },
+                },
             },
         })
-    } else if query.contains("issue(id:") {
-        json!({ "issue": {
-            "id": "issue-uuid",
-            "identifier": "ENG-1",
-            "url": "https://linear.example/acme/issue/ENG-1",
-        } })
     } else if query.contains("agentSessionCreateOnIssue") {
         json!({ "agentSessionCreateOnIssue": {
             "success": true,
             "agentSession": { "id": SESSION_ID, "url": SESSION_URL },
         } })
     } else if query.contains("agentSession(id:") {
-        json!({ "agentSession": {
-            "id": SESSION_ID,
-            "url": SESSION_URL,
-            "issue": { "id": "issue-uuid", "identifier": "ENG-1" },
-            "activities": { "nodes": [] },
-        } })
+        json!({
+            "viewer": { "id": APP_USER },
+            "agentSession": {
+                "id": SESSION_ID,
+                "url": SESSION_URL,
+                "sourceComment": null,
+                "issue": {
+                    "id": "issue-uuid",
+                    "identifier": "ENG-1",
+                    "url": "https://linear.example/acme/issue/ENG-1",
+                    "title": "Fix widget crash",
+                    "description": null,
+                    "branchName": null,
+                    "priorityLabel": null,
+                    "delegate": null,
+                    "state": { "id": state_id, "name": state_name, "type": state_type },
+                    "assignee": null,
+                    "parent": null,
+                    "project": { "id": "proj-1", "name": "Core" },
+                    "labels": { "nodes": [] },
+                    "attachments": { "nodes": [] },
+                    "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                    "children": { "nodes": [] },
+                    "relations": { "nodes": [] },
+                    "inverseRelations": { "nodes": [] },
+                    "team": {
+                        "id": "team-1",
+                        "states": { "nodes": team_states() },
+                    },
+                },
+                "activities": { "nodes": [] },
+                "answers": { "nodes": [] },
+            },
+        })
     } else if query.contains("agentSessionUpdate") {
         json!({ "agentSessionUpdate": { "success": true } })
     } else if query.contains("agentActivityCreate") {
