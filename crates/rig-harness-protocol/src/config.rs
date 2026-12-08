@@ -269,6 +269,10 @@ the editor names, and /mcp.";
                 "Linear: with a token and --linear-issue or --linear-session, shows the run on \
 the issue as an agent session (its plan, notes, tool calls and result), with the \
 report_outcome tool. Without both it sends nothing.";
+            off rig_devlog::DevlogPlugin, "rig-devlog", "Cross-session devlog", [], None,
+                "Devlog: persists devlog.md and state.json under an out-of-band Git ref \
+(refs/rig/devlog/<ISSUE> by default) with uncommitted WIP commits on sibling -wip refs, \
+restoring them on resume and syncing SessionPlan.";
             off rig_bridge::BridgePlugin, "rig-bridge", "rig-bridge",
                 ["linux", "macos"], None,
                 "Bridge: `claude-code/*`, `grok-build/*`, `antigravity/*`, `codex/*`, `muse/*` \

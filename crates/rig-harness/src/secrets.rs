@@ -90,6 +90,11 @@ impl Secrets {
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0.get(&secret_variable(name)).map(String::as_str)
     }
+
+    /// Every loaded secret value.
+    pub fn values(&self) -> impl Iterator<Item = &str> {
+        self.0.values().map(String::as_str)
+    }
 }
 
 /// Secrets by name, such as a test's.
@@ -125,3 +130,6 @@ pub fn browser_opener(url: &str) -> std::process::Command {
     rig_harness_protocol::without_secrets(&mut command);
     command
 }
+
+#[cfg(test)]
+mod tests;
