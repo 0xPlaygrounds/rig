@@ -680,7 +680,7 @@ fn a_retry_preserves_prompts_another_session_saved_meanwhile() {
     s2.run(&mut w2);
 
     flaky2.fail_append.store(false, Ordering::SeqCst);
-    assert!(files2.append_file(HISTORY_FILE, b"\n\"from B\"\n").is_ok());
+    assert!(files2.append_file(HISTORY_FILE, b"\"from B\"\n").is_ok());
     w2.resource_mut::<PromptHistory>()
         .rewrite(|p| (p == "secret").then(|| "redacted".to_owned()));
     s2.run(&mut w2);
@@ -692,7 +692,8 @@ fn a_retry_preserves_prompts_another_session_saved_meanwhile() {
         ["zero", "from B", "redacted"]
     );
 
-    // 3. Unverifiable range (file externally replaced) is left untouched.
+    // 3. Unverifiable range (file externally replaced) preserves the replacement
+    // bytes verbatim AND appends our still-kept prompts (including newly queued ones).
     let flaky3 = Arc::new(FlakyFiles {
         inner: MemoryStore::default(),
         fail_append: true.into(),
@@ -702,8 +703,8 @@ fn a_retry_preserves_prompts_another_session_saved_meanwhile() {
     let files3: Arc<dyn Files> = flaky3.clone();
     assert!(files3.write_file(HISTORY_FILE, b"\"zero\"\n").is_ok());
     let mut h3 = PromptHistory::load(files3.clone());
-    h3.entries.push("secret".into());
-    h3.unsaved.push("secret".into());
+    h3.entries.push("old".into());
+    h3.unsaved.push("old".into());
     let mut w3 = World::new();
     w3.insert_resource(h3);
     let mut s3 = Schedule::default();
@@ -712,9 +713,57 @@ fn a_retry_preserves_prompts_another_session_saved_meanwhile() {
 
     flaky3.fail_append.store(false, Ordering::SeqCst);
     assert!(files3.write_file(HISTORY_FILE, b"\"rewritten\"\n").is_ok());
-    w3.resource_mut::<PromptHistory>().set_changed();
+    {
+        let mut h = w3.resource_mut::<PromptHistory>();
+        h.entries.push("new".into());
+        h.unsaved.push("new".into());
+    }
     s3.run(&mut w3);
     let raw3 =
         String::from_utf8_lossy(&files3.read_file(HISTORY_FILE).unwrap_or_default()).into_owned();
-    assert_eq!(raw3, "\"rewritten\"\n");
+    assert_eq!(raw3, "\"rewritten\"\n\"old\"\n\"new\"\n");
+    assert_eq!(
+        PromptHistory::load(files3).entries,
+        ["rewritten", "old", "new"]
+    );
+
+    // 4. Repeated failure after a 0-byte failure on a non-newline-terminated file
+    // tracks the prepended newline separately so the second retry neither duplicates
+    // completed entries nor leaves a stale prefix after redaction.
+    let flaky4 = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: 0,
+    });
+    let files4: Arc<dyn Files> = flaky4.clone();
+    assert!(files4.write_file(HISTORY_FILE, b"\"zer").is_ok());
+    let mut h4 = PromptHistory::load(files4.clone());
+    h4.entries.extend(["one".into(), "two".into()]);
+    h4.unsaved.extend(["one".into(), "two".into()]);
+    let mut w4 = World::new();
+    w4.insert_resource(h4);
+    let mut s4 = Schedule::default();
+    s4.add_systems(save_system());
+    // First failure writes 0 bytes.
+    s4.run(&mut w4);
+    // Second failure writes `\n"one"\n` (newline + first complete line).
+    let flaky4_step2 = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: "\n\"one\"\n".len(),
+    });
+    let files4b: Arc<dyn Files> = flaky4_step2.clone();
+    assert!(files4b.write_file(HISTORY_FILE, b"\"zer").is_ok());
+    w4.resource_mut::<PromptHistory>().file = Some(files4b.clone());
+    s4.run(&mut w4);
+    // Third try succeeds and finishes only `"two"\n` without duplicating `"one"`.
+    flaky4_step2.fail_append.store(false, Ordering::SeqCst);
+    w4.resource_mut::<PromptHistory>().set_changed();
+    s4.run(&mut w4);
+    let raw4 =
+        String::from_utf8_lossy(&files4b.read_file(HISTORY_FILE).unwrap_or_default()).into_owned();
+    assert_eq!(raw4, "\"zer\n\"one\"\n\"two\"\n");
+    assert_eq!(PromptHistory::load(files4b).entries, ["one", "two"]);
 }
