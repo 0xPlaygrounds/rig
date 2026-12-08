@@ -1955,4 +1955,10 @@ fn a_failed_unary_body_is_the_provider_error_its_stream_event_is() {
     )
     .expect("the body is JSON");
     assert_eq!(preserved, body);
+
+    // A failed unary reply that did produce output still folds into a failed
+    // completion so history conformance can inspect and drop it explicitly.
+    body["output"] = json!([message("msg_1", "partial")]);
+    let folded = decode(Mode::Unary, frames(&[body]));
+    assert!(folded.stop().is_failure(), "{:?}", folded.stop());
 }

@@ -1014,11 +1014,17 @@ impl Decoder<Completion> for ResponsesDecoder {
                     Ok(Flow::More)
                 }
             },
-            // A whole body that failed with the provider's error is that
-            // error, as a stream's `response.failed` is.
+            // A whole body that failed with the provider's error and produced
+            // no output is that error, as a stream's `response.failed` is. A
+            // failed body that did produce output folds into a failed reply so
+            // history conformance can keep or drop it explicitly.
             ResponsesEvent::Whole(body)
                 if body.str("status") == Some("failed")
-                    && body.get("error").is_some_and(|error| !error.is_null()) =>
+                    && body.get("error").is_some_and(|error| !error.is_null())
+                    && body
+                        .get("output")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty) =>
             {
                 Err(ProviderError::from_provider_body(body.to_string()))
             }
