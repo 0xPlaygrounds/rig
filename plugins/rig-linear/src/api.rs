@@ -121,15 +121,11 @@ impl Session {
             .cloned()
             .collect();
         unanswered.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        if skip_creation_prompt && self.answered_at.is_none() {
-            match &self.created_at {
-                Some(created_at) => unanswered.retain(|seen| seen.created_at > *created_at),
-                None => {
-                    if !unanswered.is_empty() {
-                        unanswered.remove(0);
-                    }
-                }
-            }
+        if skip_creation_prompt
+            && self.answered_at.is_none()
+            && let Some(created_at) = &self.created_at
+        {
+            unanswered.retain(|seen| seen.created_at > *created_at);
         }
         unanswered
     }
@@ -431,15 +427,14 @@ impl Api {
 }
 
 /// Whether `session` already has a non-empty plan on Linear.
-fn has_plan(session: &Value) -> bool {
+pub(crate) fn has_plan(session: &Value) -> bool {
     match session.get("plan") {
-        None | Some(Value::Null) => false,
         Some(Value::Array(items)) => !items.is_empty(),
         Some(Value::Object(map)) => map
             .get("entries")
             .and_then(Value::as_array)
             .map_or(!map.is_empty(), |entries| !entries.is_empty()),
-        Some(_) => true,
+        _ => false,
     }
 }
 

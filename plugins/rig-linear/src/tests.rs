@@ -1476,3 +1476,19 @@ fn webhook_session_with_print_initializes_empty_plan_skips_creation_prompt_and_s
         "{plans:#?}"
     );
 }
+
+#[test]
+fn has_plan_ignores_non_null_scalars() {
+    assert!(!crate::api::has_plan(&json!({})));
+    assert!(!crate::api::has_plan(&json!({ "plan": Value::Null })));
+    assert!(!crate::api::has_plan(&json!({ "plan": false })));
+    assert!(!crate::api::has_plan(&json!({ "plan": "" })));
+    assert!(!crate::api::has_plan(&json!({ "plan": [] })));
+    assert!(!crate::api::has_plan(&json!({ "plan": { "entries": [] } })));
+    assert!(crate::api::has_plan(
+        &json!({ "plan": [{ "content": "Step", "status": "pending" }] })
+    ));
+    assert!(crate::api::has_plan(
+        &json!({ "plan": { "entries": [{ "content": "Step", "status": "pending" }] } })
+    ));
+}
