@@ -266,13 +266,9 @@ where
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// The longest one sign-in request may take, its body included.
-const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Send `req` through the transport and return the raw success body. A
 /// non-success reply is [`AuthError::Http`] with its status, headers and
-/// bounded body; a request that outlasts [`SEND_TIMEOUT`] fails as a
-/// transient [`AuthError::Http`].
+/// bounded body.
 pub(crate) async fn send_bytes<H>(
     http: &H,
     req: http::Result<http::Request<bytes::Bytes>>,
@@ -281,13 +277,9 @@ where
     H: HttpClientExt,
 {
     let req = req.map_err(http_client::Error::Protocol)?;
-    let sent = async {
-        let response = http.send(req.map(Into::into)).await?;
-        let response = http_client::reject_non_success(response).await?;
-        http_client::read_all(response.into_body()).await
-    };
-    let sent = crate::wasm_compat::timeout(SEND_TIMEOUT, sent).await;
-    Ok(sent.map_err(http_client::Error::transient)??)
+    let response = http.send(req.map(Into::into)).await?;
+    let response = http_client::reject_non_success(response).await?;
+    Ok(http_client::read_all(response.into_body()).await?)
 }
 
 /// `summary`, with the trimmed `description` in parentheses when it has text.

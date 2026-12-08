@@ -2,7 +2,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use bytes::Bytes;
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use rig_http::http_client::{HttpClientExt, Request, RequestBody, read_all};
 use rig_reqwest::ReqwestClient;
 use std::{
@@ -283,4 +283,31 @@ fn host_runtime_shutdown_releases_io_and_late_body_polling_returns_an_error() {
             .expect("server finished")
     );
     assert!(block_on(read_all(response.into_body())).is_err());
+}
+
+#[test]
+fn dropping_an_idle_stream_releases_the_connection_without_another_chunk() {
+    let (url, received, disconnected) = held_response(true);
+    let client = ReqwestClient::from(
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client"),
+    );
+    let request = Request::builder()
+        .uri(url)
+        .body(RequestBody::Bytes(Bytes::new()))
+        .expect("request");
+    let mut response = block_on(client.send(request)).expect("response");
+    block_on(received).expect("request reached server");
+    assert!(
+        response.body_mut().next().now_or_never().is_none(),
+        "the stream waits for its next chunk"
+    );
+    drop(response);
+    assert!(
+        disconnected
+            .recv_timeout(Duration::from_secs(4))
+            .expect("server finished")
+    );
 }

@@ -141,9 +141,12 @@ impl HttpClientExt for DynHttpClient {
         &self,
         req: Request<RequestBody>,
     ) -> impl Future<Output = Result<Response<BoxedStream>>> + WasmCompatSend + 'static {
+        if self.middleware.is_empty() {
+            return futures::future::Either::Left(self.inner.send_boxed(req));
+        }
         let this = self.clone();
         let (mut parts, body) = req.into_parts();
-        async move {
+        futures::future::Either::Right(async move {
             let body = this.apply_request_middleware(&mut parts, body).await?;
             let (method, uri, extensions) = (
                 parts.method.clone(),
@@ -164,7 +167,7 @@ impl HttpClientExt for DynHttpClient {
                     .await?;
             }
             Ok(response)
-        }
+        })
     }
 }
 

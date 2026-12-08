@@ -75,6 +75,15 @@ fn reads_past_the_limit_only_until_excess_is_observed() {
 }
 
 #[test]
+fn endless_empty_chunks_end_the_read_untruncated() {
+    let stream = futures::stream::repeat_with(|| Ok(Bytes::new()));
+    let read = futures::executor::block_on(read_bounded(Box::pin(stream), 16));
+    assert!(!read.truncated);
+    assert!(read.bytes.is_empty());
+    assert!(read.failure.is_some());
+}
+
+#[test]
 fn partial_body_survives_a_read_failure_and_empty_chunks() {
     let error = error_of(vec![
         Ok(Bytes::new()),

@@ -81,7 +81,15 @@ impl HttpExchange {
         };
         let response = match http.send(http::Request::from_parts(parts, body)).await {
             Ok(response) => response,
-            Err(error) => return self.failed(ProviderError::from_transport_error(error), None),
+            // A middleware hook may refuse a reply with its status and headers.
+            Err(error) => {
+                let request_id = error
+                    .non_success_headers()
+                    .and_then(|headers| request_id_from(headers, self.request_id_header));
+                let error =
+                    ProviderError::from_transport_error(error).with_provider_request_id(request_id);
+                return self.failed(error, None);
+            }
         };
         let request_id = request_id_from(response.headers(), self.request_id_header);
         let response = match http_client::reject_non_success(response).await {

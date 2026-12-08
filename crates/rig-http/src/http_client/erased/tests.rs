@@ -308,6 +308,24 @@ mod middleware {
         assert_eq!(seen.lock().expect("seen").as_slice(), ["429:7"]);
     }
 
+    #[test]
+    fn a_response_hook_error_supersedes_an_error_reply() {
+        let inner = RecordingHttpClient::with_error(StatusCode::INTERNAL_SERVER_ERROR, "boom");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let erased = DynHttpClient::new(inner)
+            .with_middleware(SeeReplies(seen.clone()))
+            .with_middleware(FailAt("response"));
+        let Err(err) = block_on(erased.send(request("hello"))) else {
+            panic!("the hook error fails the request")
+        };
+        assert_eq!(seen.lock().expect("seen").as_slice(), ["500:-"]);
+        assert_eq!(
+            err.non_success_status(),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(err.non_success_body(), Some("rejected response"));
+    }
+
     /// A transport that fails with no reply.
     struct Reset;
 

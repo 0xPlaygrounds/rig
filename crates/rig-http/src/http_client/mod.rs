@@ -226,17 +226,30 @@ pub struct BoundedBody {
     pub failure: Option<Error>,
 }
 
+/// The most empty chunks [`read_bounded`] accepts before it gives up on a
+/// body that never makes progress.
+const MAX_EMPTY_CHUNKS: usize = 4096;
+
 /// Reads at most `limit` bytes of `body`, and one more to learn whether it
-/// was longer. A read error ends the read and keeps the bytes before it.
+/// was longer. A read error ends the read and keeps the bytes before it, as
+/// does a body that sends more than 4096 empty chunks.
 pub async fn read_bounded(mut body: BoxedStream, limit: usize) -> BoundedBody {
     use futures::StreamExt;
     let mut bytes = Vec::new();
     let mut failure = None;
+    let mut empty = 0;
     while let Some(chunk) = body.next().await {
         match chunk {
+            Ok(chunk) if chunk.is_empty() => {
+                empty += 1;
+                if empty > MAX_EMPTY_CHUNKS {
+                    failure = Some(Error::transient("response body sent too many empty chunks"));
+                    break;
+                }
+            }
             Ok(chunk) => {
                 let room = limit.saturating_add(1).saturating_sub(bytes.len());
-                bytes.extend(chunk.iter().take(room));
+                bytes.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
                 if bytes.len() > limit {
                     break;
                 }

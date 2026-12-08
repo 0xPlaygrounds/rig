@@ -363,6 +363,29 @@ async fn an_error_reply_keeps_its_status_headers_and_body() {
 }
 
 #[tokio::test]
+async fn a_whole_reply_in_many_chunks_is_kept_as_one_body() {
+    let provider = Scripted {
+        status: StatusCode::OK,
+        headers: vec![("content-type", "application/json")],
+        chunks: vec![
+            r#"{"text":"#.into(),
+            String::new(),
+            r#""split","#.into(),
+            r#""n":3}"#.into(),
+        ],
+    };
+
+    let written = exchange(provider, request("{}"), false).await;
+    let line = written.lines().into_iter().next().unwrap_or_default();
+
+    assert_eq!(
+        line.pointer("/response/body"),
+        Some(&json!({"text": "split", "n": 3}))
+    );
+    assert_eq!(line.pointer("/end"), Some(&json!("complete")));
+}
+
+#[tokio::test]
 async fn a_call_is_written_against_its_own_conversations_last_one() {
     let provider = Scripted {
         status: StatusCode::OK,

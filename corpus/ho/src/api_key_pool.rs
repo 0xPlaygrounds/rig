@@ -458,25 +458,27 @@ impl Rotating {
                 }
                 return Ok(response);
             }
+            // A cut-short rejection still rotates the key: what arrived of
+            // its body is the reply.
             let (reply, body) = response.into_parts();
-            let (reply, body) = (
-                Response::from_parts(reply, ()),
-                http_client::read_all(body).await?,
-            );
+            let reply = Response::from_parts(reply, ());
+            let read = http_client::read_bounded(body, http_client::DEFAULT_ERROR_BODY_LIMIT).await;
             let failed = {
                 let mut shared = self.pools.lock();
                 let Shared { pools, calls } = &mut *shared;
                 let call = calls.entry(effect).or_default();
-                let failed = pools
-                    .get_mut(pool)
-                    .map(|pool| pool.failed(index, &tried, &reply, &body, call, Instant::now()));
+                let failed = pools.get_mut(pool).map(|pool| {
+                    pool.failed(index, &tried, &reply, &read.bytes, call, Instant::now())
+                });
                 if let Some(Failed::Wait(until)) = failed {
                     call.wait = Some(until);
                 }
                 failed
             };
             if !matches!(failed, Some(Failed::Next)) {
-                let body: BoxedStream = Box::pin(futures::stream::iter([Ok(body)]));
+                let bytes = (!read.bytes.is_empty()).then_some(Ok(read.bytes));
+                let chunks = bytes.into_iter().chain(read.failure.map(Err));
+                let body: BoxedStream = Box::pin(futures::stream::iter(chunks));
                 return Ok(reply.map(|()| body));
             }
         }

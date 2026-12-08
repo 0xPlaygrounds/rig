@@ -451,15 +451,20 @@ async fn send(
         .send(request)
         .await
         .map_err(|error| error.to_string())?;
-    let status = response.status();
-    let body = http_client::read_all(response.into_body())
-        .await
-        .map_err(|error| error.to_string())?;
-    if status.is_success() {
-        Ok(body)
-    } else {
-        Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
+    let (reply, body) = response.into_parts();
+    if reply.status.is_success() {
+        return http_client::read_all(body)
+            .await
+            .map_err(|error| error.to_string());
     }
+    let read = http_client::read_bounded(body, http_client::DEFAULT_ERROR_BODY_LIMIT).await;
+    let text = match read.failure {
+        Some(error) if read.bytes.is_empty() => {
+            format!("failed to read error response body: {error}")
+        }
+        _ => String::from_utf8_lossy(&read.bytes).into_owned(),
+    };
+    Err(format!("{}: {text}", reply.status))
 }
 
 /// A batch as the API describes it.

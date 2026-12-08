@@ -296,6 +296,8 @@ struct Recording {
     sink: Sink,
     started: Instant,
     exchange: Option<Box<Exchange>>,
+    /// A whole reply's body so far, kept on the exchange when it ends.
+    unary: Vec<u8>,
     /// A cassette's created-resource ledger of the reply, fed each chunk
     /// before the caller reads it.
     #[cfg(feature = "http")]
@@ -354,6 +356,7 @@ impl Opening {
                 end: End::Stopped,
             })),
             sink: self.sink,
+            unary: Vec::new(),
             #[cfg(feature = "http")]
             ledger: None,
         }
@@ -387,6 +390,7 @@ impl Recording {
 
     /// Records `error`, which ended the exchange before its body did.
     fn failed(&mut self, error: &http_client::Error) {
+        self.unary = Vec::new();
         self.update(|exchange, _| {
             exchange.response_body = None;
             exchange.error = Some(error.to_string());
@@ -395,19 +399,17 @@ impl Recording {
     }
 
     fn chunk(&mut self, chunk: &Bytes) {
-        self.update(|exchange, at| match &mut exchange.chunks {
-            Some(chunks) => {
-                exchange.first_byte_at.get_or_insert(at);
-                exchange.last_byte_at = Some(at);
-                chunks.push((at, chunk.clone()));
+        let at = self.started.elapsed();
+        if let Some(exchange) = self.exchange.as_deref_mut() {
+            match &mut exchange.chunks {
+                Some(chunks) => {
+                    exchange.first_byte_at.get_or_insert(at);
+                    exchange.last_byte_at = Some(at);
+                    chunks.push((at, chunk.clone()));
+                }
+                None => self.unary.extend_from_slice(chunk),
             }
-            None => {
-                exchange.response_body = Some(match exchange.response_body.take() {
-                    Some(body) if !body.is_empty() => [body, chunk.clone()].concat().into(),
-                    _ => chunk.clone(),
-                });
-            }
-        });
+        }
         #[cfg(feature = "http")]
         if let Some(ledger) = &mut self.ledger {
             ledger.push(chunk);
@@ -429,6 +431,9 @@ impl Recording {
     fn end(&mut self, end: End) {
         let at = self.started.elapsed();
         if let Some(mut exchange) = self.exchange.take() {
+            if !self.unary.is_empty() {
+                exchange.response_body = Some(std::mem::take(&mut self.unary).into());
+            }
             exchange.ended_at = Some(at);
             exchange.end = end;
             #[cfg(feature = "http")]

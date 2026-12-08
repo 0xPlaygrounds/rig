@@ -338,6 +338,58 @@ fn non_success_preserves_status_and_a_bounded_body() {
     assert!(!body.contains("denied"));
 }
 
+/// A non-success reply whose body sends `partial`, then fails.
+struct CutShort(&'static [u8]);
+
+impl HttpClientExt for CutShort {
+    fn send(
+        &self,
+        _request: Request<RequestBody>,
+    ) -> impl Future<Output = http_client::Result<Response<BoxedStream>>> + WasmCompatSend + 'static
+    {
+        let partial = (!self.0.is_empty()).then_some(Ok(Bytes::from_static(self.0)));
+        let reset = http_client::Error::transient(std::io::Error::other("connection reset"));
+        let body: BoxedStream = Box::pin(futures::stream::iter(
+            partial.into_iter().chain([Err(reset)]),
+        ));
+        let response = Response::builder()
+            .status(http::StatusCode::TOO_MANY_REQUESTS)
+            .header("retry-after", "9")
+            .body(body);
+        std::future::ready(response.map_err(http_client::Error::from))
+    }
+}
+
+#[test]
+fn a_cut_short_non_success_body_keeps_status_headers_and_what_arrived() {
+    for (partial, expected) in [
+        (&b"slow down"[..], "slow down"),
+        (&b""[..], "failed to read error response body"),
+    ] {
+        let http = DynHttpClient::new(CutShort(partial));
+        let Err(error) = block_on(account_models(&context(), &http)) else {
+            panic!("a non-success status is an error");
+        };
+        assert_eq!(
+            error.provider_response_status(),
+            Some(http::StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(
+            error
+                .provider_response_headers()
+                .and_then(|headers| headers.get("retry-after"))
+                .and_then(|value| value.to_str().ok()),
+            Some("9")
+        );
+        assert!(
+            error
+                .provider_response_body()
+                .is_some_and(|body| body.starts_with(expected)),
+            "{error:?}"
+        );
+    }
+}
+
 #[test]
 fn malformed_lists_and_empty_slugs_are_refused() {
     for body in [
