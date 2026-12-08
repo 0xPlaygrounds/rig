@@ -18,11 +18,17 @@ fn a_new_home_gets_the_skill_once_and_a_deleted_one_stays_deleted() {
         let result = (|| -> Result<_> {
             // Interrupted after skill write, before the first project directory exists:
             // retrying on the other build path preserves the skill without error, and
-            // leaves no staging temp files beside SKILL.md.
+            // leaves no staging temp files beside SKILL.md. A pre-existing colliding
+            // staging file is skipped rather than unlinked.
+            let skill_dir = file.parent().ok_or("no skill parent")?;
+            fs::create_dir_all(skill_dir)?;
+            let pre_existing = skill_dir.join(format!(".SKILL.md.{}.0", std::process::id()));
+            fs::write(&pre_existing, "other launcher")?;
             let before_dir = write_if_new(&home);
             let retry = write_if_new(&home);
-            let entries: Vec<_> = fs::read_dir(file.parent().ok_or("no skill parent")?)?
-                .collect::<std::io::Result<Vec<_>>>()?;
+            assert_eq!(fs::read_to_string(&pre_existing)?, "other launcher");
+            fs::remove_file(&pre_existing)?;
+            let entries: Vec<_> = fs::read_dir(skill_dir)?.collect::<std::io::Result<Vec<_>>>()?;
             assert_eq!(entries.len(), 1, "staging file left behind: {entries:?}");
             fs::create_dir_all(&opened)?;
             let written = fs::read_to_string(&file)?;

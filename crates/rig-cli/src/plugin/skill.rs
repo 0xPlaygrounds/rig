@@ -39,24 +39,31 @@ fn write(home: &Home) -> Option<String> {
             file.display()
         ));
     };
-    let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    let staged = parent.join(format!(".SKILL.md.{}.{call}", std::process::id()));
     let written = fs::create_dir_all(parent).and_then(|()| {
-        fs::optional(fs::remove_file(&staged))?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        let published = fs::open(&options, &staged)
-            .and_then(|mut new| {
-                new.write_all(SKILL.as_bytes())
-                    .map_err(fs::named("write", &staged))?;
-                new.sync_all().map_err(fs::named("sync", &staged))
-            })
-            .and_then(|()| match fs::hard_link(&staged, &file) {
-                Err(there) if there.kind() == ErrorKind::AlreadyExists => Ok(()),
-                other => other,
+        let (staged, mut new) = loop {
+            let call = CALLS.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".SKILL.md.{}.{call}", std::process::id()));
+            match fs::open(&options, &candidate) {
+                Ok(opened) => break (candidate, opened),
+                Err(exists) if exists.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let published = new
+            .write_all(SKILL.as_bytes())
+            .map_err(fs::named("write", &staged))
+            .and_then(|()| new.sync_all().map_err(fs::named("sync", &staged)))
+            .and_then(|()| {
+                drop(new);
+                match fs::hard_link(&staged, &file) {
+                    Err(there) if there.kind() == ErrorKind::AlreadyExists => Ok(()),
+                    other => other,
+                }
             });
-        let _ = fs::remove_file(&staged);
-        published
+        let cleaned = fs::remove_file(&staged);
+        published.and(cleaned)
     });
     Some(format!(
         "warning: could not write the skill: {}",
