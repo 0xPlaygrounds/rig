@@ -215,6 +215,7 @@ mod extension {
     }
 
     pub(super) struct Alpha;
+    #[derive(Clone, Copy)]
     pub(super) struct AlphaKeys(());
 
     impl ProviderExtension for Alpha {
@@ -229,6 +230,7 @@ mod extension {
     }
 
     pub(super) struct Beta;
+    #[derive(Clone, Copy)]
     pub(super) struct BetaKeys(());
 
     impl ProviderExtension for Beta {

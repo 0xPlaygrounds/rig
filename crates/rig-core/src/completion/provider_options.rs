@@ -172,7 +172,7 @@ pub struct Opt<S, V> {
     schema: PhantomData<fn() -> S>,
 }
 
-impl<S, V: Serialize> Opt<S, V> {
+impl<S: Copy, V: Serialize> Opt<S, V> {
     /// The key of `schema` at `path`, each element one body object key
     /// (`&["reasoning", "summary"]`), written as `V` serializes. A key
     /// whose path is empty or deeper than 32 segments fails the entry it
@@ -182,23 +182,24 @@ impl<S, V: Serialize> Opt<S, V> {
     }
 }
 
-impl<S, V> Opt<S, V> {
+impl<S: Copy, V> Opt<S, V> {
     /// The key of `schema` at `path`, written by `encode`. A list key's
     /// encoder must write a list of one item for a list of one item, which
     /// [`ProviderOptions::push`] appends.
     pub(crate) const fn with_encoder(
-        schema: S,
+        _schema: S,
         path: &'static [&'static str],
         encode: Encoder<V>,
     ) -> Self {
-        std::mem::forget(schema);
         Self {
             path,
             encode,
             schema: PhantomData,
         }
     }
+}
 
+impl<S, V> Opt<S, V> {
     /// This key for provider `P`.
     pub const fn on<P: Supports<S>>(self) -> BoundOpt<P, V> {
         BoundOpt {
@@ -225,16 +226,17 @@ pub struct MapOpt<S, K, V> {
     marker: PhantomData<fn() -> (S, K, V)>,
 }
 
-impl<S, K, V> MapOpt<S, K, V> {
+impl<S: Copy, K, V> MapOpt<S, K, V> {
     /// The map of `schema` at `path`.
-    pub const fn new(schema: S, path: &'static [&'static str]) -> Self {
-        std::mem::forget(schema);
+    pub const fn new(_schema: S, path: &'static [&'static str]) -> Self {
         Self {
             path,
             marker: PhantomData,
         }
     }
+}
 
+impl<S, K, V> MapOpt<S, K, V> {
     /// This key for provider `P`.
     pub const fn on<P: Supports<S>>(self) -> BoundMapOpt<P, K, V> {
         BoundMapOpt {
@@ -546,13 +548,20 @@ impl ProviderOptions {
         let slot = key.slot();
         let pointer = pointer(slot.path, None);
         match key.encode(&vec![item.into_opt()]) {
-            Ok(Value::Array(items)) => {
-                let mut list = match self.leaf_mut(slot, &pointer) {
-                    Some(Value::Array(list)) => std::mem::take(list),
-                    _ => Vec::new(),
-                };
-                list.extend(items);
-                self.put(slot, pointer, Value::Array(list));
+            Ok(encoded @ Value::Array(_)) => {
+                if let Err(reason) = check_leaf(&pointer, &encoded) {
+                    let error = OptionsError::InvalidPointer {
+                        provider: slot.provider,
+                        pointer,
+                        reason,
+                    };
+                    self.fail(slot.provider, error);
+                } else if let Value::Array(items) = encoded {
+                    match self.leaf_mut(slot, &pointer) {
+                        Some(Value::Array(list)) => list.extend(items),
+                        _ => self.put(slot, pointer, Value::Array(items)),
+                    }
+                }
             }
             Ok(_) => self.fail(
                 slot.provider,

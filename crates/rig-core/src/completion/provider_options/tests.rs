@@ -19,10 +19,13 @@ struct Fake;
 struct Other;
 
 /// The keys both fake routes read.
+#[derive(Clone, Copy)]
 struct FakeShared(());
 /// The keys only `fake.chat` reads.
+#[derive(Clone, Copy)]
 struct FakeChat(());
 /// The keys only `fake.responses` reads.
+#[derive(Clone, Copy)]
 struct FakeResponses(());
 
 impl Supports<FakeShared> for Fake {
