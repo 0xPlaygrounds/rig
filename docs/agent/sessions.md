@@ -8,12 +8,18 @@ Each `rig` starts a new session.
 
 | Command | What it does |
 | --- | --- |
+| `rig --name <name>` | Starts a new session with a name |
 | `/new` | Starts a new session |
 | `/name` | Names the session |
 | `/quit` | Ends it |
 | `/resume` | Lists the earlier sessions and resumes the one picked, in its own directory |
 | `/resume <id or name>` | Resumes a given session |
 | `rig --resume <id or name>` | Resumes a given session from the shell, such as after a crash |
+
+For example, start with `rig --name "Fix login"` and return to the saved
+session with `rig --resume "Fix login"`. `--name` cannot be combined with
+`--resume`; use `/name` inside a resumed session to rename it. Naming a
+session does not save it by itself.
 
 `/resume` shows each session's name or first message, what it spent, its
 main agent's context, the end of its directory and its age. → shows the

@@ -24,7 +24,7 @@ use bevy_log::error;
 use bevy_reflect::prelude::*;
 use bevy_reflect::serde::TypedReflectSerializer;
 use rig_core::serde_json;
-use rig_harness::harness_protocol::{Home, SessionDir, SessionId, lock_file};
+use rig_harness::harness_protocol::{ClaimNameError, Home, SessionDir, SessionId, session_name};
 use rig_harness::rig_memory::{SessionMeta, title_of};
 
 use crate::session_picker::{SessionPicker, SessionPickerPlugin};
@@ -445,10 +445,9 @@ fn name(
         notices.write(Notice::info(args.agent, text));
         return;
     }
-    let name = title_of(&args.args);
-    let session = paths.as_ref().and_then(|paths| paths.id());
+    let name = session_name(&args.args);
     let mine = paths.as_ref().map(|paths| &paths.0);
-    if let Err(refusal) = claim_name(&home.0, session.as_ref(), mine, &name) {
+    if let Err(refusal) = claim_name(&home.0, mine, &name) {
         notices.write(refusal);
         return;
     }
@@ -476,8 +475,8 @@ fn write_name(
     if written == title.name {
         return;
     }
-    let claimed = match title.name.as_deref().map(title_of) {
-        Some(name) => claim_name(&home.0, paths.id().as_ref(), Some(&paths.0), &name),
+    let claimed = match title.name.as_deref() {
+        Some(name) => claim_name(&home.0, Some(&paths.0), name),
         None => (paths.set_name(None)).map_err(|failure| {
             Notice::error(None, format!("Could not unname the session: {failure}."))
         }),
@@ -501,7 +500,7 @@ fn name_session(
     mut title: ResMut<SessionTitle>,
     mut notices: MessageWriter<Notice>,
 ) {
-    let name = title_of(&named.name);
+    let name = session_name(&named.name);
     let this = paths.as_ref().and_then(|paths| paths.id()).as_ref() == Some(&named.session);
     let dir = home.0.session(&named.session);
     if !this && !dir.path().is_dir() {
@@ -516,7 +515,7 @@ fn name_session(
         true => paths.as_ref().map(|paths| &paths.0),
         false => Some(&dir),
     };
-    if let Err(refusal) = claim_name(&home.0, Some(&named.session), target, &name) {
+    if let Err(refusal) = claim_name(&home.0, target, &name) {
         notices.write(refusal);
         return;
     }
@@ -525,58 +524,14 @@ fn name_session(
     }
 }
 
-/// Gives `target`, the directory of `session`, the name `name` unless
-/// another session holds it ([`name_conflict`]): checked and written while
-/// holding the home's name lock, so two rigs naming sessions at once never
-/// both take one name. An error notice says why not.
-fn claim_name(
-    home: &Home,
-    session: Option<&SessionId>,
-    target: Option<&SessionDir>,
-    name: &str,
-) -> Result<(), Notice> {
-    let failed = |failure: std::io::Error| {
-        let why = format!("Could not name the session “{name}”: {failure}.");
+fn claim_name(home: &Home, target: Option<&SessionDir>, name: &str) -> Result<(), Notice> {
+    home.claim_session_name(target, name).map_err(|failure| {
+        let why = match failure {
+            ClaimNameError::Taken { .. } => failure.to_string(),
+            ClaimNameError::Io(_) => format!("Could not name the session “{name}”: {failure}."),
+        };
         Notice::error(None, why)
-    };
-    let lock = lock_file(&home.root().join(NAMES_LOCK), true).map_err(failed)?;
-    lock.lock().map_err(failed)?;
-    if let Some(refusal) = name_conflict(home, session, name) {
-        return Err(refusal);
-    }
-    match target {
-        Some(target) => target.set_name(Some(name)).map_err(failed),
-        None => Ok(()),
-    }
-}
-
-/// The file in `RIG_HOME` a rig holds locked while it checks and writes a
-/// session's name.
-const NAMES_LOCK: &str = "names.lock";
-
-/// Refuses a name another session's name file holds, of a session that
-/// is saved or that another rig runs, which may be saved later.
-fn name_conflict(home: &Home, session: Option<&SessionId>, name: &str) -> Option<Notice> {
-    let entries = std::fs::read_dir(home.sessions()).into_iter().flatten();
-    let ids = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
-    let mut sessions = ids.map(|id: SessionId| (home.session(&id), id));
-    let (_, other) = sessions.find(|(dir, id)| {
-        if Some(id) == session {
-            return false;
-        }
-        // The name first: probing the lock of every session would race a
-        // launcher taking one.
-        let named = dir
-            .name()
-            .ok()
-            .flatten()
-            .is_some_and(|stored| title_of(&stored) == name);
-        named && (dir.is_saved() || dir.runs_elsewhere())
-    })?;
-    Some(Notice::error(
-        None,
-        format!("“{name}” is the name of session {other} already; pick another."),
-    ))
+    })
 }
 
 /// Exits to run the session asked for next.

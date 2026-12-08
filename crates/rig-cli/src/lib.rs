@@ -8,8 +8,8 @@
 //!
 //! Its own first words (`build`, `update`, `plugin`, `help`, `help-agents`,
 //! `--version`) are read before the build; the rest of the command line,
-//! `--resume` included, once the agent is built, against the commands and
-//! options its plugins add (`rig help` lists them). A first word `--safe`
+//! including `--resume` and `--name`, is read against the built agent's
+//! commands and options (`rig help` lists them). A first word `--safe`
 //! starts rig's default plugins alone (`run::safe_flag`).
 //!
 //! [`main`] is the whole command. The `rig` crate's binary, which `cargo
@@ -62,7 +62,8 @@ pub(crate) const COMMIT: &str = env!("RIG_COMMIT");
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "\
-Usage: rig [-r <id|name>] [options] [-p prompt…] | rig [options] <command> [args…]
+Usage: rig [--name <name> | -r <id|name>] [options] [-p prompt…]
+       | rig [options] <command> [args…]
        | rig build | rig update | rig plugin <command> | rig help [command]
 
 Headless, for scripts and agents: `rig -p \"task\"` answers and exits,
@@ -95,11 +96,12 @@ stdin; `rig help-agents` says how.
 
 const SESSION: &str = "
 Session:
+  --name <name>          Name a new session for later use with --resume.
+                         Cannot be used together with --resume.
   -r, --resume <id|name>
-                         Resume the session with that id, or the one /name
-                         gave that name, in the directory it ran in; it goes
-                         wherever an option goes. In the agent, /resume
-                         lists the sessions.
+                         Resume the session with that id or name in the
+                         directory it ran in. In the agent, /resume lists
+                         the sessions.
 
 Mode:
 ";

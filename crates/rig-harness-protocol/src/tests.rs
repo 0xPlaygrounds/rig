@@ -209,7 +209,10 @@ fn the_command_line_is_read_against_the_report() {
         ),
         "{unknown}"
     );
-    assert!(refused(&["--nope"]).contains("options: -p, -m, --remote HOST:PATH, --yes"));
+    assert!(
+        refused(&["--nope"])
+            .contains("options: -p, -m, --name, --resume, --remote HOST:PATH, --yes")
+    );
     assert!(refused(&["--remote"]).contains("needs a value"));
     assert!(refused(&["--yes=1"]).contains("takes no value"));
 }
@@ -465,6 +468,55 @@ fn resume_goes_wherever_an_option_goes() {
         Invocation::parse(&["-r", "x"]).is_err(),
         "the agent never gets it"
     );
+}
+
+#[test]
+fn a_startup_name_is_only_a_launcher_option() {
+    let report = described();
+    for args in [
+        &["--name", " Fix  login ", "-p", "check"][..],
+        &["-p", "check", "--name=Fix login"],
+    ] {
+        let parsed = report.launch_invocation(args);
+        assert!(parsed.is_ok(), "{parsed:?}");
+        if let Ok((invocation, session)) = parsed {
+            assert_eq!(invocation.to_args(), ["--print", "--", "check"]);
+            assert_eq!(session.name.as_deref(), Some("Fix login"));
+            assert_eq!(session.resume, None);
+        }
+    }
+    for (args, expected) in [
+        (&["--name"][..], "needs a non-blank session name"),
+        (&["--name=  "], "needs a non-blank session name"),
+        (&["--name", "-p", "check"], "needs a non-blank session name"),
+        (
+            &["--resume=old", "--name=new"],
+            "cannot be used with `--resume`",
+        ),
+        (&["--name=new", "stats"], "keeps no session"),
+    ] {
+        let parsed = report.launch_invocation(args);
+        assert!(
+            parsed.is_err_and(|why| why.to_string().contains(expected)),
+            "{args:?}"
+        );
+    }
+    let prompt = report.launch_invocation(&["-p", "--", "--name", "text"]);
+    assert_eq!(
+        prompt.map(|(run, session)| (run.print, session.name)),
+        Ok((Some("--name text".into()), None))
+    );
+    let command = report.launch_invocation(&["import", "--name", "text"]);
+    assert_eq!(
+        command.map(|(run, session)| (run.arguments, session.name)),
+        Ok((vec!["--name".into(), "text".into()], None))
+    );
+    let option = report.launch_invocation(&["--remote", "--name", "-p", "check"]);
+    assert_eq!(
+        option.map(|(run, session)| (run.flags, session.name)),
+        Ok((vec![("remote".into(), Some("--name".into()))], None))
+    );
+    assert!(Invocation::parse(&["--name=one"]).is_err());
 }
 
 /// A group whose leader exited is killed while a process it left carries

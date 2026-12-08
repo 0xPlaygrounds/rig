@@ -927,6 +927,8 @@ struct Reload<'a> {
     headless: bool,
     /// Whether the session it runs is saved.
     unsaved: bool,
+    /// The session's name, if given.
+    name: Option<&'a str>,
     /// Whether another rig holds the second session.
     busy: bool,
 }
@@ -974,6 +976,9 @@ fn reloaded(test: &str, reload: Reload) -> Option<(Ended, PathBuf, SessionId, Se
         let here = Some(home.root());
         let (claimed, _) = claim(&home, Start::Resume(current.clone()), here)
             .or_else(|_| claim(&home, Start::New, here))?;
+        if let Some(name) = reload.name {
+            claimed.set_name(&home, name)?;
+        }
         let running = select(
             &at(&home, Path::new(NO_LAUNCHER))?,
             &claimed.id,
@@ -1103,6 +1108,38 @@ fn a_reload_after_the_launcher_was_replaced_restarts_on_the_new_one() {
     );
     assert!(headless.is_some_and(|(ended, _, _, _, kept)| {
         ended.reexec.is_none() && ended.code == ExitCode::SUCCESS && kept
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_startup_name_survives_reexec_before_the_first_message_but_not_new() {
+    let named = Reload {
+        replace: true,
+        unsaved: true,
+        name: Some("-Fix login"),
+        ..Reload::default()
+    };
+    let reload = reloaded("named-empty", named);
+    assert!(reload.is_some_and(|(ended, _, _, _, kept)| {
+        !kept
+            && ended.reexec.is_some_and(|next| {
+                next.args == ["--name=-Fix login"]
+                    && next.carry.reason == Some(StartReason::Reloaded)
+            })
+    }));
+    let switched = reloaded(
+        "named-new",
+        Reload {
+            switch: Some(""),
+            ..named
+        },
+    );
+    assert!(switched.is_some_and(|(ended, _, _, _, kept)| {
+        !kept
+            && ended.reexec.is_some_and(|next| {
+                next.args.is_empty() && next.carry.reason == Some(StartReason::New)
+            })
     }));
 }
 
@@ -2608,6 +2645,48 @@ fn a_reload_re_executed_from_safe_mode_builds_the_users_plugins_again() {
         matches!(&reloaded, (Some(why), true, true) if why.contains("is not TOML")),
         "{reloaded:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_session_is_named_before_the_agent_starts_and_can_resume_by_name() {
+    let body = fake_agent::commands(&[
+        sh("[ \"$(cat \"$RIG_HOME/sessions/$RIG_SESSION/name\")\" = 'Fix login' ] || exit 3"),
+        sh("[ \"$*\" = '--print -- check' ] || exit 4"),
+        sh(SAVE),
+        Step::Ready,
+    ]);
+    let home = builds("startup-name", &body, "exit 1");
+    let checked = (|| -> Result<_> {
+        let run = locks::hold_run(&home)?;
+        let mut launch = at(&home, Path::new(NO_LAUNCHER))?;
+        let (claimed, _) = claim(&home, Start::New, None)?;
+        let id = claimed.id.clone();
+        let (invocation, session) = AgentDescription::default().launch_invocation(&[
+            "--name",
+            " Fix  login ",
+            "-p",
+            "check",
+        ])?;
+        let name = session.name.ok_or("missing startup name")?;
+        claimed.set_name(&home, &name)?;
+        let (other, _) = claim(&home, Start::New, None)?;
+        let duplicate = other.set_name(&home, &name);
+        let discarded = !home.session(&other.id).path().exists();
+        let running = select(&launch, &id, run.dir(), None)?;
+        let ended = run_agent(&mut launch, run.dir(), &invocation, true, claimed, running)?;
+        let resumed = start_of(&home, Some(&name));
+        Ok((ended.code, duplicate, discarded, resumed, id))
+    })();
+    fs::remove_dir_all(home.root()).ok();
+    let checked = checked.map_err(|why| why.to_string());
+    let Ok((code, duplicate, discarded, resumed, id)) = checked else {
+        return assert!(checked.is_ok(), "{checked:?}");
+    };
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(matches!(duplicate, Err(ClaimNameError::Taken { session, .. }) if session == id));
+    assert!(discarded);
+    assert_eq!(resumed, Ok(Start::Resume(id)));
 }
 
 /// After a safe session, the resume hint starts in safe mode too.
