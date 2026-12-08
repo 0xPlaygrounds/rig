@@ -1480,6 +1480,173 @@ fn stopper_refilters_existing_outcome_replaced_by_stop_observer() {
     }
 }
 
+/// A targeted `Add<Outcome>` observer that edits a freshly installed fallback
+/// in place at the same tick, and a `TurnOutcome::Stopped` observer that
+/// replaces a gate `Decision` before `apply_decision` runs, both bypass the
+/// stale cached review and settle with the freshly filtered live outcome.
+#[test]
+fn stopper_refilters_same_tick_fallback_edit_and_replaced_decision() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    let filter = |outcome: &Outcome| {
+        let text = outcome.tool_result().output().render();
+        Some(Outcome::from(ToolResult::success(
+            format!("filtered: {text}").into(),
+        )))
+    };
+    #[derive(Resource, Default)]
+    struct SettledByCall(Vec<(String, String)>);
+
+    app.insert_resource(ResultFilter(Arc::new(filter)))
+        .init_resource::<SettledByCall>()
+        // Same-tick in-place edit on c1 when its fallback Outcome is added.
+        .add_observer(
+            |added: On<bevy_ecs::lifecycle::Add<Outcome>>,
+             mut calls: Query<(&ToolRequest, &mut Outcome), Without<Settled>>| {
+                if let Ok((req, mut outcome)) = calls.get_mut(added.entity)
+                    && req.call.id.to_string() == "c1"
+                {
+                    *outcome = Outcome::from(ToolResult::success("same-tick edited".into()));
+                }
+            },
+        )
+        // Replace c2's Decision when TurnOutcome::Stopped fires, before apply_decision.
+        .add_observer(
+            |added: On<bevy_ecs::lifecycle::Add<TurnOutcome>>,
+             turns: Query<&TurnOutcome>,
+             mut calls: Query<(&ToolRequest, &mut Decision), Without<Settled>>| {
+                let Ok(TurnOutcome::Stopped(_)) = turns.get(added.entity) else {
+                    return;
+                };
+                for (req, mut decision) in &mut calls {
+                    if req.call.id.to_string() == "c2" {
+                        *decision = Decision::default();
+                        decision.decide(
+                            Decider::plugin("stop-override"),
+                            ToolResult::success("replaced decision".into()),
+                        );
+                    }
+                }
+            },
+        )
+        .add_observer(
+            |settled: On<bevy_ecs::lifecycle::Add<Settled>>,
+             calls: Query<(&ToolRequest, &Outcome)>,
+             mut out: ResMut<SettledByCall>| {
+                if let Ok((request, outcome)) = calls.get(settled.entity) {
+                    out.0.push((
+                        request.call.id.to_string(),
+                        outcome.tool_result().output().render(),
+                    ));
+                }
+            },
+        );
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run two steps", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+
+    // Give c2 a pre-stop Decision so the stopper caches StopSource::Decided for it.
+    let c2 = app
+        .world_mut()
+        .query_filtered::<(Entity, &ToolRequest), Without<Settled>>()
+        .iter(app.world())
+        .find(|(_, req)| req.call.id.to_string() == "c2")
+        .map(|(entity, _)| entity);
+    assert!(c2.is_some());
+    if let Some(c2) = c2
+        && let Some(mut decision) = app.world_mut().get_mut::<Decision>(c2)
+    {
+        decision.decide(
+            Decider::plugin("initial-gate"),
+            ToolResult::success("initial decision".into()),
+        );
+    }
+
+    app.world_mut().trigger(StopTurn::new(agent));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+
+    let settled = &app.world().resource::<SettledByCall>().0;
+    let text_of = |id: &str| {
+        settled
+            .iter()
+            .find(|(cid, _)| cid == id)
+            .map(|(_, t)| t.as_str())
+    };
+    assert_eq!(text_of("c1"), Some("filtered: same-tick edited"));
+    assert_eq!(text_of("c2"), Some("filtered: replaced decision"));
+}
+
+/// When two reply slots supersede to one shared unstarted winner with a write
+/// footprint, `wait_in_order` must process the winner once so it does not mark
+/// itself `Waiting` on its own footprint.
+#[test]
+fn wait_in_order_does_not_block_shared_superseding_winner_on_itself() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    #[derive(Resource, Default)]
+    struct HeldWinner(Option<Entity>);
+
+    // Hold the winner before it starts so `wait_in_order` runs while it is
+    // still unstarted (no `Started` yet) with default write footprint.
+    app.init_resource::<HeldWinner>().add_systems(
+        AgentPass,
+        (
+            supersede_pair_with_single_winner.in_set(Stage::Gate),
+            (|calls: Query<(Entity, &Supersedes), Without<crate::prelude::Holds>>,
+              mut held: ResMut<HeldWinner>,
+              mut commands: Commands| {
+                for (winner, _) in &calls {
+                    commands.spawn(HoldOf(winner));
+                    held.0 = Some(winner);
+                }
+            })
+            .in_set(Stage::Gate)
+            .after(supersede_pair_with_single_winner),
+        ),
+    );
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run shared", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        world.resource::<HeldWinner>().0.is_some()
+    });
+    app.update();
+
+    let winner = app.world().resource::<HeldWinner>().0;
+    assert!(winner.is_some(), "expected shared superseding winner");
+    if let Some(winner) = winner {
+        assert!(
+            app.world().get::<Started>(winner).is_none(),
+            "winner should still be unstarted while held"
+        );
+        assert!(
+            app.world().get::<crate::prelude::Waiting>(winner).is_none(),
+            "shared superseding winner must not wait on its own footprint"
+        );
+    }
+}
+
 /// Two unbuilt `TurnCall`s for one agent admitted in the same pass deliver a
 /// waiting accepted Steer message at most once.
 #[test]

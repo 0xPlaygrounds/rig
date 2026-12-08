@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender};
-use bevy_ecs::change_detection::Tick;
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::QueryData;
@@ -762,11 +761,8 @@ impl Stopper<'_, '_> {
             if call.settled || stopped_calls.contains_key(&call.entity) {
                 continue;
             }
-            let (source, raw) = match &call.outcome {
-                Some(outcome) => (
-                    StopSource::Existing(outcome.last_changed()),
-                    (**outcome).clone(),
-                ),
+            let (source, raw) = match call.outcome {
+                Some(outcome) => (StopSource::Existing, outcome.clone()),
                 None => {
                     let ran = (true, call.started, call.restored, call.footprint);
                     match stop_fallback(
@@ -795,7 +791,7 @@ impl Stopper<'_, '_> {
             if let Some(stopped) = stopped_calls.get(&call.entity) {
                 return Some(stopped.reviewed.as_ref().unwrap_or(&stopped.raw).clone());
             }
-            match call.outcome.as_deref() {
+            match call.outcome {
                 Some(outcome) => Some(outcome.clone()),
                 None => call
                     .if_stopped
@@ -850,26 +846,17 @@ impl Stopper<'_, '_> {
         }
         let calls: Vec<Entity> = calls.into_iter().flat_map(Calls::iter).collect();
         self.commands.queue(move |world: &mut World| {
-            let outcome_tick = |world: &World, entity: Entity| -> Option<Tick> {
-                world
-                    .get_entity(entity)
-                    .ok()
-                    .and_then(|entity| entity.get_ref::<Outcome>())
-                    .map(|outcome| outcome.last_changed())
-            };
-            // Advance the tick so any observer or hook replacing a pre-stop
-            // Outcome writes a strictly newer change tick than the snapshot.
-            world.increment_change_tick();
             // The outcome goes on first, as `stop_calls` finds it, so what
             // observes a call settling sees that its turn stopped.
             if let Ok(mut turn) = world.get_entity_mut(turn) {
                 turn.insert(TurnOutcome::Stopped(Stop { cause, alone }));
             }
             // Each call settles answered as the conversation has it, applying
-            // the pre-evaluated filter result for reply calls only while the
-            // Outcome change tick still matches; observer-installed or
-            // replaced outcomes are re-filtered fresh.
-            let mut deferred_reviews: Vec<(Entity, Tick, Option<Outcome>)> = Vec::new();
+            // the pre-evaluated filter result for reply calls only when the
+            // live Outcome still equals the reviewed raw value; any
+            // observer-installed, edited, or replaced outcome (including a
+            // replaced gate Decision) is re-filtered fresh.
+            let mut deferred_reviews: Vec<(Entity, Outcome, Option<Outcome>)> = Vec::new();
             let mut refilter_tools: Vec<Entity> = Vec::new();
             for &call in &calls {
                 if let Some(stopped) = stopped_calls.remove(&call) {
@@ -877,34 +864,18 @@ impl Stopper<'_, '_> {
                         .get_entity(call)
                         .is_ok_and(|e| e.contains::<Effect>() && !e.contains::<Settled>());
                     if unsettled {
-                        let expected_tick = match stopped.source {
-                            StopSource::Existing(tick) => Some(tick),
-                            StopSource::Decided => {
-                                let had = world.get::<Outcome>(call).is_some();
-                                let tick = world.change_tick();
-                                apply_decision(world, call);
-                                (!had && world.get::<Outcome>(call).is_some()).then_some(tick)
-                            }
+                        match stopped.source {
+                            StopSource::Existing => {}
+                            StopSource::Decided => apply_decision(world, call),
                             StopSource::Fallback => {
-                                let tick = world.change_tick();
                                 if let Ok(mut entity) = world.get_entity_mut(call)
                                     && !entity.contains::<Outcome>()
                                 {
-                                    entity.insert(stopped.raw);
-                                    Some(tick)
-                                } else {
-                                    None
+                                    entity.insert(stopped.raw.clone());
                                 }
                             }
-                        };
-                        match expected_tick {
-                            Some(tick) if outcome_tick(world, call) == Some(tick) => {
-                                deferred_reviews.push((call, tick, stopped.reviewed));
-                            }
-                            _ => {
-                                refilter_tools.push(call);
-                            }
                         }
+                        deferred_reviews.push((call, stopped.raw, stopped.reviewed));
                     }
                 } else {
                     answer_stopped(world, call, &why);
@@ -916,16 +887,18 @@ impl Stopper<'_, '_> {
                 }
             }
             let mut to_apply: Vec<(Entity, Outcome)> = Vec::new();
-            for (call, expected_tick, reviewed) in deferred_reviews {
+            for (call, raw, reviewed) in deferred_reviews {
                 if world.get::<Settled>(call).is_some() {
                     continue;
                 }
-                if outcome_tick(world, call) == Some(expected_tick) {
-                    if let Some(reviewed) = reviewed {
-                        to_apply.push((call, reviewed));
+                match world.get::<Outcome>(call) {
+                    Some(live) if same_outcome(live, &raw) => {
+                        if let Some(reviewed) = reviewed {
+                            to_apply.push((call, reviewed));
+                        }
                     }
-                } else if world.get::<Outcome>(call).is_some() {
-                    refilter_tools.push(call);
+                    Some(_) => refilter_tools.push(call),
+                    None => {}
                 }
             }
             if !refilter_tools.is_empty()
@@ -966,12 +939,24 @@ impl Stopper<'_, '_> {
 
 /// How a stopped unsettled tool call's raw answer was produced.
 enum StopSource {
-    /// Already had an [`Outcome`] before the stop, with its change tick at snapshot time.
-    Existing(Tick),
+    /// Already had an [`Outcome`] before the stop.
+    Existing,
     /// Decided by a gate; apply via [`apply_decision`] to preserve `decided_by`.
     Decided,
     /// Fallback answer (`IfStopped`, `Interrupted::Settled`, or cancelled).
     Fallback,
+}
+
+/// Whether two [`Outcome`] values carry the same answer.
+fn same_outcome(left: &Outcome, right: &Outcome) -> bool {
+    match (&left.0, &right.0) {
+        (Err(left), Err(right)) => left == right,
+        (Ok(left), Ok(right)) => serde_json::to_value(left)
+            .ok()
+            .zip(serde_json::to_value(right).ok())
+            .is_some_and(|(left, right)| left == right),
+        _ => false,
+    }
 }
 
 /// One evaluation of an unsettled stopped call's answer and optional
@@ -1129,7 +1114,7 @@ fn reply_results(
     filter: Option<&ResultFilter>,
 ) -> Option<Entry> {
     reply_entry(slots, |call| {
-        let outcome = match call.outcome.as_deref() {
+        let outcome = match call.outcome {
             Some(outcome) => outcome.clone(),
             None => {
                 let stopped = call.if_stopped.map(|stopped| stopped.0.clone());
@@ -2104,7 +2089,7 @@ pub(crate) struct ReplyCall {
     effect: &'static Effect,
     request: &'static ToolRequest,
     in_reply: Option<&'static InReply>,
-    outcome: Option<Ref<'static, Outcome>>,
+    outcome: Option<&'static Outcome>,
     if_stopped: Option<&'static IfStopped>,
     published: Option<&'static Published>,
     kept: Option<&'static KeptFacts>,
@@ -2210,8 +2195,13 @@ pub(crate) fn wait_in_order(
             continue;
         };
         let mut earlier: Vec<&Touches> = Vec::new();
+        let mut seen: Vec<Entity> = Vec::new();
         for slot in reply_calls(reply, calls, &replies) {
             let call = slot.call;
+            if seen.contains(&call.entity) {
+                continue;
+            }
+            seen.push(call.entity);
             let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
             let waits = footprint.must_wait(earlier.iter().copied());
             let open = !call.started && call.outcome.is_none() && !call.settled;
@@ -2253,8 +2243,13 @@ pub(crate) fn skip_steered(
             if ending.is_some_and(TurnOutcome::is_stopping) || !inboxes.user_steering(agent) {
                 continue;
             }
+            let mut seen: Vec<Entity> = Vec::new();
             for slot in reply_calls(reply, of, &replies) {
                 let call = slot.call;
+                if seen.contains(&call.entity) {
+                    continue;
+                }
+                seen.push(call.entity);
                 let open = call.admitted
                     && !call.started
                     && call.outcome.is_none()
@@ -2300,7 +2295,7 @@ pub(crate) fn commit_replies(
         };
         if calls.iter().any(|slot| !slot.call.settled) {
             for slot in calls.iter().filter(|slot| slot.call.settled) {
-                if let Some(outcome) = slot.call.outcome.as_deref() {
+                if let Some(outcome) = slot.call.outcome {
                     let result = outcome.tool_result();
                     let facts = || slot.call.facts().unwrap_or_default();
                     let call = (&slot.asked.call.id, slot.at.at());
