@@ -78,29 +78,6 @@ const WITHHELD_NAME: &str = "withheld";
 /// was left out.
 const WITHHELD_FACT: &str = "redact.withheld";
 
-/// Every key the data redacted here tags an enum's variant with
-/// (`#[serde(tag = "…")]`, in rig-core, rig-agent, rig-ecs and rig-basics):
-/// a string under one is the program's text.
-const TAGS: &[&str] = &[
-    "decision",
-    "effect",
-    "event",
-    "family",
-    "how",
-    "item",
-    "modality",
-    "outcome",
-    "query",
-    "reason",
-    "retrieved",
-    "role",
-    "state",
-    "status",
-    "type",
-    "unit",
-    "verdict",
-];
-
 /// Why a tool call is refused when the secrets revealed into the JSON its
 /// argument holds would give two of that JSON's keys one name.
 const KEYS_COLLIDE: &str = "a secret its arguments name in a key would give that key another \
@@ -325,10 +302,11 @@ impl Secrets {
     /// [`Redaction::Unrepresentable`] when it held a secret and its
     /// redacted form does not read back, or it has no JSON form to search.
     ///
-    /// A secret that is, or holds, a tag ([`TAGS`]) would change the tag,
-    /// so a tag whose change alone keeps `data` from reading back is kept
-    /// as given: a tag is the program's text, not data. Any other string
-    /// whose change keeps it from reading back makes it unrepresentable.
+    /// A secret that is, or holds, an enum's variant name, such as a tag,
+    /// would change the name, so a string whose change alone `T` rejects as
+    /// an unknown variant is kept as given: a variant's name is the
+    /// program's text, not data. Any other string whose change keeps it
+    /// from reading back makes it unrepresentable.
     fn redacted<T: Serialize + DeserializeOwned>(&self, data: &T) -> Redaction<T> {
         let Ok(given) = serde_json::to_value(data) else {
             return Redaction::Unrepresentable;
@@ -340,19 +318,22 @@ impl Secrets {
         // Again, for a secret a later string taught to show bare in an
         // earlier one.
         json(self, &mut redacted);
-        let reads = |json: &Value| rig_core::json_utils::from_value::<T>(json).is_ok();
-        if !reads(&redacted) {
+        if rig_core::json_utils::from_value::<T>(&redacted).is_err() {
             let mut strings = Vec::new();
             changed(&given, &redacted, String::new(), &mut strings);
-            let tags = strings
-                .into_iter()
-                .filter(|at| at.rsplit('/').next().is_some_and(|key| TAGS.contains(&key)));
-            for at in tags {
+            for at in strings {
+                let Some(Value::String(new)) = redacted.pointer(&at) else {
+                    continue;
+                };
                 let mut alone = given.clone();
-                if let (Some(string), Some(new)) = (alone.pointer_mut(&at), redacted.pointer(&at)) {
-                    string.clone_from(new);
+                if let Some(string) = alone.pointer_mut(&at) {
+                    *string = Value::from(new.as_str());
                 }
-                if !reads(&alone)
+                // Serde's own words for a name no variant has.
+                let unknown = format!("unknown variant `{new}`");
+                let variant = rig_core::json_utils::from_value::<T>(&alone)
+                    .is_err_and(|error| error.to_string().contains(&unknown));
+                if variant
                     && let (Some(string), Some(old)) =
                         (redacted.pointer_mut(&at), given.pointer(&at))
                 {
@@ -726,16 +707,17 @@ fn redact_facts(
             }
             changed = true;
         }
-        if !withheld.is_empty() {
-            slots.retain(|key, _| !withheld.contains(key));
-            slots.insert(WITHHELD_FACT.to_owned(), Value::from(WITHHELD));
-        }
-        changed
+        slots.retain(|key, _| !withheld.contains(key));
+        (changed, !withheld.is_empty())
     };
     // Again, for a secret a later slot taught to show bare in an earlier one.
-    let changed = pass(&mut slots);
+    let (changed, mut withheld) = pass(&mut slots);
     if changed {
-        pass(&mut slots);
+        withheld |= pass(&mut slots).1;
+    }
+    // After both passes, so no secret the run knows rewrites the marker.
+    if withheld {
+        slots.insert(WITHHELD_FACT.to_owned(), Value::from(WITHHELD));
     }
     if changed {
         published.0 = rig_core::json_utils::from_value(&Value::Object(slots))
@@ -767,10 +749,34 @@ fn redacted_files(value: &Value, secrets: &Secrets) -> Redaction<Value> {
             changed = true;
         }
         if redact_hunks(&mut change.hunks, secrets) {
-            let Ok(hunks) = serde_json::to_value(&change.hunks) else {
-                return Redaction::Unrepresentable;
+            // Each hunk's lines in place, so the hunk's other fields stay;
+            // every hunk when a secret across lines took them all.
+            let given = fields
+                .get_mut("hunks")
+                .and_then(Value::as_array_mut)
+                .filter(|given| given.len() == change.hunks.len());
+            let patched = match given {
+                Some(given) => change
+                    .hunks
+                    .iter()
+                    .zip(given)
+                    .try_for_each(|(hunk, given)| {
+                        match given {
+                            Value::Object(given) => {
+                                given
+                                    .insert("lines".to_owned(), serde_json::to_value(&hunk.lines)?);
+                            }
+                            given => *given = serde_json::to_value(hunk)?,
+                        }
+                        Ok(())
+                    }),
+                None => serde_json::to_value(&change.hunks).map(|hunks| {
+                    fields.insert("hunks".to_owned(), hunks);
+                }),
             };
-            fields.insert("hunks".to_owned(), hunks);
+            if patched.is_err() {
+                return Redaction::Unrepresentable;
+            }
             changed = true;
         }
         let Some(rest) = redact_fields(fields, &["path", "hunks", "before_text"], secrets) else {
@@ -795,28 +801,27 @@ fn redacted_files(value: &Value, secrets: &Secrets) -> Redaction<Value> {
     }
 }
 
-/// Redacts each of `fields` but those `skipped` names, as any fact is;
-/// whether any changed, `None` when one does not read back.
+/// Redacts `fields` but those `skipped` names together, keys and all, as
+/// any fact is, so a value under a key named as a secret is one; whether
+/// any changed, `None` when they do not read back.
 fn redact_fields(
     fields: &mut Map<String, Value>,
     skipped: &[&str],
     secrets: &Secrets,
 ) -> Option<bool> {
-    let mut changed = false;
-    for (key, field) in fields.iter_mut() {
-        if skipped.contains(&key.as_str()) {
-            continue;
+    let rest: Map<String, Value> = fields
+        .iter()
+        .filter(|(key, _)| !skipped.contains(&key.as_str()))
+        .map(|(key, field)| (key.clone(), field.clone()))
+        .collect();
+    match secrets.redacted(&Value::Object(rest)) {
+        Redaction::Unchanged => Some(false),
+        Redaction::Redacted(Value::Object(redacted)) => {
+            fields.extend(redacted);
+            Some(true)
         }
-        match secrets.redacted(&*field) {
-            Redaction::Unchanged => {}
-            Redaction::Redacted(redacted) => {
-                *field = redacted;
-                changed = true;
-            }
-            Redaction::Unrepresentable => return None,
-        }
+        Redaction::Redacted(_) | Redaction::Unrepresentable => None,
     }
-    Some(changed)
 }
 
 /// Redacts each line of `hunks` alone, as its JSON form's diff sign would
@@ -988,13 +993,12 @@ impl Intercept for AsSent {
 /// `keys` says so, replaced by its secret, but in a media source's base64,
 /// which [`json`] leaves whole. JSON a string holds is revealed as that JSON,
 /// keys and all, and written back, so a quote or a backslash in a secret is
-/// escaped there. Whether any was; `None` when a revealed key would take the
-/// name of another.
+/// escaped there, and a placeholder it writes escaped is found. Whether any
+/// was; `None` when a revealed key would take the name of another.
 fn reveal_json(value: &mut Value, secrets: &Secrets, keys: bool) -> Option<bool> {
     match value {
         Value::String(text) => {
             if text.trim_start().starts_with(['{', '['])
-                && placeholders(text).next().is_some()
                 && let Ok(mut inner) = serde_json::from_str::<Value>(text)
             {
                 let revealed = reveal_json(&mut inner, secrets, true)?;
@@ -1126,9 +1130,11 @@ impl Held {
         }
     }
 
-    /// What it still holds, redacted: arguments that are no JSON, of a call
-    /// that fails, as text. `None` when its arguments' redacted form does
-    /// not read back.
+    /// What it still holds, redacted: arguments as the JSON text a string
+    /// holds is ([`redact::json_with`]), so a secret only their raw text
+    /// holds or their syntax splits is found too; arguments that are no
+    /// JSON, of a call that fails, as text. `None` when arguments that read
+    /// as JSON no longer do once redacted.
     fn finish(&mut self, secrets: &Secrets) -> Option<String> {
         match self {
             Self::Text(text, start) | Self::Reasoning(text, start) => {
@@ -1136,14 +1142,20 @@ impl Held {
                 rest.push_str(&text.finish());
                 Some(secrets.text(&rest).into_owned())
             }
-            Self::Arguments(json) => match serde_json::from_str::<Value>(json) {
-                Ok(value) => match secrets.redacted(&value) {
-                    Redaction::Unchanged => Some(json.clone()),
-                    Redaction::Redacted(value) => Some(value.to_string()),
-                    Redaction::Unrepresentable => None,
-                },
-                Err(_) => Some(secrets.text(json).into_owned()),
-            },
+            Self::Arguments(given) => {
+                let reads = |text: &str| serde_json::from_str::<Value>(text).is_ok();
+                let read = reads(given);
+                let mut arguments = Value::String(std::mem::take(given));
+                // Again, for a secret a later string taught to show bare in
+                // an earlier one.
+                if json(secrets, &mut arguments) {
+                    json(secrets, &mut arguments);
+                }
+                let Value::String(arguments) = arguments else {
+                    return None;
+                };
+                (!read || reads(&arguments)).then_some(arguments)
+            }
         }
     }
 
@@ -1164,10 +1176,12 @@ impl Held {
 /// as JSON. What a part holds goes out before its end, and all of it before
 /// the response. An item, a call's arguments or a response whose redacted
 /// form does not read back ends the reply: a response that holds nothing
-/// but why, the usage so far and the origin, redacted, goes out in its
-/// place, and nothing after it.
+/// but why, the usage so far and the origin, redacted then, as all that
+/// came may have taught a secret it holds, goes out in its place, and
+/// nothing after it.
 fn redact_stream(secrets: Secrets) -> impl FnMut(Relayed) -> Vec<Relayed> {
     let mut held: Vec<(Part, Held)> = Vec::new();
+    // The origin as given, never sent so.
     let (mut usage, mut origin, mut ended) = (Usage::default(), None, false);
     move |item| {
         let mut out = Vec::new();
@@ -1212,7 +1226,7 @@ fn redact_stream(secrets: Secrets) -> impl FnMut(Relayed) -> Vec<Relayed> {
             }
             Relayed::Done(response) => {
                 usage = response.usage;
-                origin = Some(redacted_origin(&response.origin, &secrets));
+                origin = Some(response.origin.clone());
                 let whole = let_go(&mut held, None, (&secrets, &mut out));
                 let redacted = match secrets.redacted(&*response) {
                     Redaction::Unchanged => Some(response),
@@ -1228,9 +1242,8 @@ fn redact_stream(secrets: Secrets) -> impl FnMut(Relayed) -> Vec<Relayed> {
                 }
             }
             Relayed::Origin(given) => {
-                let given = redacted_origin(&given, &secrets);
-                origin = Some(given.clone());
-                out.push(Relayed::Origin(given));
+                out.push(Relayed::Origin(redacted_origin(&given, &secrets)));
+                origin = Some(given);
                 true
             }
             Relayed::Usage(given) => {
@@ -1240,7 +1253,9 @@ fn redact_stream(secrets: Secrets) -> impl FnMut(Relayed) -> Vec<Relayed> {
             }
         };
         if !whole {
-            let origin = origin.clone().unwrap_or_else(withheld_origin);
+            let origin = origin
+                .as_ref()
+                .map_or_else(withheld_origin, |origin| redacted_origin(origin, &secrets));
             let mut withheld = CompletionResponse::new(Vec::new(), usage, origin, Value::Null);
             withheld.error = Some(WITHHELD.to_owned());
             out.push(Relayed::Done(Arc::new(withheld)));

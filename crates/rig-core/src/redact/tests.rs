@@ -564,3 +564,85 @@ fn json_with_never_searches_what_its_redactor_keeps() {
         json!({ "kept": body, "said": "<known>", "url": shown })
     );
 }
+
+/// A [`Redactor`] that knows one secret by its value, keeps a `data:` URL's
+/// base64, and notes every text it searches.
+struct Watching {
+    known: &'static str,
+    seen: Vec<String>,
+}
+
+impl Redactor for Watching {
+    fn replace(&mut self, _: &str) -> String {
+        REDACTED.to_owned()
+    }
+
+    fn text<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        self.seen.push(input.to_owned());
+        match input.contains(self.known) {
+            true => Cow::Owned(input.replace(self.known, "<known>")),
+            false => text_with(input, |_| REDACTED.to_owned()),
+        }
+    }
+
+    fn kept(&self, text: &str) -> Option<Range<usize>> {
+        Knowing("").kept(text)
+    }
+}
+
+/// A `data:` URL's base64 is never searched, however its JSON is written,
+/// however deep JSON in a string holds it, and under a key named as a
+/// secret; only the base64 is kept, so a known secret across JSON's syntax
+/// and the URL's header is found.
+#[test]
+fn json_with_searches_only_around_the_kept_base64() {
+    let body = "AKIA0123456789ABCDEF";
+    let url = format!("data:text/plain;base64,{body}");
+    let spaced = format!(r#"{{ "url" : "{url}" }}"#);
+    let deep = json!({
+        "inner": json!({ "url": url, "said": "swordfish" }).to_string(),
+        "said": "swordfish",
+    })
+    .to_string();
+    let named = json!({ "API_KEY": url, "said": "swordfish" }).to_string();
+    let mut value = json!({ "spaced": spaced, "deep": deep, "named": named });
+    let mut watching = Watching {
+        known: "swordfish",
+        seen: Vec::new(),
+    };
+    assert!(json_with(&mut value, &mut watching));
+    assert!(
+        watching.seen.iter().all(|seen| !seen.contains(body)),
+        "{:?}",
+        watching.seen
+    );
+    assert_eq!(value.get("spaced"), Some(&json!(spaced)));
+    let read = |text: Option<&Value>| -> Value {
+        serde_json::from_str(text.and_then(Value::as_str).unwrap_or_default()).unwrap_or_default()
+    };
+    let deep = read(value.get("deep"));
+    assert_eq!(deep.get("said"), Some(&json!("<known>")));
+    assert_eq!(
+        read(deep.get("inner")),
+        json!({ "url": url, "said": "<known>" })
+    );
+    assert_eq!(
+        read(value.get("named")),
+        json!({ "API_KEY": format!("{REDACTED}{body}"), "said": "<known>" })
+    );
+
+    let mut across = json!({ "args": json!({ "url": url }).to_string() });
+    let mut watching = Watching {
+        known: r#"url":"data:text"#,
+        seen: Vec::new(),
+    };
+    assert!(json_with(&mut across, &mut watching));
+    let args = across
+        .get("args")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        !args.contains(r#"url":"data:text"#) && args.contains(body),
+        "{args}"
+    );
+}

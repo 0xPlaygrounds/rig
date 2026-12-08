@@ -1415,6 +1415,23 @@ fn a_secret_revealed_into_json_text_stays_escaped() {
         before(&secrets, &call(colliding.to_string())),
         Some(BeforeServe::Deny(_))
     ));
+    // A placeholder the JSON writes escaped, in a key and in a value.
+    let escaped = json!({ "payload": r#"{"\u2039SECRET_2\u203a":"\u2039SECRET_2\u203a"}"# });
+    let sent = match before(&secrets, &call(escaped.to_string())) {
+        Some(BeforeServe::Patch(EffectKind::ToolCall { args, .. })) => args,
+        _ => String::new(),
+    };
+    let payload = serde_json::from_str::<Value>(&sent).ok();
+    let payload = payload
+        .as_ref()
+        .and_then(|sent| sent.get("payload")?.as_str());
+    let payload = payload.and_then(|payload| serde_json::from_str::<Value>(payload).ok());
+    assert_eq!(payload, Some(json!({ "abcdefghijk": "abcdefghijk" })));
+    let colliding = json!({ "payload": r#"{"\u2039SECRET_2\u203a":1,"abcdefghijk":2}"# });
+    assert!(matches!(
+        before(&secrets, &call(colliding.to_string())),
+        Some(BeforeServe::Deny(_))
+    ));
 }
 
 /// An origin whose response context is 16 hex digits.
@@ -1435,6 +1452,41 @@ fn a_known_secret_in_a_typed_field_is_never_restored() {
         return;
     };
     assert_eq!(secrets.redacted(&origin), Redaction::Unrepresentable);
+    let typed = rig_core::json_utils::from_value::<Typed>(&json!({ "type": "0123456789abcdef" }));
+    assert!(typed.is_ok());
+    let Ok(typed) = typed else {
+        return;
+    };
+    assert_eq!(secrets.redacted(&typed), Redaction::Unrepresentable);
+}
+
+/// Data whose field named `type` holds 16 hex digits: a field, not a tag.
+#[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+struct Typed {
+    #[serde(rename = "type")]
+    kind: Hex,
+}
+
+/// 16 hex digits.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+struct Hex(String);
+
+impl TryFrom<String> for Hex {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        match text.len() == 16 && text.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            true => Ok(Self(text)),
+            false => Err("not 16 hex digits"),
+        }
+    }
+}
+
+impl From<Hex> for String {
+    fn from(hex: Hex) -> Self {
+        hex.0
+    }
 }
 
 /// A record withheld part by part holds no secret: not in its handler's
@@ -1502,6 +1554,70 @@ fn a_streams_origin_is_redacted_and_an_unrepresentable_reply_ends_it() {
     assert!(redacting(text(0, "more")).is_empty());
 }
 
+/// The response that ends a reply its redacted form does not read back
+/// carries its origin redacted as the reply left the secrets: a secret the
+/// response itself teaches is not in it.
+#[test]
+fn a_withheld_reply_holds_no_secret_its_response_taught() {
+    let secrets = Secrets::default();
+    let mut redacting = redact_stream(secrets);
+    let origin = fingerprinted("0123456789abcdef");
+    assert!(origin.is_some());
+    let Some(origin) = origin else {
+        return;
+    };
+    let reply = vec![AssistantContent::text("DB_PASSWORD=0123456789abcdef")];
+    let response = CompletionResponse::new(reply, Usage::default(), origin, Value::Null);
+    let ended = redacting(Relayed::Done(Arc::new(response)));
+    let shown = match ended.as_slice() {
+        [Relayed::Done(response)] => serde_json::to_string(&**response).unwrap_or_default(),
+        _ => String::new(),
+    };
+    assert!(
+        shown.contains(WITHHELD) && !shown.contains("0123456789abcdef"),
+        "{shown}"
+    );
+}
+
+/// A call's streamed arguments go out as their JSON text redacted: a
+/// duplicate key's shadowed secret is dropped, and a known secret their
+/// syntax splits, as a bare number, ends the reply.
+#[test]
+fn streamed_arguments_are_redacted_as_their_raw_text() {
+    let arguments = |json: &str, secrets: &Secrets| -> Vec<Relayed> {
+        let part = Part::new(0);
+        let mut redacting = redact_stream(secrets.clone());
+        let json = json.to_owned();
+        let mut out = redacting(Relayed::Item(Item::Event(StreamEvent::Arguments {
+            part,
+            json,
+        })));
+        out.extend(redacting(Relayed::Item(Item::Event(StreamEvent::End {
+            part,
+            content: AssistantContent::text("ended"),
+        }))));
+        out
+    };
+    let secrets = Secrets::default();
+    let shadowed = r#"{"x":"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890","x":"plain"}"#;
+    let sent: String = arguments(shadowed, &secrets)
+        .iter()
+        .filter_map(|item| match item {
+            Relayed::Item(Item::Event(StreamEvent::Arguments { json, .. })) => Some(json.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, r#"{"x":"plain"}"#);
+    let _ = secrets.text("DB_PASSWORD=1234.5678");
+    let out = arguments(r#"{"total":1234.5678}"#, &secrets);
+    let shown = format!("{out:?}");
+    assert!(!shown.contains("1234.5678"), "{shown}");
+    assert!(
+        matches!(out.as_slice(), [Relayed::Done(response)] if response.error.as_deref() == Some(WITHHELD)),
+        "{shown}"
+    );
+}
+
 /// A changed file's every field is redacted, an extra one too, but its old
 /// text, and an extra field with no secret is kept; one that no longer reads
 /// as a changed file is left out of the facts, which then say so.
@@ -1510,10 +1626,23 @@ fn a_changed_files_fact_is_redacted_whole_but_its_old_text() {
     let secrets = Secrets::default();
     let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
     let change = FileChange::modified(format!("{token}.txt"), 1, 1).with_before_text(token);
+    let hunk = Hunk {
+        old: Lines { start: 1, count: 1 },
+        new: Lines { start: 1, count: 1 },
+        lines: vec![HunkLine::Added(format!("{token}\n"))],
+    };
+    let change = change.with_hunks(vec![hunk]);
     let mut files = serde_json::to_value(FilesChanged(vec![change])).unwrap_or_default();
     if let Some(change) = files.get_mut(0).and_then(Value::as_object_mut) {
         change.insert("note".to_owned(), json!(format!("by {token}")));
         change.insert("by".to_owned(), json!("someone"));
+        change.insert("DB_PASSWORD".to_owned(), json!("correct-horse-battery"));
+    }
+    let hunk = files
+        .pointer_mut("/0/hunks/0")
+        .and_then(Value::as_object_mut);
+    if let Some(hunk) = hunk {
+        hunk.insert("by".to_owned(), json!("someone"));
     }
     let redacted = match redacted_files(&files, &secrets) {
         Redaction::Redacted(files) => files.get(0).cloned(),
@@ -1527,9 +1656,23 @@ fn a_changed_files_fact_is_redacted_whole_but_its_old_text() {
     assert_eq!(field("path"), Some("‹SECRET_1›.txt"));
     assert_eq!(field("note"), Some("by ‹SECRET_1›"));
     assert_eq!(field("by"), Some("someone"));
+    assert_eq!(field("DB_PASSWORD"), Some("‹SECRET_2›"));
     assert_eq!(field("before_text"), Some(token));
+    let hunk = redacted
+        .as_ref()
+        .and_then(|change| change.pointer("/hunks/0"));
+    assert_eq!(
+        hunk.and_then(|hunk| hunk.get("by")),
+        Some(&json!("someone"))
+    );
+    assert_eq!(
+        hunk.and_then(|hunk| hunk.pointer("/lines/0")),
+        Some(&json!("+‹SECRET_1›\n"))
+    );
 
     let _ = secrets.text("DB_PASSWORD=modified");
+    // A known word of the withheld marker leaves the marker as it is.
+    let _ = secrets.text("DB_PASSWORD=redacted");
     let mut world = World::new();
     world.insert_resource(secrets);
     world.add_observer(redact_facts);
