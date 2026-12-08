@@ -7,11 +7,11 @@
 //! run directory. It starts the build it read the command line against, and
 //! rolls back to the one its session ran before.
 //!
-//! `rig` starts a new session, and `rig --resume <id or name>` an earlier
-//! one, in the directory it ran in. The agent's `/new` and `/resume` end it
-//! with [`AgentEnd::Switch`]; the launcher then runs that session instead,
-//! in its own directory. A session left without a message, by a clean quit
-//! or a switch, leaves no directory. Each start tells the agent why it
+//! `rig` starts a new session, optionally named with `--name`. `rig --resume`
+//! starts an earlier one, in the directory it ran in. The agent's `/new`
+//! and `/resume` end it with [`AgentEnd::Switch`]; the launcher runs that
+//! session instead, in its own directory. A clean quit or switch leaves
+//! no directory for an empty session. Each start tells the agent why it
 //! started ([`StartReason`]).
 //!
 //! The command line is read once the agent is built, against what its
@@ -45,7 +45,7 @@ use rig_harness_protocol::end::AgentEnd;
 use rig_harness_protocol::fs;
 use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Launch, Purpose};
 use rig_harness_protocol::{
-    AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
+    AgentDescription, ClaimNameError, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
     SIGNAL_EXIT_CODE, SessionId, Stamp, StartReason, secret_variable,
 };
 
@@ -96,20 +96,17 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
     // Before the build, the command line as the last build reads it; the
     // new build may read it otherwise (below). Its `-p` decides the
     // type-ahead guard, the build's output, which a headless run keeps off
-    // its stderr, and whether a build that fails refuses the run. A line it
-    // cannot read, such as one with an option it does not report, is read
-    // as the agent reads its own, which takes any option, so the previous
-    // build never answers a `-p` the new build failed on.
+    // its stderr, and whether a build that fails refuses the run. Unknown
+    // plugin options are allowed here because the new build may add them.
     let last = last_report(home).unwrap_or_default();
-    let print = (last.invocation(args))
-        .or_else(|_| Invocation::parse(args))
-        .is_ok_and(|invocation| invocation.print.is_some());
+    let (preliminary, session) = last.preliminary_invocation(args).unwrap_or_default();
+    let print = preliminary.print.is_some();
     let output = if print || !terminal {
         BuildOutput::LogOnly
     } else {
         BuildOutput::Live
     };
-    let asked = last.resume(args);
+    let asked = session.resume;
     let start = match start_of(home, asked.as_deref()) {
         Ok(start) => start,
         Err(why) => return Ok(refused(&why)),
@@ -152,11 +149,18 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
         )
     };
     let report = &running.current.description;
-    let resume = report.resume(args);
-    if resume != asked {
+    let (invocation, session) = match report.launch_invocation(args) {
+        Ok(parsed) => parsed,
+        Err(why) => {
+            claimed.discard_if_unsaved(home);
+            eprintln!("rig: {why}");
+            return Ok(ExitCode::from(REFUSED_EXIT_CODE));
+        }
+    };
+    if session.resume != asked {
         // Only the build says which of its options take a value, and so
         // whether a word after one was `-r`.
-        let start = match start_of(home, resume.as_deref()) {
+        let start = match start_of(home, session.resume.as_deref()) {
             Ok(start) => start,
             Err(why) => {
                 claimed.discard_if_unsaved(home);
@@ -172,14 +176,16 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
     let notice: Vec<String> = claim_notice.into_iter().chain(build_notice).collect();
     launch.carry.notice = (!notice.is_empty()).then(|| notice.join("\n"));
     launch.carry.build_failure = build_failure;
-    let invocation = match report.invocation(args) {
-        Ok(invocation) => invocation,
-        Err(why) => {
-            claimed.discard_if_unsaved(home);
-            eprintln!("rig: {why}");
-            return Ok(ExitCode::from(REFUSED_EXIT_CODE));
-        }
-    };
+    if let Some(name) = session.name
+        && let Err(failure) = claimed.set_name(home, &name)
+    {
+        return match failure {
+            ClaimNameError::Taken { .. } => Ok(refused(&failure.to_string())),
+            ClaimNameError::Io(_) => {
+                Err(format!("Could not name the session “{name}”: {failure}").into())
+            }
+        };
+    }
     let command = invocation
         .command
         .as_deref()
@@ -454,10 +460,17 @@ fn run_agent(
                 if let Some(target) = to {
                     (claimed, launch.carry.notice) = switch(home, claimed, target)?;
                 }
-                let resume = home
-                    .session(&claimed.id)
+                let directory = home.session(&claimed.id);
+                let resume = directory
                     .is_saved()
                     .then(|| ["--resume".into(), OsString::from(claimed.id.as_str())]);
+                // An empty session restarts as a new one. Keep its name
+                // only when reloading it, not when switching away from it.
+                let name = if resume.is_none() && claimed.id == session {
+                    directory.name().ok().flatten()
+                } else {
+                    None
+                };
                 if let Some(here) = &claimed.directory {
                     launch.here = Some(AbsPath::new(here)?);
                 }
@@ -465,6 +478,7 @@ fn run_agent(
                 let safe = safe.then(|| OsString::from("--safe"));
                 launch.args = (safe.into_iter())
                     .chain(resume.into_iter().flatten())
+                    .chain(name.map(|name| OsString::from(format!("--name={name}"))))
                     .chain(args)
                     .collect();
                 launch.carry = Carry {
@@ -959,6 +973,12 @@ struct Claimed {
 }
 
 impl Claimed {
+    /// Names this new session or discards it if the name cannot be taken.
+    fn set_name(&self, home: &Home, name: &str) -> std::result::Result<(), ClaimNameError> {
+        home.claim_session_name(Some(&home.session(&self.id)), name)
+            .inspect_err(|_| self.discard_if_unsaved(home))
+    }
+
     /// Removes the session's directory when it is not saved and its agent
     /// logs hold nothing ([`SessionDir::holds_logs`]), such as a `/new`
     /// session left at once: a session with nothing to resume leaves

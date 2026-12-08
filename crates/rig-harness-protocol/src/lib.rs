@@ -590,18 +590,57 @@ impl Home {
         }
     }
 
-    /// Every saved session of this home (not one being deleted), in no
-    /// order, with its directory: what every listing and [`Self::find`]
-    /// read.
-    pub fn saved_sessions(&self) -> Vec<(SessionId, SessionDir)> {
+    fn session_dirs(&self) -> impl Iterator<Item = (SessionId, SessionDir)> {
         let entries = fs::read_dir(self.sessions()).into_iter().flatten();
         let ids = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
         ids.map(|id| {
             let dir = self.session(&id);
             (id, dir)
         })
-        .filter(|(_, dir)| dir.is_saved())
-        .collect()
+    }
+
+    /// Every saved session of this home (not one being deleted), in no
+    /// order, with its directory: what every listing and [`Self::find`]
+    /// read.
+    pub fn saved_sessions(&self) -> Vec<(SessionId, SessionDir)> {
+        self.session_dirs()
+            .filter(|(_, dir)| dir.is_saved())
+            .collect()
+    }
+
+    /// Claims `name` for `target`, or only checks availability without a
+    /// target. Both the check and write hold the home's name lock.
+    ///
+    /// # Errors
+    ///
+    /// When another saved or running session holds the name, or the lock
+    /// or name file cannot be written.
+    pub fn claim_session_name(
+        &self,
+        target: Option<&SessionDir>,
+        name: &str,
+    ) -> Result<(), ClaimNameError> {
+        let name = session_name(name);
+        let lock = lock_file(&self.root().join("names.lock"), true)?;
+        lock.lock()?;
+        let session = target.and_then(SessionDir::id);
+        for (id, dir) in self.session_dirs() {
+            // Check the name first so probing a lock doesn't race unrelated starts.
+            if Some(&id) != session.as_ref()
+                && dir
+                    .name()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|stored| session_name(&stored) == name)
+                && (dir.is_saved() || dir.runs_elsewhere())
+            {
+                return Err(ClaimNameError::Taken { name, session: id });
+            }
+        }
+        if let Some(target) = target {
+            target.set_name(Some(&name))?;
+        }
+        Ok(())
     }
 
     /// The saved session `name_or_id` names: the one with that id when it
@@ -646,6 +685,48 @@ impl Home {
                     .join(", ")
             )),
         }
+    }
+}
+
+/// A session name as shown in listings: one line of at most 60 characters.
+pub fn session_name(text: &str) -> String {
+    const MAX_CHARS: usize = 60;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.char_indices().nth(MAX_CHARS).is_some() {
+        line.chars().take(MAX_CHARS - 1).chain(['…']).collect()
+    } else {
+        line
+    }
+}
+
+/// Why a session's name could not be claimed.
+#[derive(Debug)]
+pub enum ClaimNameError {
+    /// A saved or running session already has this name.
+    Taken { name: String, session: SessionId },
+    /// The name file or lock could not be written.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for ClaimNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Taken { name, session } => {
+                write!(
+                    f,
+                    "“{name}” is the name of session {session} already; pick another."
+                )
+            }
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ClaimNameError {}
+
+impl From<std::io::Error> for ClaimNameError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
     }
 }
 
@@ -1257,9 +1338,13 @@ impl Invocation {
     /// `--print`, the first other word is a command, and every word after
     /// it is the command's.
     pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, String> {
-        match read_args(args, |flag, _| plugin_flag(flag))? {
-            (invocation, None) => Ok(invocation),
-            (_, Some(_)) => Err("`--resume` is the launcher's".to_owned()),
+        let (invocation, session) = read_args(args, |flag, _| plugin_flag(flag))?;
+        if session.resume.is_some() {
+            Err("`--resume` is the launcher's".to_owned())
+        } else if session.name.is_some() {
+            Err("`--name` is the launcher's".to_owned())
+        } else {
+            Ok(invocation)
         }
     }
 
@@ -1301,20 +1386,40 @@ impl Invocation {
     }
 }
 
-/// Reads a command line left to right, as [`Invocation::parse`] and
-/// [`AgentDescription`] do, into the invocation and the session `-r` names; they
-/// differ in how a plugin option is read: `option` reads one, `--…`,
-/// given the words after it, from which it may take its value.
+/// Session options the launcher consumes before starting the agent.
+#[derive(Debug, Default)]
+pub struct SessionOptions {
+    /// The id or name to resume.
+    pub resume: Option<String>,
+    /// The name to give a new session.
+    pub name: Option<String>,
+}
+
+/// Why the launcher's command line was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InvocationError(String);
+
+impl fmt::Display for InvocationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvocationError {}
+
+/// Reads a command line into the invocation and the launcher's session
+/// options. `option` reads a plugin flag and may take the next word as
+/// its value.
 fn read_args<'a, S: AsRef<str>>(
     args: &'a [S],
     mut option: impl FnMut(
         &'a str,
         &mut dyn Iterator<Item = &'a str>,
     ) -> Result<(String, Option<String>), String>,
-) -> Result<(Invocation, Option<String>), String> {
+) -> Result<(Invocation, SessionOptions), String> {
     let mut print = false;
     let mut model = None;
-    let mut resume = None;
+    let mut session = SessionOptions::default();
     let mut flags = Vec::new();
     let mut words: Vec<&str> = Vec::new();
     let mut args = args.iter().map(AsRef::as_ref);
@@ -1330,11 +1435,18 @@ fn read_args<'a, S: AsRef<str>>(
                 model = flag.strip_prefix("--model=").map(str::to_owned);
             }
             "-r" | "--resume" => {
-                let session = args.next().ok_or("--resume needs a session id or name")?;
-                resume = Some(session.to_owned());
+                let resume = args.next().ok_or("--resume needs a session id or name")?;
+                session.resume = Some(resume.to_owned());
             }
             flag if flag.starts_with("--resume=") => {
-                resume = flag.strip_prefix("--resume=").map(str::to_owned);
+                session.resume = flag.strip_prefix("--resume=").map(str::to_owned);
+            }
+            "--name" => {
+                let name = args.next().filter(|value| !value.starts_with('-'));
+                session.name = Some(read_session_name(name)?);
+            }
+            flag if flag.starts_with("--name=") => {
+                session.name = Some(read_session_name(flag.strip_prefix("--name="))?);
             }
             flag if flag.starts_with("--") => flags.push(option(flag, &mut args)?),
             flag if flag.starts_with('-') && flag.len() > 1 => {
@@ -1361,7 +1473,17 @@ fn read_args<'a, S: AsRef<str>>(
         command,
         arguments: words.collect(),
     };
-    Ok((invocation, resume))
+    if session.resume.is_some() && session.name.is_some() {
+        return Err("`--name` starts a new session and cannot be used with `--resume`".to_owned());
+    }
+    Ok((invocation, session))
+}
+
+fn read_session_name(value: Option<&str>) -> Result<String, String> {
+    value
+        .map(session_name)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "--name needs a non-blank session name".to_owned())
 }
 
 /// A plugin's option, `--name` or `--name=value`: the name is lowercase
@@ -1626,13 +1748,24 @@ impl AgentDescription {
 
     /// Reads the user's command line, without the launcher's own first
     /// word, against this agent, into the canonical [`Invocation`]. `-p`,
-    /// `-m` and `-r` ([`Self::resume`]) are the launcher's; a plugin option
+    /// `-m`, `-r` ([`Self::resume`]) and `--name` are built in; a plugin option
     /// takes a value as `--name=VALUE`, or as the next word when it takes
     /// one (`--name VALUE`); without `-p`, the first other word is a
     /// command, and every later word is its argument. An option or command
     /// no plugin adds, and a launcher's word as a command, are refused.
     pub fn invocation<S: AsRef<str>>(&self, args: &[S]) -> Result<Invocation, String> {
-        let invocation = read_args(args, |flag, rest| {
+        self.launch_invocation(args)
+            .map(|(invocation, _)| invocation)
+            .map_err(|failure| failure.0)
+    }
+
+    /// Reads the command line as [`Self::invocation`], including the
+    /// session options that are not passed to the agent.
+    pub fn launch_invocation<S: AsRef<str>>(
+        &self,
+        args: &[S],
+    ) -> Result<(Invocation, SessionOptions), InvocationError> {
+        let (invocation, session) = read_args(args, |flag, rest| {
             let (name, value) = plugin_flag(flag).map_err(|_| self.unknown_option(flag))?;
             let Some(known) = self.flags.iter().find(|known| known.name == name) else {
                 return Err(self.unknown_option(flag));
@@ -1646,23 +1779,28 @@ impl AgentDescription {
                 (None, Some(_)) => Err(format!("--{name} takes no value")),
                 (None, None) => Ok((name, None)),
             }
-        })?
-        .0;
+        })
+        .map_err(InvocationError)?;
         if let Some(command) = &invocation.command {
             if RESERVED_COMMANDS.contains(&command.as_str()) {
                 let line = launcher_command_line(command, &invocation.arguments);
-                return Err(format!(
+                return Err(InvocationError(format!(
                     "`{command}` is the launcher's own command; run it as `{line}`"
-                ));
+                )));
             }
-            if self.command(command).is_none() {
-                return Err(format!(
+            let Some(front) = self.command(command) else {
+                return Err(InvocationError(format!(
                     "unknown command `{command}`; commands: {}",
                     self.command_names().join(", ")
-                ));
+                )));
+            };
+            if front.sessionless && session.name.is_some() {
+                return Err(InvocationError(format!(
+                    "`{command}` keeps no session, so it cannot use `--name`"
+                )));
             }
         }
-        Ok(invocation)
+        Ok((invocation, session))
     }
 
     /// The session `-r <id|name>` (or `--resume`) names on the command
@@ -1672,7 +1810,18 @@ impl AgentDescription {
     /// option it does not know takes none. `None` without `-r`, or when
     /// the command line cannot be read.
     pub fn resume<S: AsRef<str>>(&self, args: &[S]) -> Option<String> {
-        let read = read_args(args, |flag, rest| {
+        self.preliminary_invocation(args)
+            .and_then(|(_, session)| session.resume)
+    }
+
+    /// Reads arguments before the new build's report is available. Unknown
+    /// plugin options take no separate value and commands are not checked.
+    /// Returns `None` if the arguments cannot be read.
+    pub fn preliminary_invocation<S: AsRef<str>>(
+        &self,
+        args: &[S],
+    ) -> Option<(Invocation, SessionOptions)> {
+        read_args(args, |flag, rest| {
             let (name, value) = plugin_flag(flag)?;
             let spaced = value.is_none()
                 && self
@@ -1687,8 +1836,8 @@ impl AgentDescription {
                     value
                 },
             ))
-        });
-        read.ok().and_then(|(_, resume)| resume)
+        })
+        .ok()
     }
 
     /// What `rig help` lists of the build: the plugins' commands, their
@@ -1735,7 +1884,7 @@ impl AgentDescription {
 
     /// Why `flag` is refused, with the options there are.
     fn unknown_option(&self, flag: &str) -> String {
-        let options: Vec<String> = ["-p", "-m"]
+        let options: Vec<String> = ["-p", "-m", "--name", "--resume"]
             .into_iter()
             .map(str::to_owned)
             .chain(self.flags.iter().map(|flag| match &flag.value {
