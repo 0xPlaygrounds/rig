@@ -170,9 +170,6 @@ where
     /// Extend `lease`. Returns whether it can still be read.
     async fn extend(&self, lease: &Lease, ttl_secs: u64) -> bool {
         let body = format!("{{\"ttl\":\"{ttl_secs}s\"}}").into_bytes();
-        if crate::providers::gemini::caching::deadline(self.book.now(), ttl_secs).is_none() {
-            return self.book.owns(lease) && lease.live_at(self.book.now());
-        }
         let reply = self
             .resource(
                 http::Method::PATCH,
@@ -210,10 +207,9 @@ where
         }
         // Checked again under the lock: another request may have created it,
         // or the one the plan saw may have expired while this one waited.
-        let now = self.book.now();
         let existing = self.book.book().leases.get(&create.digest).cloned();
         if let Some(existing) = existing
-            && existing.live_at(now)
+            && existing.live_at(self.book.now())
         {
             return Some(existing);
         }
@@ -223,7 +219,6 @@ where
             short_digest(&create.digest)
         );
         let body = cache_body(model, parsed, create.covers, &display_name, create.ttl_secs)?;
-        crate::providers::gemini::caching::deadline(self.book.now(), create.ttl_secs)?;
         let reply = self
             .resource(http::Method::POST, "/v1beta/cachedContents", Some(body))
             .await;
