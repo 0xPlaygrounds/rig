@@ -644,8 +644,9 @@ impl MessagesDecoder {
         }
     }
 
-    /// A `message_delta`'s counters, falling back to the running ones from
-    /// `message_start` and earlier `message_delta` frames for those it omits.
+    /// A `message_delta`'s counters, falling back to `message_start` for
+    /// input/cache counts and to earlier `message_delta` frames for any
+    /// counter it omits (including output and thinking).
     fn terminal(&self, usage: Option<&Value>) -> Counts {
         let (terminal, start) = (Counts::of(usage), self.start.clone());
         Counts {
@@ -691,6 +692,11 @@ impl Decoder<Completion> for MessagesDecoder {
                 {
                     self.metadata(message);
                     self.report(&mut out);
+                    // `message_start` carries placeholder output/thinking
+                    // counts (often 0 or 1); only later `message_delta`
+                    // frames report real output/thinking totals.
+                    self.start.output = None;
+                    self.start.thinking = None;
                 }
             }
             "content_block_start" => {

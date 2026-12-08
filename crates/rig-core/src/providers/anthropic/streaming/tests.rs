@@ -1656,3 +1656,39 @@ fn terminal_message_delta_keeps_running_output_and_thinking_counts() {
     assert_eq!(response.usage.reasoning_tokens, Some(0));
     assert_eq!(response.usage.total_tokens, Some(10));
 }
+
+/// Placeholder output and thinking counts in `message_start` are not promoted
+/// to final usage when no `message_delta` reports output or thinking counts
+/// (whether or not an intervening delta updates input tokens).
+#[test]
+fn message_start_output_placeholder_is_not_promoted_to_final_usage() {
+    let start = json!({
+        "type": "message_start",
+        "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": CLAUDE_SONNET_4_6,
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 1,
+                "output_tokens_details": {"thinking_tokens": 2}
+            }
+        }
+    });
+    let terminal = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}});
+    let response = streamed(&[start.clone(), terminal.clone()]).expect("the reply decodes");
+    assert_eq!(response.usage.input_tokens, Some(10));
+    assert_eq!(response.usage.output_tokens, None);
+    assert_eq!(response.usage.reasoning_tokens, None);
+    assert_eq!(response.usage.total_tokens, None);
+
+    let input_only = json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": null},
+        "usage": {"input_tokens": 15}
+    });
+    let response = streamed(&[start, input_only, terminal]).expect("the reply decodes");
+    assert_eq!(response.usage.input_tokens, Some(15));
+    assert_eq!(response.usage.output_tokens, None);
+    assert_eq!(response.usage.reasoning_tokens, None);
+    assert_eq!(response.usage.total_tokens, None);
+}
