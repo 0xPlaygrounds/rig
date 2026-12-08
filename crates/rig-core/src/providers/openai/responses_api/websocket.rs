@@ -36,7 +36,7 @@ const WEBSOCKET_PATH: &str = "responses";
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Request-ID header read from rejected WebSocket upgrades.
+/// Request-ID header read from the reply an error preserved.
 const REQUEST_ID_HEADER: Option<&'static str> =
     crate::providers::openai::wire::OPENAI.request_id_header;
 
@@ -377,7 +377,8 @@ impl ResponsesReply {
     }
 
     /// Log what the reply noted, under the turn's span, for a caller who
-    /// read the turn by hand and folds no response.
+    /// read the turn by hand and folds no response. A failed turn logged
+    /// them when it failed.
     fn log_notes(self) {
         let _entered = self.span.enter();
         if let Ok((mut reply, _)) = self.folding {
@@ -414,11 +415,30 @@ impl Flight {
         });
         match fed {
             Ok(turn) => turn.is_break(),
-            Err(error) => {
+            Err(mut error) => {
+                // The error replaces the reply, so what the reply noted is
+                // logged here and the request id it carried moves over.
+                if let Ok((reply, _)) = &mut self.folding {
+                    reply.state.notes.drain(..).for_each(Note::log);
+                    error = error.with_provider_request_id(reply.state.request_id.take());
+                }
                 self.folding = Err(error);
                 false
             }
         }
+    }
+
+    /// Name the turn by the handshake's `request_id` where it has none of
+    /// its own, on its reply or its error and on its span.
+    fn identify(&mut self, request_id: Option<&String>) {
+        match &mut self.folding {
+            Ok((reply, _)) if reply.state.request_id.is_none() => {
+                reply.state.request_id = request_id.cloned();
+            }
+            Ok(_) => {}
+            Err(error) => *error = error.clone().with_provider_request_id(request_id.cloned()),
+        }
+        crate::driver::record_request_id(&self.span, request_id.map(String::as_str));
     }
 }
 
@@ -638,15 +658,14 @@ impl Machine for ResponsesTurns {
                 }
                 out.send(Sole, create.payload)?;
                 let (decoder, document) = (self.wire.decoder(), self.wire.reassembler());
-                let mut reply = crate::driver::Reply::new(create.fold, decoder, Some(document));
-                // A turn has no reply of its own to name: the handshake's id names it.
-                reply.state.request_id.clone_from(&self.request_id);
-                crate::driver::record_request_id(&create.span, self.request_id.as_deref());
-                self.flight = Some(Flight {
+                let reply = crate::driver::Reply::new(create.fold, decoder, Some(document));
+                let flight = self.flight.insert(Flight {
                     folding: Ok((Box::new(reply), Default::default())),
                     last_event: now,
                     span: create.span,
                 });
+                // A turn has no reply of its own to name: the handshake's id names it.
+                flight.identify(self.request_id.as_ref());
             }
             Input::Command(ResponsesAsk::Forget) => self.previous_response_id = None,
             Input::Frame(Sole, payload) => return self.read(now, payload, out),
@@ -668,10 +687,15 @@ impl Machine for ResponsesTurns {
                 }
             }
             Input::Opened(meta) => {
+                let header = self.wire.provider.dialect.request_id_header;
                 self.request_id = meta.request_id.or_else(|| {
                     let headers = meta.headers.as_ref()?;
-                    crate::driver::http_transport::request_id_from(headers, REQUEST_ID_HEADER)
+                    crate::driver::http_transport::request_id_from(headers, header)
                 });
+                // A create commanded before the link's opening was read is in flight unnamed.
+                if let Some(flight) = &mut self.flight {
+                    flight.identify(self.request_id.as_ref());
+                }
             }
             Input::Datagram(_) | Input::Lane(..) => {}
         }
