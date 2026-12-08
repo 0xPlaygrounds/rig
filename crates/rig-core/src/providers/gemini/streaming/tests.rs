@@ -580,3 +580,32 @@ async fn a_reply_cut_short_relays_the_usage_its_chunks_reported() {
         "the reply never ended: {relayed:?}"
     );
 }
+
+/// A trailing chunk with `"usageMetadata": null` does not overwrite the
+/// real usage reported by an earlier chunk.
+#[test]
+fn null_usage_metadata_does_not_clobber_earlier_usage() {
+    let wire =
+        crate::providers::gemini::GeminiConfig::new("test-key").completion("gemini-2.5-flash");
+    let first = json!({
+        "candidates": [{
+            "content": { "parts": [{ "text": "ok" }], "role": "model" },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 7,
+            "candidatesTokenCount": 3,
+            "totalTokenCount": 10
+        }
+    });
+    let trailing = json!({ "usageMetadata": null, "candidates": [] });
+    let response = crate::test_utils::history::decode(
+        &wire,
+        crate::wire::Mode::Streaming,
+        [first, trailing].map(|chunk| WireFrame::Text(chunk.to_string())),
+    )
+    .expect("the stream decodes");
+    assert_eq!(response.usage.input_tokens, Some(7));
+    assert_eq!(response.usage.output_tokens, Some(3));
+    assert_eq!(response.usage.total_tokens, Some(10));
+}

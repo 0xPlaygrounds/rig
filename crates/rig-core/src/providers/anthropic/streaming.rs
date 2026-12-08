@@ -644,18 +644,20 @@ impl MessagesDecoder {
         }
     }
 
-    /// A `message_delta`'s counters, falling back to the running ones for
-    /// those it omits.
+    /// A `message_delta`'s counters, falling back to `message_start` for
+    /// input/cache counts and to earlier `message_delta` frames for any
+    /// counter it omits (including output and thinking).
     fn terminal(&self, usage: Option<&Value>) -> Counts {
         let (terminal, start) = (Counts::of(usage), self.start.clone());
         Counts {
             // Zero-as-missing is a gateway heuristic for the input count
-            // only, not a rule for cache counts.
+            // only; explicit zeros on output, thinking, and cache counts stand.
             input: terminal.input.filter(|tokens| *tokens > 0).or(start.input),
+            output: terminal.output.or(start.output),
             cache_read: terminal.cache_read.or(start.cache_read),
             cache_creation: terminal.cache_creation.or(start.cache_creation),
             cache_creation_split: terminal.cache_creation_split.or(start.cache_creation_split),
-            ..terminal
+            thinking: terminal.thinking.or(start.thinking),
         }
     }
 }
@@ -690,6 +692,11 @@ impl Decoder<Completion> for MessagesDecoder {
                 {
                     self.metadata(message);
                     self.report(&mut out);
+                    // `message_start` carries placeholder output/thinking
+                    // counts (often 0 or 1); only later `message_delta`
+                    // frames report real output/thinking totals.
+                    self.start.output = None;
+                    self.start.thinking = None;
                 }
             }
             "content_block_start" => {

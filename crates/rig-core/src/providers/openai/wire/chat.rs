@@ -1837,7 +1837,7 @@ impl Decoder<Completion> for ChatDecoder {
     fn classify(&self, frame: WireFrame) -> WireEvent<ChatEvent> {
         let data = frame.as_str();
         // `[DONE]` is the wire's terminal sentinel, not JSON.
-        if data == "[DONE]" {
+        if data.trim() == "[DONE]" {
             return WireEvent::Known(ChatEvent::Done);
         }
         // The in-band error envelope arrives with a 200 status and is this
