@@ -68,7 +68,7 @@ fn a_working_agents_status_waves_while_the_loop_stays_awake() {
 
     app.world_mut().entity_mut(turn).despawn();
     let (idle, awake) = step(&mut app, agent, STEP);
-    assert_eq!((idle.as_deref(), awake), (Some("idle"), 0));
+    assert_eq!((idle, awake), (None, 0));
 }
 
 #[test]

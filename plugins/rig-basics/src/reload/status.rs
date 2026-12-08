@@ -35,7 +35,7 @@ fn text(reload: &ReloadStatus) -> String {
         ReloadStatus::Ready => "Reloading: restarting…".to_owned(),
         // The launcher's phase, then cargo's latest line.
         ReloadStatus::Building { latest } => format!(
-            "Reloading: {} (Esc cancels)",
+            "Reloading: {} (esc to cancel)",
             latest.as_deref().unwrap_or("Resolving dependencies…")
         ),
     }

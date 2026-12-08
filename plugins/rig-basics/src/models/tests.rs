@@ -221,6 +221,38 @@ fn the_picker_lists_contributed_choices_first_and_the_status_line_their_label() 
     assert!(says(no_model(false)), "{shown:?}");
 }
 
+/// The status line says a reasoning setting only with a model, and only
+/// one that is not the model's default.
+#[cfg(feature = "tui")]
+#[test]
+fn the_status_line_says_only_a_chosen_reasoning_setting() {
+    use rig_core::completion::{Effort, Reasoning};
+
+    let (mut app, agent) = routed();
+    let says = |app: &mut App| -> Vec<String> {
+        app.update();
+        let items = app.world().get::<rig_tui::StatusItems>(agent);
+        let items = items.into_iter().flat_map(rig_tui::StatusItems::iter);
+        items.map(|item| item.text.clone()).collect()
+    };
+    app.world_mut().entity_mut(agent).insert((
+        rig_tui::StatusItems::default(),
+        ReasoningSetting(Some(Effort::High.into())),
+    ));
+    assert_eq!(says(&mut app), [no_model(false)]);
+    let model = ModelLabel("router".to_owned());
+    app.world_mut().entity_mut(agent).insert(model);
+    assert_eq!(says(&mut app), ["router", "high"]);
+    for (setting, shown) in [
+        (Some(Reasoning::Off), vec!["router", "reasoning off"]),
+        (None, vec!["router"]),
+    ] {
+        let setting = ReasoningSetting(setting);
+        app.world_mut().entity_mut(agent).insert(setting);
+        assert_eq!(says(&mut app), shown);
+    }
+}
+
 /// What `[model]` of `settings.toml` holds before each test, with a
 /// comment of the user's: a model no test chooses.
 const SAVED: &str = "# mine\n[model]\ndefault = \"corpus-test/saved\" # kept\n";

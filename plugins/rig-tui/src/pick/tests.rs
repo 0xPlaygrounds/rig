@@ -380,7 +380,7 @@ fn the_whole_detail_shows_after_right() {
     app.update();
     let screen = |app: &App| app.world().resource::<TuiTestScreen>().rows().join("\n");
     assert!(!screen(&app).contains("detail11"), "{}", screen(&app));
-    assert!(screen(&app).contains("→ shows more"), "{}", screen(&app));
+    assert!(screen(&app).contains("→ for more"), "{}", screen(&app));
     press(&mut app, "right");
     let shown = screen(&app);
     assert!(words.iter().all(|word| shown.contains(word)), "{shown}");
@@ -446,7 +446,7 @@ fn a_whole_detail_offers_nothing_more() {
     app.update();
     let screen = app.world().resource::<TuiTestScreen>().rows().join("\n");
     assert!(screen.contains("no key"), "{screen}");
-    assert!(!screen.contains("→ shows more"), "{screen}");
+    assert!(!screen.contains("→ for more"), "{screen}");
 }
 
 #[test]
@@ -817,7 +817,7 @@ fn a_previewing_picker_takes_the_screen_over_its_keys_row() {
             let keys = rows.last().map(String::as_str).unwrap_or_default();
             assert_eq!(
                 keys.trim(),
-                "type to filter, Enter picks, Esc closes",
+                "type to filter · enter to select · esc to close",
                 "{rows:#?}"
             );
             assert!(
@@ -858,7 +858,7 @@ fn a_narrow_keys_row_leaves_out_its_first_keys() {
     let keys = rows.last().map(String::as_str).unwrap_or_default();
     assert_eq!(
         keys.trim(),
-        "Shift+↑↓ scrolls, ← hides more, Enter picks, Esc closes",
+        "← for less · enter to select · esc to close",
         "{rows:#?}"
     );
 }
@@ -1114,8 +1114,8 @@ fn a_picker_whose_enter_ticks_mirrors_the_ticks_and_esc_closes_it() {
     let rows = app.world().resource::<TuiTestScreen>().rows();
     assert!(
         rows.iter()
-            .any(|row| row.contains("Enter ticks, Esc leaves"))
-            && !rows.iter().any(|row| row.contains("Enter picks")),
+            .any(|row| row.contains("enter to toggle · esc to finish"))
+            && !rows.iter().any(|row| row.contains("enter to select")),
         "{rows:#?}"
     );
     press(&mut app, "esc");
@@ -1174,7 +1174,7 @@ fn a_tree_opens_and_closes_with_right_and_left_and_a_mixed_branch_shows_it() {
     let fruit = row_with(&app, "fruit").unwrap_or_default();
     assert!(fruit.contains("[~]"), "{fruit}");
     assert!(
-        row_with(&app, "→ opens").is_some(),
+        row_with(&app, "←→ to fold").is_some(),
         "{:#?}",
         screen_rows(&app)
     );

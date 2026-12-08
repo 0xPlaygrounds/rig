@@ -356,7 +356,7 @@ fn open_browser(url: &str) -> bool {
 }
 
 /// The line after a sign-in prompt.
-const WAITING: &str = "Waiting for it; Esc or /login cancels.";
+const WAITING: &str = "Waiting for you to sign in. Press Esc or run /login again to cancel.";
 
 /// Shows what a sign-in asks the user to do.
 fn show_login_prompts(

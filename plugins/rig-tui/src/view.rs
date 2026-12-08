@@ -810,7 +810,7 @@ const BACK: &str = "Your message is back in the input: press Enter to send it ag
 /// to the model, when the agent has one connected to send it to.
 pub(crate) fn refused_notice(why: &str, connected: bool) -> String {
     if connected {
-        format!("{why} Enter sends it to the model as it is.")
+        format!("{why} Press Enter again to send it as a message.")
     } else {
         why.to_owned()
     }

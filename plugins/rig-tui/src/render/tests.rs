@@ -82,7 +82,7 @@ fn a_question_shows_its_body_choices_and_typed_answer() {
     let body = body.join("\n");
     shown.body = &body;
     let screen = drawn_choice(&mut choosing, &shown);
-    assert!(screen.contains("Shift+↑↓ scrolls"), "{screen}");
+    assert!(screen.contains("shift+↑↓ to scroll"), "{screen}");
     assert!(screen.contains("body line 1 "), "{screen}");
     assert!(!screen.contains("body line 30"), "{screen}");
     choosing.scroll = 100;
@@ -335,7 +335,7 @@ fn the_input_is_a_flat_band_with_no_box_drawing() {
 }
 
 #[test]
-fn the_input_hides_its_keys_while_typed_and_keeps_the_status_line_under_its_text() {
+fn the_input_hides_its_hint_while_typed_and_keeps_the_status_line_under_its_text() {
     use rig_core::completion::Message;
     use rig_ecs::agent::Conversation;
 
@@ -357,11 +357,10 @@ fn the_input_hides_its_keys_while_typed_and_keeps_the_status_line_under_its_text
             .map(<[String]>::to_vec)
             .unwrap_or_default()
     };
-    let keys = |rows: &[String]| rows.first().cloned();
     let status = |rows: &[String]| rows.last().cloned();
     let rows = input(&app);
     assert!(
-        keys(&rows).is_some_and(|row| row.contains("/ commands")),
+        status(&rows).is_some_and(|row| row.contains("? for shortcuts")),
         "{rows:?}"
     );
     assert!(
@@ -375,7 +374,7 @@ fn the_input_hides_its_keys_while_typed_and_keeps_the_status_line_under_its_text
     app.update();
     let rows = input(&app);
     assert!(
-        keys(&rows).is_some_and(|row| row.trim().is_empty()),
+        status(&rows).is_some_and(|row| !row.contains("? for shortcuts")),
         "{rows:?}"
     );
     assert!(
@@ -421,25 +420,6 @@ fn a_replys_table_is_fit_again_when_the_width_changes() {
         wrapped.is_some_and(|row| row.starts_with("       ")),
         "{rows:#?}"
     );
-}
-
-#[test]
-fn the_inputs_keys_drop_from_the_end_on_a_narrow_screen() {
-    use crate::tests::view_app_with;
-    use crate::{TuiPlugins, TuiTestScreen};
-
-    let (mut app, _) = view_app_with(|app| {
-        app.add_plugins(TuiPlugins);
-    });
-    app.insert_resource(TuiTestScreen::new(50, 12));
-    app.update();
-    let rows = app.world().resource::<TuiTestScreen>().rows();
-    let keys = rows
-        .get(rows.len().saturating_sub(3))
-        .cloned()
-        .unwrap_or_default();
-    assert!(keys.trim().starts_with("Enter sends"), "{keys:?}");
-    assert!(!keys.contains("@ files"), "{keys:?}");
 }
 
 #[test]

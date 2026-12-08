@@ -283,6 +283,7 @@ pub fn add_view(app: &mut App) {
             PreUpdate,
             (
                 (
+                    terminal::sync_test_size,
                     input::receive_events.run_if(resource_exists::<input::TerminalInput>),
                     complete::receive_paths,
                 )

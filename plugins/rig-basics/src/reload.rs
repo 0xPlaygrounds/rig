@@ -148,7 +148,9 @@ impl ReloadStatus {
             } => {
                 Err("An update is already queued for when no turn runs; /update cancel cancels it.")
             }
-            ReloadStatus::Building { .. } => Err("A rebuild is already running; Esc cancels it."),
+            ReloadStatus::Building { .. } => {
+                Err("A rebuild is already running. Press Esc to cancel it.")
+            }
             ReloadStatus::Ready => {
                 Err("The rebuild already succeeded; restarting once no turn runs.")
             }

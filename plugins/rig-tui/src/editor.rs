@@ -6,12 +6,10 @@ use ratatui::layout::Position;
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Padding, Paragraph};
-use rig_ecs::agent::ActiveTurn;
-use rig_harness::main_agent::ShownAgent;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::hints::{self, Key, KeyHints, fit_keys};
+use super::hints::{Key, fit_keys};
 use super::input::InputContext;
 use super::keys::KeyFocus;
 use super::panel::PanelCanvas;
@@ -43,8 +41,7 @@ const MOST_LINES: usize = 10;
 /// another text replaces it, and what [`clear`](Self::clear) empties; a
 /// question's answer never does, and Up in it stays in it. In a panel
 /// placed at the top, the bottom or below the input, it is as tall as its
-/// text, up to ten lines. The editor the keys type into shows its keys in
-/// its top row while it is empty.
+/// text, up to ten lines.
 ///
 /// ```no_run
 /// use rig_harness::prelude::*;
@@ -693,11 +690,10 @@ fn place(index: usize, text: &str, history: &[String]) -> usize {
 /// row above and below and a cell each side, scrolled to
 /// keep its cursor in sight. The one the keys type into is titled by the
 /// question it answers, if any, and while nothing is typed says over its
-/// text the question's keys, how to take the keys back from a panel, what
-/// the keys do with [`KeyHints`] on, or while it shows a prompt of the
-/// history, that Down goes back; it places the caret, unless a picker or a panel
-/// without an editor has the keys. An editor with a [`StatusLine`] draws
-/// it in its bottom row.
+/// text the question's keys, how to take the keys back from a panel, or
+/// while it shows a prompt of the history, that Down goes back; it places
+/// the caret, unless a picker or a panel without an editor has the keys. An
+/// editor with a [`StatusLine`] draws it in its bottom row.
 pub(crate) fn draw_editors(
     mut editors: Query<(
         Entity,
@@ -707,11 +703,9 @@ pub(crate) fn draw_editors(
         &mut Caret,
     )>,
     (state, choices, focus): (Res<InputContext>, Choices, Res<KeyFocus>),
-    (shown, active): (Res<ShownAgent>, Query<(), With<ActiveTurn>>),
-    (theme, status, key_hints): (Res<Theme>, StatusSources, Option<Res<KeyHints>>),
+    (theme, status): (Res<Theme>, StatusSources),
 ) {
     let answering = state.answering().and_then(|ask| choices.shown(ask));
-    let busy = shown.0.is_some_and(|agent| active.contains(agent));
     for (entity, editor, line, mut canvas, mut caret) in &mut editors {
         let caret = &mut caret.bypass_change_detection().0;
         *caret = None;
@@ -728,13 +722,12 @@ pub(crate) fn draw_editors(
                 Some(ask) => {
                     title = Line::from(format!(" {} ", ask.title)).bold();
                     &[
-                        ("Enter answers", 3),
-                        ("Shift+Enter or Ctrl+J new line", 1),
-                        ("Esc refuses", 2),
+                        ("enter to answer", 3),
+                        ("ctrl+j for a new line", 1),
+                        ("esc to dismiss", 2),
                     ]
                 }
-                None if elsewhere => &[("A panel has the keys", 1), ("Esc gives them back", 2)],
-                None if key_hints.is_some() => hints::keys(busy),
+                None if elsewhere => &[("esc to return to the input", 1)],
                 None => &[],
             };
             let keyed = !elsewhere && state.picking().is_none();
@@ -744,8 +737,8 @@ pub(crate) fn draw_editors(
                 && keyed
             {
                 keys = match draft.trim().is_empty() {
-                    true => &[("An earlier prompt", 1), ("Down back to an empty input", 2)],
-                    false => &[("An earlier prompt", 1), ("Down back to your draft", 2)],
+                    true => &[("earlier prompt", 1), ("↓ to go back", 2)],
+                    false => &[("earlier prompt", 1), ("↓ to return to your draft", 2)],
                 };
             } else if !editor.is_empty() {
                 keys = &[];

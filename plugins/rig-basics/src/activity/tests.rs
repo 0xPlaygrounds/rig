@@ -192,7 +192,8 @@ fn the_status_line_shows_how_long_a_step_has_lasted() {
     assert_eq!(shown(&mut app, 3357).as_deref(), Some("writing… 1h00m"));
 
     app.world_mut().entity_mut(turn).despawn();
-    assert_eq!(shown(&mut app, 60).as_deref(), Some("idle"));
+    // Idle says nothing.
+    assert_eq!(shown(&mut app, 60), None);
 }
 
 /// Without the working animation the activity keeps nothing awake, even

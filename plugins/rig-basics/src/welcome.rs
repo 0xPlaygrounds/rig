@@ -1,8 +1,7 @@
 //! The welcome at the top of the main agent's transcript: rig's mark, its
-//! version, the agent's model and reasoning setting, and the project's
-//! directory. It is an unsaved aside before the first entry
-//! ([`WELCOME`]), so it never reaches the model and scrolls away with the
-//! conversation, kept current as the model or the setting changes. While
+//! version and the project's directory. It is an unsaved aside before the
+//! first entry ([`WELCOME`]), so it never reaches the model and scrolls
+//! away with the conversation. While
 //! the shown agent works, the mark on screen pulses with the
 //! [working animation](crate::activity::animation); without it the mark
 //! stays still.
@@ -16,13 +15,11 @@
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_ecs::agent::Conversation;
-use rig_ecs::model::{Connection, ModelChoice, ReasoningSetting};
 use rig_harness::main_agent::{MainAgentQuery, main_agent};
 use rig_harness::rig_core::conversation::{Aside, AsideId, Author};
 use rig_harness::services::ProjectRoot;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{ModelLabel, effort_name};
 use crate::session_picker::tilde;
 
 /// The welcome aside's kind.
@@ -36,10 +33,6 @@ const PLUGIN: &str = "welcome";
 pub struct Welcome {
     /// rig's version.
     pub version: String,
-    /// The model, as the status line names it; `None` with none.
-    pub model: Option<String>,
-    /// The reasoning setting, such as `high`.
-    pub reasoning: String,
     /// The project's directory, under `~` when it is in the home.
     pub directory: String,
 }
@@ -62,29 +55,18 @@ impl Plugin for WelcomePlugin {
 /// changed.
 fn welcome(
     agents: MainAgentQuery,
-    mut conversations: Query<(
-        &mut Conversation,
-        Option<&ModelChoice>,
-        Option<&ModelLabel>,
-        Option<&ReasoningSetting>,
-        Option<&Connection>,
-    )>,
+    mut conversations: Query<&mut Conversation>,
     root: Option<Res<ProjectRoot>>,
     mut placed: Local<Option<AsideId>>,
 ) {
     let Some(agent) = main_agent(&agents) else {
         return;
     };
-    let Ok((mut conversation, model, label, reasoning, connection)) = conversations.get_mut(agent)
-    else {
+    let Ok(mut conversation) = conversations.get_mut(agent) else {
         return;
     };
     let says = Welcome {
         version: rig_harness::harness_protocol::long_version(),
-        model: label
-            .map(|label| label.0.clone())
-            .or_else(|| model.map(|model| model.0.clone())),
-        reasoning: effort_name(connection, reasoning.copied().unwrap_or_default()),
         directory: root.map(|root| tilde(&root.0)).unwrap_or_default(),
     };
     let value = serde_json::to_value(&says).unwrap_or_default();
@@ -125,33 +107,64 @@ mod tui {
     use super::{WELCOME, Welcome};
     use crate::activity::animation::{Pulse, level};
 
-    /// A panel of rig's mark, its rows from the top: one left of the gap,
-    /// its inner corners (right) cut, and its mirror right of it.
-    const LEFT: [&str; 3] = ["█▙", "██", "█▛"];
-    const RIGHT: [&str; 3] = ["▟█", "██", "▜█"];
+    /// The rows of rig's mark.
+    pub(super) const ROWS: usize = 5;
 
-    /// How far each pair of panels leans from the background, from the
-    /// outer pair in: a little stronger toward the middle.
-    const SHADES: [f32; 3] = [0.6, 0.72, 0.85];
+    /// The pairs of blades around the mark's gap.
+    const PAIRS: usize = 3;
 
-    /// Row `row` of rig's mark in `theme`'s grays: six panels around a
-    /// gap, three each side, at the working animation's step `step`, or
-    /// still in [`SHADES`].
+    /// The mark's colors, from `img/pixel-logo/gen_blade_zoom.py`, each as
+    /// [`Theme::hue`] takes it: a blade's outer edge, and its body from the
+    /// outer pair in.
+    type Hue = ((u8, u8, u8), (u8, u8, u8), u8);
+    const EDGE: Hue = ((34, 209, 84), (34, 209, 84), 41);
+    const BODIES: [Hue; PAIRS] = [
+        ((42, 107, 56), (24, 67, 31), 22),
+        ((28, 138, 28), (20, 99, 20), 28),
+        ((0, 181, 18), (0, 139, 14), 34),
+    ];
+
+    /// Row `row` of rig's mark: six blades around a gap, three each side,
+    /// each a bright outer edge and a body whose inner corners are cut. At
+    /// the working animation's step `step` the bodies' colors follow its
+    /// wave out from the gap; without one they are darker outward.
     pub(super) fn mark(row: usize, theme: &Theme, step: Option<usize>) -> Vec<Span<'static>> {
-        let panel = |cells: &[&'static str; 3], pair: usize| {
-            let cell = cells.get(row).copied().unwrap_or_default();
-            let lift = f32::from(level(pair, step)) - f32::from(level(pair, None));
-            let shade = SHADES.get(pair).copied().unwrap_or_default() + 0.07 * lift;
-            Span::from(cell).fg(theme.shade(shade))
+        let hue = |(dark, light, indexed): Hue| theme.hue(dark, light, indexed);
+        let blade = |pair: usize, left: bool| {
+            let depth = match step {
+                None => pair,
+                Some(_) => match level(pair, step) {
+                    0..=1 => 0,
+                    2..=4 => 1,
+                    _ => 2,
+                },
+            };
+            let body = hue(BODIES.get(depth).copied().unwrap_or(EDGE));
+            // The edge is half a cell, the body behind it; with no colors
+            // only a whole cell shows both.
+            let edge = match (theme.plain, left) {
+                (true, _) => Span::from("█"),
+                (false, true) => Span::from("▌").fg(hue(EDGE)).bg(body),
+                (false, false) => Span::from("▐").fg(hue(EDGE)).bg(body),
+            };
+            let inner = match (row, left) {
+                (0, true) => "▖",
+                (0, false) => "▗",
+                (row, true) if row + 1 == ROWS => "▘",
+                (row, false) if row + 1 == ROWS => "▝",
+                _ => "█",
+            };
+            let inner = Span::from(inner).fg(body);
+            if left { [edge, inner] } else { [inner, edge] }
         };
-        let left = (0..SHADES.len()).map(|pair| panel(&LEFT, pair));
-        let right = (0..SHADES.len()).rev().map(|pair| panel(&RIGHT, pair));
+        let left = (0..PAIRS).map(|pair| blade(pair, true));
+        let right = (0..PAIRS).rev().map(|pair| blade(pair, false));
         let mut spans = vec![Span::from(" ")];
-        for (at, span) in left.chain(right).enumerate() {
+        for (at, blade) in left.chain(right).enumerate() {
             if at > 0 {
-                spans.push(Span::from(if at == SHADES.len() { "  " } else { " " }));
+                spans.push(Span::from(if at == PAIRS { "  " } else { " " }));
             }
-            spans.push(span);
+            spans.extend(blade);
         }
         spans
     }
@@ -198,9 +211,9 @@ mod tui {
             // Painting changes only the buffer, not a change to redraw for.
             let buffer = canvas.bypass_change_detection().buffer_mut();
             let area = buffer.area;
-            let last = LEFT.len().saturating_sub(1);
+            let last = ROWS - 1;
             for y in area.top()..area.bottom() {
-                let painted = (0..LEFT.len()).find(|row| paint(buffer, (y, *row), step, &theme));
+                let painted = (0..ROWS).find(|row| paint(buffer, (y, *row), step, &theme));
                 if painted == Some(last) {
                     break;
                 }
@@ -220,46 +233,36 @@ mod tui {
                 if !cell.is_some_and(|cell| cell.symbol().chars().eq([glyph])) {
                     return false;
                 }
-                cells.extend(span.style.fg.map(|color| (x, color)));
+                cells.push((x, span.style));
                 x = x.saturating_add(1);
             }
         }
-        for (x, color) in cells {
+        for (x, style) in cells {
             if let Some(cell) = buffer.cell_mut((x, y)) {
-                cell.set_fg(color);
+                cell.set_style(style);
             }
         }
         true
     }
 
     /// Draws the welcome asides.
-    fn draw(mut batch: ResMut<RenderBatch>, sign_in: Option<Res<crate::models::CanSignIn>>) {
+    fn draw(mut batch: ResMut<RenderBatch>) {
         for (aside, output) in batch.asides_mut(WELCOME) {
-            let lines = lines(aside, sign_in.is_some());
-            output.lines = lines.into_iter().map(Into::into).collect();
+            output.lines = lines(aside).into_iter().map(Into::into).collect();
         }
     }
 
-    /// The mark in grays, and beside it rig's version, the model and the
-    /// directory, on the terminal's own background.
-    pub(super) fn lines(view: &AsideRender, sign_in: bool) -> Vec<Line<'static>> {
+    /// The mark, and beside it rig's version and the directory, on the
+    /// terminal's own background.
+    pub(super) fn lines(view: &AsideRender) -> Vec<Line<'static>> {
         let says: Welcome = rig_core::json_utils::from_value(&view.aside.value).unwrap_or_default();
-        let model = match says.model {
-            Some(model) => vec![
-                Span::from(model).bold(),
-                Span::from(format!(" · reasoning {}", says.reasoning)).dim(),
-            ],
-            None => vec![Span::from(crate::models::no_model(sign_in)).dim()],
-        };
-        let beside = [
-            vec![Span::from(format!("rig v{}", says.version)).bold()],
-            model,
-            vec![Span::from(says.directory).dim()],
-        ];
-        let rows = beside.into_iter().enumerate().map(|(row, beside)| {
+        let rows = (0..ROWS).map(|row| {
             let mut spans = mark(row, &view.theme, None);
-            spans.push(Span::from("   "));
-            spans.extend(beside);
+            match row {
+                1 => spans.push(Span::from(format!("   rig v{}", says.version)).bold()),
+                2 => spans.push(Span::from(format!("   {}", says.directory)).dim()),
+                _ => {}
+            }
             // Its own background, not the band asides are drawn on.
             Line::from(spans).bg(Color::Reset)
         });

@@ -1325,7 +1325,7 @@ fn draw_completion(
         List::new(items)
             .block(with_keys(
                 theme.raised(""),
-                "Tab or Enter completes · Esc closes",
+                "tab to complete · esc to close",
             ))
             .highlight_style(theme.selection()),
         area,
@@ -1409,18 +1409,18 @@ fn draw_choice(
         "type to filter"
     }];
     if body_height < body.len() {
-        keys.push("Shift+↑↓ scrolls");
+        keys.push("shift+↑↓ to scroll");
     }
     let enter_ticks = (shown.keys.iter())
         .any(|(code, action)| *code == KeyCode::Enter && *action == ChoiceAction::Tick);
     if shown.ticks && !enter_ticks {
-        keys.push("Tab ticks");
+        keys.push("tab to toggle");
     }
     // A picker whose Enter ticks closes only to say what to do next.
     let (enter, esc) = if enter_ticks {
-        ("Enter ticks", "Esc leaves")
+        ("enter to toggle", "esc to finish")
     } else {
-        ("Enter picks", "Esc closes")
+        ("enter to select", "esc to close")
     };
     let width = usize::from(inner.width);
     let tree = shown.tree();
@@ -1434,11 +1434,11 @@ fn draw_choice(
             .is_some_and(|more| Some(more) != item.detail || more.width() > room)
     };
     if more.is_some() {
-        keys.push("← hides more");
+        keys.push("← for less");
     } else if tree {
-        keys.push("→ opens ← closes");
+        keys.push("←→ to fold");
     } else if shown.items.iter().any(says_more) {
-        keys.push("→ shows more");
+        keys.push("→ for more");
     }
     let title = theme.raised(shown.title);
     let hint_width = boxed.map_or(popup.width, |(.., row)| row.width);
@@ -1528,7 +1528,7 @@ fn keys_hint(keys: &[&str], (enter, esc): (&str, &str), width: usize) -> String 
     let mut keys = keys;
     loop {
         let all = keys.iter().copied().chain([enter, esc]);
-        let hint = all.collect::<Vec<_>>().join(", ");
+        let hint = all.collect::<Vec<_>>().join(" · ");
         match keys.split_first() {
             Some((_, rest)) if hint.width() > width => keys = rest,
             _ => return hint,
