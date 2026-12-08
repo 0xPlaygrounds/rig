@@ -1589,6 +1589,119 @@ fn stopper_refilters_same_tick_fallback_edit_and_replaced_decision() {
     assert_eq!(text_of("c2"), Some("filtered: replaced decision"));
 }
 
+/// An observer that replaces a failed tool result with identical serialized
+/// fields but a different concrete `ToolExecutionError` source must still
+/// bypass the cached stop review so a filter downcasting the source sees it.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn stopper_refilters_when_only_tool_error_source_changes() {
+    #[derive(Debug)]
+    struct SourceA;
+    impl std::fmt::Display for SourceA {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("source")
+        }
+    }
+    impl std::error::Error for SourceA {}
+
+    #[derive(Debug)]
+    struct SourceB;
+    impl std::fmt::Display for SourceB {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("source")
+        }
+    }
+    impl std::error::Error for SourceB {}
+
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    let filter = |outcome: &Outcome| {
+        let result = outcome.tool_result();
+        let err = result.error().or_else(|| result.refusal())?;
+        let tag = if err.downcast_ref::<SourceB>().is_some() {
+            "saw-source-b"
+        } else if err.downcast_ref::<SourceA>().is_some() {
+            "saw-source-a"
+        } else {
+            "saw-none"
+        };
+        Some(Outcome::from(ToolResult::success(tag.into())))
+    };
+    #[derive(Resource, Default)]
+    struct SettledText(Option<String>);
+
+    app.insert_resource(ResultFilter(Arc::new(filter)))
+        .init_resource::<SettledText>()
+        .add_observer(
+            |added: On<bevy_ecs::lifecycle::Add<TurnOutcome>>,
+             turns: Query<&TurnOutcome>,
+             mut calls: Query<&mut Decision, Without<Settled>>| {
+                let Ok(TurnOutcome::Stopped(_)) = turns.get(added.entity) else {
+                    return;
+                };
+                for mut decision in &mut calls {
+                    *decision = Decision::default();
+                    decision.decide(
+                        Decider::plugin("source-override"),
+                        ToolResult::failed(
+                            rig_core::tool::ToolExecutionError::other("same-wire-fields")
+                                .with_source(SourceB),
+                        ),
+                    );
+                }
+            },
+        )
+        .add_observer(
+            |settled: On<bevy_ecs::lifecycle::Add<Settled>>,
+             calls: Query<&Outcome>,
+             mut out: ResMut<SettledText>| {
+                if let Ok(outcome) = calls.get(settled.entity) {
+                    out.0 = Some(outcome.tool_result().output().render());
+                }
+            },
+        );
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run step", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+
+    let c1 = app
+        .world_mut()
+        .query_filtered::<Entity, (With<ToolRequest>, Without<Settled>)>()
+        .iter(app.world())
+        .next();
+    assert!(c1.is_some());
+    if let Some(c1) = c1
+        && let Some(mut decision) = app.world_mut().get_mut::<Decision>(c1)
+    {
+        decision.decide(
+            Decider::plugin("initial-gate"),
+            ToolResult::failed(
+                rig_core::tool::ToolExecutionError::other("same-wire-fields").with_source(SourceA),
+            ),
+        );
+    }
+
+    app.world_mut().trigger(StopTurn::new(agent));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+
+    assert_eq!(
+        app.world().resource::<SettledText>().0.as_deref(),
+        Some("saw-source-b")
+    );
+}
+
 /// When two reply slots supersede to one shared unstarted winner with a write
 /// footprint, `wait_in_order` must process the winner once so it does not mark
 /// itself `Waiting` on its own footprint.

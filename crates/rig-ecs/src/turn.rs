@@ -947,14 +947,37 @@ enum StopSource {
     Fallback,
 }
 
-/// Whether two [`Outcome`] values carry the same answer.
+/// Whether two [`Outcome`] values carry the same answer, including any
+/// non-serialized native tool error source a [`ResultFilter`] can downcast.
 fn same_outcome(left: &Outcome, right: &Outcome) -> bool {
     match (&left.0, &right.0) {
         (Err(left), Err(right)) => left == right,
-        (Ok(left), Ok(right)) => serde_json::to_value(left)
-            .ok()
-            .zip(serde_json::to_value(right).ok())
-            .is_some_and(|(left, right)| left == right),
+        (Ok(left), Ok(right)) => {
+            same_tool_source(left, right)
+                && serde_json::to_value(left)
+                    .ok()
+                    .zip(serde_json::to_value(right).ok())
+                    .is_some_and(|(left, right)| left == right)
+        }
+        _ => false,
+    }
+}
+
+/// Whether two [`effect::Answered`] values share the same `#[serde(skip)]`
+/// concrete [`ToolExecutionError`](rig_core::tool::ToolExecutionError) source.
+fn same_tool_source(left: &effect::Answered, right: &effect::Answered) -> bool {
+    fn source(answered: &effect::Answered) -> Option<&(dyn std::error::Error + 'static)> {
+        match answered {
+            effect::Answered::ToolResult { result } => result
+                .error()
+                .or_else(|| result.refusal())
+                .and_then(std::error::Error::source),
+            _ => None,
+        }
+    }
+    match (source(left), source(right)) {
+        (None, None) => true,
+        (Some(left), Some(right)) => std::ptr::addr_eq(left, right),
         _ => false,
     }
 }
