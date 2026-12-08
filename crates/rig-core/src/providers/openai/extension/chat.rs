@@ -20,7 +20,7 @@ pub const PREDICTION: Opt<OpenAiChat, Prediction> = Opt::new(&["prediction"]);
 pub const LOGPROBS: Opt<OpenAiChat, bool> = Opt::new(&["logprobs"]);
 /// `top_logprobs`: how many of the most likely tokens to report per
 /// position, 0 to 20.
-pub const CHAT_TOP_LOGPROBS: Opt<OpenAiChat, u8> = Opt::new(&["top_logprobs"]);
+pub const TOP_LOGPROBS: Opt<OpenAiChat, u8> = Opt::new(&["top_logprobs"]);
 /// `frequency_penalty`: penalizes tokens by how often they already appear,
 /// -2.0 to 2.0.
 pub const FREQUENCY_PENALTY: Opt<OpenAiChat, f64> = Opt::new(&["frequency_penalty"]);

@@ -35,13 +35,13 @@ fn data_sources_land_at_top_level() {
     assert_eq!(body["data_sources"], json!([source]));
 }
 
-/// Azure sets OpenAI's own Chat keys, bound to its marker, and an unbound
-/// OpenAI key never reaches it.
+/// Azure sets OpenAI's own Chat keys, through its bound re-exports or
+/// `.on::<AzureExt>()`, and an unbound OpenAI key never reaches it.
 #[test]
 fn openai_chat_keys_land_on_azure() {
     let request = CompletionRequest::new("hi")
-        .opt(openai::LOGPROBS.on::<AzureExt>(), true)
-        .opt(openai::CHAT_TOP_LOGPROBS.on::<AzureExt>(), 2)
+        .opt(LOGPROBS, true)
+        .opt(openai::chat::TOP_LOGPROBS.on::<AzureExt>(), 2)
         .opt(openai::LOGPROBS, false);
     let body = body(request.provider_options.clone());
     assert_eq!(body["logprobs"], true);
@@ -52,8 +52,8 @@ fn openai_chat_keys_land_on_azure() {
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
     let options = ProviderOptions::new()
-        .insert(openai::LOGIT_BIAS.on::<AzureExt>(), 1, 1)
-        .set(openai::PRESENCE_PENALTY.on::<AzureExt>(), 0.2)
+        .insert(LOGIT_BIAS, 1, 1)
+        .set(PRESENCE_PENALTY, 0.2)
         .push(DATA_SOURCES, json!({"type": "azure_search"}));
     assert_keys_reserve_no_leaf(
         &[chat_wire("2024-10-21"), chat_wire("2025-04-01-preview")],

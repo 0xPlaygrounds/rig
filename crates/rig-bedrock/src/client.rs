@@ -94,7 +94,7 @@ impl BedrockRuntime {
 
     /// The Converse model for `model`. Request options such as a guardrail
     /// go in the request's provider options
-    /// ([`BedrockOptions`](crate::extension::BedrockOptions)).
+    /// (the keys of [`extension`](crate::extension)).
     pub fn completion(&self, model: impl Into<String>) -> Model<Converse, Self> {
         Model::new(Converse::new(model), self.clone())
     }

@@ -45,28 +45,28 @@ fn jailbreak() -> SafetySetting {
 #[test]
 fn generation_config_entries_reach_the_request() {
     let options = none()
-        .set(gemini::TOP_K.on::<Grpc>(), 40)
-        .set(gemini::PRESENCE_PENALTY.on::<Grpc>(), 0.5)
-        .set(gemini::FREQUENCY_PENALTY.on::<Grpc>(), 0.25)
-        .set(gemini::RESPONSE_LOGPROBS.on::<Grpc>(), true)
-        .set(gemini::LOGPROBS.on::<Grpc>(), 3)
-        .set(gemini::CANDIDATE_COUNT.on::<Grpc>(), CandidateCount::One)
+        .set(TOP_K, 40)
+        .set(PRESENCE_PENALTY, 0.5)
+        .set(FREQUENCY_PENALTY, 0.25)
+        .set(RESPONSE_LOGPROBS, true)
+        .set(LOGPROBS, 3)
+        .set(CANDIDATE_COUNT, CandidateCount::One)
         .set(
-            gemini::RESPONSE_MODALITIES.on::<Grpc>(),
+            RESPONSE_MODALITIES,
             [ResponseModality::Text, ResponseModality::Image],
         )
         .set(
-            gemini::IMAGE_CONFIG.on::<Grpc>(),
+            IMAGE_CONFIG,
             ImageConfig::new()
                 .aspect_ratio("16:9")
                 .image_size(ImageSize::TwoK),
         )
         .set(
-            gemini::SPEECH_CONFIG.on::<Grpc>(),
+            SPEECH_CONFIG,
             SpeechConfig::voice("Kore").language_code("en-US"),
         )
-        .set(gemini::MEDIA_RESOLUTION.on::<Grpc>(), MediaResolution::High)
-        .set(gemini::INCLUDE_THOUGHTS.on::<Grpc>(), true);
+        .set(MEDIA_RESOLUTION, MediaResolution::High)
+        .set(INCLUDE_THOUGHTS, true);
     let config = encoded(options, OnUnsupported::Error)
         .expect("the request encodes")
         .generation_config
@@ -112,7 +112,7 @@ fn generation_config_entries_reach_the_request() {
 #[test]
 fn the_grpc_marker_takes_the_gemini_keys() {
     let request = CompletionRequest::new("hi")
-        .opt(gemini::TOP_K.on::<Grpc>(), 40)
+        .opt(TOP_K, 40)
         .opt(gemini::TOP_K, 7);
     assert_eq!(
         serde_json::to_value(&request.provider_options).expect("the options serialize"),
@@ -130,7 +130,7 @@ fn the_grpc_marker_takes_the_gemini_keys() {
 
 #[test]
 fn enable_enhanced_civic_answers_reaches_generation_config() {
-    let options = none().set(gemini::ENABLE_ENHANCED_CIVIC_ANSWERS.on::<Grpc>(), true);
+    let options = none().set(ENABLE_ENHANCED_CIVIC_ANSWERS, true);
     let request = encoded(options, OnUnsupported::Error).expect("the request encodes");
     assert_eq!(
         request
@@ -143,7 +143,7 @@ fn enable_enhanced_civic_answers_reaches_generation_config() {
 #[test]
 fn safety_settings_reach_the_request() {
     let options = none().push(
-        gemini::SAFETY_SETTINGS.on::<Grpc>(),
+        SAFETY_SETTINGS,
         SafetySetting::new(HarmCategory::Harassment, HarmBlockThreshold::Off),
     );
     let request = encoded(options, OnUnsupported::Error).expect("the request encodes");
@@ -175,7 +175,7 @@ fn store_and_labels_are_unsupported() {
         OnUnsupported::Error,
     );
     assert_eq!(refused(labels), "gemini-grpc.*.labels");
-    let jailbreak = none().push(gemini::SAFETY_SETTINGS.on::<Grpc>(), jailbreak());
+    let jailbreak = none().push(SAFETY_SETTINGS, jailbreak());
     assert_eq!(
         refused(encoded(jailbreak, OnUnsupported::Error)),
         "gemini-grpc.gemini.generate_content.safetySettings"
@@ -183,7 +183,7 @@ fn store_and_labels_are_unsupported() {
     let ignored = none()
         .set(gemini::STORE.on::<Grpc>(), true)
         .insert(gemini::LABELS.on::<Grpc>(), "team", "rig")
-        .set(gemini::TOP_K.on::<Grpc>(), 40);
+        .set(TOP_K, 40);
     let request = encoded(ignored, OnUnsupported::Ignore).expect("the refused fields are left out");
     assert_eq!(
         request.generation_config.and_then(|config| config.top_k),
@@ -228,8 +228,8 @@ async fn refusals_are_the_same_after_a_serde_round_trip() {
     let request = CompletionRequest::new("hi")
         .opt(gemini::STORE.on::<Grpc>(), true)
         .insert_opt(gemini::LABELS.on::<Grpc>(), "team", "rig")
-        .push_opt(gemini::SAFETY_SETTINGS.on::<Grpc>(), jailbreak())
-        .opt(gemini::TOP_K.on::<Grpc>(), 40);
+        .push_opt(SAFETY_SETTINGS, jailbreak())
+        .opt(TOP_K, 40);
     let value = serde_json::to_value(&request).expect("the request serializes");
     let back: CompletionRequest = serde_json::from_value(value).expect("it reads back");
     assert_eq!(back.provider_options, request.provider_options);
@@ -256,7 +256,7 @@ async fn refusals_are_the_same_after_a_serde_round_trip() {
 
     // A setting the proto declares is sent, read back or not.
     let declared = CompletionRequest::new("hi").push_opt(
-        gemini::SAFETY_SETTINGS.on::<Grpc>(),
+        SAFETY_SETTINGS,
         SafetySetting::new(HarmCategory::Harassment, HarmBlockThreshold::Off),
     );
     assert!(model.check(&declared).is_ok());

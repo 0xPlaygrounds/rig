@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use super::wire::MESSAGES_API;
-use crate::completion::{IntoOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
+use crate::completion::{
+    IntoOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
+};
 use crate::message::Api;
 
 /// The `anthropic-beta` flag fast mode needs.
@@ -54,7 +56,9 @@ impl ProviderExtension for AnthropicExt {
 #[derive(Clone, Copy, Debug)]
 pub enum AnthropicMessages {}
 
-impl Supports<AnthropicMessages> for AnthropicExt {}
+impl Supports<AnthropicMessages> for AnthropicExt {
+    const SECTION: &'static str = SHARED;
+}
 
 impl OptionSchema for AnthropicMessages {
     type Provider = AnthropicExt;

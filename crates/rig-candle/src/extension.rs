@@ -6,21 +6,23 @@
 //! [`GenerationOptions`]: rig_core::completion::GenerationOptions
 //!
 //! ```
-//! use rig_candle::extension::CandleExt;
+//! use rig_candle::extension as candle;
 //! use rig_core::completion::CompletionRequest;
 //!
 //! let request = CompletionRequest::new("hi")
-//!     .provider_option::<CandleExt>(|o| o.top_k(40).repeat_penalty(1.2));
+//!     .opt(candle::TOP_K, 40)
+//!     .opt(candle::REPEAT_PENALTY, 1.2);
+//! # let _ = request;
 //! ```
 
-use rig_core::completion::{ProviderExtension, ReplyExtras, ShellOptions};
+use rig_core::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
 use rig_core::message::Api;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::FinishReason;
 
-/// The `candle` provider: its key, [`CandleOptions`] and [`CandleExtras`].
+/// The `candle` provider: its key and [`CandleExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CandleExt;
 
@@ -29,55 +31,27 @@ impl ProviderExtension for CandleExt {
     type Extras = CandleExtras;
 }
 
-// Temporary bridge: these options are still a shell.
-impl ShellOptions for CandleExt {
-    type Options = CandleOptions;
+/// The sampler keys every generation reads. A key left unset keeps the
+/// model's default.
+#[derive(Clone, Copy, Debug)]
+pub enum CandleShared {}
+
+impl Supports<CandleShared> for CandleExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// Candle's request options. A field left unset keeps the model's default.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CandleOptions {
-    /// The sampler settings every generation reads.
-    #[serde(rename = "*")]
-    pub shared: CandleShared,
+impl OptionSchema for CandleShared {
+    type Provider = CandleExt;
 }
 
-impl CandleOptions {
-    /// Sample from the `top_k` most likely tokens. It must be positive and
-    /// no larger than the vocabulary.
-    pub fn top_k(mut self, top_k: usize) -> Self {
-        self.shared.top_k = Some(top_k);
-        self
-    }
-
-    /// Penalize tokens repeated in the recent context; `1.0` disables it.
-    pub fn repeat_penalty(mut self, penalty: f32) -> Self {
-        self.shared.repeat_penalty = Some(penalty);
-        self
-    }
-
-    /// How many recent tokens the repeat penalty considers.
-    pub fn repeat_last_n(mut self, last_n: usize) -> Self {
-        self.shared.repeat_last_n = Some(last_n);
-        self
-    }
-}
-
-/// The sampler settings every generation reads.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CandleShared {
-    /// `top_k`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<usize>,
-    /// `repeat_penalty`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repeat_penalty: Option<f32>,
-    /// `repeat_last_n`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repeat_last_n: Option<usize>,
-}
+/// `top_k`: sample from the `top_k` most likely tokens. It must be positive
+/// and no larger than the vocabulary.
+pub const TOP_K: Opt<CandleShared, usize> = Opt::new(&["top_k"]);
+/// `repeat_penalty`: penalize tokens repeated in the recent context; `1.0`
+/// disables it.
+pub const REPEAT_PENALTY: Opt<CandleShared, f32> = Opt::new(&["repeat_penalty"]);
+/// `repeat_last_n`: how many recent tokens the repeat penalty considers.
+pub const REPEAT_LAST_N: Opt<CandleShared, usize> = Opt::new(&["repeat_last_n"]);
 
 /// The local generation record of a reply, the fields of
 /// [`CandleCompletionResponse`](crate::CandleCompletionResponse). A field

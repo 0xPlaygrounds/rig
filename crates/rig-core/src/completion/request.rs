@@ -16,7 +16,7 @@ use super::options::{
     CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
 };
 use super::provider_options::{
-    IntoOpt, MapOptionKey, OptionKey, ProviderExtension, ProviderOptions, ReplyExtras, ShellOptions,
+    IntoOpt, MapOptionKey, OptionKey, ProviderExtension, ProviderOptions, ReplyExtras,
 };
 use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
@@ -1825,7 +1825,7 @@ impl CompletionRequest {
     /// use rig_core::providers::openai::extension as openai;
     ///
     /// let request = CompletionRequest::new("hi")
-    ///     .opt(openai::TOP_LOGPROBS, 5)
+    ///     .opt(openai::responses::TOP_LOGPROBS, 5)
     ///     .opt(openai::LOGPROBS.on::<AzureExt>(), true);
     /// assert!(request.provider_options.contains::<AzureExt>());
     /// ```
@@ -1853,17 +1853,6 @@ impl CompletionRequest {
         value: impl IntoOpt<M::Value>,
     ) -> Self {
         self.provider_options = std::mem::take(&mut self.provider_options).insert(key, name, value);
-        self
-    }
-
-    /// Temporary bridge for providers whose options are still a shell:
-    /// store each body key the options `edit` returns in `P`'s entry.
-    #[doc(hidden)]
-    pub fn provider_option<P: ShellOptions>(
-        mut self,
-        edit: impl FnOnce(P::Options) -> P::Options,
-    ) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).shell::<P>(edit);
         self
     }
 

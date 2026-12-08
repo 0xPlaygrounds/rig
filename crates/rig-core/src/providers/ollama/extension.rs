@@ -6,20 +6,21 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::ollama::extension::{KeepAlive, OllamaExt};
+//! use rig_core::providers::ollama::extension::{self as ollama, KeepAlive};
 //!
-//! let request = CompletionRequest::new("hi").provider_option::<OllamaExt>(|o| {
-//!     o.keep_alive(KeepAlive::duration("5m")).num_ctx(8192)
-//! });
+//! let request = CompletionRequest::new("hi")
+//!     .opt(ollama::KEEP_ALIVE, KeepAlive::duration("5m"))
+//!     .opt(ollama::NUM_CTX, 8192);
+//! # let _ = request;
 //! ```
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
 use crate::message::Api;
 
-/// The `ollama` provider: its key, [`OllamaOptions`] and [`OllamaExtras`].
+/// The `ollama` provider: its key and [`OllamaExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OllamaExt;
 
@@ -28,105 +29,59 @@ impl ProviderExtension for OllamaExt {
     type Extras = OllamaExtras;
 }
 
-// Temporary bridge: these options are still a shell.
-impl ShellOptions for OllamaExt {
-    type Options = OllamaOptions;
+/// The keys the OpenAI-compatible and native routes take.
+#[derive(Clone, Copy, Debug)]
+pub enum OllamaShared {}
+
+impl Supports<OllamaShared> for OllamaExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// Ollama's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OllamaOptions {
-    /// The fields the OpenAI-compatible and native routes read.
-    #[serde(rename = "*")]
-    pub shared: OllamaShared,
-    /// The fields only `/api/chat` reads.
-    #[serde(rename = "ollama.chat")]
-    pub chat: OllamaNative,
+impl OptionSchema for OllamaShared {
+    type Provider = OllamaExt;
 }
 
-impl OllamaOptions {
-    /// How long the daemon keeps the model loaded after the request
-    /// (`keep_alive`).
-    pub fn keep_alive(mut self, keep_alive: KeepAlive) -> Self {
-        self.shared.keep_alive = Some(keep_alive);
-        self
-    }
+/// The keys only `/api/chat` takes. The `options` ones are model
+/// parameters beside the ones the request and its generation options set
+/// (`temperature`, `num_predict`, `top_p`, `seed` and `stop`).
+#[derive(Clone, Copy, Debug)]
+pub enum OllamaChat {}
 
-    /// The context window, in tokens (`options.num_ctx`).
-    pub fn num_ctx(mut self, num_ctx: u32) -> Self {
-        self.chat.options.num_ctx = Some(num_ctx);
-        self
-    }
-
-    /// The prompt tokens kept when the context is shifted
-    /// (`options.num_keep`).
-    pub fn num_keep(mut self, num_keep: u32) -> Self {
-        self.chat.options.num_keep = Some(num_keep);
-        self
-    }
-
-    /// Sample from the `top_k` most likely tokens (`options.top_k`).
-    pub fn top_k(mut self, top_k: u32) -> Self {
-        self.chat.options.top_k = Some(top_k);
-        self
-    }
-
-    /// Drop tokens below `min_p` times the likeliest token's probability
-    /// (`options.min_p`).
-    pub fn min_p(mut self, min_p: f64) -> Self {
-        self.chat.options.min_p = Some(min_p);
-        self
-    }
-
-    /// Penalize repeated tokens (`options.repeat_penalty`).
-    pub fn repeat_penalty(mut self, penalty: f64) -> Self {
-        self.chat.options.repeat_penalty = Some(penalty);
-        self
-    }
-
-    /// How far back the repeat penalty looks, in tokens; `0` disables it
-    /// and `-1` is the context window (`options.repeat_last_n`).
-    pub fn repeat_last_n(mut self, last_n: i32) -> Self {
-        self.chat.options.repeat_last_n = Some(last_n);
-        self
-    }
-
-    /// The model layers offloaded to the GPU (`options.num_gpu`).
-    pub fn num_gpu(mut self, num_gpu: i32) -> Self {
-        self.chat.options.num_gpu = Some(num_gpu);
-        self
-    }
-
-    /// The CPU threads generation uses (`options.num_thread`).
-    pub fn num_thread(mut self, num_thread: u32) -> Self {
-        self.chat.options.num_thread = Some(num_thread);
-        self
-    }
-
-    /// Return each generated token's log probability (`logprobs`), read
-    /// back as [`OllamaExtras::logprobs`].
-    pub fn logprobs(mut self, logprobs: bool) -> Self {
-        self.chat.logprobs = Some(logprobs);
-        self
-    }
-
-    /// The most likely alternatives returned beside each token
-    /// (`top_logprobs`).
-    pub fn top_logprobs(mut self, top_logprobs: u32) -> Self {
-        self.chat.top_logprobs = Some(top_logprobs);
-        self
-    }
+impl Supports<OllamaChat> for OllamaExt {
+    const SECTION: &'static str = "ollama.chat";
 }
 
-/// The fields both Ollama routes read.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OllamaShared {
-    /// `keep_alive`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keep_alive: Option<KeepAlive>,
+impl OptionSchema for OllamaChat {
+    type Provider = OllamaExt;
 }
+
+/// `keep_alive`: how long the daemon keeps the model loaded after the
+/// request.
+pub const KEEP_ALIVE: Opt<OllamaShared, KeepAlive> = Opt::new(&["keep_alive"]);
+/// `options.num_ctx`: the context window, in tokens.
+pub const NUM_CTX: Opt<OllamaChat, u32> = Opt::new(&["options", "num_ctx"]);
+/// `options.num_keep`: the prompt tokens kept when the context is shifted.
+pub const NUM_KEEP: Opt<OllamaChat, u32> = Opt::new(&["options", "num_keep"]);
+/// `options.top_k`: sample from the `top_k` most likely tokens.
+pub const TOP_K: Opt<OllamaChat, u32> = Opt::new(&["options", "top_k"]);
+/// `options.min_p`: drop tokens below `min_p` times the likeliest token's
+/// probability.
+pub const MIN_P: Opt<OllamaChat, f64> = Opt::new(&["options", "min_p"]);
+/// `options.repeat_penalty`: penalize repeated tokens.
+pub const REPEAT_PENALTY: Opt<OllamaChat, f64> = Opt::new(&["options", "repeat_penalty"]);
+/// `options.repeat_last_n`: how far back the repeat penalty looks, in
+/// tokens; `0` disables it and `-1` is the context window.
+pub const REPEAT_LAST_N: Opt<OllamaChat, i32> = Opt::new(&["options", "repeat_last_n"]);
+/// `options.num_gpu`: the model layers offloaded to the GPU.
+pub const NUM_GPU: Opt<OllamaChat, i32> = Opt::new(&["options", "num_gpu"]);
+/// `options.num_thread`: the CPU threads generation uses.
+pub const NUM_THREAD: Opt<OllamaChat, u32> = Opt::new(&["options", "num_thread"]);
+/// `logprobs`: return each generated token's log probability, read back
+/// as [`OllamaExtras::logprobs`].
+pub const LOGPROBS: Opt<OllamaChat, bool> = Opt::new(&["logprobs"]);
+/// `top_logprobs`: the most likely alternatives returned beside each
+/// token.
+pub const TOP_LOGPROBS: Opt<OllamaChat, u32> = Opt::new(&["top_logprobs"]);
 
 /// How long the daemon keeps a model loaded after a request.
 #[non_exhaustive]
@@ -150,61 +105,6 @@ impl KeepAlive {
     /// A number of seconds.
     pub fn seconds(seconds: i64) -> Self {
         Self::Seconds(seconds)
-    }
-}
-
-/// The fields only `/api/chat` reads.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OllamaNative {
-    /// `options`: model parameters, beside the ones the request and its
-    /// generation options set.
-    #[serde(skip_serializing_if = "ModelOptions::is_empty")]
-    pub options: ModelOptions,
-    /// `logprobs`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<bool>,
-    /// `top_logprobs`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_logprobs: Option<u32>,
-}
-
-/// The model parameters `/api/chat` reads in `options`. `temperature`,
-/// `num_predict`, `top_p`, `seed` and `stop` are not here: the request and
-/// its generation options set them.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ModelOptions {
-    /// `num_ctx`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub num_ctx: Option<u32>,
-    /// `num_keep`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub num_keep: Option<u32>,
-    /// `top_k`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<u32>,
-    /// `min_p`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_p: Option<f64>,
-    /// `repeat_penalty`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repeat_penalty: Option<f64>,
-    /// `repeat_last_n`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repeat_last_n: Option<i32>,
-    /// `num_gpu`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub num_gpu: Option<i32>,
-    /// `num_thread`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub num_thread: Option<u32>,
-}
-
-impl ModelOptions {
-    /// Whether no parameter is set.
-    pub fn is_empty(&self) -> bool {
-        self == &Self::default()
     }
 }
 
@@ -235,7 +135,7 @@ pub struct OllamaExtras {
     pub prompt_eval_cached_count: Option<u64>,
     /// `eval_count`.
     pub eval_count: Option<u64>,
-    /// `logprobs`, when [`OllamaOptions::logprobs`] asked for them.
+    /// `logprobs`, when [`LOGPROBS`] asked for them.
     pub logprobs: Option<Vec<Logprob>>,
 }
 
@@ -250,8 +150,8 @@ pub struct Logprob {
     pub logprob: Option<f64>,
     /// `bytes`, the token's UTF-8 bytes.
     pub bytes: Option<Vec<u8>>,
-    /// `top_logprobs`, the likeliest alternatives, when
-    /// [`OllamaOptions::top_logprobs`] asked for them.
+    /// `top_logprobs`, the likeliest alternatives, when [`TOP_LOGPROBS`]
+    /// asked for them.
     pub top_logprobs: Option<Vec<Logprob>>,
 }
 

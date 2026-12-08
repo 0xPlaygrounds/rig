@@ -2,114 +2,59 @@
 //! from a recorded reply. The encoder tests are unit tests because no
 //! recording sends typed provider options.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::*;
+use crate::completion::ProviderOptions;
 use crate::providers::openai::wire::{Chat, LLAMACPP, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, recorded_reply, reply_of,
 };
 
 fn chat_wire() -> Chat {
     OpenAIConfig::with_key(&LLAMACPP, "key").chat(crate::providers::llamacpp::LLAMA_CPP)
 }
 
-fn body(options: &LlamaCppOptions) -> Value {
-    body_with::<LlamaCppExt, _>(&chat_wire(), options)
+/// Every key, set.
+fn every_key() -> ProviderOptions {
+    ProviderOptions::new()
+        .insert(CHAT_TEMPLATE_KWARGS, "enable_thinking", json!(false))
+        .set(REASONING_FORMAT, ReasoningFormat::DeepseekLegacy)
+        .set(N_PROBS, 3)
+        .set(SAMPLERS, ["top_k", "temperature"].map(String::from))
+        .set(TOP_K, 20)
+        .set(MIN_P, 0.1)
+        .set(TYPICAL_P, 0.9)
+        .set(MIROSTAT, 2)
+        .set(MIROSTAT_TAU, 5.0)
+        .set(MIROSTAT_ETA, 0.1)
+        .set(ID_SLOT, 1)
+        .set(TIMINGS_PER_TOKEN, true)
 }
 
 #[test]
-fn chat_template_kwargs_land_at_top_level() {
-    let body = body(&LlamaCppOptions::new().chat_template_kwarg("enable_thinking", json!(false)));
+fn every_key_lands_at_top_level() {
+    let body = body_of(&chat_wire(), every_key());
     assert_eq!(
         body["chat_template_kwargs"],
         json!({"enable_thinking": false})
     );
-}
-
-#[test]
-fn reasoning_format_lands_at_top_level() {
-    let body = body(&LlamaCppOptions::new().reasoning_format(ReasoningFormat::DeepseekLegacy));
     assert_eq!(body["reasoning_format"], "deepseek-legacy");
-}
-
-#[test]
-fn n_probs_lands_at_top_level() {
-    assert_eq!(body(&LlamaCppOptions::new().n_probs(3))["n_probs"], 3);
-}
-
-#[test]
-fn samplers_land_at_top_level() {
-    let body = body(&LlamaCppOptions::new().samplers(["top_k", "temperature"]));
+    assert_eq!(body["n_probs"], 3);
     assert_eq!(body["samplers"], json!(["top_k", "temperature"]));
-}
-
-#[test]
-fn top_k_lands_at_top_level() {
-    assert_eq!(body(&LlamaCppOptions::new().top_k(20))["top_k"], 20);
-}
-
-#[test]
-fn min_p_lands_at_top_level() {
-    assert_eq!(body(&LlamaCppOptions::new().min_p(0.1))["min_p"], 0.1);
-}
-
-#[test]
-fn typical_p_lands_at_top_level() {
-    assert_eq!(
-        body(&LlamaCppOptions::new().typical_p(0.9))["typical_p"],
-        0.9
-    );
-}
-
-#[test]
-fn mirostat_lands_at_top_level() {
-    assert_eq!(body(&LlamaCppOptions::new().mirostat(2))["mirostat"], 2);
-}
-
-#[test]
-fn mirostat_tau_lands_at_top_level() {
-    assert_eq!(
-        body(&LlamaCppOptions::new().mirostat_tau(5.0))["mirostat_tau"],
-        5.0
-    );
-}
-
-#[test]
-fn mirostat_eta_lands_at_top_level() {
-    assert_eq!(
-        body(&LlamaCppOptions::new().mirostat_eta(0.1))["mirostat_eta"],
-        0.1
-    );
-}
-
-#[test]
-fn id_slot_lands_at_top_level() {
-    assert_eq!(body(&LlamaCppOptions::new().id_slot(1))["id_slot"], 1);
-}
-
-#[test]
-fn timings_per_token_lands_at_top_level() {
-    let body = body(&LlamaCppOptions::new().timings_per_token(true));
+    assert_eq!(body["top_k"], 20);
+    assert_eq!(body["min_p"], 0.1);
+    assert_eq!(body["typical_p"], 0.9);
+    assert_eq!(body["mirostat"], 2);
+    assert_eq!(body["mirostat_tau"], 5.0);
+    assert_eq!(body["mirostat_eta"], 0.1);
+    assert_eq!(body["id_slot"], 1);
     assert_eq!(body["timings_per_token"], true);
 }
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let options = LlamaCppOptions::new()
-        .chat_template_kwarg("enable_thinking", json!(true))
-        .reasoning_format(ReasoningFormat::Auto)
-        .n_probs(1)
-        .samplers(["top_k"])
-        .top_k(1)
-        .min_p(0.1)
-        .typical_p(0.9)
-        .mirostat(1)
-        .mirostat_tau(5.0)
-        .mirostat_eta(0.1)
-        .id_slot(0)
-        .timings_per_token(false);
-    assert_no_reserved_leaf::<LlamaCppExt, _>(&[chat_wire()], &options);
+    assert_keys_reserve_no_leaf(&[chat_wire()], LlamaCppExt::PROVIDER, &every_key());
 }
 
 #[tokio::test]

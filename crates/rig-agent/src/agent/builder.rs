@@ -18,7 +18,7 @@ use rig_core::serve::{ErasedHandler, Recorder};
 use rig_core::{
     completion::{
         Document, IntoOpt, MapOptionKey, ModelRef, OptionKey, ProviderOptions,
-        ProviderToolDefinition, ShellOptions,
+        ProviderToolDefinition,
     },
     effect::{HandlerKey, Key, RetrieveQuery},
     vector_store::{VectorSearchRequest, VectorStoreIndex, request::DynamicSearchFilter},
@@ -314,17 +314,6 @@ impl AgentBuilder {
     ) -> Self {
         let spec = self.config.spec_mut();
         spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
-        self
-    }
-
-    /// Temporary bridge for providers whose options are still a shell.
-    #[doc(hidden)]
-    pub fn provider_option<P: ShellOptions>(
-        mut self,
-        edit: impl FnOnce(P::Options) -> P::Options,
-    ) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).shell::<P>(edit);
         self
     }
 

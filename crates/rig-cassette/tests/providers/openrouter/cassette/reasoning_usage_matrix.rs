@@ -23,8 +23,7 @@ use super::super::support::{pinned_order, with_openrouter_cassette};
 use crate::cassettes;
 use crate::support::collect_text_and_terminal;
 use rig::completion::{CompletionRequest, Effort};
-use rig::providers::openrouter::extension::OpenRouterExt;
-use rig::providers::openrouter::extension::ProviderPreferences;
+use rig::providers::openrouter::extension::{self as openrouter, ProviderPreferences};
 
 /// Small enough to be cheap, hard enough that a reasoning route actually
 /// spends tokens thinking about it.
@@ -66,13 +65,13 @@ async fn blocking_excluded_reasoning_still_counts_tokens() {
             let request = CompletionRequest::new(REASONING_PROMPT)
                 .max_tokens(CAP)
                 .reasoning(Effort::Medium)
-                .provider_option::<OpenRouterExt>(|o| {
-                    o.reasoning_exclude(true).provider(
-                        ProviderPreferences::new()
-                            .order(["OpenAI"])
-                            .allow_fallbacks(false),
-                    )
-                });
+                .opt(openrouter::REASONING_EXCLUDE, true)
+                .opt(
+                    openrouter::PROVIDER,
+                    ProviderPreferences::new()
+                        .order(["OpenAI"])
+                        .allow_fallbacks(false),
+                );
 
             let response = model.call(request).await.expect("reasoning turn");
 

@@ -200,7 +200,9 @@ async fn the_agents_options_reach_the_request_and_a_runs_options_overlay_them() 
 
 /// Test-only providers: `alpha` and `beta`, each with one shared key.
 mod extension {
-    use rig_core::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
+    use rig_core::completion::{
+        Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
+    };
     use rig_core::message::Api;
     use serde_json::Value;
 
@@ -219,7 +221,9 @@ mod extension {
         const PROVIDER: &'static str = "alpha";
         type Extras = NoExtras;
     }
-    impl Supports<AlphaKeys> for Alpha {}
+    impl Supports<AlphaKeys> for Alpha {
+        const SECTION: &'static str = SHARED;
+    }
     impl OptionSchema for AlphaKeys {
         type Provider = Alpha;
     }
@@ -231,7 +235,9 @@ mod extension {
         const PROVIDER: &'static str = "beta";
         type Extras = NoExtras;
     }
-    impl Supports<BetaKeys> for Beta {}
+    impl Supports<BetaKeys> for Beta {
+        const SECTION: &'static str = SHARED;
+    }
     impl OptionSchema for BetaKeys {
         type Provider = Beta;
     }
@@ -397,7 +403,7 @@ async fn a_runs_value_keeps_the_agents_siblings_in_the_same_section() {
         .build();
     agent
         .prompt("hi")
-        .opt(openai::TOP_LOGPROBS, 5)
+        .opt(openai::responses::TOP_LOGPROBS, 5)
         .run()
         .await
         .expect("the run's request");

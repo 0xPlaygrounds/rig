@@ -6,10 +6,11 @@
 use serde_json::json;
 
 use super::*;
+use crate::completion::ProviderOptions;
 use crate::providers::openai::wire::OpenAIConfig;
 use crate::providers::xai::DIALECT;
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, chat_reply, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, chat_reply, recorded_reply, reply_of,
 };
 
 const MODEL: &str = "grok-4.3";
@@ -18,32 +19,30 @@ fn config() -> OpenAIConfig {
     OpenAIConfig::with_key(&DIALECT, "key")
 }
 
-#[test]
-fn prompt_cache_key_lands_on_chat() {
-    let body = body_with::<XaiExt, _>(
-        &config().chat(MODEL),
-        &XaiOptions::new().prompt_cache_key("k"),
-    );
-    assert_eq!(body["prompt_cache_key"], "k");
+fn options() -> ProviderOptions {
+    ProviderOptions::new().set(PROMPT_CACHE_KEY, "k")
 }
 
 #[test]
-fn prompt_cache_key_lands_on_responses() {
-    let body = body_with::<XaiExt, _>(
-        &config().responses(MODEL),
-        &XaiOptions::new().prompt_cache_key("k"),
+fn prompt_cache_key_lands_on_both_routes() {
+    assert_eq!(
+        body_of(&config().chat(MODEL), options())["prompt_cache_key"],
+        "k"
     );
-    assert_eq!(body["prompt_cache_key"], "k");
+    assert_eq!(
+        body_of(&config().responses(MODEL), options())["prompt_cache_key"],
+        "k"
+    );
 }
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let options = XaiOptions::new().prompt_cache_key("k");
-    assert_no_reserved_leaf::<XaiExt, _>(
+    assert_keys_reserve_no_leaf(
         &[config().chat(MODEL), config().chat("grok-3")],
-        &options,
+        XaiExt::PROVIDER,
+        &options(),
     );
-    assert_no_reserved_leaf::<XaiExt, _>(&[config().responses(MODEL)], &options);
+    assert_keys_reserve_no_leaf(&[config().responses(MODEL)], XaiExt::PROVIDER, &options());
 }
 
 #[tokio::test]

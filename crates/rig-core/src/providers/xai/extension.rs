@@ -3,18 +3,16 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::xai::extension::XaiExt;
+//! use rig_core::providers::xai::extension as xai;
 //!
-//! let request = CompletionRequest::new("hi")
-//!     .provider_option::<XaiExt>(|o| o.prompt_cache_key("conversation-42"));
+//! let request = CompletionRequest::new("hi").opt(xai::PROMPT_CACHE_KEY, "conversation-42");
 //! # let _ = request;
 //! ```
 
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
 use crate::message::Api;
 
 /// xAI's extension marker.
@@ -26,41 +24,21 @@ impl ProviderExtension for XaiExt {
     type Extras = XaiExtras;
 }
 
-// Temporary bridge: these options are still a shell.
-impl ShellOptions for XaiExt {
-    type Options = XaiOptions;
+/// The keys xAI takes, on both routes.
+#[derive(Clone, Copy, Debug)]
+pub enum XaiShared {}
+
+impl Supports<XaiShared> for XaiExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// xAI's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct XaiOptions {
-    /// The fields both routes take.
-    #[serde(rename = "*")]
-    pub shared: XaiShared,
+impl OptionSchema for XaiShared {
+    type Provider = XaiExt;
 }
 
-/// The fields xAI takes on both routes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct XaiShared {
-    /// Routes requests that share a prefix to the same cache.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_key: Option<String>,
-}
-
-impl XaiOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Route the prompt cache by `key`.
-    pub fn prompt_cache_key(mut self, key: impl Into<String>) -> Self {
-        self.shared.prompt_cache_key = Some(key.into());
-        self
-    }
-}
+/// `prompt_cache_key`: routes requests that share a prefix to the same
+/// cache.
+pub const PROMPT_CACHE_KEY: Opt<XaiShared, String> = Opt::new(&["prompt_cache_key"]);
 
 /// xAI's reply fields, from `usage` on both routes. Each is `None` when
 /// the reply lacks it.

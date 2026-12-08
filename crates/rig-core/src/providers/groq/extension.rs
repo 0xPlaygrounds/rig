@@ -3,10 +3,9 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::groq::extension::{GroqExt, ReasoningFormat};
+//! use rig_core::providers::groq::extension::{self as groq, ReasoningFormat};
 //!
-//! let request = CompletionRequest::new("hi")
-//!     .provider_option::<GroqExt>(|o| o.reasoning_format(ReasoningFormat::Parsed));
+//! let request = CompletionRequest::new("hi").opt(groq::REASONING_FORMAT, ReasoningFormat::Parsed);
 //! # let _ = request;
 //! ```
 
@@ -14,7 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
 use crate::message::Api;
 
 /// Groq's extension marker.
@@ -26,38 +25,28 @@ impl ProviderExtension for GroqExt {
     type Extras = GroqExtras;
 }
 
-// Temporary bridge: these options are still a shell.
-impl ShellOptions for GroqExt {
-    type Options = GroqOptions;
+/// The keys Groq takes, on every route.
+#[derive(Clone, Copy, Debug)]
+pub enum GroqShared {}
+
+impl Supports<GroqShared> for GroqExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// Groq's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GroqOptions {
-    /// The fields every route takes.
-    #[serde(rename = "*")]
-    pub shared: GroqShared,
+impl OptionSchema for GroqShared {
+    type Provider = GroqExt;
 }
 
-/// The fields Groq takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GroqShared {
-    /// How the reply carries the reasoning. Excludes `include_reasoning`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_format: Option<ReasoningFormat>,
-    /// Whether the reply carries the reasoning. Excludes
-    /// `reasoning_format`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_reasoning: Option<bool>,
-    /// Which sites the built-in web search may read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub search_settings: Option<SearchSettings>,
-    /// Whether the reply cites its documents.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub citation_options: Option<CitationOptions>,
-}
+/// `reasoning_format`: how the reply carries the reasoning. Groq refuses
+/// it beside [`INCLUDE_REASONING`].
+pub const REASONING_FORMAT: Opt<GroqShared, ReasoningFormat> = Opt::new(&["reasoning_format"]);
+/// `include_reasoning`: whether the reply carries the reasoning. Groq
+/// refuses it beside [`REASONING_FORMAT`].
+pub const INCLUDE_REASONING: Opt<GroqShared, bool> = Opt::new(&["include_reasoning"]);
+/// `search_settings`: which sites the built-in web search may read.
+pub const SEARCH_SETTINGS: Opt<GroqShared, SearchSettings> = Opt::new(&["search_settings"]);
+/// `citation_options`: whether the reply cites its documents.
+pub const CITATION_OPTIONS: Opt<GroqShared, CitationOptions> = Opt::new(&["citation_options"]);
 
 /// How a reply carries the reasoning.
 #[non_exhaustive]
@@ -119,40 +108,6 @@ impl SearchSettings {
     /// Boost results for `country`.
     pub fn country(mut self, country: impl Into<String>) -> Self {
         self.country = Some(country.into());
-        self
-    }
-}
-
-impl GroqOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Carry the reasoning as `format`, in place of `include_reasoning`.
-    pub fn reasoning_format(mut self, format: ReasoningFormat) -> Self {
-        self.shared.reasoning_format = Some(format);
-        self.shared.include_reasoning = None;
-        self
-    }
-
-    /// Whether the reply carries the reasoning, in place of
-    /// `reasoning_format`.
-    pub fn include_reasoning(mut self, include: bool) -> Self {
-        self.shared.include_reasoning = Some(include);
-        self.shared.reasoning_format = None;
-        self
-    }
-
-    /// Restrict the built-in web search by `settings`.
-    pub fn search_settings(mut self, settings: SearchSettings) -> Self {
-        self.shared.search_settings = Some(settings);
-        self
-    }
-
-    /// Whether the reply cites its documents.
-    pub fn citation_options(mut self, citations: CitationOptions) -> Self {
-        self.shared.citation_options = Some(citations);
         self
     }
 }

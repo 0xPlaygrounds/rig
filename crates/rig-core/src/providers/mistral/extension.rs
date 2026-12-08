@@ -3,11 +3,11 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::mistral::extension::{MistralExt, PromptMode};
+//! use rig_core::providers::mistral::extension::{self as mistral, PromptMode};
 //!
-//! let request = CompletionRequest::new("hi").provider_option::<MistralExt>(|o| {
-//!     o.prompt_mode(PromptMode::Reasoning).safe_prompt(true)
-//! });
+//! let request = CompletionRequest::new("hi")
+//!     .opt(mistral::PROMPT_MODE, PromptMode::Reasoning)
+//!     .opt(mistral::SAFE_PROMPT, true);
 //! # let _ = request;
 //! ```
 
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
 use crate::message::Api;
 use crate::providers::openai::extension::Prediction;
 
@@ -28,43 +28,30 @@ impl ProviderExtension for MistralExt {
     type Extras = MistralExtras;
 }
 
-// Temporary bridge: these options are still a shell.
-impl ShellOptions for MistralExt {
-    type Options = MistralOptions;
+/// The keys Mistral takes, on every route.
+#[derive(Clone, Copy, Debug)]
+pub enum MistralShared {}
+
+impl Supports<MistralShared> for MistralExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// Mistral's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MistralOptions {
-    /// The fields every route takes.
-    #[serde(rename = "*")]
-    pub shared: MistralShared,
+impl OptionSchema for MistralShared {
+    type Provider = MistralExt;
 }
 
-/// The fields Mistral takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MistralShared {
-    /// The system prompt Mistral adds for a reasoning model.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_mode: Option<PromptMode>,
-    /// Whether Mistral prepends its safety prompt.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub safe_prompt: Option<bool>,
-    /// The prompt-cache routing key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_key: Option<String>,
-    /// Penalizes tokens by how often they already appear.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f64>,
-    /// Penalizes tokens that already appear.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f64>,
-    /// Predicted output.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prediction: Option<Prediction>,
-}
+/// `prompt_mode`: the system prompt Mistral adds for a reasoning model.
+pub const PROMPT_MODE: Opt<MistralShared, PromptMode> = Opt::new(&["prompt_mode"]);
+/// `safe_prompt`: whether Mistral prepends its safety prompt.
+pub const SAFE_PROMPT: Opt<MistralShared, bool> = Opt::new(&["safe_prompt"]);
+/// `prompt_cache_key`: the prompt-cache routing key.
+pub const PROMPT_CACHE_KEY: Opt<MistralShared, String> = Opt::new(&["prompt_cache_key"]);
+/// `frequency_penalty`: penalizes tokens by how often they already appear.
+pub const FREQUENCY_PENALTY: Opt<MistralShared, f64> = Opt::new(&["frequency_penalty"]);
+/// `presence_penalty`: penalizes tokens that already appear.
+pub const PRESENCE_PENALTY: Opt<MistralShared, f64> = Opt::new(&["presence_penalty"]);
+/// `prediction`: predicted output.
+pub const PREDICTION: Opt<MistralShared, Prediction> = Opt::new(&["prediction"]);
 
 /// The system prompt Mistral adds.
 #[non_exhaustive]
@@ -73,49 +60,6 @@ pub struct MistralShared {
 pub enum PromptMode {
     /// The reasoning system prompt.
     Reasoning,
-}
-
-impl MistralOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Add Mistral's `mode` system prompt.
-    pub fn prompt_mode(mut self, mode: PromptMode) -> Self {
-        self.shared.prompt_mode = Some(mode);
-        self
-    }
-
-    /// Whether Mistral prepends its safety prompt.
-    pub fn safe_prompt(mut self, safe: bool) -> Self {
-        self.shared.safe_prompt = Some(safe);
-        self
-    }
-
-    /// Route the prompt cache by `key`.
-    pub fn prompt_cache_key(mut self, key: impl Into<String>) -> Self {
-        self.shared.prompt_cache_key = Some(key.into());
-        self
-    }
-
-    /// Set the frequency penalty.
-    pub fn frequency_penalty(mut self, penalty: f64) -> Self {
-        self.shared.frequency_penalty = Some(penalty);
-        self
-    }
-
-    /// Set the presence penalty.
-    pub fn presence_penalty(mut self, penalty: f64) -> Self {
-        self.shared.presence_penalty = Some(penalty);
-        self
-    }
-
-    /// Predict the output as `content`.
-    pub fn prediction(mut self, content: impl Into<String>) -> Self {
-        self.shared.prediction = Some(Prediction::content(content));
-        self
-    }
 }
 
 /// Mistral's reply fields. Each is `None` when the reply lacks it.

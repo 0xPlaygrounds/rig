@@ -9,7 +9,7 @@
 use futures::StreamExt;
 use rig::completion::{CompletionRequest, CompletionResponse, FinishReason, Reasoning};
 use rig::message::AssistantContent;
-use rig::providers::ollama::extension::{KeepAlive, OllamaExt, OllamaOptions};
+use rig::providers::ollama::extension::{self as ollama, KeepAlive, OllamaExt};
 use rig::streaming::{Item, PartKind, StreamEvent};
 use serde_json::{Value, json};
 
@@ -105,10 +105,6 @@ async fn options_reach_the_daemon() {
 #[tokio::test]
 async fn typed_options_reach_the_daemon_and_extras_read_the_reply() {
     with_ollama_cassette("native/options_and_keep_alive", |client| async move {
-        let options = OllamaOptions::default()
-            .keep_alive(KeepAlive::duration("5m"))
-            .num_ctx(4096)
-            .top_k(20);
         let response = client
             .native_completion(CASSETTE_MODEL)
             .call(
@@ -117,7 +113,9 @@ async fn typed_options_reach_the_daemon_and_extras_read_the_reply() {
                     .max_tokens(64)
                     .reasoning(Reasoning::Off)
                     .seed(7)
-                    .provider_option::<OllamaExt>(|_| options),
+                    .opt(ollama::KEEP_ALIVE, KeepAlive::duration("5m"))
+                    .opt(ollama::NUM_CTX, 4096)
+                    .opt(ollama::TOP_K, 20),
             )
             .await
             .expect("the request succeeds");

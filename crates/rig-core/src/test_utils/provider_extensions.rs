@@ -1,6 +1,6 @@
 //! Helpers for the typed provider-options tests: the body a request encodes
 //! to, a recorded reply read out of a cassette and decoded as a live call
-//! decodes it, and the check that an `Options` type writes no leaf the
+//! decodes it, and the check that a provider's keys write no leaf the
 //! mapped options or the request own.
 
 use std::collections::BTreeSet;
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::completion::{CacheRetention, Effort, Reasoning, ServiceTier, Verbosity};
 use crate::completion::{
     CompletionRequest, CompletionResponse, GenerationOptions, OnUnsupported, ProviderOptions,
-    ShellOptions, ToolDefinition,
+    ToolDefinition,
 };
 use crate::error::ProviderError;
 use crate::message::{ToolChoice, ToolName};
@@ -44,25 +44,6 @@ where
 {
     let request = CompletionRequest::new("hi").provider_options(options);
     encoded_body(wire, request, Mode::Unary)
-        .unwrap_or_else(|error| panic!("the request encodes: {error}"))
-}
-
-/// A one-message request carrying `options` as `P`'s entry.
-pub(crate) fn request_with<P: ShellOptions>(options: &P::Options) -> CompletionRequest {
-    let options = ProviderOptions::new()
-        .with::<P>(options)
-        .unwrap_or_else(|error| panic!("the options are sections: {error}"));
-    CompletionRequest::new("hi").provider_options(options)
-}
-
-/// The unary body a one-message request with `options` as `P`'s entry
-/// sends on `wire`.
-pub(crate) fn body_with<P, W>(wire: &W, options: &P::Options) -> Value
-where
-    P: ShellOptions,
-    W: Wire<Op = Completion, Payload = Encoded>,
-{
-    encoded_body(wire, request_with::<P>(options), Mode::Unary)
         .unwrap_or_else(|error| panic!("the request encodes: {error}"))
 }
 
@@ -269,24 +250,12 @@ where
     reserved
 }
 
-/// Assert `options`, fully set, writes no leaf the request or a mapped
-/// generation option writes on any of `wires`: no two typed knobs set the
-/// same JSON leaf. A provider leaf may sit beside a reserved one under the
-/// same object (`/reasoning/exclude` beside `/reasoning/effort`), never on
-/// it, above it or below it.
-pub(crate) fn assert_no_reserved_leaf<P, W>(wires: &[W], options: &P::Options)
-where
-    P: ShellOptions,
-    W: Wire<Op = Completion, Payload = Encoded>,
-{
-    let options = ProviderOptions::new()
-        .with::<P>(options)
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_keys_reserve_no_leaf(wires, P::PROVIDER, &options);
-}
-
-/// [`assert_no_reserved_leaf`] for the typed keys `options` sets for
-/// `provider`.
+/// Assert the typed keys `options` sets for `provider`, every one of them,
+/// write no leaf the request or a mapped generation option writes on any
+/// of `wires`: no two typed knobs set the same JSON leaf. A provider leaf
+/// may sit beside a reserved one under the same object
+/// (`/reasoning/exclude` beside `/reasoning/effort`), never on it, above it
+/// or below it.
 pub(crate) fn assert_keys_reserve_no_leaf<W>(wires: &[W], provider: &str, options: &ProviderOptions)
 where
     W: Wire<Op = Completion, Payload = Encoded>,

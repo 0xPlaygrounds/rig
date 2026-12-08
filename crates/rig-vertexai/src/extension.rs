@@ -1,26 +1,29 @@
 //! Typed request options and reply extras for Vertex AI, keyed by
-//! `"vertexai"`. Vertex AI takes the Gemini API's
-//! [`GenerationConfig`] keys, bound with `.on::<VertexExt>()`, and its own
-//! [`Vertex`] keys; [`VertexExtras`] reads its reply.
+//! `"vertexai"`. Vertex AI takes the Gemini API's [`GenerationConfig`]
+//! keys, re-exported here bound to [`VertexExt`], and its own [`Vertex`]
+//! keys; [`VertexExtras`] reads its reply.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::gemini::extension as gemini;
-//! use rig_vertexai::extension::{self as vertex, VertexExt};
+//! use rig_vertexai::extension as vertex;
 //!
 //! let request = CompletionRequest::new("hi")
 //!     .insert_opt(vertex::LABELS, "team", "rig")
-//!     .opt(gemini::TOP_K.on::<VertexExt>(), 40);
+//!     .opt(vertex::TOP_K, 40);
 //! # let _ = request;
 //! ```
 
 use std::collections::BTreeMap;
 
-use rig_core::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
+use rig_core::completion::{
+    BoundOpt, MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports,
+};
 use rig_core::message::Api;
 use rig_core::providers::gemini::extension::{
-    GeminiExtras, GenerationConfig, GroundingMetadata, HarmBlockThreshold, HarmCategory,
-    LogprobsResult, ModalityTokenCount, PromptFeedback, SafetyRating, UrlContextMetadata,
+    self as gemini, CandidateCount, GeminiExtras, GenerationConfig, GroundingMetadata,
+    HarmBlockThreshold, HarmCategory, ImageConfig, LogprobsResult, MediaResolution,
+    ModalityTokenCount, PromptFeedback, ResponseModality, SafetyRating, SpeechConfig,
+    UrlContextMetadata,
 };
 use serde::de::Error as _;
 use serde::ser::SerializeMap;
@@ -42,6 +45,32 @@ impl ProviderExtension for VertexExt {
 impl Supports<GenerationConfig> for VertexExt {
     const SECTION: &'static str = API;
 }
+
+/// Gemini's [`INCLUDE_THOUGHTS`](gemini::INCLUDE_THOUGHTS) on Vertex AI.
+pub const INCLUDE_THOUGHTS: BoundOpt<VertexExt, bool> = gemini::INCLUDE_THOUGHTS.on();
+/// Gemini's [`TOP_K`](gemini::TOP_K) on Vertex AI.
+pub const TOP_K: BoundOpt<VertexExt, u32> = gemini::TOP_K.on();
+/// Gemini's [`PRESENCE_PENALTY`](gemini::PRESENCE_PENALTY) on Vertex AI.
+pub const PRESENCE_PENALTY: BoundOpt<VertexExt, f64> = gemini::PRESENCE_PENALTY.on();
+/// Gemini's [`FREQUENCY_PENALTY`](gemini::FREQUENCY_PENALTY) on Vertex AI.
+pub const FREQUENCY_PENALTY: BoundOpt<VertexExt, f64> = gemini::FREQUENCY_PENALTY.on();
+/// Gemini's [`RESPONSE_LOGPROBS`](gemini::RESPONSE_LOGPROBS) on Vertex AI.
+pub const RESPONSE_LOGPROBS: BoundOpt<VertexExt, bool> = gemini::RESPONSE_LOGPROBS.on();
+/// Gemini's [`LOGPROBS`](gemini::LOGPROBS) on Vertex AI.
+pub const LOGPROBS: BoundOpt<VertexExt, u32> = gemini::LOGPROBS.on();
+/// Gemini's [`CANDIDATE_COUNT`](gemini::CANDIDATE_COUNT) on Vertex AI.
+pub const CANDIDATE_COUNT: BoundOpt<VertexExt, CandidateCount> = gemini::CANDIDATE_COUNT.on();
+/// Gemini's [`RESPONSE_MODALITIES`](gemini::RESPONSE_MODALITIES) on Vertex AI.
+pub const RESPONSE_MODALITIES: BoundOpt<VertexExt, Vec<ResponseModality>> =
+    gemini::RESPONSE_MODALITIES.on();
+/// Gemini's [`IMAGE_CONFIG`](gemini::IMAGE_CONFIG) on Vertex AI.
+pub const IMAGE_CONFIG: BoundOpt<VertexExt, ImageConfig> = gemini::IMAGE_CONFIG.on();
+/// Gemini's [`generate_content::SPEECH_CONFIG`](gemini::generate_content::SPEECH_CONFIG)
+/// on Vertex AI.
+pub const SPEECH_CONFIG: BoundOpt<VertexExt, SpeechConfig> =
+    gemini::generate_content::SPEECH_CONFIG.on();
+/// Gemini's [`MEDIA_RESOLUTION`](gemini::MEDIA_RESOLUTION) on Vertex AI.
+pub const MEDIA_RESOLUTION: BoundOpt<VertexExt, MediaResolution> = gemini::MEDIA_RESOLUTION.on();
 
 /// The fields of Vertex AI's `GenerateContentRequest` rig does not set and
 /// the Gemini API does not share.

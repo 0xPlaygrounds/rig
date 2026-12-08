@@ -5,18 +5,16 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::zai::extension::ZaiExt;
+//! use rig_core::providers::zai::extension as zai;
 //!
-//! let request =
-//!     CompletionRequest::new("hi").provider_option::<ZaiExt>(|o| o.chat(|c| c.user_id("user-1")));
+//! let request = CompletionRequest::new("hi").opt(zai::USER_ID, "user-1");
 //! # let _ = request;
 //! ```
 
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
 use crate::message::Api;
 use crate::providers::anthropic::extension::MessagesStop;
 
@@ -29,99 +27,28 @@ impl ProviderExtension for ZaiExt {
     type Extras = ZaiExtras;
 }
 
-// Temporary bridge: these options are still a shell.
-impl ShellOptions for ZaiExt {
-    type Options = ZaiOptions;
+/// The keys Z.AI's OpenAI-format API takes; the Messages API takes none of
+/// them.
+#[derive(Clone, Copy, Debug)]
+pub enum ZaiChat {}
+
+impl Supports<ZaiChat> for ZaiExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-/// Z.AI's request options, by route. Each field is set on [`ZaiChat`]
-/// through [`chat`](Self::chat), which edits it in a closure; the Messages
-/// API takes none of them.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ZaiOptions {
-    /// Sent on the OpenAI-format API only.
-    #[serde(rename = "openai.chat")]
-    pub chat: ZaiChat,
+impl OptionSchema for ZaiChat {
+    type Provider = ZaiExt;
 }
 
-impl ZaiOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Send the OpenAI-format API's section as `edit` leaves it.
-    pub fn chat(mut self, edit: impl FnOnce(ZaiChat) -> ZaiChat) -> Self {
-        self.chat = edit(self.chat);
-        self
-    }
-}
-
-/// The fields Z.AI's OpenAI-format API takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ZaiChat {
-    /// Whether to sample; `false` decodes greedily.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub do_sample: Option<bool>,
-    /// The caller's id for the request.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    /// A stable id of the end user.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-    /// Thinking fields sent beside the mapped thinking type.
-    #[serde(skip_serializing_if = "ZaiThinking::is_empty")]
-    pub thinking: ZaiThinking,
-}
-
-/// The `thinking` fields Z.AI takes beside the type the generation options
-/// map.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ZaiThinking {
-    /// Whether earlier turns' thinking is dropped from context.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub clear_thinking: Option<bool>,
-}
-
-impl ZaiThinking {
-    fn is_empty(&self) -> bool {
-        self.clear_thinking.is_none()
-    }
-}
-
-impl ZaiChat {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Whether to sample.
-    pub fn do_sample(mut self, sample: bool) -> Self {
-        self.do_sample = Some(sample);
-        self
-    }
-
-    /// Identify the request as `id`.
-    pub fn request_id(mut self, id: impl Into<String>) -> Self {
-        self.request_id = Some(id.into());
-        self
-    }
-
-    /// Name the end user.
-    pub fn user_id(mut self, id: impl Into<String>) -> Self {
-        self.user_id = Some(id.into());
-        self
-    }
-
-    /// Whether earlier turns' thinking is dropped from context.
-    pub fn clear_thinking(mut self, clear: bool) -> Self {
-        self.thinking.clear_thinking = Some(clear);
-        self
-    }
-}
+/// `do_sample`: whether to sample; `false` decodes greedily.
+pub const DO_SAMPLE: Opt<ZaiChat, bool> = Opt::new(&["do_sample"]);
+/// `request_id`: the caller's id for the request.
+pub const REQUEST_ID: Opt<ZaiChat, String> = Opt::new(&["request_id"]);
+/// `user_id`: a stable id of the end user.
+pub const USER_ID: Opt<ZaiChat, String> = Opt::new(&["user_id"]);
+/// `thinking.clear_thinking`: whether earlier turns' thinking is dropped
+/// from context, sent beside the thinking type the generation options map.
+pub const CLEAR_THINKING: Opt<ZaiChat, bool> = Opt::new(&["thinking", "clear_thinking"]);
 
 /// Z.AI's reply fields. Each is `None` when the reply lacks it.
 #[non_exhaustive]

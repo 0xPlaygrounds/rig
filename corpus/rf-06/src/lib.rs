@@ -21,13 +21,13 @@ use rig_core::embeddings::{EmbedError, TextEmbedder};
 use rig_core::error::ErrorReport;
 use rig_core::message::{DocumentSourceKind, MimeType as _};
 use rig_core::providers::gemini::GeminiConfig;
-use rig_core::providers::gemini::extension::{self as gemini, ResponseModality};
+use rig_core::providers::gemini::extension::ResponseModality;
 use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::{ToolContext, ToolExecutionError};
 use rig_core::vector_store::in_memory_store::InMemoryVectorIndex;
 use rig_gemini_grpc::GeminiGrpc;
 use rig_gemini_grpc::completion::PROVIDER_NAME;
-use rig_gemini_grpc::extension::GeminiGrpcExt;
+use rig_gemini_grpc::extension as grpc;
 use serde::{Deserialize, Serialize};
 
 /// The reasoning `text` asks of `model`, `None` for the provider default:
@@ -279,7 +279,7 @@ impl Gem {
             .conversation(settings.conversation)
             .tool(SearchNotes { notes });
         if settings.thinking != Some(Reasoning::Off) {
-            builder = builder.opt(gemini::INCLUDE_THOUGHTS.on::<GeminiGrpcExt>(), true);
+            builder = builder.opt(grpc::INCLUDE_THOUGHTS, true);
         }
         Chat {
             agent: builder.build(),
@@ -295,14 +295,13 @@ impl Gem {
         thinking: Option<Reasoning>,
     ) -> Result<Drawing, GemError> {
         let mut request = CompletionRequest::new(prompt).opt(
-            gemini::RESPONSE_MODALITIES.on::<GeminiGrpcExt>(),
+            grpc::RESPONSE_MODALITIES,
             [ResponseModality::Text, ResponseModality::Image],
         );
         if let Some(thinking) = thinking {
-            request = request.reasoning(thinking).opt(
-                gemini::INCLUDE_THOUGHTS.on::<GeminiGrpcExt>(),
-                thinking != Reasoning::Off,
-            );
+            request = request
+                .reasoning(thinking)
+                .opt(grpc::INCLUDE_THOUGHTS, thinking != Reasoning::Off);
         }
         let response = self
             .transport
@@ -311,7 +310,7 @@ impl Gem {
             .await
             .map_err(|error| GemError::from_report(&error.report(), String::new()))?;
         if response.finish_reason() == Some(FinishReason::ContentFilter) {
-            let extras = response.extras_lossy::<GeminiGrpcExt>();
+            let extras = response.extras_lossy::<grpc::GeminiGrpcExt>();
             return Err(GemError::Blocked {
                 reason: extras
                     .finish_message

@@ -99,34 +99,28 @@ fn safety_setting_method_reaches_the_sdk_request() {
 #[test]
 fn gemini_generation_config_keys_reach_generation_config() {
     let options = none()
-        .set(gemini::INCLUDE_THOUGHTS.on::<VertexExt>(), true)
-        .set(gemini::TOP_K.on::<VertexExt>(), 40)
-        .set(gemini::PRESENCE_PENALTY.on::<VertexExt>(), 0.5)
-        .set(gemini::FREQUENCY_PENALTY.on::<VertexExt>(), 0.25)
-        .set(gemini::RESPONSE_LOGPROBS.on::<VertexExt>(), true)
-        .set(gemini::LOGPROBS.on::<VertexExt>(), 3)
+        .set(INCLUDE_THOUGHTS, true)
+        .set(TOP_K, 40)
+        .set(PRESENCE_PENALTY, 0.5)
+        .set(FREQUENCY_PENALTY, 0.25)
+        .set(RESPONSE_LOGPROBS, true)
+        .set(LOGPROBS, 3)
+        .set(CANDIDATE_COUNT, CandidateCount::One)
         .set(
-            gemini::CANDIDATE_COUNT.on::<VertexExt>(),
-            CandidateCount::One,
-        )
-        .set(
-            gemini::RESPONSE_MODALITIES.on::<VertexExt>(),
+            RESPONSE_MODALITIES,
             [ResponseModality::Text, ResponseModality::Audio],
         )
         .set(
-            gemini::IMAGE_CONFIG.on::<VertexExt>(),
+            IMAGE_CONFIG,
             ImageConfig::new()
                 .aspect_ratio("16:9")
                 .image_size(ImageSize::TwoK),
         )
         .set(
-            gemini::SPEECH_CONFIG.on::<VertexExt>(),
+            SPEECH_CONFIG,
             SpeechConfig::voice("Kore").language_code("en-US"),
         )
-        .set(
-            gemini::MEDIA_RESOLUTION.on::<VertexExt>(),
-            MediaResolution::Medium,
-        )
+        .set(MEDIA_RESOLUTION, MediaResolution::Medium)
         .set(AUDIO_TIMESTAMP, true)
         // The Gemini API's own entry is not Vertex AI's.
         .set(gemini::TOP_K, 7);

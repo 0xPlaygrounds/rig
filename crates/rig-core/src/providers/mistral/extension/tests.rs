@@ -2,57 +2,38 @@
 //! from a recorded reply. The encoder tests are unit tests because no
 //! recording sends typed provider options.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::*;
+use crate::completion::ProviderOptions;
 use crate::providers::openai::wire::{Chat, MISTRAL, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, recorded_reply, reply_of,
 };
 
 fn chat_wire(model: &str) -> Chat {
     OpenAIConfig::with_key(&MISTRAL, "key").chat(model)
 }
 
-fn body(options: &MistralOptions) -> Value {
-    body_with::<MistralExt, _>(&chat_wire("magistral-medium-latest"), options)
+/// Every key, set.
+fn every_key() -> ProviderOptions {
+    ProviderOptions::new()
+        .set(PROMPT_MODE, PromptMode::Reasoning)
+        .set(SAFE_PROMPT, true)
+        .set(PROMPT_CACHE_KEY, "tenant-1")
+        .set(FREQUENCY_PENALTY, 0.3)
+        .set(PRESENCE_PENALTY, 0.4)
+        .set(PREDICTION, Prediction::content("draft"))
 }
 
 #[test]
-fn prompt_mode_lands_as_reasoning() {
-    let body = body(&MistralOptions::new().prompt_mode(PromptMode::Reasoning));
+fn every_key_lands_at_top_level() {
+    let body = body_of(&chat_wire("magistral-medium-latest"), every_key());
     assert_eq!(body["prompt_mode"], "reasoning");
-}
-
-#[test]
-fn safe_prompt_lands_at_top_level() {
-    assert_eq!(
-        body(&MistralOptions::new().safe_prompt(true))["safe_prompt"],
-        true
-    );
-}
-
-#[test]
-fn prompt_cache_key_lands_at_top_level() {
-    let body = body(&MistralOptions::new().prompt_cache_key("tenant-1"));
+    assert_eq!(body["safe_prompt"], true);
     assert_eq!(body["prompt_cache_key"], "tenant-1");
-}
-
-#[test]
-fn frequency_penalty_lands_at_top_level() {
-    let body = body(&MistralOptions::new().frequency_penalty(0.3));
     assert_eq!(body["frequency_penalty"], 0.3);
-}
-
-#[test]
-fn presence_penalty_lands_at_top_level() {
-    let body = body(&MistralOptions::new().presence_penalty(0.4));
     assert_eq!(body["presence_penalty"], 0.4);
-}
-
-#[test]
-fn prediction_lands_as_content_prediction() {
-    let body = body(&MistralOptions::new().prediction("draft"));
     assert_eq!(
         body["prediction"],
         json!({"type": "content", "content": "draft"})
@@ -61,19 +42,13 @@ fn prediction_lands_as_content_prediction() {
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let options = MistralOptions::new()
-        .prompt_mode(PromptMode::Reasoning)
-        .safe_prompt(false)
-        .prompt_cache_key("k")
-        .frequency_penalty(0.1)
-        .presence_penalty(0.1)
-        .prediction("p");
-    assert_no_reserved_leaf::<MistralExt, _>(
+    assert_keys_reserve_no_leaf(
         &[
             chat_wire("magistral-medium-latest"),
             chat_wire("mistral-large-latest"),
         ],
-        &options,
+        MistralExt::PROVIDER,
+        &every_key(),
     );
 }
 

@@ -16,7 +16,8 @@ use crate::operation::Completion;
 use crate::providers::gemini::GeminiConfig;
 use crate::providers::gemini::completion::GenerateContent;
 use crate::providers::gemini::interactions_api::{
-    DEEP_RESEARCH_PREVIEW_04_2026, InteractionResume, InteractionSpeech, Interactions,
+    DEEP_RESEARCH_PREVIEW_04_2026, InteractionResume, InteractionSpeech, InteractionSpeechConfig,
+    Interactions,
 };
 use crate::wire::{Body, Mode, Operation, Wire};
 
@@ -134,7 +135,7 @@ fn image_config_lands_in_generation_config() {
 #[test]
 fn speech_config_lands_in_generation_config() {
     let body = generate(none().set(
-        SPEECH_CONFIG,
+        generate_content::SPEECH_CONFIG,
         SpeechConfig::voice("Kore").language_code("en-US"),
     ));
     assert_eq!(
@@ -145,7 +146,7 @@ fn speech_config_lands_in_generation_config() {
         })
     );
     let body = generate(none().set(
-        SPEECH_CONFIG,
+        generate_content::SPEECH_CONFIG,
         SpeechConfig::speakers([("Joe", "Kore"), ("Jane", "Puck")]),
     ));
     assert_eq!(
@@ -174,11 +175,11 @@ fn safety_settings_replace_the_null() {
     let body = generate(
         none()
             .push(
-                SAFETY_SETTINGS,
+                generate_content::SAFETY_SETTINGS,
                 SafetySetting::new(HarmCategory::Harassment, HarmBlockThreshold::BlockOnlyHigh),
             )
             .push(
-                SAFETY_SETTINGS,
+                generate_content::SAFETY_SETTINGS,
                 SafetySetting::new(HarmCategory::Jailbreak, HarmBlockThreshold::Off),
             ),
     );
@@ -248,8 +249,8 @@ fn safety_settings_land_snake_case() {
         HarmCategory::HateSpeech,
         HarmBlockThreshold::BlockLowAndAbove,
     );
-    let body = interact(none().push(INTERACTIONS_SAFETY_SETTINGS, setting).push(
-        INTERACTIONS_SAFETY_SETTINGS,
+    let body = interact(none().push(interactions::SAFETY_SETTINGS, setting).push(
+        interactions::SAFETY_SETTINGS,
         SafetySetting::new(HarmCategory::Jailbreak, HarmBlockThreshold::Off),
     ));
     assert_eq!(
@@ -274,7 +275,7 @@ fn thinking_summaries_land_in_generation_config() {
 #[test]
 fn speech_lands_in_generation_config() {
     let body = interact(none().set(
-        INTERACTIONS_SPEECH_CONFIG,
+        interactions::SPEECH_CONFIG,
         InteractionSpeechConfig::voice(InteractionSpeech::voice("Kore").language("en-US")),
     ));
     assert_eq!(
@@ -282,7 +283,7 @@ fn speech_lands_in_generation_config() {
         json!([{"voice": "Kore", "language": "en-US"}])
     );
     let body = interact(none().set(
-        INTERACTIONS_SPEECH_CONFIG,
+        interactions::SPEECH_CONFIG,
         InteractionSpeechConfig::speakers([("Joe", "Puck"), ("Jane", "Kore")]),
     ));
     assert_eq!(
@@ -306,13 +307,13 @@ fn every_field() -> ProviderOptions {
         .set(CANDIDATE_COUNT, CandidateCount::One)
         .set(RESPONSE_MODALITIES, [ResponseModality::Text])
         .set(IMAGE_CONFIG, ImageConfig::new().aspect_ratio("1:1"))
-        .set(SPEECH_CONFIG, SpeechConfig::voice("Kore"))
+        .set(generate_content::SPEECH_CONFIG, SpeechConfig::voice("Kore"))
         .set(MEDIA_RESOLUTION, MediaResolution::High)
         .set(STORE, true)
         .insert(LABELS, "team", "rig")
         .set(ENABLE_ENHANCED_CIVIC_ANSWERS, true)
         .push(
-            SAFETY_SETTINGS,
+            generate_content::SAFETY_SETTINGS,
             SafetySetting::new(HarmCategory::Harassment, HarmBlockThreshold::BlockNone),
         )
         .set(AGENT, DEEP_RESEARCH_PREVIEW_04_2026)
@@ -320,12 +321,12 @@ fn every_field() -> ProviderOptions {
         .set(BACKGROUND, true)
         .set(PREVIOUS_INTERACTION_ID, "v1_abc")
         .push(
-            INTERACTIONS_SAFETY_SETTINGS,
+            interactions::SAFETY_SETTINGS,
             SafetySetting::new(HarmCategory::Harassment, HarmBlockThreshold::BlockNone),
         )
         .set(THINKING_SUMMARIES, ThinkingSummaries::Auto)
         .set(
-            INTERACTIONS_SPEECH_CONFIG,
+            interactions::SPEECH_CONFIG,
             InteractionSpeechConfig::voice(InteractionSpeech::voice("Kore")),
         )
 }
@@ -333,7 +334,7 @@ fn every_field() -> ProviderOptions {
 #[test]
 fn generate_content_fields_never_reach_interactions() {
     let options = none().set(TOP_K, 40).push(
-        SAFETY_SETTINGS,
+        generate_content::SAFETY_SETTINGS,
         SafetySetting::new(HarmCategory::Harassment, HarmBlockThreshold::BlockNone),
     );
     let without = sent(&interactions(), CompletionRequest::new("hi")).expect("the body builds");

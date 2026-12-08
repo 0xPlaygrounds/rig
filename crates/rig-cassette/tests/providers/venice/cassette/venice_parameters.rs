@@ -12,15 +12,15 @@
 
 use rig::completion::{CompletionRequest, CompletionResponse, ProviderOptions};
 use rig::providers::venice::extension::{
-    VeniceExt, VeniceExtras, VeniceParameters, VeniceParametersEcho, WebSearchMode,
+    self as venice, VeniceExt, VeniceExtras, VeniceParametersEcho, WebSearchMode,
 };
 use serde_json::json;
 
 use super::super::{DEFAULT_MODEL, support::with_venice_cassette};
 
-/// A request carrying `parameters` with thinking disabled.
-fn request(prompt: &str, max_tokens: u64, parameters: VeniceParameters) -> CompletionRequest {
-    let options = ProviderOptions::new().shell::<VeniceExt>(|o| o.venice_parameters(parameters));
+/// A request carrying the `venice_parameters` keys `options` sets, with
+/// thinking disabled.
+fn request(prompt: &str, max_tokens: u64, options: ProviderOptions) -> CompletionRequest {
     CompletionRequest::new(prompt)
         .max_tokens(max_tokens)
         .provider_options(options)
@@ -48,9 +48,9 @@ async fn web_search_on_returns_citations() {
         let request = request(
             "In one sentence, what is the Rust programming language?",
             64,
-            VeniceParameters::new()
-                .enable_web_search(WebSearchMode::On)
-                .enable_web_citations(true),
+            ProviderOptions::new()
+                .set(venice::ENABLE_WEB_SEARCH, WebSearchMode::On)
+                .set(venice::ENABLE_WEB_CITATIONS, true),
         );
 
         let response = model
@@ -84,7 +84,7 @@ async fn web_search_auto_is_echoed() {
         let request = request(
             "What is 2 + 2? Answer with the number only.",
             16,
-            VeniceParameters::new().enable_web_search(WebSearchMode::Auto),
+            ProviderOptions::new().set(venice::ENABLE_WEB_SEARCH, WebSearchMode::Auto),
         );
 
         let response = model
@@ -109,7 +109,7 @@ async fn disable_thinking_is_applied() {
         let request = request(
             "Name one primary color. Answer with one word.",
             16,
-            VeniceParameters::new().strip_thinking_response(true),
+            ProviderOptions::new().set(venice::STRIP_THINKING_RESPONSE, true),
         );
 
         let response = model
@@ -135,7 +135,7 @@ async fn venice_system_prompt_can_be_disabled() {
             let request = request(
                 "Say hi in three words.",
                 24,
-                VeniceParameters::new().include_venice_system_prompt(false),
+                ProviderOptions::new().set(venice::INCLUDE_VENICE_SYSTEM_PROMPT, false),
             );
 
             let response = model
@@ -164,7 +164,7 @@ async fn character_slug_selects_a_persona() {
         let request = request(
             "Introduce yourself in one sentence.",
             64,
-            VeniceParameters::new().character_slug("alan-watts"),
+            ProviderOptions::new().set(venice::CHARACTER_SLUG, "alan-watts"),
         );
 
         let response = model

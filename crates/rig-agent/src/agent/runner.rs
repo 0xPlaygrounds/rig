@@ -26,9 +26,7 @@ use super::{
     telemetry::acquire_agent_span,
 };
 use crate::run::{AgentRun, response::PromptResponse, spec::UnhandledInvalidToolCall};
-use rig_core::completion::{
-    IntoOpt, MapOptionKey, ModelRef, OptionKey, ProviderOptions, ShellOptions,
-};
+use rig_core::completion::{IntoOpt, MapOptionKey, ModelRef, OptionKey, ProviderOptions};
 use rig_core::error::ProviderError;
 use rig_core::message::ToolChoice;
 
@@ -360,15 +358,6 @@ impl<O> AgentRunner<O> {
         let spec = self.config.spec_mut();
         spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
         self
-    }
-
-    /// Temporary bridge for providers whose options are still a shell.
-    #[doc(hidden)]
-    pub fn provider_option<P: ShellOptions>(
-        self,
-        edit: impl FnOnce(P::Options) -> P::Options,
-    ) -> Self {
-        self.provider_options(ProviderOptions::new().shell::<P>(edit))
     }
 
     /// Override the tool-choice policy for this run.

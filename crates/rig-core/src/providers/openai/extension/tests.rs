@@ -53,7 +53,7 @@ fn scalars_land_at_top_level() {
     let body = body(
         ProviderOptions::new()
             .set(LOGPROBS, true)
-            .set(CHAT_TOP_LOGPROBS, 5)
+            .set(chat::TOP_LOGPROBS, 5)
             .set(FREQUENCY_PENALTY, 0.5)
             .set(PRESENCE_PENALTY, -0.5)
             .set(MODALITIES, [Modality::Text, Modality::Audio])
@@ -156,7 +156,7 @@ fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
         .insert(LOGIT_BIAS, 1, 1)
         .set(PREDICTION, Prediction::content("p"))
         .set(LOGPROBS, true)
-        .set(CHAT_TOP_LOGPROBS, 1)
+        .set(chat::TOP_LOGPROBS, 1)
         .set(FREQUENCY_PENALTY, 0.1)
         .set(PRESENCE_PENALTY, 0.1)
         .set(MODALITIES, [Modality::Text])

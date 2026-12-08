@@ -14,23 +14,23 @@ use crate::wire::{Encoded, Mode, Operation, Wire};
 
 const MODEL: &str = "qwen3:8b";
 
-fn every_field() -> OllamaOptions {
-    OllamaOptions::default()
-        .keep_alive(KeepAlive::duration("5m"))
-        .num_ctx(4096)
-        .num_keep(4)
-        .top_k(20)
-        .min_p(0.05)
-        .repeat_penalty(1.1)
-        .repeat_last_n(64)
-        .num_gpu(10)
-        .num_thread(8)
-        .logprobs(true)
-        .top_logprobs(2)
+fn every_field() -> ProviderOptions {
+    ProviderOptions::new()
+        .set(KEEP_ALIVE, KeepAlive::duration("5m"))
+        .set(NUM_CTX, 4096)
+        .set(NUM_KEEP, 4)
+        .set(TOP_K, 20)
+        .set(MIN_P, 0.05)
+        .set(REPEAT_PENALTY, 1.1)
+        .set(REPEAT_LAST_N, -1)
+        .set(NUM_GPU, 10)
+        .set(NUM_THREAD, 8)
+        .set(LOGPROBS, true)
+        .set(TOP_LOGPROBS, 2)
 }
 
-fn with(options: &OllamaOptions) -> CompletionRequest {
-    CompletionRequest::new("q").provider_option::<OllamaExt>(|_| options.clone())
+fn with(options: ProviderOptions) -> CompletionRequest {
+    CompletionRequest::new("q").provider_options(options)
 }
 
 /// The body `wire` sends for `request`, prepared as the driver prepares it.
@@ -59,10 +59,10 @@ fn v1(request: CompletionRequest) -> Value {
 
 #[test]
 fn keep_alive_goes_top_level_on_both_routes() {
-    let duration = with(&OllamaOptions::default().keep_alive(KeepAlive::duration("5m")));
+    let duration = with(ProviderOptions::new().set(KEEP_ALIVE, KeepAlive::duration("5m")));
     assert_eq!(native(duration.clone())["keep_alive"], json!("5m"));
     assert_eq!(v1(duration)["keep_alive"], json!("5m"));
-    let seconds = with(&OllamaOptions::default().keep_alive(KeepAlive::seconds(-1)));
+    let seconds = with(ProviderOptions::new().set(KEEP_ALIVE, KeepAlive::seconds(-1)));
     assert_eq!(native(seconds)["keep_alive"], json!(-1));
 }
 
@@ -103,7 +103,7 @@ where
 /// the same for a request that went through serde.
 #[test]
 fn keep_alive_is_refused_on_the_messages_route_only() {
-    let request = with(&OllamaOptions::default().keep_alive(KeepAlive::duration("5m")));
+    let request = with(ProviderOptions::new().set(KEEP_ALIVE, KeepAlive::duration("5m")));
     let value = serde_json::to_value(&request).expect("the request serializes");
     let back: CompletionRequest = serde_json::from_value(value).expect("it reads back");
 
@@ -129,62 +129,14 @@ fn keep_alive_is_refused_on_the_messages_route_only() {
 }
 
 #[test]
-fn num_ctx_goes_in_options() {
-    let body = native(with(&OllamaOptions::default().num_ctx(4096)));
-    assert_eq!(body["options"], json!({"num_ctx": 4096}));
-}
-
-#[test]
-fn num_keep_goes_in_options() {
-    let body = native(with(&OllamaOptions::default().num_keep(4)));
-    assert_eq!(body["options"], json!({"num_keep": 4}));
-}
-
-#[test]
-fn top_k_goes_in_options() {
-    let body = native(with(&OllamaOptions::default().top_k(20)));
-    assert_eq!(body["options"], json!({"top_k": 20}));
-}
-
-#[test]
-fn min_p_goes_in_options() {
-    let body = native(with(&OllamaOptions::default().min_p(0.05)));
-    assert_eq!(body["options"], json!({"min_p": 0.05}));
-}
-
-#[test]
-fn repeat_penalty_goes_in_options() {
-    let body = native(with(&OllamaOptions::default().repeat_penalty(1.1)));
-    assert_eq!(body["options"], json!({"repeat_penalty": 1.1}));
-}
-
-#[test]
-fn repeat_last_n_goes_in_options() {
-    let body = native(with(&OllamaOptions::default().repeat_last_n(-1)));
-    assert_eq!(body["options"], json!({"repeat_last_n": -1}));
-}
-
-#[test]
-fn num_gpu_goes_in_options() {
-    let body = native(with(&OllamaOptions::default().num_gpu(10)));
-    assert_eq!(body["options"], json!({"num_gpu": 10}));
-}
-
-#[test]
-fn num_thread_goes_in_options() {
-    let body = native(with(&OllamaOptions::default().num_thread(8)));
-    assert_eq!(body["options"], json!({"num_thread": 8}));
-}
-
-#[test]
-fn logprobs_goes_top_level() {
-    let body = native(with(&OllamaOptions::default().logprobs(true)));
+fn native_keys_land_in_options_and_at_top_level() {
+    let body = native(with(every_field()));
+    assert_eq!(
+        body["options"],
+        json!({"num_ctx": 4096, "num_keep": 4, "top_k": 20, "min_p": 0.05,
+               "repeat_penalty": 1.1, "repeat_last_n": -1, "num_gpu": 10, "num_thread": 8})
+    );
     assert_eq!(body["logprobs"], json!(true));
-}
-
-#[test]
-fn top_logprobs_goes_top_level() {
-    let body = native(with(&OllamaOptions::default().top_logprobs(2)));
     assert_eq!(body["top_logprobs"], json!(2));
 }
 
@@ -192,7 +144,7 @@ fn top_logprobs_goes_top_level() {
 /// options put in `options`.
 #[test]
 fn model_options_join_the_request_options() {
-    let mut request = with(&OllamaOptions::default().num_ctx(4096).top_k(20))
+    let mut request = with(ProviderOptions::new().set(NUM_CTX, 4096).set(TOP_K, 20))
         .seed(7)
         .top_p(0.9);
     request.temperature = Some(0.0);
@@ -208,7 +160,7 @@ fn model_options_join_the_request_options() {
 /// sent.
 #[test]
 fn the_native_section_is_skipped_on_v1() {
-    let body = v1(with(&every_field()));
+    let body = v1(with(every_field()));
     for key in ["options", "num_ctx", "logprobs", "top_logprobs"] {
         assert!(body.get(key).is_none(), "{key}: {body}");
     }
@@ -217,7 +169,11 @@ fn the_native_section_is_skipped_on_v1() {
 
 #[test]
 fn raw_beats_typed() {
-    let mut request = with(&OllamaOptions::default().num_ctx(4096).logprobs(true));
+    let mut request = with(
+        ProviderOptions::new()
+            .set(NUM_CTX, 4096)
+            .set(LOGPROBS, true),
+    );
     request.additional_params = Some(json!({"num_ctx": 2048, "logprobs": false}));
     let body = native(request);
     assert_eq!(body["options"], json!({"num_ctx": 2048}));
@@ -242,9 +198,7 @@ fn leaves(value: &Value, at: &str, out: &mut BTreeSet<String>) {
 /// write, or a leaf above or below one, on either route.
 #[test]
 fn no_field_writes_a_reserved_leaf() {
-    let options = ProviderOptions::new()
-        .with::<OllamaExt>(&every_field())
-        .expect("the options serialize");
+    let options = every_field();
     let mut provider = BTreeSet::new();
     for section in options.get::<OllamaExt>().expect("an entry").values() {
         leaves(section, "", &mut provider);

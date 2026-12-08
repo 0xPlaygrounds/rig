@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use futures::StreamExt as _;
 use serde_json::{Value, json};
 
-use rig::providers::openai::extension::{CHAT_TOP_LOGPROBS, LOGPROBS};
+use rig::providers::openai::extension::{LOGPROBS, chat};
 
 use super::super::support::{OpenAiCassette, with_openai_cassette_result};
 use rig::completion::CompletionRequest;
@@ -62,10 +62,10 @@ struct Observation {
 type SharedObservation = Arc<Mutex<Option<Observation>>>;
 
 fn options(cell: Cell) -> rig::completion::ProviderOptions {
-    let chat = rig::completion::ProviderOptions::new().set(LOGPROBS, true);
+    let logprobs = rig::completion::ProviderOptions::new().set(LOGPROBS, true);
     match cell.top {
-        Top::Absent => chat,
-        Top::Zero => chat.set(CHAT_TOP_LOGPROBS, 0),
+        Top::Absent => logprobs,
+        Top::Zero => logprobs.set(chat::TOP_LOGPROBS, 0),
     }
 }
 

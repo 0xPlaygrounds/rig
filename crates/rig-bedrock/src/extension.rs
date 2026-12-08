@@ -1,30 +1,30 @@
 //! Bedrock Converse's typed request options and reply extras: the Converse
 //! body fields with no portable [`GenerationOptions`] form, and the reply
-//! fields Rig does not normalize. Every route of Bedrock is Converse, so the
-//! options have the shared section only.
+//! fields Rig does not normalize. Every route of Bedrock is Converse, so
+//! each key is sent on unary and streamed Converse calls alike.
 //!
 //! [`GenerationOptions`]: rig_core::completion::GenerationOptions
 //!
 //! ```
-//! use rig_bedrock::extension::{BedrockExt, Guardrail, GuardrailTrace};
+//! use rig_bedrock::extension::{self as bedrock, Guardrail, GuardrailTrace};
 //! use rig_core::completion::CompletionRequest;
 //!
-//! let request = CompletionRequest::new("hi").provider_option::<BedrockExt>(|o| {
-//!     o.guardrail(Guardrail::new("gr-1", "DRAFT").trace(GuardrailTrace::Enabled))
-//! });
+//! let request = CompletionRequest::new("hi").opt(
+//!     bedrock::GUARDRAIL,
+//!     Guardrail::new("gr-1", "DRAFT").trace(GuardrailTrace::Enabled),
+//! );
+//! # let _ = request;
 //! ```
 
-use std::collections::BTreeMap;
-
-use rig_core::completion::{ProviderExtension, ReplyExtras, ShellOptions};
+use rig_core::completion::{
+    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
+};
 use rig_core::message::Api;
 use serde::de::DeserializeOwned;
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The `aws_bedrock` provider: its key, [`BedrockOptions`] and
-/// [`BedrockExtras`].
+/// The `aws_bedrock` provider: its key and [`BedrockExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BedrockExt;
 
@@ -33,131 +33,39 @@ impl ProviderExtension for BedrockExt {
     type Extras = BedrockExtras;
 }
 
-// Temporary bridge: these options are still a shell.
-impl ShellOptions for BedrockExt {
-    type Options = BedrockOptions;
+/// The Converse body keys every Bedrock call takes.
+#[derive(Clone, Copy, Debug)]
+pub enum BedrockShared {}
+
+impl Supports<BedrockShared> for BedrockExt {
+    const SECTION: &'static str = SHARED;
 }
 
-/// Bedrock's request options. Each field is sent on unary and streamed
-/// Converse calls alike.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct BedrockOptions {
-    /// The fields every Converse call reads.
-    #[serde(rename = "*")]
-    pub shared: BedrockShared,
+impl OptionSchema for BedrockShared {
+    type Provider = BedrockExt;
 }
 
-impl BedrockOptions {
-    /// Apply `guardrail` to the request (`guardrailConfig`).
-    pub fn guardrail(mut self, guardrail: Guardrail) -> Self {
-        self.shared.guardrail = Some(guardrail);
-        self
-    }
-
-    /// Ask for the latency profile `latency` (`performanceConfig.latency`).
-    pub fn performance_latency(mut self, latency: PerformanceLatency) -> Self {
-        self.shared.performance_latency = Some(latency);
-        self
-    }
-
-    /// Tag the request with `key` = `value` (`requestMetadata`), for
-    /// invocation logs and cost allocation. Bedrock takes at most 16 pairs.
-    pub fn request_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.shared
-            .request_metadata
-            .insert(key.into(), value.into());
-        self
-    }
-
-    /// Ask for the model's own reply field at the JSON Pointer `path`
-    /// (`additionalModelResponseFieldPaths`). Bedrock takes at most 10.
-    pub fn additional_response_field_path(mut self, path: impl Into<String>) -> Self {
-        self.shared
-            .additional_response_field_paths
-            .push(path.into());
-        self
-    }
-
-    /// Enable the Anthropic beta `beta` for a Claude model
-    /// (`additionalModelRequestFields.anthropic_beta`).
-    pub fn anthropic_beta(mut self, beta: impl Into<String>) -> Self {
-        self.shared.anthropic_beta.push(beta.into());
-        self
-    }
-
-    /// Sample from the `top_k` most likely tokens
-    /// (`additionalModelRequestFields.top_k`), the spelling Claude models
-    /// read. Other model families reject it.
-    pub fn top_k(mut self, top_k: u32) -> Self {
-        self.shared.top_k = Some(top_k);
-        self
-    }
-}
-
-/// The fields every Converse call reads, serialized as the Converse body
-/// fragment they write.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BedrockShared {
-    /// `guardrailConfig`.
-    pub guardrail: Option<Guardrail>,
-    /// `performanceConfig.latency`.
-    pub performance_latency: Option<PerformanceLatency>,
-    /// `requestMetadata`, sent when not empty.
-    pub request_metadata: BTreeMap<String, String>,
-    /// `additionalModelResponseFieldPaths`, sent when not empty.
-    pub additional_response_field_paths: Vec<String>,
-    /// `additionalModelRequestFields.anthropic_beta`, sent when not empty.
-    pub anthropic_beta: Vec<String>,
-    /// `additionalModelRequestFields.top_k`.
-    pub top_k: Option<u32>,
-}
-
-/// The fields Bedrock passes to the model as they are.
-#[derive(Serialize)]
-struct ModelFields<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_k: Option<u32>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    anthropic_beta: &'a [String],
-}
-
-#[derive(Serialize)]
-struct Performance {
-    latency: PerformanceLatency,
-}
-
-impl Serialize for BedrockShared {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        if let Some(guardrail) = &self.guardrail {
-            map.serialize_entry("guardrailConfig", guardrail)?;
-        }
-        if let Some(latency) = self.performance_latency {
-            map.serialize_entry("performanceConfig", &Performance { latency })?;
-        }
-        if !self.request_metadata.is_empty() {
-            map.serialize_entry("requestMetadata", &self.request_metadata)?;
-        }
-        if !self.additional_response_field_paths.is_empty() {
-            map.serialize_entry(
-                "additionalModelResponseFieldPaths",
-                &self.additional_response_field_paths,
-            )?;
-        }
-        if self.top_k.is_some() || !self.anthropic_beta.is_empty() {
-            map.serialize_entry(
-                "additionalModelRequestFields",
-                &ModelFields {
-                    top_k: self.top_k,
-                    anthropic_beta: &self.anthropic_beta,
-                },
-            )?;
-        }
-        map.end()
-    }
-}
+/// `guardrailConfig`: the guardrail applied to the request.
+pub const GUARDRAIL: Opt<BedrockShared, Guardrail> = Opt::new(&["guardrailConfig"]);
+/// `performanceConfig.latency`: the latency profile asked for.
+pub const PERFORMANCE_LATENCY: Opt<BedrockShared, PerformanceLatency> =
+    Opt::new(&["performanceConfig", "latency"]);
+/// `requestMetadata`: tags for invocation logs and cost allocation, at
+/// most 16 pairs.
+pub const REQUEST_METADATA: MapOpt<BedrockShared, String, String> =
+    MapOpt::new(&["requestMetadata"]);
+/// `additionalModelResponseFieldPaths`: the JSON Pointers of the model's
+/// own reply fields to return, at most 10.
+pub const ADDITIONAL_RESPONSE_FIELD_PATHS: Opt<BedrockShared, Vec<String>> =
+    Opt::new(&["additionalModelResponseFieldPaths"]);
+/// `additionalModelRequestFields.anthropic_beta`: the Anthropic betas
+/// enabled for a Claude model.
+pub const ANTHROPIC_BETA: Opt<BedrockShared, Vec<String>> =
+    Opt::new(&["additionalModelRequestFields", "anthropic_beta"]);
+/// `additionalModelRequestFields.top_k`: sample from the `top_k` most
+/// likely tokens, the spelling Claude models read. Other model families
+/// reject it.
+pub const TOP_K: Opt<BedrockShared, u32> = Opt::new(&["additionalModelRequestFields", "top_k"]);
 
 /// A [Bedrock guardrail](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html)
 /// to apply. An intervention ends the reply with
@@ -241,7 +149,7 @@ pub struct BedrockExtras {
     /// `trace.promptRouter.invokedModelId`: the model a prompt router chose.
     pub invoked_model_id: Option<String>,
     /// `additionalModelResponseFields`: the fields
-    /// [`BedrockOptions::additional_response_field_path`] asked for.
+    /// [`ADDITIONAL_RESPONSE_FIELD_PATHS`] asked for.
     pub additional_model_response_fields: Option<Value>,
 }
 

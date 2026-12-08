@@ -1,23 +1,21 @@
 //! ChatGPT's typed request options and reply extras, keyed by
 //! [`PROVIDER_NAME`](crate::providers::chatgpt::PROVIDER_NAME). The backend
-//! speaks only the Responses format, so its options are one
-//! `"openai.responses"` section. An `openai` entry is not read here.
+//! speaks only the Responses format, so its keys go to the
+//! `"openai.responses"` section. An `openai` entry is not read here. The
+//! backend stores nothing, so there is no `store` key: the wire always
+//! sends `false`.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::chatgpt::extension::ChatGptExt;
+//! use rig_core::providers::chatgpt::extension as chatgpt;
 //!
-//! let request = CompletionRequest::new("hi")
-//!     .provider_option::<ChatGptExt>(|o| o.prompt_cache_key("conversation-1"));
+//! let request = CompletionRequest::new("hi").opt(chatgpt::PROMPT_CACHE_KEY, "conversation-1");
 //! # let _ = request;
 //! ```
 
-use std::collections::BTreeMap;
-
-use serde::Serialize;
 use serde_json::Value;
 
-use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
+use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
 use crate::message::Api;
 use crate::providers::openai::extension::{AccessPrograms, Envelope, ItemPhase};
 
@@ -30,63 +28,27 @@ impl ProviderExtension for ChatGptExt {
     type Extras = ChatGptExtras;
 }
 
-// Temporary bridge: these options are still a shell.
-impl ShellOptions for ChatGptExt {
-    type Options = ChatGptOptions;
-}
-
-/// ChatGPT's request options. Serialize-only; an unset field is not sent.
-/// The backend stores nothing, so there is no `store`: the wire always
-/// sends `false`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ChatGptOptions {
-    /// The Responses fields, the only route the backend takes.
-    #[serde(rename = "openai.responses")]
-    pub responses: ChatGptResponses,
-}
-
-impl ChatGptOptions {
-    /// Send `prompt_cache_key`.
-    #[must_use]
-    pub fn prompt_cache_key(mut self, key: impl Into<String>) -> Self {
-        self.responses.prompt_cache_key = Some(key.into());
-        self
-    }
-
-    /// Add `key: value` to `client_metadata`.
-    #[must_use]
-    pub fn client_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.responses
-            .client_metadata
-            .insert(key.into(), value.into());
-        self
-    }
-
-    /// Send `access_programs`.
-    #[must_use]
-    pub fn access_programs(mut self, programs: AccessPrograms) -> Self {
-        self.responses.access_programs = Some(programs);
-        self
-    }
-}
-
-/// The fields the ChatGPT backend takes at the top level of a Responses
+/// The keys the ChatGPT backend takes at the top level of a Responses
 /// body.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ChatGptResponses {
-    /// `prompt_cache_key`: the key the backend routes cached prompts by. A
-    /// stable one, such as a conversation id, keeps a conversation's cache.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_key: Option<String>,
-    /// `client_metadata`: string pairs describing the client.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub client_metadata: BTreeMap<String, String>,
-    /// `access_programs`: the access programs the request runs under.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub access_programs: Option<AccessPrograms>,
+#[derive(Clone, Copy, Debug)]
+pub enum ChatGptResponses {}
+
+impl Supports<ChatGptResponses> for ChatGptExt {
+    const SECTION: &'static str = "openai.responses";
 }
+
+impl OptionSchema for ChatGptResponses {
+    type Provider = ChatGptExt;
+}
+
+/// `prompt_cache_key`: the key the backend routes cached prompts by. A
+/// stable one, such as a conversation id, keeps a conversation's cache.
+pub const PROMPT_CACHE_KEY: Opt<ChatGptResponses, String> = Opt::new(&["prompt_cache_key"]);
+/// `client_metadata`: string pairs describing the client.
+pub const CLIENT_METADATA: MapOpt<ChatGptResponses, String, String> =
+    MapOpt::new(&["client_metadata"]);
+/// `access_programs`: the access programs the request runs under.
+pub const ACCESS_PROGRAMS: Opt<ChatGptResponses, AccessPrograms> = Opt::new(&["access_programs"]);
 
 /// The typed view of a ChatGPT reply: the terminal response object of its
 /// event stream. A field the reply does not carry is `None`.

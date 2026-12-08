@@ -29,7 +29,7 @@
 //! let request = CompletionRequest::new("hi")
 //!     .opt(openai::STORE, false)
 //!     .opt(openai::REASONING_SUMMARY, ReasoningSummary::Auto)
-//!     .opt(openai::TOP_LOGPROBS, 5);
+//!     .opt(openai::responses::TOP_LOGPROBS, 5);
 //! assert!(request.provider_options.contains::<openai::OpenAiExt>());
 //! ```
 
@@ -64,9 +64,9 @@ pub trait ProviderExtension {
 /// section [`Self::SECTION`]. A crate may implement it for its own marker
 /// and a foreign schema.
 pub trait Supports<S>: ProviderExtension {
-    /// The API name of the one route that sends the keys, or [`SHARED`],
-    /// the default, for every route.
-    const SECTION: &'static str = SHARED;
+    /// The API name of the one route that sends the keys, or [`SHARED`]
+    /// for every route. It has no default, so each impl names its routes.
+    const SECTION: &'static str;
 }
 
 /// A schema of typed keys, with the provider an unbound key sets.
@@ -224,30 +224,56 @@ impl<S, V> fmt::Debug for Opt<S, V> {
     }
 }
 
-/// Where a key writes: the provider's entry, its section, and the path in
-/// it. Only [`Opt`], [`MapOpt`] and their bound forms make one.
-#[derive(Clone, Copy, Debug)]
-pub struct Slot {
-    provider: &'static str,
-    section: &'static str,
-    path: &'static [&'static str],
+/// The key traits' internals, unnameable outside this crate.
+mod sealed {
+    use serde::Serialize;
+    use serde_json::Value;
+
+    /// Where a key writes: the provider's entry, its section, and the path
+    /// in it.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Slot {
+        pub(super) provider: &'static str,
+        pub(super) section: &'static str,
+        pub(super) path: &'static [&'static str],
+    }
+
+    /// What [`OptionKey`](super::OptionKey) needs of a key.
+    pub trait Sealed: Copy {
+        /// The value type.
+        type Value;
+        /// Where the key writes.
+        fn slot(self) -> Slot;
+        /// `value` as JSON.
+        fn encode(self, value: &Self::Value) -> Result<Value, serde_json::Error>;
+    }
+
+    /// What [`MapOptionKey`](super::MapOptionKey) needs of a map key.
+    pub trait SealedMap: Copy {
+        /// The entry key type.
+        type Key: ToString;
+        /// The entry value type.
+        type Value: Serialize;
+        /// Where the map is.
+        fn slot(self) -> Slot;
+    }
 }
 
-/// An [`Opt`] or a [`BoundOpt`].
-pub trait OptionKey: Copy {
-    /// The value type.
-    type Value;
-    /// Where the key writes.
-    fn slot(self) -> Slot;
-    /// `value` as JSON.
-    ///
-    /// # Errors
-    ///
-    /// When `value` does not serialize.
-    fn encode(self, value: &Self::Value) -> Result<Value, serde_json::Error>;
-}
+use sealed::Slot;
 
-impl<S: OptionSchema, V> OptionKey for Opt<S, V> {
+/// An [`Opt`] or a [`BoundOpt`], whose values are of type `Value`. Only
+/// this crate implements it.
+pub trait OptionKey: sealed::Sealed {}
+
+impl<K: sealed::Sealed> OptionKey for K {}
+
+/// A [`MapOpt`] or a [`BoundMapOpt`], whose entries map a `Key` to a
+/// `Value`. Only this crate implements it.
+pub trait MapOptionKey: sealed::SealedMap {}
+
+impl<M: sealed::SealedMap> MapOptionKey for M {}
+
+impl<S: OptionSchema, V> sealed::Sealed for Opt<S, V> {
     type Value = V;
     fn slot(self) -> Slot {
         self.on::<S::Provider>().slot()
@@ -257,7 +283,7 @@ impl<S: OptionSchema, V> OptionKey for Opt<S, V> {
     }
 }
 
-impl<P: ProviderExtension, V> OptionKey for BoundOpt<P, V> {
+impl<P: ProviderExtension, V> sealed::Sealed for BoundOpt<P, V> {
     type Value = V;
     fn slot(self) -> Slot {
         Slot {
@@ -271,17 +297,7 @@ impl<P: ProviderExtension, V> OptionKey for BoundOpt<P, V> {
     }
 }
 
-/// A [`MapOpt`] or a [`BoundMapOpt`].
-pub trait MapOptionKey: Copy {
-    /// The entry key type.
-    type Key: ToString;
-    /// The entry value type.
-    type Value: Serialize;
-    /// Where the map is.
-    fn slot(self) -> Slot;
-}
-
-impl<S: OptionSchema, K: ToString, V: Serialize> MapOptionKey for MapOpt<S, K, V> {
+impl<S: OptionSchema, K: ToString, V: Serialize> sealed::SealedMap for MapOpt<S, K, V> {
     type Key = K;
     type Value = V;
     fn slot(self) -> Slot {
@@ -289,7 +305,7 @@ impl<S: OptionSchema, K: ToString, V: Serialize> MapOptionKey for MapOpt<S, K, V
     }
 }
 
-impl<P: ProviderExtension, K: ToString, V: Serialize> MapOptionKey for BoundMapOpt<P, K, V> {
+impl<P: ProviderExtension, K: ToString, V: Serialize> sealed::SealedMap for BoundMapOpt<P, K, V> {
     type Key = K;
     type Value = V;
     fn slot(self) -> Slot {
@@ -344,13 +360,6 @@ pub enum OptionsError {
         /// The serializer's error.
         #[source]
         source: serde_json::Error,
-    },
-    /// Shell options that are not an object whose every value is an object.
-    #[doc(hidden)]
-    #[error("{provider} options must serialize to an object of sections, each an object")]
-    NotSections {
-        /// The provider key.
-        provider: &'static str,
     },
 }
 
@@ -691,76 +700,6 @@ impl<'de> Deserialize<'de> for ProviderOptions {
         }
         Ok(Self(options))
     }
-}
-
-// --- Temporary bridge for the providers not yet on typed keys. ---
-// Deleted once every provider declares `Opt` keys: `ShellOptions`, the
-// `shell`/`with` setters and `CompletionRequest::provider_option`.
-
-/// A provider whose options are still a serialize-only shell of sections.
-#[doc(hidden)]
-pub trait ShellOptions: ProviderExtension {
-    /// The shell: an object of sections, each an object of body keys.
-    type Options: Default + Serialize;
-}
-
-impl ProviderOptions {
-    /// `self` with each body key of `P`'s shell options as `edit` leaves
-    /// them set at its own pointer. Shells that do not serialize to an
-    /// object of object sections fail `P`'s entry.
-    #[doc(hidden)]
-    pub fn shell<P: ShellOptions>(mut self, edit: impl FnOnce(P::Options) -> P::Options) -> Self {
-        match shell_leaves::<P>(&edit(P::Options::default())) {
-            Ok(leaves) => {
-                for (section, at, value) in leaves {
-                    self.put(P::PROVIDER, &section, at, value);
-                }
-            }
-            Err(error) => {
-                let failed = Entry::Failed(Failure(Arc::new(error)));
-                self.0.insert(P::PROVIDER.to_owned(), failed);
-            }
-        }
-        self
-    }
-
-    /// `self` with each body key of `options` set at its own pointer.
-    ///
-    /// # Errors
-    ///
-    /// When `options` does not serialize to an object of object sections.
-    #[doc(hidden)]
-    pub fn with<P: ShellOptions>(mut self, options: &P::Options) -> Result<Self, OptionsError> {
-        for (section, at, value) in shell_leaves::<P>(options)? {
-            self.put(P::PROVIDER, &section, at, value);
-        }
-        Ok(self)
-    }
-}
-
-/// Each `(section, pointer, value)` of a body key `options` write.
-fn shell_leaves<P: ShellOptions>(
-    options: &P::Options,
-) -> Result<Vec<(String, String, Value)>, OptionsError> {
-    let provider = P::PROVIDER;
-    let value = serde_json::to_value(options).map_err(|source| OptionsError::Serialize {
-        provider,
-        pointer: String::new(),
-        source,
-    })?;
-    let Value::Object(sections) = value else {
-        return Err(OptionsError::NotSections { provider });
-    };
-    let mut leaves = Vec::new();
-    for (section, fields) in sections {
-        let Value::Object(fields) = fields else {
-            return Err(OptionsError::NotSections { provider });
-        };
-        for (field, value) in fields {
-            leaves.push((section.clone(), pointer(&[&field], None), value));
-        }
-    }
-    Ok(leaves)
 }
 
 #[cfg(test)]

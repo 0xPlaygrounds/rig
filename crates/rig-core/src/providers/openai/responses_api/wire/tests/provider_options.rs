@@ -6,13 +6,14 @@
 use super::*;
 use crate::completion::options::{CacheRetention, Effort, GenerationOptions, OnUnsupported};
 use crate::completion::{ProviderOptions, ReplayTarget};
-use crate::providers::chatgpt::extension::{ChatGptExt, ChatGptExtras, ChatGptOptions};
+use crate::providers::chatgpt::extension::{self as backend, ChatGptExt, ChatGptExtras};
+use crate::providers::openai::extension::responses::TOP_LOGPROBS;
 use crate::providers::openai::extension::{
     ACCESS_PROGRAMS, AccessPrograms, BACKGROUND, CONTEXT_MANAGEMENT, CONVERSATION,
     ContextManagement, CyberAccess, INCLUDE, Include, ItemPhase, MAX_TOOL_CALLS, METADATA,
     OpenAiExt, OpenAiExtras, PROMPT_CACHE_COMPARISON, PROMPT_CACHE_KEY, REASONING_CONTEXT,
     REASONING_MODE, REASONING_SUMMARY, ReasoningContext, ReasoningMode, ReasoningSummary,
-    SAFETY_IDENTIFIER, STORE, TOP_LOGPROBS, TRUNCATION, Truncation,
+    SAFETY_IDENTIFIER, STORE, TRUNCATION, Truncation,
 };
 use crate::providers::openai::responses_api::Delivery;
 use crate::providers::openai::{GPT_5_6, GPT_5_6_SOL, GPT_6_SOL};
@@ -20,13 +21,6 @@ use serde_json::{Value, json};
 
 fn gpt_6() -> Responses {
     OpenAIConfig::new("test-key").responses(GPT_6_SOL)
-}
-
-/// `options` as the request's only provider entry, for `P`.
-fn entry<P: crate::completion::ShellOptions>(options: &P::Options) -> ProviderOptions {
-    ProviderOptions::new()
-        .with::<P>(options)
-        .expect("the options are an object of sections")
 }
 
 /// The unary body `wire` sends for the bare prompt with `generation` and
@@ -396,7 +390,7 @@ fn an_openai_entry_is_not_read_by_chatgpt() {
 /// `store: false`.
 #[test]
 fn chatgpt_prompt_cache_key_reaches_the_body() {
-    let options = entry::<ChatGptExt>(&ChatGptOptions::default().prompt_cache_key("k"));
+    let options = ProviderOptions::new().set(backend::PROMPT_CACHE_KEY, "k");
     let wire = chatgpt();
     assert_adds(
         &wire,
@@ -415,7 +409,7 @@ fn chatgpt_client_metadata_reaches_the_body() {
     assert_adds(
         &chatgpt(),
         GenerationOptions::default(),
-        entry::<ChatGptExt>(&ChatGptOptions::default().client_metadata("x", "y")),
+        ProviderOptions::new().insert(backend::CLIENT_METADATA, "x", "y"),
         json!({"client_metadata": {"x": "y"}}),
     );
 }
@@ -425,9 +419,9 @@ fn chatgpt_access_programs_reaches_the_body() {
     assert_adds(
         &chatgpt(),
         GenerationOptions::default(),
-        entry::<ChatGptExt>(
-            &ChatGptOptions::default()
-                .access_programs(AccessPrograms::cyber(CyberAccess::Standard)),
+        ProviderOptions::new().set(
+            backend::ACCESS_PROGRAMS,
+            AccessPrograms::cyber(CyberAccess::Standard),
         ),
         json!({"access_programs": {"cyber": "standard"}}),
     );

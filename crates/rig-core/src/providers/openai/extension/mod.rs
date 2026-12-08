@@ -3,7 +3,10 @@
 //! names the section it is sent from: [`OpenAiShared`] keys (`"*"`) go to
 //! whichever route the request takes, [`OpenAiChat`] keys
 //! (`"openai.chat"`) only to Chat Completions and [`OpenAiResponses`] keys
-//! (`"openai.responses"`) only to the Responses route. Another provider
+//! (`"openai.responses"`) only to the Responses route. Route keys are
+//! declared in [`chat`] and [`responses`] and re-exported here, but for
+//! `TOP_LOGPROBS`, which both routes take and which is reached only as
+//! `chat::TOP_LOGPROBS` or `responses::TOP_LOGPROBS`. Another provider
 //! speaking Chat Completions, such as Azure, implements
 //! `Supports<OpenAiChat>` and sets the same keys with `.on::<P>()`.
 //!
@@ -20,24 +23,26 @@
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
+use crate::completion::{
+    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
+};
 use crate::message::Api;
 
-mod chat;
-mod responses;
+pub mod chat;
+pub mod responses;
 
 pub use chat::{
-    AUDIO, ApproximateLocation, AudioFormat, AudioOutput, CHAT_TOP_LOGPROBS,
-    CompletionTokensDetails, FREQUENCY_PENALTY, LOGIT_BIAS, LOGPROBS, MODALITIES, Modality,
-    OpenAiChat, PREDICTION, PRESENCE_PENALTY, Prediction, PromptTokensDetails, SearchContextSize,
-    UserLocation, WEB_SEARCH_OPTIONS, WebSearchOptions,
+    AUDIO, ApproximateLocation, AudioFormat, AudioOutput, CompletionTokensDetails,
+    FREQUENCY_PENALTY, LOGIT_BIAS, LOGPROBS, MODALITIES, Modality, OpenAiChat, PREDICTION,
+    PRESENCE_PENALTY, Prediction, PromptTokensDetails, SearchContextSize, UserLocation,
+    WEB_SEARCH_OPTIONS, WebSearchOptions,
 };
 pub(crate) use responses::Envelope;
 pub use responses::{
     ACCESS_PROGRAMS, AccessPrograms, BACKGROUND, CONTEXT_MANAGEMENT, CONVERSATION,
     ContextManagement, CyberAccess, INCLUDE, INPUT, Include, ItemPhase, MAX_TOOL_CALLS,
     OpenAiResponses, PROMPT_CACHE_COMPARISON, REASONING_CONTEXT, REASONING_MODE, REASONING_SUMMARY,
-    ReasoningContext, ReasoningMode, ReasoningSummary, TOP_LOGPROBS, TRUNCATION, Truncation,
+    ReasoningContext, ReasoningMode, ReasoningSummary, TRUNCATION, Truncation,
 };
 
 /// OpenAI's provider extension, keyed by
@@ -54,7 +59,9 @@ impl ProviderExtension for OpenAiExt {
 #[derive(Clone, Copy, Debug)]
 pub enum OpenAiShared {}
 
-impl Supports<OpenAiShared> for OpenAiExt {}
+impl Supports<OpenAiShared> for OpenAiExt {
+    const SECTION: &'static str = SHARED;
+}
 
 impl OptionSchema for OpenAiShared {
     type Provider = OpenAiExt;

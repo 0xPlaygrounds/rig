@@ -5,7 +5,9 @@
 //! GenerateContent, and [`GeminiInteractions`] only to Interactions.
 //! [`GenerationConfig`] holds the `generationConfig` entries every
 //! GenerateContent API takes, so Vertex AI and the gRPC API set the same
-//! keys with `.on::<P>()`.
+//! keys with `.on::<P>()`. Route keys are declared in [`generate_content`]
+//! and [`interactions`] and re-exported here, but for `SAFETY_SETTINGS` and
+//! `SPEECH_CONFIG`, which both routes take, each in its own spelling.
 //!
 //! [`GeminiExtras`] reads the reply document of either route. A field the
 //! route taken does not return reads `None`.
@@ -27,11 +29,10 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::completion::provider_options::{ProviderExtension, ReplyExtras};
-use crate::completion::{IntoOpt, MapOpt, Opt, OptionSchema, Supports};
+use crate::completion::{IntoOpt, MapOpt, Opt, OptionSchema, SHARED, Supports};
 use crate::message::Api;
 
 use super::ImageSize;
-use super::interactions_api::InteractionSpeechConfig;
 
 /// The API name of the GenerateContent route.
 const GENERATE_CONTENT: &str = "gemini.generate_content";
@@ -52,7 +53,9 @@ impl ProviderExtension for GeminiExt {
 #[derive(Clone, Copy, Debug)]
 pub enum GeminiShared {}
 
-impl Supports<GeminiShared> for GeminiExt {}
+impl Supports<GeminiShared> for GeminiExt {
+    const SECTION: &'static str = SHARED;
+}
 
 impl OptionSchema for GeminiShared {
     type Provider = GeminiExt;
@@ -104,68 +107,93 @@ pub const STORE: Opt<GeminiShared, bool> = Opt::new(&["store"]);
 /// at most 63 lowercase letters, digits, underscores and dashes.
 pub const LABELS: MapOpt<GeminiShared, String, String> = MapOpt::new(&["labels"]);
 
-/// `generationConfig.thinkingConfig.includeThoughts`: return thought
-/// summaries, next to the thinking level or budget the request's reasoning
-/// sets.
-pub const INCLUDE_THOUGHTS: Opt<GenerationConfig, bool> =
-    Opt::new(&["generationConfig", "thinkingConfig", "includeThoughts"]);
-/// `generationConfig.topK`.
-pub const TOP_K: Opt<GenerationConfig, u32> = Opt::new(&["generationConfig", "topK"]);
-/// `generationConfig.presencePenalty`.
-pub const PRESENCE_PENALTY: Opt<GenerationConfig, f64> =
-    Opt::new(&["generationConfig", "presencePenalty"]);
-/// `generationConfig.frequencyPenalty`.
-pub const FREQUENCY_PENALTY: Opt<GenerationConfig, f64> =
-    Opt::new(&["generationConfig", "frequencyPenalty"]);
-/// `generationConfig.responseLogprobs`: return the chosen tokens' log
-/// probabilities.
-pub const RESPONSE_LOGPROBS: Opt<GenerationConfig, bool> =
-    Opt::new(&["generationConfig", "responseLogprobs"]);
-/// `generationConfig.logprobs`: how many top candidates to return per
-/// token.
-pub const LOGPROBS: Opt<GenerationConfig, u32> = Opt::new(&["generationConfig", "logprobs"]);
-/// `generationConfig.candidateCount`.
-pub const CANDIDATE_COUNT: Opt<GenerationConfig, CandidateCount> =
-    Opt::new(&["generationConfig", "candidateCount"]);
-/// `generationConfig.responseModalities`.
-pub const RESPONSE_MODALITIES: Opt<GenerationConfig, Vec<ResponseModality>> =
-    Opt::new(&["generationConfig", "responseModalities"]);
-/// `generationConfig.imageConfig`.
-pub const IMAGE_CONFIG: Opt<GenerationConfig, ImageConfig> =
-    Opt::new(&["generationConfig", "imageConfig"]);
-/// `generationConfig.speechConfig`.
-pub const SPEECH_CONFIG: Opt<GenerationConfig, SpeechConfig> =
-    Opt::new(&["generationConfig", "speechConfig"]);
-/// `generationConfig.mediaResolution`.
-pub const MEDIA_RESOLUTION: Opt<GenerationConfig, MediaResolution> =
-    Opt::new(&["generationConfig", "mediaResolution"]);
+pub use generate_content::{
+    CANDIDATE_COUNT, ENABLE_ENHANCED_CIVIC_ANSWERS, FREQUENCY_PENALTY, IMAGE_CONFIG,
+    INCLUDE_THOUGHTS, LOGPROBS, MEDIA_RESOLUTION, PRESENCE_PENALTY, RESPONSE_LOGPROBS,
+    RESPONSE_MODALITIES, TOP_K,
+};
+pub use interactions::{
+    AGENT, AGENT_CONFIG, BACKGROUND, PREVIOUS_INTERACTION_ID, THINKING_SUMMARIES,
+};
 
-/// `generationConfig.enableEnhancedCivicAnswers`.
-pub const ENABLE_ENHANCED_CIVIC_ANSWERS: Opt<GeminiGenerateContent, bool> =
-    Opt::new(&["generationConfig", "enableEnhancedCivicAnswers"]);
-/// `safetySettings`, which take the place of the `null` sent otherwise.
-pub const SAFETY_SETTINGS: Opt<GeminiGenerateContent, Vec<SafetySetting>> =
-    Opt::new(&["safetySettings"]);
+/// The GenerateContent keys: [`GenerationConfig`] and
+/// [`GeminiGenerateContent`].
+pub mod generate_content {
+    use super::{
+        CandidateCount, GeminiGenerateContent, GenerationConfig, ImageConfig, MediaResolution,
+        ResponseModality, SafetySetting, SpeechConfig,
+    };
+    use crate::completion::Opt;
 
-/// `agent`: the agent to run in place of the model, which the body then
-/// leaves out.
-pub const AGENT: Opt<GeminiInteractions, String> = Opt::new(&["agent"]);
-/// `agent_config`.
-pub const AGENT_CONFIG: Opt<GeminiInteractions, AgentConfig> = Opt::new(&["agent_config"]);
-/// `background`: run the interaction in the background.
-pub const BACKGROUND: Opt<GeminiInteractions, bool> = Opt::new(&["background"]);
-/// `previous_interaction_id`: continue a stored interaction.
-pub const PREVIOUS_INTERACTION_ID: Opt<GeminiInteractions, String> =
-    Opt::new(&["previous_interaction_id"]);
-/// `safety_settings`, in the Interactions spelling.
-pub const INTERACTIONS_SAFETY_SETTINGS: Opt<GeminiInteractions, Vec<SafetySetting>> =
-    Opt::with_encoder(&["safety_settings"], interactions_safety);
-/// `generation_config.thinking_summaries`.
-pub const THINKING_SUMMARIES: Opt<GeminiInteractions, ThinkingSummaries> =
-    Opt::new(&["generation_config", "thinking_summaries"]);
-/// `generation_config.speech_config`.
-pub const INTERACTIONS_SPEECH_CONFIG: Opt<GeminiInteractions, InteractionSpeechConfig> =
-    Opt::new(&["generation_config", "speech_config"]);
+    /// `generationConfig.thinkingConfig.includeThoughts`: return thought
+    /// summaries, next to the thinking level or budget the request's reasoning
+    /// sets.
+    pub const INCLUDE_THOUGHTS: Opt<GenerationConfig, bool> =
+        Opt::new(&["generationConfig", "thinkingConfig", "includeThoughts"]);
+    /// `generationConfig.topK`.
+    pub const TOP_K: Opt<GenerationConfig, u32> = Opt::new(&["generationConfig", "topK"]);
+    /// `generationConfig.presencePenalty`.
+    pub const PRESENCE_PENALTY: Opt<GenerationConfig, f64> =
+        Opt::new(&["generationConfig", "presencePenalty"]);
+    /// `generationConfig.frequencyPenalty`.
+    pub const FREQUENCY_PENALTY: Opt<GenerationConfig, f64> =
+        Opt::new(&["generationConfig", "frequencyPenalty"]);
+    /// `generationConfig.responseLogprobs`: return the chosen tokens' log
+    /// probabilities.
+    pub const RESPONSE_LOGPROBS: Opt<GenerationConfig, bool> =
+        Opt::new(&["generationConfig", "responseLogprobs"]);
+    /// `generationConfig.logprobs`: how many top candidates to return per
+    /// token.
+    pub const LOGPROBS: Opt<GenerationConfig, u32> = Opt::new(&["generationConfig", "logprobs"]);
+    /// `generationConfig.candidateCount`.
+    pub const CANDIDATE_COUNT: Opt<GenerationConfig, CandidateCount> =
+        Opt::new(&["generationConfig", "candidateCount"]);
+    /// `generationConfig.responseModalities`.
+    pub const RESPONSE_MODALITIES: Opt<GenerationConfig, Vec<ResponseModality>> =
+        Opt::new(&["generationConfig", "responseModalities"]);
+    /// `generationConfig.imageConfig`.
+    pub const IMAGE_CONFIG: Opt<GenerationConfig, ImageConfig> =
+        Opt::new(&["generationConfig", "imageConfig"]);
+    /// `generationConfig.speechConfig`.
+    pub const SPEECH_CONFIG: Opt<GenerationConfig, SpeechConfig> =
+        Opt::new(&["generationConfig", "speechConfig"]);
+    /// `generationConfig.mediaResolution`.
+    pub const MEDIA_RESOLUTION: Opt<GenerationConfig, MediaResolution> =
+        Opt::new(&["generationConfig", "mediaResolution"]);
+    /// `generationConfig.enableEnhancedCivicAnswers`.
+    pub const ENABLE_ENHANCED_CIVIC_ANSWERS: Opt<GeminiGenerateContent, bool> =
+        Opt::new(&["generationConfig", "enableEnhancedCivicAnswers"]);
+    /// `safetySettings`, which take the place of the `null` sent otherwise.
+    pub const SAFETY_SETTINGS: Opt<GeminiGenerateContent, Vec<SafetySetting>> =
+        Opt::new(&["safetySettings"]);
+}
+
+/// The [`GeminiInteractions`] keys.
+pub mod interactions {
+    use super::{AgentConfig, GeminiInteractions, SafetySetting, ThinkingSummaries};
+    use crate::completion::Opt;
+    use crate::providers::gemini::interactions_api::InteractionSpeechConfig;
+
+    /// `agent`: the agent to run in place of the model, which the body then
+    /// leaves out.
+    pub const AGENT: Opt<GeminiInteractions, String> = Opt::new(&["agent"]);
+    /// `agent_config`.
+    pub const AGENT_CONFIG: Opt<GeminiInteractions, AgentConfig> = Opt::new(&["agent_config"]);
+    /// `background`: run the interaction in the background.
+    pub const BACKGROUND: Opt<GeminiInteractions, bool> = Opt::new(&["background"]);
+    /// `previous_interaction_id`: continue a stored interaction.
+    pub const PREVIOUS_INTERACTION_ID: Opt<GeminiInteractions, String> =
+        Opt::new(&["previous_interaction_id"]);
+    /// `safety_settings`, in the Interactions spelling.
+    pub const SAFETY_SETTINGS: Opt<GeminiInteractions, Vec<SafetySetting>> =
+        Opt::with_encoder(&["safety_settings"], super::interactions_safety);
+    /// `generation_config.thinking_summaries`.
+    pub const THINKING_SUMMARIES: Opt<GeminiInteractions, ThinkingSummaries> =
+        Opt::new(&["generation_config", "thinking_summaries"]);
+    /// `generation_config.speech_config`.
+    pub const SPEECH_CONFIG: Opt<GeminiInteractions, InteractionSpeechConfig> =
+        Opt::new(&["generation_config", "speech_config"]);
+}
 
 /// How many candidates to generate. Rig reads only the first candidate of
 /// a reply, so one is the only count it can ask for.

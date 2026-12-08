@@ -174,7 +174,7 @@ async fn logprobs_chunks_are_forward_compatible() {
             let model = client.chat(openai::GPT_4O);
             let request = CompletionRequest::new("Reply with one short sentence about tides.")
                 .opt(rig::providers::openai::extension::LOGPROBS, true)
-                .opt(rig::providers::openai::extension::CHAT_TOP_LOGPROBS, 2);
+                .opt(rig::providers::openai::extension::chat::TOP_LOGPROBS, 2);
             let run = drain_stream(model.stream(request).expect("stream should start")).await;
 
             assert_terminal(&run, FinishReason::Stop);

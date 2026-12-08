@@ -25,14 +25,18 @@ enum FakeChat {}
 /// The keys only `fake.responses` reads.
 enum FakeResponses {}
 
-impl Supports<FakeShared> for Fake {}
+impl Supports<FakeShared> for Fake {
+    const SECTION: &'static str = SHARED;
+}
 impl Supports<FakeChat> for Fake {
     const SECTION: &'static str = "fake.chat";
 }
 impl Supports<FakeResponses> for Fake {
     const SECTION: &'static str = "fake.responses";
 }
-impl Supports<FakeShared> for Other {}
+impl Supports<FakeShared> for Other {
+    const SECTION: &'static str = SHARED;
+}
 impl OptionSchema for FakeShared {
     type Provider = Fake;
 }
@@ -563,7 +567,7 @@ fn literals_infer_the_keys_type() {
         .opt(gemini::TOP_K, 40)
         .opt(gemini::LOGPROBS, 5)
         .opt(gemini::PRESENCE_PENALTY, 0.5)
-        .opt(openai::TOP_LOGPROBS, 5)
+        .opt(openai::responses::TOP_LOGPROBS, 5)
         .opt(openai::FREQUENCY_PENALTY, -1.5)
         .opt(openai::CONVERSATION, "conv_1")
         .opt(

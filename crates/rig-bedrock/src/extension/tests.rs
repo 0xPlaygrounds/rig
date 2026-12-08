@@ -12,7 +12,7 @@ use rig_core::operation::Completion;
 use rig_core::wire::{Mode, Operation, Wire};
 use serde_json::json;
 
-/// A provider that is not Bedrock but takes Bedrock's options type.
+/// A provider that is not Bedrock but takes Bedrock's keys.
 enum Other {}
 
 impl ProviderExtension for Other {
@@ -20,22 +20,26 @@ impl ProviderExtension for Other {
     type Extras = BedrockExtras;
 }
 
-impl rig_core::completion::ShellOptions for Other {
-    type Options = BedrockOptions;
+impl Supports<BedrockShared> for Other {
+    const SECTION: &'static str = SHARED;
 }
 
-fn every_field() -> BedrockOptions {
-    BedrockOptions::default()
-        .guardrail(Guardrail::new("g1", "DRAFT").trace(GuardrailTrace::EnabledFull))
-        .performance_latency(PerformanceLatency::Optimized)
-        .request_metadata("team", "search")
-        .additional_response_field_path("/stop_sequence")
-        .anthropic_beta("context-1m-2025-08-07")
-        .top_k(5)
+/// Every key, set for provider `P`.
+fn every_field<P: Supports<BedrockShared>>() -> ProviderOptions {
+    ProviderOptions::new()
+        .set(
+            GUARDRAIL.on::<P>(),
+            Guardrail::new("g1", "DRAFT").trace(GuardrailTrace::EnabledFull),
+        )
+        .set(PERFORMANCE_LATENCY.on::<P>(), PerformanceLatency::Optimized)
+        .insert(REQUEST_METADATA.on::<P>(), "team", "search")
+        .push(ADDITIONAL_RESPONSE_FIELD_PATHS.on::<P>(), "/stop_sequence")
+        .push(ANTHROPIC_BETA.on::<P>(), "context-1m-2025-08-07")
+        .set(TOP_K.on::<P>(), 5)
 }
 
-fn with(options: &BedrockOptions) -> CompletionRequest {
-    CompletionRequest::new("q").provider_option::<BedrockExt>(|_| options.clone())
+fn with(options: ProviderOptions) -> CompletionRequest {
+    CompletionRequest::new("q").provider_options(options)
 }
 
 /// The body `request` sends to `model` in `mode`, prepared as the driver
@@ -46,55 +50,57 @@ fn encoded(model: &str, request: CompletionRequest, mode: Mode) -> Value {
     serde_json::to_value(wire.encode(request, mode).expect("encodes").body).expect("serializes")
 }
 
-fn sent(options: &BedrockOptions) -> Value {
+fn sent(options: ProviderOptions) -> Value {
     encoded(NOVA, with(options), Mode::Unary)
 }
 
 #[test]
 fn guardrail_is_sent_on_both_modes() {
-    let options = BedrockOptions::default()
-        .guardrail(Guardrail::new("g1", "DRAFT").trace(GuardrailTrace::Enabled));
+    let options = ProviderOptions::new().set(
+        GUARDRAIL,
+        Guardrail::new("g1", "DRAFT").trace(GuardrailTrace::Enabled),
+    );
     for mode in [Mode::Unary, Mode::Streaming] {
         assert_eq!(
-            encoded(NOVA, with(&options), mode)["guardrailConfig"],
+            encoded(NOVA, with(options.clone()), mode)["guardrailConfig"],
             json!({"guardrailIdentifier": "g1", "guardrailVersion": "DRAFT", "trace": "enabled"}),
             "{mode:?}"
         );
     }
-    let untraced = BedrockOptions::default().guardrail(Guardrail::new("g1", "3"));
+    let untraced = ProviderOptions::new().set(GUARDRAIL, Guardrail::new("g1", "3"));
     assert_eq!(
-        sent(&untraced)["guardrailConfig"],
+        sent(untraced)["guardrailConfig"],
         json!({"guardrailIdentifier": "g1", "guardrailVersion": "3"})
     );
 }
 
 #[test]
 fn performance_latency_goes_to_performance_config() {
-    let options = BedrockOptions::default().performance_latency(PerformanceLatency::Optimized);
+    let options = ProviderOptions::new().set(PERFORMANCE_LATENCY, PerformanceLatency::Optimized);
     assert_eq!(
-        sent(&options)["performanceConfig"],
+        sent(options)["performanceConfig"],
         json!({"latency": "optimized"})
     );
 }
 
 #[test]
 fn request_metadata_is_sent_as_given() {
-    let options = BedrockOptions::default()
-        .request_metadata("team", "search")
-        .request_metadata("run", "42");
+    let options = ProviderOptions::new()
+        .insert(REQUEST_METADATA, "team", "search")
+        .insert(REQUEST_METADATA, "run", "42");
     assert_eq!(
-        sent(&options)["requestMetadata"],
+        sent(options)["requestMetadata"],
         json!({"team": "search", "run": "42"})
     );
 }
 
 #[test]
 fn response_field_paths_are_sent_as_given() {
-    let options = BedrockOptions::default()
-        .additional_response_field_path("/stop_sequence")
-        .additional_response_field_path("/amazon-bedrock-trace");
+    let options = ProviderOptions::new()
+        .push(ADDITIONAL_RESPONSE_FIELD_PATHS, "/stop_sequence")
+        .push(ADDITIONAL_RESPONSE_FIELD_PATHS, "/amazon-bedrock-trace");
     assert_eq!(
-        sent(&options)["additionalModelResponseFieldPaths"],
+        sent(options)["additionalModelResponseFieldPaths"],
         json!(["/stop_sequence", "/amazon-bedrock-trace"])
     );
 }
@@ -102,8 +108,8 @@ fn response_field_paths_are_sent_as_given() {
 /// The betas join the mapped thinking in the model's own request fields.
 #[test]
 fn anthropic_beta_joins_the_model_fields() {
-    let options = BedrockOptions::default().anthropic_beta("context-1m-2025-08-07");
-    let request = with(&options).reasoning(Effort::High);
+    let options = ProviderOptions::new().push(ANTHROPIC_BETA, "context-1m-2025-08-07");
+    let request = with(options).reasoning(Effort::High);
     let body = encoded(CLAUDE, request, Mode::Unary);
     assert_eq!(
         body["additionalModelRequestFields"]["anthropic_beta"],
@@ -119,12 +125,12 @@ fn anthropic_beta_joins_the_model_fields() {
 /// replaces it.
 #[test]
 fn top_k_goes_to_the_model_fields_and_raw_beats_it() {
-    let options = BedrockOptions::default().top_k(5);
+    let options = ProviderOptions::new().set(TOP_K, 5);
     assert_eq!(
-        encoded(CLAUDE, with(&options), Mode::Unary)["additionalModelRequestFields"],
+        encoded(CLAUDE, with(options.clone()), Mode::Unary)["additionalModelRequestFields"],
         json!({"top_k": 5})
     );
-    let mut request = with(&options);
+    let mut request = with(options);
     request.additional_params = Some(json!({"top_k": 9}));
     assert_eq!(
         encoded(CLAUDE, request, Mode::Unary)["additionalModelRequestFields"],
@@ -134,11 +140,7 @@ fn top_k_goes_to_the_model_fields_and_raw_beats_it() {
 
 #[test]
 fn another_providers_entry_is_not_read() {
-    let request = CompletionRequest::new("q").provider_options(
-        ProviderOptions::new()
-            .with::<Other>(&every_field())
-            .expect("the options serialize"),
-    );
+    let request = with(every_field::<Other>());
     assert_eq!(
         encoded(NOVA, request, Mode::Unary),
         encoded(NOVA, CompletionRequest::new("q"), Mode::Unary)
@@ -164,12 +166,10 @@ fn leaves(value: &Value, at: &str, out: &mut BTreeSet<String>) {
 /// write, or a leaf above or below one, on any model family.
 #[test]
 fn no_field_writes_a_reserved_leaf() {
-    let sections = ProviderOptions::new()
-        .with::<BedrockExt>(&every_field())
-        .expect("the options serialize");
+    let sections = every_field::<BedrockExt>();
     let mut provider = BTreeSet::new();
     leaves(
-        &sections.get::<BedrockExt>().expect("an entry")[rig_core::completion::SHARED],
+        &sections.get::<BedrockExt>().expect("an entry")[SHARED],
         "",
         &mut provider,
     );
