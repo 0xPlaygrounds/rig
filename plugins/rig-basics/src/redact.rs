@@ -423,6 +423,9 @@ impl Secrets {
 
     /// `text` with each placeholder this run knows replaced by its secret.
     fn reveal<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if !text.contains("‹SECRET_") {
+            return Cow::Borrowed(text);
+        }
         let vault = self.vault();
         replace_placeholders(text, |number| vault.secret(number))
     }
@@ -546,22 +549,31 @@ impl Redactor for &Secrets {
     }
 
     fn keeps(&self, object: &Map<String, Value>, key: &str) -> bool {
-        encoded(object, key)
+        encoded(self, object, key)
     }
 
     /// A `data:` URL's base64, after `;base64,`: its header, such as a
-    /// media type's parameters, is redacted.
+    /// media type's parameters, is redacted. Placeholders already placed
+    /// in the header are resolved so redacting a value again still leaves
+    /// its base64 whole.
     fn kept(&self, text: &str) -> Option<Range<usize>> {
-        let (_, encoded) = text.strip_prefix("data:")?.split_once(";base64,")?;
-        is_base64(encoded).then(|| text.len() - encoded.len()..text.len())
+        let revealed = self.reveal(text);
+        let (_, encoded) = revealed.strip_prefix("data:")?.split_once(";base64,")?;
+        (is_base64(encoded) && text.ends_with(encoded))
+            .then(|| text.len() - encoded.len()..text.len())
     }
 }
 
 /// Whether the value under `key` in `object` is a media source's base64,
-/// as one serializes: `{"type": "base64", "value": "…"}`.
-fn encoded(object: &Map<String, Value>, key: &str) -> bool {
+/// as one serializes: `{"type": "base64", "value": "…"}`. A placeholder
+/// already placed in `type` is resolved so redacting or revealing the
+/// object again still leaves its base64 whole.
+fn encoded(secrets: &Secrets, object: &Map<String, Value>, key: &str) -> bool {
     key == "value"
-        && object.get("type").and_then(Value::as_str) == Some("base64")
+        && object
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| secrets.reveal(kind) == "base64")
         && object
             .get("value")
             .and_then(Value::as_str)
@@ -700,35 +712,49 @@ fn redact_facts(
         )]));
         rig_core::json_utils::from_value(&facts).unwrap_or_default()
     };
-    let Ok(Value::Object(mut slots)) = serde_json::to_value(&published.0) else {
+    let Ok(Value::Object(given)) = serde_json::to_value(&published.0) else {
         published.0 = withheld_facts();
         return;
     };
-    let pass = |slots: &mut Map<String, Value>| {
+    let pass = |given: &Map<String, Value>, dropped: &mut Vec<String>| {
+        let mut out = Map::with_capacity(given.len());
         let mut changed = false;
-        let mut withheld = Vec::new();
-        for (key, value) in slots.iter_mut() {
+        for (key, value) in given {
+            if dropped.contains(key) {
+                continue;
+            }
             let redacted = match key == FilesChanged::KEY {
                 true => redacted_files(value, &secrets),
                 false => secrets.redacted(value),
             };
             match redacted {
-                Redaction::Unchanged => continue,
-                Redaction::Redacted(redacted) => *value = redacted,
-                Redaction::Unrepresentable => withheld.push(key.clone()),
+                Redaction::Unchanged => {
+                    out.insert(key.clone(), value.clone());
+                }
+                Redaction::Redacted(redacted) => {
+                    out.insert(key.clone(), redacted);
+                    changed = true;
+                }
+                Redaction::Unrepresentable => {
+                    dropped.push(key.clone());
+                    changed = true;
+                }
             }
-            changed = true;
         }
-        slots.retain(|key, _| !withheld.contains(key));
-        (changed, !withheld.is_empty())
+        (out, changed)
     };
-    // Again, for a secret a later slot taught to show bare in an earlier one.
-    let (changed, mut withheld) = pass(&mut slots);
+    // Again from the original values, for a secret a later slot taught to
+    // show bare in an earlier one, keeping slots withheld on the first
+    // pass excluded.
+    let mut dropped = Vec::new();
+    let (mut slots, mut changed) = pass(&given, &mut dropped);
     if changed {
-        withheld |= pass(&mut slots).1;
+        let (again, second_changed) = pass(&given, &mut dropped);
+        slots = again;
+        changed |= second_changed;
     }
     // After both passes, so no secret the run knows rewrites the marker.
-    if withheld {
+    if !dropped.is_empty() {
         slots.insert(WITHHELD_FACT.to_owned(), Value::from(WITHHELD));
     }
     if changed {
@@ -1027,7 +1053,7 @@ fn reveal_json(value: &mut Value, secrets: &Secrets, keys: bool) -> Option<bool>
             Some(reveal_json(item, secrets, keys)? | any)
         }),
         Value::Object(fields) => {
-            let kept = encoded(fields, "value");
+            let kept = encoded(secrets, fields, "value");
             let mut any = false;
             for (key, field) in fields.iter_mut() {
                 if !(kept && key == "value") {

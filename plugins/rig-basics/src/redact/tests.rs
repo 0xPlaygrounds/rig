@@ -1742,9 +1742,10 @@ fn a_data_url_under_a_secret_name_keeps_its_base64_through_both_passes() {
     assert_eq!(secrets.redacted(&other), Redaction::Unchanged);
 }
 
-/// A known secret that is a `data:` URL's header leaves its base64 whole
-/// on both passes, typed and streamed, under a key named as a secret and
-/// not: the second pass reads the data as given, header and all.
+/// A known secret that is a `data:` URL's header or `"base64"` leaves
+/// the base64 whole on both passes and across repeated redaction calls
+/// (typed, streamed, and `Published` facts): the base64 body is never
+/// redacted or learned.
 #[test]
 fn a_known_header_leaves_the_base64_whole_on_both_passes() {
     let secrets = Secrets::default();
@@ -1757,10 +1758,41 @@ fn a_known_header_leaves_the_base64_whole_on_both_passes() {
         secrets.redacted(&given),
         Redaction::Redacted(redacted.clone())
     );
+    // Redacting the already-redacted value again must keep the body whole
+    // and learn nothing new.
+    assert_eq!(secrets.redacted(&redacted), Redaction::Unchanged);
+    assert_eq!(secrets.vault().secrets.len(), 1);
     let mut held = Held::Arguments(given.to_string());
     let sent = held.finish(&secrets);
     let sent = sent.and_then(|sent| serde_json::from_str::<Value>(&sent).ok());
     assert_eq!(sent, Some(redacted));
+    assert_eq!(secrets.vault().secrets.len(), 1);
+
+    // Same for a `Published` fact passing through `redact_facts`'s two passes.
+    let mut world = World::new();
+    world.insert_resource(secrets);
+    world.add_observer(redact_facts);
+    let given_facts = rig_core::json_utils::from_value(&json!({ "image": url }));
+    let Ok(given_facts) = given_facts else {
+        return assert!(given_facts.is_ok(), "{given_facts:?}");
+    };
+    let published = world.spawn(Published(given_facts)).id();
+    let facts = world
+        .get::<Published>(published)
+        .and_then(|published| serde_json::to_value(&published.0).ok());
+    assert_eq!(
+        facts.as_ref().and_then(|facts| facts.get("image")),
+        Some(&json!(shown))
+    );
+    assert_eq!(world.resource::<Secrets>().vault().secrets.len(), 1);
+
+    // Same when `"type"` holds a placeholder that reveals to `"base64"`:
+    // `"value"` stays whole and is not learned.
+    let secrets = Secrets::default();
+    secrets.vault().secrets.push(Some("base64".to_owned()));
+    let redacted = json!({ "type": "‹SECRET_1›", "value": "AKIA0123456789ABCDEF" });
+    assert_eq!(secrets.redacted(&redacted), Redaction::Unchanged);
+    assert_eq!(secrets.vault().secrets.len(), 1);
 }
 
 /// Streamed arguments that are a JSON string are redacted as the text it
