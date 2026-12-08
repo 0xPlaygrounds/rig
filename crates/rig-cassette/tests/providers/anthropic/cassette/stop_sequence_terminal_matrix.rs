@@ -45,18 +45,17 @@ fn weather_tool() -> ToolDefinition {
 }
 
 /// Drain a provider-native stream and return its terminal record.
-async fn terminal_extras(model: &AnthropicModel, request: CompletionRequest) -> CompletionResponse {
+async fn terminal_record(model: &AnthropicModel, request: CompletionRequest) -> CompletionResponse {
     let mut stream = model
         .stream(request)
         .expect("stop-sequence stream should open");
     while let Some(item) = stream.next().await {
         item.expect("stream item should not error");
     }
-    let record = stream
+    stream
         .finish()
         .await
-        .expect("stream should yield a terminal record");
-    record
+        .expect("stream should yield a terminal record")
 }
 
 /// Assert the terminal record a streamed cell produced.
@@ -161,7 +160,7 @@ async fn raw_with_tools_sequence_fires() {
                 .max_tokens(64)
                 .tool(weather_tool())
                 .stop(["charlie"]);
-            let terminal = terminal_extras(&model, request).await;
+            let terminal = terminal_record(&model, request).await;
             assert_terminal(&terminal, Some("charlie"), "stop_sequence");
         },
     )
@@ -183,7 +182,7 @@ async fn raw_with_preamble_sequence_fires() {
                 .preamble("You follow formatting instructions exactly.")
                 .max_tokens(64)
                 .stop(["charlie"]);
-            let terminal = terminal_extras(&model, request).await;
+            let terminal = terminal_record(&model, request).await;
             assert_terminal(&terminal, Some("charlie"), "stop_sequence");
         },
     )

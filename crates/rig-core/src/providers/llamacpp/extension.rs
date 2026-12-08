@@ -1,4 +1,4 @@
-//! llama.cpp's typed request options and reply extras
+//! llama.cpp's typed request options and reply keys
 //! (<https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md>).
 //!
 //! ```
@@ -14,11 +14,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{
-    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
-};
-use crate::message::Api;
+use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
 /// llama.cpp's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,7 +22,6 @@ pub struct LlamaCppExt;
 
 impl ProviderExtension for LlamaCppExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = LlamaCppExtras;
 }
 
 /// The keys `llama-server` takes, on every route.
@@ -86,12 +81,14 @@ pub enum ReasoningFormat {
     Auto,
 }
 
-/// llama.cpp's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LlamaCppExtras {
-    /// How long the prompt and the completion took.
-    pub timings: Option<Timings>,
+/// llama.cpp's reply keys.
+pub mod reply {
+    use super::{LlamaCppShared, Timings};
+    use crate::completion::Extra;
+
+    /// `timings`: how long the prompt and the completion took.
+    pub const TIMINGS: Extra<LlamaCppShared, Timings> =
+        Extra::new(LlamaCppShared(()), &["timings"]);
 }
 
 /// How long a `llama-server` request took.
@@ -116,14 +113,6 @@ pub struct Timings {
     pub predicted_per_token_ms: Option<f64>,
     /// Generated tokens per second.
     pub predicted_per_second: Option<f64>,
-}
-
-impl ReplyExtras for LlamaCppExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            timings: reply_field(raw, "/timings")?,
-        })
-    }
 }
 
 #[cfg(test)]

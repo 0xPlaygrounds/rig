@@ -1,10 +1,14 @@
-//! Typed per-provider request options and reply extras. A provider's
+//! Typed per-provider request options and reply keys. A provider's
 //! [`ProviderExtension`] marker names its key. Its request options are
 //! typed keys: [`Opt`] for one value, [`MapOpt`] for a string-keyed map,
 //! and its reply fields [`Extra`] keys, each declared once as a `pub const`
 //! of a schema marker. A provider accepts a schema's keys by implementing
 //! [`Supports`], which names the section it reads them from, so a gateway or
 //! a companion crate reuses another provider's keys without copying them.
+//! A provider's reply keys live in its extension's `reply` submodule
+//! (`openai::reply::SERVICE_TIER`), beside request keys that may share a
+//! name, and are read with
+//! [`CompletionResponse::extra`](crate::completion::CompletionResponse::extra).
 //!
 //! [`ProviderOptions`] holds entries for several providers at once. An
 //! entry is a set of sections: [`SHARED`] (`"*"`) for fields every route of
@@ -48,7 +52,7 @@ use crate::message::Api;
 /// The section every route of a provider reads.
 pub const SHARED: &str = "*";
 
-/// A provider's key and reply extras.
+/// A provider's key, which its request options and reply keys name.
 pub trait ProviderExtension {
     /// The provider's key: the name its wires report as
     /// [`ReplayTarget::provider`](crate::completion::ReplayTarget::provider) and stamp on a reply's `Origin`.
@@ -57,8 +61,6 @@ pub trait ProviderExtension {
     /// key, and the model catalog files the provider's models under it, so
     /// rig does not rename a provider's key in a minor release.
     const PROVIDER: &'static str;
-    /// The typed view of a reply's `raw` document.
-    type Extras: ReplyExtras;
 }
 
 /// Provider `Self` accepts the keys of schema `S`, and reads them from
@@ -124,20 +126,12 @@ fn encode_serde<V: Serialize>(value: &V) -> Result<Value, serde_json::Error> {
 /// crate reuses them with `.on::<P>()` instead of forging its own.
 ///
 /// ```
-/// use rig_core::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
-/// use rig_core::message::Api;
+/// use rig_core::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 /// use rig_core::providers::openai::extension as openai;
 ///
 /// pub struct Gateway;
 /// impl ProviderExtension for Gateway {
 ///     const PROVIDER: &'static str = "gateway";
-///     type Extras = NoExtras;
-/// }
-/// pub struct NoExtras;
-/// impl ReplyExtras for NoExtras {
-///     fn from_reply(_: &Api, _: &serde_json::Value) -> Result<Self, serde_json::Error> {
-///         Ok(Self)
-///     }
 /// }
 ///
 /// #[derive(Clone, Copy, Debug)]
@@ -337,6 +331,15 @@ fn decode_serde<V: DeserializeOwned>(value: &Value) -> Result<Option<V>, serde_j
 /// # let _ = (tier, azure_tier);
 /// # Ok(())
 /// # }
+/// ```
+///
+/// Another crate cannot declare a reply key of a built-in schema:
+///
+/// ```compile_fail,E0423
+/// use rig_core::completion::Extra;
+/// use rig_core::providers::openai::extension::OpenAiReply;
+///
+/// const FORGED: Extra<OpenAiReply, String> = Extra::new(OpenAiReply(()), &["forged"]);
 /// ```
 pub struct Extra<S, V> {
     path: &'static [&'static str],
@@ -578,42 +581,6 @@ impl<P: ProviderExtension, K: ToString, V: Serialize> sealed::SealedMap for Boun
             section: self.section,
             path: self.path,
         }
-    }
-}
-
-/// A typed view of a reply's provider document.
-pub trait ReplyExtras: Sized {
-    /// Read the view from `raw`, the reply's document on `api`.
-    ///
-    /// # Errors
-    ///
-    /// When `raw` does not hold the view's shape.
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error>;
-}
-
-/// The empty view, of a provider whose reply fields are [`Extra`] keys.
-impl ReplyExtras for () {
-    fn from_reply(_: &Api, _: &Value) -> Result<Self, serde_json::Error> {
-        Ok(())
-    }
-}
-
-/// The value at `pointer` in a reply document, read as `T`: `None` when it
-/// is absent, `null` or an empty list, which a unary body may state where
-/// the document a stream rebuilds omits it. Every `Extras` type's
-/// `from_reply` reads its fields this way.
-///
-/// # Errors
-///
-/// When the value is present but is not a `T`.
-pub(crate) fn reply_field<T: serde::de::DeserializeOwned>(
-    raw: &Value,
-    pointer: &str,
-) -> Result<Option<T>, serde_json::Error> {
-    match raw.pointer(pointer) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(items)) if items.is_empty() => Ok(None),
-        Some(value) => crate::json_utils::from_value(value).map(Some),
     }
 }
 

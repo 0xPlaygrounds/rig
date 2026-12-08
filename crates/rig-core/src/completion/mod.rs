@@ -32,7 +32,6 @@ pub use options::{
 pub use prompt::{Section, SystemPrompt};
 pub use provider_options::{
     BoundExtra, BoundMapOpt, BoundOpt, Extra, ExtraKey, IntoOpt, MapOpt, MapOptionKey, Opt,
-    OptionKey, OptionSchema, OptionsError, ProviderExtension, ProviderOptions, ReplyExtras, SHARED,
-    Supports,
+    OptionKey, OptionSchema, OptionsError, ProviderExtension, ProviderOptions, SHARED, Supports,
 };
 pub use request::*;

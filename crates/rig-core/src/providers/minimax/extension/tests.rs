@@ -15,7 +15,7 @@ use crate::providers::anthropic::wire::{AnthropicConfig, MINIMAX as MESSAGES_MIN
 use crate::providers::minimax::{MINIMAX_M2_5, MINIMAX_M2_7};
 use crate::providers::openai::wire::{Chat, MINIMAX, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, chat_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, chat_reply, extra_of, reply_of,
 };
 use crate::wire::{Body, Mode, Operation, Wire, WireFrame};
 
@@ -58,21 +58,17 @@ async fn extras_from_a_built_reply() {
         })),
     )
     .await;
-    let extras = reply
-        .extras::<MiniMaxExt>()
-        .unwrap_or_else(|| panic!("a MiniMax reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
-        extras.reasoning_details,
+        extra_of(&reply, reply::REASONING_DETAILS),
         Some(vec![json!({"type": "reasoning.text", "text": "hm"})])
     );
     assert_eq!(
-        extras
-            .base_resp
+        extra_of(&reply, reply::BASE_RESP)
             .as_ref()
             .and_then(|status| status.get("status_code")),
         Some(&json!(0))
     );
+    assert_eq!(extra_of(&reply, reply::STOP_REASON), None);
 }
 
 fn messages_wire() -> Messages {
@@ -119,11 +115,14 @@ fn extras_read_the_messages_stop_fields() {
         "usage": {"input_tokens": 1, "output_tokens": 1}
     });
     let response = folded(&reply);
-    let extras = response
-        .extras::<MiniMaxExt>()
-        .expect("a MiniMax reply")
-        .expect("the extras read");
-    assert_eq!(extras.stop_reason.as_deref(), Some("stop_sequence"));
-    assert_eq!(extras.stop_sequence.as_deref(), Some("alpha"));
+    assert_eq!(
+        extra_of(&response, reply::STOP_REASON).as_deref(),
+        Some("stop_sequence")
+    );
+    assert_eq!(
+        extra_of(&response, reply::STOP_SEQUENCE).as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(extra_of(&response, reply::BASE_RESP), None);
     assert!(matches!(response.extra(anthropic::STOP_REASON), Ok(None)));
 }

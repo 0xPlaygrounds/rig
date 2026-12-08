@@ -1,4 +1,4 @@
-//! Z.AI's typed request options and reply extras. One entry serves its
+//! Z.AI's typed request options and reply keys. One entry serves its
 //! OpenAI-format API (<https://docs.z.ai/api-reference/llm/chat-completion>)
 //! and its Anthropic-format Messages API, which takes no Z.AI field of its
 //! own.
@@ -11,12 +11,8 @@
 //! # let _ = request;
 //! ```
 
-use serde_json::Value;
-
-use crate::completion::provider_options::reply_field;
-use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
-use crate::message::Api;
-use crate::providers::anthropic::extension::MessagesStop;
+use crate::completion::{Opt, OptionSchema, ProviderExtension, Supports};
+use crate::providers::anthropic::extension::AnthropicReply;
 
 /// Z.AI's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,7 +20,6 @@ pub struct ZaiExt;
 
 impl ProviderExtension for ZaiExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = ZaiExtras;
 }
 
 /// The keys Z.AI's OpenAI-format API takes; the Messages API takes none of
@@ -51,35 +46,23 @@ pub const USER_ID: Opt<ZaiChat, String> = Opt::new(ZaiChat(()), &["user_id"]);
 pub const CLEAR_THINKING: Opt<ZaiChat, bool> =
     Opt::new(ZaiChat(()), &["thinking", "clear_thinking"]);
 
-/// Z.AI's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ZaiExtras {
-    /// The request's id. OpenAI-format API only.
-    pub request_id: Option<String>,
-    /// `stop_reason`, verbatim. Messages route.
-    pub stop_reason: Option<String>,
-    /// `stop_sequence`: the stop sequence the turn ended on. Messages route.
-    pub stop_sequence: Option<String>,
+impl Supports<AnthropicReply> for ZaiExt {
+    const SECTION: &'static str = "anthropic.messages";
 }
 
-impl ReplyExtras for ZaiExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if let Some(stop) = MessagesStop::of(api, raw)? {
-            return Ok(Self {
-                stop_reason: stop.stop_reason,
-                stop_sequence: stop.stop_sequence,
-                ..Self::default()
-            });
-        }
-        if api.as_str() != "openai.chat" {
-            return Ok(Self::default());
-        }
-        Ok(Self {
-            request_id: reply_field(raw, "/request_id")?,
-            ..Self::default()
-        })
-    }
+/// Z.AI's reply keys: Anthropic's stop fields on the Messages API, and its
+/// own on the OpenAI-format API.
+pub mod reply {
+    use super::{ZaiChat, ZaiExt};
+    use crate::completion::{BoundExtra, Extra};
+    use crate::providers::anthropic::extension::reply as anthropic;
+
+    /// `request_id`: the request's id.
+    pub const REQUEST_ID: Extra<ZaiChat, String> = Extra::new(ZaiChat(()), &["request_id"]);
+    /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on Z.AI.
+    pub const STOP_REASON: BoundExtra<ZaiExt, String> = anthropic::STOP_REASON.on();
+    /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on Z.AI.
+    pub const STOP_SEQUENCE: BoundExtra<ZaiExt, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]

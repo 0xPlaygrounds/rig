@@ -1,4 +1,4 @@
-//! Typed request options and reply extras for the Gemini API, keyed by
+//! Typed request options and reply keys for the Gemini API, keyed by
 //! [`PROVIDER_NAME`](super::PROVIDER_NAME). Its keys come in four schemas:
 //! [`GeminiShared`] (`"*"`) goes to GenerateContent and Interactions alike,
 //! [`GenerationConfig`] and [`GeminiGenerateContent`] only to
@@ -43,7 +43,6 @@ pub struct GeminiExt;
 
 impl ProviderExtension for GeminiExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = ();
 }
 
 /// The keys both Gemini routes read, at the top level of the body.

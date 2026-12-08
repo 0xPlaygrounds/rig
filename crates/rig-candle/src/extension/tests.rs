@@ -5,13 +5,13 @@ use rig_core::completion::{CompletionRequest, OnUnsupported, ProviderOptions, Re
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::wire::{Mode, Wire};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::generation::effective_generation;
 use crate::{
-    CandleCompletionResponse, CandleFrame, CandleRequest, ConversationProtocol, Generation,
-    GenerationConfig, GenerationEvent,
+    CandleCompletionResponse, CandleFrame, CandleRequest, ConversationProtocol, FinishReason,
+    Generation, GenerationConfig, GenerationEvent,
 };
 
 fn scripted() -> Generation {
@@ -167,23 +167,45 @@ async fn extras_read_the_local_generation_record() {
         item.expect("a stream item");
     }
     let response = stream.finish().await.expect("the stream finishes");
-    let extras = response
-        .extras::<CandleExt>()
-        .expect("a Candle reply")
-        .expect("the extras read");
+    let read = |key| response.extra(key).expect("the field reads");
     assert_eq!(
-        extras,
-        CandleExtras {
-            text: Some("done".to_owned()),
-            prompt_tokens: Some(5),
-            generated_tokens: Some(2),
-            requested_max_tokens: Some(4),
-            effective_max_tokens: Some(3),
-            finish_reason: Some(FinishReason::MaxTokens),
-            prefill_duration_ms: Some(8),
-            time_to_first_token_ms: Some(10),
-            generation_duration_ms: Some(20),
-            tokens_per_second: Some(100.5),
-        }
+        response
+            .extra(reply::TEXT)
+            .expect("the text reads")
+            .as_deref(),
+        Some("done")
+    );
+    assert_eq!(
+        [
+            reply::PROMPT_TOKENS,
+            reply::GENERATED_TOKENS,
+            reply::REQUESTED_MAX_TOKENS,
+            reply::EFFECTIVE_MAX_TOKENS,
+            reply::PREFILL_DURATION_MS,
+            reply::TIME_TO_FIRST_TOKEN_MS,
+            reply::GENERATION_DURATION_MS,
+        ]
+        .map(read),
+        [
+            Some(5),
+            Some(2),
+            Some(4),
+            Some(3),
+            Some(8),
+            Some(10),
+            Some(20)
+        ]
+    );
+    assert_eq!(
+        response
+            .extra(reply::FINISH_REASON)
+            .expect("the reason reads"),
+        Some(FinishReason::MaxTokens)
+    );
+    assert_eq!(
+        response
+            .extra(reply::TOKENS_PER_SECOND)
+            .expect("the rate reads"),
+        Some(100.5)
     );
 }

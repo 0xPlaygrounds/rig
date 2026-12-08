@@ -1,4 +1,4 @@
-//! OpenRouter's typed request options and reply extras. Every option is
+//! OpenRouter's typed request options and reply keys. Every option is
 //! in the shared section, so one entry serves the Chat and the Responses
 //! route alike; the reply keys are in [`reply`].
 //!
@@ -31,7 +31,6 @@ pub struct OpenRouterExt;
 
 impl ProviderExtension for OpenRouterExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = ();
 }
 
 /// The keys OpenRouter takes, on every route.

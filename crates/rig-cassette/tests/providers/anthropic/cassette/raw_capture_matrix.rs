@@ -20,7 +20,7 @@ use rig::completion::{CompletionResponse as RigCompletionResponse, FinishReason,
 use rig::message::{AssistantContent, ToolChoice};
 use rig::providers::anthropic;
 use rig::providers::anthropic::extension::reply;
-use rig::providers::minimax::extension::MiniMaxExt;
+use rig::providers::minimax::extension::reply as minimax;
 use serde_json::{Value, json};
 
 use super::super::support::{
@@ -323,7 +323,7 @@ async fn raw_exposes_stop_sequence() {
             )),
         Some((0, 0))
     );
-    assert!(response.extras::<MiniMaxExt>().is_none());
+    assert!(matches!(response.extra(minimax::STOP_REASON), Ok(None)));
 }
 
 // ---------------------------------------------------------------------------

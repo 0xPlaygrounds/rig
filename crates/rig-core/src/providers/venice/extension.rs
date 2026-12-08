@@ -1,4 +1,4 @@
-//! Venice's typed request options and reply extras. Turning reasoning off
+//! Venice's typed request options and reply keys. Turning reasoning off
 //! is [`Reasoning::Off`](crate::completion::Reasoning::Off), not a Venice
 //! parameter.
 //!
@@ -13,11 +13,8 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
-use crate::message::Api;
+use crate::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
 /// Venice's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,7 +22,6 @@ pub struct VeniceExt;
 
 impl ProviderExtension for VeniceExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = VeniceExtras;
 }
 
 /// The keys Venice takes, on every route. Each `venice_parameters` entry
@@ -108,16 +104,6 @@ pub enum WebSearchMode {
     Auto,
 }
 
-/// Venice's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct VeniceExtras {
-    /// The parameters Venice applied, echoed.
-    pub venice_parameters: Option<VeniceParametersEcho>,
-    /// What the request cost.
-    pub cost: Option<VeniceCost>,
-}
-
 /// The `venice_parameters` block a reply echoes: the values Venice applied
 /// and its reply-only fields.
 #[non_exhaustive]
@@ -173,13 +159,16 @@ pub struct VeniceCost {
     pub diem: Option<f64>,
 }
 
-impl ReplyExtras for VeniceExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            venice_parameters: reply_field(raw, "/venice_parameters")?,
-            cost: reply_field(raw, "/cost")?,
-        })
-    }
+/// Venice's reply keys.
+pub mod reply {
+    use super::{VeniceCost, VeniceParametersEcho, VeniceShared};
+    use crate::completion::Extra;
+
+    /// `venice_parameters`: the parameters Venice applied, echoed.
+    pub const VENICE_PARAMETERS: Extra<VeniceShared, VeniceParametersEcho> =
+        Extra::new(VeniceShared(()), &["venice_parameters"]);
+    /// `cost`: what the request cost.
+    pub const COST: Extra<VeniceShared, VeniceCost> = Extra::new(VeniceShared(()), &["cost"]);
 }
 
 #[cfg(test)]

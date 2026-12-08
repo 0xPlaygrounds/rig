@@ -19,6 +19,7 @@ use crate::providers::gemini::interactions_api::{
     DEEP_RESEARCH_PREVIEW_04_2026, InteractionResume, InteractionSpeech, InteractionSpeechConfig,
     Interactions,
 };
+use crate::test_utils::provider_extensions::extra_of;
 use crate::wire::{Body, Mode, Operation, Wire};
 
 /// The body `wire` sends for `request`, prepared as a model call prepares
@@ -496,46 +497,49 @@ fn extras_read_a_generate_content_reply() {
     });
     let reply = on(GENERATE_CONTENT, raw);
     assert_eq!(
-        read(&reply, reply::MODEL_VERSION).as_deref(),
+        extra_of(&reply, reply::MODEL_VERSION).as_deref(),
         Some("gemini-2.5-flash")
     );
-    assert_eq!(read(&reply, reply::RESPONSE_ID).as_deref(), Some("r1"));
+    assert_eq!(extra_of(&reply, reply::RESPONSE_ID).as_deref(), Some("r1"));
     assert_eq!(
-        read(&reply, reply::SERVICE_TIER).as_deref(),
+        extra_of(&reply, reply::SERVICE_TIER).as_deref(),
         Some("standard")
     );
-    assert_eq!(read(&reply, reply::FINISH_MESSAGE).as_deref(), Some("done"));
-    assert_eq!(read(&reply, reply::AVG_LOGPROBS), Some(-0.5));
     assert_eq!(
-        read(&reply, reply::PROMPT_FEEDBACK)
+        extra_of(&reply, reply::FINISH_MESSAGE).as_deref(),
+        Some("done")
+    );
+    assert_eq!(extra_of(&reply, reply::AVG_LOGPROBS), Some(-0.5));
+    assert_eq!(
+        extra_of(&reply, reply::PROMPT_FEEDBACK)
             .and_then(|feedback| feedback.block_reason)
             .as_deref(),
         Some("SAFETY")
     );
-    let ratings = read(&reply, reply::SAFETY_RATINGS).unwrap_or_default();
+    let ratings = extra_of(&reply, reply::SAFETY_RATINGS).unwrap_or_default();
     assert_eq!(
         ratings.first().and_then(|r| r.probability.as_deref()),
         Some("NEGLIGIBLE")
     );
-    let sources = read(&reply, reply::CITATION_METADATA)
+    let sources = extra_of(&reply, reply::CITATION_METADATA)
         .and_then(|m| m.citation_sources)
         .unwrap_or_default();
     assert_eq!(sources.first().and_then(|s| s.end_index), Some(5));
-    let grounding = read(&reply, reply::GROUNDING_METADATA).expect("grounding");
+    let grounding = extra_of(&reply, reply::GROUNDING_METADATA).expect("grounding");
     assert_eq!(grounding.web_search_queries, Some(vec!["q".to_owned()]));
-    let url = read(&reply, reply::URL_CONTEXT_METADATA)
+    let url = extra_of(&reply, reply::URL_CONTEXT_METADATA)
         .and_then(|m| m.url_metadata)
         .unwrap_or_default();
     assert_eq!(
         url.first().and_then(|u| u.retrieved_url.as_deref()),
         Some("https://c")
     );
-    let chosen = read(&reply, reply::LOGPROBS_RESULT)
+    let chosen = extra_of(&reply, reply::LOGPROBS_RESULT)
         .and_then(|r| r.chosen_candidates)
         .unwrap_or_default();
     assert_eq!(chosen.first().and_then(|c| c.token.as_deref()), Some("hi"));
-    assert_eq!(read(&reply, reply::ID), None);
-    assert_eq!(read(&reply, reply::INTERACTION_SERVICE_TIER), None);
+    assert_eq!(extra_of(&reply, reply::ID), None);
+    assert_eq!(extra_of(&reply, reply::INTERACTION_SERVICE_TIER), None);
 }
 
 /// A reply of `api` from the Gemini API, with `raw` as its document.
@@ -549,23 +553,19 @@ fn on(api: &'static str, raw: Value) -> crate::completion::CompletionResponse {
 }
 
 /// The value `key` reads from `reply`.
-fn read<K: crate::completion::ExtraKey>(
-    reply: &crate::completion::CompletionResponse,
-    key: K,
-) -> Option<K::Value> {
-    reply.extra(key).expect("the field reads")
-}
-
 #[test]
 fn extras_read_none_on_another_api() {
     let raw = json!({"modelVersion": "m", "id": "i"});
     assert_eq!(
-        read(&on("openai.chat", raw.clone()), reply::MODEL_VERSION),
+        extra_of(&on("openai.chat", raw.clone()), reply::MODEL_VERSION),
         None
     );
-    assert_eq!(read(&on(GENERATE_CONTENT, raw.clone()), reply::ID), None);
     assert_eq!(
-        read(&on(INTERACTIONS, raw), reply::ID).as_deref(),
+        extra_of(&on(GENERATE_CONTENT, raw.clone()), reply::ID),
+        None
+    );
+    assert_eq!(
+        extra_of(&on(INTERACTIONS, raw), reply::ID).as_deref(),
         Some("i")
     );
 }
@@ -606,6 +606,6 @@ fn an_empty_list_reads_none_as_reply_field_documents() {
             "usageMetadata": {"promptTokensDetails": []}
         }),
     );
-    assert_eq!(read(&reply, reply::PROMPT_TOKENS_DETAILS), None);
-    assert_eq!(read(&reply, reply::SAFETY_RATINGS), None);
+    assert_eq!(extra_of(&reply, reply::PROMPT_TOKENS_DETAILS), None);
+    assert_eq!(extra_of(&reply, reply::SAFETY_RATINGS), None);
 }

@@ -1,4 +1,4 @@
-//! Bedrock Converse's typed request options and reply extras: the Converse
+//! Bedrock Converse's typed request options and reply keys: the Converse
 //! body fields with no portable [`GenerationOptions`] form, and the reply
 //! fields Rig does not normalize. Every route of Bedrock is Converse, so
 //! each key is sent on unary and streamed Converse calls alike.
@@ -16,21 +16,16 @@
 //! # let _ = request;
 //! ```
 
-use rig_core::completion::{
-    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
-};
-use rig_core::message::Api;
-use serde::de::DeserializeOwned;
+use rig_core::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-/// The `aws_bedrock` provider: its key and [`BedrockExtras`].
+/// The `aws_bedrock` provider: its key, which its options and [`reply`]
+/// keys name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BedrockExt;
 
 impl ProviderExtension for BedrockExt {
     const PROVIDER: &'static str = crate::completion::PROVIDER_NAME;
-    type Extras = BedrockExtras;
 }
 
 /// The Converse body keys every Bedrock call takes.
@@ -76,7 +71,7 @@ pub const TOP_K: Opt<BedrockShared, u32> = Opt::new(
 /// A [Bedrock guardrail](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html)
 /// to apply. An intervention ends the reply with
 /// [`FinishReason::ContentFilter`](rig_core::completion::FinishReason::ContentFilter),
-/// and [`BedrockExtras::trace`] holds the guardrail's trace when one was
+/// and [`reply::TRACE`] reads the guardrail's trace when one was
 /// asked for.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -135,28 +130,40 @@ pub enum PerformanceLatency {
     Optimized,
 }
 
-/// The fields of a unary Converse reply Rig does not normalize. A field
-/// the reply does not carry is `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BedrockExtras {
+/// The fields of a Converse reply Rig does not normalize.
+pub mod reply {
+    use rig_core::completion::Extra;
+    use serde_json::Value;
+
+    use super::{BedrockShared, CacheDetail};
+
     /// `stopReason`, as Bedrock spells it (`guardrail_intervened`, ...).
-    pub stop_reason: Option<String>,
+    pub const STOP_REASON: Extra<BedrockShared, String> =
+        Extra::new(BedrockShared(()), &["stopReason"]);
     /// `metrics.latencyMs`.
-    pub latency_ms: Option<u64>,
+    pub const LATENCY_MS: Extra<BedrockShared, u64> =
+        Extra::new(BedrockShared(()), &["metrics", "latencyMs"]);
     /// `usage.cacheDetails`: the cache writes by TTL.
-    pub cache_details: Option<Vec<CacheDetail>>,
+    pub const CACHE_DETAILS: Extra<BedrockShared, Vec<CacheDetail>> =
+        Extra::new(BedrockShared(()), &["usage", "cacheDetails"]);
     /// `serviceTier.type`, the tier that served the request.
-    pub service_tier: Option<String>,
+    pub const SERVICE_TIER: Extra<BedrockShared, String> =
+        Extra::new(BedrockShared(()), &["serviceTier", "type"]);
     /// `performanceConfig.latency`, the latency profile that served it.
-    pub performance_latency: Option<String>,
+    pub const PERFORMANCE_LATENCY: Extra<BedrockShared, String> =
+        Extra::new(BedrockShared(()), &["performanceConfig", "latency"]);
     /// `trace`: the guardrail and prompt-router traces, as Bedrock sent them.
-    pub trace: Option<Value>,
+    pub const TRACE: Extra<BedrockShared, Value> = Extra::new(BedrockShared(()), &["trace"]);
     /// `trace.promptRouter.invokedModelId`: the model a prompt router chose.
-    pub invoked_model_id: Option<String>,
+    pub const INVOKED_MODEL_ID: Extra<BedrockShared, String> = Extra::new(
+        BedrockShared(()),
+        &["trace", "promptRouter", "invokedModelId"],
+    );
     /// `additionalModelResponseFields`: the fields
-    /// [`ADDITIONAL_RESPONSE_FIELD_PATHS`] asked for.
-    pub additional_model_response_fields: Option<Value>,
+    /// [`ADDITIONAL_RESPONSE_FIELD_PATHS`](super::ADDITIONAL_RESPONSE_FIELD_PATHS)
+    /// asked for.
+    pub const ADDITIONAL_MODEL_RESPONSE_FIELDS: Extra<BedrockShared, Value> =
+        Extra::new(BedrockShared(()), &["additionalModelResponseFields"]);
 }
 
 /// One cache write of a reply.
@@ -168,29 +175,6 @@ pub struct CacheDetail {
     pub input_tokens: Option<u64>,
     /// `ttl` of the write (`5m`, `1h`).
     pub ttl: Option<String>,
-}
-
-/// The value at `pointer` in `raw`, or `None` when it is absent or `null`.
-fn at<T: DeserializeOwned>(raw: &Value, pointer: &str) -> Result<Option<T>, serde_json::Error> {
-    match raw.pointer(pointer) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => rig_core::json_utils::from_value(value).map(Some),
-    }
-}
-
-impl ReplyExtras for BedrockExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            stop_reason: at(raw, "/stopReason")?,
-            latency_ms: at(raw, "/metrics/latencyMs")?,
-            cache_details: at(raw, "/usage/cacheDetails")?,
-            service_tier: at(raw, "/serviceTier/type")?,
-            performance_latency: at(raw, "/performanceConfig/latency")?,
-            trace: at(raw, "/trace")?,
-            invoked_model_id: at(raw, "/trace/promptRouter/invokedModelId")?,
-            additional_model_response_fields: at(raw, "/additionalModelResponseFields")?,
-        })
-    }
 }
 
 #[cfg(test)]

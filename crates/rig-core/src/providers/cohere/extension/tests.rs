@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::completion::{
@@ -11,6 +11,7 @@ use crate::operation::Completion;
 use crate::providers::cohere::{CohereConfig, NativeChat};
 use crate::providers::openai::wire::Chat;
 use crate::test_utils::json_body;
+use crate::test_utils::provider_extensions::{extra_of, raw_reply};
 use crate::wire::{Encoded, Mode, Operation, Wire};
 
 const MODEL: &str = "command-a-03-2025";
@@ -206,13 +207,18 @@ fn extras_read_the_tool_plan_and_logprobs_of_a_native_reply() {
         },
         "logprobs": [{"token_ids": [1, 2], "text": "Hi", "logprobs": [-0.1, -0.2]}]
     });
-    let extras =
-        CohereExtras::from_reply(&Api::from_static("cohere.chat"), &raw).expect("the reply reads");
-    assert_eq!(extras.id.as_deref(), Some("r-1"));
-    assert_eq!(extras.finish_reason.as_deref(), Some("TOOL_CALL"));
-    assert_eq!(extras.tool_plan.as_deref(), Some("I will look it up."));
+    let reply = raw_reply("cohere.chat", CohereExt::PROVIDER, raw);
+    assert_eq!(extra_of(&reply, reply::ID).as_deref(), Some("r-1"));
     assert_eq!(
-        extras.billed_units,
+        extra_of(&reply, reply::FINISH_REASON).as_deref(),
+        Some("TOOL_CALL")
+    );
+    assert_eq!(
+        extra_of(&reply, reply::TOOL_PLAN).as_deref(),
+        Some("I will look it up.")
+    );
+    assert_eq!(
+        extra_of(&reply, reply::BILLED_UNITS),
         Some(BilledUnits {
             input_tokens: Some(12.0),
             output_tokens: Some(4.0),
@@ -221,31 +227,26 @@ fn extras_read_the_tool_plan_and_logprobs_of_a_native_reply() {
         })
     );
     assert_eq!(
-        extras.tokens,
+        extra_of(&reply, reply::TOKENS),
         Some(Tokens {
             input_tokens: Some(300.0),
             output_tokens: Some(9.0),
         })
     );
-    assert_eq!(extras.cached_tokens, Some(128.0));
+    assert_eq!(extra_of(&reply, reply::CACHED_TOKENS), Some(128.0));
     assert_eq!(
-        extras.logprobs,
+        extra_of(&reply, reply::LOGPROBS),
         Some(vec![Logprob {
             token_ids: vec![1, 2],
             text: Some("Hi".to_owned()),
             logprobs: vec![-0.1, -0.2],
         }])
     );
-    assert!(CohereExtras::from_reply(&Api::from_static("cohere.chat"), &json!({"id": 7})).is_err());
-}
-
-/// An empty `logprobs` list reads as none, as every provider's extras read it.
-#[test]
-fn empty_logprobs_read_as_none() {
-    let extras = CohereExtras::from_reply(
-        &Api::from_static("cohere.chat"),
-        &json!({"id": "r-1", "logprobs": []}),
-    )
-    .expect("the reply reads");
-    assert_eq!(extras.logprobs, None);
+    let mistyped = raw_reply(
+        "cohere.chat",
+        CohereExt::PROVIDER,
+        json!({"id": 7, "logprobs": []}),
+    );
+    assert!(mistyped.extra(reply::ID).is_err());
+    assert_eq!(extra_of(&mistyped, reply::LOGPROBS), None);
 }

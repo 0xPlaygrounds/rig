@@ -1,4 +1,4 @@
-//! The provider-options layer and typed reply extras, through test-only
+//! The provider-options layer and typed reply keys, through test-only
 //! keys for a fake provider with two routes, `fake.chat` and
 //! `fake.responses`, and the typed keys of real providers.
 
@@ -62,29 +62,12 @@ const TRUNCATION: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["tr
 const SUMMARY: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["reasoning", "summary"]);
 const MODE: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["reasoning", "mode"]);
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
-struct FakeExtras {
-    route: String,
-    cost: Option<f64>,
-}
-
-impl ReplyExtras for FakeExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            route: api.as_str().to_owned(),
-            cost: Option::<f64>::deserialize(raw.get("cost").unwrap_or(&Value::Null))?,
-        })
-    }
-}
-
 impl ProviderExtension for Fake {
     const PROVIDER: &'static str = "fake";
-    type Extras = FakeExtras;
 }
 
 impl ProviderExtension for Other {
     const PROVIDER: &'static str = "other";
-    type Extras = FakeExtras;
 }
 
 /// A value whose `Serialize` fails.
@@ -651,22 +634,6 @@ fn reply(provider: &str, raw: Value) -> CompletionResponse {
     )
 }
 
-#[test]
-fn extras_are_read_only_from_the_providers_own_reply() {
-    let reply = reply("fake", json!({"cost": 0.25}));
-    let extras = reply
-        .extras::<Fake>()
-        .map(|extras| extras.unwrap_or_else(|error| panic!("{error}")));
-    assert_eq!(
-        extras,
-        Some(FakeExtras {
-            route: "fake.responses".to_owned(),
-            cost: Some(0.25),
-        })
-    );
-    assert!(reply.extras::<Other>().is_none());
-}
-
 const COST: Extra<FakeShared, f64> = Extra::new(FakeShared(()), &["usage", "cost"]);
 const FIRST_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "0"]);
 const ALL_TAGS: Extra<FakeShared, Vec<String>> = Extra::new(FakeShared(()), &["tags"]);
@@ -714,38 +681,6 @@ fn a_reply_key_reads_its_field_of_its_providers_reply_on_its_routes() {
             .extra(COST)
             .is_err()
     );
-}
-
-#[test]
-fn extras_of_the_wrong_shape_are_an_error() {
-    let reply = reply("fake", json!({"cost": "free"}));
-    assert!(matches!(reply.extras::<Fake>(), Some(Err(_))));
-}
-
-#[test]
-fn lossy_extras_are_the_view_or_the_empty_one() {
-    let own = reply("fake", json!({"cost": 0.25}));
-    assert_eq!(
-        own.extras_lossy::<Fake>(),
-        FakeExtras {
-            route: "fake.responses".to_owned(),
-            cost: Some(0.25),
-        }
-    );
-    assert_eq!(own.extras_lossy::<Other>(), FakeExtras::default());
-
-    let capture = crate::test_utils::TraceCapture::default();
-    let wrong = reply("fake", json!({"cost": "free"}));
-    let extras =
-        tracing::subscriber::with_default(capture.subscriber(), || wrong.extras_lossy::<Fake>());
-    assert_eq!(extras, FakeExtras::default());
-    let logged = capture
-        .events()
-        .into_iter()
-        .filter(|event| event.level == tracing::Level::DEBUG)
-        .filter(|event| event.fields.get("provider") == Some(&json!("fake")))
-        .count();
-    assert_eq!(logged, 1);
 }
 
 /// A request and what carries one stay unwind safe with provider options

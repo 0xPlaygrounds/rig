@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::completion::{
@@ -10,6 +10,7 @@ use crate::message::ToolName;
 use crate::operation::Completion;
 use crate::providers::ollama::OllamaConfig;
 use crate::test_utils::json_body;
+use crate::test_utils::provider_extensions::{extra_of, raw_reply};
 use crate::wire::{Encoded, Mode, Operation, Wire};
 
 const MODEL: &str = "qwen3:8b";
@@ -255,12 +256,14 @@ fn extras_read_the_logprobs_of_a_native_reply() {
             "top_logprobs": [{"token": "Hello", "logprob": -1.5, "bytes": [72]}]
         }]
     });
-    let extras =
-        OllamaExtras::from_reply(&Api::from_static("ollama.chat"), &raw).expect("the reply reads");
-    assert_eq!(extras.done_reason.as_deref(), Some("stop"));
-    assert_eq!(extras.eval_count, Some(1));
+    let reply = raw_reply("ollama.chat", OllamaExt::PROVIDER, raw);
     assert_eq!(
-        extras.logprobs,
+        extra_of(&reply, reply::DONE_REASON).as_deref(),
+        Some("stop")
+    );
+    assert_eq!(extra_of(&reply, reply::EVAL_COUNT), Some(1));
+    assert_eq!(
+        extra_of(&reply, reply::LOGPROBS),
         Some(vec![Logprob {
             token: Some("Hi".to_owned()),
             logprob: Some(-0.25),
@@ -273,11 +276,14 @@ fn extras_read_the_logprobs_of_a_native_reply() {
             }]),
         }])
     );
-    assert!(
-        OllamaExtras::from_reply(
-            &Api::from_static("ollama.chat"),
-            &json!({"eval_count": "x"})
-        )
-        .is_err()
+    let mistyped = raw_reply(
+        "ollama.chat",
+        OllamaExt::PROVIDER,
+        json!({"eval_count": "x", "model": "qwen3:4b"}),
+    );
+    assert!(mistyped.extra(reply::EVAL_COUNT).is_err());
+    assert_eq!(
+        extra_of(&mistyped, reply::MODEL).as_deref(),
+        Some("qwen3:4b")
     );
 }

@@ -1,10 +1,10 @@
-//! DeepSeek's extras read from a recorded unary reply. DeepSeek has no
+//! DeepSeek's reply keys read from a recorded unary reply. DeepSeek has no
 //! typed request option.
 
 use super::*;
 use crate::providers::openai::wire::{DEEPSEEK, OpenAIConfig};
 use crate::providers::openrouter::extension::reply as openrouter;
-use crate::test_utils::provider_extensions::{recorded_reply, reply_of};
+use crate::test_utils::provider_extensions::{extra_of, recorded_reply, reply_of};
 
 const MODEL: &str = crate::providers::deepseek::DEEPSEEK_FLASH;
 
@@ -15,15 +15,11 @@ async fn extras_from_a_unary_recording() {
         recorded_reply("deepseek", "portability_matrix/from_openai_responses", 0),
     )
     .await;
-    let extras = reply
-        .extras::<DeepSeekExt>()
-        .unwrap_or_else(|| panic!("a DeepSeek reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.prompt_cache_hit_tokens, Some(256));
-    assert_eq!(extras.prompt_cache_miss_tokens, Some(247));
-    assert_eq!(extras.reasoning_tokens, Some(25));
+    assert_eq!(extra_of(&reply, reply::PROMPT_CACHE_HIT_TOKENS), Some(256));
+    assert_eq!(extra_of(&reply, reply::PROMPT_CACHE_MISS_TOKENS), Some(247));
+    assert_eq!(extra_of(&reply, reply::REASONING_TOKENS), Some(25));
     assert_eq!(
-        extras.system_fingerprint.as_deref(),
+        extra_of(&reply, reply::SYSTEM_FINGERPRINT).as_deref(),
         Some("aeb56401ca74e127821c4f9126dcb669")
     );
     assert!(matches!(reply.extra(openrouter::COST), Ok(None)));
@@ -40,10 +36,15 @@ async fn extras_read_alike_from_a_recorded_stream() {
         "followup_hunt_matrix/{}_stop_sequence_reaches_the_wire_and_stops_generation";
     let wire = || OpenAIConfig::with_key(&DEEPSEEK, "key").chat(MODEL);
     let read = |reply: crate::completion::CompletionResponse| {
-        reply
-            .extras::<DeepSeekExt>()
-            .unwrap_or_else(|| panic!("a DeepSeek reply"))
-            .unwrap_or_else(|error| panic!("{error}"))
+        (
+            [
+                reply::PROMPT_CACHE_HIT_TOKENS,
+                reply::PROMPT_CACHE_MISS_TOKENS,
+                reply::REASONING_TOKENS,
+            ]
+            .map(|key| extra_of(&reply, key)),
+            extra_of(&reply, reply::SYSTEM_FINGERPRINT),
+        )
     };
     let streamed = read(
         streamed_reply_of(
@@ -60,6 +61,7 @@ async fn extras_read_alike_from_a_recorded_stream() {
         .await,
     );
     assert_eq!(streamed, unary);
-    assert!(streamed.prompt_cache_hit_tokens.is_some());
-    assert!(streamed.prompt_cache_miss_tokens.is_some());
+    let [hit, miss, _] = streamed.0;
+    assert!(hit.is_some());
+    assert!(miss.is_some());
 }

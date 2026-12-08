@@ -1458,13 +1458,13 @@ mod catalog_validation {
 }
 
 mod typed_extras_unary {
-    //! Vendor reply fields read through `extra(key)` or `extras::<P>()` from recorded unary
+    //! Vendor reply fields read through `extra(key)` from recorded unary
     //! replies, with no indexing into `raw`.
 
     use rig::completion::{CompletionRequest, CompletionResponse};
     use rig::driver::Transport;
     use rig::providers::deepseek::DEEPSEEK_FLASH;
-    use rig::providers::deepseek::extension::DeepSeekExt;
+    use rig::providers::deepseek::extension::reply as deepseek_keys;
     use rig::providers::openai::wire::{Chat, DEEPSEEK, OPENROUTER, OpenAIConfig};
     use rig::providers::openrouter::extension::reply;
     use rig::test_utils::RecordingHttpClient;
@@ -1531,7 +1531,10 @@ mod typed_extras_unary {
             Some(2.7e-6)
         );
         assert_eq!(read(reply::NATIVE_FINISH_REASON).as_deref(), Some("stop"));
-        assert!(openrouter_reply.extras::<DeepSeekExt>().is_none());
+        assert!(matches!(
+            openrouter_reply.extra(deepseek_keys::PROMPT_CACHE_HIT_TOKENS),
+            Ok(None)
+        ));
 
         let deepseek_reply = unary(
             deepseek(),
@@ -1539,20 +1542,22 @@ mod typed_extras_unary {
             prompt(),
         )
         .await;
-        let extras = deepseek_reply
-            .extras::<DeepSeekExt>()
-            .expect("a DeepSeek reply has DeepSeek extras")
-            .expect("the extras deserialize");
-        assert_eq!(extras.prompt_cache_hit_tokens, Some(256));
-        assert_eq!(extras.prompt_cache_miss_tokens, Some(247));
+        assert_eq!(
+            [
+                deepseek_keys::PROMPT_CACHE_HIT_TOKENS,
+                deepseek_keys::PROMPT_CACHE_MISS_TOKENS,
+            ]
+            .map(|key| deepseek_reply.extra(key).expect("the field reads")),
+            [Some(256), Some(247)]
+        );
         assert!(matches!(deepseek_reply.extra(reply::COST), Ok(None)));
     }
 }
 
 mod anthropic_extras_both_ways {
-    //! Anthropic's extras from recorded pairs, one prompt answered unary and
-    //! streamed: a streamed reply's `raw` is the unary `Message`, so one
-    //! `Extras` type reads both.
+    //! Anthropic's reply keys from recorded pairs, one prompt answered unary
+    //! and streamed: a streamed reply's `raw` is the unary `Message`, so one
+    //! key reads both.
 
     use bytes::Bytes;
     use futures::StreamExt;
@@ -1653,14 +1658,14 @@ mod anthropic_extras_both_ways {
 }
 
 mod typed_extras_streamed {
-    //! The same extras from recorded streams: a streamed reply's `raw` is the
-    //! unary document, so one `Extras` type reads both.
+    //! The same reply keys from recorded streams: a streamed reply's `raw` is
+    //! the unary document, so one key reads both.
 
     use bytes::Bytes;
     use futures::StreamExt;
     use rig::completion::{CompletionRequest, CompletionResponse};
     use rig::driver::Transport;
-    use rig::providers::deepseek::extension::DeepSeekExt;
+    use rig::providers::deepseek::extension::reply as deepseek_keys;
     use rig::providers::openrouter::extension::reply;
     use rig::test_utils::MockStreamingClient;
     use rig_core::operation::Completion;
@@ -1737,12 +1742,14 @@ mod typed_extras_streamed {
             prompt(),
         )
         .await;
-        let extras = deepseek_reply
-            .extras::<DeepSeekExt>()
-            .expect("a DeepSeek reply has DeepSeek extras")
-            .expect("the extras deserialize");
-        assert_eq!(extras.prompt_cache_hit_tokens, Some(4864));
-        assert_eq!(extras.prompt_cache_miss_tokens, Some(202));
+        assert_eq!(
+            [
+                deepseek_keys::PROMPT_CACHE_HIT_TOKENS,
+                deepseek_keys::PROMPT_CACHE_MISS_TOKENS,
+            ]
+            .map(|key| deepseek_reply.extra(key).expect("the field reads")),
+            [Some(4864), Some(202)]
+        );
     }
 }
 

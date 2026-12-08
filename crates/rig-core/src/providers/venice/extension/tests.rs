@@ -8,7 +8,7 @@ use super::*;
 use crate::completion::ProviderOptions;
 use crate::providers::openai::wire::{Chat, OpenAIConfig, VENICE};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, extra_of, recorded_reply, reply_of,
 };
 
 fn chat_wire() -> Chat {
@@ -77,14 +77,10 @@ async fn extras_from_a_unary_recording() {
         recorded_reply("venice", "agent/completion_smoke", 0),
     )
     .await;
-    let extras = reply
-        .extras::<VeniceExt>()
-        .unwrap_or_else(|| panic!("a Venice reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    let cost = extras.cost.unwrap_or_default();
+    let cost = extra_of(&reply, reply::COST).unwrap_or_default();
     assert_eq!(cost.usd, Some(0.0002562));
     assert_eq!(cost.diem, Some(0.0));
-    let echo = extras.venice_parameters.unwrap_or_default();
+    let echo = extra_of(&reply, reply::VENICE_PARAMETERS).unwrap_or_default();
     assert_eq!(echo.enable_e2ee, Some(true));
     assert_eq!(echo.include_venice_system_prompt, Some(true));
     assert_eq!(echo.enable_web_search, Some(WebSearchMode::Off));
@@ -101,10 +97,10 @@ async fn extras_read_alike_from_a_recorded_stream() {
 
     const SCENARIO: &str = "turn_termination_matrix/{}_truncated_turn_reports_length_and_cap";
     let read = |reply: crate::completion::CompletionResponse| {
-        reply
-            .extras::<VeniceExt>()
-            .unwrap_or_else(|| panic!("a Venice reply"))
-            .unwrap_or_else(|error| panic!("{error}"))
+        (
+            extra_of(&reply, reply::COST),
+            extra_of(&reply, reply::VENICE_PARAMETERS),
+        )
     };
     let streamed = read(
         streamed_reply_of(
@@ -120,8 +116,8 @@ async fn extras_read_alike_from_a_recorded_stream() {
         )
         .await,
     );
-    assert!(streamed.cost.is_some());
-    assert_eq!(streamed.cost, unary.cost);
-    assert!(unary.venice_parameters.is_some());
-    assert_eq!(streamed.venice_parameters, None);
+    assert!(streamed.0.is_some());
+    assert_eq!(streamed.0, unary.0);
+    assert!(unary.1.is_some());
+    assert_eq!(streamed.1, None);
 }

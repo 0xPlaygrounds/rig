@@ -9,7 +9,7 @@ use crate::completion::{CompletionRequest, OnUnsupported, ProviderOptions};
 use crate::error::ProviderError;
 use crate::providers::openai::wire::{Chat, GROQ, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, encoded_body, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, encoded_body, extra_of, recorded_reply, reply_of,
 };
 use crate::wire::Mode;
 
@@ -159,25 +159,26 @@ async fn extras_from_a_unary_recording() {
         ),
     )
     .await;
-    let extras = reply
-        .extras::<GroqExt>()
-        .unwrap_or_else(|| panic!("a Groq reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
-        extras
-            .x_groq
+        extra_of(&reply, reply::X_GROQ)
             .as_ref()
             .and_then(|envelope| envelope.get("id")),
         Some(&json!("req_01m36hjf21egaasf8cq1afm781"))
     );
-    assert_eq!(extras.queue_time, Some(0.004410393));
-    assert_eq!(extras.prompt_time, Some(0.003381439));
-    assert_eq!(extras.completion_time, Some(0.088502995));
-    assert_eq!(extras.total_time, Some(0.091884434));
-    assert_eq!(extras.service_tier.as_deref(), Some("on_demand"));
-    assert_eq!(extras.usage_breakdown, None);
-    assert_eq!(extras.system_fingerprint.as_deref(), Some("fp_57c7e760a9"));
-    assert_eq!(extras.executed_tools, None);
+    assert_eq!(extra_of(&reply, reply::QUEUE_TIME), Some(0.004410393));
+    assert_eq!(extra_of(&reply, reply::PROMPT_TIME), Some(0.003381439));
+    assert_eq!(extra_of(&reply, reply::COMPLETION_TIME), Some(0.088502995));
+    assert_eq!(extra_of(&reply, reply::TOTAL_TIME), Some(0.091884434));
+    assert_eq!(
+        extra_of(&reply, reply::SERVICE_TIER).as_deref(),
+        Some("on_demand")
+    );
+    assert_eq!(extra_of(&reply, reply::USAGE_BREAKDOWN), None);
+    assert_eq!(
+        extra_of(&reply, reply::SYSTEM_FINGERPRINT).as_deref(),
+        Some("fp_57c7e760a9")
+    );
+    assert_eq!(extra_of(&reply, reply::EXECUTED_TOOLS), None);
 }
 
 /// A stream's `raw` is the unary document: the recorded stream's extras
@@ -189,10 +190,11 @@ async fn extras_read_alike_from_a_recorded_stream() {
 
     const SCENARIO: &str = "agent_tool_sessions/parallel_tool_calls_single_turn_{}";
     let read = |reply: crate::completion::CompletionResponse| {
-        reply
-            .extras::<GroqExt>()
-            .unwrap_or_else(|| panic!("a Groq reply"))
-            .unwrap_or_else(|error| panic!("{error}"))
+        (
+            extra_of(&reply, reply::X_GROQ),
+            [reply::QUEUE_TIME, reply::TOTAL_TIME].map(|key| extra_of(&reply, key)),
+            [reply::SERVICE_TIER, reply::SYSTEM_FINGERPRINT].map(|key| extra_of(&reply, key)),
+        )
     };
     let streamed = read(
         streamed_reply_of(
@@ -208,10 +210,9 @@ async fn extras_read_alike_from_a_recorded_stream() {
         )
         .await,
     );
-    for extras in [&streamed, &unary] {
-        assert!(extras.x_groq.is_some());
-        assert!(extras.queue_time.is_some() && extras.total_time.is_some());
+    for (x_groq, times, _) in [&streamed, &unary] {
+        assert!(x_groq.is_some());
+        assert!(times.iter().all(Option::is_some));
     }
-    assert_eq!(streamed.service_tier, unary.service_tier);
-    assert_eq!(streamed.system_fingerprint, unary.system_fingerprint);
+    assert_eq!(streamed.2, unary.2);
 }

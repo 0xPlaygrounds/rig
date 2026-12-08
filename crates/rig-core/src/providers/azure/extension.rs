@@ -1,4 +1,4 @@
-//! Azure OpenAI's typed request options and reply extras, on Chat
+//! Azure OpenAI's typed request options and reply keys, on Chat
 //! Completions: OpenAI's Chat keys, re-exported here bound to
 //! [`AzureExt`], and Azure's own data sources. Its reply keys are in
 //! [`reply`].
@@ -26,7 +26,6 @@ pub struct AzureExt;
 
 impl ProviderExtension for AzureExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = ();
 }
 
 impl Supports<OpenAiChat> for AzureExt {

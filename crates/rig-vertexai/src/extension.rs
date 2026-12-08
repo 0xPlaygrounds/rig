@@ -1,4 +1,4 @@
-//! Typed request options and reply extras for Vertex AI, keyed by
+//! Typed request options and reply keys for Vertex AI, keyed by
 //! `"vertexai"`. Vertex AI takes the Gemini API's [`GenerationConfig`]
 //! keys, re-exported here bound to [`VertexExt`], and its own [`Vertex`]
 //! keys; the keys in [`reply`] read its reply.
@@ -32,7 +32,6 @@ pub struct VertexExt;
 
 impl ProviderExtension for VertexExt {
     const PROVIDER: &'static str = crate::types::completion_response::PROVIDER_NAME;
-    type Extras = ();
 }
 
 impl Supports<GenerationConfig> for VertexExt {

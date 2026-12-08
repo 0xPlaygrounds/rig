@@ -8,7 +8,7 @@ use super::*;
 use crate::completion::ProviderOptions;
 use crate::providers::openai::wire::{Chat, MISTRAL, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, extra_of, recorded_reply, reply_of,
 };
 
 fn chat_wire(model: &str) -> Chat {
@@ -63,14 +63,13 @@ async fn extras_from_a_unary_recording() {
         ),
     )
     .await;
-    let extras = reply
-        .extras::<MistralExt>()
-        .unwrap_or_else(|| panic!("a Mistral reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.service_tier.as_deref(), Some("standard"));
-    assert_eq!(extras.prompt_audio_seconds, Some(5));
-    assert_eq!(extras.num_cached_tokens, None);
-    let details = extras.prompt_tokens_details.unwrap_or_default();
+    assert_eq!(
+        extra_of(&reply, reply::SERVICE_TIER).as_deref(),
+        Some("standard")
+    );
+    assert_eq!(extra_of(&reply, reply::PROMPT_AUDIO_SECONDS), Some(5));
+    assert_eq!(extra_of(&reply, reply::NUM_CACHED_TOKENS), None);
+    let details = extra_of(&reply, reply::PROMPT_TOKENS_DETAILS).unwrap_or_default();
     assert_eq!(details.audio_tokens, Some(375));
     assert_eq!(details.cached_tokens, Some(9));
 }
@@ -83,10 +82,12 @@ async fn extras_read_alike_from_a_recorded_stream() {
     use crate::test_utils::provider_extensions::{recorded_reply, streamed_reply_of};
 
     let read = |reply: crate::completion::CompletionResponse| {
-        reply
-            .extras::<MistralExt>()
-            .unwrap_or_else(|| panic!("a Mistral reply"))
-            .unwrap_or_else(|error| panic!("{error}"))
+        (
+            extra_of(&reply, reply::SERVICE_TIER),
+            [reply::PROMPT_AUDIO_SECONDS, reply::NUM_CACHED_TOKENS]
+                .map(|key| extra_of(&reply, key)),
+            extra_of(&reply, reply::PROMPT_TOKENS_DETAILS),
+        )
     };
     let streamed = read(
         streamed_reply_of(
@@ -102,8 +103,7 @@ async fn extras_read_alike_from_a_recorded_stream() {
         )
         .await,
     );
-    assert_eq!(streamed.service_tier, unary.service_tier);
-    assert_eq!(streamed.prompt_audio_seconds, unary.prompt_audio_seconds);
-    assert_eq!(streamed.num_cached_tokens, unary.num_cached_tokens);
-    assert!(streamed.prompt_tokens_details.is_some());
+    assert_eq!(streamed.0, unary.0);
+    assert_eq!(streamed.1, unary.1);
+    assert!(streamed.2.is_some());
 }

@@ -1,4 +1,4 @@
-//! Typed request options and reply extras for the Gemini gRPC API, keyed by
+//! Typed request options and reply keys for the Gemini gRPC API, keyed by
 //! `"gemini-grpc"`. It takes the Gemini API's shared, `generationConfig` and
 //! GenerateContent keys. The ones its proto declares are re-exported here,
 //! bound to [`GeminiGrpcExt`]; the wire refuses the shared `store` and
@@ -29,7 +29,6 @@ pub struct GeminiGrpcExt;
 
 impl ProviderExtension for GeminiGrpcExt {
     const PROVIDER: &'static str = crate::completion::PROVIDER_NAME;
-    type Extras = ();
 }
 
 impl Supports<GeminiShared> for GeminiGrpcExt {

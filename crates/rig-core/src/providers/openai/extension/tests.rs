@@ -11,6 +11,7 @@ use crate::completion::{CompletionRequest, OnUnsupported, ProviderOptions, Reaso
 use crate::providers::openai::completion::{GPT_4_1_MINI, GPT_6_SOL};
 use crate::providers::openai::wire::{OPENAI, OpenAIConfig};
 use crate::test_utils::TraceCapture;
+use crate::test_utils::provider_extensions::extra_of;
 use crate::test_utils::provider_extensions::{
     assert_keys_reserve_no_leaf, body_of, encoded_body, recorded_reply, reply_of,
 };
@@ -183,24 +184,17 @@ async fn chat_extras_from_a_unary_recording() {
     )
     .await;
     assert_eq!(
-        read(&reply, reply::SERVICE_TIER).as_deref(),
+        extra_of(&reply, reply::SERVICE_TIER).as_deref(),
         Some("default")
     );
-    assert_eq!(read(&reply, reply::SYSTEM_FINGERPRINT), None);
-    let completion = read(&reply, reply::COMPLETION_TOKENS_DETAILS).unwrap_or_default();
+    assert_eq!(extra_of(&reply, reply::SYSTEM_FINGERPRINT), None);
+    let completion = extra_of(&reply, reply::COMPLETION_TOKENS_DETAILS).unwrap_or_default();
     assert_eq!(completion.reasoning_tokens, Some(64));
     assert_eq!(completion.accepted_prediction_tokens, Some(0));
-    let prompt = read(&reply, reply::PROMPT_TOKENS_DETAILS).unwrap_or_default();
+    let prompt = extra_of(&reply, reply::PROMPT_TOKENS_DETAILS).unwrap_or_default();
     assert_eq!(prompt.cached_tokens, Some(0));
     assert_eq!(prompt.audio_tokens, Some(0));
-    assert_eq!(read(&reply, reply::REASONING_EFFORT), None);
-}
-
-fn read<K: crate::completion::ExtraKey>(
-    reply: &crate::completion::CompletionResponse,
-    key: K,
-) -> Option<K::Value> {
-    reply.extra(key).unwrap_or_else(|error| panic!("{error}"))
+    assert_eq!(extra_of(&reply, reply::REASONING_EFFORT), None);
 }
 
 /// The shared keys serialize under `"*"`, and no section is sent for a
@@ -233,9 +227,12 @@ fn a_text_reasoning_reads_as_no_reasoning() {
         crate::message::Origin::new("openai.responses", OpenAiExt::PROVIDER, "gpt-5"),
         json!({"reasoning": "thought about it", "service_tier": "flex", "output": []}),
     );
-    assert_eq!(read(&reply, reply::SERVICE_TIER).as_deref(), Some("flex"));
-    assert_eq!(read(&reply, reply::REASONING_EFFORT), None);
-    assert_eq!(read(&reply, reply::PHASES), None);
+    assert_eq!(
+        extra_of(&reply, reply::SERVICE_TIER).as_deref(),
+        Some("flex")
+    );
+    assert_eq!(extra_of(&reply, reply::REASONING_EFFORT), None);
+    assert_eq!(extra_of(&reply, reply::PHASES), None);
 }
 
 /// A stream's `raw` is the unary document, so the extras of the recorded
@@ -246,11 +243,11 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
 
     let fields = |reply: crate::completion::CompletionResponse| {
         (
-            read(&reply, reply::SERVICE_TIER),
-            read(&reply, reply::SYSTEM_FINGERPRINT),
-            read(&reply, reply::PROMPT_TOKENS_DETAILS),
-            read(&reply, reply::COMPLETION_TOKENS_DETAILS),
-            read(&reply, reply::ANNOTATIONS),
+            extra_of(&reply, reply::SERVICE_TIER),
+            extra_of(&reply, reply::SYSTEM_FINGERPRINT),
+            extra_of(&reply, reply::PROMPT_TOKENS_DETAILS),
+            extra_of(&reply, reply::COMPLETION_TOKENS_DETAILS),
+            extra_of(&reply, reply::ANNOTATIONS),
         )
     };
     let streamed = fields(
@@ -280,7 +277,6 @@ struct GatewayExt;
 
 impl ProviderExtension for GatewayExt {
     const PROVIDER: &'static str = "gateway";
-    type Extras = ();
 }
 
 impl Supports<OpenAiChat> for GatewayExt {

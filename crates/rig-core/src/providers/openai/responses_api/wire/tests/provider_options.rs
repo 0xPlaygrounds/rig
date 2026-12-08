@@ -6,7 +6,7 @@
 use super::*;
 use crate::completion::options::{CacheRetention, Effort, GenerationOptions, OnUnsupported};
 use crate::completion::{ProviderOptions, ReplayTarget};
-use crate::providers::chatgpt::extension::{self as backend, ChatGptExt, ChatGptExtras};
+use crate::providers::chatgpt::extension as backend;
 use crate::providers::openai::extension::responses::TOP_LOGPROBS;
 use crate::providers::openai::extension::{
     ACCESS_PROGRAMS, AccessPrograms, BACKGROUND, CONTEXT_MANAGEMENT, CONVERSATION,
@@ -17,6 +17,7 @@ use crate::providers::openai::extension::{
 };
 use crate::providers::openai::responses_api::Delivery;
 use crate::providers::openai::{GPT_5_6, GPT_5_6_SOL, GPT_6_SOL};
+use crate::test_utils::provider_extensions::extra_of;
 use serde_json::{Value, json};
 
 fn gpt_6() -> Responses {
@@ -505,13 +506,6 @@ fn prompt_cache_options_serialize_at_request_top_level() {
 // ── extras from recorded replies ───────────────────────────────────────
 
 /// The value `key` reads from `response`.
-fn read<K: completion::ExtraKey>(
-    response: &completion::CompletionResponse,
-    key: K,
-) -> Option<K::Value> {
-    response.extra(key).expect("the reply holds the field")
-}
-
 /// The recorded pro-mode reply: its tier, effective reasoning, retention,
 /// message phase and payer. A Chat key reads nothing from it.
 #[tokio::test]
@@ -520,40 +514,40 @@ async fn openai_extras_from_a_unary_recording() {
     let response = folded_unary(OpenAIConfig::new("test-key").responses(GPT_5_6_SOL), &body).await;
 
     assert_eq!(
-        read(&response, reply::SERVICE_TIER).as_deref(),
+        extra_of(&response, reply::SERVICE_TIER).as_deref(),
         Some("default")
     );
     assert_eq!(
-        read(&response, reply::REASONING_EFFORT).as_deref(),
+        extra_of(&response, reply::REASONING_EFFORT).as_deref(),
         Some("high")
     );
-    assert_eq!(read(&response, reply::REASONING_SUMMARY), None);
+    assert_eq!(extra_of(&response, reply::REASONING_SUMMARY), None);
     assert_eq!(
-        read(&response, reply::REASONING_MODE).as_deref(),
+        extra_of(&response, reply::REASONING_MODE).as_deref(),
         Some("pro")
     );
     assert_eq!(
-        read(&response, reply::REASONING_CONTEXT).as_deref(),
+        extra_of(&response, reply::REASONING_CONTEXT).as_deref(),
         Some("all_turns")
     );
     assert_eq!(
-        read(&response, reply::PROMPT_CACHE_RETENTION).as_deref(),
+        extra_of(&response, reply::PROMPT_CACHE_RETENTION).as_deref(),
         Some("24h")
     );
-    assert_eq!(read(&response, reply::INCOMPLETE_REASON), None);
+    assert_eq!(extra_of(&response, reply::INCOMPLETE_REASON), None);
     assert_eq!(
-        read(&response, reply::PHASES),
+        extra_of(&response, reply::PHASES),
         Some(vec![ItemPhase {
             id: "msg_01482f6e798b81cc006ab396ad536087d0bbd9124b114f5411".to_owned(),
             phase: Some("final_answer".to_owned()),
         }])
     );
     assert_eq!(
-        read(&response, reply::BILLING_PAYER).as_deref(),
+        extra_of(&response, reply::BILLING_PAYER).as_deref(),
         Some("developer")
     );
-    assert_eq!(read(&response, reply::SYSTEM_FINGERPRINT), None);
-    assert!(response.extras::<ChatGptExt>().is_none());
+    assert_eq!(extra_of(&response, reply::SYSTEM_FINGERPRINT), None);
+    assert_eq!(extra_of(&response, backend::reply::SERVICE_TIER), None);
 }
 
 /// A reply capped by its output limit, whose only item is reasoning.
@@ -563,32 +557,32 @@ async fn openai_extras_of_an_incomplete_unary_recording() {
     let response = folded_unary(gpt_6(), &body).await;
 
     assert_eq!(
-        read(&response, reply::INCOMPLETE_REASON).as_deref(),
+        extra_of(&response, reply::INCOMPLETE_REASON).as_deref(),
         Some("max_output_tokens")
     );
     assert_eq!(
-        read(&response, reply::REASONING_EFFORT).as_deref(),
+        extra_of(&response, reply::REASONING_EFFORT).as_deref(),
         Some("low")
     );
     assert_eq!(
-        read(&response, reply::REASONING_SUMMARY).as_deref(),
+        extra_of(&response, reply::REASONING_SUMMARY).as_deref(),
         Some("detailed")
     );
     assert_eq!(
-        read(&response, reply::REASONING_MODE).as_deref(),
+        extra_of(&response, reply::REASONING_MODE).as_deref(),
         Some("standard")
     );
     assert_eq!(
-        read(&response, reply::REASONING_CONTEXT).as_deref(),
+        extra_of(&response, reply::REASONING_CONTEXT).as_deref(),
         Some("current_turn")
     );
     assert_eq!(
-        read(&response, reply::PROMPT_CACHE_RETENTION).as_deref(),
+        extra_of(&response, reply::PROMPT_CACHE_RETENTION).as_deref(),
         Some("in_memory")
     );
-    assert_eq!(read(&response, reply::PHASES), None);
+    assert_eq!(extra_of(&response, reply::PHASES), None);
     assert_eq!(
-        read(&response, reply::BILLING_PAYER).as_deref(),
+        extra_of(&response, reply::BILLING_PAYER).as_deref(),
         Some("developer")
     );
 }
@@ -601,24 +595,30 @@ async fn chatgpt_extras_from_a_unary_recording() {
     let sse = cassette_body("chatgpt/codex_sessions/long_history_replay_nonstreaming.yaml");
     let response = folded_unary(chatgpt(), &sse).await;
 
-    let extras = response
-        .extras::<ChatGptExt>()
-        .expect("the reply is ChatGPT's")
-        .expect("the reply holds the extras");
+    let chatgpt = |key| extra_of(&response, key);
     assert_eq!(
-        extras,
-        ChatGptExtras {
-            service_tier: Some("default".to_owned()),
-            reasoning_effort: Some("none".to_owned()),
-            reasoning_summary: None,
-            reasoning_mode: Some("standard".to_owned()),
-            reasoning_context: Some("current_turn".to_owned()),
-            prompt_cache_retention: Some("24h".to_owned()),
-            incomplete_reason: None,
-            phases: None,
-        }
+        [
+            backend::reply::SERVICE_TIER,
+            backend::reply::REASONING_EFFORT,
+            backend::reply::REASONING_SUMMARY,
+            backend::reply::REASONING_MODE,
+            backend::reply::REASONING_CONTEXT,
+            backend::reply::PROMPT_CACHE_RETENTION,
+            backend::reply::INCOMPLETE_REASON,
+        ]
+        .map(chatgpt),
+        [
+            Some("default".to_owned()),
+            Some("none".to_owned()),
+            None,
+            Some("standard".to_owned()),
+            Some("current_turn".to_owned()),
+            Some("24h".to_owned()),
+            None,
+        ]
     );
-    assert_eq!(read(&response, reply::SERVICE_TIER), None);
+    assert_eq!(extra_of(&response, backend::reply::PHASES), None);
+    assert_eq!(extra_of(&response, reply::SERVICE_TIER), None);
 }
 
 /// One prompt answered unary and streamed: every field reads the same from
@@ -644,23 +644,23 @@ async fn openai_extras_read_the_same_from_streamed_and_unary_recordings() {
             reply::PROMPT_CACHE_RETENTION.on(),
             reply::INCOMPLETE_REASON.on(),
         ]
-        .map(|key| read(response, key))
+        .map(|key| extra_of(response, key))
     };
 
     assert_eq!(
-        read(&from_body, reply::BILLING_PAYER).as_deref(),
+        extra_of(&from_body, reply::BILLING_PAYER).as_deref(),
         Some("developer")
     );
-    assert_eq!(read(&from_stream, reply::BILLING_PAYER), None);
+    assert_eq!(extra_of(&from_stream, reply::BILLING_PAYER), None);
     assert_eq!(
-        read(&from_stream, reply::SERVICE_TIER).as_deref(),
+        extra_of(&from_stream, reply::SERVICE_TIER).as_deref(),
         Some("default")
     );
     assert_eq!(
-        read(&from_stream, reply::PROMPT_CACHE_RETENTION).as_deref(),
+        extra_of(&from_stream, reply::PROMPT_CACHE_RETENTION).as_deref(),
         Some("in_memory")
     );
-    let phases = |response| read(response, reply::PHASES).as_ref().map(Vec::len);
+    let phases = |response| extra_of(response, reply::PHASES).as_ref().map(Vec::len);
     assert_eq!(phases(&from_stream), Some(1));
     assert_eq!(phases(&from_body), Some(1));
     assert_eq!(fields(&from_body), fields(&from_stream));
@@ -672,17 +672,18 @@ async fn openai_extras_read_the_same_from_streamed_and_unary_recordings() {
 #[tokio::test]
 async fn chatgpt_extras_read_the_same_phases_from_both_paths() {
     let sse = cassette_body("chatgpt/codex_sessions/streamed_phase_round_trips_on_follow_up.yaml");
-    let extras = |response: completion::CompletionResponse| {
-        response
-            .extras::<ChatGptExt>()
-            .expect("the reply is ChatGPT's")
-            .expect("the reply holds the extras")
+    let fields = |response: completion::CompletionResponse| {
+        (
+            extra_of(&response, backend::reply::PHASES),
+            extra_of(&response, backend::reply::SERVICE_TIER),
+            extra_of(&response, backend::reply::REASONING_EFFORT),
+        )
     };
-    let from_body = extras(folded_unary(chatgpt(), &sse).await);
-    let from_stream = extras(folded_stream(chatgpt(), &sse).await);
+    let from_body = fields(folded_unary(chatgpt(), &sse).await);
+    let from_stream = fields(folded_stream(chatgpt(), &sse).await);
 
     assert_eq!(
-        from_stream.phases,
+        from_stream.0,
         Some(vec![ItemPhase {
             id: "msg_0f892fbd3994996e016abc8bbc3e3c87d2913ed196f7d239c2".to_owned(),
             phase: Some("final_answer".to_owned()),

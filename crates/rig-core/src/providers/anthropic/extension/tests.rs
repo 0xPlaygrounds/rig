@@ -16,8 +16,9 @@ use crate::providers::anthropic::completion::{
     CLAUDE_SONNET_5_5,
 };
 use crate::providers::anthropic::wire::{
-    AnthropicConfig, Dialect, MINIMAX, Messages, ZAI, compatible,
+    AnthropicConfig, Dialect, MESSAGES_API, MINIMAX, Messages, ZAI, compatible,
 };
+use crate::test_utils::provider_extensions::extra_of;
 use crate::wire::{Body, Mode, Operation, Wire, WireFrame};
 
 fn wire(model: &str) -> Messages {
@@ -393,9 +394,9 @@ fn extras_read_speed_stop_details_and_a_leading_fallback() {
         json!({"stop_details": {"type": "refusal", "category": "cyber", "explanation": "no"}}),
     );
     let refused = folded(&wire(CLAUDE_OPUS_5_5), &refusal);
-    assert_eq!(read(&refused, reply::SPEED).as_deref(), Some("fast"));
+    assert_eq!(extra_of(&refused, reply::SPEED).as_deref(), Some("fast"));
     assert_eq!(
-        read(&refused, reply::STOP_DETAILS),
+        extra_of(&refused, reply::STOP_DETAILS),
         Some(StopDetails {
             kind: "refusal".to_owned(),
             category: Some("cyber".to_owned()),
@@ -403,11 +404,11 @@ fn extras_read_speed_stop_details_and_a_leading_fallback() {
         })
     );
     assert_eq!(
-        read(&refused, reply::FALLBACK_MODEL).as_deref(),
+        extra_of(&refused, reply::FALLBACK_MODEL).as_deref(),
         Some(CLAUDE_OPUS_4_8)
     );
     assert_eq!(
-        read(&refused, reply::STOP_REASON).as_deref(),
+        extra_of(&refused, reply::STOP_REASON).as_deref(),
         Some("end_turn")
     );
 
@@ -421,11 +422,11 @@ fn extras_read_speed_stop_details_and_a_leading_fallback() {
     );
     let late = on(late);
     assert_eq!(
-        read(&late, reply::FALLBACK_MODEL),
+        extra_of(&late, reply::FALLBACK_MODEL),
         None,
         "only a leading block switches"
     );
-    assert_eq!(read(&late, reply::SPEED), None);
+    assert_eq!(extra_of(&late, reply::SPEED), None);
 }
 
 /// A Messages reply of Anthropic's with `raw` as its document, unfolded.
@@ -439,10 +440,6 @@ fn on(raw: Value) -> CompletionResponse {
 }
 
 /// The value `key` reads from `response`.
-fn read<K: crate::completion::ExtraKey>(response: &CompletionResponse, key: K) -> Option<K::Value> {
-    response.extra(key).expect("the field reads")
-}
-
 /// Extras belong to the provider and route that produced the reply.
 #[test]
 fn extras_are_none_for_another_provider_or_route() {
@@ -452,14 +449,14 @@ fn extras_are_none_for_another_provider_or_route() {
         json!({}),
     );
     let gateway = AnthropicConfig::with_key(&MINIMAX, "sk-test").completion("MiniMax-M2.7");
-    assert_eq!(read(&folded(&gateway, &body), reply::STOP_REASON), None);
+    assert_eq!(extra_of(&folded(&gateway, &body), reply::STOP_REASON), None);
     let other_route = CompletionResponse::new(
         Vec::new(),
         crate::completion::Usage::new(),
         crate::message::Origin::new("openai.chat", AnthropicExt::PROVIDER, CLAUDE_OPUS_5_5),
         body,
     );
-    assert_eq!(read(&other_route, reply::STOP_REASON), None);
+    assert_eq!(extra_of(&other_route, reply::STOP_REASON), None);
 }
 
 /// A mistyped field is refused, never read as stating nothing. A parent
@@ -487,9 +484,9 @@ fn extras_refuse_a_mistyped_field() {
         json!({"content": "not a list"}),
     ] {
         let raw = on(raw);
-        assert_eq!(read(&raw, reply::SERVICE_TIER), None);
-        assert_eq!(read(&raw, reply::STOP_REASON), None);
-        assert_eq!(read(&raw, reply::FALLBACK_MODEL), None);
+        assert_eq!(extra_of(&raw, reply::SERVICE_TIER), None);
+        assert_eq!(extra_of(&raw, reply::STOP_REASON), None);
+        assert_eq!(extra_of(&raw, reply::FALLBACK_MODEL), None);
     }
 }
 

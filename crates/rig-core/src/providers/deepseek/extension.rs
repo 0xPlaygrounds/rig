@@ -1,21 +1,17 @@
-//! DeepSeek's typed reply extras. DeepSeek has no typed request option:
+//! DeepSeek's typed reply keys. DeepSeek has no typed request option:
 //! thinking and its effort are generation options.
 //!
 //! ```
 //! use rig_core::completion::CompletionResponse;
-//! use rig_core::providers::deepseek::extension::DeepSeekExt;
+//! use rig_core::providers::deepseek::extension::reply;
 //!
-//! fn cache_hits(reply: &CompletionResponse) -> Option<u64> {
-//!     reply.extras_lossy::<DeepSeekExt>().prompt_cache_hit_tokens
+//! fn cache_hits(response: &CompletionResponse) -> Option<u64> {
+//!     response.extra(reply::PROMPT_CACHE_HIT_TOKENS).ok().flatten()
 //! }
 //! # let _ = cache_hits;
 //! ```
 
-use serde_json::Value;
-
-use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
-use crate::message::Api;
+use crate::completion::{OptionSchema, ProviderExtension, SHARED, Supports};
 
 /// DeepSeek's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,35 +19,42 @@ pub struct DeepSeekExt;
 
 impl ProviderExtension for DeepSeekExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = DeepSeekExtras;
 }
 
-/// DeepSeek's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct DeepSeekExtras {
-    /// Prompt tokens read from the context cache.
-    pub prompt_cache_hit_tokens: Option<u64>,
-    /// Prompt tokens not in the context cache.
-    pub prompt_cache_miss_tokens: Option<u64>,
-    /// Completion tokens spent reasoning.
-    pub reasoning_tokens: Option<u64>,
-    /// The backend configuration's fingerprint.
-    pub system_fingerprint: Option<String>,
+/// The reply fields DeepSeek returns.
+#[derive(Clone, Copy, Debug)]
+pub struct DeepSeekReply(());
+
+impl Supports<DeepSeekReply> for DeepSeekExt {
+    const SECTION: &'static str = SHARED;
 }
 
-impl ReplyExtras for DeepSeekExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            prompt_cache_hit_tokens: reply_field(raw, "/usage/prompt_cache_hit_tokens")?,
-            prompt_cache_miss_tokens: reply_field(raw, "/usage/prompt_cache_miss_tokens")?,
-            reasoning_tokens: reply_field(
-                raw,
-                "/usage/completion_tokens_details/reasoning_tokens",
-            )?,
-            system_fingerprint: reply_field(raw, "/system_fingerprint")?,
-        })
-    }
+impl OptionSchema for DeepSeekReply {
+    type Provider = DeepSeekExt;
+}
+
+/// DeepSeek's reply keys.
+pub mod reply {
+    use super::DeepSeekReply;
+    use crate::completion::Extra;
+
+    /// `usage.prompt_cache_hit_tokens`: prompt tokens read from the context
+    /// cache.
+    pub const PROMPT_CACHE_HIT_TOKENS: Extra<DeepSeekReply, u64> =
+        Extra::new(DeepSeekReply(()), &["usage", "prompt_cache_hit_tokens"]);
+    /// `usage.prompt_cache_miss_tokens`: prompt tokens not in the context
+    /// cache.
+    pub const PROMPT_CACHE_MISS_TOKENS: Extra<DeepSeekReply, u64> =
+        Extra::new(DeepSeekReply(()), &["usage", "prompt_cache_miss_tokens"]);
+    /// `usage.completion_tokens_details.reasoning_tokens`: completion
+    /// tokens spent reasoning.
+    pub const REASONING_TOKENS: Extra<DeepSeekReply, u64> = Extra::new(
+        DeepSeekReply(()),
+        &["usage", "completion_tokens_details", "reasoning_tokens"],
+    );
+    /// `system_fingerprint`: the backend configuration's fingerprint.
+    pub const SYSTEM_FINGERPRINT: Extra<DeepSeekReply, String> =
+        Extra::new(DeepSeekReply(()), &["system_fingerprint"]);
 }
 
 #[cfg(test)]

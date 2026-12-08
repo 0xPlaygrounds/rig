@@ -1,27 +1,25 @@
-//! Perplexity's typed reply extras. Perplexity has no typed request
+//! Perplexity's typed reply keys. Perplexity has no typed request
 //! option: its Sonar Chat API was retired on 2026-09-27, so its request
 //! fields are left to `additional_params` and its replies are read from
 //! recordings.
 //!
 //! ```
 //! use rig_core::completion::CompletionResponse;
-//! use rig_core::providers::perplexity::extension::PerplexityExt;
+//! use rig_core::providers::perplexity::extension::reply;
 //!
-//! fn sources(reply: &CompletionResponse) -> Vec<String> {
-//!     reply
-//!         .extras_lossy::<PerplexityExt>()
-//!         .citations
+//! fn sources(response: &CompletionResponse) -> Vec<String> {
+//!     response
+//!         .extra(reply::CITATIONS)
+//!         .ok()
+//!         .flatten()
 //!         .unwrap_or_default()
 //! }
 //! # let _ = sources;
 //! ```
 
 use serde::Deserialize;
-use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
-use crate::message::Api;
+use crate::completion::{OptionSchema, ProviderExtension, SHARED, Supports};
 
 /// Perplexity's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,25 +27,46 @@ pub struct PerplexityExt;
 
 impl ProviderExtension for PerplexityExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = PerplexityExtras;
 }
 
-/// Perplexity's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PerplexityExtras {
-    /// The URLs the answer cites, in citation order.
-    pub citations: Option<Vec<String>>,
-    /// The search results the answer drew on.
-    pub search_results: Option<Vec<SearchResult>>,
-    /// The images the search returned.
-    pub images: Option<Vec<Value>>,
-    /// Follow-up questions Perplexity suggests.
-    pub related_questions: Option<Vec<String>>,
-    /// What the request cost.
-    pub cost: Option<PerplexityCost>,
-    /// How much search context went into the prompt.
-    pub search_context_size: Option<String>,
+/// The reply fields Perplexity returns.
+#[derive(Clone, Copy, Debug)]
+pub struct PerplexityReply(());
+
+impl Supports<PerplexityReply> for PerplexityExt {
+    const SECTION: &'static str = SHARED;
+}
+
+impl OptionSchema for PerplexityReply {
+    type Provider = PerplexityExt;
+}
+
+/// Perplexity's reply keys.
+pub mod reply {
+    use serde_json::Value;
+
+    use super::{PerplexityCost, PerplexityReply, SearchResult};
+    use crate::completion::Extra;
+
+    /// `citations`: the URLs the answer cites, in citation order.
+    pub const CITATIONS: Extra<PerplexityReply, Vec<String>> =
+        Extra::new(PerplexityReply(()), &["citations"]);
+    /// `search_results`: the search results the answer drew on.
+    pub const SEARCH_RESULTS: Extra<PerplexityReply, Vec<SearchResult>> =
+        Extra::new(PerplexityReply(()), &["search_results"]);
+    /// `images`: the images the search returned.
+    pub const IMAGES: Extra<PerplexityReply, Vec<Value>> =
+        Extra::new(PerplexityReply(()), &["images"]);
+    /// `related_questions`: follow-up questions Perplexity suggests.
+    pub const RELATED_QUESTIONS: Extra<PerplexityReply, Vec<String>> =
+        Extra::new(PerplexityReply(()), &["related_questions"]);
+    /// `usage.cost`: what the request cost.
+    pub const COST: Extra<PerplexityReply, PerplexityCost> =
+        Extra::new(PerplexityReply(()), &["usage", "cost"]);
+    /// `usage.search_context_size`: how much search context went into the
+    /// prompt.
+    pub const SEARCH_CONTEXT_SIZE: Extra<PerplexityReply, String> =
+        Extra::new(PerplexityReply(()), &["usage", "search_context_size"]);
 }
 
 /// One search result.
@@ -80,19 +99,6 @@ pub struct PerplexityCost {
     pub request_cost: Option<f64>,
     /// In all.
     pub total_cost: Option<f64>,
-}
-
-impl ReplyExtras for PerplexityExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            citations: reply_field(raw, "/citations")?,
-            search_results: reply_field(raw, "/search_results")?,
-            images: reply_field(raw, "/images")?,
-            related_questions: reply_field(raw, "/related_questions")?,
-            cost: reply_field(raw, "/usage/cost")?,
-            search_context_size: reply_field(raw, "/usage/search_context_size")?,
-        })
-    }
 }
 
 #[cfg(test)]

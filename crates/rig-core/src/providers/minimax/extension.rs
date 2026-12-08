@@ -1,4 +1,4 @@
-//! MiniMax's typed request options and reply extras. One entry serves its
+//! MiniMax's typed request options and reply keys. One entry serves its
 //! OpenAI-format API
 //! (<https://platform.minimax.io/docs/api-reference/text-openai-api>) and its
 //! Anthropic-format Messages API; each key goes only to its route.
@@ -11,12 +11,8 @@
 //! # let _ = request;
 //! ```
 
-use serde_json::Value;
-
-use crate::completion::provider_options::reply_field;
-use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
-use crate::message::Api;
-use crate::providers::anthropic::extension::MessagesStop;
+use crate::completion::{Opt, OptionSchema, ProviderExtension, Supports};
+use crate::providers::anthropic::extension::AnthropicReply;
 
 /// MiniMax's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,7 +20,6 @@ pub struct MiniMaxExt;
 
 impl ProviderExtension for MiniMaxExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = MiniMaxExtras;
 }
 
 /// The keys MiniMax's OpenAI-format API takes.
@@ -58,39 +53,31 @@ pub const REASONING_SPLIT: Opt<MiniMaxChat, bool> = Opt::new(MiniMaxChat(()), &[
 pub const METADATA_USER_ID: Opt<MiniMaxMessages, String> =
     Opt::new(MiniMaxMessages(()), &["metadata", "user_id"]);
 
-/// MiniMax's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MiniMaxExtras {
-    /// The first choice's reasoning, split from the content. OpenAI-format
-    /// API only.
-    pub reasoning_details: Option<Vec<Value>>,
-    /// MiniMax's status envelope. OpenAI-format API only.
-    pub base_resp: Option<Value>,
-    /// `stop_reason`, verbatim. Messages route.
-    pub stop_reason: Option<String>,
-    /// `stop_sequence`: the stop sequence the turn ended on. Messages route.
-    pub stop_sequence: Option<String>,
+impl Supports<AnthropicReply> for MiniMaxExt {
+    const SECTION: &'static str = "anthropic.messages";
 }
 
-impl ReplyExtras for MiniMaxExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if let Some(stop) = MessagesStop::of(api, raw)? {
-            return Ok(Self {
-                stop_reason: stop.stop_reason,
-                stop_sequence: stop.stop_sequence,
-                ..Self::default()
-            });
-        }
-        if api.as_str() != "openai.chat" {
-            return Ok(Self::default());
-        }
-        Ok(Self {
-            reasoning_details: reply_field(raw, "/choices/0/message/reasoning_details")?,
-            base_resp: reply_field(raw, "/base_resp")?,
-            ..Self::default()
-        })
-    }
+/// MiniMax's reply keys: its own on the OpenAI-format API, and Anthropic's
+/// stop fields on the Messages API.
+pub mod reply {
+    use serde_json::Value;
+
+    use super::{MiniMaxChat, MiniMaxExt};
+    use crate::completion::{BoundExtra, Extra};
+    use crate::providers::anthropic::extension::reply as anthropic;
+
+    /// The first choice's `message.reasoning_details`: the reasoning, split
+    /// from the content.
+    pub const REASONING_DETAILS: Extra<MiniMaxChat, Vec<Value>> = Extra::new(
+        MiniMaxChat(()),
+        &["choices", "0", "message", "reasoning_details"],
+    );
+    /// `base_resp`: MiniMax's status envelope.
+    pub const BASE_RESP: Extra<MiniMaxChat, Value> = Extra::new(MiniMaxChat(()), &["base_resp"]);
+    /// Anthropic's [`STOP_REASON`](anthropic::STOP_REASON) on MiniMax.
+    pub const STOP_REASON: BoundExtra<MiniMaxExt, String> = anthropic::STOP_REASON.on();
+    /// Anthropic's [`STOP_SEQUENCE`](anthropic::STOP_SEQUENCE) on MiniMax.
+    pub const STOP_SEQUENCE: BoundExtra<MiniMaxExt, String> = anthropic::STOP_SEQUENCE.on();
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::completion::{CompletionRequest, Effort, ProviderOptions};
 use crate::providers::openai::wire::{Chat, OPENROUTER, OpenAIConfig};
+use crate::test_utils::provider_extensions::extra_of;
 use crate::test_utils::provider_extensions::{
     assert_keys_reserve_no_leaf, body_of, encoded_body, recorded_reply, reply_of,
 };
@@ -236,13 +237,6 @@ fn model_fallbacks_survive_a_streaming_encode() {
 }
 
 /// The value `key` reads from `reply`.
-fn read<K: crate::completion::ExtraKey>(
-    reply: &crate::completion::CompletionResponse,
-    key: K,
-) -> Option<K::Value> {
-    reply.extra(key).unwrap_or_else(|error| panic!("{error}"))
-}
-
 #[tokio::test]
 async fn chat_extras_from_a_unary_recording() {
     let reply = reply_of(
@@ -254,31 +248,31 @@ async fn chat_extras_from_a_unary_recording() {
         ),
     )
     .await;
-    assert_eq!(read(&reply, reply::PROVIDER).as_deref(), Some("Azure"));
-    assert_eq!(read(&reply, reply::COST), Some(2.7e-6));
+    assert_eq!(extra_of(&reply, reply::PROVIDER).as_deref(), Some("Azure"));
+    assert_eq!(extra_of(&reply, reply::COST), Some(2.7e-6));
     assert_eq!(
-        read(&reply, reply::NATIVE_FINISH_REASON).as_deref(),
+        extra_of(&reply, reply::NATIVE_FINISH_REASON).as_deref(),
         Some("stop")
     );
     assert_eq!(
-        read(&reply, reply::SYSTEM_FINGERPRINT).as_deref(),
+        extra_of(&reply, reply::SYSTEM_FINGERPRINT).as_deref(),
         Some("fp_369e662417")
     );
-    assert_eq!(read(&reply, reply::SERVICE_TIER), None);
-    assert_eq!(read(&reply, reply::IS_BYOK), Some(false));
+    assert_eq!(extra_of(&reply, reply::SERVICE_TIER), None);
+    assert_eq!(extra_of(&reply, reply::IS_BYOK), Some(false));
     assert_eq!(
-        read(&reply, reply::COST_DETAILS)
+        extra_of(&reply, reply::COST_DETAILS)
             .as_ref()
             .and_then(|details| details.get("upstream_inference_cost")),
         Some(&json!(2.7e-6))
     );
     assert_eq!(
-        read(&reply, reply::PROMPT_TOKENS_DETAILS)
+        extra_of(&reply, reply::PROMPT_TOKENS_DETAILS)
             .as_ref()
             .and_then(|details| details.get("cached_tokens")),
         Some(&json!(0))
     );
-    assert_eq!(read(&reply, reply::ANNOTATIONS), None);
+    assert_eq!(extra_of(&reply, reply::ANNOTATIONS), None);
 }
 
 #[tokio::test]
@@ -292,17 +286,17 @@ async fn responses_extras_from_a_unary_recording() {
         ),
     )
     .await;
-    assert_eq!(read(&reply, reply::COST), Some(2.85e-5));
+    assert_eq!(extra_of(&reply, reply::COST), Some(2.85e-5));
     assert_eq!(
-        read(&reply, reply::SERVICE_TIER).as_deref(),
+        extra_of(&reply, reply::SERVICE_TIER).as_deref(),
         Some("default")
     );
-    assert_eq!(read(&reply, reply::IS_BYOK), Some(false));
-    assert_eq!(read(&reply, reply::PROVIDER), None);
-    assert_eq!(read(&reply, reply::NATIVE_FINISH_REASON), None);
-    assert_eq!(read(&reply, reply::PROMPT_TOKENS_DETAILS), None);
+    assert_eq!(extra_of(&reply, reply::IS_BYOK), Some(false));
+    assert_eq!(extra_of(&reply, reply::PROVIDER), None);
+    assert_eq!(extra_of(&reply, reply::NATIVE_FINISH_REASON), None);
+    assert_eq!(extra_of(&reply, reply::PROMPT_TOKENS_DETAILS), None);
     assert_eq!(
-        read(&reply, reply::INPUT_TOKENS_DETAILS)
+        extra_of(&reply, reply::INPUT_TOKENS_DETAILS)
             .as_ref()
             .and_then(|details| details.get("cache_write_tokens")),
         Some(&json!(0))
@@ -323,20 +317,20 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
             reply::SERVICE_TIER,
             reply::SYSTEM_FINGERPRINT,
         ]
-        .map(|key| read(&reply, key));
+        .map(|key| extra_of(&reply, key));
         let values = [
             reply::PROMPT_TOKENS_DETAILS,
             reply::SERVER_TOOL_USE_DETAILS,
             reply::OPENROUTER_METADATA,
         ]
-        .map(|key| read(&reply, key));
+        .map(|key| extra_of(&reply, key));
         (
             text,
             values,
-            read(&reply, reply::COST),
-            read(&reply, reply::COST_DETAILS),
-            read(&reply, reply::IS_BYOK),
-            read(&reply, reply::ANNOTATIONS),
+            extra_of(&reply, reply::COST),
+            extra_of(&reply, reply::COST_DETAILS),
+            extra_of(&reply, reply::IS_BYOK),
+            extra_of(&reply, reply::ANNOTATIONS),
         )
     };
     let streamed = fields(

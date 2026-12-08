@@ -16,8 +16,7 @@ use super::options::{
     CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
 };
 use super::provider_options::{
-    ExtraKey, IntoOpt, MapOptionKey, OptionKey, ProviderExtension, ProviderOptions, ReplyExtras,
-    read_extra,
+    ExtraKey, IntoOpt, MapOptionKey, OptionKey, ProviderOptions, read_extra,
 };
 use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
@@ -402,40 +401,6 @@ impl CompletionResponse {
     /// When the value is present but is not the key's type.
     pub fn extra<K: ExtraKey>(&self, key: K) -> Result<Option<K::Value>, serde_json::Error> {
         read_extra(key, &self.origin.provider, &self.origin.api, &self.raw)
-    }
-
-    /// `P`'s typed view of [`Self::raw`]. `None` unless `P` is the provider
-    /// that produced the reply.
-    ///
-    /// # Errors
-    ///
-    /// The inner result fails when `raw` does not hold `P`'s extras.
-    pub fn extras<P: ProviderExtension>(&self) -> Option<Result<P::Extras, serde_json::Error>> {
-        (self.origin.provider == P::PROVIDER)
-            .then(|| P::Extras::from_reply(&self.origin.api, &self.raw))
-    }
-
-    /// `P`'s typed view of [`Self::raw`], or the empty view (every field
-    /// `None`) when it cannot be read: when another provider produced the
-    /// reply, or when `raw` does not hold `P`'s extras. A decode failure is
-    /// logged at `debug`; use [`Self::extras`] to tell the cases apart.
-    pub fn extras_lossy<P: ProviderExtension>(&self) -> P::Extras
-    where
-        P::Extras: Default,
-    {
-        match self.extras::<P>() {
-            Some(Ok(extras)) => extras,
-            Some(Err(error)) => {
-                tracing::debug!(
-                    provider = P::PROVIDER,
-                    api = %self.origin.api,
-                    %error,
-                    "reply extras did not decode; reading them as empty"
-                );
-                P::Extras::default()
-            }
-            None => P::Extras::default(),
-        }
     }
 
     /// The model the provider reported, when it reported one.

@@ -1,4 +1,4 @@
-//! Cohere's typed request options and reply extras. The shared section
+//! Cohere's typed request options and reply keys. The shared section
 //! goes to both APIs, the Compatibility API and the native chat API; the
 //! `"cohere.chat"` section goes to the native API only and is skipped on a
 //! request the Compatibility API takes.
@@ -14,19 +14,16 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
-use crate::message::Api;
+use crate::completion::{Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
-/// The `cohere` provider: its key and [`CohereExtras`].
+/// The `cohere` provider: its key, which its options and [`reply`] keys
+/// name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CohereExt;
 
 impl ProviderExtension for CohereExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = CohereExtras;
 }
 
 /// The keys both Cohere APIs take.
@@ -72,7 +69,7 @@ pub const PRIORITY: Opt<CohereChat, u32> = Opt::new(CohereChat(()), &["priority"
 /// 500.
 pub const TOP_K: Opt<CohereChat, u32> = Opt::new(CohereChat(()), &["k"]);
 /// `logprobs`: return each generated token's log probability on the native
-/// API, read back as [`CohereExtras::logprobs`].
+/// API, read back as [`reply::LOGPROBS`].
 pub const LOGPROBS: Opt<CohereChat, bool> = Opt::new(CohereChat(()), &["logprobs"]);
 
 /// How the native API cites the documents a reply uses.
@@ -103,29 +100,6 @@ pub enum SafetyMode {
     Strict,
     /// `OFF`.
     Off,
-}
-
-/// The fields of a Cohere reply Rig does not normalize. Every field but
-/// [`Self::id`] comes from a native chat API reply; a Compatibility API
-/// reply leaves it `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CohereExtras {
-    /// `id`, on both APIs.
-    pub id: Option<String>,
-    /// `finish_reason` as Cohere spells it (`COMPLETE`, `MAX_TOKENS`, ...).
-    pub finish_reason: Option<String>,
-    /// `usage.billed_units`.
-    pub billed_units: Option<BilledUnits>,
-    /// `usage.tokens`.
-    pub tokens: Option<Tokens>,
-    /// `usage.cached_tokens`: the part of `tokens.input_tokens` read from
-    /// the cache, which `billed_units` leaves out.
-    pub cached_tokens: Option<f64>,
-    /// `message.tool_plan`: the model's plan before its tool calls.
-    pub tool_plan: Option<String>,
-    /// `logprobs`, when [`LOGPROBS`] asked for them.
-    pub logprobs: Option<Vec<Logprob>>,
 }
 
 /// The units Cohere bills a request by.
@@ -167,18 +141,34 @@ pub struct Logprob {
     pub logprobs: Vec<f64>,
 }
 
-impl ReplyExtras for CohereExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            id: reply_field(raw, "/id")?,
-            finish_reason: reply_field(raw, "/finish_reason")?,
-            billed_units: reply_field(raw, "/usage/billed_units")?,
-            tokens: reply_field(raw, "/usage/tokens")?,
-            cached_tokens: reply_field(raw, "/usage/cached_tokens")?,
-            tool_plan: reply_field(raw, "/message/tool_plan")?,
-            logprobs: reply_field(raw, "/logprobs")?,
-        })
-    }
+/// The fields of a Cohere reply Rig does not normalize. Every key but
+/// [`ID`](reply::ID) reads a native chat API reply; a Compatibility API
+/// reply reads `None`.
+pub mod reply {
+    use super::{BilledUnits, CohereShared, Logprob, Tokens};
+    use crate::completion::Extra;
+
+    /// `id`, on both APIs.
+    pub const ID: Extra<CohereShared, String> = Extra::new(CohereShared(()), &["id"]);
+    /// `finish_reason` as Cohere spells it (`COMPLETE`, `MAX_TOKENS`, ...).
+    pub const FINISH_REASON: Extra<CohereShared, String> =
+        Extra::new(CohereShared(()), &["finish_reason"]);
+    /// `usage.billed_units`.
+    pub const BILLED_UNITS: Extra<CohereShared, BilledUnits> =
+        Extra::new(CohereShared(()), &["usage", "billed_units"]);
+    /// `usage.tokens`.
+    pub const TOKENS: Extra<CohereShared, Tokens> =
+        Extra::new(CohereShared(()), &["usage", "tokens"]);
+    /// `usage.cached_tokens`: the part of `tokens.input_tokens` read from
+    /// the cache, which `billed_units` leaves out.
+    pub const CACHED_TOKENS: Extra<CohereShared, f64> =
+        Extra::new(CohereShared(()), &["usage", "cached_tokens"]);
+    /// `message.tool_plan`: the model's plan before its tool calls.
+    pub const TOOL_PLAN: Extra<CohereShared, String> =
+        Extra::new(CohereShared(()), &["message", "tool_plan"]);
+    /// `logprobs`, when [`LOGPROBS`](super::LOGPROBS) asked for them.
+    pub const LOGPROBS: Extra<CohereShared, Vec<Logprob>> =
+        Extra::new(CohereShared(()), &["logprobs"]);
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Typed request options and reply extras for Anthropic's own Messages API.
+//! Typed request options and reply keys for Anthropic's own Messages API.
 //! [`AnthropicExt`] keys them by [`PROVIDER_NAME`](super::PROVIDER_NAME); the
 //! Messages wire reads the entry only when its dialect is Anthropic, so a
 //! gateway speaking the same format never receives them.
@@ -21,9 +21,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use super::wire::MESSAGES_API;
 use crate::completion::{IntoOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
-use crate::message::Api;
 
 /// The `anthropic-beta` flag fast mode needs.
 pub const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
@@ -40,13 +38,12 @@ pub const MCP_CLIENT_BETA: &str = "mcp-client-2025-11-20";
 /// The `anthropic-beta` flag cache diagnostics need.
 pub const CACHE_DIAGNOSIS_BETA: &str = "cache-diagnosis-2026-04-07";
 
-/// Anthropic's typed options and extras.
+/// Anthropic's typed options and reply keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnthropicExt;
 
 impl ProviderExtension for AnthropicExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = ();
 }
 
 /// Anthropic's request keys. The Messages API is its one route, so every
@@ -307,8 +304,8 @@ impl McpServer {
     }
 }
 
-/// The reply fields of the Messages API. A gateway speaking the Messages
-/// format reads them on that route.
+/// The reply fields of the Messages API. A dialect speaking the Messages
+/// format, such as Z.AI, reads them on that route with `.on::<P>()`.
 #[derive(Clone, Copy, Debug)]
 pub struct AnthropicReply(());
 
@@ -418,27 +415,6 @@ pub struct Container {
     /// When it expires, as an RFC 3339 time.
     #[serde(default)]
     pub expires_at: String,
-}
-
-/// The reply fields every Messages-format dialect returns, which the
-/// dialects' extras read on this route.
-#[derive(Deserialize)]
-pub(crate) struct MessagesStop {
-    pub(crate) stop_reason: Option<String>,
-    pub(crate) stop_sequence: Option<String>,
-}
-
-impl MessagesStop {
-    /// The stop fields of `raw`, or `None` when `api` is not the Messages API.
-    ///
-    /// # Errors
-    ///
-    /// When `raw` is a Messages reply but not an object.
-    pub(crate) fn of(api: &Api, raw: &Value) -> Result<Option<Self>, serde_json::Error> {
-        (api.as_str() == MESSAGES_API)
-            .then(|| crate::json_utils::from_value(raw))
-            .transpose()
-    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 //! the wire as the caller spells it (the cassette matches
 //! outbound request bodies, so a serialization regression fails as a mock
 //! miss), and that what Venice sends back — the resolved echo, including web
-//! search citations — survives into the typed `VeniceExtras` instead of
+//! search citations — survives into the typed reply keys instead of
 //! being dropped by the OpenAI-shaped decode. The web search citations also
 //! cite the answer text and the per-request `cost` is the usage's cost.
 //! `disable_thinking` has no typed field, so it rides `additional_params`
@@ -12,7 +12,7 @@
 
 use rig::completion::{CompletionRequest, CompletionResponse, ProviderOptions};
 use rig::providers::venice::extension::{
-    self as venice, VeniceExt, VeniceExtras, VeniceParametersEcho, WebSearchMode,
+    self as venice, VeniceParametersEcho, WebSearchMode, reply,
 };
 use serde_json::json;
 
@@ -27,17 +27,11 @@ fn request(prompt: &str, max_tokens: u64, options: ProviderOptions) -> Completio
         .additional_params(json!({"venice_parameters": {"disable_thinking": true}}))
 }
 
-fn extras(response: &CompletionResponse) -> VeniceExtras {
-    response
-        .extras::<VeniceExt>()
-        .expect("a Venice reply")
-        .expect("Venice extras decode")
-}
-
 /// The parameters Venice echoes as resolved.
 fn venice_echo(response: &CompletionResponse) -> VeniceParametersEcho {
-    extras(response)
-        .venice_parameters
+    response
+        .extra(reply::VENICE_PARAMETERS)
+        .expect("Venice's echo decodes")
         .expect("Venice echoes its resolved parameters")
 }
 
@@ -147,7 +141,7 @@ async fn venice_system_prompt_can_be_disabled() {
                 Some(false)
             );
             assert!(
-                extras(&response).cost.is_some(),
+                response.extra(reply::COST).is_ok_and(|cost| cost.is_some()),
                 "Venice reports per-request cost alongside usage"
             );
         },
