@@ -823,7 +823,7 @@ pub(crate) fn recall_messages(
     let Ok(mut input) = input.single_mut() else {
         return;
     };
-    if input.answering() {
+    if input.answering().is_some() {
         return;
     }
     let (now, later) = waiting

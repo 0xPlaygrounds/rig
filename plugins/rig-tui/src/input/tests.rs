@@ -791,3 +791,76 @@ fn up_recalls_waiting_messages_newest_first_and_preserves_drafts_and_other_messa
     press(&mut app, "up");
     assert_eq!(typed(&app), "steer one");
 }
+
+/// What a filter saw before each key: the input's text, and what the open
+/// completion list completes.
+#[derive(Resource, Default)]
+struct SeenLists(Vec<(String, Option<String>)>);
+
+/// A key acts on the completion list for the text the keys before it in
+/// its frame left, and a filter sees that list: Enter after another
+/// character sends what is typed, not the item listed before it.
+#[test]
+fn a_key_acts_on_the_list_for_what_the_keys_before_it_typed() {
+    use crate::{InputContext, InputSystems, PromptHistory, TuiKeys};
+
+    let (mut app, _) = view_app();
+    let see = |input: crate::MainInput, state: Res<InputContext>, mut seen: ResMut<SeenLists>| {
+        let query = state.completion().map(|open| open.query.clone());
+        seen.0.push((input.text().to_owned(), query));
+    };
+    app.add_command("help", "Shows help", |_: In<CommandArgs>| {})
+        .init_resource::<SeenLists>()
+        .add_systems(TuiKeys, see.in_set(InputSystems::Filter));
+    type_text(&mut app, "/he");
+    let open = app.world().resource::<TuiView>().completion.open();
+    let selected = open.and_then(|open| open.items.get(open.selected));
+    assert_eq!(selected.map(|item| item.text.as_str()), Some("help"));
+    press(&mut app, "x enter");
+    let history = &app.world().resource::<PromptHistory>().entries;
+    assert_eq!(history, &["/hex"]);
+    let seen = &app.world().resource::<SeenLists>().0;
+    assert_eq!(seen.last(), Some(&("/hex".to_owned(), None)), "{seen:?}");
+    // A list still for the text is acted on in the frame it was typed in.
+    press(&mut app, "ctrl+c");
+    press(&mut app, "/ h e tab");
+    assert_eq!(typed(&app), "/help ");
+}
+
+/// A question answered in the main input is answered there only: Enter in
+/// another editor that has the keys sends that editor's text to the shown
+/// agent and leaves the question, here another agent's, open.
+#[test]
+fn enter_in_another_editor_does_not_answer_the_question_in_the_main_input() {
+    use ratatui::layout::Constraint;
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+    use rig_harness::rig_ecs::spawn::spawn_root;
+
+    use crate::{InputAction, KeyFocus, Placement, TuiPanel};
+
+    let (mut app, _) = view_app();
+    let placement = Placement::Over {
+        width: Constraint::Length(30),
+        height: Constraint::Length(3),
+    };
+    let search = (Editor::default(), TuiPanel::new(placement));
+    let search = app.world_mut().spawn(search).id();
+    let helper = spawn_root(app.world_mut(), Conversation::default()).id();
+    let title = Ask::new("PR title").initial("Fix the parser");
+    let ask = app.world_mut().spawn((title, ForAgent(helper))).id();
+    app.update();
+    assert_eq!(typed(&app), "Fix the parser");
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    type_text(&mut app, "flaky");
+    push(&mut app, KeyInput::Action(InputAction::Send));
+    app.update();
+    let answered = |app: &App| app.world().get::<Outcome>(ask).is_some();
+    assert!(!answered(&app));
+    assert_eq!(typed(&app), "Fix the parser");
+    assert_eq!(app.world().resource::<Accepted>().0, ["flaky"]);
+    // With the keys back, Enter answers it from the editor that holds it.
+    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    press(&mut app, "enter");
+    assert!(answered(&app));
+}

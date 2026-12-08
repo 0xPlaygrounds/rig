@@ -302,3 +302,33 @@ fn a_page_key_scrolls_half_a_page_and_stops_at_the_ends() {
         assert_eq!(shown(&app).last(), Some(&60), "height {height}");
     }
 }
+
+/// A pane with no room while its agent's conversation changed, as many
+/// entries as before, draws the change once it has room again.
+#[test]
+fn a_pane_draws_what_changed_while_it_had_no_room() {
+    use rig_ecs::prelude::Entry;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(TuiTestScreen::new(60, 24));
+    let mut conversation = Conversation::default();
+    conversation.push(Message::user("before the change"));
+    let helper = (Name::new("helper"), AgentId("helper".to_owned()));
+    let helper = app.world_mut().spawn((helper, conversation)).id();
+    let room = |rows| TuiPanel::new(Placement::Top(Constraint::Length(rows)));
+    let pane = TranscriptPane::new(TranscriptSource::Agent(helper));
+    let pane = app.world_mut().spawn((pane, room(6))).id();
+    app.update();
+    let has = |app: &App, text: &str| rows_in(app, pane).iter().any(|row| row.contains(text));
+    assert!(has(&app, "before the change"), "{:#?}", rows_in(&app, pane));
+    app.world_mut().entity_mut(pane).insert(room(0));
+    app.update();
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(helper) {
+        let entry = Entry::new(Message::user("after the change"));
+        conversation.splice(..1, [entry], Author::user());
+    }
+    app.update();
+    app.world_mut().entity_mut(pane).insert(room(6));
+    app.update();
+    assert!(has(&app, "after the change"), "{:#?}", rows_in(&app, pane));
+}

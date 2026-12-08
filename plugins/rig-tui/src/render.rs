@@ -349,7 +349,6 @@ impl CallStates<'_, '_> {
 
 /// An agent, as its transcript draws it.
 pub(crate) struct ShownConversation<'a> {
-    pub(crate) entity: Entity,
     /// Its id; `None` for a conversation no agent of this app holds,
     /// which shows no notices.
     pub(crate) id: Option<&'a AgentId>,
@@ -378,11 +377,10 @@ pub(crate) struct ShownConversation<'a> {
 }
 
 impl<'a> ShownConversation<'a> {
-    /// `conversation`, which no agent of this app holds, drawn as
-    /// `entity`'s: no live parts, no notices.
-    pub(crate) fn value(conversation: &'a conversation::Conversation, entity: Entity) -> Self {
+    /// `conversation`, which no agent of this app holds: no live parts, no
+    /// notices.
+    pub(crate) fn value(conversation: &'a conversation::Conversation) -> Self {
         Self {
-            entity,
             id: None,
             forked_from: None,
             conversation,
@@ -465,8 +463,8 @@ pub(crate) enum Showing<'v> {
     /// This agent, live; its conversation changed since the last frame or
     /// not.
     Agent(Entity, bool),
-    /// A conversation no agent holds, in this pane; changed or not.
-    Value(&'v conversation::Conversation, Entity, bool),
+    /// A conversation no agent holds; changed or not.
+    Value(&'v conversation::Conversation, bool),
     /// No agent: the notices about every agent.
     Nothing,
 }
@@ -496,8 +494,8 @@ pub(crate) fn lay_out_rendered(
         let from = state.0.get(world).ok()?;
         let shown = match *showing {
             Showing::Agent(agent, changed) => from.agent(agent, changed),
-            Showing::Value(conversation, pane, changed) => {
-                let mut value = ShownConversation::value(conversation, pane);
+            Showing::Value(conversation, changed) => {
+                let mut value = ShownConversation::value(conversation);
                 value.changed = changed;
                 Some(value)
             }
@@ -576,7 +574,6 @@ impl LayoutSources<'_, '_> {
         let forked_from = self.forks.get(entity).ok();
         let live = self.live_calls();
         Some(ShownConversation {
-            entity,
             id: Some(id),
             conversation,
             replaced,
@@ -731,7 +728,7 @@ pub(crate) fn lay_out_transcript(
             at.push(aside);
         }
     }
-    transcript.update(shown.entity, &entries, shown.changed, &look, width);
+    transcript.update(&entries, shown.changed, &look, width);
     renderers.at(Place::default());
     let mut after = after.into_iter().zip(asides_after);
     for index in 0..=count {

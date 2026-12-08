@@ -124,6 +124,9 @@ pub struct PickerInput {
     pub(crate) picked: Option<(usize, String, String)>,
     /// The positions of the branches open, in a picker with a tree.
     pub(crate) open: Vec<usize>,
+    /// Each item's [`Item::name`] as listed last, by which a picker filled
+    /// again finds the ticked items and the open branches.
+    pub(crate) listed: Vec<String>,
 }
 
 impl PickerInput {
@@ -172,7 +175,15 @@ pub(crate) struct Item<'a> {
     pub(crate) parent: Option<usize>,
 }
 
-impl Item<'_> {
+impl<'a> Item<'a> {
+    /// What a picker filled again finds it by: its id, else its label.
+    fn name(&self) -> &'a str {
+        match self.id.is_empty() {
+            true => self.label,
+            false => self.id,
+        }
+    }
+
     /// Its row, `width` wide: the label, shortened with `…` to end before
     /// `column`, then from `column` the detail dimmed, shortened to fit.
     pub(crate) fn line(&self, width: usize, column: usize) -> Line<'static> {
@@ -501,7 +512,7 @@ pub(crate) type Showing<'w, 's> = Query<'w, 's, (Entity, &'static mut PickerInpu
 /// the work waits in its own list.
 pub(crate) fn queue_choices(
     mut view: ResMut<TuiView>,
-    mut input: Query<&mut Editor, With<MainEditor>>,
+    mut editors: Query<(&mut Editor, Has<MainEditor>)>,
     (pickers, filled): (Query<Entity, Added<Picker>>, Query<(), Changed<Picker>>),
     asks: Query<(Entity, &Effect, &Ask), Added<Ask>>,
     (superseded, every_ask): (Query<(&Ask, &SupersededBy)>, Query<&Ask>),
@@ -511,11 +522,11 @@ pub(crate) fn queue_choices(
 ) {
     // A question taken away while in the input, never closed, takes its
     // answer with it and gives back the draft, as one refused does.
-    if showing.iter().all(|(_, shown)| !shown.in_input())
-        && let Ok(mut main) = input.single_mut()
-        && main.answering()
-    {
-        main.drop_question();
+    for (mut editor, _) in &mut editors {
+        let shown = |ask| showing.get(ask).is_ok_and(|(_, shown)| shown.in_input());
+        if editor.answering().is_some_and(|ask| !shown(ask)) {
+            editor.drop_question();
+        }
     }
     let state = view.bypass_change_detection();
     // A changed question takes its place in the queue, and in front.
@@ -543,6 +554,11 @@ pub(crate) fn queue_choices(
             commands
                 .entity(next)
                 .try_insert(carried(shown.clone(), old, new));
+            for (mut editor, _) in &mut editors {
+                if editor.answering() == Some(entity) {
+                    editor.answer_instead(next);
+                }
+            }
             before = Some(next);
         }
     }
@@ -577,7 +593,9 @@ pub(crate) fn queue_choices(
         }
         return;
     }
-    let mut main = input.single_mut().ok();
+    let mut main = editors
+        .iter_mut()
+        .find_map(|(editor, main)| main.then_some(editor));
     let mut none = Editor::default();
     let input = main.as_deref_mut().unwrap_or(&mut none);
     show_first(&view, &choices, (&showing, input), &mut commands);
@@ -593,9 +611,24 @@ pub struct ChoiceSystems;
 /// Selects again, in `shown` filled again, the item `state` had selected,
 /// at its place with its command and label, else by its command, else by
 /// its label, among the rows what is typed leaves; else the row it was on,
-/// as far as there are rows.
+/// as far as there are rows. The ticked items and the open branches are
+/// found again at their place, else by their [`Item::name`]; one gone is
+/// dropped.
 fn refill(state: &mut PickerInput, shown: &Listing<'_>) {
-    state.open.retain(|index| *index < shown.items.len());
+    let names: Vec<&str> = shown.items.iter().map(Item::name).collect();
+    let listed = names.iter().map(|name| (*name).to_owned()).collect();
+    let was = std::mem::replace(&mut state.listed, listed);
+    let now = |index: &usize| {
+        let name = was.get(*index)?.as_str();
+        match names.get(*index) == Some(&name) {
+            true => Some(*index),
+            false => names.iter().position(|other| *other == name),
+        }
+    };
+    state.open = state.open.iter().filter_map(now).collect();
+    state.ticked = state.ticked.iter().filter_map(now).collect();
+    state.ticked.sort_unstable();
+    state.ticked.dedup();
     let rows = shown.rows(state);
     let item = |row: &Row| match row {
         Row::Item(index) => shown.items.get(*index).map(|item| (*index, item)),
@@ -613,7 +646,6 @@ fn refill(state: &mut PickerInput, shown: &Listing<'_>) {
         .or_else(|| find(|(_, it), (_, _, l)| it.label == l));
     let selected = found.unwrap_or(state.selected);
     state.selected = selected.min(rows.len().saturating_sub(1));
-    state.ticked.retain(|index| *index < shown.items.len());
 }
 
 /// Shows the first of the queue still open, from the start, in place of
@@ -637,7 +669,7 @@ pub(crate) fn show_first(
         let shown = choices.shown(entity)?;
         let in_input = shown.edit.is_some();
         if let Some(initial) = shown.edit {
-            input.answer(initial);
+            input.answer(entity, initial);
         }
         let items = shown.items.iter().enumerate();
         let ticked: Vec<usize> = items
@@ -660,6 +692,9 @@ pub(crate) fn show_first(
             picked,
             // The branches above the item selected at first are open.
             open: shown.branches(selected).collect(),
+            listed: (shown.items.iter())
+                .map(|item| item.name().to_owned())
+                .collect(),
         };
         let rows = shown.rows(&state);
         if let Some(row) = rows.iter().position(|row| *row == Row::Item(selected)) {

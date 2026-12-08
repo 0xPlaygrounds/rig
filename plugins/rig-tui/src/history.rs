@@ -224,7 +224,8 @@ pub(crate) fn record(
 
 /// Adds the prompts recorded since the last save that are still kept to
 /// the file. Pending prompts stay queued when the write fails, so a later
-/// save retries them against the current filter.
+/// save retries them against the current filter: the next one that records
+/// a prompt, and one last try as the app exits.
 pub(crate) fn save(mut history: ResMut<PromptHistory>) {
     if history.unsaved.is_empty() {
         return;

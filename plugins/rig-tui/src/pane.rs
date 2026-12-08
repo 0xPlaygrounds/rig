@@ -136,6 +136,9 @@ pub(crate) struct PaneState {
     pub(crate) transcript: Transcript,
     /// Layout invalidation key: `(revision, width, theme, source)`.
     pub(crate) key: (u64, u16, Option<Theme>, Option<Entity>),
+    /// Whether its conversation changed since its rows were last brought
+    /// up to date, also while it had no room to be laid out in.
+    pub(crate) conversation_dirty: bool,
     /// The outputs of its items outside any message.
     pub(crate) rendered: std::collections::HashMap<RenderKey, RenderRequest>,
     /// Where it is scrolled.
@@ -240,6 +243,23 @@ pub(crate) fn lay_out_panes(
         let Some(pane) = world.get::<TranscriptPane>(entity).cloned() else {
             continue;
         };
+        let agent = match &pane.source {
+            TranscriptSource::Shown => shown_agent,
+            TranscriptSource::Agent(agent) => Some(*agent),
+            TranscriptSource::Value(_) => None,
+        };
+        // This run is the only one to see these changes, so a pane it
+        // passes over for want of room notes them for when it has some.
+        let replaced = changed_panes.contains(&entity);
+        let changed = replaced || agent.is_some_and(|agent| changed_agents.contains(&agent));
+        if changed && let Some(mut stored) = world.get_mut::<PaneState>(entity) {
+            let stored = stored.bypass_change_detection();
+            stored.conversation_dirty = true;
+            if replaced {
+                stored.transcript.clear();
+                stored.rendered.clear();
+            }
+        }
         let Some(canvas) = world.get::<PanelCanvas>(entity) else {
             continue;
         };
@@ -254,22 +274,17 @@ pub(crate) fn lay_out_panes(
             continue;
         };
         let mut state = std::mem::take(stored.bypass_change_detection());
-        let agent = match &pane.source {
-            TranscriptSource::Shown => shown_agent,
-            TranscriptSource::Agent(agent) => Some(*agent),
-            TranscriptSource::Value(_) => None,
-        };
         let key = (revision, area.width, Some(theme), agent);
-        if state.key != key || changed_panes.contains(&entity) {
+        if state.key != key {
             state.transcript.clear();
             state.key = key;
             state.rendered.clear();
         }
         let showing = match (&pane.source, agent) {
             (TranscriptSource::Value(conversation), _) => {
-                Showing::Value(conversation, entity, changed_panes.contains(&entity))
+                Showing::Value(conversation, state.conversation_dirty)
             }
-            (_, Some(agent)) => Showing::Agent(agent, changed_agents.contains(&agent)),
+            (_, Some(agent)) => Showing::Agent(agent, state.conversation_dirty),
             (_, None) => Showing::Nothing,
         };
         let cached = std::mem::take(&mut state.rendered);
@@ -278,8 +293,10 @@ pub(crate) fn lay_out_panes(
             world,
             (&mut state.transcript, &mut renderers),
             (&view, &showing, area.width),
-        )
-        .unwrap_or_default();
+        );
+        // Only a layout that read its sources brought the rows up to date.
+        state.conversation_dirty &= parts.is_none();
+        let parts = parts.unwrap_or_default();
         state.rendered = renderers.cached;
         let visible = state.transcript.visible(
             &parts,

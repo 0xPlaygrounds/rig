@@ -297,6 +297,9 @@ pub fn add_view(app: &mut App) {
             (
                 input::note_input_context.before(InputSystems::Filter),
                 input::read_input.in_set(InputSystems::Dispatch),
+                // The next key of the frame acts on the list for what this
+                // one typed.
+                complete::follow_input.after(InputSystems::Dispatch),
             ),
         )
         .add_systems(
@@ -366,6 +369,13 @@ pub fn add_view(app: &mut App) {
         .add_systems(
             Last,
             view::keep_draft
+                .in_set(bevy_app::OnAppExitSystems)
+                .run_if(on_message::<AppExit>),
+        )
+        // One more try at the prompts a failed save left.
+        .add_systems(
+            Last,
+            history::save
                 .in_set(bevy_app::OnAppExitSystems)
                 .run_if(on_message::<AppExit>),
         )

@@ -525,3 +525,29 @@ fn at_completion_shows_walked_paths_even_when_file_changes_trigger_rewalk() {
     assert!(std::fs::remove_dir_all(&root).is_ok());
     assert!(found.iter().any(|p| p == "b.rs"), "{found:?}");
 }
+
+/// A walk that failed is not started again by each key typed: only a
+/// change its watch sees walks again.
+#[test]
+fn a_failed_walk_is_not_walked_again_for_each_key() {
+    use super::{FileIndex, WalkedPaths};
+    use rig_harness::watch::{FileChanges, WatchEvent};
+
+    let (mut app, _) = view_app();
+    let (root, watch, walk) = seed_walk(&mut app, "complete-failed-walk-once", &["a.rs"], &[]);
+    type_text(&mut app, "@");
+    app.world_mut().entity_mut(walk).insert(WalkedPaths(None));
+    app.update();
+    let walking = |app: &App| {
+        let index = &app.world().resource::<FileIndex>().0;
+        index.as_ref().is_some_and(|state| state.walk.is_some())
+    };
+    assert!(!walking(&app));
+    type_text(&mut app, "a.");
+    assert!(!walking(&app), "a key walked again after a failed walk");
+    let event = WatchEvent::Changed(vec![root.join("a.rs")]);
+    app.world_mut().write_message(FileChanges { watch, event });
+    app.update();
+    assert!(walking(&app), "a change did not walk again");
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+}

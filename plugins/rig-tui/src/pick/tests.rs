@@ -1403,3 +1403,42 @@ fn a_picker_filled_again_keeps_the_row_selected_among_rows_of_one_label() {
         Some(rig_harness::pick::Highlighted(1))
     );
 }
+
+/// A picker filled again with an item more above the ticked ones keeps the
+/// ticks and the open branch on their items, not on their places.
+#[test]
+fn a_picker_filled_again_keeps_its_ticks_and_open_branches_on_their_items() {
+    let (mut app, _) = view_app();
+    let filled = |first: &[&str]| {
+        let item = |label: &str, parent: Option<usize>| PickItem {
+            parent,
+            ..PickItem::new(label, format!("run {label}"))
+        };
+        let mut picker = Picker::new("Plugins").multiple();
+        picker.items = first.iter().map(|label| item(label, None)).collect();
+        let fruit = picker.items.len();
+        let under = [item("apple", Some(fruit)), item("pear", Some(fruit))];
+        picker.items.push(item("fruit", None));
+        picker.items.extend(under);
+        picker
+    };
+    let picker = app.world_mut().spawn(filled(&["water"])).id();
+    app.update();
+    // Open the branch and tick the pear under it.
+    press(&mut app, "down right down down tab");
+    let state = |app: &App| {
+        let state = app.world().get::<PickerInput>(picker);
+        state.map(|state| (state.ticked.clone(), state.open.clone()))
+    };
+    assert_eq!(state(&app), Some((vec![3], vec![1])));
+    let more = filled(&["bread", "water"]);
+    app.world_mut().entity_mut(picker).insert(more);
+    app.update();
+    assert_eq!(state(&app), Some((vec![4], vec![2])));
+    // An item gone takes its tick with it.
+    let mut fewer = filled(&["water"]);
+    fewer.items.pop();
+    app.world_mut().entity_mut(picker).insert(fewer);
+    app.update();
+    assert_eq!(state(&app), Some((vec![], vec![1])));
+}

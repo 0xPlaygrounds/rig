@@ -1,3 +1,6 @@
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use bevy_app::prelude::*;
 use bevy_ecs::system::RunSystemOnce;
 use rig_core::completion::Message;
@@ -390,44 +393,43 @@ fn rewriting_history_deduplicates_entries_by_last_occurrence() {
     );
 }
 
+/// Files whose appends fail while `fail_append` is set, leaving part of a
+/// line behind, and count themselves.
+struct FlakyFiles {
+    inner: MemoryStore,
+    fail_append: AtomicBool,
+    append_calls: AtomicUsize,
+}
+
+impl Files for FlakyFiles {
+    fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_file(name, bytes)
+    }
+    fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.append_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_append.load(Ordering::SeqCst) {
+            let _ = self.inner.append_file(name, b"\"keep");
+            return Err(io::Error::other("disk unavailable"));
+        }
+        self.inner.append_file(name, bytes)
+    }
+    fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.inner.read_file(name)
+    }
+    fn remove_file(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_file(name)
+    }
+    fn files(&self) -> io::Result<Vec<String>> {
+        self.inner.files()
+    }
+}
+
 #[test]
 fn a_failed_save_retains_pending_entries_for_retry() {
-    use std::io;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    struct FlakyFiles {
-        inner: MemoryStore,
-        fail_append: AtomicBool,
-        append_calls: AtomicUsize,
-    }
-
-    impl Files for FlakyFiles {
-        fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-            self.inner.write_file(name, bytes)
-        }
-        fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-            self.append_calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail_append.load(Ordering::SeqCst) {
-                let _ = self.inner.append_file(name, b"\"keep");
-                return Err(io::Error::other("disk unavailable"));
-            }
-            self.inner.append_file(name, bytes)
-        }
-        fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
-            self.inner.read_file(name)
-        }
-        fn remove_file(&self, name: &str) -> io::Result<()> {
-            self.inner.remove_file(name)
-        }
-        fn files(&self) -> io::Result<Vec<String>> {
-            self.inner.files()
-        }
-    }
-
     let flaky = Arc::new(FlakyFiles {
         inner: MemoryStore::default(),
-        fail_append: AtomicBool::new(true),
-        append_calls: AtomicUsize::new(0),
+        fail_append: true.into(),
+        append_calls: 0.into(),
     });
     let files: Arc<dyn Files> = flaky.clone();
     let mut world = World::new();
@@ -463,4 +465,35 @@ fn a_failed_save_retains_pending_entries_for_retry() {
         PromptHistory::load(files).entries,
         ["keep me", "second prompt"]
     );
+}
+
+/// Prompts a failed save left are tried once more as the app exits, and
+/// only once when that fails too.
+#[test]
+fn a_failed_save_is_tried_once_more_as_the_app_exits() {
+    for works_on_exit in [true, false] {
+        let flaky = Arc::new(FlakyFiles {
+            inner: MemoryStore::default(),
+            fail_append: true.into(),
+            append_calls: 0.into(),
+        });
+        let files: Arc<dyn Files> = flaky.clone();
+        let (mut app, _) = view_app();
+        app.insert_resource(PromptHistory {
+            entries: vec!["keep me".into()],
+            file: Some(files.clone()),
+            unsaved: vec!["keep me".into()],
+            append_failed: false,
+        });
+        app.update();
+        app.update();
+        assert_eq!(flaky.append_calls.load(Ordering::SeqCst), 1);
+        flaky.fail_append.store(!works_on_exit, Ordering::SeqCst);
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        app.update();
+        assert_eq!(flaky.append_calls.load(Ordering::SeqCst), 2);
+        let saved = PromptHistory::load(files).entries;
+        assert_eq!(saved == ["keep me"], works_on_exit, "{saved:?}");
+    }
 }

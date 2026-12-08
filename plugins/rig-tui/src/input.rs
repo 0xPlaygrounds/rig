@@ -357,10 +357,11 @@ pub(crate) fn note_input_context(
             _ => None,
         }
     });
+    let completion = main_editor.and_then(|(_, input, _)| view.completion.open_for(input));
     state.set_if_neq(InputContext {
         scope,
         editor,
-        completion: view.completion.open().cloned(),
+        completion: completion.cloned(),
         typed,
         answering,
         picking,
@@ -544,7 +545,8 @@ pub(crate) fn read_input(
             KeyInput::Action(action) => Ok(action),
             KeyInput::Event(event) => {
                 // A picker shown, or a visible completion list, takes the wheel as the arrow keys.
-                let picking = (keymap.focus.0.is_none() && view.completion.open().is_some())
+                let listed = view.completion.open_for(input).is_some();
+                let picking = (keymap.focus.0.is_none() && listed)
                     || showing.iter().any(|(_, choosing)| !choosing.in_input());
                 let event = match event {
                     Event::Mouse(m) if picking && m.kind == ScrollUp => {
@@ -579,6 +581,10 @@ pub(crate) fn read_input(
                             },
                         );
                         if let Some((entity, chosen)) = picked {
+                            // Its key ends a binding of several begun before it.
+                            if !view.pending.is_empty() {
+                                view.pending.clear();
+                            }
                             if let Some(chosen) = chosen {
                                 close(
                                     entity,
@@ -826,13 +832,18 @@ fn act(
         waiting,
         pane,
     } = target;
-    // A question answered in the input: Enter answers it, Esc refuses it.
+    // The list open for the input as it is now, and whether its selected
+    // item is typed out already; one listed for another text is not open.
+    let listed = view.completion.open_for(input).map(Completion::is_exact);
+    // A question answered in the input: Enter answers it, Esc refuses it,
+    // in the editor that holds its answer.
     let editing = showing
         .iter()
         .find(|(_, choosing)| choosing.in_input())
         .map(|(entity, _)| entity);
-    match (action, editing) {
-        (Do::Send, Some(ask)) if view.completion.open().is_none_or(|c| c.is_exact()) => {
+    let answering = editing.filter(|ask| input.answering() == Some(*ask));
+    match (action, answering) {
+        (Do::Send, Some(ask)) if listed != Some(false) => {
             let answer = Chosen::text(input.take_answer());
             return close(
                 ask,
@@ -842,7 +853,7 @@ fn act(
                 commands,
             );
         }
-        (Do::Stop, Some(ask)) if view.completion.open().is_none() => {
+        (Do::Stop, Some(ask)) if listed.is_none() => {
             return close(ask, None, (view, input), (context, showing), commands);
         }
         _ => {}
@@ -871,13 +882,13 @@ fn act(
         }
         Do::LineDown => input.down(context.history),
         Do::Up => {
-            if let Some(completion) = view.completion.open_mut() {
+            if let Some(completion) = view.completion.open_mut().filter(|_| listed.is_some()) {
                 completion.select(-1);
             } else if !recall_waiting(*main, editing, input, waiting, commands) {
                 input.up(context.history);
             }
         }
-        Do::Down => match view.completion.open_mut() {
+        Do::Down => match view.completion.open_mut().filter(|_| listed.is_some()) {
             Some(completion) => completion.select(1),
             None => input.down(context.history),
         },
@@ -892,20 +903,16 @@ fn act(
                 }
             }
         }
-        Do::Tab if view.completion.open().is_none() && context.busy && editing.is_none() => {
+        Do::Tab if listed.is_none() && context.busy && editing.is_none() => {
             let state = pane.as_mut().map(|(_, state)| &mut **state);
             send(view, input, state, context.agent, commands, true);
         }
         // Tab on a prompt of the history makes it the person's to complete.
-        Do::Tab if view.completion.open().is_none() => input.stop_browsing(),
+        Do::Tab if listed.is_none() => input.stop_browsing(),
         Do::Tab => accept_completion(view, input),
         Do::Send => {
             // Enter completes a partly typed command or path first.
-            if view
-                .completion
-                .open()
-                .is_some_and(|completion| !completion.is_exact())
-            {
+            if listed == Some(false) {
                 accept_completion(view, input);
                 return;
             }
@@ -915,7 +922,7 @@ fn act(
             let state = pane.as_mut().map(|(_, state)| &mut **state);
             send(view, input, state, context.agent, commands, false);
         }
-        Do::Stop => match view.completion.take_open() {
+        Do::Stop => match view.completion.take_open_for(input) {
             Some(completion) => view.completion = CompletionState::DismissedAt(completion.start),
             None => {
                 if let Some(entity) = context.agent {
@@ -1096,7 +1103,7 @@ fn recall_waiting(
 
 /// Puts the selected completion in place of the token being completed.
 fn accept_completion(view: &mut TuiView, input: &mut Editor) {
-    let Some(completion) = view.completion.take_open() else {
+    let Some(completion) = view.completion.take_open_for(input) else {
         return;
     };
     if let Some(text) = completion.chosen() {

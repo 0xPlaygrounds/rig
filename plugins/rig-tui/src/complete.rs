@@ -179,6 +179,8 @@ pub struct Completion {
     /// Whether the token is a quoted path not closed yet, which Enter
     /// completes and closes before it sends.
     open: bool,
+    /// The input's text and cursor it was listed for.
+    listed_for: (String, usize),
 }
 
 impl Completion {
@@ -258,6 +260,23 @@ impl CompletionState {
             Self::Open(c) => Some(c),
             Self::Idle | Self::DismissedAt(_) | Self::AfterPaste(_) => None,
         }
+    }
+
+    /// The open list, while `input` is still as it was listed for: text
+    /// typed or a cursor moved since leaves it for another input, which no
+    /// key acts on.
+    pub(crate) fn open_for(&self, input: &Editor) -> Option<&Completion> {
+        self.open().filter(|open| {
+            let (text, cursor) = &open.listed_for;
+            text == input.text() && *cursor == input.cursor()
+        })
+    }
+
+    /// Takes the open list out, while [`open_for`](Self::open_for) gives
+    /// it for `input`.
+    pub(crate) fn take_open_for(&mut self, input: &Editor) -> Option<Completion> {
+        self.open_for(input)?;
+        self.take_open()
     }
 
     pub(crate) fn take_open(&mut self) -> Option<Completion> {
@@ -501,7 +520,8 @@ pub(crate) fn typed(
 /// paste no list opens until the text changes, unless the word the paste
 /// ends in already names the selected item, so the next Enter sends what was
 /// pasted and at most closes its quote. A refused command put back in the
-/// input opens none until its text changes, so Esc goes to the turn.
+/// input opens none until its text changes, so Esc goes to the turn. An
+/// open list notes the `input` it is for ([`CompletionState::open_for`]).
 pub(crate) fn update(
     view: &mut TuiView,
     input: &Editor,
@@ -593,6 +613,7 @@ pub(crate) fn update(
             selected,
             complete,
             open,
+            listed_for: Default::default(),
         });
         // Enter on these sends the paste, or only closes its quote.
         let kept = |list: &Completion| {
@@ -605,6 +626,11 @@ pub(crate) fn update(
         }
         completion.map_or(CompletionState::Idle, CompletionState::Open)
     })();
+    if view.completion.open_for(input).is_none()
+        && let Some(open) = view.completion.open_mut()
+    {
+        open.listed_for = (input.text().to_owned(), input.cursor());
+    }
 }
 
 /// The best [`SHOWN`] paths for `query`: those whose file name matches
@@ -664,12 +690,11 @@ pub(crate) fn receive_paths(
             continue;
         };
         state.walk = None;
-        match paths {
-            Some(paths) => {
-                state.paths = paths.clone();
-                walked = true;
-            }
-            None => state.fresh = false,
+        // A failed walk stays fresh: only a change its watch sees, or
+        // another root, walks again, not each key typed.
+        if let Some(paths) = paths {
+            state.paths = paths.clone();
+            walked = true;
         }
     }
     if changed || walked {
