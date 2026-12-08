@@ -935,24 +935,27 @@ pub(crate) fn classify_reply(body: &str) -> crate::wire::WireEvent<Value> {
 /// is read, so usage never fails a reply. Rig's input is the prompt plus the
 /// tool-use prompt, its output the candidates plus the thoughts, and its
 /// total their sum. A count Gemini leaves out is zero in those sums, as its
-/// JSON omits zeros. The REST, Vertex AI and gRPC wires all read usage here.
+/// JSON omits zeros, while one that is present but malformed leaves its sum
+/// and the total unreported. The REST, Vertex AI and gRPC wires all read
+/// usage here.
 pub fn usage_of(usage: &Value) -> crate::completion::Usage {
     let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-    let tool_use = count("toolUsePromptTokenCount");
-    let thoughts = count("thoughtsTokenCount");
-    let input = count("promptTokenCount")
-        .unwrap_or(0)
-        .saturating_add(tool_use.unwrap_or(0));
-    let output = count("candidatesTokenCount")
-        .unwrap_or(0)
-        .saturating_add(thoughts.unwrap_or(0));
+    let operand = |key: &str| match usage.get(key) {
+        None | Some(Value::Null) => Some(0),
+        Some(value) => value.as_u64(),
+    };
+    let sum = |a: &str, b: &str| Some(operand(a)?.saturating_add(operand(b)?));
+    let input = sum("promptTokenCount", "toolUsePromptTokenCount");
+    let output = sum("candidatesTokenCount", "thoughtsTokenCount");
     crate::completion::Usage {
-        input_tokens: Some(input),
-        output_tokens: Some(output),
+        input_tokens: input,
+        output_tokens: output,
         cached_input_tokens: count("cachedContentTokenCount"),
-        reasoning_tokens: thoughts,
-        tool_use_prompt_tokens: tool_use,
-        total_tokens: Some(input.saturating_add(output)),
+        reasoning_tokens: count("thoughtsTokenCount"),
+        tool_use_prompt_tokens: count("toolUsePromptTokenCount"),
+        total_tokens: input
+            .zip(output)
+            .map(|(input, output)| input.saturating_add(output)),
         cache_creation_input_tokens: None,
         ..Default::default()
     }

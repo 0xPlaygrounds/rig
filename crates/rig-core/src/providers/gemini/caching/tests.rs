@@ -878,3 +878,84 @@ fn an_idle_longest_cache_falls_back_to_a_shorter_live_one() {
     assert_eq!(plan.retire, vec![conversation]);
     assert_eq!(plan.read, Some(prefix));
 }
+
+/// Restoring a checkpoint twice holds each of two caches on one digest once.
+#[test]
+fn restoring_a_checkpoint_twice_holds_each_cache_once() {
+    let book = CacheBook::new(AutoCache::default()).with_clock(|| 1000);
+    let checkpoint = vec![
+        lease("cachedContents/a", "prefix", 0, 4600),
+        lease("cachedContents/b", "prefix", 0, 4600),
+    ];
+    book.restore(checkpoint.clone());
+    book.restore(checkpoint.clone());
+    assert_eq!(book.leases(), checkpoint);
+}
+
+/// No lease is live at the last second a clock can read.
+#[test]
+fn no_lease_is_live_at_the_end_of_time() {
+    let expired = lease("cachedContents/a", "prefix", 0, 4600);
+    assert!(!expired.live_at(u64::MAX));
+    assert!(!lease("cachedContents/b", "prefix", 0, u64::MAX).live_at(u64::MAX));
+    assert!(expired.live_at(1000));
+}
+
+/// A deadline past the last second a clock can read is planned for neither a
+/// create nor an extend, and recording one that succeeded anyway saturates.
+#[test]
+fn an_unrepresentable_deadline_is_neither_planned_nor_a_panic() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let model = "gemini-2.5-flash";
+    let conversation = |question: &str| {
+        let body = serde_json::json!({
+            "contents": [{"parts": [{"text": question}], "role": "user"}],
+            "systemInstruction": {"parts": [{"text": "x".repeat(8192)}]},
+        });
+        let parsed = parse(body.to_string().as_bytes()).expect("the body parses");
+        digests(model, &parsed)
+    };
+    // The second conversation on a prefix shares it, which plans its cache.
+    let planned = |start: u64| {
+        let book = CacheBook::new(AutoCache::default()).with_clock(move || start);
+        book.plan(model, &conversation("one"), false);
+        (book.plan(model, &conversation("two"), false), book)
+    };
+    let (plan, _) = planned(1000);
+    let create = plan.create.expect("a shared prefix is cached");
+    let (plan, book) = planned(u64::MAX - 10);
+    assert!(plan.create.is_none(), "no cache can outlive the clock");
+    let created = book.created(
+        &plan.line,
+        &create,
+        "cachedContents/a".to_owned(),
+        2048,
+        model,
+    );
+    assert_eq!(created.expires_at, u64::MAX);
+
+    // A cache about to expire before its line's next call is extended.
+    let now = Arc::new(AtomicU64::new(u64::MAX - 20));
+    let clock = now.clone();
+    let book =
+        CacheBook::new(AutoCache::default()).with_clock(move || clock.load(Ordering::Relaxed));
+    let digested = conversation("one");
+    let prefix = lease(
+        "cachedContents/prefix",
+        digested.d.first().expect("a digest"),
+        0,
+        u64::MAX,
+    );
+    book.restore(vec![prefix.clone()]);
+    assert_eq!(
+        book.plan(model, &digested, false).read,
+        Some(prefix.clone())
+    );
+    now.store(u64::MAX - 10, Ordering::Relaxed);
+    let plan = book.plan(model, &digested, false);
+    assert_eq!(plan.read, Some(prefix.clone()));
+    assert!(plan.extend.is_none(), "no extension can outlive the clock");
+    assert!(book.extended(&prefix, 3600));
+    assert_eq!(book.leases(), vec![prefix]);
+}

@@ -85,6 +85,62 @@ async fn a_short_embedding_reply_fails_the_call() {
     );
 }
 
+/// Embed two inputs against a reply whose `data` is `data`, returning each
+/// input with the first component of the vector it was paired with.
+async fn paired(data: &str) -> Result<Vec<(String, f64)>, ProviderError> {
+    let reply = format!(
+        r#"{{"object":"list","model":"m","data":{data},"usage":{{"prompt_tokens":2,"total_tokens":2}}}}"#
+    );
+    let bound = crate::driver::Model::new(
+        OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None),
+        RecordingHttpClient::new(reply),
+    );
+    let response = bound.call(vec!["a".to_owned(), "b".to_owned()]).await?;
+    Ok(response
+        .embeddings
+        .into_iter()
+        .map(|embedding| {
+            let first = embedding.vec.first().copied().unwrap_or(f64::NAN);
+            (embedding.document, first)
+        })
+        .collect())
+}
+
+/// A reply that indexes its vectors is read by index, not by arrival.
+#[tokio::test]
+async fn an_out_of_order_embedding_reply_is_paired_by_index() {
+    let pairs = paired(r#"[{"index":1,"embedding":[2.0]},{"index":0,"embedding":[1.0]}]"#)
+        .await
+        .expect("a complete set of indices decodes");
+    assert_eq!(pairs, [("a".to_owned(), 1.0), ("b".to_owned(), 2.0)]);
+}
+
+/// A dialect that sends no `index` at all is read in arrival order.
+#[tokio::test]
+async fn an_indexless_embedding_reply_keeps_arrival_order() {
+    let pairs = paired(r#"[{"embedding":[1.0]},{"embedding":[2.0]}]"#)
+        .await
+        .expect("an indexless reply decodes");
+    assert_eq!(pairs, [("a".to_owned(), 1.0), ("b".to_owned(), 2.0)]);
+}
+
+/// Indices that do not name each input exactly once fail the call: some
+/// absent, one repeated, or one past the end.
+#[tokio::test]
+async fn embedding_indices_that_are_no_permutation_fail_the_call() {
+    for data in [
+        r#"[{"index":0,"embedding":[1.0]},{"embedding":[2.0]}]"#,
+        r#"[{"index":0,"embedding":[1.0]},{"index":0,"embedding":[2.0]}]"#,
+        r#"[{"index":0,"embedding":[1.0]},{"index":2,"embedding":[2.0]}]"#,
+    ] {
+        let outcome = paired(data).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Response(_))),
+            "{data}: {outcome:?}"
+        );
+    }
+}
+
 /// A requested width goes on the wire in the field the dialect spells it
 /// with — and the recorded request is what that looks like.
 #[test]
