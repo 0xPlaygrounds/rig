@@ -227,4 +227,36 @@ fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         .collect()
 }
 
+#[test]
+fn overflowing_retry_after_falls_back_without_panicking() {
+    let now = Instant::now();
+    let mut pool = Pool {
+        vendor: "openai".to_owned(),
+        stand_in: "stand-in".to_owned(),
+        options: ConnectOptions::default(),
+        keys: vec![Key {
+            reference: "KEY_A".to_owned(),
+            value: Some(Secret::from("secret-a")),
+            health: Health::Ok,
+            strikes: 0,
+        }],
+        current: 0,
+    };
+    let reply = Response::builder()
+        .status(429)
+        .header("retry-after", u64::MAX.to_string())
+        .body(());
+    assert!(reply.is_ok());
+    let Ok(reply) = reply else {
+        return;
+    };
+    let mut call = Served::default();
+    let failed = pool.failed(0, &[0], &reply, b"", &mut call, now);
+    assert!(matches!(failed, Failed::Wait(_)));
+    assert!(matches!(
+        pool.keys.first().map(|key| key.health),
+        Some(Health::Cooling(until)) if until >= now
+    ));
+}
+
 rig_defaults_test_support::stages_ordered_test!(KeyPoolPlugin);

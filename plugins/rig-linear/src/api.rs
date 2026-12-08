@@ -529,14 +529,17 @@ async fn send(http: &DynHttpClient, request: Request<Bytes>) -> Result<Bytes, Ap
 }
 
 /// The error a reply of `status` is.
-fn failed(status: StatusCode, headers: &rig_core::http_client::HeaderMap, body: &str) -> ApiError {
+pub(crate) fn failed(
+    status: StatusCode,
+    headers: &rig_core::http_client::HeaderMap,
+    body: &str,
+) -> ApiError {
     if status == StatusCode::TOO_MANY_REQUESTS {
         let wait = headers
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<f64>().ok())
-            .filter(|secs| secs.is_finite() && *secs >= 0.0)
-            .map(Duration::from_secs_f64);
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
         return ApiError::RateLimited(wait);
     }
     ApiError::Status {

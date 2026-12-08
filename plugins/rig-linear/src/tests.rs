@@ -1266,3 +1266,20 @@ fn report_outcome_and_started_session_populate_shared_resources() {
     app.world_mut().write_message(AppExit::Success);
     app.update();
 }
+
+#[test]
+fn unrepresentable_retry_after_becomes_rate_limited_without_delay() {
+    let mut headers = rig_core::http_client::HeaderMap::new();
+    headers.insert(
+        "retry-after",
+        rig_core::http_client::HeaderValue::from_static("1e300"),
+    );
+    assert!(matches!(
+        crate::api::failed(
+            rig_core::http_client::StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+            ""
+        ),
+        crate::api::ApiError::RateLimited(None)
+    ));
+}

@@ -191,8 +191,13 @@ impl Pool {
                 .is_some_and(|code| code.contains("quota"));
         if rate_limited {
             let doubled = FIRST_COOLDOWN.saturating_mul(1 << key.strikes.min(8));
+            let fallback = doubled.min(MAX_COOLDOWN);
             let wait = report.retry_after(SystemTime::now());
-            key.health = Health::Cooling(now + wait.unwrap_or(doubled.min(MAX_COOLDOWN)));
+            let until = wait
+                .and_then(|wait| now.checked_add(wait))
+                .or_else(|| now.checked_add(fallback))
+                .unwrap_or(now);
+            key.health = Health::Cooling(until);
             key.strikes += 1;
         } else if matches!(report.http_status, Some(401 | 403)) {
             if key.health != Health::Disabled {

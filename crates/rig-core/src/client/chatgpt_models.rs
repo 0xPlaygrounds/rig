@@ -56,8 +56,10 @@ pub(crate) async fn account_models_with_limits(
         let mut request = config
             .headers_in_session(http::Request::get(uri), None)
             .body(RequestBody::Bytes(Bytes::new()))?;
-        // Read as it arrives, so a recording transport does not buffer a
-        // body past `limit` first.
+        // Stream a successful reply as it arrives, so direct cassette
+        // recording does not buffer a large model list past `limit` first;
+        // non-success replies are still drained by `ReadWhole` so error
+        // fixtures record byte-for-byte.
         request
             .extensions_mut()
             .insert(crate::wire::Mode::Streaming);
