@@ -1442,3 +1442,129 @@ fn a_picker_filled_again_keeps_its_ticks_and_open_branches_on_their_items() {
     app.update();
     assert_eq!(state(&app), Some((vec![], vec![1])));
 }
+
+/// A picker filled again finds each ticked item once: two alike keep two
+/// ticks, items that share a command are told apart by their labels, and
+/// a label never stands for the command of an item gone.
+#[test]
+fn a_picker_filled_again_finds_each_ticked_item_once() {
+    let (mut app, _) = view_app();
+    let filled = |items: &[(&str, &str)]| {
+        let mut picker = Picker::new("Plugins").multiple();
+        let items = items.iter();
+        picker.items = (items.map(|(label, command)| PickItem::new(*label, *command))).collect();
+        picker
+    };
+    let ticked = |app: &mut App, was: &[(&str, &str)], keys: &str, now: &[(&str, &str)]| {
+        let picker = app.world_mut().spawn(filled(was)).id();
+        app.update();
+        press(app, keys);
+        app.world_mut().entity_mut(picker).insert(filled(now));
+        app.update();
+        let state = app.world().get::<PickerInput>(picker);
+        let ticked = state.map(|state| state.ticked.clone());
+        app.world_mut().entity_mut(picker).despawn();
+        app.update();
+        ticked
+    };
+    let alike = [("x", ""), ("x", "")];
+    let more = [("new", ""), ("x", ""), ("x", "")];
+    assert_eq!(
+        ticked(&mut app, &alike, "tab down tab", &more),
+        Some(vec![1, 2])
+    );
+    assert_eq!(ticked(&mut app, &alike, "tab", &more), Some(vec![1]));
+    let shared = [("first", "run"), ("second", "run")];
+    let above = [("other", "walk"), ("first", "run"), ("second", "run")];
+    assert_eq!(ticked(&mut app, &shared, "down tab", &above), Some(vec![2]));
+    let renamed = [("other", "walk"), ("first", "run"), ("2nd", "run")];
+    assert_eq!(
+        ticked(&mut app, &shared, "down tab", &renamed),
+        Some(vec![2])
+    );
+    let gone = [("x", "")];
+    assert_eq!(ticked(&mut app, &[("a", "x")], "tab", &gone), Some(vec![]));
+}
+
+/// A question of choices only that takes the place of one answered in the
+/// input is picked over the transcript, and the input has the draft back.
+#[test]
+fn a_choice_question_taking_the_place_of_one_in_the_input_is_picked() {
+    use rig_ecs::stage::SupersededBy;
+
+    use crate::tests::{input, typed};
+
+    let (mut app, agent) = view_app();
+    type_text(&mut app, "my draft");
+    let old = Ask::new("Title?").initial("Fix the parser");
+    let old = app.world_mut().spawn((old, ForAgent(agent))).id();
+    app.update();
+    assert_eq!(typed(&app), "Fix the parser");
+    let new = Ask::new("Which?")
+        .with(Choice::new("a", "A"))
+        .with(Choice::new("b", "B"));
+    let new = app.world_mut().spawn((new, ForAgent(agent))).id();
+    app.world_mut().entity_mut(old).insert(SupersededBy(new));
+    app.update();
+    let state = app.world().get::<PickerInput>(new);
+    assert_eq!(state.map(PickerInput::in_input), Some(false));
+    assert_eq!(input(&app).answering(), None);
+    assert_eq!(typed(&app), "my draft");
+}
+
+/// Gives the answer of the question the main input answers to `editor`
+/// instead.
+fn hold_in(app: &mut App, editor: Entity, ask: Entity, initial: &str) {
+    crate::tests::edit(app, Editor::drop_question);
+    if let Some(mut editor) = app.world_mut().get_mut::<Editor>(editor) {
+        editor.answer(ask, initial);
+    }
+}
+
+/// A question in the input whose editor is gone, such as a closed panel's,
+/// goes to the main input, which keeps its draft for when it is answered.
+#[test]
+fn a_question_whose_editor_is_gone_goes_to_the_main_input() {
+    use crate::tests::{input, typed};
+
+    let (mut app, agent) = view_app();
+    type_text(&mut app, "my draft");
+    let panel = app.world_mut().spawn(Editor::default()).id();
+    let ask = Ask::new("Title?").initial("Fix the parser");
+    let ask = app.world_mut().spawn((ask, ForAgent(agent))).id();
+    app.update();
+    hold_in(&mut app, panel, ask, "Fix the parser");
+    app.update();
+    assert_eq!(typed(&app), "my draft");
+    app.world_mut().entity_mut(panel).despawn();
+    app.update();
+    assert_eq!(input(&app).answering(), Some(ask));
+    assert_eq!(typed(&app), "Fix the parser");
+    press(&mut app, "enter");
+    assert!(app.world().get::<Outcome>(ask).is_some());
+    assert_eq!(typed(&app), "my draft");
+}
+
+/// A question in a panel's editor that is answered elsewhere leaves that
+/// editor with its own text, answering nothing.
+#[test]
+fn a_question_closed_elsewhere_leaves_no_editor_answering_it() {
+    let (mut app, agent) = view_app();
+    let mut search = Editor::default();
+    search.set("my search");
+    let panel = app.world_mut().spawn(search).id();
+    let ask = Ask::new("Title?").initial("Fix the parser");
+    let ask = app.world_mut().spawn((ask, ForAgent(agent))).id();
+    app.update();
+    hold_in(&mut app, panel, ask, "Fix the parser");
+    app.update();
+    let held = |app: &App| {
+        let editor = app.world().get::<Editor>(panel);
+        editor.map(|editor| (editor.answering(), editor.text().to_owned()))
+    };
+    assert_eq!(held(&app), Some((Some(ask), "Fix the parser".to_owned())));
+    let elsewhere = Outcome::custom("answered elsewhere");
+    app.world_mut().entity_mut(ask).insert(elsewhere);
+    app.update();
+    assert_eq!(held(&app), Some((None, "my search".to_owned())));
+}

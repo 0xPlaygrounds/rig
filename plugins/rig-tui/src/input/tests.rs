@@ -864,3 +864,147 @@ fn enter_in_another_editor_does_not_answer_the_question_in_the_main_input() {
     press(&mut app, "enter");
     assert!(answered(&app));
 }
+
+/// A panel over the screen with an editor of its own.
+fn search_panel(app: &mut App) -> Entity {
+    use crate::{Placement, TuiPanel};
+    use ratatui::layout::Constraint;
+
+    let placement = Placement::Over {
+        width: Constraint::Length(30),
+        height: Constraint::Length(3),
+    };
+    let search = (Editor::default(), TuiPanel::new(placement));
+    app.world_mut().spawn(search).id()
+}
+
+/// The keys a filter puts in place of one act as if typed one by one: each
+/// on the list for what those before it typed.
+#[test]
+fn the_keys_a_filter_makes_of_one_complete_what_they_typed() {
+    use crate::{InputSystems, PendingInput, TuiKeys};
+
+    let (mut app, _) = view_app();
+    let expand = |mut events: ResMut<PendingInput>| {
+        let expands = |item: &KeyInput| matches!(item, KeyInput::Event(Event::Key(key)) if key.code == KeyCode::F(5));
+        if events.0.first().is_some_and(expands) {
+            let keys = "/he".chars().map(KeyCode::Char).chain([KeyCode::Tab]);
+            let keys = keys.map(|code| KeyInput::Event(Event::Key(code.into())));
+            events.0 = keys.collect();
+        }
+    };
+    app.add_command("help", "Shows help", |_: In<CommandArgs>| {})
+        .add_systems(TuiKeys, expand.in_set(InputSystems::Filter));
+    push(&mut app, KeyInput::Event(Event::Key(KeyCode::F(5).into())));
+    app.update();
+    assert_eq!(typed(&app), "/help ");
+}
+
+/// The completion list is the main input's: a panel's editor that has the
+/// keys and holds the same text neither completes from it nor closes it,
+/// and a filter sees no list.
+#[test]
+fn a_panels_editor_does_not_act_on_the_main_inputs_list() {
+    use crate::{InputAction, InputContext, KeyFocus};
+
+    let (mut app, _) = view_app();
+    app.add_command("help", "Shows help", |_: In<CommandArgs>| {});
+    let search = search_panel(&mut app);
+    type_text(&mut app, "/he");
+    assert!(completing(&app));
+    if let Some(mut editor) = app.world_mut().get_mut::<Editor>(search) {
+        editor.set("/he");
+    }
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    for action in [InputAction::Tab, InputAction::Stop] {
+        push(&mut app, KeyInput::Action(action));
+        app.update();
+        let text = app.world().get::<Editor>(search).map(Editor::text);
+        assert_eq!(text, Some("/he"), "{action:?}");
+        assert!(completing(&app), "{action:?}");
+        let state = app.world().resource::<InputContext>();
+        assert!(state.completion().is_none(), "{action:?}");
+    }
+    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    press(&mut app, "tab");
+    assert_eq!(typed(&app), "/help ");
+}
+
+/// A question next in line when a picker is closed from a panel's editor
+/// goes to the main input, where Enter answers it once the keys are back.
+#[test]
+fn a_question_after_a_picker_closed_from_a_panel_goes_to_the_main_input() {
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+    use rig_harness::rig_ecs::spawn::spawn_root;
+
+    use crate::KeyFocus;
+
+    let (mut app, _) = view_app();
+    let search = search_panel(&mut app);
+    let helper = spawn_root(app.world_mut(), Conversation::default()).id();
+    app.world_mut().spawn(Picker::new("Size").item("small", ""));
+    app.update();
+    let title = Ask::new("PR title").initial("Fix the parser");
+    let ask = app.world_mut().spawn((title, ForAgent(helper))).id();
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    app.update();
+    press(&mut app, "enter");
+    let held = app.world().get::<Editor>(search);
+    assert_eq!(held.and_then(Editor::answering), None);
+    assert_eq!(input(&app).answering(), Some(ask));
+    assert_eq!(typed(&app), "Fix the parser");
+    press(&mut app, "esc");
+    press(&mut app, "enter");
+    assert!(app.world().get::<Outcome>(ask).is_some());
+}
+
+/// What the view told the user.
+#[derive(Resource, Default)]
+struct Told(Vec<String>);
+
+/// The shown agent takes its next line as the answer to its question in
+/// the main input, so a panel's editor does not send while that question
+/// waits: it keeps its text and says where to answer. The question is the
+/// keys' only while the main input has them.
+#[test]
+fn a_panels_send_waits_for_the_shown_agents_question_in_the_main_input() {
+    use rig_ecs::agent::Notice;
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+
+    use crate::{InputAction, InputContext, KeyFocus};
+
+    let (mut app, agent) = view_app();
+    let tell = |mut notices: MessageReader<Notice>, mut told: ResMut<Told>| {
+        told.0
+            .extend(notices.read().map(|notice| notice.text.clone()));
+    };
+    app.init_resource::<Told>().add_systems(Last, tell);
+    let search = search_panel(&mut app);
+    let title = Ask::new("PR title").initial("Fix the parser");
+    let ask = app.world_mut().spawn((title, ForAgent(agent))).id();
+    app.update();
+    let answering = |app: &App| app.world().resource::<InputContext>().answering();
+    assert_eq!(answering(&app), Some(ask));
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    type_text(&mut app, "flaky");
+    assert_eq!(answering(&app), None);
+    for action in [InputAction::Send, InputAction::Tab] {
+        push(&mut app, KeyInput::Action(action));
+        app.update();
+        app.update();
+        assert!(app.world().get::<Outcome>(ask).is_none(), "{action:?}");
+        let text = app.world().get::<Editor>(search).map(Editor::text);
+        assert_eq!(text, Some("flaky"), "{action:?}");
+    }
+    assert!(app.world().resource::<Accepted>().0.is_empty());
+    let told = &app.world().resource::<Told>().0;
+    assert!(
+        told.iter().any(|told| told.contains("main input")),
+        "{told:?}"
+    );
+    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    press(&mut app, "enter");
+    assert!(app.world().get::<Outcome>(ask).is_some());
+}

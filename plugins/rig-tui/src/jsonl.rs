@@ -37,31 +37,40 @@ pub(crate) fn append<'a, T: Serialize + 'a>(
     file: &Kept,
     values: impl IntoIterator<Item = &'a T>,
 ) -> io::Result<()> {
-    append_lines(file, values, false)
-}
-
-/// Appends `values` to `file`, starting on a fresh line so any partial line
-/// left by an earlier failed write is terminated before the first entry.
-pub(crate) fn append_from_new_line<'a, T: Serialize + 'a>(
-    file: &Kept,
-    values: impl IntoIterator<Item = &'a T>,
-) -> io::Result<()> {
-    append_lines(file, values, true)
-}
-
-fn append_lines<'a, T: Serialize + 'a>(
-    file: &Kept,
-    values: impl IntoIterator<Item = &'a T>,
-    leading_newline: bool,
-) -> io::Result<()> {
-    let mut payload = lines(values);
+    let payload = lines(values);
     if payload.is_empty() {
         return Ok(());
     }
-    if leading_newline {
-        payload.insert(0, '\n');
-    }
     file.0.append_file(file.1, payload.as_bytes())
+}
+
+/// Appends to `file` what an append of `values` that failed left out, so
+/// each is there once: the lines after those the file ends in, the one it
+/// broke off in completed. A file that ends in none of them gets them all,
+/// from a new line.
+pub(crate) fn append_rest<'a, T: Serialize + 'a>(
+    file: &Kept,
+    values: impl IntoIterator<Item = &'a T>,
+) -> io::Result<()> {
+    let payload = lines(values);
+    let had = match file.0.read_file(file.1) {
+        Ok(had) => had,
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(failure) => return Err(failure),
+    };
+    let payload = payload.as_bytes();
+    // The longest end of the file that the lines start with.
+    let from = had.len().saturating_sub(payload.len());
+    let written = (from..had.len())
+        .find(|at| had.get(*at..).is_some_and(|end| payload.starts_with(end)))
+        .map_or(0, |at| had.len() - at);
+    let rest = payload.get(written..).unwrap_or_default();
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let broken = written == 0 && had.last().is_some_and(|last| *last != b'\n');
+    let rest = [if broken { &b"\n"[..] } else { &[] }, rest].concat();
+    file.0.append_file(file.1, &rest)
 }
 
 /// Replaces `file` with `values`, one per line.

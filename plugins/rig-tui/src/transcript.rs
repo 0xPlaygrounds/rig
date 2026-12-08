@@ -1086,11 +1086,21 @@ impl Transcript {
             Some((_, ItemRow::Reveal | ItemRow::Lit(_))) | None => None,
         };
         // A view held at a row of an item stays on it when rows above it
-        // come or go; a row of no item is held where it is.
+        // come or go, at its place in the item once a resize wrapped it
+        // again; a row of no item, or of one left with no rows, is held
+        // where it is.
         let held_at = scroll.held.as_ref().and_then(|held| {
-            let (item, row) = held.item.as_ref()?;
-            let rows = self.rows_of(parts, item)?;
-            Some((rows.start + row).min(rows.end.saturating_sub(1).max(rows.start)))
+            let (item, row, of) = held.item.as_ref()?;
+            let rows = self.rows_of(parts, item).filter(|rows| !rows.is_empty())?;
+            let row = match held.width == width {
+                true => *row,
+                false => row.saturating_mul(rows.len()) / (*of).max(1),
+            };
+            Some(
+                rows.start
+                    .saturating_add(row)
+                    .min(rows.end.saturating_sub(1)),
+            )
         });
         let (mut top, mut below) = scroll.place(&counts, height, width, (top_at, held_at));
         if let Some((item, to @ (ItemRow::Reveal | ItemRow::Lit(_)))) = jump {
@@ -1122,12 +1132,13 @@ impl Transcript {
             // The innermost item there: the one that starts last.
             let holding = self.marks_in(parts).filter(|(_, rows)| rows.contains(&top));
             let item = holding.max_by_key(|(_, rows)| rows.start);
-            item.map(|(item, rows)| (item.clone(), top - rows.start))
+            item.map(|(item, rows)| (item.clone(), top - rows.start, rows.len()))
         });
         let at_top = at_top.flatten();
         if let Some(held) = &mut scroll.held {
             held.item = at_top.clone();
         }
+        let at_top = at_top.map(|(item, row, _)| (item, row));
         Visible {
             rows: shown,
             below,
@@ -1336,9 +1347,10 @@ struct Held {
     total: usize,
     /// Whether rows arrived below since the view was held.
     grew: bool,
-    /// The innermost item it is in and its row there, to find it again
-    /// when rows above it come or go; `None` in rows of no item.
-    item: Option<(TranscriptItem, usize)>,
+    /// The innermost item it is in, its row there and that item's rows, to
+    /// find it again when rows above it come or go; `None` in rows of no
+    /// item.
+    item: Option<(TranscriptItem, usize, usize)>,
 }
 
 /// What is below a view scrolled up.
@@ -1393,8 +1405,8 @@ impl Scroll {
     /// The top row of a view `height` rows high over parts of `counts`
     /// rows at `width`, after the keys' moves or a jump to `at`; holds it
     /// while it is above the bottom. `held_at` is where the row held is
-    /// now, when it is an item's; else it is held at its index, or after a
-    /// resize at its place in its part.
+    /// now, when it is a row of an item still there; else it is held at its
+    /// index, or after a resize at its place in its part.
     fn place(
         &mut self,
         counts: &[usize],
@@ -1405,10 +1417,10 @@ impl Scroll {
         let total: usize = counts.iter().sum();
         let bottom = total.saturating_sub(height);
         let moved = std::mem::take(&mut self.moved);
-        let (top, grew) = match (at, &self.held) {
-            (Some(at), _) => (at, false),
-            (None, None) => (bottom, false),
-            (None, Some(held)) if held.width == width => {
+        let (top, grew) = match (at, &self.held, held_at) {
+            (Some(at), ..) => (at, false),
+            (None, None, _) => (bottom, false),
+            (None, Some(held), _) if held.width == width => {
                 let top = held_at.unwrap_or(held.top);
                 // Rows that came above it are not new output below it.
                 let below = |total: usize, top: usize| total.saturating_sub(top);
@@ -1417,7 +1429,8 @@ impl Scroll {
                     held.grew || below(total, top) > below(held.total, held.top),
                 )
             }
-            (None, Some(held)) => {
+            (None, Some(held), Some(top)) => (top, held.grew),
+            (None, Some(held), None) => {
                 let start: usize = counts.iter().take(held.part).sum();
                 let rows = counts.get(held.part).copied().unwrap_or(0);
                 let row = (held.row * rows / held.rows.max(1)).min(rows.saturating_sub(1));

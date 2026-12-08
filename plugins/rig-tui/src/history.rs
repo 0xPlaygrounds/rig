@@ -56,7 +56,8 @@ pub struct PromptHistory {
     pub file: Option<Arc<dyn Files>>,
     /// The prompts recorded since the last save.
     unsaved: Vec<String>,
-    /// Whether the last append failed and may have left a partial line on disk.
+    /// Whether the last append failed and may have left some of its lines
+    /// on disk, the last one partial.
     append_failed: bool,
 }
 
@@ -225,7 +226,8 @@ pub(crate) fn record(
 /// Adds the prompts recorded since the last save that are still kept to
 /// the file. Pending prompts stay queued when the write fails, so a later
 /// save retries them against the current filter: the next one that records
-/// a prompt, and one last try as the app exits.
+/// a prompt, and one last try as the app exits. A retry adds only what the
+/// failed write left out, so the file holds each line once.
 pub(crate) fn save(mut history: ResMut<PromptHistory>) {
     if history.unsaved.is_empty() {
         return;
@@ -239,7 +241,7 @@ pub(crate) fn save(mut history: ResMut<PromptHistory>) {
         if !kept.is_empty() {
             let target = Kept(file, HISTORY_FILE);
             let result = if history.append_failed {
-                jsonl::append_from_new_line(&target, kept)
+                jsonl::append_rest(&target, kept)
             } else {
                 jsonl::append(&target, kept)
             };

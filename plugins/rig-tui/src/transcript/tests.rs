@@ -165,6 +165,55 @@ fn a_view_held_in_an_item_stays_on_it_while_rows_come_above_it() {
     assert_eq!(shown(&mut scroll, 21, 33), new);
 }
 
+/// A view held in an item that is left with no rows stays at the row it
+/// was at, not at a row of the item's neighbour.
+#[test]
+fn a_view_held_in_an_item_left_with_no_rows_stays_where_it_is() {
+    let part = |notice: usize, rows: usize, marked: usize| {
+        let lines: Vec<LookLine> = (0..rows)
+            .map(|row| Line::from(format!("{notice}-{row}")).into())
+            .collect();
+        let marks = [(TranscriptItem::Notice(notice), 0..marked)];
+        Part::rows(&lines, &marks, usize::from(WIDTH))
+    };
+    let transcript = Transcript::default();
+    let top = |scroll: &mut Scroll, earlier: usize, marked: usize| {
+        let parts = [part(0, earlier, earlier), part(1, 30, marked)];
+        let visible = transcript.visible(&parts, (WIDTH, 10), scroll, &[]);
+        visible.first
+    };
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    assert_eq!(top(&mut scroll, 20, 30), 25);
+    assert_eq!(top(&mut scroll, 24, 0), 25);
+}
+
+/// A resize finds the item held again too: a part that comes above it at
+/// the same time does not leave the view in the part before it.
+#[test]
+fn a_resize_keeps_the_item_held_on_top_while_a_part_comes_above_it() {
+    let part = |name: &str, rows: usize, notice: usize| {
+        let lines: Vec<LookLine> = (0..rows)
+            .map(|row| Line::from(format!("{name}-{row}")).into())
+            .collect();
+        let marks = [(TranscriptItem::Notice(notice), 0..rows)];
+        Part::rows(&lines, &marks, usize::from(WIDTH))
+    };
+    let transcript = Transcript::default();
+    let top = |scroll: &mut Scroll, parts: &[Part], width: u16| {
+        let visible = transcript.visible(parts, (width, 10), scroll, &[]);
+        visible.rows.first().map(ToString::to_string)
+    };
+    let before = [part("earlier", 20, 0), part("later", 30, 1)];
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    let held = Some("later-5".to_owned());
+    assert_eq!(top(&mut scroll, &before, WIDTH), held);
+    let [earlier, later] = before;
+    let parts = [part("new", 7, 2), earlier, later];
+    assert_eq!(top(&mut scroll, &parts, WIDTH - 1), held);
+}
+
 #[test]
 fn following_again_drops_the_held_row() {
     let mut scroll = Scroll::default();

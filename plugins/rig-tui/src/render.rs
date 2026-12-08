@@ -635,6 +635,8 @@ pub(crate) fn lay_out_transcript(
     let wrap_width = usize::from(width.max(1));
     let mut parts = Vec::new();
     let Some(shown) = shown else {
+        // Rows kept from a conversation are not its rows once it is back.
+        transcript.clear();
         let (mut extra, mut marks) = (Vec::new(), Marks::new());
         let notices = notices.numbered();
         for notice in notices.filter(|(_, notice)| notice.is_for_every_agent()) {
@@ -1071,10 +1073,8 @@ pub(crate) fn render(
     let (under, over_picker): (Vec<_>, Vec<_>) = panels
         .into_iter()
         .partition(|(_, panel, _)| layer(panel) < 3);
-    let edit = showing
-        .iter()
-        .find(|(_, c, _)| c.in_input())
-        .and_then(|(e, ..)| choices.shown(e));
+    // The question the editor with the keys holds the answer to.
+    let edit = state.answering().and_then(|ask| choices.shown(ask));
     let cursor = carets
         .iter()
         .find_map(|caret| caret.0)

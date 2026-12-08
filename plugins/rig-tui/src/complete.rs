@@ -556,11 +556,12 @@ pub(crate) fn update(
         let switched =
             kind == CompletionKind::Path && index.refresh(wake, sources.project(), commands);
         let complete = index.0.as_ref().is_none_or(|state| state.walk.is_none());
-        if let CompletionState::Open(ref current) = prev
-            && current.kind == kind
-            && current.start == start
-            && current.query == query
+        // Only the list for this very input is kept: the same word after
+        // another command or an opened quote lists other items, and a
+        // paste is still to be judged.
+        if let Some(current) = prev.open_for(input)
             && (kind != CompletionKind::Path || current.complete == complete)
+            && !pasted
             && !renewed
             && !switched
         {
@@ -683,7 +684,7 @@ pub(crate) fn receive_paths(
     if changed && let Some(state) = index.0.as_mut() {
         state.fresh = false;
     }
-    let mut walked = false;
+    let (mut walked, mut stale) = (false, false);
     for (walk, WalkedPaths(paths)) in &walks {
         commands.entity(walk).try_despawn();
         let Some(state) = index.0.as_mut().filter(|state| state.walk == Some(walk)) else {
@@ -691,13 +692,17 @@ pub(crate) fn receive_paths(
         };
         state.walk = None;
         // A failed walk stays fresh: only a change its watch sees, or
-        // another root, walks again, not each key typed.
-        if let Some(paths) = paths {
-            state.paths = paths.clone();
-            walked = true;
+        // another root, walks again, not each key typed. One a change
+        // overtook is walked again now.
+        match paths {
+            Some(paths) => {
+                state.paths = paths.clone();
+                walked = true;
+            }
+            None => stale |= !state.fresh,
         }
     }
-    if changed || walked {
+    if changed || walked || stale {
         update(
             &mut view,
             input,
@@ -726,11 +731,15 @@ pub(crate) fn follow_input(
     let Ok(input) = input.single() else {
         return;
     };
-    let root_changed = view
-        .completion
-        .open()
-        .is_some_and(|c| c.kind == CompletionKind::Path)
-        && index.root() != Some(sources.project_root());
+    // Another root is walked while an `@` path is typed, with or without a
+    // list open: a walk that failed left none.
+    let root_changed = index
+        .root()
+        .is_some_and(|root| root != sources.project_root())
+        && typed(&input, &sources.added).is_some_and(|(kind, _)| kind == CompletionKind::Path);
+    if root_changed {
+        index.refresh(&wake, sources.project(), &mut commands);
+    }
     let renewed = renewed || root_changed;
     if input.is_changed() || renewed {
         update(

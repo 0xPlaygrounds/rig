@@ -339,3 +339,31 @@ fn a_key_a_picker_takes_ends_a_sequence_begun_before_it() {
     press(&mut app, "ctrl+x ctrl+e");
     assert_eq!(heard_count(&app), 1);
 }
+
+/// A paste a picker takes ends such a binding as its keys do.
+#[test]
+fn a_paste_a_picker_takes_ends_a_sequence_begun_before_it() {
+    use crossterm::event::Event;
+    use rig_harness::pick::Picker;
+
+    use crate::KeyInput;
+    use crate::tests::push;
+
+    let (mut app, _) = view_app();
+    app.init_resource::<Heard>();
+    let keys: Result<Keys, String> = "ctrl+x ctrl+e".parse();
+    let Ok(keys) = keys else {
+        return;
+    };
+    app.add_key_binding(KeyBinding::new(keys, "Edit in $EDITOR"), heard);
+    press(&mut app, "ctrl+x");
+    let sizes = Picker::new("Size").item("small", "").item("large", "");
+    let picker = app.world_mut().spawn(sizes).id();
+    app.update();
+    push(&mut app, KeyInput::Event(Event::Paste("lar".to_owned())));
+    app.update();
+    app.world_mut().entity_mut(picker).despawn();
+    app.update();
+    press(&mut app, "ctrl+e");
+    assert_eq!(heard_count(&app), 0);
+}

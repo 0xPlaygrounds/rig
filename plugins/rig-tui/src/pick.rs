@@ -1,5 +1,7 @@
 //! Pickers and questions over the transcript.
 
+use std::collections::{HashMap, VecDeque};
+
 use bevy_ecs::prelude::*;
 use bevy_ecs::system::SystemParam;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -9,7 +11,7 @@ use rig_core::conversation::pairing::safe_start;
 use rig_core::conversation::{self, Aside, Author, MessageId, TURN, TurnEnd, TurnRecord};
 use rig_core::json_utils::json_len;
 use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
-use rig_ecs::stage::{Effect, Outcome, Settled, SupersededBy};
+use rig_ecs::stage::{Effect, ForAgent, Outcome, Settled, SupersededBy};
 use rig_harness::ask::Ask;
 use rig_harness::pick::{Chosen, Highlighted, PickPreview, Picker, TickBox, Ticked};
 use rig_tools::shorten;
@@ -124,9 +126,9 @@ pub struct PickerInput {
     pub(crate) picked: Option<(usize, String, String)>,
     /// The positions of the branches open, in a picker with a tree.
     pub(crate) open: Vec<usize>,
-    /// Each item's [`Item::name`] as listed last, by which a picker filled
+    /// Each item's id and label as listed last, by which a picker filled
     /// again finds the ticked items and the open branches.
-    pub(crate) listed: Vec<String>,
+    pub(crate) listed: Vec<(String, String)>,
 }
 
 impl PickerInput {
@@ -175,15 +177,7 @@ pub(crate) struct Item<'a> {
     pub(crate) parent: Option<usize>,
 }
 
-impl<'a> Item<'a> {
-    /// What a picker filled again finds it by: its id, else its label.
-    fn name(&self) -> &'a str {
-        match self.id.is_empty() {
-            true => self.label,
-            false => self.id,
-        }
-    }
-
+impl Item<'_> {
     /// Its row, `width` wide: the label, shortened with `…` to end before
     /// `column`, then from `column` the detail dimmed, shortened to fit.
     pub(crate) fn line(&self, width: usize, column: usize) -> Line<'static> {
@@ -399,9 +393,19 @@ pub(crate) struct Choices<'w, 's> {
     pickers: Query<'w, 's, &'static Picker>,
     asks: Query<'w, 's, &'static Ask, (Without<Outcome>, Without<Settled>, Without<SupersededBy>)>,
     keys: Query<'w, 's, &'static ChoiceKeys>,
+    agents: Query<'w, 's, &'static ForAgent>,
 }
 
 impl Choices<'_, '_> {
+    /// Whether the open question `ask` is one whose answer `agent` takes
+    /// its next line for: a question about it that takes text and does not
+    /// wait beside the work.
+    pub(crate) fn takes_line_of(&self, ask: Entity, agent: Option<Entity>) -> bool {
+        let about = self.agents.get(ask).ok().map(|about| about.0);
+        let takes = |ask: &Ask| ask.free_text && !ask.inline;
+        agent.is_some() && about == agent && self.asks.get(ask).is_ok_and(takes)
+    }
+
     /// How `entity` is shown, while it is an open picker or question.
     pub(crate) fn shown(&self, entity: Entity) -> Option<Listing<'_>> {
         let keys = self.keys.get(entity).map_or(&[][..], |keys| &keys.0);
@@ -540,14 +544,20 @@ pub(crate) fn queue_choices(
         seen.push(*entity);
         first
     });
+    // The one shown, and whether it is answered in the input.
     let mut before = None;
     for (entity, shown) in &showing {
-        before = Some(entity);
+        before = Some((entity, shown.in_input()));
         let old = superseded.get(entity).ok();
         let new = old.and_then(|(_, by)| Some((by.0, every_ask.get(by.0).ok()?)));
         if let (Some((old, _)), Some((next, new))) = (old, new)
-            && choices.shown(next).is_some()
+            && let Some(listed) = choices.shown(next)
         {
+            // A successor that is not answered in the input is shown from
+            // the start, below, which gives the draft back.
+            if shown.in_input() && listed.edit.is_none() {
+                continue;
+            }
             commands
                 .entity(entity)
                 .try_remove::<(PickerInput, Highlighted, Ticked)>();
@@ -559,7 +569,7 @@ pub(crate) fn queue_choices(
                     editor.answer_instead(next);
                 }
             }
-            before = Some(next);
+            before = Some((next, shown.in_input()));
         }
     }
     let inline_before = state.inline.clone();
@@ -583,7 +593,16 @@ pub(crate) fn queue_choices(
         view.set_changed();
     }
     let front = view.queue.first().copied();
-    if front == before {
+    if front == before.map(|(shown, _)| shown) {
+        // A question in the input whose editor is gone, such as a closed
+        // panel's, goes to the main one, which keeps its draft.
+        if let Some((ask, true)) = before
+            && !(editors.iter()).any(|(editor, _)| editor.answering() == Some(ask))
+            && let Some(initial) = choices.shown(ask).and_then(|shown| shown.edit)
+            && let Some((mut main, _)) = editors.iter_mut().find(|(_, main)| *main)
+        {
+            main.answer(ask, initial);
+        }
         let refilled = front.filter(|front| filled.contains(*front));
         let shown = refilled.and_then(|front| Some((showing.get_mut(front).ok()?, front)));
         if let Some(((_, mut state), front)) = shown
@@ -592,6 +611,12 @@ pub(crate) fn queue_choices(
             refill(&mut state, &listing);
         }
         return;
+    }
+    // No editor keeps the answer to one taken down, a panel's neither.
+    for (mut editor, _) in &mut editors {
+        if editor.answering().is_some_and(|ask| showing.contains(ask)) {
+            editor.drop_question();
+        }
     }
     let mut main = editors
         .iter_mut()
@@ -612,23 +637,16 @@ pub struct ChoiceSystems;
 /// at its place with its command and label, else by its command, else by
 /// its label, among the rows what is typed leaves; else the row it was on,
 /// as far as there are rows. The ticked items and the open branches are
-/// found again at their place, else by their [`Item::name`]; one gone is
-/// dropped.
+/// found again as [`moved`] finds them; one gone is dropped.
 fn refill(state: &mut PickerInput, shown: &Listing<'_>) {
-    let names: Vec<&str> = shown.items.iter().map(Item::name).collect();
-    let listed = names.iter().map(|name| (*name).to_owned()).collect();
-    let was = std::mem::replace(&mut state.listed, listed);
-    let now = |index: &usize| {
-        let name = was.get(*index)?.as_str();
-        match names.get(*index) == Some(&name) {
-            true => Some(*index),
-            false => names.iter().position(|other| *other == name),
-        }
-    };
-    state.open = state.open.iter().filter_map(now).collect();
-    state.ticked = state.ticked.iter().filter_map(now).collect();
-    state.ticked.sort_unstable();
-    state.ticked.dedup();
+    let was = std::mem::replace(&mut state.listed, listed(shown));
+    let moved = moved(&was, &state.listed);
+    for marked in [&mut state.open, &mut state.ticked] {
+        let now = |index: &usize| moved.get(*index).copied().flatten();
+        *marked = marked.iter().filter_map(now).collect();
+        marked.sort_unstable();
+        marked.dedup();
+    }
     let rows = shown.rows(state);
     let item = |row: &Row| match row {
         Row::Item(index) => shown.items.get(*index).map(|item| (*index, item)),
@@ -648,6 +666,50 @@ fn refill(state: &mut PickerInput, shown: &Listing<'_>) {
     state.selected = selected.min(rows.len().saturating_sub(1));
 }
 
+/// Each item's id and label, as [`PickerInput::listed`] notes them.
+fn listed(shown: &Listing<'_>) -> Vec<(String, String)> {
+    let named = |item: &Item<'_>| (item.id.to_owned(), item.label.to_owned());
+    shown.items.iter().map(named).collect()
+}
+
+/// Where each item of `was` is in `now`, both as ids and labels, each item
+/// of `now` being at most one of `was`: among those with its id and label,
+/// in their order; else, when it has an id, among those left with that id,
+/// its label changed. A label never stands for an id.
+fn moved(was: &[(String, String)], now: &[(String, String)]) -> Vec<Option<usize>> {
+    let mut alike: HashMap<(&str, &str), VecDeque<usize>> = HashMap::new();
+    for (index, (id, label)) in now.iter().enumerate() {
+        let alike = alike.entry((id.as_str(), label.as_str()));
+        alike.or_default().push_back(index);
+    }
+    let mut moved = Vec::with_capacity(was.len());
+    for (id, label) in was {
+        let alike = alike.get_mut(&(id.as_str(), label.as_str()));
+        moved.push(alike.and_then(VecDeque::pop_front));
+    }
+    let mut left: Vec<usize> = alike.into_values().flatten().collect();
+    left.sort_unstable();
+    let mut renamed: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for index in left {
+        if let Some((id, _)) = now.get(index).filter(|(id, _)| !id.is_empty()) {
+            renamed.entry(id.as_str()).or_default().push_back(index);
+        }
+    }
+    for ((id, _), to) in was.iter().zip(&mut moved) {
+        if to.is_none() {
+            *to = renamed.get_mut(id.as_str()).and_then(VecDeque::pop_front);
+        }
+    }
+    moved
+}
+
+/// Takes down the picker or question `shown`, closed.
+pub(crate) fn take_down(shown: Entity, commands: &mut Commands) {
+    commands
+        .entity(shown)
+        .try_remove::<(PickerInput, Highlighted, Ticked)>();
+}
+
 /// Shows the first of the queue still open, from the start, in place of
 /// the one `showing`. A question answered in the input takes the input,
 /// keeping the draft, which comes back when it closes.
@@ -661,9 +723,7 @@ pub(crate) fn show_first(
         if shown.in_input() {
             input.drop_question();
         }
-        commands
-            .entity(entity)
-            .try_remove::<(PickerInput, Highlighted, Ticked)>();
+        take_down(entity, commands);
     }
     let first = view.queue.iter().find_map(|&entity| {
         let shown = choices.shown(entity)?;
@@ -692,9 +752,7 @@ pub(crate) fn show_first(
             picked,
             // The branches above the item selected at first are open.
             open: shown.branches(selected).collect(),
-            listed: (shown.items.iter())
-                .map(|item| item.name().to_owned())
-                .collect(),
+            listed: listed(&shown),
         };
         let rows = shown.rows(&state);
         if let Some(row) = rows.iter().position(|row| *row == Row::Item(selected)) {

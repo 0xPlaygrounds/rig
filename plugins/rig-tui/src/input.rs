@@ -17,7 +17,9 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, MouseButton
 use ratatui::layout::{Position, Rect};
 
 use super::clipboard;
-use super::complete::{self, Completion, CompletionKind, CompletionSource, CompletionState};
+use super::complete::{
+    self, Completion, CompletionKind, CompletionSource, CompletionState, FileIndex, Sources,
+};
 use super::editor::{Editor, MainEditor};
 use super::history::{PromptHistory, Sent};
 use super::keys::{self, Found, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope};
@@ -347,7 +349,13 @@ pub(crate) fn note_input_context(
         _ => KeyScope::Input,
     };
     let choosing = showing.iter().next();
-    let answering = choosing.filter(|(_, c)| c.in_input()).map(|(e, _)| e);
+    // The list and the question are the keys' only in the editor that has
+    // them: the list is the main editor's, the question its answer's.
+    let keyed = editor.and_then(|keyed| editors.get(keyed).ok());
+    let held = keyed.and_then(|(_, input, _)| input.answering());
+    let answering = choosing
+        .filter(|(ask, c)| c.in_input() && held == Some(*ask))
+        .map(|(e, _)| e);
     let picker = choosing.filter(|(_, c)| !c.in_input());
     let picking = picker.map(|(e, _)| e);
     let selection = picker.and_then(|(entity, choosing)| {
@@ -357,7 +365,9 @@ pub(crate) fn note_input_context(
             _ => None,
         }
     });
-    let completion = main_editor.and_then(|(_, input, _)| view.completion.open_for(input));
+    let completion = keyed
+        .filter(|(.., main)| *main)
+        .and_then(|(_, input, _)| view.completion.open_for(input));
     state.set_if_neq(InputContext {
         scope,
         editor,
@@ -476,6 +486,7 @@ pub(crate) fn read_input(
         Res<PromptHistory>,
     ),
     (mut screen, mut focus): (ResMut<TerminalSize>, ResMut<TerminalFocus>),
+    (mut index, sources): (ResMut<FileIndex>, Sources),
     mut commands: Commands,
 ) {
     // Taking the resources mutably marks them changed, and a frame with no
@@ -518,8 +529,19 @@ pub(crate) fn read_input(
     };
     // Keys typed with no editor to take them go nowhere.
     let mut none = Editor::default();
-    for item in std::mem::take(&mut events.0) {
+    for (done, item) in std::mem::take(&mut events.0).into_iter().enumerate() {
         forget_changed_refusal(&mut view, &editors);
+        // Of the items a filter made of one key, each acts on the list for
+        // what those before it typed.
+        let main_editor = editors
+            .iter()
+            .find_map(|(_, input, main)| main.then_some(input));
+        if done > 0
+            && let Some(input) = main_editor
+        {
+            let renewed = (&sources, false);
+            complete::update(&mut view, input, &mut index, renewed, &wake, &mut commands);
+        }
         let editor = keymap
             .focus
             .0
@@ -545,7 +567,7 @@ pub(crate) fn read_input(
             KeyInput::Action(action) => Ok(action),
             KeyInput::Event(event) => {
                 // A picker shown, or a visible completion list, takes the wheel as the arrow keys.
-                let listed = view.completion.open_for(input).is_some();
+                let listed = main && view.completion.open_for(input).is_some();
                 let picking = (keymap.focus.0.is_none() && listed)
                     || showing.iter().any(|(_, choosing)| !choosing.in_input());
                 let event = match event {
@@ -589,7 +611,7 @@ pub(crate) fn read_input(
                                 close(
                                     entity,
                                     chosen,
-                                    (&mut view, input),
+                                    (&mut view, input, main),
                                     (&context, &showing),
                                     &mut commands,
                                 );
@@ -603,6 +625,11 @@ pub(crate) fn read_input(
                     Event::Paste(text) => {
                         match showing.iter_mut().find(|(_, c)| !c.in_input()) {
                             Some((entity, mut choosing)) => {
+                                // As its key does, it ends a binding of
+                                // several begun before it.
+                                if !view.pending.is_empty() {
+                                    view.pending.clear();
+                                }
                                 choosing
                                     .filter
                                     .push_str(text.lines().next().unwrap_or_default());
@@ -832,9 +859,11 @@ fn act(
         waiting,
         pane,
     } = target;
-    // The list open for the input as it is now, and whether its selected
-    // item is typed out already; one listed for another text is not open.
-    let listed = view.completion.open_for(input).map(Completion::is_exact);
+    // The main input's list, open for it as it is now, and whether its
+    // selected item is typed out already; one listed for another text is
+    // not open, and no other editor has one.
+    let open = view.completion.open_for(input).filter(|_| *main);
+    let listed = open.map(Completion::is_exact);
     // A question answered in the input: Enter answers it, Esc refuses it,
     // in the editor that holds its answer.
     let editing = showing
@@ -848,16 +877,23 @@ fn act(
             return close(
                 ask,
                 Some(answer),
-                (view, input),
+                (view, input, *main),
                 (context, showing),
                 commands,
             );
         }
         (Do::Stop, Some(ask)) if listed.is_none() => {
-            return close(ask, None, (view, input), (context, showing), commands);
+            let target = (&mut **view, &mut **input, *main);
+            return close(ask, None, target, (context, showing), commands);
         }
         _ => {}
     }
+    // The agent takes its next line as the answer to a question another
+    // editor holds: a panel's editor keeps its text and says where to answer.
+    let answered_elsewhere = !*main
+        && editing.is_some_and(|ask| {
+            answering.is_none() && context.choices.takes_line_of(ask, context.agent)
+        });
     match action {
         Do::Clear => input.clear(),
         Do::Exit if input.is_empty() => commands.trigger(Exit(ExitReason::Quit)),
@@ -876,7 +912,7 @@ fn act(
         Do::DeleteToLineStart => input.delete_to_line_start(),
         Do::DeleteToLineEnd => input.delete_to_line_end(),
         Do::LineUp => {
-            if !recall_waiting(*main, editing, input, waiting, commands) {
+            if !recall_waiting(*main, answering, input, waiting, commands) {
                 input.line_up(context.history);
             }
         }
@@ -884,7 +920,7 @@ fn act(
         Do::Up => {
             if let Some(completion) = view.completion.open_mut().filter(|_| listed.is_some()) {
                 completion.select(-1);
-            } else if !recall_waiting(*main, editing, input, waiting, commands) {
+            } else if !recall_waiting(*main, answering, input, waiting, commands) {
                 input.up(context.history);
             }
         }
@@ -903,7 +939,11 @@ fn act(
                 }
             }
         }
-        Do::Tab if listed.is_none() && context.busy && editing.is_none() => {
+        Do::Tab if listed.is_none() && context.busy && answering.is_none() => {
+            if answered_elsewhere {
+                commands.write_message(Notice::info(context.agent, ANSWER_FIRST));
+                return;
+            }
             let state = pane.as_mut().map(|(_, state)| &mut **state);
             send(view, input, state, context.agent, commands, true);
         }
@@ -919,10 +959,14 @@ fn act(
             if input.continue_line() {
                 return;
             }
+            if answered_elsewhere {
+                commands.write_message(Notice::info(context.agent, ANSWER_FIRST));
+                return;
+            }
             let state = pane.as_mut().map(|(_, state)| &mut **state);
             send(view, input, state, context.agent, commands, false);
         }
-        Do::Stop => match view.completion.take_open_for(input) {
+        Do::Stop => match listed.and_then(|_| view.completion.take_open()) {
             Some(completion) => view.completion = CompletionState::DismissedAt(completion.start),
             None => {
                 if let Some(entity) = context.agent {
@@ -968,18 +1012,31 @@ fn act(
     }
 }
 
+/// What a panel's editor says when its text would answer a question held
+/// in the main input.
+const ANSWER_FIRST: &str =
+    "A question is waiting in the main input: answer it there before you send this.";
+
 /// Answers a picker or question with `chosen`, `None` refusing it, and
 /// shows the next one (putting back the draft when one was in the input).
+/// The next one is the `main` input's to answer: closed from a panel's
+/// editor, [`pick::queue_choices`] shows it there this frame.
 fn close(
     ask: Entity,
     chosen: Option<Chosen>,
-    (view, input): (&mut TuiView, &mut Editor),
+    (view, input, main): (&mut TuiView, &mut Editor, bool),
     (context, showing): (&Context, &Showing),
     commands: &mut Commands,
 ) {
     commands.trigger(Pick::person(ask, chosen));
     view.queue.retain(|&queued| queued != ask);
-    pick::show_first(view, context.choices, (showing, input), commands);
+    if main {
+        return pick::show_first(view, context.choices, (showing, input), commands);
+    }
+    if input.answering() == Some(ask) {
+        input.drop_question();
+    }
+    pick::take_down(ask, commands);
 }
 
 /// Moves the selection up or down the items of the pane laid out last:
@@ -1034,12 +1091,15 @@ fn answer_inline(
     } else if index == shown.items.len() && shown.free_text && showing.is_empty() {
         target.view.inline.remove(0);
         target.view.queue.insert(0, ask);
-        pick::show_first(
-            target.view,
-            context.choices,
-            (showing, target.input),
-            commands,
-        );
+        // From a panel's editor, the main input takes it this frame.
+        if target.main {
+            pick::show_first(
+                target.view,
+                context.choices,
+                (showing, target.input),
+                commands,
+            );
+        }
     }
 }
 
@@ -1083,12 +1143,12 @@ pub(crate) fn send(
 /// editing and re-sending replaces it instead of queuing a duplicate.
 fn recall_waiting(
     main: bool,
-    editing: Option<Entity>,
+    answering: Option<Entity>,
     input: &mut Editor,
     waiting: &mut Vec<(Entity, String)>,
     commands: &mut Commands,
 ) -> bool {
-    if !main || editing.is_some() || !input.is_empty() {
+    if !main || answering.is_some() || !input.is_empty() {
         return false;
     }
     let Some((entity, text)) = waiting.pop() else {

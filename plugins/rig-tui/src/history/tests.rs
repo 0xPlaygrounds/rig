@@ -393,12 +393,13 @@ fn rewriting_history_deduplicates_entries_by_last_occurrence() {
     );
 }
 
-/// Files whose appends fail while `fail_append` is set, leaving part of a
-/// line behind, and count themselves.
+/// Files whose appends fail while `fail_append` is set, leaving the first
+/// `left` bytes of what was to be appended behind, and count themselves.
 struct FlakyFiles {
     inner: MemoryStore,
     fail_append: AtomicBool,
     append_calls: AtomicUsize,
+    left: usize,
 }
 
 impl Files for FlakyFiles {
@@ -408,7 +409,8 @@ impl Files for FlakyFiles {
     fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         self.append_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_append.load(Ordering::SeqCst) {
-            let _ = self.inner.append_file(name, b"\"keep");
+            let left = bytes.get(..self.left).unwrap_or(bytes);
+            let _ = self.inner.append_file(name, left);
             return Err(io::Error::other("disk unavailable"));
         }
         self.inner.append_file(name, bytes)
@@ -430,6 +432,7 @@ fn a_failed_save_retains_pending_entries_for_retry() {
         inner: MemoryStore::default(),
         fail_append: true.into(),
         append_calls: 0.into(),
+        left: "\"keep".len(),
     });
     let files: Arc<dyn Files> = flaky.clone();
     let mut world = World::new();
@@ -476,6 +479,8 @@ fn a_failed_save_is_tried_once_more_as_the_app_exits() {
             inner: MemoryStore::default(),
             fail_append: true.into(),
             append_calls: 0.into(),
+            // Too few for a retry to finish the line while it fails.
+            left: 2,
         });
         let files: Arc<dyn Files> = flaky.clone();
         let (mut app, _) = view_app();
@@ -495,5 +500,39 @@ fn a_failed_save_is_tried_once_more_as_the_app_exits() {
         assert_eq!(flaky.append_calls.load(Ordering::SeqCst), 2);
         let saved = PromptHistory::load(files).entries;
         assert_eq!(saved == ["keep me"], works_on_exit, "{saved:?}");
+    }
+}
+
+/// An append that failed after a whole entry and part of the next is
+/// finished by the retry: the file holds each entry once, on a line of its
+/// own.
+#[test]
+fn a_retry_adds_only_what_a_failed_save_left_out() {
+    let whole = "\"one\"\n\"t".len();
+    for left in [0, "\"on".len(), whole, "\"one\"\n".len()] {
+        let flaky = Arc::new(FlakyFiles {
+            inner: MemoryStore::default(),
+            fail_append: true.into(),
+            append_calls: 0.into(),
+            left,
+        });
+        let files: Arc<dyn Files> = flaky.clone();
+        assert!(files.write_file(HISTORY_FILE, b"\"zero\"\n").is_ok());
+        let (mut app, _) = view_app();
+        app.insert_resource(PromptHistory {
+            entries: vec!["zero".into(), "one".into(), "two".into()],
+            file: Some(files.clone()),
+            unsaved: vec!["one".into(), "two".into()],
+            append_failed: false,
+        });
+        app.update();
+        flaky.fail_append.store(false, Ordering::SeqCst);
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        let raw = files.read_file(HISTORY_FILE).unwrap_or_default();
+        let raw = String::from_utf8_lossy(&raw);
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines, ["\"zero\"", "\"one\"", "\"two\""], "left {left}");
+        assert_eq!(PromptHistory::load(files).entries, ["zero", "one", "two"]);
     }
 }

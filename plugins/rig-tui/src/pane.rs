@@ -236,23 +236,23 @@ pub(crate) fn lay_out_panes(
         .unwrap_or_default()
         .0;
     let shown_agent = world.get_resource::<ShownAgent>().and_then(|shown| shown.0);
-    let Some(theme) = world.get_resource::<Theme>().copied() else {
-        return;
+    let agent_of = |pane: &TranscriptPane| match &pane.source {
+        TranscriptSource::Shown => shown_agent,
+        TranscriptSource::Agent(agent) => Some(*agent),
+        TranscriptSource::Value(_) => None,
     };
-    for entity in entities {
-        let Some(pane) = world.get::<TranscriptPane>(entity).cloned() else {
+    // This run is the only one to see these changes, so every pane notes
+    // them before any is passed over, for want of room or of a theme: those
+    // of the agent it shows, and of the one its rows are kept from, which
+    // may be shown again before it has room.
+    for &entity in &entities {
+        let agent = world.get::<TranscriptPane>(entity).and_then(agent_of);
+        let replaced = changed_panes.contains(&entity);
+        let Some(mut stored) = world.get_mut::<PaneState>(entity) else {
             continue;
         };
-        let agent = match &pane.source {
-            TranscriptSource::Shown => shown_agent,
-            TranscriptSource::Agent(agent) => Some(*agent),
-            TranscriptSource::Value(_) => None,
-        };
-        // This run is the only one to see these changes, so a pane it
-        // passes over for want of room notes them for when it has some.
-        let replaced = changed_panes.contains(&entity);
-        let changed = replaced || agent.is_some_and(|agent| changed_agents.contains(&agent));
-        if changed && let Some(mut stored) = world.get_mut::<PaneState>(entity) {
+        let mut agents = agent.into_iter().chain(stored.key.3);
+        if replaced || agents.any(|agent| changed_agents.contains(&agent)) {
             let stored = stored.bypass_change_detection();
             stored.conversation_dirty = true;
             if replaced {
@@ -260,6 +260,15 @@ pub(crate) fn lay_out_panes(
                 stored.rendered.clear();
             }
         }
+    }
+    let Some(theme) = world.get_resource::<Theme>().copied() else {
+        return;
+    };
+    for entity in entities {
+        let Some(pane) = world.get::<TranscriptPane>(entity).cloned() else {
+            continue;
+        };
+        let agent = agent_of(&pane);
         let Some(canvas) = world.get::<PanelCanvas>(entity) else {
             continue;
         };
