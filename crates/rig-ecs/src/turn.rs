@@ -14,6 +14,7 @@
 //! it: the user's unanswered message goes back to the views. Every end is
 //! a [`TurnOutcome`] proposed on the turn; [`StopTurn`] ends it at once.
 
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -753,8 +754,51 @@ impl Stopper<'_, '_> {
             .filter(|call| !matches!(call.interrupted, Some(Interrupted::Settled(_))))
             .filter_map(|call| call.in_reply.map(InReply::at))
             .collect();
-        let stopped = |call: &ReplyCallItem| Some(stopped_answer(&why, call));
-        if let Some(results) = reply_results(reply, stopped, self.filter.as_deref()) {
+        let filter = self.filter.as_deref();
+        let mut stopped_calls: HashMap<Entity, StoppedCall> = HashMap::new();
+        for call in &reply {
+            if call.settled {
+                continue;
+            }
+            let (source, raw) = match call.outcome {
+                Some(outcome) => (StopSource::Existing, outcome.clone()),
+                None => {
+                    let ran = (true, call.started, call.restored, call.footprint);
+                    match stop_fallback(
+                        &why,
+                        call.if_stopped,
+                        call.decision.get(),
+                        call.interrupted,
+                        ran,
+                    ) {
+                        Fallback::Decided(decided) => (StopSource::Decided, decided.clone()),
+                        Fallback::Answer(answer) => (StopSource::Fallback, answer),
+                    }
+                }
+            };
+            let reviewed = filter.and_then(|filter| (filter.0)(&raw));
+            stopped_calls.insert(
+                call.entity,
+                StoppedCall {
+                    raw,
+                    reviewed,
+                    source,
+                },
+            );
+        }
+        let results = reply_entry(reply, |call| {
+            if let Some(stopped) = stopped_calls.get(&call.entity) {
+                return Some(stopped.reviewed.as_ref().unwrap_or(&stopped.raw).clone());
+            }
+            match call.outcome {
+                Some(outcome) => Some(outcome.clone()),
+                None => call
+                    .if_stopped
+                    .map(|stopped| stopped.0.clone())
+                    .or_else(|| Some(stopped_answer(&why, call))),
+            }
+        });
+        if let Some(results) = results {
             commit_results(&mut conversation, results);
         }
         // The streamed calls are kept never run: an aborted reply owes no
@@ -806,22 +850,59 @@ impl Stopper<'_, '_> {
             if let Ok(mut turn) = world.get_entity_mut(turn) {
                 turn.insert(TurnOutcome::Stopped(Stop { cause, alone }));
             }
-            // Each call settles answered as the conversation has it
-            // ([`answer_stopped`]), and a tool call through the filter, as
-            // does an answer that came this pass or one a reviewer changed
-            // in place.
+            // Each call settles answered as the conversation has it, applying
+            // the pre-evaluated filter result for reply calls so ResultFilter
+            // runs once while preserving raw provenance and original decider.
+            let mut deferred_reviews: Vec<(Entity, Outcome)> = Vec::new();
+            let mut non_reply_tools: Vec<Entity> = Vec::new();
             for &call in &calls {
-                answer_stopped(world, call, &why);
-            }
-            if let Some(filter) = world.get_resource::<ResultFilter>().cloned() {
-                for &call in &calls {
-                    let unsettled = world.get::<Settled>(call).is_none()
+                if let Some(stopped) = stopped_calls.remove(&call) {
+                    let unsettled = world
+                        .get_entity(call)
+                        .is_ok_and(|e| e.contains::<Effect>() && !e.contains::<Settled>());
+                    if unsettled {
+                        match stopped.source {
+                            StopSource::Existing => {}
+                            StopSource::Decided => apply_decision(world, call),
+                            StopSource::Fallback => {
+                                if let Ok(mut entity) = world.get_entity_mut(call)
+                                    && !entity.contains::<Outcome>()
+                                {
+                                    entity.insert(stopped.raw);
+                                }
+                            }
+                        }
+                        if let Some(reviewed) = stopped.reviewed {
+                            deferred_reviews.push((call, reviewed));
+                        }
+                    }
+                } else {
+                    answer_stopped(world, call, &why);
+                    let unsettled_tool = world.get::<Settled>(call).is_none()
                         && world.get::<ToolRequest>(call).is_some();
-                    let outcome = world.get_mut::<Outcome>(call).filter(|_| unsettled);
-                    if let Some(mut outcome) = outcome
-                        && let Some(filtered) = (filter.0)(&outcome)
+                    if unsettled_tool {
+                        non_reply_tools.push(call);
+                    }
+                }
+            }
+            if !non_reply_tools.is_empty()
+                && let Some(filter) = world.get_resource::<ResultFilter>().cloned()
+            {
+                for call in non_reply_tools {
+                    if let Some(outcome) = world.get::<Outcome>(call)
+                        && let Some(filtered) = (filter.0)(outcome)
                     {
-                        *outcome = filtered;
+                        deferred_reviews.push((call, filtered));
+                    }
+                }
+            }
+            if !deferred_reviews.is_empty() {
+                // Advance the change tick so overwriting Outcome after
+                // inserting raw preserves raw provenance in EffectRecord.
+                world.increment_change_tick();
+                for (call, reviewed) in deferred_reviews {
+                    if let Some(mut outcome) = world.get_mut::<Outcome>(call) {
+                        *outcome = reviewed;
                     }
                 }
             }
@@ -837,6 +918,25 @@ impl Stopper<'_, '_> {
         });
         true
     }
+}
+
+/// How a stopped unsettled tool call's raw answer was produced.
+enum StopSource {
+    /// Already had an [`Outcome`] before the stop.
+    Existing,
+    /// Decided by a gate; apply via [`apply_decision`] to preserve `decided_by`.
+    Decided,
+    /// Fallback answer (`IfStopped`, `Interrupted::Settled`, or cancelled).
+    Fallback,
+}
+
+/// One evaluation of an unsettled stopped call's answer and optional
+/// [`ResultFilter`] review, projected to both the conversation save and
+/// deferred settlement.
+struct StoppedCall {
+    raw: Outcome,
+    reviewed: Option<Outcome>,
+    source: StopSource,
 }
 
 /// What a stop for `why` answers a call of the reply with that has no
@@ -948,16 +1048,12 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
     ToolResult::failed(ToolExecutionError::new(ToolErrorKind::Cancelled, text))
 }
 
-/// The results of a reply's tool calls, in call order: each answered
-/// call's result, else what it says its result is if stopped
-/// ([`IfStopped`]), else what `missing` gives it, else nothing for it, a
-/// call that never settled through `filter`; with what each call published
-/// ([`ReplyCallItem::facts`]).
-/// `None` when that leaves no result.
-fn reply_results(
+/// Builds the tool-results conversation entry for `calls` using `answer_of` to
+/// select each call's outcome, with what each call published
+/// ([`ReplyCallItem::facts`]). `None` when that leaves no result.
+fn reply_entry(
     calls: Vec<ReplyCallItem>,
-    missing: impl Fn(&ReplyCallItem) -> Option<Outcome>,
-    filter: Option<&ResultFilter>,
+    answer_of: impl Fn(&ReplyCallItem) -> Option<Outcome>,
 ) -> Option<Entry> {
     let facts: ResultFacts = calls
         .iter()
@@ -973,21 +1069,37 @@ fn reply_results(
     let results: Vec<_> = calls
         .into_iter()
         .filter_map(|call| {
-            let outcome = match call.outcome {
-                Some(outcome) => outcome.clone(),
-                None => {
-                    let stopped = call.if_stopped.map(|stopped| stopped.0.clone());
-                    stopped.or_else(|| missing(&call))?
-                }
-            };
-            let filtered = filter
-                .filter(|_| !call.settled)
-                .and_then(|filter| (filter.0)(&outcome));
-            let result = filtered.unwrap_or(outcome).tool_result();
+            let result = answer_of(&call)?.tool_result();
             Some(call.request.call.answer(&result))
         })
         .collect();
     (!results.is_empty()).then(|| Entry::new(Message::tool_results(results)).with_facts(facts))
+}
+
+/// The results of a reply's tool calls, in call order: each answered
+/// call's result, else what it says its result is if stopped
+/// ([`IfStopped`]), else what `missing` gives it, else nothing for it, a
+/// call that never settled through `filter`; with what each call published
+/// ([`ReplyCallItem::facts`]).
+/// `None` when that leaves no result.
+fn reply_results(
+    calls: Vec<ReplyCallItem>,
+    missing: impl Fn(&ReplyCallItem) -> Option<Outcome>,
+    filter: Option<&ResultFilter>,
+) -> Option<Entry> {
+    reply_entry(calls, |call| {
+        let outcome = match call.outcome {
+            Some(outcome) => outcome.clone(),
+            None => {
+                let stopped = call.if_stopped.map(|stopped| stopped.0.clone());
+                stopped.or_else(|| missing(call))?
+            }
+        };
+        let filtered = filter
+            .filter(|_| !call.settled)
+            .and_then(|filter| (filter.0)(&outcome));
+        Some(filtered.unwrap_or(outcome))
+    })
 }
 
 /// How long exit waits for running calls to be cancelled. A cancellation
@@ -1167,6 +1279,7 @@ pub(crate) fn build_requests(
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
+    let mut delivered = HashSet::new();
     for mut call in &mut unbuilt {
         let turn = call.of.map(|of| of.0);
         let agent = call
@@ -1203,8 +1316,9 @@ pub(crate) fn build_requests(
             effect.purpose.get_or_insert(PURPOSE.into());
         }
         if call.turn_call && !call.restored {
-            let waiting = inboxes.of(agent).into_iter();
-            let waiting = waiting.filter(|(_, message)| message.mode != DeliveryMode::Queue);
+            let waiting = inboxes.of(agent).into_iter().filter(|(entity, message)| {
+                message.mode != DeliveryMode::Queue && delivered.insert(*entity)
+            });
             let conversation = &mut *builder.conversation;
             let into = (turn, &mut commands);
             deliver(agent, connection, waiting, conversation, &mut notices, into);
@@ -1769,8 +1883,14 @@ pub(crate) fn commit_turn_calls(
             Ok(effect::Answered::Completion(response)) => {
                 recovery.retries = 0;
                 let inbox = (&inboxes, &mut commands);
-                let next =
-                    commit_reply((agent, turn), response, &mut answered, inbox, &mut notices);
+                let next = commit_reply(
+                    (agent, turn),
+                    response,
+                    &mut answered,
+                    inbox,
+                    &mut notices,
+                    failed.is_none(),
+                );
                 match (next, failed) {
                     (Next::Answered(answer), _) => {
                         if ending.is_none() {
@@ -1834,6 +1954,7 @@ fn commit_reply(
     answered: &mut AnsweredItem,
     (inboxes, commands): (&Inboxes, &mut Commands),
     notices: &mut MessageWriter<Notice>,
+    can_continue: bool,
 ) -> Next {
     let tool_calls: Vec<ToolCall> = response.tool_calls().cloned().collect();
     let failure = turn_failure(
@@ -1864,8 +1985,8 @@ fn commit_reply(
         return Next::Run(reply, tool_calls);
     }
     // What was sent meanwhile carries the turn on. Inform messages go along
-    // but carry nothing on.
-    if let Some(next) = carry_on(inboxes.of(agent)) {
+    // but carry nothing on. A turn already failing or stopping takes no more.
+    if can_continue && let Some(next) = carry_on(inboxes.of(agent)) {
         let connection = answered.connection;
         let conversation = &mut *answered.conversation;
         let into = (Some(turn), commands);
@@ -2225,13 +2346,42 @@ pub(crate) fn take_outcome(commands: &mut Commands, turn: Entity, holds: Option<
     release(commands, holds);
 }
 
-/// Whether the settled effect `entity` stays past its frame: a call of a
-/// reply whose other calls still run, which keeps its result for them.
-pub(crate) fn keeps_settled(world: &World, entity: Entity) -> bool {
+/// Whether `entity` is a directly spawned tool call of its turn's active reply.
+fn is_reply_root(world: &World, entity: Entity) -> bool {
     let reply = world
         .get::<CallOf>(entity)
         .and_then(|of| world.get::<Turn>(of.0))
         .and_then(|turn| turn.reply);
     let parent = world.get::<Effect>(entity).and_then(|effect| effect.parent);
     reply.is_some() && parent == reply && world.get::<ToolRequest>(entity).is_some()
+}
+
+/// Whether the settled effect `entity` stays past its frame: a call of a
+/// reply whose other calls still run, or a successor that superseded one,
+/// which keeps its result for them.
+pub(crate) fn keeps_settled(world: &World, entity: Entity) -> bool {
+    if world.get::<ToolRequest>(entity).is_none() {
+        return false;
+    }
+    if is_reply_root(world, entity) {
+        return true;
+    }
+    let Some(supersedes) = world.get::<Supersedes>(entity) else {
+        return false;
+    };
+    let mut stack: Vec<Entity> = supersedes.iter().collect();
+    let mut seen: Vec<Entity> = vec![entity];
+    while let Some(prev) = stack.pop() {
+        if seen.contains(&prev) {
+            continue;
+        }
+        seen.push(prev);
+        if is_reply_root(world, prev) {
+            return true;
+        }
+        if let Some(earlier) = world.get::<Supersedes>(prev) {
+            stack.extend(earlier.iter());
+        }
+    }
+    false
 }

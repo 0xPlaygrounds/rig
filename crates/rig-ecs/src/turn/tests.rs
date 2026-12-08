@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -19,19 +20,20 @@ use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 use rig_core::tool::ToolResult;
 
 use super::{
-    Fed, ModelRequest, STEERED_SKIP, StreamDelta, feed, stream_partials, write_unstreamed,
+    Fed, ModelRequest, STEERED_SKIP, StreamDelta, TurnCall, feed, stream_partials, write_unstreamed,
 };
 use crate::AgentPlugin;
-use crate::agent::{CallOf, Conversation, StopTurn, TurnOutcome};
+use crate::agent::{ActiveTurn, CallOf, Conversation, StopTurn, TurnOutcome};
 use crate::effects::Handler;
-use crate::inbox::{Deliver, DeliveryMode};
+use crate::inbox::{Deliver, DeliveryMode, Incoming};
 use crate::model::Connection;
 use crate::spawn::spawn_root;
 use crate::stage::{
-    Admitted, AgentPass, Decision, HoldOf, Outcome, Settled, Stage, SupersededBy, ToolCalls,
+    Admitted, AgentPass, Decision, Effect, ForAgent, HoldOf, Outcome, ReadyToStart, Settled, Stage,
+    SupersededBy, Supersedes, ToolCalls,
 };
 use crate::tasks::Wake;
-use crate::tools::{AppToolsExt, ResultFilter, ToolCalled, ToolOptions, ToolRequest};
+use crate::tools::{AppToolsExt, InReply, ResultFilter, ToolCalled, ToolOptions, ToolRequest};
 
 /// A world the kernel's delta writers run in.
 fn world() -> World {
@@ -874,5 +876,392 @@ fn a_failed_turn_answers_a_call_decided_that_pass_with_its_decision() {
     assert_eq!(
         results_of(&app, agent),
         [("c1".to_owned(), false, "late ok".to_owned())]
+    );
+}
+
+/// Replaces `c1` with a parentless `ToolRequest` carrying `CallOf(turn)` and
+/// `InReply` once in Gate.
+fn supersede_c1_parentless(
+    calls: Query<
+        (Entity, &ToolRequest, &InReply, &CallOf, &ForAgent),
+        (ReadyToStart, Without<SupersededBy>, Without<Supersedes>),
+    >,
+    mut done: Local<bool>,
+    mut commands: Commands,
+) {
+    if *done {
+        return;
+    }
+    for (call, request, &in_reply, &CallOf(turn), &ForAgent(agent)) in &calls {
+        if request.call.id.to_string() == "c1" {
+            *done = true;
+            let successor = commands
+                .spawn((
+                    request.clone(),
+                    in_reply,
+                    Effect::default(),
+                    CallOf(turn),
+                    ForAgent(agent),
+                ))
+                .id();
+            commands
+                .entity(successor)
+                .add_related::<SupersededBy>(&[call]);
+            break;
+        }
+    }
+}
+
+/// A settled parentless successor of a reply's tool call survives frame
+/// cleanup while a sibling call stays held, so its finished result reaches the
+/// model intact.
+#[test]
+fn a_parentless_superseding_tool_call_survives_across_frames_while_sibling_is_held() {
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+            MockStreamEvent::tool_call("c2", "step", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("all done"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    app.add_systems(AgentPass, supersede_c1_parentless.in_set(Stage::Gate));
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run two steps", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+    assert_eq!(started_ids(&app), ["c1"]);
+    let successor = app
+        .world()
+        .resource::<StartedCalls>()
+        .0
+        .first()
+        .map(|c| c.1);
+    assert!(successor.is_some());
+    let Some(successor) = successor else {
+        return;
+    };
+    assert!(
+        app.world()
+            .get::<Effect>(successor)
+            .is_some_and(|effect| effect.parent.is_none()),
+        "successor must be parentless to exercise keeps_settled"
+    );
+
+    // Settle the parentless successor while c2 starts and stays open across frames.
+    finish_started(&mut app, 0, "c1 from successor");
+    run_until(&mut app, &wakes, |world| {
+        world.resource::<StartedCalls>().0.len() >= 2
+    });
+    assert_eq!(started_ids(&app), ["c1", "c2"]);
+
+    // Hold c2 across extra frames so run_passes executes frame cleanup on settled effects.
+    let Some(c2) = app.world().resource::<StartedCalls>().0.get(1).map(|c| c.1) else {
+        return;
+    };
+    let hold = app.world_mut().spawn(HoldOf(c2)).id();
+    app.update();
+    app.update();
+
+    // Release and finish c2; both results must reach the model intact.
+    app.world_mut().despawn(hold);
+    finish_started(&mut app, 1, "c2 ok");
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+
+    assert_eq!(model.request_count(), 2);
+    let requests = model.requests();
+    assert!(requests.get(1).is_some(), "expected second model request");
+    let Some(second) = requests.get(1) else {
+        return;
+    };
+    assert_eq!(
+        tool_results_in(second),
+        [
+            ("c1".to_owned(), false, "c1 from successor".to_owned()),
+            ("c2".to_owned(), false, "c2 ok".to_owned()),
+        ]
+    );
+
+    // Once the reply has completed, the settled successor is reaped on the next frame.
+    app.update();
+    assert!(
+        app.world().get_entity(successor).is_err(),
+        "settled successor should be reaped after its reply completes"
+    );
+}
+
+/// Stopping an unsettled running tool call evaluates `ResultFilter` once and
+/// writes that exact filtered text to both the saved conversation and
+/// settlement observers.
+#[test]
+fn stopper_evaluates_result_filter_once_per_unsettled_stopped_call() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    let evaluations = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&evaluations);
+    let filter = move |outcome: &Outcome| {
+        let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let text = outcome.tool_result().output().render();
+        Some(Outcome::from(ToolResult::success(
+            format!("pass-{count}: {text}").into(),
+        )))
+    };
+    app.insert_resource(ResultFilter(Arc::new(filter)))
+        .init_resource::<SettledTexts>()
+        .add_observer(record_settled);
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run a step", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+
+    assert_eq!(
+        evaluations.load(Ordering::SeqCst),
+        1,
+        "ResultFilter must run exactly once per stopped unsettled call"
+    );
+    let kept: Vec<String> = results_of(&app, agent)
+        .into_iter()
+        .map(|(_, _, text)| text)
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert!(
+        kept.first()
+            .is_some_and(|text| text.starts_with("pass-1: ")),
+        "{kept:?}"
+    );
+    let settled = &app.world().resource::<SettledTexts>().0;
+    assert_eq!(settled, &kept);
+}
+
+/// Two unbuilt `TurnCall`s for one agent admitted in the same pass deliver a
+/// waiting accepted Steer message at most once.
+#[test]
+fn two_unbuilt_turn_calls_in_one_admit_pass_deliver_steer_message_once() {
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("c1", "step", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("done"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("done"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "run a step", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<StartedCalls>().0.is_empty()
+    });
+
+    // Accept a Steer message while the turn is busy so it waits in the inbox.
+    app.world_mut()
+        .trigger(Deliver::new(agent, "steer once", DeliveryMode::Steer));
+    app.update();
+
+    let active_turn = app.world().get::<ActiveTurn>(agent).map(ActiveTurn::turn);
+    assert!(active_turn.is_some(), "agent should have an active turn");
+    let Some(turn) = active_turn else {
+        return;
+    };
+    // Spawn two unbuilt TurnCalls for the same agent in one Admit pass.
+    app.world_mut()
+        .spawn((TurnCall, CallOf(turn), ForAgent(agent)));
+    app.world_mut()
+        .spawn((TurnCall, CallOf(turn), ForAgent(agent)));
+    app.update();
+
+    let steer_count = app
+        .world()
+        .get::<Conversation>(agent)
+        .map(|conversation| {
+            conversation
+                .messages()
+                .iter()
+                .filter(|message| {
+                    matches!(
+                        &***message,
+                        Message::User { content }
+                            if content.iter().any(|part| matches!(
+                                part,
+                                UserContent::Text(text) if text.text == "steer once"
+                            ))
+                    )
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(steer_count, 1, "Steer message must be delivered once");
+}
+
+/// Fails a turn and holds its end in Review as soon as a text `TurnCall` is
+/// answered, before Commit settles it.
+fn fail_turn_on_reply(
+    calls: Query<&CallOf, (With<TurnCall>, With<Outcome>, Without<Settled>)>,
+    mut done: Local<bool>,
+    mut commands: Commands,
+) {
+    if *done {
+        return;
+    }
+    if let Some(&CallOf(turn)) = calls.iter().next() {
+        *done = true;
+        commands
+            .entity(turn)
+            .insert(TurnOutcome::Failed("failed as reply arrived".to_owned()));
+        commands.spawn(HoldOf(turn));
+    }
+}
+
+/// When a turn is already failing as a text reply settles, the arrived reply
+/// is saved to history while waiting carry-on inbox input stays unconsumed.
+#[test]
+fn failing_turn_does_not_consume_waiting_inbox_message_when_text_reply_settles() {
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::text("arrived reply"),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let setup = batch_app(&model);
+    assert!(setup.is_some());
+    let Some((mut app, wakes, agent)) = setup else {
+        return;
+    };
+    // Hold the first TurnCall in Gate until a carry-on inbox message is accepted.
+    #[derive(Resource, Default)]
+    struct GateHold(Option<Entity>);
+    app.init_resource::<GateHold>()
+        .add_systems(
+            AgentPass,
+            (
+                |calls: Query<Entity, (With<TurnCall>, ReadyToStart)>,
+                 mut hold: ResMut<GateHold>,
+                 mut held: Local<bool>,
+                 mut commands: Commands| {
+                    if *held {
+                        return;
+                    }
+                    if let Some(call) = calls.iter().next() {
+                        *held = true;
+                        hold.0 = Some(commands.spawn(HoldOf(call)).id());
+                    }
+                },
+            )
+                .in_set(Stage::Gate),
+        )
+        .add_systems(AgentPass, fail_turn_on_reply.in_set(Stage::Review));
+
+    app.world_mut()
+        .trigger(Deliver::new(agent, "hello", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        world.resource::<GateHold>().0.is_some()
+    });
+
+    // Queue a carry-on message while the turn is active and wait for it to be accepted.
+    app.world_mut()
+        .trigger(Deliver::new(agent, "carry on later", DeliveryMode::Queue));
+    app.update();
+    let queued = app
+        .world_mut()
+        .query_filtered::<(Entity, &Incoming), Without<Outcome>>()
+        .iter(app.world())
+        .find(|(_, msg)| msg.text() == "carry on later")
+        .map(|(entity, _)| entity);
+    assert!(queued.is_some(), "carry-on message should be waiting");
+    let Some(queued) = queued else {
+        return;
+    };
+
+    // Release the TurnCall so the text reply arrives while fail_turn_on_reply fails the turn.
+    if let Some(hold) = app.world_mut().resource_mut::<GateHold>().0.take() {
+        app.world_mut().despawn(hold);
+    }
+    run_until(&mut app, &wakes, |world| {
+        world.get::<Conversation>(agent).is_some_and(|conv| {
+            conv.messages().iter().any(|msg| {
+                matches!(
+                    &**msg,
+                    Message::Assistant(reply)
+                        if reply.content.iter().any(|part| matches!(
+                            part,
+                            AssistantContent::Text(text) if text.text == "arrived reply"
+                        ))
+                )
+            })
+        })
+    });
+
+    // Arrived reply must be saved in conversation.
+    let saved_reply = app.world().get::<Conversation>(agent).is_some_and(|conv| {
+        conv.messages().iter().any(|msg| {
+            matches!(
+                &**msg,
+                Message::Assistant(reply)
+                    if reply.content.iter().any(|part| matches!(
+                        part,
+                        AssistantContent::Text(text) if text.text == "arrived reply"
+                    ))
+            )
+        })
+    });
+    assert!(saved_reply, "arrived reply must be committed to history");
+
+    // Waiting carry-on message must NOT have been consumed or appended to conversation.
+    let still_waiting = app
+        .world()
+        .get_entity(queued)
+        .is_ok_and(|entity| !entity.contains::<Outcome>());
+    assert!(
+        still_waiting,
+        "waiting carry-on inbox message must remain unconsumed when turn is failing"
+    );
+    let appended = app.world().get::<Conversation>(agent).is_some_and(|conv| {
+        conv.messages().iter().any(|msg| {
+            matches!(
+                &**msg,
+                Message::User { content }
+                    if content.iter().any(|part| matches!(
+                        part,
+                        UserContent::Text(text) if text.text == "carry on later"
+                    ))
+            )
+        })
+    });
+    assert!(
+        !appended,
+        "waiting carry-on message must not be appended into a failing turn"
     );
 }
