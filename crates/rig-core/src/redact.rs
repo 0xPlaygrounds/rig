@@ -294,11 +294,14 @@ fn settled(input: &str) -> usize {
 /// Every string in `value` redacted as [`text`] redacts it, and one that
 /// holds a JSON object or array (it starts with `{` or `[`), such as a
 /// provider's raw tool-call arguments, as that JSON too: an escape such as
-/// `\n` would hide where a secret starts. A string that holds a JSON scalar
-/// or no JSON is redacted as text only. Whether any was. Object keys are
-/// left as they are, but those of an object a string holds, which are text
-/// of that string; the string under a key named as a secret is redacted
-/// whole, as [`Kind::Assigned`] is in text.
+/// `\n` would hide where a secret starts. Such a string is written back as
+/// its redacted JSON, then redacted as text once more for a secret that
+/// spans its syntax, such as a number under a secret-named key; that pass
+/// may leave it no longer JSON. A string that holds a JSON scalar or no
+/// JSON is redacted as text only. Whether any was. Object keys are left as
+/// they are, but those of an object a string holds, which are text of that
+/// string; the string under a key named as a secret is redacted whole, as
+/// [`Kind::Assigned`] is in text.
 pub fn json(value: &mut Value) -> bool {
     json_with(value, &mut Plain)
 }
@@ -342,12 +345,21 @@ pub trait Redactor {
         let _ = (object, key);
         false
     }
+
+    /// The part of the string `text` left whole, such as a `data:` URL's
+    /// base64 after `;base64,`; what is before and after it is redacted on
+    /// its own. None is, by default.
+    fn kept(&self, text: &str) -> Option<Range<usize>> {
+        let _ = text;
+        None
+    }
 }
 
 /// [`json`], each string redacted as `redactor` says: an object or array a
-/// string holds is redacted as that JSON before its raw text, and the
-/// string under a key named as a secret is given to
-/// [`Redactor::replace`] whole. Whether any was.
+/// string holds is redacted as that JSON, then as its text, and the string
+/// under a key named as a secret is given to [`Redactor::replace`] whole.
+/// What [`Redactor::keeps`] and [`Redactor::kept`] leave whole is never
+/// searched, in a string that holds JSON too. Whether any was.
 pub fn json_with(value: &mut Value, redactor: &mut impl Redactor) -> bool {
     value_with(value, redactor, false)
 }
@@ -369,32 +381,40 @@ fn value_with(value: &mut Value, redactor: &mut impl Redactor, keys: bool) -> bo
             // A JSON object or array is redacted as the value it reads as,
             // keys and all, and written back: a secret that runs to the end
             // of its string, such as a cut-off private key, then ends with
-            // that string and not with the JSON around it. If the parsed
-            // value holds no secret (for instance, a duplicate key shadowed
-            // a secret under an earlier entry) but the raw string does, write
-            // back the clean parsed value so the JSON stays valid and the
-            // shadowed secret is dropped; only fall back to raw text if the
-            // re-encoded value would still contain a secret.
+            // that string and not with the JSON around it. The value written
+            // back is searched as text again, but for what the redactor
+            // keeps, for a secret its syntax splits, such as a known number.
+            // A secret only the raw text holds, such as one a duplicate key
+            // shadows, is dropped with the raw text.
             if string.trim_start().starts_with(['{', '['])
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
             {
-                if value_with(&mut inner, redactor, true) {
-                    *string = inner.to_string();
-                    return true;
-                }
-                let Cow::Owned(raw) = redactor.text(string) else {
-                    return false;
+                let changed = value_with(&mut inner, redactor, true);
+                let mut cleaned = String::with_capacity(string.len());
+                let mut kept = Vec::new();
+                encode(&inner, redactor, &mut cleaned, &mut kept);
+                let rescanned = text_around(&cleaned, &kept, redactor);
+                let shadowed = !changed
+                    && cleaned != *string
+                    && matches!(redactor.text(string), Cow::Owned(_));
+                return match rescanned {
+                    Some(rescanned) => {
+                        *string = rescanned;
+                        true
+                    }
+                    None if changed || shadowed => {
+                        *string = cleaned;
+                        true
+                    }
+                    None => false,
                 };
-                let cleaned = inner.to_string();
-                *string = if has_secret(&cleaned) { raw } else { cleaned };
-                return true;
             }
-            match redactor.text(string) {
-                Cow::Owned(redacted) => {
+            match text_around(string, redactor.kept(string).as_slice(), redactor) {
+                Some(redacted) => {
                     *string = redacted;
                     true
                 }
-                Cow::Borrowed(_) => false,
+                None => false,
             }
         }
         Value::Array(items) => items
@@ -460,6 +480,70 @@ fn value_with(value: &mut Value, redactor: &mut impl Redactor, keys: bool) -> bo
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
+}
+
+/// Writes `value` to `out` as [`Value::to_string`] does, putting in `kept`
+/// where each value [`Redactor::keeps`] and each string with a part
+/// [`Redactor::kept`] is.
+fn encode(value: &Value, redactor: &impl Redactor, out: &mut String, kept: &mut Vec<Range<usize>>) {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (at, item) in items.iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                encode(item, redactor, out, kept);
+            }
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            out.push('{');
+            for (at, (key, field)) in fields.iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                let start = out.len();
+                match redactor.keeps(fields, key) {
+                    true => {
+                        out.push_str(&field.to_string());
+                        kept.push(start..out.len());
+                    }
+                    false => encode(field, redactor, out, kept),
+                }
+            }
+            out.push('}');
+        }
+        Value::String(string) => {
+            let start = out.len();
+            out.push_str(&value.to_string());
+            if redactor.kept(string).is_some() {
+                kept.push(start..out.len());
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => out.push_str(&value.to_string()),
+    }
+}
+
+/// `text` redacted by `redactor` around `kept`, ordered spans of it left
+/// whole, each stretch between them on its own; `None` when none held a
+/// secret.
+fn text_around(text: &str, kept: &[Range<usize>], redactor: &mut impl Redactor) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    let mut any = false;
+    let end = text.len()..text.len();
+    for span in kept.iter().chain(std::iter::once(&end)) {
+        let stretch = text.get(from..span.start).unwrap_or_default();
+        let redacted = redactor.text(stretch);
+        any |= matches!(redacted, Cow::Owned(_));
+        out.push_str(&redacted);
+        out.push_str(text.get(span.clone()).unwrap_or_default());
+        from = span.end;
+    }
+    any.then_some(out)
 }
 
 /// The secret `rest` starts with, and its length in bytes.

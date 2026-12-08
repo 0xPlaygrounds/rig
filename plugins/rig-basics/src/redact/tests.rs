@@ -866,8 +866,13 @@ fn as_sent(secrets: &Secrets, request: CompletionRequest) -> Option<BeforeServe>
         request: Arc::new(request),
         stream: true,
     };
+    before(secrets, &kind)
+}
+
+/// What [`AsSent`] makes of `kind` before it is served.
+fn before(secrets: &Secrets, kind: &EffectKind) -> Option<BeforeServe> {
     let layer = AsSent(secrets.clone());
-    let before = std::pin::pin!(layer.before(EffectId::from_raw(1), &kind));
+    let before = std::pin::pin!(layer.before(EffectId::from_raw(1), kind));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     match before.poll(&mut context) {
         std::task::Poll::Ready(sent) => Some(sent),
@@ -1313,4 +1318,232 @@ fn data_whose_redacted_form_does_not_read_back_is_withheld() {
     let withheld = || LongPair(WITHHELD.to_owned(), String::new());
     assert!(secrets.redact_as(&mut kept, withheld));
     assert_eq!((kept.0.as_str(), kept.1.as_str()), (WITHHELD, ""));
+}
+
+/// Data with no JSON form to search is unrepresentable, not unchanged.
+#[test]
+fn data_with_no_json_form_is_withheld() {
+    let secrets = Secrets::default();
+    let keyed = std::collections::BTreeMap::from([(
+        (1u8, 2u8),
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_owned(),
+    )]);
+    assert!(matches!(
+        secrets.redacted(&keyed),
+        Redaction::Unrepresentable
+    ));
+}
+
+/// A secret the run knows is redacted in JSON a string holds where the
+/// JSON's syntax splits it, as a number or across values.
+#[test]
+fn a_known_secret_bare_in_json_text_is_redacted() {
+    let cases = [
+        (
+            "DB_PASSWORD=1234.5678",
+            "1234.5678",
+            r#"{"total":1234.5678}"#,
+        ),
+        ("DB_PASSWORD='null,true'", "null,true", "[null,true]"),
+    ];
+    for (taught, known, raw) in cases {
+        let secrets = Secrets::default();
+        let _ = secrets.text(taught);
+        let shown = match secrets.redacted(&json!({ "args": raw })) {
+            Redaction::Redacted(value) => value.to_string(),
+            _ => String::new(),
+        };
+        assert!(
+            shown.contains("‹SECRET_1›") && !shown.contains(known),
+            "{shown}"
+        );
+    }
+}
+
+/// A `data:` URL's header is redacted, a media type's parameter too, and
+/// its base64 kept whole though a key's shape matches it, in JSON a string
+/// holds too.
+#[test]
+fn a_data_urls_header_is_redacted_and_its_base64_kept() {
+    let secrets = Secrets::default();
+    let body = "AKIA0123456789ABCDEF";
+    let url = format!("data:text/plain;name=GITHUB_TOKEN=abcdefghijk;base64,{body}");
+    let shown = format!("data:text/plain;name=GITHUB_TOKEN=‹SECRET_1›;base64,{body}");
+    let given = json!({ "args": json!({ "url": url }).to_string(), "url": url });
+    let redacted = secrets.redacted(&given);
+    assert!(matches!(redacted, Redaction::Redacted(_)), "{redacted:?}");
+    let Redaction::Redacted(redacted) = redacted else {
+        return;
+    };
+    assert_eq!(redacted.get("url"), Some(&json!(shown)));
+    let inner = redacted.get("args").and_then(Value::as_str);
+    let inner = inner.and_then(|inner| serde_json::from_str::<Value>(inner).ok());
+    assert_eq!(inner, Some(json!({ "url": shown })));
+}
+
+/// A secret revealed into JSON a call's argument holds is escaped there:
+/// one with a quote and a backslash goes back as it came. One revealed
+/// into a key that would then take another key's name refuses the call.
+#[test]
+fn a_secret_revealed_into_json_text_stays_escaped() {
+    let secrets = Secrets::default();
+    let secret = r#"ab"cd\ef12"#;
+    let inner = json!({ "DB_PASSWORD": secret, "n": 1 });
+    let redacted = secrets.redacted(&json!({ "payload": inner.to_string() }));
+    assert!(matches!(redacted, Redaction::Redacted(_)), "{redacted:?}");
+    let Redaction::Redacted(args) = redacted else {
+        return;
+    };
+    assert!(!args.to_string().contains("ef12"), "{args}");
+    let call = |args: String| EffectKind::ToolCall {
+        name: "write".into(),
+        args,
+    };
+    let sent = match before(&secrets, &call(args.to_string())) {
+        Some(BeforeServe::Patch(EffectKind::ToolCall { args, .. })) => args,
+        _ => String::new(),
+    };
+    let payload = serde_json::from_str::<Value>(&sent).ok();
+    let payload = payload
+        .as_ref()
+        .and_then(|sent| sent.get("payload")?.as_str());
+    let payload = payload.and_then(|payload| serde_json::from_str::<Value>(payload).ok());
+    assert_eq!(payload, Some(inner));
+    let _ = secrets.text("GITHUB_TOKEN=abcdefghijk");
+    let colliding = json!({ "payload": r#"{"‹SECRET_2›":1,"abcdefghijk":2}"# });
+    assert!(matches!(
+        before(&secrets, &call(colliding.to_string())),
+        Some(BeforeServe::Deny(_))
+    ));
+}
+
+/// An origin whose response context is 16 hex digits.
+fn fingerprinted(context: &str) -> Option<Origin> {
+    let origin = json!({ "api": "messages", "provider": "p", "model": "m", "context": context });
+    rig_core::json_utils::from_value(&origin).ok()
+}
+
+/// A known secret in a field that is no tag, whose redacted form does not
+/// read back, is never kept as given: the data is unrepresentable.
+#[test]
+fn a_known_secret_in_a_typed_field_is_never_restored() {
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=0123456789abcdef");
+    let origin = fingerprinted("0123456789abcdef");
+    assert!(origin.is_some());
+    let Some(origin) = origin else {
+        return;
+    };
+    assert_eq!(secrets.redacted(&origin), Redaction::Unrepresentable);
+}
+
+/// A record withheld part by part holds no secret: not in its handler's
+/// name, its decider or its origin, which, unrepresentable, is left out.
+#[test]
+fn a_record_withheld_part_by_part_holds_no_secret() {
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=0123456789abcdef");
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let kind = EffectKind::ToolCall {
+        name: "shell".into(),
+        args: json!({ "command": format!("echo {token}") }).to_string(),
+    };
+    let outcome = Outcome::from(ToolResult::success(ToolOutput::text(token))).0;
+    let key = HandlerKey::new(format!("tool:{token}"));
+    let mut record = EffectRecord::new(EffectId::from_raw(1), key, kind, outcome);
+    record.decided_by = Some(Decider::plugin(token.to_owned()));
+    record.stream_origin = fingerprinted("0123456789abcdef");
+    assert!(record.stream_origin.is_some());
+    withhold_record(&mut record, &secrets);
+    let shown = serde_json::to_string(&record).unwrap_or_default();
+    assert!(
+        shown.contains("‹SECRET_2›") && !shown.contains("ghp_"),
+        "{shown}"
+    );
+    assert_eq!(record.key.as_str(), "tool:‹SECRET_2›");
+    assert_eq!(record.stream_origin, None);
+}
+
+/// A reply's origin streams redacted, and a response whose redacted form
+/// does not read back ends the reply with one that holds nothing but why,
+/// its origin withheld; nothing after it goes out.
+#[test]
+fn a_streams_origin_is_redacted_and_an_unrepresentable_reply_ends_it() {
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=0123456789abcdef");
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut redacting = redact_stream(secrets.clone());
+    let mut origin = Origin::new("messages", "p", "m");
+    origin.response_id = Some(token.to_owned());
+    let started = match redacting(Relayed::Origin(origin)).as_slice() {
+        [Relayed::Origin(origin)] => origin.response_id.clone(),
+        _ => None,
+    };
+    assert_eq!(started.as_deref(), Some("‹SECRET_2›"));
+    let origin = fingerprinted("0123456789abcdef");
+    assert!(origin.is_some());
+    let Some(origin) = origin else {
+        return;
+    };
+    let reply = vec![AssistantContent::text(token)];
+    let response = CompletionResponse::new(reply, Usage::default(), origin, Value::Null);
+    let ended = redacting(Relayed::Done(Arc::new(response)));
+    let ended = match ended.as_slice() {
+        [Relayed::Done(response)] => Some(response.clone()),
+        _ => None,
+    };
+    assert!(ended.is_some(), "one response ends the reply");
+    let Some(ended) = ended else {
+        return;
+    };
+    assert_eq!(ended.error.as_deref(), Some(WITHHELD));
+    assert!(ended.choice.is_empty());
+    assert_eq!(ended.origin, withheld_origin());
+    assert!(redacting(text(0, "more")).is_empty());
+}
+
+/// A changed file's every field is redacted, an extra one too, but its old
+/// text, and an extra field with no secret is kept; one that no longer reads
+/// as a changed file is left out of the facts, which then say so.
+#[test]
+fn a_changed_files_fact_is_redacted_whole_but_its_old_text() {
+    let secrets = Secrets::default();
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let change = FileChange::modified(format!("{token}.txt"), 1, 1).with_before_text(token);
+    let mut files = serde_json::to_value(FilesChanged(vec![change])).unwrap_or_default();
+    if let Some(change) = files.get_mut(0).and_then(Value::as_object_mut) {
+        change.insert("note".to_owned(), json!(format!("by {token}")));
+        change.insert("by".to_owned(), json!("someone"));
+    }
+    let redacted = match redacted_files(&files, &secrets) {
+        Redaction::Redacted(files) => files.get(0).cloned(),
+        _ => None,
+    };
+    let field = |key: &str| {
+        redacted
+            .as_ref()
+            .and_then(|change| change.get(key)?.as_str())
+    };
+    assert_eq!(field("path"), Some("‹SECRET_1›.txt"));
+    assert_eq!(field("note"), Some("by ‹SECRET_1›"));
+    assert_eq!(field("by"), Some("someone"));
+    assert_eq!(field("before_text"), Some(token));
+
+    let _ = secrets.text("DB_PASSWORD=modified");
+    let mut world = World::new();
+    world.insert_resource(secrets);
+    world.add_observer(redact_facts);
+    let mut context = ToolContext::new();
+    assert!(
+        context
+            .insert_result(FilesChanged(vec![FileChange::modified("a.rs", 1, 1)]))
+            .is_ok()
+    );
+    let published = world.spawn(Published(context.result_context())).id();
+    let facts = world
+        .get::<Published>(published)
+        .and_then(|published| serde_json::to_value(&published.0).ok());
+    let fact = |key: &str| facts.as_ref().and_then(|facts| facts.get(key)).cloned();
+    assert_eq!(fact(FilesChanged::KEY), None);
+    assert_eq!(fact(WITHHELD_FACT), Some(json!(WITHHELD)));
 }

@@ -485,3 +485,82 @@ fn json_with_redacts_as_its_redactor_says() {
     );
     assert!(!json_with(&mut json!({ "kept": token }), &mut redactor));
 }
+
+/// A [`Redactor`] that knows one secret by its value, as a host that
+/// learned it does, keeps the field named `kept`, and keeps a `data:` URL's
+/// base64.
+struct Knowing(&'static str);
+
+impl Redactor for Knowing {
+    fn replace(&mut self, _: &str) -> String {
+        REDACTED.to_owned()
+    }
+
+    fn text<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        let shaped = text_with(input, |secret| self.replace(secret));
+        match shaped.contains(self.0) {
+            true => Cow::Owned(shaped.replace(self.0, "<known>")),
+            false => shaped,
+        }
+    }
+
+    fn keeps(&self, _: &Map<String, Value>, key: &str) -> bool {
+        key == "kept"
+    }
+
+    fn kept(&self, text: &str) -> Option<Range<usize>> {
+        let header = text.strip_prefix("data:")?.find(";base64,")?;
+        Some("data:".len() + header + ";base64,".len()..text.len())
+    }
+}
+
+/// A secret the redactor knows by its value is redacted in JSON a string
+/// holds where the JSON's syntax splits it, as a number, across values, or
+/// beside a string that was redacted.
+#[test]
+fn a_known_secret_bare_in_json_text_is_redacted() {
+    let cases = [
+        (
+            "1234.5678",
+            r#"{"total":1234.5678}"#,
+            r#"{"total":<known>}"#,
+        ),
+        ("null,true", "[null,true]", "[<known>]"),
+        (
+            "1234.5678",
+            r#"{"TOKEN":"abcdefghijk","n":1234.5678}"#,
+            r#"{"TOKEN":"[REDACTED]","n":<known>}"#,
+        ),
+    ];
+    for (known, raw, redacted) in cases {
+        let mut value = json!({ "args": raw });
+        assert!(json_with(&mut value, &mut Knowing(known)), "{raw}");
+        assert_eq!(value, json!({ "args": redacted }), "{raw}");
+    }
+}
+
+/// What a redactor keeps is never searched, in JSON a string holds too,
+/// though a key's shape matches it: a kept field, and a `data:` URL's
+/// base64, whose header is redacted.
+#[test]
+fn json_with_never_searches_what_its_redactor_keeps() {
+    let body = "AKIA0123456789ABCDEF";
+    let url = format!("data:text/plain;name=GITHUB_TOKEN=abcdefghijk;base64,{body}");
+    let shown = format!("data:text/plain;name=GITHUB_TOKEN={REDACTED};base64,{body}");
+    let alone = format!(r#"{{"kept":"{body}","said":"plain"}}"#);
+    let mut value = json!({ "args": alone, "url": url });
+    let mut embedded =
+        json!({ "args": json!({ "kept": body, "said": "swordfish", "url": url }).to_string() });
+    assert!(json_with(&mut value, &mut Knowing("swordfish")));
+    assert_eq!(value, json!({ "args": alone, "url": shown }));
+    assert!(json_with(&mut embedded, &mut Knowing("swordfish")));
+    let inner = embedded
+        .get("args")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let inner: Value = serde_json::from_str(inner).unwrap_or_default();
+    assert_eq!(
+        inner,
+        json!({ "kept": body, "said": "<known>", "url": shown })
+    );
+}
