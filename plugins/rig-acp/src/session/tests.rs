@@ -174,3 +174,16 @@ fn a_reasoning_budget_set_by_hand_is_shown_as_itself() {
     assert_eq!(current, "high");
     assert_eq!(values, ["default", "off", "low", "medium", "high"]);
 }
+
+#[test]
+fn startup_wait_returns_signal_exit_reason_when_interrupted() {
+    let (_sender, requests) = async_channel::bounded::<Request>(4);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let signalled = wait_for_open(&requests, &|| true, deadline);
+    assert!(matches!(signalled, Err(ExitReason::Signal)));
+
+    let (sender, requests) = async_channel::bounded::<Request>(4);
+    drop(sender);
+    let closed = wait_for_open(&requests, &|| false, deadline);
+    assert!(matches!(closed, Err(ExitReason::Quit)));
+}

@@ -1809,3 +1809,35 @@ fn a_server_that_exits_at_once_says_so() {
     );
     std::fs::remove_dir_all(project).ok();
 }
+
+#[test]
+fn an_unreadable_project_file_keeps_its_live_server_running_on_settle() {
+    let project = project("unreadable-settle");
+    let (user, theirs) = (project.join("home/mcp.json"), project.join(".rig/mcp.json"));
+    write_servers(
+        &user,
+        json!({ "stub": { "command": "/no/such/user-stub" } }),
+    );
+    write_servers(&theirs, json!({ "stub": stub_server(json!({})) }));
+    let (mut app, wakes) = app_in(&project, "[mcp]\nfirst_retry_secs = 3600", None);
+    app.finish();
+    run_until(&mut app, &wakes, |world| has(world, "stub__add"));
+    assert_eq!(scope(app.world_mut(), "stub"), Some(Scope::Project));
+
+    // The project mcp.json becomes unreadable (non-object JSON).
+    std::fs::write(&theirs, "[]\n").ok();
+    let agent =
+        rig_harness_test_support::first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
+    mcp(&mut app, agent, "remove --user stub");
+
+    // The live project server must stay alive and the read error must be reported.
+    assert_eq!(scope(app.world_mut(), "stub"), Some(Scope::Project));
+    assert!(has(app.world(), "stub__add"));
+    let refused = &app.world().resource::<Collected<Recalled>>().0;
+    let why = refused.last().and_then(|recalled| recalled.why.as_deref());
+    assert!(
+        why.is_some_and(|why| why.contains("is not a JSON object")),
+        "{why:?}"
+    );
+    std::fs::remove_dir_all(project).ok();
+}

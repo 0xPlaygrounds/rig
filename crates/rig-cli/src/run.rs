@@ -110,13 +110,13 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
         BuildOutput::Live
     };
     let asked = last.resume(args);
-    let start = match start_of(home, asked.as_deref()) {
-        Ok(start) => start,
-        Err(why) => return Ok(refused(&why)),
+    let (start, asked) = match start_of(home, asked.as_deref()) {
+        Ok(start) => (start, asked),
+        Err(_) => (Start::New, None),
     };
     // What the launcher this one replaced handed on, for the first start.
     let carried = std::mem::take(&mut launch.carry);
-    let (run, mut claimed, mut claim_notice, build_notice, build_failure, running) = {
+    let (run, mut claimed, mut claim_notice, asked, build_notice, build_failure, running) = {
         let _typing = (terminal && !print)
             .then(|| TypeAhead::hold(&launch))
             .flatten();
@@ -125,7 +125,15 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
         // dead launcher are removed too.
         locks::sweep(home);
         let run = locks::hold_run(home)?;
-        let (claimed, claim_notice) = claim(home, start, launch.here.as_deref())?;
+        let (claimed, claim_notice, asked) =
+            match (claim(home, start, launch.here.as_deref()), asked) {
+                (Ok((claimed, notice)), asked) => (claimed, notice, asked),
+                (Err(_), Some(_)) => {
+                    let (claimed, notice) = claim(home, Start::New, launch.here.as_deref())?;
+                    (claimed, notice, None)
+                }
+                (Err(failure), None) => return Err(failure),
+            };
         let (failure, running) = if safe {
             build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
             let reloaded = carried.reason == Some(StartReason::Reloaded);
@@ -146,6 +154,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
             run,
             claimed,
             claim_notice,
+            asked,
             built,
             failure.map(|failure| failure.details()),
             running,
@@ -180,6 +189,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
             return Ok(ExitCode::from(REFUSED_EXIT_CODE));
         }
     };
+    claimed.commit_working_directory(home)?;
     let command = invocation
         .command
         .as_deref()
@@ -308,6 +318,7 @@ fn run_agent(
     };
     let mut invocation: &Invocation = invocation;
     let legacy = super::legacy::warnings(home);
+    claimed.commit_working_directory(home)?;
     loop {
         let session = claimed.id.clone();
         let directory = home.session(&session);
@@ -927,7 +938,10 @@ fn is_format(c: char) -> bool {
 fn switch(home: &Home, current: Claimed, target: Start) -> Result<(Claimed, Option<String>)> {
     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
     let here = current.directory.clone();
-    match claim(home, target, here.as_deref()) {
+    match claim(home, target, here.as_deref()).and_then(|(mut next, notice)| {
+        next.commit_working_directory(home)?;
+        Ok((next, notice))
+    }) {
         Ok((next, notice)) => {
             current.discard_if_unsaved(home);
             fs::optional(fs::rename(
@@ -950,6 +964,9 @@ struct Claimed {
     reason: StartReason,
     /// The directory the session runs in, when known and still there.
     directory: Option<PathBuf>,
+    /// Working directory update deferred until final command-line validation
+    /// succeeds while the session lock is held.
+    pending_directory: Option<PathBuf>,
     /// Why it runs elsewhere than the directory it saved, which is gone.
     moved: Option<String>,
     /// The session the agent switched away from to start this one, which
@@ -959,6 +976,14 @@ struct Claimed {
 }
 
 impl Claimed {
+    /// Persists any deferred working directory update while this launcher
+    /// holds the session lock.
+    fn commit_working_directory(&mut self, home: &Home) -> Result<()> {
+        if let Some(directory) = self.pending_directory.take() {
+            home.session(&self.id).set_working_directory(&directory)?;
+        }
+        Ok(())
+    }
     /// Removes the session's directory when it is not saved and its agent
     /// logs hold nothing ([`SessionDir::holds_logs`]), such as a `/new`
     /// session left at once: a session with nothing to resume leaves
@@ -1025,8 +1050,8 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
     };
     let session = home.session(&id);
     let mut moved = None;
-    let directory = match session.working_directory()? {
-        Some(directory) => Some(directory),
+    let (directory, pending_directory) = match session.working_directory()? {
+        Some(directory) => (Some(directory), None),
         None => {
             if let Some(here) = here {
                 moved = session.saved_directory()?.map(|gone| {
@@ -1036,9 +1061,9 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
                         here.display()
                     )
                 });
-                session.set_working_directory(here)?;
             }
-            here.map(Path::to_path_buf)
+            let here = here.map(Path::to_path_buf);
+            (here.clone(), here)
         }
     };
     Ok((
@@ -1046,6 +1071,7 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
             id,
             reason,
             directory,
+            pending_directory,
             moved,
             left: None,
             _lock: lock,

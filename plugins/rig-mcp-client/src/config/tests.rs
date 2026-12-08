@@ -341,3 +341,24 @@ fn a_default_with_braces_is_whole() {
         Err("`env.K`: a `${` is not closed".to_owned())
     );
 }
+
+#[test]
+fn a_non_object_mcp_json_is_rejected_on_read_and_edit() {
+    let dir = scratch("non-object");
+    let user = user_file(&dir);
+    fs::write(user.path(), "[]\n").ok();
+    let read = user.servers();
+    assert!(
+        read.as_ref()
+            .is_err_and(|why| why.ends_with("is not a JSON object")),
+        "{read:?}"
+    );
+    let edit = user.add("x", json!({ "command": "x" }));
+    assert!(
+        edit.as_ref()
+            .is_err_and(|why| why.ends_with("is not a JSON object")),
+        "{edit:?}"
+    );
+    assert_eq!(fs::read_to_string(user.path()).unwrap_or_default(), "[]\n");
+    fs::remove_dir_all(dir).ok();
+}

@@ -236,6 +236,45 @@ fn in_reply(text: &str) -> String {
     }
 }
 
+/// Waits for `Init` and `Open` on `requests` until `deadline` or `signalled`.
+/// Returns `Err(ExitReason::Signal)` if interrupted by a signal, else
+/// `Err(ExitReason::Quit)` if the wait ends before both requests arrive.
+fn wait_for_open(
+    requests: &Receiver<Request>,
+    signalled: &(impl Fn() -> bool + ?Sized),
+    deadline: Instant,
+) -> Result<
+    (
+        Box<acp::ClientCapabilities>,
+        ConnectionTo<Client>,
+        Opening,
+        VecDeque<Request>,
+    ),
+    ExitReason,
+> {
+    let (mut init, mut opening, mut early) = (None, None, VecDeque::new());
+    while (init.is_none() || opening.is_none()) && Instant::now() < deadline && !signalled() {
+        // `finish` runs within rig's runtime, which it cannot block on.
+        match requests.try_recv() {
+            Ok(Request::Init(client, cx)) => init = Some((client, cx)),
+            Ok(Request::Open(open)) => opening = Some(open),
+            Ok(Request::Ended) | Err(async_channel::TryRecvError::Closed) => break,
+            // Such as a close sent before the session opened: kept for when
+            // it has.
+            Ok(request) => early.push_back(request),
+            Err(async_channel::TryRecvError::Empty) => std::thread::sleep(WAIT),
+        }
+    }
+    match (init, opening) {
+        (Some((client, cx)), Some(opening)) => Ok((client, cx, opening, early)),
+        _ => Err(if signalled() {
+            ExitReason::Signal
+        } else {
+            ExitReason::Quit
+        }),
+    }
+}
+
 /// Makes this app the session's process: serves ACP on stdio, waits for the
 /// request that opens the session, and names its client's MCP servers.
 pub(crate) fn install(app: &mut App) {
@@ -277,24 +316,17 @@ pub(crate) fn install(app: &mut App) {
     // A signal or the router gone ends the wait; the first frame then exits.
     let signalled = signals::interruption(app.world());
     let deadline = Instant::now() + OPENING;
-    let (mut init, mut opening, mut early) = (None, None, VecDeque::new());
-    while (init.is_none() || opening.is_none()) && Instant::now() < deadline && !signalled() {
-        // `finish` runs within rig's runtime, which it cannot block on.
-        match requests.try_recv() {
-            Ok(Request::Init(client, cx)) => init = Some((client, cx)),
-            Ok(Request::Open(open)) => opening = Some(open),
-            Ok(Request::Ended) | Err(async_channel::TryRecvError::Closed) => break,
-            // Such as a close sent before the session opened: kept for when
-            // it has.
-            Ok(request) => early.push_back(request),
-            Err(async_channel::TryRecvError::Empty) => std::thread::sleep(WAIT),
+    let (client, cx, opening, early) = match wait_for_open(&requests, &signalled, deadline) {
+        Ok(opened) => opened,
+        Err(reason) => {
+            drop(done);
+            served.abort();
+            writer.finish();
+            app.add_systems(Startup, move |mut commands: Commands| {
+                commands.trigger(Exit(reason.clone()));
+            });
+            return;
         }
-    }
-    let (Some((client, cx)), Some(opening)) = (init, opening) else {
-        app.add_systems(Startup, |mut commands: Commands| {
-            commands.trigger(Exit(ExitReason::Quit));
-        });
-        return;
     };
     let declared: Vec<(String, AddMcpServer)> =
         opening.servers().iter().filter_map(mcp_server).collect();

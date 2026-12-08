@@ -1108,6 +1108,17 @@ impl SessionDir {
     /// fails otherwise.
     pub fn hold(&self) -> std::io::Result<Option<std::fs::File>> {
         fs::create_dir_all(&self.0)?;
+        self.hold_existing()
+    }
+
+    /// Takes [`Self::launcher_lock`] without creating the directory, unless
+    /// another launcher holds it. `None` when another holds it.
+    ///
+    /// # Errors
+    ///
+    /// When the directory does not exist ([`std::io::ErrorKind::NotFound`]),
+    /// or the lock file cannot be opened or locked otherwise.
+    pub fn hold_existing(&self) -> std::io::Result<Option<std::fs::File>> {
         let file = lock_file(&self.launcher_lock(), true)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),

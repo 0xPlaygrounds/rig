@@ -2627,3 +2627,86 @@ fn a_safe_sessions_resume_hint_keeps_safe_mode() {
     let command = command.map_err(|why| why.to_string());
     assert_eq!(command, Ok(Some("rig --safe --resume 'work'".to_owned())));
 }
+
+/// Builds a `Launch` with a preinstalled good agent script and a stub
+/// `RIG_SOURCE` whose cargo build fails immediately, so `run()` falls back
+/// to the preinstalled build without compiling a real agent.
+#[cfg(unix)]
+fn launch_with_stub_build(home: &Home, here: Option<&Path>, agent: &str) -> Result<Launch> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(home.bin())?;
+    fs::write(home.good(), format!("#!/bin/sh\n{agent}\n"))?;
+    fs::set_permissions(home.good(), std::fs::Permissions::from_mode(0o755))?;
+    let source = home.root().join("stub-src");
+    fs::create_dir_all(source.join("crates/rig-harness"))?;
+    fs::write(source.join("crates/rig-harness/Cargo.toml"), "[package\n")?;
+    let envs = [
+        (
+            std::ffi::OsStr::new(rig_harness_protocol::env::HOME),
+            Some(home.root().as_os_str()),
+        ),
+        (
+            std::ffi::OsStr::new(rig_harness_protocol::env::SOURCE),
+            Some(source.as_os_str()),
+        ),
+    ];
+    Ok(Launch::from_parts(
+        Path::new(NO_LAUNCHER),
+        false,
+        envs,
+        here,
+        [],
+    )?)
+}
+
+/// Resuming a saved session whose old directory is gone with an invalid CLI
+/// option refuses the run without mutating the saved session's recorded cwd.
+#[cfg(unix)]
+#[test]
+fn a_refused_cli_resume_leaves_the_saved_sessions_cwd_untouched() {
+    let root = std::env::temp_dir().join(format!("rig-refused-cwd-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let (gone, here) = (root.join("gone"), root.join("here"));
+    let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"; exit 0; }\nexit 0";
+    let outcome = (|| -> Result<_> {
+        fs::create_dir_all(&here)?;
+        let (id, session) = home.new_session()?;
+        session.mark_saved()?;
+        session.set_working_directory(&gone)?;
+        let launch = launch_with_stub_build(&home, Some(&here), agent)?;
+        let args = vec![
+            "--resume".to_owned(),
+            id.as_str().to_owned(),
+            "--no-such-option".to_owned(),
+        ];
+        let code = run(launch, &args, false)?;
+        let kept = session.saved_directory()?;
+        Ok((code, kept))
+    })();
+    fs::remove_dir_all(&root).ok();
+    let outcome = outcome.map_err(|why| why.to_string());
+    assert_eq!(outcome, Ok((ExitCode::from(REFUSED_EXIT_CODE), Some(gone))));
+}
+
+/// A stale or absent advisory report never refuses an option value shaped
+/// like `--resume=nonexistent` before the selected build parses argv.
+#[cfg(unix)]
+#[test]
+fn an_advisory_resume_scan_never_refuses_a_valid_option_value() {
+    let root = std::env::temp_dir().join(format!("rig-advisory-resume-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let here = root.join("here");
+    let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\nflag\\tnote\\tTEXT\\tAdd a note\\n' > \"$RIG_DESCRIBE\"; exit 0; }\nexit 0";
+    let outcome = (|| -> Result<_> {
+        fs::create_dir_all(&here)?;
+        let launch = launch_with_stub_build(&home, Some(&here), agent)?;
+        let args = vec!["--note".to_owned(), "--resume=nonexistent".to_owned()];
+        run(launch, &args, false)
+    })();
+    fs::remove_dir_all(&root).ok();
+    let outcome = outcome.map_err(|why| why.to_string());
+    assert_eq!(outcome, Ok(ExitCode::SUCCESS));
+}

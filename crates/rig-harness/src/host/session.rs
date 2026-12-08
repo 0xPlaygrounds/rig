@@ -122,9 +122,10 @@ impl StoreOpener {
     ///
     /// # Errors
     ///
-    /// When the listing cannot be written.
+    /// When an existing listing cannot be read or parsed, or when the
+    /// listing cannot be written.
     pub fn relist(&self, store: &dyn Store, session: &Session) -> io::Result<()> {
-        let mut meta = SessionMeta::read(store).unwrap_or_default();
+        let mut meta = SessionMeta::try_read(store)?.unwrap_or_default();
         meta.relist(session, &self.listed);
         meta.write(store)
     }
@@ -490,10 +491,11 @@ fn discard_unsaved(
 }
 
 /// Brings the listing of `session`, saved to `store`, up to it; a listing
-/// not written is logged, as a running rig's is, since the session is.
+/// not read or written is logged, as a running rig's is, since the session
+/// is.
 fn relist(stores: &StoreOpener, store: &dyn Store, session: &Session) {
     if let Err(failure) = stores.relist(store, session) {
-        warn!("could not write a stopped session's listing: {failure}");
+        warn!("could not update a stopped session's listing: {failure}");
     }
 }
 
@@ -508,9 +510,14 @@ fn hold_stopped(running: &SessionDir, dir: &SessionDir) -> Result<File, String> 
     if !dir.path().is_dir() {
         return Err("there is no such session".to_owned());
     }
-    dir.hold()
-        .map_err(|failure| failure.to_string())?
-        .ok_or_else(|| "another rig runs it".to_owned())
+    match dir.hold_existing() {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err("another rig runs it".to_owned()),
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => {
+            Err("there is no such session".to_owned())
+        }
+        Err(failure) => Err(failure.to_string()),
+    }
 }
 
 /// Rewrites the saved session in `dir`, which no rig runs, through
@@ -613,6 +620,14 @@ pub struct DeleteSession(pub SessionId);
 #[derive(Message, Clone, Debug)]
 pub struct SessionDeleted(pub SessionId);
 
+/// A session marked deleting whose launcher lock is held, ensuring no
+/// other rig opens, rewrites or deletes it while its store and directory
+/// are removed.
+struct DeletingSession {
+    session: SessionDir,
+    _lock: File,
+}
+
 fn delete_session(
     delete: On<DeleteSession>,
     (paths, stores): (Res<SessionPaths>, Res<StoreOpener>),
@@ -622,11 +637,17 @@ fn delete_session(
 ) {
     let home = home.map_or_else(Home::from_env, |home| home.0.clone());
     let session = home.session(&delete.0);
-    let done = hold_stopped(&paths, &session).and_then(|_held| {
+    let done = hold_stopped(&paths, &session).and_then(|lock| {
         session
             .mark_deleting()
             .map_err(SessionError::from)
-            .and_then(|()| finish_delete(&session, &stores))
+            .and_then(|()| {
+                let deleting = DeletingSession {
+                    session: session.clone(),
+                    _lock: lock,
+                };
+                finish_delete(deleting, &stores)
+            })
             .map_err(|failure| failure.to_string())
     });
     match done {
@@ -642,16 +663,20 @@ fn delete_session(
     }
 }
 
-/// Removes the session in `session`, marked deleting: everything its store
-/// holds, then its directory. Running it again after a crash finishes it.
-/// A session in the layout before `rig-session/2` has nothing outside it.
-fn finish_delete(session: &SessionDir, stores: &StoreOpener) -> Result<(), SessionError> {
-    match (stores.open)(session) {
+/// Removes the session in `deleting`, marked deleting while its launcher
+/// lock is held: everything its store holds, then its directory. Running
+/// it again after a crash finishes it. A session in the layout before
+/// `rig-session/2` has nothing outside it.
+fn finish_delete(deleting: DeletingSession, stores: &StoreOpener) -> Result<(), SessionError> {
+    let DeletingSession { session, _lock } = deleting;
+    match (stores.open)(&session) {
         Ok(store) => store.destroy()?,
         Err(SessionError::OldLayout) => {}
         Err(failure) => return Err(failure),
     }
-    Ok(fs::remove_dir_all(session.path())?)
+    fs::remove_dir_all(session.path())?;
+    drop(_lock);
+    Ok(())
 }
 
 /// Finishes the deletes a crash cut short: every session of the app's
@@ -668,10 +693,35 @@ fn finish_deletes(
     };
     for entry in entries.flatten() {
         let session = SessionDir::at(entry.path());
-        if !session.is_deleting() || session.path() == paths.path() || session.runs_elsewhere() {
+        if !session.is_deleting() || session.path() == paths.path() {
             continue;
         }
-        match (finish_delete(&session, &stores), session.id()) {
+        let lock = match session.hold_existing() {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(failure) if failure.kind() == io::ErrorKind::NotFound => continue,
+            Err(failure) => {
+                notices.write(Notice::warn(
+                    None,
+                    format!(
+                        "Could not finish deleting the session in {}: {failure}.",
+                        session.path().display()
+                    ),
+                ));
+                continue;
+            }
+        };
+        // Recheck under the held lock in case another rig finished deleting
+        // it before we acquired the lock.
+        if !session.is_deleting() {
+            continue;
+        }
+        let id = session.id();
+        let deleting = DeletingSession {
+            session: session.clone(),
+            _lock: lock,
+        };
+        match (finish_delete(deleting, &stores), id) {
             (Ok(()), Some(id)) => {
                 deleted.write(SessionDeleted(id));
             }

@@ -1113,3 +1113,126 @@ fn an_app_without_a_rig_home_finishes_deletes_in_the_environments() {
     let deleted: Vec<String> = deleted.iter().map(ToString::to_string).collect();
     assert_eq!(deleted, [cut.to_string_lossy()]);
 }
+
+/// Recovery (`finish_deletes`) skips a locked session marked `deleting`,
+/// holds the session lock while destroying an unlocked one, and never
+/// recreates a missing session directory.
+#[test]
+fn delete_recovery_holds_the_session_lock_and_skips_locked_sessions() {
+    let home = scratch_home("rig-session-delete-recovery-lock");
+    let (Some(locked_id), Some(unlocked_id), Some(here_id)) = (
+        "1700000000-40".parse::<SessionId>().ok(),
+        "1700000000-41".parse::<SessionId>().ok(),
+        "1700000000-42".parse::<SessionId>().ok(),
+    ) else {
+        return;
+    };
+    let (locked_dir, unlocked_dir, here_dir) = (
+        home.session(&locked_id),
+        home.session(&unlocked_id),
+        home.session(&here_id),
+    );
+    fs::create_dir_all(locked_dir.path()).ok();
+    fs::create_dir_all(unlocked_dir.path()).ok();
+    fs::create_dir_all(here_dir.path()).ok();
+    assert!(locked_dir.mark_deleting().is_ok());
+    assert!(unlocked_dir.mark_deleting().is_ok());
+
+    let lock = File::create(locked_dir.launcher_lock()).ok();
+    assert!(lock.as_ref().is_some_and(|lock| lock.try_lock().is_ok()));
+
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let saw = opened.clone();
+    let stores = StoreOpener::new(move |dir| {
+        if let Ok(mut saw) = saw.lock() {
+            saw.push((dir.id(), dir.runs_elsewhere()));
+        }
+        Ok(Arc::new(DirStore::open(dir.path())?))
+    });
+    let mut app = App::new();
+    app.add_message::<Notice>()
+        .init_resource::<Seen>()
+        .insert_resource(RigHome(home.clone()))
+        .insert_resource(SessionPaths(here_dir))
+        .insert_resource(stores)
+        .add_plugins(SessionPlugin)
+        .add_systems(Last, watch);
+    drop(std::panic::take_hook());
+    app.update();
+
+    let saw = opened.lock().map(|saw| saw.clone()).unwrap_or_default();
+    assert!(locked_dir.path().is_dir(), "locked session stays intact");
+    assert!(!unlocked_dir.path().exists(), "unlocked session is removed");
+    assert_eq!(
+        app.world().resource::<Seen>().deleted,
+        std::slice::from_ref(&unlocked_id)
+    );
+    assert_eq!(
+        saw,
+        [(Some(unlocked_id), true)],
+        "recovery opens the store while holding the session lock"
+    );
+    let missing = home.session(&"1700000000-49".parse::<SessionId>().unwrap_or(locked_id));
+    let held = missing.hold_existing();
+    assert!(
+        held.as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        "{held:?}"
+    );
+    assert!(
+        !missing.path().exists(),
+        "locking an existing session must not recreate a vanished directory"
+    );
+    drop(lock);
+    fs::remove_dir_all(home.root()).ok();
+}
+
+/// Corrupt metadata on disk is not overwritten with default empty title
+/// and labels when relisting a stopped session.
+#[test]
+fn relist_does_not_overwrite_corrupt_metadata() {
+    let home = scratch_home("rig-session-relist-corrupt-meta");
+    let (Some(id), Some(here_id)) = (
+        "1700000000-43".parse::<SessionId>().ok(),
+        "1700000000-44".parse::<SessionId>().ok(),
+    ) else {
+        return;
+    };
+    let (session, here) = (home.session(&id), home.session(&here_id));
+    fs::create_dir_all(session.path()).ok();
+    fs::create_dir_all(here.path()).ok();
+    let stores = StoreOpener::default();
+    let opened = stores.open(&session);
+    assert!(opened.is_ok(), "open store failed");
+    let Ok(store) = opened else {
+        fs::remove_dir_all(home.root()).ok();
+        return;
+    };
+    let mut said = conversation::Conversation::from_messages([Message::user("secret-123")]);
+    assert!(save(&*store, "agent-1", &mut said).is_ok());
+    let corrupt = b"{ not valid meta json";
+    assert!(store.write_file(rig_memory::META, corrupt).is_ok());
+
+    let parsed = rig_memory::Session::read(&*store);
+    assert!(parsed.is_ok());
+    if let Ok(parsed) = parsed {
+        assert!(
+            stores.relist(&*store, &parsed).is_err(),
+            "relist must fail on corrupt metadata instead of overwriting it"
+        );
+    }
+    assert_eq!(
+        store.read_file(rig_memory::META).ok().as_deref(),
+        Some(corrupt.as_slice()),
+        "corrupt metadata must stay byte-for-byte intact"
+    );
+
+    let rewritten = rewrite_stopped(&stores, &here, &session, Author::plugin("p"), &redact());
+    assert!(rewritten.is_ok(), "{rewritten:?}");
+    assert_eq!(
+        store.read_file(rig_memory::META).ok().as_deref(),
+        Some(corrupt.as_slice()),
+        "rewrite_stopped must not overwrite corrupt metadata"
+    );
+    fs::remove_dir_all(home.root()).ok();
+}

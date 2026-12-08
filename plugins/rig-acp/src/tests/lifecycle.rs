@@ -453,3 +453,50 @@ fn a_late_answer_for_a_killed_session_leaves_the_others_working() {
     });
     assert!(router.is_some());
 }
+
+#[test]
+fn startup_signal_exits_with_signal_code() {
+    let place = Place::new("startup-signal");
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut args = libtest("agent");
+    args.push("--".into());
+    args.push(crate::session::FRONT.into());
+    let session = rig_harness::harness_protocol::SessionId::generate();
+    let child = std::process::Command::new(exe)
+        .args(args)
+        .env(AGENT, "1")
+        .env(rig_harness::harness_protocol::env::HOME, &place.home)
+        .env(
+            rig_harness::harness_protocol::env::SESSION,
+            session.as_str(),
+        )
+        .current_dir(&place.project)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+    assert!(child.is_some(), "spawn acp-session");
+    let Some(mut child) = child else { return };
+    // Keep stdin open so the session waits in `install` before `Open`,
+    // then deliver SIGTERM once the process is alive in its startup wait.
+    let _stdin = child.stdin.take();
+    // Wait until the session process created its session directory (installed signals).
+    let session_dir = place.home.join("sessions").join(session.as_str());
+    assert!(
+        eventually(|| session_dir.exists()),
+        "acp-session did not reach startup wait"
+    );
+    // Small beat to ensure `install` has entered the wait loop after `SessionPlugin` created the dir.
+    std::thread::sleep(Duration::from_millis(100));
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    assert!(killed.is_ok_and(|status| status.success()));
+    let status = child.wait().ok();
+    assert_eq!(
+        status.and_then(|status| status.code()),
+        Some(i32::from(rig_harness::harness_protocol::SIGNAL_EXIT_CODE)),
+        "startup wait interrupted by SIGTERM must exit with SIGNAL_EXIT_CODE"
+    );
+}

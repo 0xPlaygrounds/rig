@@ -51,7 +51,25 @@ pub struct SessionMeta {
 impl SessionMeta {
     /// The listing kept in `files`, if it has one that reads.
     pub fn read(files: &(impl Files + ?Sized)) -> Option<Self> {
-        serde_json::from_slice(&files.read_file(META).ok()?).ok()
+        Self::try_read(files).ok().flatten()
+    }
+
+    /// The listing kept in `files`: `Ok(None)` when there is no listing
+    /// file yet, `Ok(Some(meta))` when it reads, and `Err` when reading or
+    /// parsing it fails.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists and cannot be read or parsed as JSON.
+    pub fn try_read(files: &(impl Files + ?Sized)) -> io::Result<Option<Self>> {
+        let bytes = match files.read_file(META) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     /// Keeps it as the listing in `files`.
