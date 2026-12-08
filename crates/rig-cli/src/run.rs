@@ -135,12 +135,22 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
             Err(failure) => return Err(failure),
         };
         let (failure, running) = if safe {
-            build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
             let reloaded = carried.reason == Some(StartReason::Reloaded);
+            let mut compiled_safe = false;
             let session = match &claimed {
                 Some(claimed) => claimed.id.clone(),
                 None => {
-                    let resume = description(&launch, &build::safe(home)).resume(args);
+                    let resume = if reloaded {
+                        // A reload re-exec puts `--resume <id>` first, before
+                        // any plugin options, so no safe build is needed to
+                        // read it.
+                        AgentDescription::default().resume(args)
+                    } else {
+                        build::compile_safe(&launch, output)
+                            .map_err(|failure| failure.told(output))?;
+                        compiled_safe = true;
+                        description(&launch, &build::safe(home)).resume(args)
+                    };
                     let start = match start_of(home, resume.as_deref()) {
                         Ok(start) => start,
                         Err(why) => return Ok(refused(&why)),
@@ -151,6 +161,9 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
                     id
                 }
             };
+            if !compiled_safe {
+                build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
+            }
             start_safe(&launch, &session, run.dir(), reloaded, output)?
         } else if let Some(claimed) = &claimed {
             let failure = rebuild(&launch, Some(&claimed.id), output, print)?;
@@ -1482,7 +1495,6 @@ fn select(
     current: Option<BuildRef>,
 ) -> Result<Running> {
     let home = &launch.home();
-    let own = Some(home.staged_for(session));
     let good = build::stamp_if_any(&home.good())?;
     let held_before = match current {
         Some(current) => Some(current),
@@ -1490,7 +1502,7 @@ fn select(
     };
     let shared = !held_before.as_ref().is_some_and(BuildRef::is_safe);
     let shared = shared.then(|| home.staged());
-    for staged in own.into_iter().chain(shared) {
+    for staged in std::iter::once(home.staged_for(session)).chain(shared) {
         match staged_build(&staged) {
             Ok(None) => continue,
             Ok(Some(true)) => {}

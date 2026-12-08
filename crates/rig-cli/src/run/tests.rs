@@ -3053,11 +3053,13 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         let artifact = build::artifact(&home);
         let target = artifact.parent().ok_or("no target directory")?;
         let built = root.join("built");
+        let cargo_calls = root.join("cargo-calls");
         script(&built, &new)?;
         script(
             &root.join("bin/cargo"),
             &format!(
-                "[ \"$1\" = build ] || exit 0\nmkdir -p '{}' && cp '{}' '{}'",
+                "[ \"$1\" = build ] || exit 0\necho build >> '{}'\nmkdir -p '{}' && cp '{}' '{}'",
+                cargo_calls.display(),
                 target.display(),
                 built.display(),
                 artifact.display()
@@ -3089,11 +3091,16 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         let kept = fs::optional(fs::read(home.staged()))? == Some(staged.clone());
         let after_resume = sessions()?;
         // A re-executed `--safe` reload whose resume is held elsewhere must
-        // refuse before `start_safe` compiles, leaving the shared staged build
-        // byte-for-byte unchanged and making no session.
+        // refuse with the locked-session error before invoking Cargo, leaving
+        // the shared staged build byte-for-byte unchanged and making no
+        // session.
+        let calls_before_safe = fs::optional(fs::read_to_string(&cargo_calls))?.unwrap_or_default();
         let mut reloaded = launch()?;
         reloaded.carry.reason = Some(StartReason::Reloaded);
-        let safe_resumed = run(reloaded, &["--resume".to_owned(), id.to_string()], true);
+        let safe_resumed = run(reloaded, &["--resume".to_owned(), id.to_string()], true)
+            .err()
+            .map(|why| why.to_string());
+        let calls_after_safe = fs::optional(fs::read_to_string(&cargo_calls))?.unwrap_or_default();
         let safe_kept = fs::optional(fs::read(home.staged()))? == Some(staged);
         let after_safe_resume = sessions()?;
         // The staged build's report does not know `--note` takes a value,
@@ -3109,7 +3116,8 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
             newer,
             kept,
             after_resume,
-            safe_resumed.is_err(),
+            safe_resumed,
+            calls_after_safe == calls_before_safe,
             safe_kept,
             after_safe_resume,
             noted,
@@ -3125,6 +3133,7 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         kept,
         after_resume,
         safe_refused,
+        no_cargo_on_safe,
         safe_kept,
         after_safe_resume,
         noted,
@@ -3142,8 +3151,14 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
     );
     assert!(kept, "the refused resume must leave the staged build");
     assert!(
-        safe_refused,
-        "a safe reload resume of a locked session must fail"
+        safe_refused
+            .as_deref()
+            .is_some_and(|why| why.contains("is open in another rig")),
+        "a safe reload resume of a locked session must report it open elsewhere: {safe_refused:?}"
+    );
+    assert!(
+        no_cargo_on_safe,
+        "a refused safe reload resume must not invoke cargo"
     );
     assert!(
         safe_kept,
