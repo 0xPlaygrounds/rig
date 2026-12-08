@@ -893,31 +893,35 @@ fn holding_an_existing_lock_never_makes_one() {
 
 /// The working directory written under a held lock goes only into the
 /// directory the lock was taken in: a session removed since, or made again
-/// at the same path, is neither recreated nor written.
+/// at the same path, is neither recreated nor written, and the session
+/// made again outlives the removal the old lock's holder then asks for.
 #[test]
 fn a_working_directory_written_under_a_lock_never_recreates_the_session() {
     let root = std::env::temp_dir().join(format!("rig-cwd-locked-{}", std::process::id()));
     std::fs::remove_dir_all(&root).ok();
     let made = Home::at(&root).claim_new_session();
-    let Ok((_, dir, Some(lock))) = &made else {
+    let Ok((_, dir, Some(lock))) = made else {
         return assert!(matches!(made, Ok((_, _, Some(_)))), "{made:?}");
     };
     let here = root.join("here");
-    let written = dir.set_working_directory_locked(lock, &here).ok();
+    let written = dir.set_working_directory_locked(&lock, &here).ok();
     let read = dir.saved_directory().ok().flatten();
     std::fs::remove_dir_all(dir.path()).ok();
-    let removed = dir.set_working_directory_locked(lock, &here).ok();
+    let removed = dir.set_working_directory_locked(&lock, &here).ok();
     let recreated = dir.path().exists();
     // Another program's session at that path, with a lock of its own.
     let other = dir.hold().ok().flatten();
-    let replaced = dir.set_working_directory_locked(lock, &here).ok();
+    let replaced = dir.set_working_directory_locked(&lock, &here).ok();
     let untouched = dir.saved_directory().ok().flatten();
-    drop(other);
+    let discarded = dir.discard_unsaved_locked(lock).ok();
+    let survives = dir.launcher_lock().exists() && dir.runs_elsewhere();
+    // The session's own lock still removes it.
+    let own = other.and_then(|other| dir.discard_unsaved_locked(other).ok());
+    let gone = !dir.path().exists();
     std::fs::remove_dir_all(&root).ok();
     assert_eq!((written, read), (Some(true), Some(here)));
     assert_eq!((removed, recreated), (Some(false), false));
-    #[cfg(unix)]
     assert_eq!((replaced, untouched), (Some(false), None));
-    #[cfg(not(unix))]
-    let _ = (replaced, untouched);
+    assert_eq!((discarded, survives), (Some(false), true));
+    assert_eq!((own, gone), (Some(true), true));
 }

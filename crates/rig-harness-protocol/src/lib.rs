@@ -997,19 +997,35 @@ pub fn without_secrets(command: &mut std::process::Command) -> &mut std::process
 pub const DELETING_PREFIX: &str = ".deleting-";
 
 /// Whether `file` still refers to the file at `path`, confirming the
-/// session directory was not detached or replaced after `file` was opened.
-fn same_lock_file(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+/// session directory was not detached or replaced after `file` was opened:
+/// by device and inode on unix, and on Windows by creation time, which a
+/// lock file made later at that path does not share. `None` where the
+/// platform tells neither, though a file is at `path`.
+///
+/// # Errors
+///
+/// When either file cannot be looked at, as when none is at `path`
+/// ([`std::io::ErrorKind::NotFound`]).
+fn same_lock_file(file: &std::fs::File, path: &Path) -> std::io::Result<Option<bool>> {
     let on_disk = fs::metadata(path)?;
+    #[cfg(any(unix, windows))]
+    let opened = file.metadata().map_err(fs::named("look at", path))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let opened = file.metadata().map_err(fs::named("look at", path))?;
-        Ok(opened.dev() == on_disk.dev() && opened.ino() == on_disk.ino())
+        Ok(Some(
+            opened.dev() == on_disk.dev() && opened.ino() == on_disk.ino(),
+        ))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(Some(opened.creation_time() == on_disk.creation_time()))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (file, on_disk);
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -1171,25 +1187,39 @@ impl SessionDir {
     /// Removes this session directory, whose [`Self::launcher_lock`] the
     /// caller holds as `lock`: detaches it ([`Self::detach_for_delete`])
     /// while locked, then drops `lock` and removes the detached directory.
-    /// Returns `Ok(false)` when the directory is already absent.
+    /// Returns `Ok(false)`, touching nothing, when the directory is already
+    /// absent or `lock` is no longer the file at [`Self::launcher_lock`]:
+    /// the session was removed, and perhaps made again by another program,
+    /// since `lock` was taken.
     ///
     /// Off unix, where a directory with an open file may refuse the rename,
-    /// a failed detach falls back to dropping `lock` and removing the
-    /// directory in place. Nothing then keeps another process from locking
-    /// it meanwhile, so a caller that must exclude one marks the session
-    /// first ([`Self::mark_deleting`]).
+    /// a failed detach of a session marked deleting
+    /// ([`Self::mark_deleting`]) falls back to dropping `lock` and removing
+    /// the directory in place: the marker keeps other programs from running
+    /// it meanwhile. One not marked is left as it is, with the error.
     ///
     /// # Errors
     ///
-    /// When detaching or removing the directory fails with an error other
-    /// than [`std::io::ErrorKind::NotFound`].
+    /// When the lock file cannot be looked at, or detaching or removing the
+    /// directory fails, with an error other than
+    /// [`std::io::ErrorKind::NotFound`].
     pub fn remove_locked(&self, lock: std::fs::File) -> std::io::Result<bool> {
+        self.remove_held(lock, self.is_deleting())
+    }
+
+    /// [`Self::remove_locked`], removing the directory in place when it
+    /// cannot be detached off unix only with `marked`: the session is
+    /// marked deleting, which also says the directory at this path is the
+    /// one `lock` was taken in where the platform cannot.
+    fn remove_held(&self, lock: std::fs::File, marked: bool) -> std::io::Result<bool> {
+        let same = fs::optional(same_lock_file(&lock, &self.launcher_lock()))?;
+        if !same.is_some_and(|same| same.unwrap_or(marked)) {
+            return Ok(false);
+        }
         let trash = match self.detach_for_delete() {
             Ok(trash) => trash,
             Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            #[cfg(not(unix))]
-            Err(_) => self.0.clone(),
-            #[cfg(unix)]
+            Err(_) if marked && cfg!(not(unix)) => self.0.clone(),
             Err(failure) => return Err(failure),
         };
         drop(lock);
@@ -1198,19 +1228,21 @@ impl SessionDir {
     }
 
     /// Removes this session directory when it is neither saved nor holding
-    /// conversation logs, as [`Self::remove_locked`] does with `lock`.
-    /// Returns `Ok(true)` when removed and `Ok(false)` when kept or already
-    /// absent.
+    /// conversation logs, as [`Self::remove_locked`] does with `lock`, but
+    /// never in place: a directory that cannot be detached while locked is
+    /// left as it is. Returns `Ok(true)` when removed and `Ok(false)` when
+    /// kept, already absent, or no longer the one `lock` was taken in.
     ///
     /// # Errors
     ///
-    /// When detaching or removing the directory fails with an error other
-    /// than [`std::io::ErrorKind::NotFound`].
+    /// When the lock file cannot be looked at, or detaching or removing the
+    /// directory fails, with an error other than
+    /// [`std::io::ErrorKind::NotFound`].
     pub fn discard_unsaved_locked(&self, lock: std::fs::File) -> std::io::Result<bool> {
         if self.is_saved() || self.holds_logs() {
             return Ok(false);
         }
-        self.remove_locked(lock)
+        self.remove_held(lock, false)
     }
 
     /// Marks the session saved, as the harness does once the session's log
@@ -1317,7 +1349,9 @@ impl SessionDir {
         let file = lock_file(&path, create)?;
         match file.try_lock() {
             Ok(()) => {
-                if !same_lock_file(&file, &path)? {
+                // A file opened just now is the one at the path wherever
+                // the platform cannot say otherwise.
+                if same_lock_file(&file, &path)? == Some(false) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("{} was removed", path.display()),
@@ -1390,7 +1424,7 @@ impl SessionDir {
     /// into the directory `lock` was taken in: `lock` must still be the
     /// file at [`Self::launcher_lock`], and the directory is never created.
     /// Returns whether it was written; `false` when the session was removed
-    /// or replaced since `lock` was taken.
+    /// or replaced since `lock` was taken, or the platform cannot tell.
     ///
     /// # Errors
     ///
@@ -1401,7 +1435,7 @@ impl SessionDir {
         lock: &std::fs::File,
         directory: &Path,
     ) -> std::io::Result<bool> {
-        if fs::optional(same_lock_file(lock, &self.launcher_lock()))? != Some(true) {
+        if fs::optional(same_lock_file(lock, &self.launcher_lock()))?.flatten() != Some(true) {
             return Ok(false);
         }
         let written = fs::replace(&self.directory(), directory.to_string_lossy().as_bytes());

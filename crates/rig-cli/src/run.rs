@@ -110,7 +110,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
         BuildOutput::Live
     };
     let asked = last.resume(args);
-    let (start, asked) = match start_of(home, asked.as_deref()) {
+    let (start, mut asked) = match start_of(home, asked.as_deref()) {
         Ok(start) => (start, asked),
         Err(_) => (Start::New, None),
     };
@@ -126,7 +126,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
         locks::sweep(home);
         let run = locks::hold_run(home)?;
         let resumes = matches!(start, Start::Resume(_));
-        let (claimed, claim_notice) = match claim(home, start, launch.here.as_deref()) {
+        let (mut claimed, mut claim_notice) = match claim(home, start, launch.here.as_deref()) {
             Ok((claimed, notice)) => (Some(claimed), notice),
             // The last build's reading of the command line named that
             // session, and only the build that starts says whether it is
@@ -134,13 +134,27 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
             Err(_) if resumes => (None, None),
             Err(failure) => return Err(failure),
         };
-        let session = claimed.as_ref().map(|claimed| &claimed.id);
         let (failure, running) = if safe {
+            let session = claimed.as_ref().map(|claimed| &claimed.id);
             build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
             let reloaded = carried.reason == Some(StartReason::Reloaded);
             start_safe(&launch, session, run.dir(), reloaded, output)?
         } else {
+            let session = claimed.as_ref().map(|claimed| &claimed.id);
             let failure = rebuild(&launch, session, output, print)?;
+            if claimed.is_none() {
+                // The build staged for any launcher stays where it is until
+                // the session it starts is claimed, so a resume refused
+                // here takes no build from the next start.
+                let resume = candidate(&launch)?.resume(args);
+                let start = match start_of(home, resume.as_deref()) {
+                    Ok(start) => start,
+                    Err(why) => return Ok(refused(&why)),
+                };
+                let (next, notice) = claim(home, start, launch.here.as_deref())?;
+                (claimed, claim_notice, asked) = (Some(next), notice, resume);
+            }
+            let session = claimed.as_ref().map(|claimed| &claimed.id);
             (failure, select(&launch, session, run.dir(), None)?)
         };
         let failed = failure.as_ref().map(|failure| {
@@ -1323,10 +1337,7 @@ impl BuildRef {
     /// reading its description ([`build::described`]); a build that cannot
     /// say adds nothing.
     fn new(launch: &Launch, executable: PathBuf, role: Role) -> Self {
-        let description = build::described(launch, &executable).unwrap_or_else(|failure| {
-            eprintln!("warning: the agent build does not say what its plugins add: {failure}");
-            AgentDescription::default()
-        });
+        let description = description(launch, &executable);
         Self {
             executable,
             description,
@@ -1347,6 +1358,52 @@ impl Drop for BuildRef {
     fn drop(&mut self) {
         fs::remove_file(&self.executable).ok();
     }
+}
+
+/// What the plugins of the build at `executable` add to the command line
+/// ([`build::described`]); a build that cannot say is warned of on stderr
+/// and adds nothing.
+fn description(launch: &Launch, executable: &Path) -> AgentDescription {
+    build::described(launch, executable).unwrap_or_else(|failure| {
+        eprintln!("warning: the agent build does not say what its plugins add: {failure}");
+        AgentDescription::default()
+    })
+}
+
+/// Whether the staged path `staged` is a build to start: a file that
+/// starts a program ([`starts_a_program`]). `None` when nothing is there.
+///
+/// # Errors
+///
+/// When the path cannot be looked at or read, naming it.
+fn staged_build(staged: &Path) -> std::io::Result<Option<bool>> {
+    match fs::optional(fs::metadata(staged))? {
+        None => Ok(None),
+        Some(metadata) if metadata.is_file() => starts_a_program(staged).map(Some),
+        Some(_) => Ok(Some(false)),
+    }
+}
+
+/// What the build [`select`] starts for a launcher that has claimed no
+/// session adds to the command line: the build staged for any launcher,
+/// else the good build. It is read where it is and nothing is claimed, so
+/// the staged build stays for the launcher that claims a session. Call it
+/// holding [`locks::hold_build_lock`], so [`select`] then finds that build.
+///
+/// # Errors
+///
+/// When neither build exists, or the good build cannot be looked at.
+fn candidate(launch: &Launch) -> Result<AgentDescription> {
+    let home = &launch.home();
+    let staged = home.staged();
+    if matches!(staged_build(&staged), Ok(Some(true))) {
+        return Ok(description(launch, &staged));
+    }
+    let good = home.good();
+    if fs::optional(fs::metadata(&good))?.is_none() {
+        return Err("no agent build exists yet; run `rig build`".into());
+    }
+    Ok(description(launch, &good))
 }
 
 /// The builds the launcher of `session` holds in `run` for its next start:
@@ -1374,15 +1431,10 @@ fn select<'a>(
     let shared = !held_before.as_ref().is_some_and(BuildRef::is_safe);
     let shared = shared.then(|| home.staged());
     for staged in own.into_iter().chain(shared) {
-        let program = match fs::optional(fs::metadata(&staged)) {
+        match staged_build(&staged) {
             Ok(None) => continue,
-            Ok(Some(metadata)) if metadata.is_file() => starts_a_program(&staged),
-            Ok(Some(_)) => Ok(false),
-            Err(why) => Err(why),
-        };
-        match program {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
                 eprintln!(
                     "warning: {} is not a build, so it is not started",
                     staged.display()

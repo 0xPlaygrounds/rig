@@ -2879,6 +2879,8 @@ fn a_new_session_says_where_it_runs_at_once() {
 /// A resumed session whose saved directory is gone, removed by its agent
 /// before it quit, as a plugin's command that keeps no session does, is not
 /// made again by the working directory the launcher writes after the run.
+/// A session another program made at that path meanwhile is neither
+/// written nor removed when the launcher leaves.
 #[cfg(unix)]
 #[test]
 fn a_resumed_session_its_agent_removed_is_not_recreated() {
@@ -2902,7 +2904,17 @@ fn a_resumed_session_its_agent_removed_is_not_recreated() {
         fs::remove_dir_all(session.path())?;
         claimed.commit_working_directory(&home)?;
         let committed = session.path().exists();
-        drop(claimed);
+        // Another program's unsaved session at that path, locked by it.
+        let other = session.hold()?.ok_or("held elsewhere")?;
+        claimed.pending_directory = pending.clone();
+        claimed.commit_working_directory(&home)?;
+        let unwritten = session.saved_directory()?.is_none();
+        let held = locks::hold_run(&home)?;
+        claimed.leave(&home, held.dir(), &AgentEnd::Quit);
+        drop(held);
+        let replacement = unwritten && session.launcher_lock().exists() && session.runs_elsewhere();
+        drop(other);
+        fs::remove_dir_all(session.path())?;
 
         let (id, session) = saved()?;
         let launch = launch_with_stub_build(&home, Some(&here), agent)?;
@@ -2911,21 +2923,34 @@ fn a_resumed_session_its_agent_removed_is_not_recreated() {
             &["--resume".to_owned(), id.as_str().to_owned()],
             false,
         )?;
-        Ok((pending, committed, code, session.path().exists()))
+        Ok((
+            pending,
+            committed,
+            replacement,
+            code,
+            session.path().exists(),
+        ))
     })();
     fs::remove_dir_all(&root).ok();
     let outcome = outcome.map_err(|why| why.to_string());
-    assert_eq!(outcome, Ok((Some(here), false, ExitCode::SUCCESS, false)));
+    assert_eq!(
+        outcome,
+        Ok((Some(here), false, true, ExitCode::SUCCESS, false))
+    );
 }
 
 /// A word the last report reads as `--resume` of a session another rig has
 /// open, because that report does not know the option before it takes a
 /// value, is not refused before the build that starts reads the command
 /// line: the run starts a new session. A resume that build confirms is
-/// still refused, and neither leaves a session directory behind.
+/// still refused, and neither leaves a session directory behind. The
+/// refused resume takes no build either: one staged for any launcher
+/// stays staged.
 #[cfg(unix)]
 #[test]
 fn a_resume_only_the_last_report_reads_is_not_refused_for_a_locked_session() {
+    use std::os::unix::fs::PermissionsExt;
+
     let root = std::env::temp_dir().join(format!("rig-misread-resume-{}", std::process::id()));
     fs::remove_dir_all(&root).ok();
     let home = Home::at(&root);
@@ -2950,23 +2975,29 @@ fn a_resume_only_the_last_report_reads_is_not_refused_for_a_locked_session() {
         let noted = run(launch, &["--note".to_owned(), value], false)?;
         let after_note = sessions()?;
         let launch = launch_with_stub_build(&home, Some(&here), agent)?;
+        let staged = format!("#!/bin/sh\n{agent}\n# staged\n");
+        fs::write(home.staged(), &staged)?;
+        fs::set_permissions(home.staged(), std::fs::Permissions::from_mode(0o755))?;
         let resumed = run(launch, &["--resume".to_owned(), id.to_string()], false);
+        let kept = fs::optional(fs::read_to_string(home.staged()))? == Some(staged);
         Ok((
             asked == Some(id.to_string()),
             noted,
             after_note,
             resumed.is_err(),
+            kept,
             sessions()?,
             id.to_string(),
         ))
     })();
     fs::remove_dir_all(&root).ok();
     let outcome = outcome.map_err(|why| why.to_string());
-    let Ok((asked, noted, after_note, refused, after_resume, id)) = outcome else {
+    let Ok((asked, noted, after_note, refused, kept, after_resume, id)) = outcome else {
         return assert!(outcome.is_ok(), "{outcome:?}");
     };
     assert!(asked, "the last report must read the word as a resume");
     assert_eq!(noted, ExitCode::SUCCESS);
     assert!(refused, "a confirmed resume of a locked session must fail");
+    assert!(kept, "the refused resume must leave the staged build");
     assert_eq!((after_note, after_resume), (vec![id.clone()], vec![id]));
 }

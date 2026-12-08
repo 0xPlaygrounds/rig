@@ -158,9 +158,13 @@ fn the_sweep_holds_a_sessions_lock_and_never_makes_one() {
         let (running, _, _held) = home.claim_new_session()?;
         let (writing, written) = home.new_session()?;
         fs::write(written.path().join("part"), "x")?;
-        let (_, detached, lock) = home.claim_new_session()?;
-        let trash = detached.detach_for_delete()?;
-        drop(lock);
+        let detached = SessionId::generate();
+        let trash = home.sessions().join(format!(
+            "{}{detached}",
+            rig_harness_protocol::DELETING_PREFIX
+        ));
+        fs::create_dir_all(&trash)?;
+        fs::write(SessionDir::at(&trash).launcher_lock(), "")?;
         sweep(&home);
         Ok((
             [killed, running, writing].map(|id| home.session(&id).path().exists()),
