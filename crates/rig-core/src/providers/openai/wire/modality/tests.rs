@@ -85,6 +85,182 @@ async fn a_short_embedding_reply_fails_the_call() {
     );
 }
 
+/// Embed two inputs against a reply whose `data` is `data`, returning each
+/// input with the first component of the vector it was paired with.
+async fn paired(data: &str) -> Result<Vec<(String, f64)>, ProviderError> {
+    let reply = format!(
+        r#"{{"object":"list","model":"m","data":{data},"usage":{{"prompt_tokens":2,"total_tokens":2}}}}"#
+    );
+    let bound = crate::driver::Model::new(
+        OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None),
+        RecordingHttpClient::new(reply),
+    );
+    let response = bound.call(vec!["a".to_owned(), "b".to_owned()]).await?;
+    Ok(response
+        .embeddings
+        .into_iter()
+        .map(|embedding| {
+            let first = embedding.vec.first().copied().unwrap_or(f64::NAN);
+            (embedding.document, first)
+        })
+        .collect())
+}
+
+/// A reply that indexes its vectors is read by index, not by arrival.
+#[tokio::test]
+async fn an_out_of_order_embedding_reply_is_paired_by_index() {
+    let pairs = paired(r#"[{"index":1,"embedding":[2.0]},{"index":0,"embedding":[1.0]}]"#)
+        .await
+        .expect("a complete set of indices decodes");
+    assert_eq!(pairs, [("a".to_owned(), 1.0), ("b".to_owned(), 2.0)]);
+}
+
+/// A dialect that sends no `index` at all is read in arrival order.
+#[tokio::test]
+async fn an_indexless_embedding_reply_keeps_arrival_order() {
+    let pairs = paired(r#"[{"embedding":[1.0]},{"embedding":[2.0]}]"#)
+        .await
+        .expect("an indexless reply decodes");
+    assert_eq!(pairs, [("a".to_owned(), 1.0), ("b".to_owned(), 2.0)]);
+}
+
+/// Indices that do not name each input exactly once fail the call: some
+/// absent (even when defaulting to zero would look valid), one repeated, or
+/// one past the end.
+#[tokio::test]
+async fn embedding_indices_that_are_no_permutation_fail_the_call() {
+    for data in [
+        r#"[{"embedding":[1.0]},{"index":1,"embedding":[2.0]}]"#,
+        r#"[{"index":0,"embedding":[1.0]},{"embedding":[2.0]}]"#,
+        r#"[{"index":0,"embedding":[1.0]},{"index":0,"embedding":[2.0]}]"#,
+        r#"[{"index":0,"embedding":[1.0]},{"index":2,"embedding":[2.0]}]"#,
+    ] {
+        let outcome = paired(data).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Response(_))),
+            "{data}: {outcome:?}"
+        );
+    }
+}
+
+/// Direct `decode` without a prior `classify` still reorders by `datum.index`
+/// and rejects duplicate indices, and interleaved `classify` calls never
+/// bleed order between events.
+#[test]
+fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
+    use crate::providers::openai::embedding::{
+        CompatibleEmbeddingResponse, EmbeddingData, EmbeddingUsage,
+    };
+    use crate::wire::{Decoder, WireEvent, WireFrame};
+
+    let wire = OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None);
+    let mut decoder = wire.decoder();
+
+    let desc = crate::wire::Descriptor::new("openai");
+    let decode_one = |decoder: &mut EmbeddingsDecoder, event: CompatibleEmbeddingResponse| {
+        let mut call = crate::wire::Call::new(&desc, Mode::Unary);
+        let mut state = crate::wire::State::<Embedding>::new(
+            <Embedding as crate::wire::Operation>::fold(&Vec::new(), &mut call),
+        );
+        let mut items = std::collections::VecDeque::new();
+        decoder
+            .decode(event, crate::wire::Out::new(&mut state, &mut items))
+            .map(|_| {
+                state
+                    .end
+                    .expect("embeddings decode ends the reply")
+                    .embeddings
+                    .into_iter()
+                    .map(|e| e.vec)
+                    .collect::<Vec<_>>()
+            })
+    };
+
+    let first = decoder.classify(WireFrame::from_bytes(
+        br#"{"object":"list","model":"m","data":[{"index":1,"embedding":[2.0]},{"index":0,"embedding":[1.0]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#.to_vec(),
+    ));
+    let _other = decoder.classify(WireFrame::from_bytes(
+        br#"{"object":"list","model":"m","data":[{"embedding":[9.0]},{"embedding":[8.0]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#.to_vec(),
+    ));
+    assert!(matches!(first, WireEvent::Known(_)));
+    if let WireEvent::Known(event) = first {
+        let ordered = decode_one(&mut decoder, event);
+        assert_eq!(ordered.ok(), Some(vec![vec![1.0], vec![2.0]]));
+    }
+
+    // Fresh decoder decoding a directly constructed event enforces permutation order and rejects duplicates.
+    let mut fresh = wire.decoder();
+    let direct = CompatibleEmbeddingResponse {
+        object: "list".to_owned(),
+        data: vec![
+            EmbeddingData {
+                object: "embedding".to_owned(),
+                embedding: vec![20.0],
+                index: 1,
+            },
+            EmbeddingData {
+                object: "embedding".to_owned(),
+                embedding: vec![10.0],
+                index: 0,
+            },
+        ],
+        model: "m".to_owned(),
+        usage: Some(EmbeddingUsage {
+            prompt_tokens: 2,
+            total_tokens: 2,
+            num_cached_tokens: None,
+            prompt_tokens_details: None,
+        }),
+    };
+    assert_eq!(
+        decode_one(&mut fresh, direct).ok(),
+        Some(vec![vec![10.0], vec![20.0]])
+    );
+
+    let mut dup_decoder = wire.decoder();
+    let duplicate = CompatibleEmbeddingResponse {
+        object: "list".to_owned(),
+        data: vec![
+            EmbeddingData {
+                object: "embedding".to_owned(),
+                embedding: vec![10.0],
+                index: 0,
+            },
+            EmbeddingData {
+                object: "embedding".to_owned(),
+                embedding: vec![20.0],
+                index: 0,
+            },
+        ],
+        model: "m".to_owned(),
+        usage: Some(EmbeddingUsage {
+            prompt_tokens: 2,
+            total_tokens: 2,
+            num_cached_tokens: None,
+            prompt_tokens_details: None,
+        }),
+    };
+    assert!(decode_one(&mut dup_decoder, duplicate).is_err());
+
+    // Positional JSON array entry that fails the Indexed presence check must be rejected as Corrupt.
+    let positional = decoder.classify(WireFrame::from_bytes(
+        br#"{"object":"list","model":"m","data":[{"embedding":[1.0]},["embedding",[2.0],1]],"usage":{"prompt_tokens":2,"total_tokens":2}}"#.to_vec(),
+    ));
+    assert!(matches!(positional, WireEvent::Corrupt(_)));
+
+    // Error envelope with bad `usage` preserves typed-classifier error diagnostic.
+    let corrupt = decoder.classify(WireFrame::from_bytes(
+        br#"{"error":{"message":"quota"},"usage":"unavailable"}"#.to_vec(),
+    ));
+    assert!(matches!(corrupt, WireEvent::Corrupt(_)));
+    if let WireEvent::Corrupt(err) = corrupt {
+        assert!(
+            err.to_string().contains("EmbeddingUsage"),
+            "expected typed classifier error on EmbeddingUsage, got: {err}"
+        );
+    }
+}
+
 /// A requested width goes on the wire in the field the dialect spells it
 /// with — and the recorded request is what that looks like.
 #[test]

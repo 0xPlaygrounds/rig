@@ -158,8 +158,14 @@ pub struct Lease {
 impl Lease {
     /// Whether a request sent at `now` can still read the cache.
     pub(crate) fn live_at(&self, now: u64) -> bool {
-        self.expires_at > now + EXPIRY_MARGIN_SECS
+        self.expires_at.saturating_sub(now) > EXPIRY_MARGIN_SECS
     }
+}
+
+/// When a cache given `ttl_secs` at `now` expires, or `None` past the last
+/// second a clock can read.
+pub(crate) fn deadline(now: u64, ttl_secs: u64) -> Option<u64> {
+    now.checked_add(ttl_secs)
 }
 
 /// Something that happened to a cache.
@@ -498,6 +504,8 @@ impl Book {
             Some(old) if old.expires_at > lease.expires_at => (old, Some(lease)),
             old => (lease, old),
         };
+        // A cache a restore brings back to its digest is displaced no longer.
+        self.displaced.remove(&held.name);
         if let Some(other) = other.filter(|other| other.name != held.name) {
             self.displaced.insert(other.name.clone(), other);
         }
@@ -803,7 +811,9 @@ impl CacheBook {
             .iter()
             .sum();
         let coverable = match &read {
-            Some(lease) => lease.tokens + (tail as f64 * calibration) as u64,
+            Some(lease) => lease
+                .tokens
+                .saturating_add((tail as f64 * calibration) as u64),
             None => ((prefix_estimate + tail) as f64 * calibration) as u64,
         };
 
@@ -836,7 +846,8 @@ impl CacheBook {
         // A proven cache earns its replacement. Without one, a cache must look
         // likely to be read: this run of calls has to have shown enough reads.
         let lineage = book.lineages.entry(at(0).to_owned()).or_default();
-        let in_run = |start: &u64| ttl_secs > now.saturating_sub(*start) + EXPIRY_MARGIN_SECS;
+        let in_run =
+            |start: &u64| ttl_secs.saturating_sub(EXPIRY_MARGIN_SECS) > now.saturating_sub(*start);
         if lineage.run_start.as_ref().is_some_and(in_run) {
             lineage.run_reads += 1;
         } else {
@@ -870,10 +881,15 @@ impl CacheBook {
 
         // Create only what lives to the line's next call, or every call would
         // create one. A gap past what the longest TTL spans is an idle spell,
-        // which must not stop a later cache.
+        // which must not stop a later cache. Nor is one asked for, or extended,
+        // whose expiry no clock can read.
         let next_call = longest_gap.min(MAX_TTL_SECS / 2);
-        let may_create = ttl_secs > next_call + EXPIRY_MARGIN_SECS
-            && !line.failed_at.is_some_and(|at| coverable < at + p.min_gain);
+        let expires = deadline(now, ttl_secs).is_some();
+        let may_create = expires
+            && ttl_secs > next_call + EXPIRY_MARGIN_SECS
+            && !line
+                .failed_at
+                .is_some_and(|at| coverable < at.saturating_add(p.min_gain));
         if read.is_none()
             && shared
             && !prefix_leased
@@ -914,6 +930,7 @@ impl CacheBook {
 
         // Extend a cache that would expire before its line's next call.
         if plan.create.is_none()
+            && expires
             && let Some(lease) = &read
             && longest_gap > 0
             && lease.expires_at.saturating_sub(now) < longest_gap.saturating_mul(3) / 2
@@ -959,7 +976,7 @@ impl CacheBook {
             digest: create.digest.clone(),
             covers: create.covers,
             tokens,
-            expires_at: now + create.ttl_secs,
+            expires_at: deadline(now, create.ttl_secs).unwrap_or(u64::MAX),
             model: model.to_owned(),
         };
         let mut book = self.book();
@@ -1039,7 +1056,7 @@ impl CacheBook {
     /// cache; if not, the extend kept a retired cache alive.
     pub(crate) fn extended(&self, lease: &Lease, ttl_secs: u64) -> bool {
         let now = self.now();
-        let expires_at = now + ttl_secs;
+        let expires_at = deadline(now, ttl_secs).unwrap_or(u64::MAX);
         let mut guard = self.book();
         let book = &mut *guard;
         let owned = book.owns(lease);

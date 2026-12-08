@@ -525,11 +525,70 @@ pub struct EmbeddingsDecoder {
     model: String,
 }
 
+/// A reply's vectors in request order. Every entry must name a distinct input
+/// position `0..n`; dialects that omit `index` on every entry are normalized
+/// to arrival positions in [`EmbeddingsDecoder::classify`].
+fn in_request_order(
+    data: Vec<super::super::embedding::EmbeddingData>,
+    provider: &str,
+) -> Result<Vec<Vec<f64>>, ProviderError> {
+    let mut ordered: Vec<Option<Vec<f64>>> = vec![None; data.len()];
+    for datum in data {
+        let slot = ordered
+            .get_mut(datum.index)
+            .filter(|slot| slot.is_none())
+            .ok_or_else(|| {
+                ProviderError::Response(format!(
+                    "{provider} embedding response has a missing, repeated or out-of-range index"
+                ))
+            })?;
+        *slot = Some(datum.embedding);
+    }
+    Ok(ordered.into_iter().flatten().collect())
+}
+
 impl Decoder<Embedding> for EmbeddingsDecoder {
     type Event = CompatibleEmbeddingResponse;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        classify_untyped_line(frame.as_str().as_bytes())
+        #[derive(Deserialize)]
+        struct Indexed {
+            data: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            index: Option<usize>,
+        }
+        let frame = frame.as_str();
+        let mut event = match classify_untyped_line::<Self::Event>(frame.as_bytes()) {
+            WireEvent::Known(event) => event,
+            other => return other,
+        };
+        let indexed = match classify_untyped_line::<Indexed>(frame.as_bytes()) {
+            WireEvent::Known(indexed) => indexed,
+            WireEvent::Corrupt(err) => return WireEvent::Corrupt(err),
+            WireEvent::Unknown { event_type, value } => {
+                return WireEvent::Unknown { event_type, value };
+            }
+        };
+        if indexed.data.len() != event.data.len() {
+            let invalid = event.data.len();
+            for datum in &mut event.data {
+                datum.index = invalid;
+            }
+        } else if indexed.data.iter().all(|entry| entry.index.is_none()) {
+            for (position, datum) in event.data.iter_mut().enumerate() {
+                datum.index = position;
+            }
+        } else {
+            let invalid = event.data.len();
+            for (datum, entry) in event.data.iter_mut().zip(indexed.data) {
+                if entry.index.is_none() {
+                    datum.index = invalid;
+                }
+            }
+        }
+        WireEvent::Known(event)
     }
 
     fn decode(
@@ -544,7 +603,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
             )));
         }
         let usage = event.usage.as_ref().map(Into::into).unwrap_or_default();
-        let vectors = event.data.into_iter().map(|datum| datum.embedding);
+        let vectors = in_request_order(event.data, self.provider)?;
         let model = if event.model.is_empty() {
             self.model.clone()
         } else {
