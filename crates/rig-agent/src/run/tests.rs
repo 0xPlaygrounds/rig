@@ -443,6 +443,34 @@ fn invalid_tool_call_fail_returns_unknown_tool_call() {
     ));
 }
 
+/// A repair naming no tool is refused, though the turn allows an empty
+/// name, rather than recovering the call under its invalid name.
+#[test]
+fn invalid_tool_call_repair_to_an_empty_name_is_refused() {
+    let mut run = AgentRun::new("call something");
+
+    expect_call_model(&mut run);
+    let turn = ModelTurn::new(
+        rig_core::message::AssistantMessage::default(),
+        vec![tool_call("call_1", "unknown")],
+        Usage::default(),
+        policy(&["add", ""]),
+        hand_raw(),
+    );
+    expect_needs_resolution(
+        run.model_response(turn)
+            .expect("model_response should succeed"),
+    );
+
+    let err = run
+        .resolve_invalid_tool_call(InvalidToolCallAction::repair(""))
+        .expect_err("an empty repair name should error");
+    assert!(matches!(
+        err,
+        PromptError::UnknownToolCall { tool_name, .. } if tool_name.is_empty()
+    ));
+}
+
 #[test]
 fn no_answers_leave_the_calls_open() {
     let mut run = AgentRun::new("call something").max_turns(2);

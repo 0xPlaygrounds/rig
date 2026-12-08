@@ -472,7 +472,8 @@ const INTERRUPT_CHECK: Duration = Duration::from_millis(50);
 /// `prompt` with what `piped` holds after it, read to its end. At most
 /// `limit` bytes are read: more is refused ([`Unpiped::TooLarge`])
 /// without holding more than one byte past it, as are a failed read and
-/// bytes that are not UTF-8, and a `reader` thread that could not start.
+/// bytes that are not UTF-8, and a `reader` thread that could not start or
+/// stopped before it reported.
 /// `None` once `interrupted` says the run is, however long the wait was.
 fn with_piped(
     prompt: &str,
@@ -503,7 +504,9 @@ fn with_piped(
         }
         match read.recv_timeout(INTERRUPT_CHECK) {
             Ok(piped) => break piped?,
-            Err(RecvTimeoutError::Disconnected) => break String::new(),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Unpiped::Failed("the stdin reader stopped".into()));
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
     };

@@ -3034,3 +3034,19 @@ fn stopped_clears_pending_unanswered_and_keeps_pending_answer() {
     assert_eq!(run.settled().as_deref(), Some("done"));
     assert_eq!(run.failed, None);
 }
+
+/// A reader thread that dies before it reports refuses the run rather than
+/// reading as nothing piped in.
+#[test]
+fn a_reader_thread_that_dies_refuses_the_run() {
+    /// A reader whose thread unwinds on its first read.
+    struct Dying;
+    impl Read for Dying {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::panic::resume_unwind(Box::new("the reader died"))
+        }
+    }
+    let read = with_piped("Review", Dying, 64, Builder::new(), || false);
+    let stopped = Unpiped::Failed("the stdin reader stopped".to_owned());
+    assert_eq!(read, Err(stopped));
+}

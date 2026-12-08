@@ -435,3 +435,53 @@ fn json_keeps_every_member_when_a_redacted_key_collides() {
         );
     }
 }
+
+/// A [`Redactor`] that numbers each secret, finds one more by its value,
+/// and keeps the field named `kept`.
+struct Numbered(Vec<String>);
+
+impl Redactor for Numbered {
+    fn replace(&mut self, secret: &str) -> String {
+        self.0.push(secret.to_owned());
+        format!("<{}>", self.0.len())
+    }
+
+    fn text<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        let shaped = text_with(input, |secret| self.replace(secret));
+        match shaped.contains("swordfish") {
+            true => Cow::Owned(shaped.replace("swordfish", "<known>")),
+            false => shaped,
+        }
+    }
+
+    fn keeps(&self, _: &Map<String, Value>, key: &str) -> bool {
+        key == "kept"
+    }
+}
+
+/// [`json_with`] gives each secret, and each value under a secret-named key,
+/// to its redactor, redacts each string by the redactor's text, JSON a
+/// string holds included and its keys, and leaves a kept field whole.
+#[test]
+fn json_with_redacts_as_its_redactor_says() {
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut value = json!({
+        "DB_PASSWORD": "correct-horse-battery",
+        "kept": token,
+        "said": "the swordfish",
+        "args": format!(r#"{{"{token}":"swordfish","n":1}}"#),
+    });
+    let mut redactor = Numbered(Vec::new());
+    assert!(json_with(&mut value, &mut redactor));
+    assert_eq!(redactor.0, ["correct-horse-battery", token]);
+    assert_eq!(
+        value,
+        json!({
+            "DB_PASSWORD": "<1>",
+            "kept": token,
+            "said": "the <known>",
+            "args": r#"{"<2>":"<known>","n":1}"#,
+        })
+    );
+    assert!(!json_with(&mut json!({ "kept": token }), &mut redactor));
+}

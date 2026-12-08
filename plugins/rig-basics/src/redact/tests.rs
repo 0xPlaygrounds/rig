@@ -709,13 +709,16 @@ fn a_known_secret_is_found_again_where_it_shows_bare() {
     assert_eq!(secrets.text("hunter2hunter2\n"), "‹SECRET_1›\n");
     let printed = json!({ "output": "it is hunter2hunter2" });
     let redacted = secrets.redacted(&printed);
-    assert_eq!(redacted, Some(json!({ "output": "it is ‹SECRET_1›" })));
+    assert_eq!(
+        redacted,
+        Redaction::Redacted(json!({ "output": "it is ‹SECRET_1›" }))
+    );
     // Learned from a later string, it is found in an earlier one too.
     let fresh = Secrets::default();
     let both = json!({ "a": "hunter3hunter3", "z": "DB_PASSWORD=hunter3hunter3" });
     let redacted = fresh.redacted(&both);
     let found = json!({ "a": "‹SECRET_1›", "z": "DB_PASSWORD=‹SECRET_1›" });
-    assert_eq!(redacted, Some(found));
+    assert_eq!(redacted, Redaction::Redacted(found));
 }
 
 /// A message delivered after the agent loop of the frame the app exits on,
@@ -836,10 +839,10 @@ fn a_known_secret_is_found_however_it_arrives() {
     assert_eq!(inside.as_deref(), Some("value ‹SECRET_2›"));
     // An original a JSON string holds escaped, as a call's arguments do.
     let args = json!({ "args": serde_json::to_string(&json!({ "cmd": "echo abc\\defgh1" })).unwrap_or_default() });
-    let shown = secrets
-        .redacted(&args)
-        .map(|args| args.to_string())
-        .unwrap_or_default();
+    let shown = match secrets.redacted(&args) {
+        Redaction::Redacted(args) => args.to_string(),
+        _ => String::new(),
+    };
     assert!(
         shown.contains("‹SECRET_3›") && !shown.contains("defgh1"),
         "{shown}"
@@ -903,7 +906,7 @@ fn a_secret_like_a_name_leaves_the_name_alone() {
         Some(BeforeServe::Proceed)
     ));
     let call = json!({ "name": "get_weather", "model": "big-model-9" });
-    assert_eq!(secrets.redacted(&call), None);
+    assert_eq!(secrets.redacted(&call), Redaction::Unchanged);
     assert_eq!(
         secrets.text("I will call get_weather"),
         "I will call get_weather"
@@ -1007,8 +1010,10 @@ fn a_result_keeps_an_images_data_whole() {
     assert!(!shown.contains("ghp_") && shown.contains(&data), "{shown}");
     // A value that is no base64 is searched, though its type says base64.
     let posing = json!({ "type": "base64", "value": format!("GITHUB_TOKEN={token}") });
-    let shown = secrets.redacted(&posing).map(|value| value.to_string());
-    let shown = shown.unwrap_or_default();
+    let shown = match secrets.redacted(&posing) {
+        Redaction::Redacted(value) => value.to_string(),
+        _ => String::new(),
+    };
     assert!(
         shown.contains("GITHUB_TOKEN=‹SECRET_") && !shown.contains("ghp_"),
         "{shown}"
@@ -1205,4 +1210,107 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
         recorded.contains("‹SECRET_") && !recorded.contains("ghp_"),
         "{recorded}"
     );
+}
+
+/// What a tool's JSON `output` reads as once its answer is redacted, and
+/// the answer's JSON text; `None` when nothing was redacted.
+fn redacted_json(output: Value, secrets: &Secrets) -> Option<(Value, String)> {
+    let answer = Outcome::from(ToolResult::success(ToolOutput::json(output)));
+    let answer = redacted_answer(&answer, secrets)?;
+    let shown = serde_json::to_string(&answer).ok()?;
+    let output = Outcome(answer).tool_result().output().render();
+    Some((serde_json::from_str(&output).ok()?, shown))
+}
+
+/// A value under a key named as a secret is a placeholder, though it has no
+/// key's shape.
+#[test]
+fn a_value_under_a_secret_named_key_is_a_placeholder() {
+    let secrets = Secrets::default();
+    let output = json!({
+        "API_KEY": "correct-horse-battery-staple",
+        "env": { "DB_PASSWORD": "correct-horse-battery" },
+        "name": "plain-old-name",
+    });
+    let redacted = redacted_json(output, &secrets);
+    assert!(redacted.is_some(), "the answer is redacted");
+    let Some((output, shown)) = redacted else {
+        return;
+    };
+    assert_eq!(
+        output,
+        json!({
+            "API_KEY": "‹SECRET_1›",
+            "env": { "DB_PASSWORD": "‹SECRET_2›" },
+            "name": "plain-old-name",
+        })
+    );
+    assert!(!shown.contains("correct-horse"), "{shown}");
+}
+
+/// JSON a string holds is redacted as JSON before its text: a private key
+/// block cut off in one of its strings ends with that string and leaves the
+/// fields after it whole.
+#[test]
+fn a_cut_off_key_in_json_text_leaves_the_json_whole() {
+    let secrets = Secrets::default();
+    let arguments = json!({
+        "key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+        "path": "/srv/app/key.pem",
+    })
+    .to_string();
+    let redacted = redacted_json(json!({ "arguments": arguments }), &secrets);
+    assert!(redacted.is_some(), "the answer is redacted");
+    let Some((output, shown)) = redacted else {
+        return;
+    };
+    let inner = output.get("arguments").and_then(Value::as_str);
+    let inner = inner.and_then(|inner| serde_json::from_str::<Value>(inner).ok());
+    assert_eq!(
+        inner,
+        Some(json!({ "key": "‹SECRET_1›", "path": "/srv/app/key.pem" }))
+    );
+    assert!(!shown.contains("MIIEvQ"), "{shown}");
+}
+
+/// A pair whose two strings may not both be short, as no redacted pair of
+/// keys reads back: each one redacted alone reads, both together do not.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(try_from = "(String, String)", into = "(String, String)")]
+struct LongPair(String, String);
+
+impl TryFrom<(String, String)> for LongPair {
+    type Error = &'static str;
+
+    fn try_from((first, second): (String, String)) -> Result<Self, Self::Error> {
+        match first.len() < 20 && second.len() < 20 {
+            true => Err("both strings are short"),
+            false => Ok(Self(first, second)),
+        }
+    }
+}
+
+impl From<LongPair> for (String, String) {
+    fn from(pair: LongPair) -> Self {
+        (pair.0, pair.1)
+    }
+}
+
+/// Data that held a secret but whose redacted form does not read back is
+/// unrepresentable, not unchanged, and what keeps it withholds it: neither
+/// secret stays.
+#[test]
+fn data_whose_redacted_form_does_not_read_back_is_withheld() {
+    let secrets = Secrets::default();
+    let first = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let second = "glpat-abcdefghijklmnopqrstuvwxyz";
+    let pair = || LongPair(first.to_owned(), second.to_owned());
+    assert!(matches!(
+        secrets.redacted(&pair()),
+        Redaction::Unrepresentable
+    ));
+    let mut kept = pair();
+    let withheld = || LongPair(WITHHELD.to_owned(), String::new());
+    assert!(secrets.redact_as(&mut kept, withheld));
+    assert_eq!((kept.0.as_str(), kept.1.as_str()), (WITHHELD, ""));
 }

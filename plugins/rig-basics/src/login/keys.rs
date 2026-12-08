@@ -8,7 +8,7 @@
 //! models.
 
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -73,6 +73,11 @@ impl Keys {
         let dir = home.auth().join("keys");
         let store = FileTokenStore::new(&dir);
         Self { dir, store }
+    }
+
+    /// The directory the keys are saved in.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// The file `vendor`'s key is saved in.
@@ -423,26 +428,27 @@ fn reconnect(vendor: &str, agents: &KeyAgents<'_, '_>, commands: &mut Commands) 
 }
 
 /// `/logout`'s picker: the ChatGPT sign-in when `signed_in` names it, then
-/// each saved key; `None` when nothing is stored.
+/// each saved key; `None` when nothing is stored. An error when the saved
+/// keys' directory cannot be listed.
 pub(super) fn logout_picker(
     agent: Entity,
     signed_in: Option<(&str, &str)>,
     keys: &Keys,
-) -> Option<Picker> {
+) -> std::io::Result<Option<Picker>> {
     let plan = signed_in.map(|(title, provider)| {
         PickItem::new(format!("{title} sign-in"), format!("logout {provider}"))
             .detail("revoked, then deleted")
     });
-    let saved = keys.vendors().unwrap_or_default();
+    let saved = keys.vendors()?;
     let saved = saved.into_iter().map(|vendor| {
         PickItem::new(format!("API key for {vendor}"), format!("logout {vendor}"))
             .detail(keys.path(&vendor).display().to_string())
     });
     let items: Vec<PickItem> = plan.into_iter().chain(saved).collect();
-    (!items.is_empty()).then(|| Picker {
+    Ok((!items.is_empty()).then(|| Picker {
         items,
         ..Picker::new("Remove a stored credential").for_agent(agent)
-    })
+    }))
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[cfg(test)]
 mod tests;
@@ -300,12 +300,70 @@ fn settled(input: &str) -> usize {
 /// of that string; the string under a key named as a secret is redacted
 /// whole, as [`Kind::Assigned`] is in text.
 pub fn json(value: &mut Value) -> bool {
-    value_with(value, &mut |_| REDACTED.to_owned(), false)
+    json_with(value, &mut Plain)
 }
 
-/// [`json`], each secret replaced by what `replace` gives for it, and the
-/// object keys redacted too when `keys` says so.
-fn value_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String, keys: bool) -> bool {
+/// How [`json_with`] redacts: what a secret becomes, how a string is
+/// redacted, and which values it leaves whole.
+///
+/// ```
+/// use rig_core::redact::{self, Redactor};
+/// use serde_json::json;
+///
+/// struct Numbered(Vec<String>);
+///
+/// impl Redactor for Numbered {
+///     fn replace(&mut self, secret: &str) -> String {
+///         self.0.push(secret.to_owned());
+///         format!("<{}>", self.0.len())
+///     }
+/// }
+///
+/// let mut value = json!({ "DB_PASSWORD": "correct-horse-battery" });
+/// assert!(redact::json_with(&mut value, &mut Numbered(Vec::new())));
+/// assert_eq!(value, json!({ "DB_PASSWORD": "<1>" }));
+/// ```
+pub trait Redactor {
+    /// What takes the place of `secret`: a secret [`find`] found, or the
+    /// whole string under a key named as a secret.
+    fn replace(&mut self, secret: &str) -> String;
+
+    /// `input` with each secret replaced; borrowed when it has none. By
+    /// default [`text_with`] and [`Self::replace`]; a redactor that also
+    /// knows secrets by their value finds them here.
+    fn text<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        text_with(input, |secret| self.replace(secret))
+    }
+
+    /// Whether the value under `key` in `object` is left whole, such as a
+    /// file's base64, which a key's shape could match by chance. None is,
+    /// by default.
+    fn keeps(&self, object: &Map<String, Value>, key: &str) -> bool {
+        let _ = (object, key);
+        false
+    }
+}
+
+/// [`json`], each string redacted as `redactor` says: an object or array a
+/// string holds is redacted as that JSON before its raw text, and the
+/// string under a key named as a secret is given to
+/// [`Redactor::replace`] whole. Whether any was.
+pub fn json_with(value: &mut Value, redactor: &mut impl Redactor) -> bool {
+    value_with(value, redactor, false)
+}
+
+/// The [`Redactor`] of [`json`]: each secret becomes [`REDACTED`].
+struct Plain;
+
+impl Redactor for Plain {
+    fn replace(&mut self, _: &str) -> String {
+        REDACTED.to_owned()
+    }
+}
+
+/// [`json_with`], and the object keys redacted too when `keys` says so: the
+/// keys of an object a string holds are text of that string.
+fn value_with(value: &mut Value, redactor: &mut impl Redactor, keys: bool) -> bool {
     match value {
         Value::String(string) => {
             // A JSON object or array is redacted as the value it reads as,
@@ -320,20 +378,18 @@ fn value_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String, keys:
             if string.trim_start().starts_with(['{', '['])
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
             {
-                if value_with(&mut inner, replace, true) {
+                if value_with(&mut inner, redactor, true) {
                     *string = inner.to_string();
                     return true;
                 }
-                if !has_secret(string) {
+                let Cow::Owned(raw) = redactor.text(string) else {
                     return false;
-                }
+                };
                 let cleaned = inner.to_string();
-                if !has_secret(&cleaned) {
-                    *string = cleaned;
-                    return true;
-                }
+                *string = if has_secret(&cleaned) { raw } else { cleaned };
+                return true;
             }
-            match text_with(string, &mut *replace) {
+            match redactor.text(string) {
                 Cow::Owned(redacted) => {
                     *string = redacted;
                     true
@@ -343,32 +399,49 @@ fn value_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String, keys:
         }
         Value::Array(items) => items
             .iter_mut()
-            .fold(false, |any, item| value_with(item, replace, keys) | any),
+            .fold(false, |any, item| value_with(item, redactor, keys) | any),
         Value::Object(fields) => {
+            let kept: Vec<bool> = fields
+                .keys()
+                .map(|key| redactor.keeps(fields, key))
+                .collect();
             let mut any = false;
-            for (key, field) in fields.iter_mut() {
+            for ((key, field), kept) in fields.iter_mut().zip(kept) {
                 any |= match field {
+                    _ if kept => false,
                     Value::String(value) if secret_named(key) && plausible(value) => {
-                        *value = replace(value);
+                        *value = redactor.replace(value);
                         true
                     }
-                    field => value_with(field, replace, keys),
+                    field => value_with(field, redactor, keys),
                 };
             }
-            if keys && fields.keys().any(|key| has_secret(key)) {
+            let renames: Vec<Option<String>> = match keys {
+                true => fields
+                    .keys()
+                    .map(|key| match redactor.text(key) {
+                        Cow::Owned(redacted) => Some(redacted),
+                        Cow::Borrowed(_) => None,
+                    })
+                    .collect(),
+                false => Vec::new(),
+            };
+            if renames.iter().any(Option::is_some) {
                 // A key is redacted as the string it is, so a secret cut
                 // off in it ends with the key. A key with no secret keeps
                 // its name; a redacted one that would take a name in use
                 // gets a number after it, so no field is lost.
                 let mut used: HashSet<String> = fields
                     .keys()
-                    .filter(|key| !has_secret(key))
-                    .cloned()
+                    .zip(&renames)
+                    .filter(|(_, renamed)| renamed.is_none())
+                    .map(|(key, _)| key.clone())
                     .collect();
                 let renamed = std::mem::take(fields)
                     .into_iter()
-                    .map(|(key, field)| {
-                        let Cow::Owned(redacted) = text_with(&key, &mut *replace) else {
+                    .zip(renames)
+                    .map(|((key, field), redacted)| {
+                        let Some(redacted) = redacted else {
                             return (key, field);
                         };
                         let mut name = redacted.clone();
