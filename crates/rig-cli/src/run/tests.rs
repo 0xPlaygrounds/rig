@@ -1129,7 +1129,7 @@ fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended> {
     let (mut claimed, notice) = claim(home, start, launch.here.as_deref())?;
     launch.carry.notice = carry_on(&mut launch, carried, &mut claimed, notice);
     let running = if safe {
-        select_safe(&launch, Some(&claimed.id), run)?
+        select_safe(&launch, &claimed.id, run)?
     } else {
         select(&launch, &claimed.id, run, None)?
     };
@@ -2493,7 +2493,7 @@ fn safe_reload(name: &str, ready: bool, replace: bool) -> Result<(String, String
         )?;
         let mut launch = at(&home, &launcher)?;
         let (claimed, _) = claim(&home, Start::Resume(session), Some(home.root()))?;
-        let running = select_safe(&launch, Some(&claimed.id), run.dir())?;
+        let running = select_safe(&launch, &claimed.id, run.dir())?;
         launch.carry.notice = running.current.is_safe().then(|| SAFE_NOTICE.to_owned());
         let ended = run_agent(
             &mut launch,
@@ -2588,7 +2588,7 @@ fn a_reload_re_executed_from_safe_mode_builds_the_users_plugins_again() {
         let start = |reloaded: bool| -> Result<_> {
             fs::optional(fs::remove_file(home.build_log()))?;
             let (failure, running) =
-                start_safe(&launch, Some(&session), run.dir(), reloaded, BuildOutput::LogOnly)?;
+                start_safe(&launch, &session, run.dir(), reloaded, BuildOutput::LogOnly)?;
             let log = fs::optional(fs::read_to_string(home.build_log()))?.unwrap_or_default();
             Ok((
                 failure.map(|failure| failure.reason),
@@ -3086,8 +3086,16 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         let (staged, stamp) = (fs::read(home.staged())?, build::stamp(&home.staged())?);
         let resumed = run(launch()?, &["--resume".to_owned(), id.to_string()], false);
         let newer = build::stamp(&artifact)? != stamp;
-        let kept = fs::optional(fs::read(home.staged()))? == Some(staged);
+        let kept = fs::optional(fs::read(home.staged()))? == Some(staged.clone());
         let after_resume = sessions()?;
+        // A re-executed `--safe` reload whose resume is held elsewhere must
+        // refuse before `start_safe` compiles, leaving the shared staged build
+        // byte-for-byte unchanged and making no session.
+        let mut reloaded = launch()?;
+        reloaded.carry.reason = Some(StartReason::Reloaded);
+        let safe_resumed = run(reloaded, &["--resume".to_owned(), id.to_string()], true);
+        let safe_kept = fs::optional(fs::read(home.staged()))? == Some(staged);
+        let after_safe_resume = sessions()?;
         // The staged build's report does not know `--note` takes a value,
         // so the scan before the build reads the next word as that resume.
         let noted = run(
@@ -3101,6 +3109,9 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
             newer,
             kept,
             after_resume,
+            safe_resumed.is_err(),
+            safe_kept,
+            after_safe_resume,
             noted,
             ran,
             sessions()?,
@@ -3108,7 +3119,20 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         ))
     })();
     let outcome = outcome.map_err(|why| why.to_string());
-    let Ok((refused, newer, kept, after_resume, noted, ran, after_note, id)) = outcome else {
+    let Ok((
+        refused,
+        newer,
+        kept,
+        after_resume,
+        safe_refused,
+        safe_kept,
+        after_safe_resume,
+        noted,
+        ran,
+        after_note,
+        id,
+    )) = outcome
+    else {
         return assert!(outcome.is_ok(), "{outcome:?}");
     };
     assert!(refused, "a confirmed resume of a locked session must fail");
@@ -3117,7 +3141,18 @@ fn a_refused_resume_after_a_newer_build_leaves_the_staged_build() {
         "the start must have made a build newer than the staged one"
     );
     assert!(kept, "the refused resume must leave the staged build");
+    assert!(
+        safe_refused,
+        "a safe reload resume of a locked session must fail"
+    );
+    assert!(
+        safe_kept,
+        "the refused safe reload resume must leave the staged build"
+    );
     assert_eq!(noted, ExitCode::SUCCESS);
     assert_eq!(ran.as_deref(), Some("new\n"), "the new build must run");
-    assert_eq!((after_resume, after_note), (vec![id.clone()], vec![id]));
+    assert_eq!(
+        (after_resume, after_safe_resume, after_note),
+        (vec![id.clone()], vec![id.clone()], vec![id])
+    );
 }

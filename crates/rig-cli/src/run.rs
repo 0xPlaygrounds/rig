@@ -135,10 +135,23 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
             Err(failure) => return Err(failure),
         };
         let (failure, running) = if safe {
-            let session = claimed.as_ref().map(|claimed| &claimed.id);
             build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
             let reloaded = carried.reason == Some(StartReason::Reloaded);
-            start_safe(&launch, session, run.dir(), reloaded, output)?
+            let session = match &claimed {
+                Some(claimed) => claimed.id.clone(),
+                None => {
+                    let resume = description(&launch, &build::safe(home)).resume(args);
+                    let start = match start_of(home, resume.as_deref()) {
+                        Ok(start) => start,
+                        Err(why) => return Ok(refused(&why)),
+                    };
+                    let (next, notice) = claim(home, start, launch.here.as_deref())?;
+                    let id = next.id.clone();
+                    (claimed, claim_notice, asked) = (Some(next), notice, resume);
+                    id
+                }
+            };
+            start_safe(&launch, &session, run.dir(), reloaded, output)?
         } else if let Some(claimed) = &claimed {
             let failure = rebuild(&launch, Some(&claimed.id), output, print)?;
             (failure, select(&launch, &claimed.id, run.dir(), None)?)
@@ -1270,10 +1283,9 @@ fn rebuild(
     } else {
         "Building the rig agent…"
     };
-    let staged = staged_by(home, session);
-    let staging = match session {
-        Some(_) => startup_staging(first_run),
-        None => Staging::Never,
+    let (staged, staging) = match session {
+        Some(session) => (home.staged_for(session), startup_staging(first_run)),
+        None => (home.staged(), Staging::Never),
     };
     match build::compile(launch, &staged, staging, output, Some(header)) {
         Ok(()) => {
@@ -1333,12 +1345,6 @@ fn stage_built(launch: &Launch, session: &SessionId) -> Result<()> {
     build::stage(launch, &staged, startup_staging(first_run(home)))?;
     say_passed_over(home, &staged);
     Ok(())
-}
-
-/// Where a launcher stages the build it makes: for its `session` alone or,
-/// before it has claimed one, for any launcher, as `rig build` does.
-fn staged_by(home: &Home, session: Option<&SessionId>) -> PathBuf {
-    session.map_or_else(|| home.staged(), |session| home.staged_for(session))
 }
 
 /// The builds a launcher holds for its session: the one it starts, and
@@ -1467,18 +1473,16 @@ fn candidate(launch: &Launch, built: bool) -> Result<AgentDescription> {
 /// launcher, claimed as a trial, rolling back to `current` or else the good
 /// build; without one, `current`, else the good build. A staged path that
 /// is no program ([`starts_a_program`]), or cannot be looked at or read, is
-/// warned of and passed over. A launcher that has claimed no session yet
-/// gives none, and no build is staged for it alone. Call it
-/// holding [`locks::hold_build_lock`], so the claims and the good build it
-/// reads are the ones it holds.
-fn select<'a>(
+/// warned of and passed over. Call it holding [`locks::hold_build_lock`],
+/// so the claims and the good build it reads are the ones it holds.
+fn select(
     launch: &Launch,
-    session: impl Into<Option<&'a SessionId>>,
+    session: &SessionId,
     run: &RunDir,
     current: Option<BuildRef>,
 ) -> Result<Running> {
     let home = &launch.home();
-    let own = session.into().map(|session| home.staged_for(session));
+    let own = Some(home.staged_for(session));
     let good = build::stamp_if_any(&home.good())?;
     let held_before = match current {
         Some(current) => Some(current),
@@ -1565,16 +1569,14 @@ fn hold_good(launch: &Launch, run: &RunDir) -> Result<Option<BuildRef>> {
 /// this launcher's sweep removed it, so the reload's build starts as a
 /// trial that rolls back to the safe build. That build's failure is said
 /// on stderr as `output` says and returned; the safe build then runs.
-/// Without a `session` claimed yet, the reload's build is staged for any
-/// launcher ([`staged_by`]) and the safe build runs.
 fn start_safe(
     launch: &Launch,
-    session: Option<&SessionId>,
+    session: &SessionId,
     run: &RunDir,
     reloaded: bool,
     output: BuildOutput,
 ) -> Result<(Option<BuildFailure>, Running)> {
-    let staged = staged_by(&launch.home(), session);
+    let staged = launch.home().staged_for(session);
     let failure = reloaded
         .then(|| build::compile(launch, &staged, Staging::Always, output, None).err())
         .flatten();
@@ -1588,7 +1590,7 @@ fn start_safe(
 /// [`select`] for a safe start of `session`: the safe build
 /// ([`build::safe`]), held in `run`, or a build staged for `session` as a
 /// trial rolling back to it.
-fn select_safe(launch: &Launch, session: Option<&SessionId>, run: &RunDir) -> Result<Running> {
+fn select_safe(launch: &Launch, session: &SessionId, run: &RunDir) -> Result<Running> {
     let held = held(run)?;
     build::hold(&build::safe(&launch.home()), &held)?;
     let safe = BuildRef::new(launch, held, Role::Safe);
