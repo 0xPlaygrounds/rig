@@ -193,7 +193,8 @@ fn question_id(id: impl Into<String>) -> Result<String, ProviderError> {
 }
 impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
     /// Define a fixed set of alternatives, with its count checked at compile time.
-    /// Serde string names become labels; descriptions accept strings, objects,
+    /// Serde strings become labels. Boolean values use the wire labels `true`
+    /// and `false` and decode as booleans. Descriptions accept strings, objects,
     /// arrays, or `None` when the label needs no explanation.
     ///
     /// ```compile_fail,E0080
@@ -219,10 +220,14 @@ impl<T: Serialize + DeserializeOwned + Ord> Choice<T> {
     {
         let mut criteria = BTreeMap::new();
         for (value, description) in alternatives {
-            let Value::String(label) = serde_json::to_value(&value)? else {
-                return Err(ProviderError::request(
-                    "choice values must serialize to strings",
-                ));
+            let label = match serde_json::to_value(&value)? {
+                Value::String(label) => label,
+                Value::Bool(value) => value.to_string(),
+                _ => {
+                    return Err(ProviderError::request(
+                        "choice values must serialize to strings or booleans",
+                    ));
+                }
             };
             let decoded: T = crate::decode::choice_label(&label).map_err(|_| {
                 ProviderError::request("choice labels must deserialize to their original values")

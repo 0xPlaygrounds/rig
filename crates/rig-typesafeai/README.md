@@ -63,7 +63,8 @@ forms are concrete instantiations of one type, with no type erasure.
 
 - `Choice::new(instructions, [(variant, description), ...])` returns
   `ChoiceAnswer<T>` on evaluation. Values implement `Serialize`,
-  `DeserializeOwned`, and `Ord`; their Serde representation must be a string.
+  `DeserializeOwned`, and `Ord` and serialize to strings or booleans. Boolean
+  choices use the wire labels `true` and `false` and return typed boolean answers.
 - `Score::new(instructions, [(level, description), ...])` returns
   `ScoreAnswer<L>` with enum-keyed probabilities. **Array order** determines
   numeric positions, independently of enum discriminants and `Ord`.

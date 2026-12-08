@@ -1,6 +1,7 @@
 //! Typed conversion after protocol validation.
 use rig_core::error::ProviderError;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 /// Direct conversion from a validated protocol answer into its application type.
 pub(crate) trait DecodeAnswer: Sized {
@@ -11,10 +12,15 @@ fn wrong_kind() -> ProviderError {
     ProviderError::Response("answer kind differs from question kind".into())
 }
 
-/// Read a choice label as a JSON string, the one path both `Choice`'s
-/// round-trip check and answer decoding use, so string newtypes decode too.
+/// Decode the string-keyed wire label using the same conversion for the
+/// constructor's round-trip check and for answers.
 pub(crate) fn choice_label<T: DeserializeOwned>(label: &str) -> Result<T, serde_json::Error> {
-    serde_json::from_value(serde_json::Value::String(label.to_owned()))
+    serde_json::from_value(Value::String(label.to_owned())).or_else(|error| {
+        match label.parse::<bool>() {
+            Ok(value) => serde_json::from_value(Value::Bool(value)),
+            Err(_) => Err(error),
+        }
+    })
 }
 
 impl<T: DeserializeOwned + Ord> DecodeAnswer for crate::ChoiceAnswer<T> {

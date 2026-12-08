@@ -1,5 +1,6 @@
 use super::*;
 use crate::decode::DecodeAnswer;
+use crate::types::Answer;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -190,7 +191,35 @@ fn accepted_labels_decode_into_their_values() -> anyhow::Result<()> {
     }
     decodes(Team("billing".into()), Team("other".into()))?;
     decodes("billing".to_owned(), "other".to_owned())?;
+    decodes("true".to_owned(), "false".to_owned())?;
     decodes(Route::Billing, Route::Other)
+}
+
+#[test]
+fn boolean_choices_keep_wire_labels_and_decode_typed_answers() -> anyhow::Result<()> {
+    let question = Choice::new("Proceed?", [(true, "Yes"), (false, "No")])?;
+    ensure!(
+        serde_json::to_value(&question)?
+            == json!({
+                "type": "choice",
+                "instructions": "Proceed?",
+                "criteria": {"true": "Yes", "false": "No"}
+            })
+    );
+
+    for selected in [false, true] {
+        let answer = question.decode(Answer::Choice {
+            choice: selected.to_string(),
+            probabilities: BTreeMap::from([
+                (selected.to_string(), 0.75),
+                ((!selected).to_string(), 0.25),
+            ]),
+            confidence: 0.5,
+        })?;
+        ensure!(answer.choice == selected);
+        ensure!(answer.probabilities == BTreeMap::from([(selected, 0.75), (!selected, 0.25)]));
+    }
+    Ok(())
 }
 
 /// Replays structured criteria accepted by Jev, including an undescribed choice.
@@ -402,7 +431,7 @@ fn bounds_probability_rounding_tolerance() -> anyhow::Result<()> {
 }
 
 #[test]
-fn rejects_non_string_choice_serialization() {
+fn rejects_choice_values_that_are_neither_strings_nor_booleans() {
     #[derive(PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
     #[serde(tag = "kind")]
     enum Tagged {
