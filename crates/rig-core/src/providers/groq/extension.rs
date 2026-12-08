@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 
 /// Groq's extension marker.
@@ -23,8 +23,12 @@ pub struct GroqExt;
 
 impl ProviderExtension for GroqExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = GroqOptions;
     type Extras = GroqExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for GroqExt {
+    type Options = GroqOptions;
 }
 
 /// Groq's request options.

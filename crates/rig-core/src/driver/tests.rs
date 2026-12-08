@@ -823,17 +823,17 @@ async fn the_driver_records_the_folded_responses_metadata() {
     );
 }
 
-/// The adapter keeps its last answer only for provider options that list
-/// their keys in the same order: a wire may refuse in that order, and two
-/// options that differ only in it are equal.
+/// Provider options keep their pointers sorted, so two that differ only in
+/// the order they were written are equal, list their fields alike, and the
+/// adapter's last answer holds for both.
 #[test]
-fn a_served_check_is_kept_only_for_options_in_the_same_key_order() {
+fn a_served_check_is_kept_for_options_written_in_another_order() {
     use crate::completion::ProviderOptions;
     use crate::effect::EffectKind;
     use crate::serve::{Serve, adapters::ModelAdapter};
 
     let options = |shared: serde_json::Value| -> ProviderOptions {
-        serde_json::from_value(json!({"echo": {"*": shared}})).expect("an object of sections")
+        serde_json::from_value(json!({"echo": {"*": shared}})).expect("pointers to values")
     };
     let model = || Model::new(Echo::unary(), RecordingHttpClient::new(UNARY_BODY));
     let left_out = |adapter: &ModelAdapter<Completion>, options: &ProviderOptions| {
@@ -848,32 +848,20 @@ fn a_served_check_is_kept_only_for_options_in_the_same_key_order() {
     let fresh =
         |options: &ProviderOptions| left_out(&ModelAdapter::new("echo/echo-1", model()), options);
 
-    let forward = options(json!({"alpha": 1, "omega": 2}));
-    let reversed = options(json!({"omega": 2, "alpha": 1}));
+    let forward = options(json!({"/alpha": 1, "/omega": 2}));
+    let reversed = options(json!({"/omega": 2, "/alpha": 1}));
     assert_eq!(forward, reversed);
-    // Without `serde_json/preserve_order` both list their keys sorted.
-    let ordered =
-        serde_json::Map::from_iter([("b".to_owned(), json!(0)), ("a".to_owned(), json!(0))])
-            .keys()
-            .next()
-            .is_some_and(|first| first == "b");
-    assert_eq!(forward.eq_with_order(&reversed), !ordered);
-    assert!(forward.eq_with_order(&forward.clone()));
 
     let adapter = ModelAdapter::new("echo/echo-1", model());
     assert_eq!(
         left_out(&adapter, &forward),
         ["echo.*.alpha", "echo.*.omega"]
     );
-    let after = left_out(&adapter, &reversed);
-    assert_eq!(after, fresh(&reversed));
-    if ordered {
-        assert_eq!(after, ["echo.*.omega", "echo.*.alpha"]);
-    }
-    assert_eq!(left_out(&adapter, &forward), fresh(&forward));
+    assert_eq!(left_out(&adapter, &reversed), fresh(&reversed));
+    assert_eq!(fresh(&reversed), ["echo.*.alpha", "echo.*.omega"]);
     // Options that change are checked again.
     assert_eq!(
-        left_out(&adapter, &options(json!({"omega": 2}))),
+        left_out(&adapter, &options(json!({"/omega": 2}))),
         ["echo.*.omega"]
     );
     assert!(left_out(&adapter, &ProviderOptions::new()).is_empty());

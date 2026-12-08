@@ -1,20 +1,22 @@
 //! Typed request options and reply extras for Vertex AI, keyed by
-//! `"vertexai"`. [`VertexOptions`] holds the GenerateContent fields Vertex
-//! AI's request declares, and [`VertexExtras`] reads its reply.
+//! `"vertexai"`. Vertex AI takes the Gemini API's
+//! [`GenerationConfig`] keys, bound with `.on::<VertexExt>()`, and its own
+//! [`Vertex`] keys; [`VertexExtras`] reads its reply.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_vertexai::extension::VertexExt;
+//! use rig_core::providers::gemini::extension as gemini;
+//! use rig_vertexai::extension::{self as vertex, VertexExt};
 //!
-//! let request = CompletionRequest::new("hi").provider_option::<VertexExt>(|o| {
-//!     o.label("team", "rig").generation_config(|c| c.top_k(40))
-//! });
+//! let request = CompletionRequest::new("hi")
+//!     .insert_opt(vertex::LABELS, "team", "rig")
+//!     .opt(gemini::TOP_K.on::<VertexExt>(), 40);
 //! # let _ = request;
 //! ```
 
 use std::collections::BTreeMap;
 
-use rig_core::completion::{ProviderExtension, ReplyExtras};
+use rig_core::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
 use rig_core::message::Api;
 use rig_core::providers::gemini::extension::{
     GeminiExtras, GenerationConfig, GroundingMetadata, HarmBlockThreshold, HarmCategory,
@@ -28,125 +30,43 @@ use serde_json::Value;
 /// The API name of the Vertex AI route.
 const API: &str = "vertexai.generate_content";
 
-/// Vertex AI's extension: [`VertexOptions`] and [`VertexExtras`].
+/// Vertex AI's extension: its keys and [`VertexExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VertexExt;
 
 impl ProviderExtension for VertexExt {
     const PROVIDER: &'static str = crate::types::completion_response::PROVIDER_NAME;
-    type Options = VertexOptions;
     type Extras = VertexExtras;
 }
 
-/// Whether `value` is its type's default, so a config that sets nothing
-/// writes no key.
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
+impl Supports<GenerationConfig> for VertexExt {
+    const SECTION: &'static str = API;
 }
 
-/// Vertex AI's request options. Vertex AI has one route, so every field is
-/// in its section.
-///
-/// The `generationConfig` entries every GenerateContent route takes
-/// (`top_k`, `include_thoughts`, ...) are set on [`GenerationConfig`]
-/// through [`generation_config`](Self::generation_config), which edits
-/// them in a closure and keeps the ones set before it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct VertexOptions {
-    /// The GenerateContent fields.
-    #[serde(rename = "vertexai.generate_content")]
-    pub generate_content: VertexGenerateContent,
+/// The fields of Vertex AI's `GenerateContentRequest` rig does not set and
+/// the Gemini API does not share.
+#[derive(Clone, Copy, Debug)]
+pub enum Vertex {}
+
+impl Supports<Vertex> for VertexExt {
+    const SECTION: &'static str = API;
 }
 
-impl VertexOptions {
-    /// No field set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The `generationConfig` entries every GenerateContent route takes,
-    /// as `edit` leaves them.
-    pub fn generation_config(
-        mut self,
-        edit: impl FnOnce(GenerationConfig) -> GenerationConfig,
-    ) -> Self {
-        let config = &mut self.generate_content.generation_config;
-        config.common = edit(std::mem::take(&mut config.common));
-        self
-    }
-
-    /// `generationConfig.routingConfig`: how Vertex AI picks the model.
-    pub fn routing(mut self, routing: RoutingConfig) -> Self {
-        self.generate_content.generation_config.routing_config = Some(routing);
-        self
-    }
-
-    /// `generationConfig.audioTimestamp`: read timestamps in audio inputs.
-    pub fn audio_timestamp(mut self, enable: bool) -> Self {
-        self.generate_content.generation_config.audio_timestamp = Some(enable);
-        self
-    }
-
-    /// Add a safety setting (`safetySettings`).
-    pub fn safety_setting(mut self, setting: VertexSafetySetting) -> Self {
-        self.generate_content.safety_settings.push(setting);
-        self
-    }
-
-    /// Add the label `key` = `value` (`labels`), user metadata Vertex AI
-    /// reports billing by.
-    pub fn label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.generate_content
-            .labels
-            .insert(key.into(), value.into());
-        self
-    }
-
-    /// `modelArmorConfig`: the Model Armor templates that screen the prompt
-    /// and the reply.
-    pub fn model_armor(mut self, config: ModelArmorConfig) -> Self {
-        self.generate_content.model_armor_config = Some(config);
-        self
-    }
+impl OptionSchema for Vertex {
+    type Provider = VertexExt;
 }
 
-/// The fields of Vertex AI's `GenerateContentRequest` rig does not set.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VertexGenerateContent {
-    /// `generationConfig` entries, merged key by key with the ones the
-    /// request and its generation options write.
-    #[serde(skip_serializing_if = "is_default")]
-    pub generation_config: VertexGenerationConfig,
-    /// `safetySettings`, which take the place of the `null` sent otherwise.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub safety_settings: Vec<VertexSafetySetting>,
-    /// `labels`.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
-    /// `modelArmorConfig`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_armor_config: Option<ModelArmorConfig>,
-}
-
-/// Vertex AI's `generationConfig` entries: the ones every GenerateContent
-/// route takes and Vertex AI's own.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VertexGenerationConfig {
-    /// The entries every GenerateContent route takes.
-    #[serde(flatten)]
-    pub common: GenerationConfig,
-    /// `routingConfig`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub routing_config: Option<RoutingConfig>,
-    /// `audioTimestamp`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_timestamp: Option<bool>,
-}
+/// `generationConfig.routingConfig`: how Vertex AI picks the model.
+pub const ROUTING: Opt<Vertex, RoutingConfig> = Opt::new(&["generationConfig", "routingConfig"]);
+/// `generationConfig.audioTimestamp`: read timestamps in audio inputs.
+pub const AUDIO_TIMESTAMP: Opt<Vertex, bool> = Opt::new(&["generationConfig", "audioTimestamp"]);
+/// `safetySettings`, which take the place of the `null` sent otherwise.
+pub const SAFETY_SETTINGS: Opt<Vertex, Vec<VertexSafetySetting>> = Opt::new(&["safetySettings"]);
+/// `labels`: user metadata Vertex AI reports billing by.
+pub const LABELS: MapOpt<Vertex, String, String> = MapOpt::new(&["labels"]);
+/// `modelArmorConfig`: the Model Armor templates that screen the prompt and
+/// the reply.
+pub const MODEL_ARMOR: Opt<Vertex, ModelArmorConfig> = Opt::new(&["modelArmorConfig"]);
 
 /// How Vertex AI picks the model that answers.
 #[non_exhaustive]

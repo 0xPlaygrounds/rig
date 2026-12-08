@@ -13,7 +13,7 @@
 //!     .provider_option::<CandleExt>(|o| o.top_k(40).repeat_penalty(1.2));
 //! ```
 
-use rig_core::completion::{ProviderExtension, ReplyExtras};
+use rig_core::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use rig_core::message::Api;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,8 +26,12 @@ pub struct CandleExt;
 
 impl ProviderExtension for CandleExt {
     const PROVIDER: &'static str = crate::types::PROVIDER_NAME;
-    type Options = CandleOptions;
     type Extras = CandleExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for CandleExt {
+    type Options = CandleOptions;
 }
 
 /// Candle's request options. A field left unset keeps the model's default.

@@ -9,11 +9,11 @@
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::anthropic::extension::{AnthropicExt, InferenceGeo};
+//! use rig_core::providers::anthropic::extension::{self as anthropic, InferenceGeo};
 //!
-//! let request = CompletionRequest::new("hi").provider_option::<AnthropicExt>(|o| {
-//!     o.metadata_user_id("user-7").inference_geo(InferenceGeo::Us)
-//! });
+//! let request = CompletionRequest::new("hi")
+//!     .opt(anthropic::METADATA_USER_ID, "user-7")
+//!     .opt(anthropic::INFERENCE_GEO, InferenceGeo::Us);
 //! # let _ = request;
 //! ```
 
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use super::wire::MESSAGES_API;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{IntoOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
 use crate::message::Api;
 
 /// The `anthropic-beta` flag fast mode needs.
@@ -46,175 +46,60 @@ pub struct AnthropicExt;
 
 impl ProviderExtension for AnthropicExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = AnthropicOptions;
     type Extras = AnthropicExtras;
 }
 
-/// Anthropic's request options. The Messages API is its one route, so every
-/// field sits in the shared section.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct AnthropicOptions {
-    /// The fields every route sends.
-    #[serde(rename = "*")]
-    pub shared: AnthropicShared,
+/// Anthropic's request keys. The Messages API is its one route, so every
+/// key sits in the shared section.
+#[derive(Clone, Copy, Debug)]
+pub enum AnthropicMessages {}
+
+impl Supports<AnthropicMessages> for AnthropicExt {}
+
+impl OptionSchema for AnthropicMessages {
+    type Provider = AnthropicExt;
 }
 
-/// The fields of [`AnthropicOptions`]. Each unset field is left out of the
-/// body.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AnthropicShared {
-    /// `top_k`: sample from the `k` most likely tokens. Refused on models
-    /// that fix their sampling.
-    pub top_k: Option<u32>,
-    /// `metadata.user_id`: an opaque id of the end user, at most 512
-    /// characters.
-    pub metadata_user_id: Option<String>,
-    /// `inference_geo`: where inference runs.
-    pub inference_geo: Option<InferenceGeo>,
-    /// `speed`. [`Speed::Fast`] + beta [`FAST_MODE_BETA`], on Claude Fable
-    /// 5.2, Opus 5.5, Opus 5 and Opus 4.8 only; refused on other listed
-    /// models.
-    pub speed: Option<Speed>,
-    /// `output_config.task_budget` + beta [`TASK_BUDGETS_BETA`].
-    pub task_budget: Option<TaskBudget>,
-    /// `fallbacks`: the models a refused request is re-run on, + beta
-    /// [`SERVER_SIDE_FALLBACK_BETA`] or [`SERVER_SIDE_FALLBACK_MODELS_BETA`].
-    pub fallbacks: Option<Fallbacks>,
-    /// `container`: the code-execution container to reuse, or the skills to
-    /// load into it. It replaces the container the history names.
-    pub container: Option<ContainerParam>,
-    /// `context_management` + beta [`CONTEXT_MANAGEMENT_BETA`].
-    pub context_management: Option<ContextManagement>,
-    /// `mcp_servers` + beta [`MCP_CLIENT_BETA`]. Each server also needs an
-    /// `mcp_toolset` tool naming it.
-    pub mcp_servers: Vec<McpServer>,
-    /// `diagnostics.previous_message_id` + beta [`CACHE_DIAGNOSIS_BETA`]:
-    /// `Some(None)` sends `null` on a conversation's first request,
-    /// `Some(Some(id))` the previous reply's id.
-    pub diagnostics_previous_message_id: Option<Option<String>>,
-}
-
-impl Serialize for AnthropicShared {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self {
-            top_k,
-            metadata_user_id,
-            inference_geo,
-            speed,
-            task_budget,
-            fallbacks,
-            container,
-            context_management,
-            mcp_servers,
-            diagnostics_previous_message_id,
-        } = self;
-        let mut map = serializer.serialize_map(None)?;
-        if let Some(top_k) = top_k {
-            map.serialize_entry("top_k", top_k)?;
-        }
-        if let Some(user_id) = metadata_user_id {
-            map.serialize_entry("metadata", &Nested("user_id", user_id))?;
-        }
-        if let Some(geo) = inference_geo {
-            map.serialize_entry("inference_geo", geo)?;
-        }
-        if let Some(speed) = speed {
-            map.serialize_entry("speed", speed)?;
-        }
-        if let Some(budget) = task_budget {
-            map.serialize_entry("output_config", &Nested("task_budget", budget))?;
-        }
-        if let Some(fallbacks) = fallbacks {
-            map.serialize_entry("fallbacks", fallbacks)?;
-        }
-        if let Some(container) = container {
-            map.serialize_entry("container", container)?;
-        }
-        if let Some(context_management) = context_management {
-            map.serialize_entry("context_management", context_management)?;
-        }
-        if !mcp_servers.is_empty() {
-            map.serialize_entry("mcp_servers", mcp_servers)?;
-        }
-        if let Some(previous) = diagnostics_previous_message_id {
-            map.serialize_entry("diagnostics", &Nested("previous_message_id", previous))?;
-        }
-        map.end()
-    }
-}
+/// `top_k`: sample from the `k` most likely tokens. Refused on models that
+/// fix their sampling.
+pub const TOP_K: Opt<AnthropicMessages, u32> = Opt::new(&["top_k"]);
+/// `metadata.user_id`: an opaque id of the end user, at most 512
+/// characters.
+pub const METADATA_USER_ID: Opt<AnthropicMessages, String> = Opt::new(&["metadata", "user_id"]);
+/// `inference_geo`: where inference runs.
+pub const INFERENCE_GEO: Opt<AnthropicMessages, InferenceGeo> = Opt::new(&["inference_geo"]);
+/// `speed`. [`Speed::Fast`] + beta [`FAST_MODE_BETA`], on Claude Fable 5.2,
+/// Opus 5.5, Opus 5 and Opus 4.8 only; refused on other listed models.
+pub const SPEED: Opt<AnthropicMessages, Speed> = Opt::new(&["speed"]);
+/// `output_config.task_budget` + beta [`TASK_BUDGETS_BETA`].
+pub const TASK_BUDGET: Opt<AnthropicMessages, TaskBudget> =
+    Opt::new(&["output_config", "task_budget"]);
+/// `fallbacks`: the models a refused request is re-run on, + beta
+/// [`SERVER_SIDE_FALLBACK_BETA`] or [`SERVER_SIDE_FALLBACK_MODELS_BETA`].
+pub const FALLBACKS: Opt<AnthropicMessages, Fallbacks> = Opt::new(&["fallbacks"]);
+/// `container`: the code-execution container to reuse, or the skills to
+/// load into it. It replaces the container the history names.
+pub const CONTAINER: Opt<AnthropicMessages, ContainerParam> = Opt::new(&["container"]);
+/// `context_management` + beta [`CONTEXT_MANAGEMENT_BETA`].
+pub const CONTEXT_MANAGEMENT: Opt<AnthropicMessages, ContextManagement> =
+    Opt::new(&["context_management"]);
+/// `mcp_servers` + beta [`MCP_CLIENT_BETA`]. Each server also needs an
+/// `mcp_toolset` tool naming it.
+pub const MCP_SERVERS: Opt<AnthropicMessages, Vec<McpServer>> = Opt::new(&["mcp_servers"]);
+/// `diagnostics.previous_message_id` + beta [`CACHE_DIAGNOSIS_BETA`]: `None`
+/// sends `null` on a conversation's first request, `Some(id)` the previous
+/// reply's id.
+pub const DIAGNOSTICS_PREVIOUS_MESSAGE_ID: Opt<AnthropicMessages, Option<String>> =
+    Opt::new(&["diagnostics", "previous_message_id"]);
 
 /// A one-key object: `{key: value}`.
-pub(crate) struct Nested<'a, T>(pub(crate) &'static str, pub(crate) &'a T);
+struct Nested<'a, T>(&'static str, &'a T);
 
 impl<T: Serialize> Serialize for Nested<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(1))?;
         map.serialize_entry(self.0, self.1)?;
         map.end()
-    }
-}
-
-impl AnthropicOptions {
-    /// Set [`AnthropicShared::top_k`].
-    pub fn top_k(mut self, top_k: u32) -> Self {
-        self.shared.top_k = Some(top_k);
-        self
-    }
-
-    /// Set [`AnthropicShared::metadata_user_id`].
-    pub fn metadata_user_id(mut self, user_id: impl Into<String>) -> Self {
-        self.shared.metadata_user_id = Some(user_id.into());
-        self
-    }
-
-    /// Set [`AnthropicShared::inference_geo`].
-    pub fn inference_geo(mut self, geo: InferenceGeo) -> Self {
-        self.shared.inference_geo = Some(geo);
-        self
-    }
-
-    /// Set [`AnthropicShared::speed`].
-    pub fn speed(mut self, speed: Speed) -> Self {
-        self.shared.speed = Some(speed);
-        self
-    }
-
-    /// Set [`AnthropicShared::task_budget`].
-    pub fn task_budget(mut self, budget: TaskBudget) -> Self {
-        self.shared.task_budget = Some(budget);
-        self
-    }
-
-    /// Set [`AnthropicShared::fallbacks`].
-    pub fn fallbacks(mut self, fallbacks: Fallbacks) -> Self {
-        self.shared.fallbacks = Some(fallbacks);
-        self
-    }
-
-    /// Set [`AnthropicShared::container`].
-    pub fn container(mut self, container: impl Into<ContainerParam>) -> Self {
-        self.shared.container = Some(container.into());
-        self
-    }
-
-    /// Set [`AnthropicShared::context_management`].
-    pub fn context_management(mut self, context_management: ContextManagement) -> Self {
-        self.shared.context_management = Some(context_management);
-        self
-    }
-
-    /// Add one server to [`AnthropicShared::mcp_servers`].
-    pub fn mcp_server(mut self, server: McpServer) -> Self {
-        self.shared.mcp_servers.push(server);
-        self
-    }
-
-    /// Set [`AnthropicShared::diagnostics_previous_message_id`].
-    pub fn diagnostics_previous_message_id(mut self, previous: Option<String>) -> Self {
-        self.shared.diagnostics_previous_message_id = Some(previous);
-        self
     }
 }
 
@@ -310,15 +195,15 @@ pub enum ContainerParam {
     },
 }
 
-impl From<String> for ContainerParam {
-    fn from(id: String) -> Self {
-        Self::Id(id)
+impl IntoOpt<ContainerParam> for String {
+    fn into_opt(self) -> ContainerParam {
+        ContainerParam::Id(self)
     }
 }
 
-impl From<&str> for ContainerParam {
-    fn from(id: &str) -> Self {
-        Self::Id(id.to_owned())
+impl IntoOpt<ContainerParam> for &str {
+    fn into_opt(self) -> ContainerParam {
+        ContainerParam::Id(self.to_owned())
     }
 }
 

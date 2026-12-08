@@ -1,47 +1,12 @@
-//! DeepSeek's extras read from a recorded unary reply, and its empty
-//! options. The options test is a unit test because DeepSeek has no typed
-//! option to record.
+//! DeepSeek's extras read from a recorded unary reply. DeepSeek has no
+//! typed request option.
 
 use super::*;
-use crate::completion::{CompletionRequest, NoOptions, ProviderOptions};
 use crate::providers::openai::wire::{DEEPSEEK, OpenAIConfig};
 use crate::providers::openrouter::extension::OpenRouterExt;
-use crate::test_utils::provider_extensions::{encoded_body, recorded_reply, reply_of};
-use crate::wire::Mode;
+use crate::test_utils::provider_extensions::{recorded_reply, reply_of};
 
 const MODEL: &str = crate::providers::deepseek::DEEPSEEK_FLASH;
-
-#[test]
-fn empty_options_change_nothing() {
-    let wire = OpenAIConfig::with_key(&DEEPSEEK, "key").chat(MODEL);
-    let options = ProviderOptions::new()
-        .with::<DeepSeekExt>(&NoOptions)
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert!(options.is_empty());
-    let with = encoded_body(
-        &wire,
-        CompletionRequest::new("hi").provider_options(options),
-        Mode::Unary,
-    );
-    let without = encoded_body(&wire, CompletionRequest::new("hi"), Mode::Unary);
-    assert_eq!(
-        with.unwrap_or_else(|error| panic!("{error}")),
-        without.unwrap_or_else(|error| panic!("{error}"))
-    );
-}
-
-/// The shared empty options serialize to an object with no section, so
-/// setting them leaves no provider entry.
-#[test]
-fn no_options_serialize_to_an_empty_object() {
-    assert_eq!(
-        serde_json::to_value(NoOptions).expect("NoOptions serializes"),
-        serde_json::json!({})
-    );
-    let options = ProviderOptions::new().set::<DeepSeekExt>(|o| o);
-    assert!(options.is_empty());
-    assert!(!options.contains::<DeepSeekExt>());
-}
 
 #[tokio::test]
 async fn extras_from_a_unary_recording() {

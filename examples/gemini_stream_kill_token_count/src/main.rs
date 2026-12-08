@@ -21,7 +21,7 @@ use rig::error::ErrorReport;
 use rig::error::ProviderError;
 use rig::message::AssistantContent;
 use rig::providers::gemini::Gemini;
-use rig::providers::gemini::extension::GeminiExt;
+use rig::providers::gemini::extension as gemini;
 use rig::streaming::{Item, Relayed, StreamEvent};
 use rig::wasm_compat::WasmBoxedStream;
 
@@ -292,9 +292,7 @@ async fn count_tokens(http: &reqwest::Client, api_key: &str, text: &str) -> anyh
 fn no_thinking(request: CompletionRequest) -> CompletionRequest {
     request
         .reasoning(Reasoning::Off)
-        .provider_option::<GeminiExt>(|o| {
-            o.generate_content(|g| g.generation_config(|c| c.include_thoughts(false)))
-        })
+        .opt(gemini::INCLUDE_THOUGHTS, false)
 }
 
 async fn run_scenario(

@@ -21,7 +21,7 @@ use rig_core::embeddings::{EmbedError, TextEmbedder};
 use rig_core::error::ErrorReport;
 use rig_core::message::{DocumentSourceKind, MimeType as _};
 use rig_core::providers::gemini::GeminiConfig;
-use rig_core::providers::gemini::extension::{GenerationConfig, ResponseModality};
+use rig_core::providers::gemini::extension::{self as gemini, ResponseModality};
 use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::{ToolContext, ToolExecutionError};
 use rig_core::vector_store::in_memory_store::InMemoryVectorIndex;
@@ -279,9 +279,7 @@ impl Gem {
             .conversation(settings.conversation)
             .tool(SearchNotes { notes });
         if settings.thinking != Some(Reasoning::Off) {
-            builder = builder.provider_option::<GeminiGrpcExt>(|o| {
-                o.generate_content(|g| g.generation_config(|c| c.include_thoughts(true)))
-            });
+            builder = builder.opt(gemini::INCLUDE_THOUGHTS.on::<GeminiGrpcExt>(), true);
         }
         Chat {
             agent: builder.build(),
@@ -296,19 +294,16 @@ impl Gem {
         prompt: &str,
         thinking: Option<Reasoning>,
     ) -> Result<Drawing, GemError> {
-        let mut request = CompletionRequest::new(prompt);
+        let mut request = CompletionRequest::new(prompt).opt(
+            gemini::RESPONSE_MODALITIES.on::<GeminiGrpcExt>(),
+            [ResponseModality::Text, ResponseModality::Image],
+        );
         if let Some(thinking) = thinking {
-            request = request.reasoning(thinking);
+            request = request.reasoning(thinking).opt(
+                gemini::INCLUDE_THOUGHTS.on::<GeminiGrpcExt>(),
+                thinking != Reasoning::Off,
+            );
         }
-        let config = GenerationConfig::new()
-            .response_modalities([ResponseModality::Text, ResponseModality::Image]);
-        let config = match thinking {
-            Some(thinking) => config.include_thoughts(thinking != Reasoning::Off),
-            None => config,
-        };
-        let request = request.provider_option::<GeminiGrpcExt>(|o| {
-            o.generate_content(|g| g.generation_config(|_| config))
-        });
         let response = self
             .transport
             .completion(model)

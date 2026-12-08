@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 
 /// Venice's extension marker.
@@ -30,8 +30,12 @@ pub struct VeniceExt;
 
 impl ProviderExtension for VeniceExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = VeniceOptions;
     type Extras = VeniceExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for VeniceExt {
+    type Options = VeniceOptions;
 }
 
 /// Venice's request options. The `venice_parameters` entries are set on

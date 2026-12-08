@@ -620,7 +620,7 @@ fn provider_layer(target: &dyn ReplayTarget, request: &CompletionRequest) -> Pro
             continue;
         };
         if name == SHARED {
-            deep_merge(&mut layer.fields, section.clone());
+            deep_merge(&mut layer.fields, section);
         } else if name == api.as_str() {
             route = Some(section);
         } else {
@@ -633,7 +633,7 @@ fn provider_layer(target: &dyn ReplayTarget, request: &CompletionRequest) -> Pro
         }
     }
     if let Some(route) = route {
-        deep_merge(&mut layer.fields, route.clone());
+        deep_merge(&mut layer.fields, route);
     }
     for (field, reason) in target.refused_fields(request, &layer.fields) {
         layer.refuse(target, request, field, reason);
@@ -659,9 +659,10 @@ impl ProviderLayer {
         let in_route = request
             .provider_options
             .sections(target.provider())
-            .and_then(|sections| sections.get(api.as_str()))
-            .and_then(Value::as_object)
-            .is_some_and(|route| route.contains_key(field));
+            .is_some_and(|sections| {
+                let route = sections.get(api.as_str());
+                route.and_then(|route| route.get(field)).is_some()
+            });
         let section = if in_route { api.as_str() } else { SHARED };
         self.refused.push(Refused {
             field,
@@ -671,10 +672,8 @@ impl ProviderLayer {
     }
 }
 
-/// The error of provider options [`ProviderOptions::set`] stored without
-/// sections, as an encode error.
-///
-/// [`ProviderOptions::set`]: crate::completion::ProviderOptions::set
+/// The error of a provider option that did not serialize, as an encode
+/// error.
 fn unserialized(request: &CompletionRequest) -> Result<(), EncodeError> {
     match request.provider_options.failure() {
         Some(error) => Err(EncodeError::request(error.clone())),

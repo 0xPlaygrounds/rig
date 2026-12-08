@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 use crate::providers::anthropic::extension::MessagesStop;
 
@@ -26,8 +26,12 @@ pub struct ZaiExt;
 
 impl ProviderExtension for ZaiExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = ZaiOptions;
     type Extras = ZaiExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for ZaiExt {
+    type Options = ZaiOptions;
 }
 
 /// Z.AI's request options, by route. Each field is set on [`ZaiChat`]

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 
 /// The `cohere` provider: its key, [`CohereOptions`] and [`CohereExtras`].
@@ -25,8 +25,12 @@ pub struct CohereExt;
 
 impl ProviderExtension for CohereExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = CohereOptions;
     type Extras = CohereExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for CohereExt {
+    type Options = CohereOptions;
 }
 
 /// Cohere's request options.

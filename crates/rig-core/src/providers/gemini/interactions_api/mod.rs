@@ -31,7 +31,7 @@ use super::completion::PROVIDER_NAME;
 
 /// `deep-research-preview-04-2026`, the Deep Research agent, built for
 /// speed. Name it with
-/// [`InteractionsOptions::agent`](super::extension::InteractionsOptions::agent).
+/// [`AGENT`](super::extension::AGENT).
 pub const DEEP_RESEARCH_PREVIEW_04_2026: &str = "deep-research-preview-04-2026";
 /// `deep-research-max-preview-04-2026`, Deep Research Max, built for
 /// thoroughness.

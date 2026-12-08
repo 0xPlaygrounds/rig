@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use rig_core::completion::{ProviderExtension, ReplyExtras};
+use rig_core::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use rig_core::message::Api;
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeMap;
@@ -30,8 +30,12 @@ pub struct BedrockExt;
 
 impl ProviderExtension for BedrockExt {
     const PROVIDER: &'static str = crate::completion::PROVIDER_NAME;
-    type Options = BedrockOptions;
     type Extras = BedrockExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for BedrockExt {
+    type Options = BedrockOptions;
 }
 
 /// Bedrock's request options. Each field is sent on unary and streamed

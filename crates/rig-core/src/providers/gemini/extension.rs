@@ -1,18 +1,22 @@
 //! Typed request options and reply extras for the Gemini API, keyed by
-//! [`PROVIDER_NAME`](super::PROVIDER_NAME). One [`GeminiOptions`] serves both
-//! routes: its `"*"` section goes to GenerateContent and Interactions alike,
-//! and each route section only to its own route.
+//! [`PROVIDER_NAME`](super::PROVIDER_NAME). Its keys come in four schemas:
+//! [`GeminiShared`] (`"*"`) goes to GenerateContent and Interactions alike,
+//! [`GenerationConfig`] and [`GeminiGenerateContent`] only to
+//! GenerateContent, and [`GeminiInteractions`] only to Interactions.
+//! [`GenerationConfig`] holds the `generationConfig` entries every
+//! GenerateContent API takes, so Vertex AI and the gRPC API set the same
+//! keys with `.on::<P>()`.
 //!
 //! [`GeminiExtras`] reads the reply document of either route. A field the
 //! route taken does not return reads `None`.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::gemini::extension::GeminiExt;
+//! use rig_core::providers::gemini::extension as gemini;
 //!
-//! let request = CompletionRequest::new("hi").provider_option::<GeminiExt>(|o| {
-//!     o.generate_content(|g| g.generation_config(|c| c.top_k(40)))
-//! });
+//! let request = CompletionRequest::new("hi")
+//!     .opt(gemini::TOP_K, 40)
+//!     .opt(gemini::INCLUDE_THOUGHTS, true);
 //! # let _ = request;
 //! ```
 
@@ -23,6 +27,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::completion::provider_options::{ProviderExtension, ReplyExtras};
+use crate::completion::{IntoOpt, MapOpt, Opt, OptionSchema, Supports};
 use crate::message::Api;
 
 use super::ImageSize;
@@ -34,284 +39,133 @@ const GENERATE_CONTENT: &str = "gemini.generate_content";
 /// The API name of the Interactions route.
 const INTERACTIONS: &str = "gemini.interactions";
 
-/// The Gemini API's extension: [`GeminiOptions`] and [`GeminiExtras`].
+/// The Gemini API's extension: its keys and [`GeminiExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GeminiExt;
 
 impl ProviderExtension for GeminiExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = GeminiOptions;
     type Extras = GeminiExtras;
 }
 
-/// Whether `value` is its type's default, so a section or config that sets
-/// nothing writes no key.
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
-}
+/// The keys both Gemini routes read, at the top level of the body.
+#[derive(Clone, Copy, Debug)]
+pub enum GeminiShared {}
 
-/// The Gemini API's request options: a section both routes read, and one
-/// per route.
-///
-/// The `generationConfig` entries (`top_k`, `include_thoughts`, ...) are set
-/// on [`GenerationConfig`] in the [`GenerateContentOptions`] section, so only
-/// GenerateContent sends them. [`generate_content`](Self::generate_content)
-/// edits the section in a closure, keeping entries set before it. Safety
-/// settings stay per section, because each route spells them differently.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GeminiOptions {
-    /// Fields both routes spell the same.
-    #[serde(rename = "*")]
-    pub shared: GeminiShared,
-    /// Fields only GenerateContent reads.
-    #[serde(rename = "gemini.generate_content")]
-    pub generate_content: GenerateContentOptions,
-    /// Fields only Interactions reads.
-    #[serde(rename = "gemini.interactions")]
-    pub interactions: InteractionsOptions,
-}
+impl Supports<GeminiShared> for GeminiExt {}
 
-impl GeminiOptions {
-    /// No field set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Whether the API stores the request and its reply (`store`).
-    pub fn store(mut self, store: bool) -> Self {
-        self.shared.store = Some(store);
-        self
-    }
-
-    /// Add the label `key` = `value` (`labels`), user metadata the API
-    /// reports billing by.
-    pub fn label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.shared.labels.insert(key.into(), value.into());
-        self
-    }
-
-    /// The GenerateContent section as `edit` leaves it.
-    pub fn generate_content(
-        mut self,
-        edit: impl FnOnce(GenerateContentOptions) -> GenerateContentOptions,
-    ) -> Self {
-        self.generate_content = edit(self.generate_content);
-        self
-    }
-
-    /// The Interactions section as `edit` leaves it.
-    pub fn interactions(
-        mut self,
-        edit: impl FnOnce(InteractionsOptions) -> InteractionsOptions,
-    ) -> Self {
-        self.interactions = edit(self.interactions);
-        self
-    }
-}
-
-/// The fields both Gemini routes read, at the top level of the body.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GeminiShared {
-    /// `store`: whether the API stores the request and its reply.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub store: Option<bool>,
-    /// `labels`: user metadata, each key and value at most 63 lowercase
-    /// letters, digits, underscores and dashes.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
-}
-
-/// The GenerateContent-only fields: `generationConfig` entries and
-/// `safetySettings`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GenerateContentOptions {
-    /// `generationConfig` entries, merged key by key with the ones the
-    /// request and its generation options write.
-    #[serde(rename = "generationConfig", skip_serializing_if = "is_default")]
-    pub generation_config: GeminiGenerationConfig,
-    /// `safetySettings`, which take the place of the `null` sent otherwise.
-    #[serde(rename = "safetySettings", skip_serializing_if = "Vec::is_empty")]
-    pub safety_settings: Vec<SafetySetting>,
-}
-
-impl GenerateContentOptions {
-    /// No field set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The `generationConfig` entries every GenerateContent route takes,
-    /// as `edit` leaves them.
-    pub fn generation_config(
-        mut self,
-        edit: impl FnOnce(GenerationConfig) -> GenerationConfig,
-    ) -> Self {
-        self.generation_config.common = edit(self.generation_config.common);
-        self
-    }
-
-    /// `generationConfig.enableEnhancedCivicAnswers`.
-    pub fn enable_enhanced_civic_answers(mut self, enable: bool) -> Self {
-        self.generation_config.enable_enhanced_civic_answers = Some(enable);
-        self
-    }
-
-    /// Add a safety setting: block `category` at `threshold`.
-    pub fn safety_setting(mut self, category: HarmCategory, threshold: HarmBlockThreshold) -> Self {
-        self.safety_settings
-            .push(SafetySetting::new(category, threshold));
-        self
-    }
-}
-
-/// The Gemini API's `generationConfig` entries: the ones every
-/// GenerateContent route takes and the API's own.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GeminiGenerationConfig {
-    /// The entries every GenerateContent route takes.
-    #[serde(flatten)]
-    pub common: GenerationConfig,
-    /// `enableEnhancedCivicAnswers`.
-    #[serde(
-        rename = "enableEnhancedCivicAnswers",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub enable_enhanced_civic_answers: Option<bool>,
+impl OptionSchema for GeminiShared {
+    type Provider = GeminiExt;
 }
 
 /// The `generationConfig` entries the Gemini API, Vertex AI and the gRPC
-/// API all take. None of them is one a request or its generation options
-/// write: `temperature`, `maxOutputTokens`, `topP`, `seed`, `stopSequences`
-/// and the thinking level or budget are set there.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GenerationConfig {
-    /// `thinkingConfig.includeThoughts`, next to the thinking level or
-    /// budget the request's reasoning sets.
-    #[serde(skip_serializing_if = "is_default")]
-    pub thinking_config: ThinkingConfig,
-    /// `topK`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<u32>,
-    /// `presencePenalty`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f64>,
-    /// `frequencyPenalty`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f64>,
-    /// `responseLogprobs`: return the chosen tokens' log probabilities.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub response_logprobs: Option<bool>,
-    /// `logprobs`: how many top candidates to return per token.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<u32>,
-    /// `candidateCount`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub candidate_count: Option<CandidateCount>,
-    /// `responseModalities`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub response_modalities: Vec<ResponseModality>,
-    /// `imageConfig`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_config: Option<ImageConfig>,
-    /// `speechConfig`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speech_config: Option<SpeechConfig>,
-    /// `mediaResolution`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub media_resolution: Option<MediaResolution>,
+/// API all take, merged key by key with the ones the request and its
+/// generation options write. None of them is one those write:
+/// `temperature`, `maxOutputTokens`, `topP`, `seed`, `stopSequences` and
+/// the thinking level or budget are set there.
+#[derive(Clone, Copy, Debug)]
+pub enum GenerationConfig {}
+
+impl Supports<GenerationConfig> for GeminiExt {
+    const SECTION: &'static str = GENERATE_CONTENT;
 }
 
-impl GenerationConfig {
-    /// No entry set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// `thinkingConfig.includeThoughts`: return thought summaries.
-    pub fn include_thoughts(mut self, include: bool) -> Self {
-        self.thinking_config.include_thoughts = Some(include);
-        self
-    }
-
-    /// `topK`.
-    pub fn top_k(mut self, top_k: u32) -> Self {
-        self.top_k = Some(top_k);
-        self
-    }
-
-    /// `presencePenalty`.
-    pub fn presence_penalty(mut self, penalty: f64) -> Self {
-        self.presence_penalty = Some(penalty);
-        self
-    }
-
-    /// `frequencyPenalty`.
-    pub fn frequency_penalty(mut self, penalty: f64) -> Self {
-        self.frequency_penalty = Some(penalty);
-        self
-    }
-
-    /// `responseLogprobs`.
-    pub fn response_logprobs(mut self, enable: bool) -> Self {
-        self.response_logprobs = Some(enable);
-        self
-    }
-
-    /// `logprobs`.
-    pub fn logprobs(mut self, top: u32) -> Self {
-        self.logprobs = Some(top);
-        self
-    }
-
-    /// `candidateCount`.
-    pub fn candidate_count(mut self, count: CandidateCount) -> Self {
-        self.candidate_count = Some(count);
-        self
-    }
-
-    /// `responseModalities`.
-    pub fn response_modalities(
-        mut self,
-        modalities: impl IntoIterator<Item = ResponseModality>,
-    ) -> Self {
-        self.response_modalities = modalities.into_iter().collect();
-        self
-    }
-
-    /// `imageConfig`.
-    pub fn image_config(mut self, config: ImageConfig) -> Self {
-        self.image_config = Some(config);
-        self
-    }
-
-    /// `speechConfig`.
-    pub fn speech_config(mut self, config: SpeechConfig) -> Self {
-        self.speech_config = Some(config);
-        self
-    }
-
-    /// `mediaResolution`.
-    pub fn media_resolution(mut self, resolution: MediaResolution) -> Self {
-        self.media_resolution = Some(resolution);
-        self
-    }
+impl OptionSchema for GenerationConfig {
+    type Provider = GeminiExt;
 }
 
-/// The provider half of `thinkingConfig`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThinkingConfig {
-    /// `includeThoughts`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_thoughts: Option<bool>,
+/// The GenerateContent keys of the Gemini API and the gRPC API.
+#[derive(Clone, Copy, Debug)]
+pub enum GeminiGenerateContent {}
+
+impl Supports<GeminiGenerateContent> for GeminiExt {
+    const SECTION: &'static str = GENERATE_CONTENT;
 }
+
+impl OptionSchema for GeminiGenerateContent {
+    type Provider = GeminiExt;
+}
+
+/// The Interactions-only keys.
+#[derive(Clone, Copy, Debug)]
+pub enum GeminiInteractions {}
+
+impl Supports<GeminiInteractions> for GeminiExt {
+    const SECTION: &'static str = INTERACTIONS;
+}
+
+impl OptionSchema for GeminiInteractions {
+    type Provider = GeminiExt;
+}
+
+/// `store`: whether the API stores the request and its reply.
+pub const STORE: Opt<GeminiShared, bool> = Opt::new(&["store"]);
+/// `labels`: user metadata the API reports billing by, each key and value
+/// at most 63 lowercase letters, digits, underscores and dashes.
+pub const LABELS: MapOpt<GeminiShared, String, String> = MapOpt::new(&["labels"]);
+
+/// `generationConfig.thinkingConfig.includeThoughts`: return thought
+/// summaries, next to the thinking level or budget the request's reasoning
+/// sets.
+pub const INCLUDE_THOUGHTS: Opt<GenerationConfig, bool> =
+    Opt::new(&["generationConfig", "thinkingConfig", "includeThoughts"]);
+/// `generationConfig.topK`.
+pub const TOP_K: Opt<GenerationConfig, u32> = Opt::new(&["generationConfig", "topK"]);
+/// `generationConfig.presencePenalty`.
+pub const PRESENCE_PENALTY: Opt<GenerationConfig, f64> =
+    Opt::new(&["generationConfig", "presencePenalty"]);
+/// `generationConfig.frequencyPenalty`.
+pub const FREQUENCY_PENALTY: Opt<GenerationConfig, f64> =
+    Opt::new(&["generationConfig", "frequencyPenalty"]);
+/// `generationConfig.responseLogprobs`: return the chosen tokens' log
+/// probabilities.
+pub const RESPONSE_LOGPROBS: Opt<GenerationConfig, bool> =
+    Opt::new(&["generationConfig", "responseLogprobs"]);
+/// `generationConfig.logprobs`: how many top candidates to return per
+/// token.
+pub const LOGPROBS: Opt<GenerationConfig, u32> = Opt::new(&["generationConfig", "logprobs"]);
+/// `generationConfig.candidateCount`.
+pub const CANDIDATE_COUNT: Opt<GenerationConfig, CandidateCount> =
+    Opt::new(&["generationConfig", "candidateCount"]);
+/// `generationConfig.responseModalities`.
+pub const RESPONSE_MODALITIES: Opt<GenerationConfig, Vec<ResponseModality>> =
+    Opt::new(&["generationConfig", "responseModalities"]);
+/// `generationConfig.imageConfig`.
+pub const IMAGE_CONFIG: Opt<GenerationConfig, ImageConfig> =
+    Opt::new(&["generationConfig", "imageConfig"]);
+/// `generationConfig.speechConfig`.
+pub const SPEECH_CONFIG: Opt<GenerationConfig, SpeechConfig> =
+    Opt::new(&["generationConfig", "speechConfig"]);
+/// `generationConfig.mediaResolution`.
+pub const MEDIA_RESOLUTION: Opt<GenerationConfig, MediaResolution> =
+    Opt::new(&["generationConfig", "mediaResolution"]);
+
+/// `generationConfig.enableEnhancedCivicAnswers`.
+pub const ENABLE_ENHANCED_CIVIC_ANSWERS: Opt<GeminiGenerateContent, bool> =
+    Opt::new(&["generationConfig", "enableEnhancedCivicAnswers"]);
+/// `safetySettings`, which take the place of the `null` sent otherwise.
+pub const SAFETY_SETTINGS: Opt<GeminiGenerateContent, Vec<SafetySetting>> =
+    Opt::new(&["safetySettings"]);
+
+/// `agent`: the agent to run in place of the model, which the body then
+/// leaves out.
+pub const AGENT: Opt<GeminiInteractions, String> = Opt::new(&["agent"]);
+/// `agent_config`.
+pub const AGENT_CONFIG: Opt<GeminiInteractions, AgentConfig> = Opt::new(&["agent_config"]);
+/// `background`: run the interaction in the background.
+pub const BACKGROUND: Opt<GeminiInteractions, bool> = Opt::new(&["background"]);
+/// `previous_interaction_id`: continue a stored interaction.
+pub const PREVIOUS_INTERACTION_ID: Opt<GeminiInteractions, String> =
+    Opt::new(&["previous_interaction_id"]);
+/// `safety_settings`, in the Interactions spelling.
+pub const INTERACTIONS_SAFETY_SETTINGS: Opt<GeminiInteractions, Vec<SafetySetting>> =
+    Opt::with_encoder(&["safety_settings"], interactions_safety);
+/// `generation_config.thinking_summaries`.
+pub const THINKING_SUMMARIES: Opt<GeminiInteractions, ThinkingSummaries> =
+    Opt::new(&["generation_config", "thinking_summaries"]);
+/// `generation_config.speech_config`.
+pub const INTERACTIONS_SPEECH_CONFIG: Opt<GeminiInteractions, InteractionSpeechConfig> =
+    Opt::new(&["generation_config", "speech_config"]);
 
 /// How many candidates to generate. Rig reads only the first candidate of
 /// a reply, so one is the only count it can ask for.
@@ -587,108 +441,15 @@ impl SafetySetting {
 }
 
 /// `settings` in the Interactions spelling.
-fn interactions_safety<S: Serializer>(
-    settings: &[SafetySetting],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(settings.iter().map(|setting| {
+#[expect(clippy::ptr_arg, reason = "an encoder takes `&V`, here `&Vec<_>`")]
+fn interactions_safety(settings: &Vec<SafetySetting>) -> Result<Value, serde_json::Error> {
+    let settings = settings.iter().map(|setting| {
         BTreeMap::from([
             ("type", setting.category.interactions()),
             ("threshold", setting.threshold.interactions()),
         ])
-    }))
-}
-
-/// The Interactions-only fields, at the top level of the create body but
-/// for `generation_config`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct InteractionsOptions {
-    /// `agent`: the agent to run in place of the model, which the body then
-    /// leaves out.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    /// `agent_config`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_config: Option<AgentConfig>,
-    /// `background`: run the interaction in the background.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub background: Option<bool>,
-    /// `previous_interaction_id`: continue a stored interaction.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub previous_interaction_id: Option<String>,
-    /// `safety_settings`.
-    #[serde(
-        skip_serializing_if = "Vec::is_empty",
-        serialize_with = "interactions_safety"
-    )]
-    pub safety_settings: Vec<SafetySetting>,
-    /// `generation_config` entries, merged key by key with the ones the
-    /// request and its generation options write.
-    #[serde(skip_serializing_if = "is_default")]
-    pub generation_config: InteractionsGenerationConfig,
-}
-
-impl InteractionsOptions {
-    /// No field set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// `agent`.
-    pub fn agent(mut self, agent: impl Into<String>) -> Self {
-        self.agent = Some(agent.into());
-        self
-    }
-
-    /// `agent_config`.
-    pub fn agent_config(mut self, config: AgentConfig) -> Self {
-        self.agent_config = Some(config);
-        self
-    }
-
-    /// `background`.
-    pub fn background(mut self, background: bool) -> Self {
-        self.background = Some(background);
-        self
-    }
-
-    /// `previous_interaction_id`.
-    pub fn previous_interaction_id(mut self, id: impl Into<String>) -> Self {
-        self.previous_interaction_id = Some(id.into());
-        self
-    }
-
-    /// Add a safety setting: block `category` at `threshold`.
-    pub fn safety_setting(mut self, category: HarmCategory, threshold: HarmBlockThreshold) -> Self {
-        self.safety_settings
-            .push(SafetySetting::new(category, threshold));
-        self
-    }
-
-    /// `generation_config.thinking_summaries`.
-    pub fn thinking_summaries(mut self, summaries: ThinkingSummaries) -> Self {
-        self.generation_config.thinking_summaries = Some(summaries);
-        self
-    }
-
-    /// `generation_config.speech_config`.
-    pub fn speech_config(mut self, config: InteractionSpeechConfig) -> Self {
-        self.generation_config.speech_config = Some(config);
-        self
-    }
-}
-
-/// The provider entries of the Interactions `generation_config`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct InteractionsGenerationConfig {
-    /// `thinking_summaries`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thinking_summaries: Option<ThinkingSummaries>,
-    /// `speech_config`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speech_config: Option<InteractionSpeechConfig>,
+    });
+    serde_json::to_value(settings.collect::<Vec<_>>())
 }
 
 /// Whether the reply carries summaries of the model's thoughts.
@@ -758,6 +519,12 @@ impl DeepResearchConfig {
 impl From<DeepResearchConfig> for AgentConfig {
     fn from(config: DeepResearchConfig) -> Self {
         Self::DeepResearch(config)
+    }
+}
+
+impl IntoOpt<AgentConfig> for DeepResearchConfig {
+    fn into_opt(self) -> AgentConfig {
+        AgentConfig::DeepResearch(self)
     }
 }
 

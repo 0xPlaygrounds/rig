@@ -13,7 +13,6 @@ use futures::StreamExt;
 use rig::completion::{CompletionRequest, Effort, GenerationOptions, ProviderOptions};
 use rig::message::{AssistantContent, Message};
 use rig::providers::gemini;
-use rig::providers::gemini::extension::GeminiExt;
 use rig::providers::gemini::extension::ThinkingSummaries;
 use rig_test_support::cassette_models::GeminiModels;
 use serde_json::Value;
@@ -40,10 +39,12 @@ fn options(cell: Cell) -> (GenerationOptions, ProviderOptions) {
     match (cell.api, cell.model) {
         (Api::Interactions, _) => (
             GenerationOptions::default().reasoning(Effort::Low),
-            ProviderOptions::new().set::<GeminiExt>(|o| {
-                o.store(false)
-                    .interactions(|i| i.thinking_summaries(ThinkingSummaries::Auto))
-            }),
+            ProviderOptions::new()
+                .set(gemini::extension::STORE, false)
+                .set(
+                    gemini::extension::THINKING_SUMMARIES,
+                    ThinkingSummaries::Auto,
+                ),
         ),
     }
 }

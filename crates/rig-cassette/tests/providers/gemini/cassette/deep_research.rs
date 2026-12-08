@@ -4,9 +4,8 @@
 
 use futures::StreamExt;
 use rig::completion::CompletionRequest;
-use rig::providers::gemini::extension::GeminiExt;
 use rig::providers::gemini::extension::{
-    DeepResearchConfig, InteractionsOptions, ThinkingSummaries, Visualization,
+    self as gemini, DeepResearchConfig, ThinkingSummaries, Visualization,
 };
 use rig::providers::gemini::interactions_api::DEEP_RESEARCH_PREVIEW_04_2026;
 use rig::providers::gemini::interactions_api::streaming::StreamCursor;
@@ -23,20 +22,18 @@ async fn a_planning_stream_resumes_after_its_cursor() {
     with_gemini_cassette(
         "deep_research/planning_stream_resumed",
         |client| async move {
-            let agent = InteractionsOptions::new()
-                .agent(DEEP_RESEARCH_PREVIEW_04_2026)
-                .background(true)
-                .agent_config(
-                    DeepResearchConfig::new()
-                        .thinking_summaries(ThinkingSummaries::Auto)
-                        .visualization(Visualization::Off)
-                        .collaborative_planning(true)
-                        .into(),
-                );
             let request = CompletionRequest::new(
                 "Plan a short research report on the origins of the Rust borrow checker.",
             )
-            .provider_option::<GeminiExt>(|o| o.interactions(|_| agent));
+            .opt(gemini::AGENT, DEEP_RESEARCH_PREVIEW_04_2026)
+            .opt(gemini::BACKGROUND, true)
+            .opt(
+                gemini::AGENT_CONFIG,
+                DeepResearchConfig::new()
+                    .thinking_summaries(ThinkingSummaries::Auto)
+                    .visualization(Visualization::Off)
+                    .collaborative_planning(true),
+            );
             let mut stream = client
                 .interactions(DEEP_RESEARCH_PREVIEW_04_2026)
                 .stream(request)

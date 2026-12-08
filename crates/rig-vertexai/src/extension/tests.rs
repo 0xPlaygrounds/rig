@@ -3,10 +3,10 @@
 //! Vertex AI recording, and the request side is deterministic encoding.
 
 use google_cloud_aiplatform_v1 as vertexai;
-use rig_core::completion::CompletionRequest;
+use rig_core::completion::{CompletionRequest, ProviderOptions};
 use rig_core::providers::gemini::ImageSize;
 use rig_core::providers::gemini::extension::{
-    CandidateCount, ImageConfig, MediaResolution, ResponseModality, SpeechConfig,
+    self as gemini, CandidateCount, ImageConfig, MediaResolution, ResponseModality, SpeechConfig,
 };
 use rig_core::wire::{Mode, Operation, Wire};
 use serde_json::json;
@@ -15,8 +15,8 @@ use super::*;
 use crate::completion::GenerateContent;
 
 /// The SDK request the Vertex AI wire builds for `options`.
-fn sent(options: &VertexOptions) -> vertexai::model::GenerateContentRequest {
-    let request = CompletionRequest::new("hi").provider_option::<VertexExt>(|_| options.clone());
+fn sent(options: ProviderOptions) -> vertexai::model::GenerateContentRequest {
+    let request = CompletionRequest::new("hi").provider_options(options);
     let wire = GenerateContent::new("gemini-2.5-flash");
     let request = rig_core::operation::Completion::prepare(request, &wire.describe())
         .expect("the request prepares");
@@ -24,23 +24,21 @@ fn sent(options: &VertexOptions) -> vertexai::model::GenerateContentRequest {
         .expect("the request encodes")
 }
 
-/// The SDK `generationConfig` for `config`.
-fn config(config: GenerationConfig) -> vertexai::model::GenerationConfig {
-    sent(&VertexOptions::new().generation_config(|_| config))
-        .generation_config
-        .expect("a generation config")
+fn none() -> ProviderOptions {
+    ProviderOptions::new()
 }
 
 #[test]
 fn labels_reach_the_sdk_request() {
-    let request = sent(&VertexOptions::new().label("team", "rig"));
+    let request = sent(none().insert(LABELS, "team", "rig"));
     assert_eq!(request.labels.get("team").map(String::as_str), Some("rig"));
 }
 
 #[test]
 fn model_armor_config_reaches_the_sdk_request() {
     let request = sent(
-        &VertexOptions::new().model_armor(
+        none().set(
+            MODEL_ARMOR,
             ModelArmorConfig::new()
                 .prompt_template("projects/p/locations/l/templates/in")
                 .response_template("projects/p/locations/l/templates/out"),
@@ -59,9 +57,10 @@ fn model_armor_config_reaches_the_sdk_request() {
 
 #[test]
 fn routing_config_reaches_generation_config() {
-    let auto = sent(
-        &VertexOptions::new().routing(RoutingConfig::Auto(ModelRoutingPreference::PrioritizeCost)),
-    )
+    let auto = sent(none().set(
+        ROUTING,
+        RoutingConfig::Auto(ModelRoutingPreference::PrioritizeCost),
+    ))
     .generation_config
     .and_then(|config| config.routing_config)
     .expect("a routing config");
@@ -72,30 +71,19 @@ fn routing_config_reaches_generation_config() {
             .and_then(|preference| preference.name()),
         Some("PRIORITIZE_COST")
     );
-    let manual =
-        sent(&VertexOptions::new().routing(RoutingConfig::Manual("gemini-2.5-pro".to_owned())))
-            .generation_config
-            .and_then(|config| config.routing_config)
-            .expect("a routing config");
+    let manual = sent(none().set(ROUTING, RoutingConfig::Manual("gemini-2.5-pro".to_owned())))
+        .generation_config
+        .and_then(|config| config.routing_config)
+        .expect("a routing config");
     let mode = manual.manual_mode().expect("manual mode");
     assert_eq!(mode.model_name.as_deref(), Some("gemini-2.5-pro"));
 }
 
 #[test]
-fn audio_timestamp_reaches_generation_config() {
-    let request = sent(&VertexOptions::new().audio_timestamp(true));
-    assert_eq!(
-        request
-            .generation_config
-            .and_then(|config| config.audio_timestamp),
-        Some(true)
-    );
-}
-
-#[test]
 fn safety_setting_method_reaches_the_sdk_request() {
     let request = sent(
-        &VertexOptions::new().safety_setting(
+        none().push(
+            SAFETY_SETTINGS,
             VertexSafetySetting::new(HarmCategory::Jailbreak, HarmBlockThreshold::BlockOnlyHigh)
                 .method(HarmBlockMethod::Probability),
         ),
@@ -106,87 +94,68 @@ fn safety_setting_method_reaches_the_sdk_request() {
     assert_eq!(setting.method.name(), Some("PROBABILITY"));
 }
 
+/// Vertex AI takes the Gemini API's `generationConfig` keys, bound to its
+/// marker, beside its own keys in the same `generationConfig`.
 #[test]
-fn include_thoughts_reaches_generation_config() {
-    let config = config(GenerationConfig::new().include_thoughts(true));
+fn gemini_generation_config_keys_reach_generation_config() {
+    let options = none()
+        .set(gemini::INCLUDE_THOUGHTS.on::<VertexExt>(), true)
+        .set(gemini::TOP_K.on::<VertexExt>(), 40)
+        .set(gemini::PRESENCE_PENALTY.on::<VertexExt>(), 0.5)
+        .set(gemini::FREQUENCY_PENALTY.on::<VertexExt>(), 0.25)
+        .set(gemini::RESPONSE_LOGPROBS.on::<VertexExt>(), true)
+        .set(gemini::LOGPROBS.on::<VertexExt>(), 3)
+        .set(
+            gemini::CANDIDATE_COUNT.on::<VertexExt>(),
+            CandidateCount::One,
+        )
+        .set(
+            gemini::RESPONSE_MODALITIES.on::<VertexExt>(),
+            [ResponseModality::Text, ResponseModality::Audio],
+        )
+        .set(
+            gemini::IMAGE_CONFIG.on::<VertexExt>(),
+            ImageConfig::new()
+                .aspect_ratio("16:9")
+                .image_size(ImageSize::TwoK),
+        )
+        .set(
+            gemini::SPEECH_CONFIG.on::<VertexExt>(),
+            SpeechConfig::voice("Kore").language_code("en-US"),
+        )
+        .set(
+            gemini::MEDIA_RESOLUTION.on::<VertexExt>(),
+            MediaResolution::Medium,
+        )
+        .set(AUDIO_TIMESTAMP, true)
+        // The Gemini API's own entry is not Vertex AI's.
+        .set(gemini::TOP_K, 7);
+    let config = sent(options)
+        .generation_config
+        .expect("a generation config");
     assert_eq!(
         config
             .thinking_config
+            .as_ref()
             .and_then(|thinking| thinking.include_thoughts),
         Some(true)
     );
-}
-
-#[test]
-fn top_k_reaches_generation_config() {
-    assert_eq!(config(GenerationConfig::new().top_k(40)).top_k, Some(40.0));
-}
-
-#[test]
-fn presence_penalty_reaches_generation_config() {
-    let config = config(GenerationConfig::new().presence_penalty(0.5));
+    assert_eq!(config.top_k, Some(40.0));
     assert_eq!(config.presence_penalty, Some(0.5));
-}
-
-#[test]
-fn frequency_penalty_reaches_generation_config() {
-    let config = config(GenerationConfig::new().frequency_penalty(0.25));
     assert_eq!(config.frequency_penalty, Some(0.25));
-}
-
-#[test]
-fn response_logprobs_reaches_generation_config() {
-    let config = config(GenerationConfig::new().response_logprobs(true));
     assert_eq!(config.response_logprobs, Some(true));
-}
-
-#[test]
-fn logprobs_reaches_generation_config() {
-    assert_eq!(
-        config(GenerationConfig::new().logprobs(3)).logprobs,
-        Some(3)
-    );
-}
-
-#[test]
-fn candidate_count_reaches_generation_config() {
-    let config = config(GenerationConfig::new().candidate_count(CandidateCount::One));
+    assert_eq!(config.logprobs, Some(3));
     assert_eq!(config.candidate_count, Some(1));
-}
-
-#[test]
-fn response_modalities_reach_generation_config() {
-    let config = config(
-        GenerationConfig::new()
-            .response_modalities([ResponseModality::Text, ResponseModality::Audio]),
-    );
+    assert_eq!(config.audio_timestamp, Some(true));
     let names: Vec<_> = config
         .response_modalities
         .iter()
         .map(|modality| modality.name())
         .collect();
     assert_eq!(names, [Some("TEXT"), Some("AUDIO")]);
-}
-
-#[test]
-fn image_config_reaches_generation_config() {
-    let config = config(
-        GenerationConfig::new().image_config(
-            ImageConfig::new()
-                .aspect_ratio("16:9")
-                .image_size(ImageSize::TwoK),
-        ),
-    );
     let image = config.image_config.expect("an image config");
     assert_eq!(image.aspect_ratio.as_deref(), Some("16:9"));
     assert_eq!(image.image_size.as_deref(), Some("2K"));
-}
-
-#[test]
-fn speech_config_reaches_generation_config() {
-    let config = config(
-        GenerationConfig::new().speech_config(SpeechConfig::voice("Kore").language_code("en-US")),
-    );
     let speech = config.speech_config.expect("a speech config");
     assert_eq!(speech.language_code, "en-US");
     let voice = speech
@@ -194,11 +163,6 @@ fn speech_config_reaches_generation_config() {
         .and_then(|voice| voice.prebuilt_voice_config().cloned())
         .expect("a prebuilt voice");
     assert_eq!(voice.voice_name.as_deref(), Some("Kore"));
-}
-
-#[test]
-fn media_resolution_reaches_generation_config() {
-    let config = config(GenerationConfig::new().media_resolution(MediaResolution::Medium));
     assert_eq!(
         config
             .media_resolution

@@ -6,7 +6,9 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::completion::{CompletionRequest, CompletionResponse, Effort, Message, OnUnsupported};
+use crate::completion::{
+    CompletionRequest, CompletionResponse, Effort, Message, OnUnsupported, ProviderOptions,
+};
 use crate::error::ProviderError;
 use crate::operation::Completion;
 use crate::providers::anthropic::completion::{
@@ -32,13 +34,13 @@ fn sent_on(wire: &Messages, request: CompletionRequest) -> Result<Value, Provide
     Ok(serde_json::from_slice(bytes)?)
 }
 
-/// `request` carrying `options` as the Anthropic entry.
-fn with(request: CompletionRequest, options: &AnthropicOptions) -> CompletionRequest {
-    request.provider_option::<AnthropicExt>(|_| options.clone())
+/// `request` carrying `options`.
+fn with(request: CompletionRequest, options: &ProviderOptions) -> CompletionRequest {
+    request.provider_options(options.clone())
 }
 
 /// The body Anthropic's `model` gets for a short prompt with `options`.
-fn sent(model: &str, options: AnthropicOptions) -> Value {
+fn sent(model: &str, options: ProviderOptions) -> Value {
     sent_on(&wire(model), with(CompletionRequest::new("hi"), &options)).expect("the body encodes")
 }
 
@@ -52,7 +54,7 @@ fn refused(result: Result<Value, ProviderError>) -> String {
 
 #[test]
 fn top_k_is_sent_at_the_top_level() {
-    let body = sent(CLAUDE_HAIKU_4_5, AnthropicOptions::default().top_k(40));
+    let body = sent(CLAUDE_HAIKU_4_5, ProviderOptions::new().set(TOP_K, 40));
     assert_eq!(body["top_k"], 40);
 }
 
@@ -60,7 +62,7 @@ fn top_k_is_sent_at_the_top_level() {
 /// `Error`, left out under `Ignore`.
 #[test]
 fn top_k_is_refused_on_a_model_that_fixes_its_sampling() {
-    let options = AnthropicOptions::default().top_k(40);
+    let options = ProviderOptions::new().set(TOP_K, 40);
     let request = with(CompletionRequest::new("hi"), &options);
     assert_eq!(
         refused(sent_on(&wire(CLAUDE_OPUS_4_8), request.clone())),
@@ -75,7 +77,7 @@ fn top_k_is_refused_on_a_model_that_fixes_its_sampling() {
 fn metadata_user_id_is_sent_under_metadata() {
     let body = sent(
         CLAUDE_SONNET_4_6,
-        AnthropicOptions::default().metadata_user_id("u-1"),
+        ProviderOptions::new().set(METADATA_USER_ID, "u-1"),
     );
     assert_eq!(body["metadata"], json!({"user_id": "u-1"}));
 }
@@ -85,7 +87,7 @@ fn inference_geo_is_sent() {
     for (geo, word) in [(InferenceGeo::Us, "us"), (InferenceGeo::Global, "global")] {
         let body = sent(
             CLAUDE_SONNET_4_6,
-            AnthropicOptions::default().inference_geo(geo),
+            ProviderOptions::new().set(INFERENCE_GEO, geo),
         );
         assert_eq!(body["inference_geo"], word);
     }
@@ -96,12 +98,12 @@ fn inference_geo_is_sent() {
 #[test]
 fn speed_is_sent_where_the_model_offers_it() {
     for model in [CLAUDE_FABLE_5_2, CLAUDE_OPUS_5_5] {
-        let body = sent(model, AnthropicOptions::default().speed(Speed::Fast));
+        let body = sent(model, ProviderOptions::new().set(SPEED, Speed::Fast));
         assert_eq!(body["speed"], "fast", "{model}");
     }
     let fast = with(
         CompletionRequest::new("hi"),
-        &AnthropicOptions::default().speed(Speed::Fast),
+        &ProviderOptions::new().set(SPEED, Speed::Fast),
     );
     assert_eq!(
         refused(sent_on(&wire(CLAUDE_SONNET_5_5), fast)),
@@ -109,7 +111,7 @@ fn speed_is_sent_where_the_model_offers_it() {
     );
     let body = sent(
         CLAUDE_SONNET_5_5,
-        AnthropicOptions::default().speed(Speed::Standard),
+        ProviderOptions::new().set(SPEED, Speed::Standard),
     );
     assert_eq!(body["speed"], "standard");
 }
@@ -125,7 +127,7 @@ fn task_budget_merges_into_output_config() {
     let request = CompletionRequest::new("hi")
         .reasoning(Effort::High)
         .output_schema(schema);
-    let options = AnthropicOptions::default().task_budget(TaskBudget::new(20_000).remaining(5_000));
+    let options = ProviderOptions::new().set(TASK_BUDGET, TaskBudget::new(20_000).remaining(5_000));
     let body = sent_on(&wire(CLAUDE_OPUS_4_8), with(request, &options)).expect("the body encodes");
     let config = &body["output_config"];
     assert_eq!(config["effort"], "high");
@@ -136,7 +138,7 @@ fn task_budget_merges_into_output_config() {
     );
     let body = sent(
         CLAUDE_OPUS_4_8,
-        AnthropicOptions::default().task_budget(TaskBudget::new(64_000)),
+        ProviderOptions::new().set(TASK_BUDGET, TaskBudget::new(64_000)),
     );
     assert_eq!(
         body["output_config"],
@@ -148,12 +150,15 @@ fn task_budget_merges_into_output_config() {
 fn fallbacks_are_sent_in_both_documented_forms() {
     let body = sent(
         CLAUDE_OPUS_5_5,
-        AnthropicOptions::default().fallbacks(Fallbacks::Default),
+        ProviderOptions::new().set(FALLBACKS, Fallbacks::Default),
     );
     assert_eq!(body["fallbacks"], "default");
     let body = sent(
         CLAUDE_OPUS_5_5,
-        AnthropicOptions::default().fallbacks(Fallbacks::Models(vec![CLAUDE_OPUS_4_8.to_owned()])),
+        ProviderOptions::new().set(
+            FALLBACKS,
+            Fallbacks::Models(vec![CLAUDE_OPUS_4_8.to_owned()]),
+        ),
     );
     assert_eq!(body["fallbacks"], json!([{"model": CLAUDE_OPUS_4_8}]));
 }
@@ -189,7 +194,7 @@ fn a_typed_container_replaces_the_history_container() {
 
     let typed = with(
         request.clone(),
-        &AnthropicOptions::default().container("c-typed"),
+        &ProviderOptions::new().set(CONTAINER, "c-typed"),
     );
     let body = sent_on(&wire(CLAUDE_SONNET_4_6), typed).expect("the body encodes");
     assert_eq!(body["container"], "c-typed");
@@ -201,7 +206,7 @@ fn a_typed_container_replaces_the_history_container() {
             Skill::new(SkillKind::Custom, "skill_abc123").version("latest"),
         ],
     };
-    let typed = with(request, &AnthropicOptions::default().container(skills));
+    let typed = with(request, &ProviderOptions::new().set(CONTAINER, skills));
     let body = sent_on(&wire(CLAUDE_SONNET_4_6), typed).expect("the body encodes");
     assert_eq!(
         body["container"],
@@ -217,7 +222,7 @@ fn context_management_is_sent() {
     let edits = ContextManagement::new(vec![json!({"type": "clear_tool_uses_20250919"})]);
     let body = sent(
         CLAUDE_OPUS_5_5,
-        AnthropicOptions::default().context_management(edits),
+        ProviderOptions::new().set(CONTEXT_MANAGEMENT, edits),
     );
     assert_eq!(
         body["context_management"],
@@ -229,9 +234,13 @@ fn context_management_is_sent() {
 fn mcp_servers_are_sent() {
     let body = sent(
         CLAUDE_OPUS_5_5,
-        AnthropicOptions::default()
-            .mcp_server(McpServer::new("https://mcp.example.com/sse", "example"))
-            .mcp_server(
+        ProviderOptions::new()
+            .push(
+                MCP_SERVERS,
+                McpServer::new("https://mcp.example.com/sse", "example"),
+            )
+            .push(
+                MCP_SERVERS,
                 McpServer::new("https://mcp.example.org/sse", "private").authorization_token("t"),
             ),
     );
@@ -245,18 +254,18 @@ fn mcp_servers_are_sent() {
     );
 }
 
-/// `Some(None)` sends `null`, which the API reads as a conversation's first
+/// `None` sends `null`, which the API reads as a conversation's first
 /// request.
 #[test]
 fn diagnostics_previous_message_id_sends_null_or_an_id() {
     let body = sent(
         CLAUDE_OPUS_5_5,
-        AnthropicOptions::default().diagnostics_previous_message_id(None),
+        ProviderOptions::new().set(DIAGNOSTICS_PREVIOUS_MESSAGE_ID, None),
     );
     assert_eq!(body["diagnostics"], json!({"previous_message_id": null}));
     let body = sent(
         CLAUDE_OPUS_5_5,
-        AnthropicOptions::default().diagnostics_previous_message_id(Some("msg_1".to_owned())),
+        ProviderOptions::new().set(DIAGNOSTICS_PREVIOUS_MESSAGE_ID, Some("msg_1".to_owned())),
     );
     assert_eq!(body["diagnostics"], json!({"previous_message_id": "msg_1"}));
 }
@@ -264,9 +273,9 @@ fn diagnostics_previous_message_id_sends_null_or_an_id() {
 /// `additional_params` sits above the typed layer, leaf by leaf.
 #[test]
 fn raw_additional_params_beat_typed_options() {
-    let options = AnthropicOptions::default()
-        .top_k(40)
-        .metadata_user_id("typed");
+    let options = ProviderOptions::new()
+        .set(TOP_K, 40)
+        .set(METADATA_USER_ID, "typed");
     let request = with(CompletionRequest::new("hi"), &options)
         .additional_params(json!({"top_k": 5, "metadata": {"user_id": "raw"}}));
     let body = sent_on(&wire(CLAUDE_HAIKU_4_5), request).expect("the body encodes");
@@ -278,18 +287,21 @@ fn raw_additional_params_beat_typed_options() {
 /// the wire owns.
 #[test]
 fn no_field_writes_a_reserved_leaf() {
-    let options = AnthropicOptions::default()
-        .top_k(1)
-        .metadata_user_id("u")
-        .inference_geo(InferenceGeo::Us)
-        .speed(Speed::Fast)
-        .task_budget(TaskBudget::new(20_000).remaining(1))
-        .fallbacks(Fallbacks::Default)
-        .container("c")
-        .context_management(ContextManagement::new(vec![json!({"type": "x"})]))
-        .mcp_server(McpServer::new("u", "n"))
-        .diagnostics_previous_message_id(None);
-    let value = serde_json::to_value(&options).expect("options serialize");
+    let options = ProviderOptions::new()
+        .set(TOP_K, 1)
+        .set(METADATA_USER_ID, "u")
+        .set(INFERENCE_GEO, InferenceGeo::Us)
+        .set(SPEED, Speed::Fast)
+        .set(TASK_BUDGET, TaskBudget::new(20_000).remaining(1))
+        .set(FALLBACKS, Fallbacks::Default)
+        .set(CONTAINER, "c")
+        .set(
+            CONTEXT_MANAGEMENT,
+            ContextManagement::new(vec![json!({"type": "x"})]),
+        )
+        .push(MCP_SERVERS, McpServer::new("u", "n"))
+        .set(DIAGNOSTICS_PREVIOUS_MESSAGE_ID, None);
+    let value = Value::Object(options.get::<AnthropicExt>().unwrap_or_default());
     let shared = &value["*"];
     assert_eq!(
         value.as_object().map(|sections| sections.len()),
@@ -326,9 +338,9 @@ fn no_field_writes_a_reserved_leaf() {
 /// Anthropic's.
 #[test]
 fn an_anthropic_entry_is_not_read_by_a_dialect() {
-    let options = AnthropicOptions::default()
-        .top_k(40)
-        .metadata_user_id("u-1");
+    let options = ProviderOptions::new()
+        .set(TOP_K, 40)
+        .set(METADATA_USER_ID, "u-1");
     for (dialect, model) in [(&ZAI, "glm-4.6"), (&MINIMAX, "MiniMax-M2.7")] {
         let gateway =
             |dialect: &Dialect| AnthropicConfig::with_key(dialect, "sk-test").completion(model);
@@ -475,13 +487,13 @@ fn refusals_are_the_same_after_a_serde_round_trip() {
     for (model, options, field, reason) in [
         (
             CLAUDE_OPUS_4_8,
-            AnthropicOptions::default().top_k(40),
+            ProviderOptions::new().set(TOP_K, 40),
             "top_k",
             "this model does not take `top_k`",
         ),
         (
             CLAUDE_SONNET_5_5,
-            AnthropicOptions::default().speed(Speed::Fast),
+            ProviderOptions::new().set(SPEED, Speed::Fast),
             "speed",
             "fast mode runs on Claude Fable 5.2, Opus 5.5, Opus 5 and Opus 4.8 only",
         ),
@@ -504,10 +516,10 @@ fn refusals_are_the_same_after_a_serde_round_trip() {
 fn another_messages_dialect_has_no_anthropic_refusal() {
     use crate::completion::CheckError;
     const CUSTOM: Dialect = compatible("custom", "https://custom.invalid", "CUSTOM_API_KEY", None);
-    let fields = json!({"top_k": 40, "speed": "fast"});
+    let fields = json!({"/top_k": 40, "/speed": "fast"});
     let request = |provider: &str| {
-        let options = serde_json::from_value(json!({provider: {"*": fields}}))
-            .expect("an object of sections");
+        let options =
+            serde_json::from_value(json!({provider: {"*": fields}})).expect("pointers to values");
         CompletionRequest::new("hi").provider_options(options)
     };
 
@@ -535,7 +547,7 @@ fn another_messages_dialect_has_no_anthropic_refusal() {
 fn fast_mode_is_ruled_by_the_model_a_snapshot_names() {
     let fast = with(
         CompletionRequest::new("hi"),
-        &AnthropicOptions::default().speed(Speed::Fast),
+        &ProviderOptions::new().set(SPEED, Speed::Fast),
     );
     let value = serde_json::to_value(&fast).expect("the request serializes");
     let back: CompletionRequest = serde_json::from_value(value).expect("it reads back");
@@ -548,4 +560,29 @@ fn fast_mode_is_ruled_by_the_model_a_snapshot_names() {
             "anthropic.*.speed"
         );
     }
+}
+
+/// `container` is one value however it is spelled, so overlaying an id
+/// between two container objects is associative and the last one wins.
+#[test]
+fn overlaying_a_container_that_changes_shape_is_associative() {
+    let skills = |id: &str| ContainerParam::Skills {
+        id: Some(id.to_owned()),
+        skills: vec![Skill::new(SkillKind::Anthropic, "xlsx")],
+    };
+    let a = ProviderOptions::new()
+        .set(CONTAINER, skills("c-a"))
+        .set(TOP_K, 5);
+    let b = ProviderOptions::new().set(CONTAINER, "c-b");
+    let c = ProviderOptions::new()
+        .set(CONTAINER, skills("c-c"))
+        .set(METADATA_USER_ID, "u-1");
+    let left = a.clone().overlay(&b).overlay(&c);
+    assert_eq!(left, a.clone().overlay(&b.clone().overlay(&c)));
+    let body = sent(CLAUDE_SONNET_4_6, left);
+    assert_eq!(body["container"]["id"], "c-c");
+    assert_eq!(body["top_k"], 5);
+    assert_eq!(body["metadata"], json!({"user_id": "u-1"}));
+    let body = sent(CLAUDE_SONNET_4_6, a.overlay(&b));
+    assert_eq!(body["container"], "c-b");
 }

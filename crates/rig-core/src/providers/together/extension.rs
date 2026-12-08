@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 
 /// Together AI's extension marker.
@@ -23,8 +23,12 @@ pub struct TogetherExt;
 
 impl ProviderExtension for TogetherExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = TogetherOptions;
     type Extras = TogetherExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for TogetherExt {
+    type Options = TogetherOptions;
 }
 
 /// Together AI's request options.

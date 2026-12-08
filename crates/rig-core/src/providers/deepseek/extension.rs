@@ -14,7 +14,7 @@
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{NoOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// DeepSeek's extension marker.
@@ -23,7 +23,6 @@ pub struct DeepSeekExt;
 
 impl ProviderExtension for DeepSeekExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = NoOptions;
     type Extras = DeepSeekExtras;
 }
 

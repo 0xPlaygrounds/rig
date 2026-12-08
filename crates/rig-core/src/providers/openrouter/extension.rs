@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 
 /// OpenRouter's extension marker.
@@ -34,8 +34,12 @@ pub struct OpenRouterExt;
 
 impl ProviderExtension for OpenRouterExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = OpenRouterOptions;
     type Extras = OpenRouterExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for OpenRouterExt {
+    type Options = OpenRouterOptions;
 }
 
 /// OpenRouter's request options, all sent on every route.

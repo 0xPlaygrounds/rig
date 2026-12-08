@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::completion::{CacheRetention, Effort, Reasoning, ServiceTier, Verbosity};
 use crate::completion::{
-    CompletionRequest, CompletionResponse, GenerationOptions, OnUnsupported, ProviderExtension,
-    ProviderOptions, ToolDefinition,
+    CompletionRequest, CompletionResponse, GenerationOptions, OnUnsupported, ProviderOptions,
+    ShellOptions, ToolDefinition,
 };
 use crate::error::ProviderError;
 use crate::message::{ToolChoice, ToolName};
@@ -37,8 +37,18 @@ where
     Ok(json_body(&encoded.request))
 }
 
+/// The unary body a one-message request with `options` sends on `wire`.
+pub(crate) fn body_of<W>(wire: &W, options: ProviderOptions) -> Value
+where
+    W: Wire<Op = Completion, Payload = Encoded>,
+{
+    let request = CompletionRequest::new("hi").provider_options(options);
+    encoded_body(wire, request, Mode::Unary)
+        .unwrap_or_else(|error| panic!("the request encodes: {error}"))
+}
+
 /// A one-message request carrying `options` as `P`'s entry.
-pub(crate) fn request_with<P: ProviderExtension>(options: &P::Options) -> CompletionRequest {
+pub(crate) fn request_with<P: ShellOptions>(options: &P::Options) -> CompletionRequest {
     let options = ProviderOptions::new()
         .with::<P>(options)
         .unwrap_or_else(|error| panic!("the options are sections: {error}"));
@@ -49,7 +59,7 @@ pub(crate) fn request_with<P: ProviderExtension>(options: &P::Options) -> Comple
 /// sends on `wire`.
 pub(crate) fn body_with<P, W>(wire: &W, options: &P::Options) -> Value
 where
-    P: ProviderExtension,
+    P: ShellOptions,
     W: Wire<Op = Completion, Payload = Encoded>,
 {
     encoded_body(wire, request_with::<P>(options), Mode::Unary)
@@ -266,19 +276,25 @@ where
 /// it, above it or below it.
 pub(crate) fn assert_no_reserved_leaf<P, W>(wires: &[W], options: &P::Options)
 where
-    P: ProviderExtension,
+    P: ShellOptions,
+    W: Wire<Op = Completion, Payload = Encoded>,
+{
+    let options = ProviderOptions::new()
+        .with::<P>(options)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_keys_reserve_no_leaf(wires, P::PROVIDER, &options);
+}
+
+/// [`assert_no_reserved_leaf`] for the typed keys `options` sets for
+/// `provider`.
+pub(crate) fn assert_keys_reserve_no_leaf<W>(wires: &[W], provider: &str, options: &ProviderOptions)
+where
     W: Wire<Op = Completion, Payload = Encoded>,
 {
     let reserved = reserved_leaves(wires);
-    let sections = serde_json::to_value(options).unwrap_or_else(|error| panic!("{error}"));
-    let Value::Object(sections) = sections else {
-        panic!("{} options are an object of sections", P::PROVIDER);
-    };
+    let sections = options.sections(provider).unwrap_or_default();
     assert!(!sections.is_empty(), "the options set no field");
     for (section, fields) in &sections {
-        if fields.as_object().is_some_and(|fields| fields.is_empty()) {
-            continue;
-        }
         let mut written = BTreeSet::new();
         leaves(fields, "", &mut written);
         for leaf in &written {
@@ -289,8 +305,7 @@ where
             });
             assert!(
                 clash.is_none(),
-                "{}.{section} writes `{leaf}`, which `{}` owns",
-                P::PROVIDER,
+                "{provider}.{section} writes `{leaf}`, which `{}` owns",
                 clash.map(String::as_str).unwrap_or_default()
             );
         }

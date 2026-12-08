@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{NoOptions, ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras};
 use crate::message::Api;
 
 /// Perplexity's extension marker.
@@ -29,7 +29,6 @@ pub struct PerplexityExt;
 
 impl ProviderExtension for PerplexityExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = NoOptions;
     type Extras = PerplexityExtras;
 }
 

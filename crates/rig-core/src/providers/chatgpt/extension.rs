@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 use crate::providers::openai::extension::{AccessPrograms, Envelope, ItemPhase};
 
@@ -27,8 +27,12 @@ pub struct ChatGptExt;
 
 impl ProviderExtension for ChatGptExt {
     const PROVIDER: &'static str = crate::providers::chatgpt::PROVIDER_NAME;
-    type Options = ChatGptOptions;
     type Extras = ChatGptExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for ChatGptExt {
+    type Options = ChatGptOptions;
 }
 
 /// ChatGPT's request options. Serialize-only; an unset field is not sent.

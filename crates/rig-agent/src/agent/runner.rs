@@ -26,8 +26,11 @@ use super::{
     telemetry::acquire_agent_span,
 };
 use crate::run::{AgentRun, response::PromptResponse, spec::UnhandledInvalidToolCall};
+use rig_core::completion::{
+    IntoOpt, MapOptionKey, ModelRef, OptionKey, ProviderOptions, ShellOptions,
+};
 use rig_core::error::ProviderError;
-use rig_core::{completion::ModelRef, message::ToolChoice};
+use rig_core::message::ToolChoice;
 
 use crate::{
     completion::{Document, Message, PromptError, Usage},
@@ -317,34 +320,55 @@ impl<O> AgentRunner<O> {
     }
 
     /// Overlay `options` on the agent's provider options for this run: each
-    /// section `options` holds replaces the agent's section of the same
-    /// provider and name, and every other section keeps the agent's
-    /// ([`ProviderOptions::overlay`](rig_core::completion::ProviderOptions::overlay)).
-    ///
-    /// Unlike [`AgentBuilder::provider_options`](crate::agent::AgentBuilder::provider_options),
-    /// it merges rather than replaces, so calls apply in order without
-    /// loss: a section set by an earlier [`Self::provider_option`] is kept
-    /// unless `options` holds the same section. An entry whose options did
-    /// not serialize stays failed under the overlay, the earlier one when
-    /// both sides hold one.
-    pub fn provider_options(mut self, options: rig_core::completion::ProviderOptions) -> Self {
-        self.config.spec_mut().provider_options =
-            self.config.spec.provider_options.clone().overlay(&options);
+    /// value `options` sets replaces the agent's at the same provider,
+    /// section and pointer, and every other value keeps the agent's
+    /// ([`ProviderOptions::overlay`]). A list is one value, replaced whole.
+    pub fn provider_options(mut self, options: ProviderOptions) -> Self {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).overlay(&options);
         self
     }
 
-    /// Store each section the options `edit` returns in `P`'s entry for
-    /// this run, in place of the agent's section of that name; every other
-    /// section keeps the agent's. The same as
-    /// `.provider_options(ProviderOptions::new().set::<P>(edit))`. `edit`
-    /// receives `P`'s default options. Options that do not serialize fail
-    /// each request's encode. See [`Self::provider_options`] for the order
-    /// of calls.
-    pub fn provider_option<P: rig_core::completion::ProviderExtension>(
+    /// Set the typed provider option `key` to `value` for this run, in
+    /// place of the agent's value there and beside its others
+    /// ([`ProviderOptions::set`]).
+    pub fn opt<K: OptionKey>(mut self, key: K, value: impl IntoOpt<K::Value>) -> Self {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).set(key, value);
+        self
+    }
+
+    /// Append `item` to the typed list option `key` for this run, after
+    /// the agent's items ([`ProviderOptions::push`]).
+    pub fn push_opt<K, T>(mut self, key: K, item: impl IntoOpt<T>) -> Self
+    where
+        K: OptionKey<Value = Vec<T>>,
+    {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).push(key, item);
+        self
+    }
+
+    /// Set entry `name` of the typed map option `key` for this run, beside
+    /// the agent's entries ([`ProviderOptions::insert`]).
+    pub fn insert_opt<M: MapOptionKey>(
+        mut self,
+        key: M,
+        name: impl IntoOpt<M::Key>,
+        value: impl IntoOpt<M::Value>,
+    ) -> Self {
+        let spec = self.config.spec_mut();
+        spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
+        self
+    }
+
+    /// Temporary bridge for providers whose options are still a shell.
+    #[doc(hidden)]
+    pub fn provider_option<P: ShellOptions>(
         self,
         edit: impl FnOnce(P::Options) -> P::Options,
     ) -> Self {
-        self.provider_options(rig_core::completion::ProviderOptions::new().set::<P>(edit))
+        self.provider_options(ProviderOptions::new().shell::<P>(edit))
     }
 
     /// Override the tool-choice policy for this run.

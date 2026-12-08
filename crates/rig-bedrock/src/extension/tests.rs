@@ -17,8 +17,11 @@ enum Other {}
 
 impl ProviderExtension for Other {
     const PROVIDER: &'static str = "other";
-    type Options = BedrockOptions;
     type Extras = BedrockExtras;
+}
+
+impl rig_core::completion::ShellOptions for Other {
+    type Options = BedrockOptions;
 }
 
 fn every_field() -> BedrockOptions {

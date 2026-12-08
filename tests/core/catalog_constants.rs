@@ -84,8 +84,8 @@ const KNOWN_MACROS: [&str; 4] = [
 
 /// Whether a constant named `name` in `module` holds something other than a
 /// model id. In an `extension` module, `PROVIDER` is a `ProviderExtension`'s
-/// provider key and a `_BETA` constant is a beta header value; elsewhere
-/// those names are read like any other.
+/// provider key, `SECTION` a `Supports` section name and a `_BETA` constant
+/// a beta header value; elsewhere those names are read like any other.
 fn names_no_model(module: &[String], name: &str) -> bool {
     let extension = module.last().is_some_and(|last| last == "extension");
     name.ends_with("_URL")
@@ -95,7 +95,7 @@ fn names_no_model(module: &[String], name: &str) -> bool {
             name,
             "PROVIDER_NAME" | "PLAN_TITLE" | "AZURE_DEFAULT_API_VERSION" | "DEFAULT_LOCATION"
         )
-        || (extension && (name == "PROVIDER" || name.ends_with("_BETA")))
+        || (extension && (name == "PROVIDER" || name == "SECTION" || name.ends_with("_BETA")))
 }
 
 /// One public `&str` constant or static, at module, impl or trait level.
@@ -611,6 +611,9 @@ fn model_constants(
 ) -> Vec<(Constant, String)> {
     let mut found: Vec<(String, Vec<String>, String, String)> = Vec::new();
     for constant in &read.constants {
+        if names_no_model(&constant.module, &constant.name) {
+            continue;
+        }
         // Spelled as a string: its value must be readable and resolve.
         // Otherwise it is a string constant only if its value is a string
         // literal or resolves to one.

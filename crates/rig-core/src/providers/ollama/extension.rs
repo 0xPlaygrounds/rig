@@ -16,7 +16,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 
 /// The `ollama` provider: its key, [`OllamaOptions`] and [`OllamaExtras`].
@@ -25,8 +25,12 @@ pub struct OllamaExt;
 
 impl ProviderExtension for OllamaExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = OllamaOptions;
     type Extras = OllamaExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for OllamaExt {
+    type Options = OllamaOptions;
 }
 
 /// Ollama's request options.

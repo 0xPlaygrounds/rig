@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 use crate::providers::openai::extension::Prediction;
 
@@ -25,8 +25,12 @@ pub struct MistralExt;
 
 impl ProviderExtension for MistralExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = MistralOptions;
     type Extras = MistralExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for MistralExt {
+    type Options = MistralOptions;
 }
 
 /// Mistral's request options.

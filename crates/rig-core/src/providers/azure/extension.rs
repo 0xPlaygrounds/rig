@@ -1,23 +1,23 @@
 //! Azure OpenAI's typed request options and reply extras, on Chat
-//! Completions: OpenAI's Chat fields and Azure's own data sources.
+//! Completions: OpenAI's Chat keys, bound with `.on::<AzureExt>()`, and
+//! Azure's own data sources.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
 //! use rig_core::providers::azure::extension::AzureExt;
+//! use rig_core::providers::openai::extension as openai;
 //!
-//! let request =
-//!     CompletionRequest::new("hi").provider_option::<AzureExt>(|o| o.chat(|c| c.logprobs(true)));
+//! let request = CompletionRequest::new("hi").opt(openai::LOGPROBS.on::<AzureExt>(), true);
 //! # let _ = request;
 //! ```
 
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports};
 use crate::message::Api;
 use crate::providers::openai::extension::{
-    ChatOptions, CompletionTokensDetails, PromptTokensDetails,
+    CompletionTokensDetails, OpenAiChat, PromptTokensDetails,
 };
 
 /// Azure OpenAI's extension marker.
@@ -26,54 +26,29 @@ pub struct AzureExt;
 
 impl ProviderExtension for AzureExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = AzureOptions;
     type Extras = AzureExtras;
 }
 
-/// Azure OpenAI's request options, sent on Chat Completions.
-///
-/// OpenAI's Chat fields are set through [`chat`](Self::chat), which edits
-/// them in a closure and keeps the ones set before it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct AzureOptions {
-    /// Sent on Chat Completions only.
-    #[serde(rename = "openai.chat")]
-    pub chat: AzureChat,
+impl Supports<OpenAiChat> for AzureExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-/// The Chat Completions fields Azure takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct AzureChat {
-    /// OpenAI's Chat fields.
-    #[serde(flatten)]
-    pub openai: ChatOptions,
-    /// The data sources the model answers from
-    /// (<https://learn.microsoft.com/en-us/azure/ai-foundry/openai/references/on-your-data>),
-    /// each sent as given.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub data_sources: Vec<Value>,
+/// The Chat Completions keys only Azure takes.
+#[derive(Clone, Copy, Debug)]
+pub enum AzureChat {}
+
+impl Supports<AzureChat> for AzureExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-impl AzureOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Send OpenAI's Chat fields as `edit` leaves them.
-    pub fn chat(mut self, edit: impl FnOnce(ChatOptions) -> ChatOptions) -> Self {
-        self.chat.openai = edit(self.chat.openai);
-        self
-    }
-
-    /// Answer from `source` too, such as an Azure AI Search index.
-    pub fn data_source(mut self, source: Value) -> Self {
-        self.chat.data_sources.push(source);
-        self
-    }
+impl OptionSchema for AzureChat {
+    type Provider = AzureExt;
 }
+
+/// `data_sources`: the data sources the model answers from
+/// (<https://learn.microsoft.com/en-us/azure/ai-foundry/openai/references/on-your-data>),
+/// each sent as given.
+pub const DATA_SOURCES: Opt<AzureChat, Vec<Value>> = Opt::new(&["data_sources"]);
 
 /// Azure OpenAI's Chat reply fields. Each is `None` when the reply lacks
 /// it.

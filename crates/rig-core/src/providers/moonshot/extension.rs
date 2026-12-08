@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 use crate::providers::anthropic::extension::MessagesStop;
 
@@ -25,8 +25,12 @@ pub struct MoonshotExt;
 
 impl ProviderExtension for MoonshotExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = MoonshotOptions;
     type Extras = MoonshotExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for MoonshotExt {
+    type Options = MoonshotOptions;
 }
 
 /// Moonshot's request options, by route. Each field is set on

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 
 /// llama.cpp's extension marker.
@@ -23,8 +23,12 @@ pub struct LlamaCppExt;
 
 impl ProviderExtension for LlamaCppExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = LlamaCppOptions;
     type Extras = LlamaCppExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for LlamaCppExt {
+    type Options = LlamaCppOptions;
 }
 
 /// llama.cpp's request options.

@@ -1,108 +1,37 @@
-//! The Chat Completions section of OpenAI's options, and the token details
+//! The Chat Completions keys of OpenAI's options, and the token details
 //! only a Chat reply carries.
-
-use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// The fields only Chat Completions takes
+use crate::completion::{MapOpt, Opt};
+
+/// The keys only Chat Completions takes
 /// (<https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create>).
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ChatOptions {
-    /// Bias per token id, from -100 to 100.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub logit_bias: BTreeMap<String, i32>,
-    /// Predicted output, which speeds up a regeneration that mostly repeats
-    /// it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prediction: Option<Prediction>,
-    /// Whether the reply carries each output token's log probability.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<bool>,
-    /// How many of the most likely tokens to report per position, 0 to 20.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_logprobs: Option<u8>,
-    /// Penalizes tokens by how often they already appear, -2.0 to 2.0.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f64>,
-    /// Penalizes tokens that already appear, -2.0 to 2.0.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f64>,
-    /// The output modalities, for models that also speak.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub modalities: Vec<Modality>,
-    /// The spoken output, when `modalities` holds audio.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio: Option<AudioOutput>,
-    /// Web search, for the search models.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub web_search_options: Option<WebSearchOptions>,
-}
+#[derive(Clone, Copy, Debug)]
+pub enum OpenAiChat {}
 
-impl ChatOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Bias token id `token` by `bias`.
-    pub fn logit_bias(mut self, token: u32, bias: i32) -> Self {
-        self.logit_bias.insert(token.to_string(), bias);
-        self
-    }
-
-    /// Predict the output as `content`.
-    pub fn prediction(mut self, content: impl Into<String>) -> Self {
-        self.prediction = Some(Prediction::content(content));
-        self
-    }
-
-    /// Whether the reply carries log probabilities.
-    pub fn logprobs(mut self, logprobs: bool) -> Self {
-        self.logprobs = Some(logprobs);
-        self
-    }
-
-    /// Report the `count` most likely tokens per position.
-    pub fn top_logprobs(mut self, count: u8) -> Self {
-        self.top_logprobs = Some(count);
-        self
-    }
-
-    /// Set the frequency penalty.
-    pub fn frequency_penalty(mut self, penalty: f64) -> Self {
-        self.frequency_penalty = Some(penalty);
-        self
-    }
-
-    /// Set the presence penalty.
-    pub fn presence_penalty(mut self, penalty: f64) -> Self {
-        self.presence_penalty = Some(penalty);
-        self
-    }
-
-    /// Answer in `modalities`.
-    pub fn modalities(mut self, modalities: impl IntoIterator<Item = Modality>) -> Self {
-        self.modalities = modalities.into_iter().collect();
-        self
-    }
-
-    /// Speak with `voice` in `format`.
-    pub fn audio(mut self, voice: impl Into<String>, format: AudioFormat) -> Self {
-        self.audio = Some(AudioOutput {
-            voice: voice.into(),
-            format,
-        });
-        self
-    }
-
-    /// Search the web with `options`.
-    pub fn web_search_options(mut self, options: WebSearchOptions) -> Self {
-        self.web_search_options = Some(options);
-        self
-    }
-}
+/// `logit_bias`: bias per token id, from -100 to 100.
+pub const LOGIT_BIAS: MapOpt<OpenAiChat, u32, i32> = MapOpt::new(&["logit_bias"]);
+/// `prediction`: predicted output, which speeds up a regeneration that
+/// mostly repeats it.
+pub const PREDICTION: Opt<OpenAiChat, Prediction> = Opt::new(&["prediction"]);
+/// `logprobs`: whether the reply carries each output token's log
+/// probability.
+pub const LOGPROBS: Opt<OpenAiChat, bool> = Opt::new(&["logprobs"]);
+/// `top_logprobs`: how many of the most likely tokens to report per
+/// position, 0 to 20.
+pub const CHAT_TOP_LOGPROBS: Opt<OpenAiChat, u8> = Opt::new(&["top_logprobs"]);
+/// `frequency_penalty`: penalizes tokens by how often they already appear,
+/// -2.0 to 2.0.
+pub const FREQUENCY_PENALTY: Opt<OpenAiChat, f64> = Opt::new(&["frequency_penalty"]);
+/// `presence_penalty`: penalizes tokens that already appear, -2.0 to 2.0.
+pub const PRESENCE_PENALTY: Opt<OpenAiChat, f64> = Opt::new(&["presence_penalty"]);
+/// `modalities`: the output modalities, for models that also speak.
+pub const MODALITIES: Opt<OpenAiChat, Vec<Modality>> = Opt::new(&["modalities"]);
+/// `audio`: the spoken output, when `modalities` holds audio.
+pub const AUDIO: Opt<OpenAiChat, AudioOutput> = Opt::new(&["audio"]);
+/// `web_search_options`: web search, for the search models.
+pub const WEB_SEARCH_OPTIONS: Opt<OpenAiChat, WebSearchOptions> = Opt::new(&["web_search_options"]);
 
 /// Predicted output.
 #[non_exhaustive]
@@ -144,6 +73,16 @@ pub struct AudioOutput {
     pub voice: String,
     /// The encoding.
     pub format: AudioFormat,
+}
+
+impl AudioOutput {
+    /// Speak with `voice` in `format`.
+    pub fn new(voice: impl Into<String>, format: AudioFormat) -> Self {
+        Self {
+            voice: voice.into(),
+            format,
+        }
+    }
 }
 
 /// A spoken output's encoding.

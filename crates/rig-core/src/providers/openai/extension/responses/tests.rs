@@ -4,34 +4,37 @@
 
 use super::*;
 use crate::completion::ProviderOptions;
-use crate::providers::openai::extension::{OpenAiExt, OpenAiOptions};
+use crate::providers::openai::extension::OpenAiExt;
 use serde_json::json;
 
-fn fully_set() -> OpenAiResponsesOptions {
-    OpenAiResponsesOptions::default()
-        .input([json!({"type": "compaction", "id": "cmp_1"})])
-        .reasoning_summary(ReasoningSummary::Detailed)
-        .reasoning_mode(ReasoningMode::Pro)
-        .reasoning_context(ReasoningContext::AllTurns)
-        .include([
-            Include::FileSearchCallResults,
-            Include::MessageOutputTextLogprobs,
-        ])
-        .conversation("conv_1")
-        .truncation(Truncation::Disabled)
-        .context_management([ContextManagement::compaction(None)])
-        .prompt_cache_comparison("resp_0")
-        .background(true)
-        .max_tool_calls(4)
-        .top_logprobs(5)
-        .access_programs(AccessPrograms::cyber(CyberAccess::DaybreakBlue))
+fn fully_set() -> ProviderOptions {
+    ProviderOptions::new()
+        .push(INPUT, json!({"type": "compaction", "id": "cmp_1"}))
+        .set(REASONING_SUMMARY, ReasoningSummary::Detailed)
+        .set(REASONING_MODE, ReasoningMode::Pro)
+        .set(REASONING_CONTEXT, ReasoningContext::AllTurns)
+        .set(
+            INCLUDE,
+            [
+                Include::FileSearchCallResults,
+                Include::MessageOutputTextLogprobs,
+            ],
+        )
+        .set(CONVERSATION, "conv_1")
+        .set(TRUNCATION, Truncation::Disabled)
+        .set(CONTEXT_MANAGEMENT, [ContextManagement::compaction(None)])
+        .set(PROMPT_CACHE_COMPARISON, "resp_0")
+        .set(BACKGROUND, true)
+        .set(MAX_TOOL_CALLS, 4)
+        .set(TOP_LOGPROBS, 5)
+        .set(
+            ACCESS_PROGRAMS,
+            AccessPrograms::cyber(CyberAccess::DaybreakBlue),
+        )
 }
 
 fn sections() -> Value {
-    let entry = ProviderOptions::new()
-        .with::<OpenAiExt>(&OpenAiOptions::default().responses(|_| fully_set()))
-        .expect("the options are sections");
-    serde_json::to_value(entry.get::<OpenAiExt>()).expect("the sections serialize")
+    serde_json::to_value(fully_set().get::<OpenAiExt>()).expect("the sections serialize")
 }
 
 #[test]

@@ -17,7 +17,7 @@ use rig::completion::{CompletionRequest, CompletionResponse};
 use rig::message::{AssistantContent, SourceLocation};
 use rig::providers::gemini::Gemini;
 use rig::providers::gemini::extension::{
-    DeepResearchConfig, GeminiExt, InteractionStatus, InteractionsOptions, ThinkingSummaries,
+    self as gemini, DeepResearchConfig, GeminiExt, InteractionStatus, ThinkingSummaries,
     Visualization,
 };
 use rig::providers::gemini::interactions_api::streaming::StreamCursor;
@@ -45,12 +45,10 @@ async fn main() -> Result<()> {
         .thinking_summaries(ThinkingSummaries::Auto)
         .visualization(Visualization::Off)
         .collaborative_planning(flag("--plan"));
-    let options = InteractionsOptions::new()
-        .agent(agent)
-        .background(true)
-        .agent_config(config.into());
     let start = CompletionRequest::new(PROMPT)
-        .provider_option::<GeminiExt>(|o| o.interactions(|_| options));
+        .opt(gemini::AGENT, agent)
+        .opt(gemini::BACKGROUND, true)
+        .opt(gemini::AGENT_CONFIG, config);
     let started = gemini.interactions(agent).call(start).await?;
     let Some(id) = started.response_id().map(str::to_owned) else {
         bail!("the interaction names no id");

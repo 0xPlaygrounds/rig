@@ -8,9 +8,11 @@ use crate::completion::options::{CacheRetention, Effort, GenerationOptions, OnUn
 use crate::completion::{ProviderOptions, ReplayTarget};
 use crate::providers::chatgpt::extension::{ChatGptExt, ChatGptExtras, ChatGptOptions};
 use crate::providers::openai::extension::{
-    AccessPrograms, ContextManagement, CyberAccess, Include, ItemPhase, OpenAiExt, OpenAiExtras,
-    OpenAiOptions, OpenAiResponsesOptions, OpenAiShared, ReasoningContext, ReasoningMode,
-    ReasoningSummary, Truncation,
+    ACCESS_PROGRAMS, AccessPrograms, BACKGROUND, CONTEXT_MANAGEMENT, CONVERSATION,
+    ContextManagement, CyberAccess, INCLUDE, Include, ItemPhase, MAX_TOOL_CALLS, METADATA,
+    OpenAiExt, OpenAiExtras, PROMPT_CACHE_COMPARISON, PROMPT_CACHE_KEY, REASONING_CONTEXT,
+    REASONING_MODE, REASONING_SUMMARY, ReasoningContext, ReasoningMode, ReasoningSummary,
+    SAFETY_IDENTIFIER, STORE, TOP_LOGPROBS, TRUNCATION, Truncation,
 };
 use crate::providers::openai::responses_api::Delivery;
 use crate::providers::openai::{GPT_5_6, GPT_5_6_SOL, GPT_6_SOL};
@@ -21,18 +23,10 @@ fn gpt_6() -> Responses {
 }
 
 /// `options` as the request's only provider entry, for `P`.
-fn entry<P: crate::completion::ProviderExtension>(options: &P::Options) -> ProviderOptions {
+fn entry<P: crate::completion::ShellOptions>(options: &P::Options) -> ProviderOptions {
     ProviderOptions::new()
         .with::<P>(options)
         .expect("the options are an object of sections")
-}
-
-fn shared(shared: OpenAiShared) -> ProviderOptions {
-    entry::<OpenAiExt>(&OpenAiOptions::default().shared(|_| shared))
-}
-
-fn responses(responses: OpenAiResponsesOptions) -> ProviderOptions {
-    entry::<OpenAiExt>(&OpenAiOptions::default().responses(|_| responses))
 }
 
 /// The unary body `wire` sends for the bare prompt with `generation` and
@@ -113,7 +107,7 @@ fn shared_store_reaches_the_body_and_shapes_history_stateless() {
     let stored = prepared_body_of(&wire, turn(history.clone()));
     let stateless = prepared_body_of(
         &wire,
-        turn(history).provider_options(shared(OpenAiShared::default().store(false))),
+        turn(history).provider_options(ProviderOptions::new().set(STORE, false)),
     );
 
     assert_eq!(reasoning_ids(&stored), vec![json!("rs_1")]);
@@ -127,7 +121,7 @@ fn shared_metadata_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        shared(OpenAiShared::default().metadata("tenant", "acme")),
+        ProviderOptions::new().insert(METADATA, "tenant", "acme"),
         json!({"metadata": {"tenant": "acme"}}),
     );
 }
@@ -137,7 +131,7 @@ fn shared_prompt_cache_key_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        shared(OpenAiShared::default().prompt_cache_key("k1")),
+        ProviderOptions::new().set(PROMPT_CACHE_KEY, "k1"),
         json!({"prompt_cache_key": "k1"}),
     );
 }
@@ -147,7 +141,7 @@ fn shared_safety_identifier_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        shared(OpenAiShared::default().safety_identifier("u-1")),
+        ProviderOptions::new().set(SAFETY_IDENTIFIER, "u-1"),
         json!({"safety_identifier": "u-1"}),
     );
 }
@@ -159,7 +153,7 @@ fn reasoning_summary_joins_the_mapped_effort() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default().reasoning(Effort::High),
-        responses(OpenAiResponsesOptions::default().reasoning_summary(ReasoningSummary::Auto)),
+        ProviderOptions::new().set(REASONING_SUMMARY, ReasoningSummary::Auto),
         json!({"reasoning": {"effort": "high", "summary": "auto"}}),
     );
 }
@@ -174,9 +168,7 @@ fn reasoning_mode_matches_the_recorded_request() {
         &wire,
         CompletionRequest::new("Reply with exactly: OK")
             .reasoning(Effort::High)
-            .provider_options(responses(
-                OpenAiResponsesOptions::default().reasoning_mode(ReasoningMode::Pro),
-            )),
+            .provider_options(ProviderOptions::new().set(REASONING_MODE, ReasoningMode::Pro)),
     );
     assert_eq!(
         body,
@@ -200,9 +192,7 @@ fn reasoning_context_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(
-            OpenAiResponsesOptions::default().reasoning_context(ReasoningContext::CurrentTurn),
-        ),
+        ProviderOptions::new().set(REASONING_CONTEXT, ReasoningContext::CurrentTurn),
         json!({
             "reasoning": {"context": "current_turn"},
             "include": ["reasoning.encrypted_content"]
@@ -215,14 +205,14 @@ fn include_is_unioned_with_the_ciphertext() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default().reasoning(Effort::Low),
-        responses(OpenAiResponsesOptions::default().include([Include::FileSearchCallResults])),
+        ProviderOptions::new().set(INCLUDE, [Include::FileSearchCallResults]),
         json!({"include": ["file_search_call.results", "reasoning.encrypted_content"]}),
     );
 }
 
 #[test]
 fn conversation_reaches_the_body_and_continues_stored() {
-    let options = responses(OpenAiResponsesOptions::default().conversation("conv_1"));
+    let options = ProviderOptions::new().set(CONVERSATION, "conv_1");
     let wire = gpt_6();
     assert!(wire.continues_stored(&prompt().provider_options(options.clone())));
     assert!(!wire.continues_stored(&prompt()));
@@ -239,7 +229,7 @@ fn truncation_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(OpenAiResponsesOptions::default().truncation(Truncation::Auto)),
+        ProviderOptions::new().set(TRUNCATION, Truncation::Auto),
         json!({"truncation": "auto"}),
     );
 }
@@ -249,9 +239,9 @@ fn context_management_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(
-            OpenAiResponsesOptions::default()
-                .context_management([ContextManagement::compaction(Some(1000))]),
+        ProviderOptions::new().set(
+            CONTEXT_MANAGEMENT,
+            [ContextManagement::compaction(Some(1000))],
         ),
         json!({"context_management": [{"type": "compaction", "compact_threshold": 1000}]}),
     );
@@ -264,7 +254,7 @@ fn prompt_cache_comparison_joins_the_mapped_ttl() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default().cache(CacheRetention::Long),
-        responses(OpenAiResponsesOptions::default().prompt_cache_comparison("resp_0")),
+        ProviderOptions::new().set(PROMPT_CACHE_COMPARISON, "resp_0"),
         json!({"prompt_cache_options": {"ttl": "12h", "comparison_response_id": "resp_0"}}),
     );
 }
@@ -274,7 +264,7 @@ fn background_reaches_the_http_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(OpenAiResponsesOptions::default().background(true)),
+        ProviderOptions::new().set(BACKGROUND, true),
         json!({"background": true}),
     );
 }
@@ -285,7 +275,7 @@ fn background_reaches_the_http_body() {
 #[test]
 fn background_is_refused_on_a_websocket_session() {
     let wire = gpt_6();
-    let typed = responses(OpenAiResponsesOptions::default().background(true));
+    let typed = ProviderOptions::new().set(BACKGROUND, true);
 
     let error = wire
         .responses_request(
@@ -324,7 +314,7 @@ fn max_tool_calls_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(OpenAiResponsesOptions::default().max_tool_calls(3)),
+        ProviderOptions::new().set(MAX_TOOL_CALLS, 3),
         json!({"max_tool_calls": 3}),
     );
 }
@@ -334,7 +324,7 @@ fn max_tool_calls_reaches_the_body() {
 #[test]
 fn top_logprobs_is_checked_like_a_raw_key() {
     let wire = gpt_6();
-    let typed = responses(OpenAiResponsesOptions::default().top_logprobs(2));
+    let typed = ProviderOptions::new().set(TOP_LOGPROBS, 2);
     let strict = prompt()
         .provider_options(typed.clone())
         .reasoning(crate::completion::Effort::Medium);
@@ -368,9 +358,9 @@ fn access_programs_reaches_the_body() {
     assert_adds(
         &gpt_6(),
         GenerationOptions::default(),
-        responses(
-            OpenAiResponsesOptions::default()
-                .access_programs(AccessPrograms::cyber(CyberAccess::Standard)),
+        ProviderOptions::new().set(
+            ACCESS_PROGRAMS,
+            AccessPrograms::cyber(CyberAccess::Standard),
         ),
         json!({"access_programs": {"cyber": "standard"}}),
     );
@@ -382,7 +372,7 @@ fn raw_additional_params_beat_typed_provider_options() {
     let body = prepared_body_of(
         &gpt_6(),
         prompt()
-            .provider_options(shared(OpenAiShared::default().store(true)))
+            .provider_options(ProviderOptions::new().set(STORE, true))
             .additional_params(json!({"store": false})),
     );
     assert_eq!(body["store"], json!(false));
@@ -395,7 +385,7 @@ fn an_openai_entry_is_not_read_by_chatgpt() {
     assert_adds(
         &chatgpt(),
         GenerationOptions::default(),
-        shared(OpenAiShared::default().prompt_cache_key("k")),
+        ProviderOptions::new().set(PROMPT_CACHE_KEY, "k"),
         json!({}),
     );
 }
@@ -490,7 +480,7 @@ fn prompt_cache_options_reach_the_request_typed_and_through_additional_params() 
     let typed = body(
         &wire,
         GenerationOptions::default().cache(CacheRetention::Long),
-        responses(OpenAiResponsesOptions::default().prompt_cache_comparison("resp_0")),
+        ProviderOptions::new().set(PROMPT_CACHE_COMPARISON, "resp_0"),
     );
     let raw = prepared_body_of(
         &wire,
@@ -512,7 +502,7 @@ fn prompt_cache_options_serialize_at_request_top_level() {
     let body = body(
         &OpenAIConfig::new("test-key").responses(GPT_5_6),
         GenerationOptions::default().cache(CacheRetention::Long),
-        shared(OpenAiShared::default().prompt_cache_key("tenant:acme:v1")),
+        ProviderOptions::new().set(PROMPT_CACHE_KEY, "tenant:acme:v1"),
     );
     assert_eq!(body["prompt_cache_key"], json!("tenant:acme:v1"));
     assert_eq!(body["prompt_cache_options"]["ttl"], json!("12h"));

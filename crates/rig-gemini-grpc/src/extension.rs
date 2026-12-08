@@ -1,25 +1,25 @@
 //! Typed request options and reply extras for the Gemini gRPC API, keyed by
-//! `"gemini-grpc"`. Its options are the Gemini API's [`GeminiOptions`], of
-//! which the gRPC request sends the GenerateContent fields its proto
-//! declares: the wire refuses `store`, `labels` and a
-//! `HARM_CATEGORY_JAILBREAK` safety setting through the request's
-//! unsupported-option policy. [`GeminiGrpcExtras`] reads its reply.
+//! `"gemini-grpc"`. It takes the Gemini API's shared, `generationConfig` and
+//! GenerateContent keys, bound with `.on::<GeminiGrpcExt>()`, of which the
+//! gRPC request sends the ones its proto declares: the wire refuses `store`,
+//! `labels` and a `HARM_CATEGORY_JAILBREAK` safety setting through the
+//! request's unsupported-option policy. [`GeminiGrpcExtras`] reads its
+//! reply.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
+//! use rig_core::providers::gemini::extension as gemini;
 //! use rig_gemini_grpc::extension::GeminiGrpcExt;
 //!
-//! let request = CompletionRequest::new("hi").provider_option::<GeminiGrpcExt>(|o| {
-//!     o.generate_content(|g| g.generation_config(|c| c.top_k(40)))
-//! });
+//! let request = CompletionRequest::new("hi").opt(gemini::TOP_K.on::<GeminiGrpcExt>(), 40);
 //! # let _ = request;
 //! ```
 
-use rig_core::completion::{ProviderExtension, ReplyExtras};
+use rig_core::completion::{ProviderExtension, ReplyExtras, Supports};
 use rig_core::message::Api;
 use rig_core::providers::gemini::extension::{
-    CitationMetadata, GeminiExtras, GeminiOptions, GroundingMetadata, LogprobsResult,
-    ModalityTokenCount, PromptFeedback, SafetyRating,
+    CitationMetadata, GeminiExtras, GeminiGenerateContent, GeminiShared, GenerationConfig,
+    GroundingMetadata, LogprobsResult, ModalityTokenCount, PromptFeedback, SafetyRating,
 };
 use rig_core::serde::de::Error as _;
 use serde_json::Value;
@@ -27,15 +27,24 @@ use serde_json::Value;
 /// The API name of the gRPC route, the GenerateContent one.
 const API: &str = "gemini.generate_content";
 
-/// The Gemini gRPC API's extension: the Gemini API's [`GeminiOptions`] and
+/// The Gemini gRPC API's extension: the Gemini API's keys and
 /// [`GeminiGrpcExtras`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GeminiGrpcExt;
 
 impl ProviderExtension for GeminiGrpcExt {
     const PROVIDER: &'static str = crate::completion::PROVIDER_NAME;
-    type Options = GeminiOptions;
     type Extras = GeminiGrpcExtras;
+}
+
+impl Supports<GeminiShared> for GeminiGrpcExt {}
+
+impl Supports<GenerationConfig> for GeminiGrpcExt {
+    const SECTION: &'static str = API;
+}
+
+impl Supports<GeminiGenerateContent> for GeminiGrpcExt {
+    const SECTION: &'static str = API;
 }
 
 /// The Gemini gRPC API's reply fields rig does not normalize. A candidate

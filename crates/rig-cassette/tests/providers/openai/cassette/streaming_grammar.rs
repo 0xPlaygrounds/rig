@@ -24,11 +24,9 @@ use rig::streaming::StreamEvent;
 use serde_json::json;
 
 use rig::completion::Effort;
-use rig::providers::openai::extension::{Include, OpenAiOptions};
+use rig::providers::openai::extension::{INCLUDE, Include, STORE};
 
-use super::super::support::{
-    effort, openai_options, shared_options, stateless, with_openai_cassette,
-};
+use super::super::support::{effort, shared_options, stateless, with_openai_cassette};
 use crate::support::{
     ALPHA_SIGNAL_OUTPUT, Adder, AlphaSignal, BetaSignal, ORDERED_TOOL_STREAM_PREAMBLE,
     ORDERED_TOOL_STREAM_PROMPT, TWO_TOOL_STREAM_PREAMBLE, TWO_TOOL_STREAM_PROMPT,
@@ -293,9 +291,9 @@ async fn three_turn_tool_session_replays_rs_ids_across_turns() {
                  (do this carefully). Then call `lookup_harbor_label` exactly once. After \
                  the tool result arrives, answer with the count and the exact tool output.";
             let generation = effort(Effort::High);
-            let provider = openai_options(
-                OpenAiOptions::new().shared(|s| s.store(false)).responses(|r| r.include([Include::ReasoningEncryptedContent])),
-            );
+            let provider = rig::completion::ProviderOptions::new()
+                .set(STORE, false)
+                .set(INCLUDE, [Include::ReasoningEncryptedContent]);
 
             // Turn 1: forced tool work with encrypted reasoning.
             let request = CompletionRequest::new(FIRST_TURN_PROMPT)

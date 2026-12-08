@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::completion::provider_options::reply_field;
-use crate::completion::{ProviderExtension, ReplyExtras};
+use crate::completion::{ProviderExtension, ReplyExtras, ShellOptions};
 use crate::message::Api;
 
 /// xAI's extension marker.
@@ -23,8 +23,12 @@ pub struct XaiExt;
 
 impl ProviderExtension for XaiExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = XaiOptions;
     type Extras = XaiExtras;
+}
+
+// Temporary bridge: these options are still a shell.
+impl ShellOptions for XaiExt {
+    type Options = XaiOptions;
 }
 
 /// xAI's request options.

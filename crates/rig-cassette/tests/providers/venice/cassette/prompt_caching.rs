@@ -93,7 +93,7 @@ async fn prompt_cache_key_reaches_the_wire_and_is_stable() {
         }
         .with_provider_options(
             rig::completion::ProviderOptions::new()
-                .set::<rig::providers::venice::extension::VeniceExt>(|o| {
+                .shell::<rig::providers::venice::extension::VeniceExt>(|o| {
                     o.prompt_cache_key("rig-cache-conformance-venice")
                 }),
         );
