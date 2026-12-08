@@ -664,9 +664,9 @@ fn delete_session(
 }
 
 /// Removes the session in `deleting`, marked deleting while its launcher
-/// lock is held: destroys everything its store holds, atomically detaches
-/// its directory to a private trash path while still locked, then releases
-/// the lock and removes the trash directory. Running it again after a crash
+/// lock is held: destroys everything its store holds, then removes its
+/// directory as [`SessionDir::remove_locked`] does, detached to a private
+/// trash path while still locked. Running it again after a crash
 /// finishes it. A session in the layout before `rig-session/2` has nothing
 /// outside it.
 fn finish_delete(deleting: DeletingSession, stores: &StoreOpener) -> Result<(), SessionError> {
@@ -676,9 +676,7 @@ fn finish_delete(deleting: DeletingSession, stores: &StoreOpener) -> Result<(), 
         Err(SessionError::OldLayout) => {}
         Err(failure) => return Err(failure),
     }
-    let trash = session.detach_for_delete()?;
-    drop(lock);
-    rig_harness_protocol::fs::optional(fs::remove_dir_all(&trash))?;
+    session.remove_locked(lock)?;
     Ok(())
 }
 

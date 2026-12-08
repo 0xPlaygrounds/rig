@@ -94,15 +94,16 @@ pub fn sweep(home: &Home) {
         // written has no launcher lock, and a session being deleted
         // is finished by an agent, which can reach its store. One whose
         // agent logs hold anything is kept, though it is not marked.
-        let lock = session.launcher_lock();
-        if lock.exists()
-            && is_free(&lock)
-            && !session.is_saved()
-            && !session.holds_logs()
-            && !session.is_deleting()
-            && !session.is_deleting_trash()
-        {
-            fs::remove_dir_all(session.path()).ok();
+        if session.is_deleting_trash() {
+            continue;
+        }
+        // The lock is held from the check to the removal, so no program
+        // takes the session in between, and is never created here.
+        let Ok(Some(lock)) = session.hold_existing_lock() else {
+            continue;
+        };
+        if !session.is_deleting() {
+            session.discard_unsaved_locked(lock).ok();
         }
     }
 }

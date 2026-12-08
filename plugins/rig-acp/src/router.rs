@@ -489,11 +489,9 @@ impl Router {
 
     /// A new session in `cwd`, locked, with its directory written.
     fn new_session(&self, cwd: &Path) -> Result<(SessionId, File), Error> {
-        let (id, dir) = self.home.new_session().map_err(internal)?;
-        let lock = match dir.hold_existing() {
-            Ok(Some(lock)) => lock,
-            Ok(None) => return Err(internal(format!("session {id} is already running"))),
-            Err(error) => return Err(internal(error)),
+        let (id, dir, lock) = self.home.claim_new_session().map_err(internal)?;
+        let Some(lock) = lock else {
+            return Err(internal(format!("session {id} is already running")));
         };
         if let Err(error) = dir.set_working_directory(cwd) {
             cleanup_unsaved_locked(&self.home, &id, lock, &self.writer);

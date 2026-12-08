@@ -116,7 +116,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
     };
     // What the launcher this one replaced handed on, for the first start.
     let carried = std::mem::take(&mut launch.carry);
-    let (run, mut claimed, mut claim_notice, build_notice, build_failure, running) = {
+    let (run, claimed, mut claim_notice, build_notice, build_failure, running) = {
         let _typing = (terminal && !print)
             .then(|| TypeAhead::hold(&launch))
             .flatten();
@@ -125,14 +125,23 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
         // dead launcher are removed too.
         locks::sweep(home);
         let run = locks::hold_run(home)?;
-        let (claimed, claim_notice) = claim(home, start, launch.here.as_deref())?;
+        let resumes = matches!(start, Start::Resume(_));
+        let (claimed, claim_notice) = match claim(home, start, launch.here.as_deref()) {
+            Ok((claimed, notice)) => (Some(claimed), notice),
+            // The last build's reading of the command line named that
+            // session, and only the build that starts says whether it is
+            // resumed (below). Until then no session is claimed or made.
+            Err(_) if resumes => (None, None),
+            Err(failure) => return Err(failure),
+        };
+        let session = claimed.as_ref().map(|claimed| &claimed.id);
         let (failure, running) = if safe {
             build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
             let reloaded = carried.reason == Some(StartReason::Reloaded);
-            start_safe(&launch, &claimed.id, run.dir(), reloaded, output)?
+            start_safe(&launch, session, run.dir(), reloaded, output)?
         } else {
-            let failure = rebuild(&launch, &claimed.id, output, print)?;
-            (failure, select(&launch, &claimed.id, run.dir(), None)?)
+            let failure = rebuild(&launch, session, output, print)?;
+            (failure, select(&launch, session, run.dir(), None)?)
         };
         let failed = failure.as_ref().map(|failure| {
             format!("Building the agent failed, so the previous build is running: {failure}")
@@ -153,21 +162,24 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
     };
     let report = &running.current.description;
     let resume = report.resume(args);
-    if resume != asked {
+    let mut claimed = match claimed {
+        Some(claimed) if resume == asked => claimed,
         // Only the build says which of its options take a value, and so
-        // whether a word after one was `-r`.
-        let start = match start_of(home, resume.as_deref()) {
-            Ok(start) => start,
-            Err(why) => {
-                claimed.discard_if_unsaved(home);
-                return Ok(refused(&why));
-            }
-        };
-        let _lock = locks::hold_build_lock(home, output)?;
-        let (next, notice) = claim(home, start, launch.here.as_deref())?;
-        claimed.discard_if_unsaved(home);
-        (claimed, claim_notice) = (next, notice);
-    }
+        // whether a word after one was `-r`. A resume it confirms that
+        // could not be claimed before is refused by this claim, which
+        // makes no session.
+        earlier => {
+            let start = match start_of(home, resume.as_deref()) {
+                Ok(start) => start,
+                Err(why) => return Ok(refused(&why)),
+            };
+            let _lock = locks::hold_build_lock(home, output)?;
+            let (next, notice) = claim(home, start, launch.here.as_deref())?;
+            drop(earlier);
+            claim_notice = notice;
+            next
+        }
+    };
     let claim_notice = carry_on(&mut launch, carried, &mut claimed, claim_notice);
     let notice: Vec<String> = claim_notice.into_iter().chain(build_notice).collect();
     launch.carry.notice = (!notice.is_empty()).then(|| notice.join("\n"));
@@ -974,12 +986,14 @@ struct Claimed {
 
 impl Claimed {
     /// Persists any deferred working directory update while this launcher
-    /// holds the session lock.
+    /// holds the session lock. A session its agent removed meanwhile, as a
+    /// plugin's command that keeps none does, is left removed.
     fn commit_working_directory(&mut self, home: &Home) -> Result<()> {
-        if let Some(directory) = self.pending_directory.as_deref() {
-            home.session(&self.id).set_working_directory(directory)?;
-            self.pending_directory = None;
+        if let (Some(directory), Some(lock)) = (self.pending_directory.as_deref(), &self.lock) {
+            home.session(&self.id)
+                .set_working_directory_locked(lock, directory)?;
         }
+        self.pending_directory = None;
         Ok(())
     }
 
@@ -1058,10 +1072,8 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
             )
         }
         Start::New => {
-            let (id, session) = home.new_session()?;
-            let lock = session
-                .hold_existing()?
-                .ok_or_else(|| format!("session {id} is already running"))?;
+            let (id, _, lock) = home.claim_new_session()?;
+            let lock = lock.ok_or_else(|| format!("session {id} is already running"))?;
             (id, lock, None, StartReason::New)
         }
     };
@@ -1077,20 +1089,26 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
     };
     let session = home.session(&claimed.id);
     let mut moved = None;
-    let (directory, pending_directory) = match session.working_directory()? {
-        Some(directory) => (Some(directory), None),
-        None => {
-            if let Some(here) = here {
-                moved = session.saved_directory()?.map(|gone| {
-                    format!(
-                        "The session's directory {} is gone, so it runs in {}.",
-                        gone.display(),
-                        here.display()
-                    )
-                });
-            }
-            let here = here.map(Path::to_path_buf);
-            (here.clone(), here)
+    let (directory, pending_directory) = match (session.working_directory()?, here) {
+        (Some(directory), _) => (Some(directory), None),
+        (None, None) => (None, None),
+        // A new session's directory is this launcher's alone, so it says
+        // where it runs at once, for whatever reads it while it runs.
+        (None, Some(here)) if claimed.reason == StartReason::New => {
+            session.set_working_directory(here)?;
+            (Some(here.to_path_buf()), None)
+        }
+        // A resumed one keeps what it saved until its agent has started.
+        (None, Some(here)) => {
+            moved = session.saved_directory()?.map(|gone| {
+                format!(
+                    "The session's directory {} is gone, so it runs in {}.",
+                    gone.display(),
+                    here.display()
+                )
+            });
+            let here = here.to_path_buf();
+            (Some(here.clone()), Some(here))
         }
     };
     claimed.directory = directory;
@@ -1220,7 +1238,7 @@ fn read_secret(input: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
 /// was built from other settings.
 fn rebuild(
     launch: &Launch,
-    session: &SessionId,
+    session: Option<&SessionId>,
     output: BuildOutput,
     print: bool,
 ) -> Result<Option<BuildFailure>> {
@@ -1236,7 +1254,7 @@ fn rebuild(
     } else {
         Staging::OnlyNew
     };
-    let staged = home.staged_for(session);
+    let staged = staged_by(home, session);
     match build::compile(launch, &staged, staging, output, Some(header)) {
         Ok(()) => {
             match build::passed_over(home, &staged) {
@@ -1257,6 +1275,12 @@ fn rebuild(
             Ok(Some(failure))
         }
     }
+}
+
+/// Where a launcher stages the build it makes: for its `session` alone or,
+/// before it has claimed one, for any launcher, as `rig build` does.
+fn staged_by(home: &Home, session: Option<&SessionId>) -> PathBuf {
+    session.map_or_else(|| home.staged(), |session| home.staged_for(session))
 }
 
 /// The builds a launcher holds for its session: the one it starts, and
@@ -1330,16 +1354,18 @@ impl Drop for BuildRef {
 /// launcher, claimed as a trial, rolling back to `current` or else the good
 /// build; without one, `current`, else the good build. A staged path that
 /// is no program ([`starts_a_program`]), or cannot be looked at or read, is
-/// warned of and passed over. Call it
+/// warned of and passed over. A launcher that has claimed no session yet
+/// gives none, and no build is staged for it alone. Call it
 /// holding [`locks::hold_build_lock`], so the claims and the good build it
 /// reads are the ones it holds.
-fn select(
+fn select<'a>(
     launch: &Launch,
-    session: &SessionId,
+    session: impl Into<Option<&'a SessionId>>,
     run: &RunDir,
     current: Option<BuildRef>,
 ) -> Result<Running> {
     let home = &launch.home();
+    let own = session.into().map(|session| home.staged_for(session));
     let good = build::stamp_if_any(&home.good())?;
     let held_before = match current {
         Some(current) => Some(current),
@@ -1347,7 +1373,7 @@ fn select(
     };
     let shared = !held_before.as_ref().is_some_and(BuildRef::is_safe);
     let shared = shared.then(|| home.staged());
-    for staged in std::iter::once(home.staged_for(session)).chain(shared) {
+    for staged in own.into_iter().chain(shared) {
         let program = match fs::optional(fs::metadata(&staged)) {
             Ok(None) => continue,
             Ok(Some(metadata)) if metadata.is_file() => starts_a_program(&staged),
@@ -1431,14 +1457,16 @@ fn hold_good(launch: &Launch, run: &RunDir) -> Result<Option<BuildRef>> {
 /// this launcher's sweep removed it, so the reload's build starts as a
 /// trial that rolls back to the safe build. That build's failure is said
 /// on stderr as `output` says and returned; the safe build then runs.
+/// Without a `session` claimed yet, the reload's build is staged for any
+/// launcher ([`staged_by`]) and the safe build runs.
 fn start_safe(
     launch: &Launch,
-    session: &SessionId,
+    session: Option<&SessionId>,
     run: &RunDir,
     reloaded: bool,
     output: BuildOutput,
 ) -> Result<(Option<BuildFailure>, Running)> {
-    let staged = launch.home().staged_for(session);
+    let staged = staged_by(&launch.home(), session);
     let failure = reloaded
         .then(|| build::compile(launch, &staged, Staging::Always, output, None).err())
         .flatten();
@@ -1452,7 +1480,7 @@ fn start_safe(
 /// [`select`] for a safe start of `session`: the safe build
 /// ([`build::safe`]), held in `run`, or a build staged for `session` as a
 /// trial rolling back to it.
-fn select_safe(launch: &Launch, session: &SessionId, run: &RunDir) -> Result<Running> {
+fn select_safe(launch: &Launch, session: Option<&SessionId>, run: &RunDir) -> Result<Running> {
     let held = held(run)?;
     build::hold(&build::safe(&launch.home()), &held)?;
     let safe = BuildRef::new(launch, held, Role::Safe);

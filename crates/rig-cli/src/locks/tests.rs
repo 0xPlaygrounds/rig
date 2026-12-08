@@ -142,3 +142,32 @@ fn the_sweep_goes_on_past_a_run_directory_it_cannot_remove() {
         "(the stuck run kept, the killed session swept): {swept:?}"
     );
 }
+
+/// The sweep looks at a session only under that session's own lock, and
+/// makes none: a session another program holds, one still being written
+/// that has no lock yet, and one detached for deletion stay as they are,
+/// while a gone launcher's unsaved session, whose lock is free, goes.
+#[test]
+fn the_sweep_holds_a_sessions_lock_and_never_makes_one() {
+    let root = std::env::temp_dir().join(format!("rig-sweep-locked-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let left = (|| -> Result<_> {
+        let (killed, _, lock) = home.claim_new_session()?;
+        drop(lock);
+        let (running, _, _held) = home.claim_new_session()?;
+        let (writing, written) = home.new_session()?;
+        fs::write(written.path().join("part"), "x")?;
+        let (_, detached, lock) = home.claim_new_session()?;
+        let trash = detached.detach_for_delete()?;
+        drop(lock);
+        sweep(&home);
+        Ok((
+            [killed, running, writing].map(|id| home.session(&id).path().exists()),
+            trash.exists(),
+            written.launcher_lock().exists(),
+        ))
+    })();
+    fs::remove_dir_all(&root).ok();
+    assert_eq!(left.ok(), Some(([false, true, true], true, false)));
+}

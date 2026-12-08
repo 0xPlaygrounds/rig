@@ -1129,7 +1129,7 @@ fn as_reexecuted(home: &Home, next: &Launch, run: &RunDir) -> Result<Ended> {
     let (mut claimed, notice) = claim(home, start, launch.here.as_deref())?;
     launch.carry.notice = carry_on(&mut launch, carried, &mut claimed, notice);
     let running = if safe {
-        select_safe(&launch, &claimed.id, run)?
+        select_safe(&launch, Some(&claimed.id), run)?
     } else {
         select(&launch, &claimed.id, run, None)?
     };
@@ -2493,7 +2493,7 @@ fn safe_reload(name: &str, ready: bool, replace: bool) -> Result<(String, String
         )?;
         let mut launch = at(&home, &launcher)?;
         let (claimed, _) = claim(&home, Start::Resume(session), Some(home.root()))?;
-        let running = select_safe(&launch, &claimed.id, run.dir())?;
+        let running = select_safe(&launch, Some(&claimed.id), run.dir())?;
         launch.carry.notice = running.current.is_safe().then(|| SAFE_NOTICE.to_owned());
         let ended = run_agent(
             &mut launch,
@@ -2588,7 +2588,7 @@ fn a_reload_re_executed_from_safe_mode_builds_the_users_plugins_again() {
         let start = |reloaded: bool| -> Result<_> {
             fs::optional(fs::remove_file(home.build_log()))?;
             let (failure, running) =
-                start_safe(&launch, &session, run.dir(), reloaded, BuildOutput::LogOnly)?;
+                start_safe(&launch, Some(&session), run.dir(), reloaded, BuildOutput::LogOnly)?;
             let log = fs::optional(fs::read_to_string(home.build_log()))?.unwrap_or_default();
             Ok((
                 failure.map(|failure| failure.reason),
@@ -2851,4 +2851,122 @@ fn a_resume_refused_by_agent_or_failed_to_spawn_leaves_cwd_untouched() {
             Some(here),
         ))
     );
+}
+
+/// A new session says where it runs as soon as it is claimed, so whatever
+/// lists or reads it while it runs finds its directory.
+#[test]
+fn a_new_session_says_where_it_runs_at_once() {
+    let root = std::env::temp_dir().join(format!("rig-new-cwd-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let here = root.join("here");
+    let outcome = (|| -> Result<_> {
+        fs::create_dir_all(&here)?;
+        let (claimed, _) = claim(&home, Start::New, Some(&here))?;
+        let saved = home.session(&claimed.id).saved_directory()?;
+        Ok((
+            saved,
+            claimed.directory.clone(),
+            claimed.pending_directory.clone(),
+        ))
+    })();
+    fs::remove_dir_all(&root).ok();
+    let outcome = outcome.map_err(|why| why.to_string());
+    assert_eq!(outcome, Ok((Some(here.clone()), Some(here), None)));
+}
+
+/// A resumed session whose saved directory is gone, removed by its agent
+/// before it quit, as a plugin's command that keeps no session does, is not
+/// made again by the working directory the launcher writes after the run.
+#[cfg(unix)]
+#[test]
+fn a_resumed_session_its_agent_removed_is_not_recreated() {
+    let root = std::env::temp_dir().join(format!("rig-removed-resume-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let (gone, here) = (root.join("gone"), root.join("here"));
+    let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"; exit 0; }\n\
+                 rm -rf \"$RIG_HOME/sessions/$RIG_SESSION\"\nexit 0";
+    let outcome = (|| -> Result<_> {
+        fs::create_dir_all(&here)?;
+        let saved = || -> Result<_> {
+            let (id, session) = home.new_session()?;
+            session.mark_saved()?;
+            session.set_working_directory(&gone)?;
+            Ok((id, session))
+        };
+        let (id, session) = saved()?;
+        let (mut claimed, _) = claim(&home, Start::Resume(id), Some(&here))?;
+        let pending = claimed.pending_directory.clone();
+        fs::remove_dir_all(session.path())?;
+        claimed.commit_working_directory(&home)?;
+        let committed = session.path().exists();
+        drop(claimed);
+
+        let (id, session) = saved()?;
+        let launch = launch_with_stub_build(&home, Some(&here), agent)?;
+        let code = run(
+            launch,
+            &["--resume".to_owned(), id.as_str().to_owned()],
+            false,
+        )?;
+        Ok((pending, committed, code, session.path().exists()))
+    })();
+    fs::remove_dir_all(&root).ok();
+    let outcome = outcome.map_err(|why| why.to_string());
+    assert_eq!(outcome, Ok((Some(here), false, ExitCode::SUCCESS, false)));
+}
+
+/// A word the last report reads as `--resume` of a session another rig has
+/// open, because that report does not know the option before it takes a
+/// value, is not refused before the build that starts reads the command
+/// line: the run starts a new session. A resume that build confirms is
+/// still refused, and neither leaves a session directory behind.
+#[cfg(unix)]
+#[test]
+fn a_resume_only_the_last_report_reads_is_not_refused_for_a_locked_session() {
+    let root = std::env::temp_dir().join(format!("rig-misread-resume-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let here = root.join("here");
+    let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\nflag\\tnote\\tTEXT\\tAdd a note\\n' > \"$RIG_DESCRIBE\"; exit 0; }\nexit 0";
+    let outcome = (|| -> Result<_> {
+        fs::create_dir_all(&here)?;
+        let (id, session) = home.new_session()?;
+        session.mark_saved()?;
+        let _lock = session.hold_existing()?.ok_or("held elsewhere")?;
+        let sessions = || -> Result<Vec<String>> {
+            Ok(fs::read_dir(home.sessions())?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .collect())
+        };
+        let launch = launch_with_stub_build(&home, Some(&here), agent)?;
+        // No report is kept for the build yet, so the scan before it reads
+        // `--note` as taking no value and the next word as a resume.
+        let misread = AgentDescription::default();
+        let value = format!("--resume={id}");
+        let asked = misread.resume(&["--note", &value]);
+        let noted = run(launch, &["--note".to_owned(), value], false)?;
+        let after_note = sessions()?;
+        let launch = launch_with_stub_build(&home, Some(&here), agent)?;
+        let resumed = run(launch, &["--resume".to_owned(), id.to_string()], false);
+        Ok((
+            asked == Some(id.to_string()),
+            noted,
+            after_note,
+            resumed.is_err(),
+            sessions()?,
+            id.to_string(),
+        ))
+    })();
+    fs::remove_dir_all(&root).ok();
+    let outcome = outcome.map_err(|why| why.to_string());
+    let Ok((asked, noted, after_note, refused, after_resume, id)) = outcome else {
+        return assert!(outcome.is_ok(), "{outcome:?}");
+    };
+    assert!(asked, "the last report must read the word as a resume");
+    assert_eq!(noted, ExitCode::SUCCESS);
+    assert!(refused, "a confirmed resume of a locked session must fail");
+    assert_eq!((after_note, after_resume), (vec![id.clone()], vec![id]));
 }
