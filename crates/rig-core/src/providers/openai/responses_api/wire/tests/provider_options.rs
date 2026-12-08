@@ -505,7 +505,6 @@ fn prompt_cache_options_serialize_at_request_top_level() {
 
 // ── extras from recorded replies ───────────────────────────────────────
 
-/// The value `key` reads from `response`.
 /// The recorded pro-mode reply: its tier, effective reasoning, retention,
 /// message phase and payer. A Chat key reads nothing from it.
 #[tokio::test]

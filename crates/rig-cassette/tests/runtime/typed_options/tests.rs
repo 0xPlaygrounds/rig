@@ -1530,7 +1530,13 @@ mod typed_extras_unary {
             openrouter_reply.extra(reply::COST).ok().flatten(),
             Some(2.7e-6)
         );
-        assert_eq!(read(reply::NATIVE_FINISH_REASON).as_deref(), Some("stop"));
+        assert_eq!(
+            openrouter_reply
+                .extra(reply::NATIVE_FINISH_REASON)
+                .expect("the field reads")
+                .as_deref(),
+            Some("stop")
+        );
         assert!(matches!(
             openrouter_reply.extra(deepseek_keys::PROMPT_CACHE_HIT_TOKENS),
             Ok(None)
@@ -1706,12 +1712,12 @@ mod typed_extras_streamed {
     async fn the_same_extras_from_streamed_recordings() {
         let fields = |response: CompletionResponse| {
             let text = [
-                reply::PROVIDER,
-                reply::NATIVE_FINISH_REASON,
-                reply::SERVICE_TIER,
-                reply::SYSTEM_FINGERPRINT,
+                response.extra(reply::PROVIDER),
+                response.extra(reply::NATIVE_FINISH_REASON),
+                response.extra(reply::SERVICE_TIER),
+                response.extra(reply::SYSTEM_FINGERPRINT),
             ]
-            .map(|key| response.extra(key).expect("the field reads"));
+            .map(|field| field.expect("the field reads"));
             (text, response.extra(reply::COST).expect("the field reads"))
         };
         let from_stream = fields(

@@ -361,10 +361,10 @@ pub mod reply {
         if block.get("type").and_then(Value::as_str) != Some("fallback") {
             return Ok(None);
         }
-        Ok(block
-            .pointer("/to/model")
-            .and_then(Value::as_str)
-            .map(str::to_owned))
+        match block.pointer("/to/model") {
+            None | Some(Value::Null) => Ok(None),
+            Some(model) => crate::json_utils::from_value::<String>(model).map(Some),
+        }
     }
 }
 

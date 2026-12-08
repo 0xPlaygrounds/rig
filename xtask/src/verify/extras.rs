@@ -31,7 +31,7 @@ use super::guards::{
 const EXTENSION: &str = "extension";
 
 /// The names only extension modules may use.
-const EXTENSION_TRAITS: &[&str] = &["ProviderExtension"];
+const EXTENSION_TRAITS: &[&str] = &["ProviderExtension", "ExtraKey", "Extra", "BoundExtra"];
 
 /// The types whose values only the completion fold and `Text` build.
 const CITATION_TYPES: &[&str] = &["Citation", "Span"];

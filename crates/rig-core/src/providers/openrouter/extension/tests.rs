@@ -236,7 +236,6 @@ fn model_fallbacks_survive_a_streaming_encode() {
     assert_eq!(body["stream"], true);
 }
 
-/// The value `key` reads from `reply`.
 #[tokio::test]
 async fn chat_extras_from_a_unary_recording() {
     let reply = reply_of(
@@ -312,12 +311,11 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
 
     let fields = |reply: crate::completion::CompletionResponse| {
         let text = [
-            reply::PROVIDER,
-            reply::NATIVE_FINISH_REASON,
-            reply::SERVICE_TIER,
-            reply::SYSTEM_FINGERPRINT,
-        ]
-        .map(|key| extra_of(&reply, key));
+            extra_of(&reply, reply::PROVIDER),
+            extra_of(&reply, reply::NATIVE_FINISH_REASON),
+            extra_of(&reply, reply::SERVICE_TIER),
+            extra_of(&reply, reply::SYSTEM_FINGERPRINT),
+        ];
         let values = [
             reply::PROMPT_TOKENS_DETAILS,
             reply::SERVER_TOOL_USE_DETAILS,
@@ -360,6 +358,55 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
     assert_eq!(provider.as_deref(), Some("Azure"));
     assert_eq!(streamed.2, Some(2.7e-6));
     assert_eq!(native_finish_reason.as_deref(), Some("stop"));
+}
+
+/// One document read on each route: the shared keys read on both, and each
+/// route-only key only on its own route.
+#[test]
+fn route_only_keys_read_on_their_route_alone() {
+    use crate::test_utils::provider_extensions::raw_reply;
+
+    let raw = json!({
+        "provider": "Azure",
+        "service_tier": "default",
+        "system_fingerprint": "fp_1",
+        "usage": {
+            "cost": 0.5,
+            "prompt_tokens_details": {"cached_tokens": 1},
+            "input_tokens_details": {"cached_tokens": 2}
+        }
+    });
+    let chat = raw_reply("openai.chat", "openrouter", raw.clone());
+    let responses = raw_reply("openai.responses", "openrouter", raw);
+    for reply in [&chat, &responses] {
+        assert_eq!(extra_of(reply, reply::COST), Some(0.5));
+        assert_eq!(extra_of(reply, reply::PROVIDER).as_deref(), Some("Azure"));
+        assert_eq!(
+            extra_of(reply, reply::SERVICE_TIER).as_deref(),
+            Some("default")
+        );
+    }
+    assert_eq!(
+        extra_of(&chat, reply::SYSTEM_FINGERPRINT).as_deref(),
+        Some("fp_1")
+    );
+    assert_eq!(
+        extra_of(&chat, reply::PROMPT_TOKENS_DETAILS),
+        Some(json!({"cached_tokens": 1}))
+    );
+    assert!(matches!(chat.extra(reply::INPUT_TOKENS_DETAILS), Ok(None)));
+    assert_eq!(
+        extra_of(&responses, reply::INPUT_TOKENS_DETAILS),
+        Some(json!({"cached_tokens": 2}))
+    );
+    assert!(matches!(
+        responses.extra(reply::SYSTEM_FINGERPRINT),
+        Ok(None)
+    ));
+    assert!(matches!(
+        responses.extra(reply::PROMPT_TOKENS_DETAILS),
+        Ok(None)
+    ));
 }
 
 /// A threshold refuses a short array and a repeated percentile, and reads

@@ -517,12 +517,36 @@ impl ProviderPreferences {
     }
 }
 
+/// The reply keys OpenRouter returns on Chat Completions only.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenRouterChat(());
+
+impl Supports<OpenRouterChat> for OpenRouterExt {
+    const SECTION: &'static str = "openai.chat";
+}
+
+impl OptionSchema for OpenRouterChat {
+    type Provider = OpenRouterExt;
+}
+
+/// The reply keys OpenRouter returns on Responses only.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenRouterResponses(());
+
+impl Supports<OpenRouterResponses> for OpenRouterExt {
+    const SECTION: &'static str = "openai.responses";
+}
+
+impl OptionSchema for OpenRouterResponses {
+    type Provider = OpenRouterExt;
+}
+
 /// OpenRouter's reply keys. Each reads `None` when the reply lacks its
-/// field, as the route that does not return it does.
+/// field, and on a route other than the one its doc names.
 pub mod reply {
     use serde_json::{Map, Value};
 
-    use super::OpenRouterShared;
+    use super::{OpenRouterChat, OpenRouterResponses, OpenRouterShared};
     use crate::completion::Extra;
 
     /// `provider`: the upstream provider that served the request.
@@ -530,16 +554,16 @@ pub mod reply {
         Extra::new(OpenRouterShared(()), &["provider"]);
     /// The first choice's `native_finish_reason` on Chat: the upstream
     /// provider's own finish reason.
-    pub const NATIVE_FINISH_REASON: Extra<OpenRouterShared, String> = Extra::new(
-        OpenRouterShared(()),
+    pub const NATIVE_FINISH_REASON: Extra<OpenRouterChat, String> = Extra::new(
+        OpenRouterChat(()),
         &["choices", "0", "native_finish_reason"],
     );
     /// `service_tier`: the service tier that served the request.
     pub const SERVICE_TIER: Extra<OpenRouterShared, String> =
         Extra::new(OpenRouterShared(()), &["service_tier"]);
     /// `system_fingerprint` on Chat: the upstream backend's fingerprint.
-    pub const SYSTEM_FINGERPRINT: Extra<OpenRouterShared, String> =
-        Extra::new(OpenRouterShared(()), &["system_fingerprint"]);
+    pub const SYSTEM_FINGERPRINT: Extra<OpenRouterChat, String> =
+        Extra::new(OpenRouterChat(()), &["system_fingerprint"]);
     /// `usage.cost`: the request's cost in credits.
     pub const COST: Extra<OpenRouterShared, f64> =
         Extra::new(OpenRouterShared(()), &["usage", "cost"]);
@@ -552,22 +576,22 @@ pub mod reply {
     pub const IS_BYOK: Extra<OpenRouterShared, bool> =
         Extra::new(OpenRouterShared(()), &["usage", "is_byok"]);
     /// `usage.prompt_tokens_details` on Chat.
-    pub const PROMPT_TOKENS_DETAILS: Extra<OpenRouterShared, Value> =
-        Extra::new(OpenRouterShared(()), &["usage", "prompt_tokens_details"]);
+    pub const PROMPT_TOKENS_DETAILS: Extra<OpenRouterChat, Value> =
+        Extra::new(OpenRouterChat(()), &["usage", "prompt_tokens_details"]);
     /// `usage.input_tokens_details` on Responses.
-    pub const INPUT_TOKENS_DETAILS: Extra<OpenRouterShared, Value> =
-        Extra::new(OpenRouterShared(()), &["usage", "input_tokens_details"]);
+    pub const INPUT_TOKENS_DETAILS: Extra<OpenRouterResponses, Value> =
+        Extra::new(OpenRouterResponses(()), &["usage", "input_tokens_details"]);
     /// `usage.server_tool_use_details` on Chat: server tool usage, such as
     /// web searches.
-    pub const SERVER_TOOL_USE_DETAILS: Extra<OpenRouterShared, Value> =
-        Extra::new(OpenRouterShared(()), &["usage", "server_tool_use_details"]);
+    pub const SERVER_TOOL_USE_DETAILS: Extra<OpenRouterChat, Value> =
+        Extra::new(OpenRouterChat(()), &["usage", "server_tool_use_details"]);
     /// `openrouter_metadata` on Chat: OpenRouter's routing metadata.
-    pub const OPENROUTER_METADATA: Extra<OpenRouterShared, Value> =
-        Extra::new(OpenRouterShared(()), &["openrouter_metadata"]);
+    pub const OPENROUTER_METADATA: Extra<OpenRouterChat, Value> =
+        Extra::new(OpenRouterChat(()), &["openrouter_metadata"]);
     /// The first choice's `message.annotations` on Chat, such as URL
     /// citations.
-    pub const ANNOTATIONS: Extra<OpenRouterShared, Vec<Value>> = Extra::new(
-        OpenRouterShared(()),
+    pub const ANNOTATIONS: Extra<OpenRouterChat, Vec<Value>> = Extra::new(
+        OpenRouterChat(()),
         &["choices", "0", "message", "annotations"],
     );
 }

@@ -439,7 +439,16 @@ fn on(raw: Value) -> CompletionResponse {
     )
 }
 
-/// The value `key` reads from `response`.
+/// A leading fallback block whose model is not a string fails the read;
+/// another leading block reads `None`.
+#[test]
+fn a_mistyped_fallback_model_fails_the_read() {
+    let mistyped = on(json!({"content": [{"type": "fallback", "to": {"model": 17}}]}));
+    assert!(mistyped.extra(reply::FALLBACK_MODEL).is_err());
+    let text = on(json!({"content": [{"type": "text", "text": "hi"}]}));
+    assert!(matches!(text.extra(reply::FALLBACK_MODEL), Ok(None)));
+}
+
 /// Extras belong to the provider and route that produced the reply.
 #[test]
 fn extras_are_none_for_another_provider_or_route() {

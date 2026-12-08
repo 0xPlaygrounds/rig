@@ -637,7 +637,7 @@ fn reply(provider: &str, raw: Value) -> CompletionResponse {
 const COST: Extra<FakeShared, f64> = Extra::new(FakeShared(()), &["usage", "cost"]);
 const FIRST_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "0"]);
 const ALL_TAGS: Extra<FakeShared, Vec<String>> = Extra::new(FakeShared(()), &["tags"]);
-const CHAT_ONLY: Extra<FakeChat, String> = Extra::new(FakeChat(()), &["usage", "cost"]);
+const CHAT_ONLY: Extra<FakeChat, String> = Extra::new(FakeChat(()), &["other"]);
 const TAG_COUNT: Extra<FakeShared, usize> =
     Extra::with_decoder(FakeShared(()), &["tags"], |tags| {
         Ok(tags.as_array().map(Vec::len))
@@ -656,7 +656,7 @@ fn a_reply_key_reads_its_field_of_its_providers_reply_on_its_routes() {
     assert_eq!(own.extra(COST.on::<Fake>()).ok().flatten(), Some(0.25));
     assert_eq!(own.extra(FIRST_TAG).ok().flatten().as_deref(), Some("a"));
     assert_eq!(own.extra(TAG_COUNT).ok().flatten(), Some(2));
-    assert_eq!(own.extra(CHAT_ONLY).ok().flatten(), None);
+    assert!(matches!(own.extra(CHAT_ONLY), Ok(None)));
     assert!(matches!(own.extra(COST.on::<Other>()), Ok(None)));
     assert_eq!(
         reply("other", json!({"usage": {"cost": 0.5}}))
@@ -671,16 +671,44 @@ fn a_reply_key_reads_its_field_of_its_providers_reply_on_its_routes() {
         json!({"usage": null}),
         json!({"usage": {"cost": null}}),
     ] {
-        assert_eq!(reply("fake", raw).extra(COST).ok().flatten(), None);
+        assert!(matches!(reply("fake", raw).extra(COST), Ok(None)));
     }
     let empty = reply("fake", json!({"tags": []}));
-    assert_eq!(empty.extra(ALL_TAGS).ok().flatten(), None);
-    assert_eq!(empty.extra(FIRST_TAG).ok().flatten(), None);
+    assert!(matches!(empty.extra(ALL_TAGS), Ok(None)));
+    assert!(matches!(empty.extra(FIRST_TAG), Ok(None)));
+    assert!(matches!(empty.extra(TAG_COUNT), Ok(None)));
+    assert!(matches!(
+        reply("fake", json!({"usage": "bad"})).extra(COST),
+        Ok(None)
+    ));
     assert!(
         reply("fake", json!({"usage": {"cost": "free"}}))
             .extra(COST)
             .is_err()
     );
+}
+
+const ODD_KEY: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["a~b", "c/d"]);
+const LEADING_ZERO: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "01"]);
+const SIGNED: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "+1"]);
+const SECOND_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "1"]);
+
+/// A path segment is an object key as written, `~` and `/` included, and
+/// indexes a list only as an RFC 6901 array index.
+#[test]
+fn a_reply_key_reads_literal_keys_and_only_canonical_indices() {
+    let odd = reply("fake", json!({"a~b": {"c/d": "found"}}));
+    assert_eq!(odd.extra(ODD_KEY).ok().flatten().as_deref(), Some("found"));
+    let tags = reply("fake", json!({"tags": ["a", "b"]}));
+    assert_eq!(tags.extra(SECOND_TAG).ok().flatten().as_deref(), Some("b"));
+    assert!(matches!(tags.extra(LEADING_ZERO), Ok(None)));
+    assert!(matches!(tags.extra(SIGNED), Ok(None)));
+    let keyed = reply("fake", json!({"tags": {"01": "x", "+1": "y"}}));
+    assert_eq!(
+        keyed.extra(LEADING_ZERO).ok().flatten().as_deref(),
+        Some("x")
+    );
+    assert_eq!(keyed.extra(SIGNED).ok().flatten().as_deref(), Some("y"));
 }
 
 /// A request and what carries one stay unwind safe with provider options

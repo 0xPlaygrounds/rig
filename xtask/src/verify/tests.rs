@@ -878,6 +878,35 @@ fn a_decoder_names_no_extension_trait_in_any_import_form() {
 }
 
 #[test]
+fn a_decoder_reads_no_reply_key_through_a_generic_helper() {
+    for source in [
+        "use crate::completion::ExtraKey;
+         fn read(response: &CompletionResponse, key: impl ExtraKey) { let _ = response.extra(key); }",
+        "fn read<K: crate::completion::ExtraKey>(response: &CompletionResponse, key: K) {
+             let _ = response.extra(key);
+         }",
+        "use crate::completion::{BoundExtra, Extra};
+         fn read<S, V>(key: Extra<S, V>, bound: BoundExtra<S, V>) {}",
+    ] {
+        assert!(!decoding(CHAT, source).is_empty(), "{source}");
+    }
+    // A test module reads reply keys freely.
+    assert_eq!(
+        decoding(
+            CHAT,
+            "#[cfg(test)]
+             mod tests {
+                 use crate::completion::ExtraKey;
+                 fn read(response: &CompletionResponse, key: impl ExtraKey) {
+                     let _ = response.extra(key);
+                 }
+             }",
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
 fn a_decoder_writes_no_citation_past_the_fold() {
     for source in [
         "use crate::message::Citation;

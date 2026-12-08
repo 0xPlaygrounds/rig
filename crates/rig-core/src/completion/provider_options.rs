@@ -6,7 +6,7 @@
 //! [`Supports`], which names the section it reads them from, so a gateway or
 //! a companion crate reuses another provider's keys without copying them.
 //! A provider's reply keys live in its extension's `reply` submodule
-//! (`openai::reply::SERVICE_TIER`), beside request keys that may share a
+//! (`openai::extension::reply::SERVICE_TIER`), beside request keys that may share a
 //! name, and are read with
 //! [`CompletionResponse::extra`](crate::completion::CompletionResponse::extra).
 //!
@@ -308,13 +308,9 @@ impl<P, K, V> fmt::Debug for BoundMapOpt<P, K, V> {
 /// How a reply key reads the value found at its path.
 type Decoder<V> = fn(&Value) -> Result<Option<V>, serde_json::Error>;
 
-/// `value` as a `V`: `None` for an empty list, which a unary body may state
-/// where the document a stream rebuilds omits it.
+/// `value` as a `V`.
 fn decode_serde<V: DeserializeOwned>(value: &Value) -> Result<Option<V>, serde_json::Error> {
-    match value {
-        Value::Array(items) if items.is_empty() => Ok(None),
-        value => crate::json_utils::from_value(value).map(Some),
-    }
+    crate::json_utils::from_value(value).map(Some)
 }
 
 /// A typed reply key of schema `S`: the value of type `V` at `path` in a
@@ -357,8 +353,9 @@ impl<S: Copy, V: DeserializeOwned> Extra<S, V> {
 }
 
 impl<S: Copy, V> Extra<S, V> {
-    /// The reply key of `schema` at `path`, whose present, non-`null` value
-    /// `decode` reads. For a value derived from what is at `path`.
+    /// The reply key of `schema` at `path`, whose present value `decode`
+    /// reads unless it is `null` or an empty list. For a value derived from
+    /// what is at `path`.
     pub(crate) const fn with_decoder(
         _schema: S,
         path: &'static [&'static str],
@@ -535,7 +532,10 @@ impl<P: ProviderExtension, V> sealed::SealedExtra for BoundExtra<P, V> {
 
 /// The value `key` reads from `raw`, a reply of `provider` on route `api`:
 /// `None` when the key belongs to another provider or another route, or
-/// when the value is absent or `null`.
+/// when the value is absent, `null` or an empty list, which a unary body
+/// may state where the document a stream rebuilds omits it. A segment
+/// indexes a list only as an RFC 6901 array index: `0`, or digits with no
+/// leading zero or sign.
 ///
 /// # Errors
 ///
@@ -555,12 +555,26 @@ pub(crate) fn read_extra<K: ExtraKey>(
         .iter()
         .try_fold(raw, |value, segment| match value {
             Value::Object(map) => map.get(*segment),
-            Value::Array(items) => segment.parse::<usize>().ok().and_then(|at| items.get(at)),
+            Value::Array(items) => array_index(segment).and_then(|at| items.get(at)),
             _ => None,
         });
     match found {
         None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) if items.is_empty() => Ok(None),
         Some(found) => key.decode(found),
+    }
+}
+
+/// `segment` as an RFC 6901 array index: `0`, or ASCII digits starting
+/// with `1` to `9`.
+fn array_index(segment: &str) -> Option<usize> {
+    let canonical = segment == "0"
+        || (segment.starts_with(|c: char| matches!(c, '1'..='9'))
+            && segment.bytes().all(|b| b.is_ascii_digit()));
+    if canonical {
+        segment.parse().ok()
+    } else {
+        None
     }
 }
 

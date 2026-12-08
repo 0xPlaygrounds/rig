@@ -11,7 +11,7 @@ use crate::completion::{CompletionRequest, ProviderOptions};
 use crate::providers::openai::extension::{self as openai, OpenAiExt};
 use crate::providers::openai::wire::{AZURE, Chat, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, raw_reply, recorded_reply, reply_of,
 };
 
 fn chat_wire(api_version: &str) -> Chat {
@@ -95,5 +95,36 @@ async fn extras_from_a_recorded_content_filtered_reply() {
             .flatten()
             .and_then(|details| details.rejected_prediction_tokens),
         Some(0)
+    );
+}
+
+/// `SERVICE_TIER` reads on an Azure Responses reply too; the content filter
+/// keys read on Chat alone.
+#[test]
+fn service_tier_reads_on_responses_and_filters_on_chat_alone() {
+    let raw = json!({
+        "service_tier": "default",
+        "prompt_filter_results": [{"prompt_index": 0}]
+    });
+    let responses = raw_reply("openai.responses", AzureExt::PROVIDER, raw.clone());
+    assert_eq!(
+        responses
+            .extra(reply::SERVICE_TIER)
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("default")
+    );
+    assert!(matches!(
+        responses.extra(reply::PROMPT_FILTER_RESULTS),
+        Ok(None)
+    ));
+    let chat = raw_reply("openai.chat", AzureExt::PROVIDER, raw);
+    assert_eq!(
+        chat.extra(reply::PROMPT_FILTER_RESULTS)
+            .ok()
+            .flatten()
+            .map(|results| results.len()),
+        Some(1)
     );
 }

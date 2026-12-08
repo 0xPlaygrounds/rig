@@ -89,8 +89,8 @@ pub const PROMPT_CACHE_KEY: Opt<OpenAiShared, String> =
 pub const SAFETY_IDENTIFIER: Opt<OpenAiShared, String> =
     Opt::new(OpenAiShared(()), &["safety_identifier"]);
 
-/// The reply fields both OpenAI routes return. Azure reads them on its
-/// one route.
+/// The reply fields both OpenAI routes return. Azure reads them on both
+/// as well.
 #[derive(Clone, Copy, Debug)]
 pub struct OpenAiReply(());
 
@@ -174,10 +174,14 @@ pub mod reply {
         Extra::with_decoder(OpenAiResponsesReply(()), &["output"], phases);
 
     fn phases(output: &Value) -> Result<Option<Vec<ItemPhase>>, serde_json::Error> {
-        let phases = output
-            .as_array()
-            .into_iter()
-            .flatten()
+        let Some(items) = output.as_array() else {
+            return Err(serde::de::Error::invalid_type(
+                serde::de::Unexpected::Other("a value other than a list"),
+                &"a list of output items",
+            ));
+        };
+        let phases = items
+            .iter()
             .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
             .map(ItemPhase::deserialize)
             .collect::<Result<Vec<_>, _>>()?;

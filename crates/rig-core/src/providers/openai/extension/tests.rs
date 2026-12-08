@@ -235,6 +235,22 @@ fn a_text_reasoning_reads_as_no_reasoning() {
     assert_eq!(extra_of(&reply, reply::PHASES), None);
 }
 
+/// An `output` that is not a list fails the phases read; a list with no
+/// message reads `None`.
+#[test]
+fn phases_fail_on_an_output_that_is_not_a_list() {
+    use crate::test_utils::provider_extensions::raw_reply;
+
+    let mistyped = raw_reply("openai.responses", "openai", json!({"output": {}}));
+    assert!(mistyped.extra(reply::PHASES).is_err());
+    let reasoning = raw_reply(
+        "openai.responses",
+        "openai",
+        json!({"output": [{"type": "reasoning"}]}),
+    );
+    assert!(matches!(reasoning.extra(reply::PHASES), Ok(None)));
+}
+
 /// A stream's `raw` is the unary document, so the extras of the recorded
 /// stream equal those of the recorded unary answer of the same prompt.
 #[tokio::test]

@@ -15,7 +15,9 @@
 
 use serde_json::Value;
 
-use crate::completion::{BoundMapOpt, BoundOpt, Opt, OptionSchema, ProviderExtension, Supports};
+use crate::completion::{
+    BoundMapOpt, BoundOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports,
+};
 use crate::providers::openai::extension::{
     self as openai, AudioOutput, Modality, OpenAiChat, OpenAiReply, Prediction, WebSearchOptions,
 };
@@ -70,11 +72,12 @@ pub const WEB_SEARCH_OPTIONS: BoundOpt<AzureExt, WebSearchOptions> =
 pub const DATA_SOURCES: Opt<AzureChat, Vec<Value>> = Opt::new(AzureChat(()), &["data_sources"]);
 
 impl Supports<OpenAiReply> for AzureExt {
-    const SECTION: &'static str = "openai.chat";
+    const SECTION: &'static str = SHARED;
 }
 
-/// Azure OpenAI's reply keys: OpenAI's Chat ones bound to [`AzureExt`],
-/// and Azure's content filter verdicts.
+/// Azure OpenAI's reply keys: OpenAI's bound to [`AzureExt`], and Azure's
+/// content filter verdicts. [`SERVICE_TIER`](reply::SERVICE_TIER) reads on
+/// Chat and Responses replies; the others read on Chat alone.
 pub mod reply {
     use serde_json::Value;
 
