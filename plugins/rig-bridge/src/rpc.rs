@@ -36,9 +36,10 @@ impl From<RpcError> for String {
     }
 }
 
-/// What a response says: its result, or how the program refused.
+/// What a response says: its result, or how the program refused. An
+/// `error` that is null is none.
 pub(crate) fn parse_response(message: &Value) -> Result<Value, RpcError> {
-    let Some(error) = message.get("error") else {
+    let Some(error) = message.get("error").filter(|error| !error.is_null()) else {
         return Ok(message.get("result").cloned().unwrap_or(Value::Null));
     };
     let code = error.get("code").and_then(Value::as_i64);

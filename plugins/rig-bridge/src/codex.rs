@@ -488,7 +488,7 @@ where
                     let _ = steer.taken.send(Err("no turn is running".to_owned()));
                 }
                 Some(stop) = stops.recv() => stopped = stopped.max(stop),
-                msg = wire.next_message() => drop(wire.handle(&msg?, None).await?),
+                msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
             }
         };
         let Some(prompt) = prompt else {
@@ -518,7 +518,7 @@ where
                     continue;
                 }
                 tokio::select! {
-                    msg = wire.next_message() => drop(wire.handle(&msg?, None).await?),
+                    msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
                     Some(steer) = steers.recv() => {
                         let id = started.pointer("/turn/id").and_then(Value::as_str);
                         let input = input(&steer.parts, &opening.dir, &mut images);
@@ -545,7 +545,8 @@ where
             },
             // The program is gone: the caller says why, once.
             Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
-            Err(refused) => Event::Done(Err(refused.into())),
+            // The thread is as it was: the next prompt may well start.
+            Err(refused) => Event::Refused(refused.into()),
         };
         let _ = wire.events.send(done);
     }

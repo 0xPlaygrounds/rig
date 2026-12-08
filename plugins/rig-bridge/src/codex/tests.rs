@@ -70,8 +70,9 @@ type Received = Arc<Mutex<Vec<Value>>>;
 /// A scripted app server on the other end of `stream`. It answers a turn
 /// with a reasoning summary, an approval request for one of Rig's tools
 /// and for something else, a counted model call and a sentence; a turn
-/// whose text is `fail` fails, one whose text is `wait` goes on until it is
-/// steered, and one whose text is `exit` is the program's last.
+/// whose text is `fail` fails, one whose text is `refuse` does not start,
+/// one whose text is `wait` goes on until it is steered, and one whose text
+/// is `exit` is the program's last.
 async fn server(stream: DuplexStream, received: Received, signed_in: bool) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
@@ -117,8 +118,12 @@ async fn server(stream: DuplexStream, received: Received, signed_in: bool) {
                 if text == Some(&json!("exit")) {
                     return;
                 }
-                out.push(json!({ "id": id, "result": { "turn": { "id": "u1", "status": "inProgress" } } }));
-                if text == Some(&json!("wait")) {
+                let refusing = text == Some(&json!("refuse"));
+                out.push(match refusing {
+                    true => json!({ "id": id, "error": { "code": -32000, "message": "busy" } }),
+                    false => json!({ "id": id, "result": { "turn": { "id": "u1", "status": "inProgress" } } }),
+                });
+                if refusing || text == Some(&json!("wait")) {
                 } else if failing {
                     out.push(notify(
                         "turn/completed",
@@ -549,6 +554,20 @@ async fn a_prompt_that_was_stopped_before_it_came_is_stopped_once_the_program_ha
     assert_eq!((asked("turn/start"), asked("turn/interrupt")), (1, 1));
     assert_eq!(reported.try_recv(), Ok(Event::Saved("t1".to_owned())));
     assert_eq!(reported.try_recv(), Ok(Event::Stopped));
+}
+
+#[tokio::test]
+async fn a_turn_the_program_refuses_to_start_fails_alone() {
+    let (events, _) = conversation(&["refuse", "fail"], true).await;
+    // The thread is the same one for the second prompt.
+    assert_eq!(
+        events,
+        [
+            Event::Saved("t1".to_owned()),
+            Event::Refused("busy (-32000)".to_owned()),
+            Event::Done(Err("The model is not supported.".to_owned())),
+        ]
+    );
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@ use rig_harness::rig_core::message::{
 };
 use rig_harness::rig_core::message::{DocumentSourceKind, Image};
 use rig_harness::rig_core::serve::{Dispatch, Reply, Serve};
+use rig_harness::rig_core::streaming::Relayed;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
@@ -37,9 +38,7 @@ struct Seen {
 /// `call read <path>` calls Rig's `read` tool once for each such phrase, at
 /// once, and then says what came back; one containing `wait` says so and
 /// goes on until it is stopped, and one containing `crash` fails then; any
-/// other prompt is echoed. One containing `uncounted` says its inference
-/// began only once its tools are called, and never counts it; one
-/// containing `nothing` counts zeros.
+/// other prompt is echoed. One containing `nothing` counts zeros.
 #[derive(Default)]
 struct Scripted {
     seen: Arc<Mutex<Seen>>,
@@ -206,10 +205,7 @@ impl Harness for Scripted {
                     let _ = events.send(Event::Done(Err("no such session".to_owned())));
                     return;
                 }
-                let uncounted = asked.contains("uncounted");
-                if !uncounted {
-                    let _ = events.send(Event::Began);
-                }
+                let _ = events.send(Event::Began);
                 let _ = events.send(Event::Reasoning("thinking".to_owned()));
                 if asked.contains("wait") || asked.contains("crash") {
                     let _ = events.send(Event::Text("Waiting.".to_owned()));
@@ -237,11 +233,6 @@ impl Harness for Scripted {
                     // inference that asked for them is counted.
                     let counted = events.clone();
                     tokio::spawn(async move {
-                        if uncounted {
-                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                            let _ = counted.send(Event::Began);
-                            return;
-                        }
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                         let mut usage = Usage::new();
                         usage.input_tokens = Some(7);
@@ -1149,16 +1140,114 @@ fn a_reply_with_a_call_open_always_has_a_time_to_be_over_by() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_made_before_its_inference_is_said_to_begin_still_ends_the_reply() {
-    let (model, _, _) = model(4);
-    let history = [Message::user("uncounted call read a.txt")];
-
-    let called = answer(&model, asks("", &history));
-    let called = tokio::time::timeout(std::time::Duration::from_secs(10), called).await;
-
-    assert_eq!(
-        called.ok().map(|called| said(called.as_ref()).2),
-        Some(Some(FinishReason::ToolCalls))
+    let open = Arc::new(Notify::new());
+    let opened = open.clone();
+    let (_, model, _) = fn_model(
+        Vendor::ClaudeCode,
+        false,
+        move |_, url, token, mut prompted, events| {
+            let opened = opened.clone();
+            async move {
+                if prompted.recv().await.is_none() {
+                    return;
+                }
+                let call = request(
+                    1,
+                    "tools/call",
+                    json!({ "name": "read", "arguments": { "path": "a.txt" } }),
+                );
+                let calling = tokio::spawn(async move { post(&url, &token, &call).await });
+                // The inference is said to begin once the reply has the
+                // call, and is never counted.
+                opened.notified().await;
+                let _ = events.send(Event::Began);
+                let _ = calling.await;
+            }
+        },
     );
+
+    let mut stream = reply(&model, asks("", &[Message::user("go")]))
+        .await
+        .into_stream();
+    let mut began = None;
+    let ended = async {
+        while let Some(Ok(item)) = stream.next().await {
+            if let Relayed::Done(response) = &item {
+                return response.finish_reason();
+            }
+            // The session wrote the call: it is open from here on.
+            if began.is_none() && format!("{item:?}").contains("a.txt") {
+                began = Some(std::time::Instant::now());
+                open.notify_one();
+            }
+        }
+        None
+    };
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), ended).await;
+
+    assert_eq!(ended, Ok(Some(FinishReason::ToolCalls)));
+    // The reply waited for the counters: it would be over a settle after
+    // the call had the inference begun too late for the session to see.
+    let waited = began.map(|began| began.elapsed());
+    assert!(waited.is_some_and(|waited| waited >= super::COUNT_SETTLE));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_the_harness_refuses_fails_alone_and_its_session_takes_the_next() {
+    let prompts_seen = Arc::new(Mutex::new(Vec::new()));
+    let captured_in = prompts_seen.clone();
+    let (bridge, model, starts) = fn_model(
+        Vendor::Codex,
+        false,
+        move |_, _, _, mut prompted, events| {
+            let prompts_seen = captured_in.clone();
+            async move {
+                let mut turn = 0;
+                while let Some(prompt) = prompted.recv().await {
+                    let text: Vec<String> = prompt
+                        .parts
+                        .into_iter()
+                        .filter_map(|part| match part {
+                            Part::Text(text) => Some(text),
+                            Part::Image { .. } => None,
+                        })
+                        .collect();
+                    prompts_seen
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(text.join("\n"));
+                    turn += 1;
+                    let _ = events.send(match turn {
+                        2 => Event::Refused("rate limited".to_owned()),
+                        _ => Event::Text(format!("turn-{turn}")),
+                    });
+                    if turn != 2 {
+                        let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                    }
+                }
+            }
+        },
+    );
+    let mut history = vec![Message::user("first")];
+    let first = answer(&model, asks("", &history)).await;
+    assert_eq!(said(first.as_ref()).0, "turn-1");
+
+    history.extend([turn(first.as_ref()), Message::user("second")]);
+    let refused = reply(&model, asks("", &history)).await.into_outcome().await;
+    let refused = refused.err().map(|report| format!("{report:?}"));
+    assert!(refused.is_some_and(|why| why.contains("rate limited")));
+    assert_eq!(bridge.snapshot().warm.len(), 1);
+
+    // What was refused is asked again, with what is said next.
+    history.push(Message::user("third"));
+    let third = answer(&model, asks("", &history)).await;
+    assert_eq!(said(third.as_ref()).0, "turn-3");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    let captured = prompts_seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(captured, ["first", "second", "second\nthird"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

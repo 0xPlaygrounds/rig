@@ -2,13 +2,13 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rig_harness::rig_core::completion::{Effort, FinishReason};
+use rig_harness::rig_core::completion::{Effort, FinishReason, Usage};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Agent, Opening, Peer, Steering, converse};
-use crate::harness::{ContextSnapshot, Event, Part, Prompt, Steer};
+use super::{Agent, Opening, Peer, Steering, converse, step_cumulative};
+use crate::harness::{ContextSnapshot, Event, Part, Prompt, Steer, parse_usage};
 
 /// An agent with no system prompt channel, one sign-in and a model request.
 struct Plain {
@@ -886,4 +886,38 @@ async fn a_cumulative_counter_left_out_of_one_result_keeps_its_total() {
             (Some(500), Some(400)),
         ]
     );
+}
+
+#[test]
+fn a_cumulative_total_is_counted_once_past_a_result_that_leaves_counters_out() {
+    let steps = |results: &[Value]| {
+        let mut totals = Usage::new();
+        let mut steps = Vec::new();
+        for result in results {
+            let (kept, step) = step_cumulative(totals, parse_usage(result, false)?);
+            totals = kept;
+            steps.push(step.total_tokens);
+        }
+        Some(steps)
+    };
+    // A result with only a total, between two that sum their own.
+    let only_total = steps(&[
+        json!({ "inputTokens": 100, "outputTokens": 20 }),
+        json!({ "totalTokens": 180 }),
+        json!({ "inputTokens": 160, "outputTokens": 40 }),
+    ]);
+    assert_eq!(only_total, Some(vec![Some(120), Some(60), Some(20)]));
+    let no_output = steps(&[
+        json!({ "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 }),
+        json!({ "inputTokens": 120, "totalTokens": 150 }),
+        json!({ "inputTokens": 130, "outputTokens": 35, "totalTokens": 165 }),
+    ]);
+    assert_eq!(no_output, Some(vec![Some(120), Some(30), Some(15)]));
+    // A total that went down alone starts the totals over.
+    let reset = steps(&[
+        json!({ "inputTokens": 100, "outputTokens": 20 }),
+        json!({ "totalTokens": 50 }),
+        json!({ "totalTokens": 70 }),
+    ]);
+    assert_eq!(reset, Some(vec![Some(120), Some(50), Some(20)]));
 }

@@ -254,7 +254,7 @@ async fn a_turn_the_program_refuses_to_start_fails_alone() {
         reported,
         [
             Event::Saved("s1".to_owned()),
-            Event::Done(Err(refused)),
+            Event::Refused(refused),
             Event::Done(Ok(FinishReason::Stop)),
         ]
     );

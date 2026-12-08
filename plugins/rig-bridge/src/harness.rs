@@ -212,10 +212,8 @@ impl<R: AsyncRead + Unpin> LossyLines<R> {
             return None;
         }
         let line = String::from_utf8_lossy(&self.line);
-        let line = line
-            .trim_end_matches('\n')
-            .trim_end_matches('\r')
-            .to_owned();
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        let line = line.strip_suffix('\r').unwrap_or(line).to_owned();
         self.line.clear();
         Some(line)
     }
@@ -274,6 +272,9 @@ pub(crate) enum Event {
     Saved(String),
     /// The prompt is answered with its finish reason, or failed.
     Done(Result<FinishReason, String>),
+    /// The program did not take the prompt, and why: it is as it was
+    /// before the prompt, and takes the next.
+    Refused(String),
     /// The turn was stopped: the program has the prompt and what it had
     /// answered of it, and takes the next.
     Stopped,

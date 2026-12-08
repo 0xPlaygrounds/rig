@@ -26,6 +26,10 @@ fn a_response_is_its_result_or_how_the_program_refused() {
         parse_response(&json!({ "id": 1, "result": { "a": 1 } })),
         Ok(json!({ "a": 1 }))
     );
+    assert_eq!(
+        parse_response(&json!({ "id": 1, "result": 2, "error": null })),
+        Ok(json!(2))
+    );
     let refused = parse_response(&json!({ "id": 1, "error": { "code": -32000, "message": "no" } }));
     let expected = RpcError::Refused {
         code: -32000,

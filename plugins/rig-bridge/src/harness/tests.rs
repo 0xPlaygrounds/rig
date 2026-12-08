@@ -1,6 +1,26 @@
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
 
-use super::{parse_usage, sum_io};
+use super::{LossyLines, parse_usage, sum_io};
+
+#[tokio::test]
+async fn a_line_whose_read_was_cancelled_is_read_whole() {
+    let (mut theirs, ours) = tokio::io::duplex(1 << 10);
+    let mut lines = LossyLines::new(ours);
+    assert!(theirs.write_all(b"half a ").await.is_ok());
+    // The read takes the half, waits for the rest and is dropped.
+    let cancelled = tokio::select! {
+        biased;
+        _ = lines.next_line() => false,
+        () = std::future::ready(()) => true,
+    };
+    assert!(cancelled);
+    assert!(theirs.write_all(b"line").await.is_ok());
+    drop(theirs);
+
+    assert_eq!(lines.next_line().await.as_deref(), Some("half a line"));
+    assert_eq!(lines.next_line().await, None);
+}
 
 #[test]
 fn sum_io_adds_reported_tokens_and_guards_overflow() {

@@ -848,13 +848,22 @@ fn model_context_window(opened: &Value, model: &str) -> Option<u32> {
 
 /// One step of counters that count a whole session: the totals to keep, and
 /// what `current` adds to `prev`. A counter `current` leaves out keeps its
-/// total. Primary counters that went down (a backend reset, or a change to
-/// per-turn reporting) start the totals over at `current`, which is the step.
-fn step_cumulative(prev: Usage, current: Usage) -> (Usage, Usage) {
+/// total. A total `current` leaves out is the sum of its input and output,
+/// and the step's total is what the totals grew by, so a result that
+/// reports only some counters is not counted twice. Primary counters that
+/// went down (a backend reset, or a change to per-turn reporting), or the
+/// total where `current` has neither, start the totals over at `current`,
+/// which is the step: no counter from before the reset is kept.
+fn step_cumulative(prev: Usage, mut current: Usage) -> (Usage, Usage) {
     let decreased =
         |cur: Option<u64>, old: Option<u64>| matches!((cur, old), (Some(c), Some(o)) if c < o);
+    let primary = current.input_tokens.or(current.output_tokens).is_some();
+    current.total_tokens = current
+        .total_tokens
+        .or_else(|| sum_io(current.input_tokens, current.output_tokens));
     if decreased(current.input_tokens, prev.input_tokens)
         || decreased(current.output_tokens, prev.output_tokens)
+        || (!primary && decreased(current.total_tokens, prev.total_tokens))
     {
         return (current, current);
     }
@@ -868,8 +877,10 @@ fn step_cumulative(prev: Usage, current: Usage) -> (Usage, Usage) {
         prev.cache_creation_input_tokens,
     );
     delta.reasoning_tokens = sub(current.reasoning_tokens, prev.reasoning_tokens);
-    delta.total_tokens = sum_io(delta.input_tokens, delta.output_tokens)
-        .or_else(|| sub(current.total_tokens, prev.total_tokens));
+    delta.total_tokens = match (current.total_tokens, prev.total_tokens) {
+        (Some(cur), Some(old)) => Some(cur.saturating_sub(old)),
+        _ => sum_io(delta.input_tokens, delta.output_tokens).or(current.total_tokens),
+    };
     let mut totals = current;
     totals.input_tokens = current.input_tokens.or(prev.input_tokens);
     totals.output_tokens = current.output_tokens.or(prev.output_tokens);

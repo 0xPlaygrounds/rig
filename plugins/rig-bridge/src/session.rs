@@ -588,7 +588,7 @@ impl Model {
             Err(why) => return Some(Err(why)),
         };
         // Nothing is said of this reply yet, also if it is stopped at once.
-        session.said = Said::default();
+        let said = std::mem::take(&mut session.said);
         let mut emitted = false;
         let finish = loop {
             // A reply that is dropped is stopped, whatever of it is ready.
@@ -614,10 +614,23 @@ impl Model {
                     return None;
                 }
                 Some(Ok(finish)) => break finish,
+                // The harness is as it was before the prompt: its session
+                // waits, where it last stood, for what is said next. One
+                // that answered nothing yet has nowhere to stand.
+                Some(Err(Failed::Refused(why))) => {
+                    if !session.seen.is_empty() {
+                        session.said = said;
+                        session.queued = std::mem::take(&mut session.unread);
+                        session.prompts = session.prompts.saturating_sub(1);
+                        session.stand();
+                        self.bridge.keep(session);
+                    }
+                    return Some(Err(why));
+                }
                 // Transparently recover once if a session that was gone on
                 // in fails before streaming any output (e.g. corrupt session
                 // state or sudden exit).
-                Some(Err(why)) if warm && !emitted && !is_non_recoverable(&why) => {
+                Some(Err(Failed::Ended(why))) if warm && !emitted && !is_non_recoverable(&why) => {
                     self.bridge.record_note(
                         self.vendor,
                         format!("restarted warm session after error before output: {why}"),
@@ -629,7 +642,7 @@ impl Model {
                         Err(why) => return Some(Err(why)),
                     };
                 }
-                Some(Err(why)) => return Some(Err(why)),
+                Some(Err(Failed::Ended(why))) => return Some(Err(why)),
             }
         };
         session.turns = session.turns.saturating_add(1);
@@ -779,6 +792,7 @@ impl Model {
             cut: false,
             open: Vec::new(),
             queued: Vec::new(),
+            unread: Vec::new(),
             calls,
             running,
             entry,
@@ -893,6 +907,21 @@ fn is_non_recoverable(why: &str) -> bool {
 /// Why a reply failed whose turn the harness says was stopped, not by Rig.
 const STOPPED_TURN: &str = "the turn was stopped";
 
+/// Why a session did not answer.
+enum Failed {
+    /// The harness did not take the request's prompt and is as it was
+    /// before it: the session can take the next.
+    Refused(String),
+    /// The session cannot go on.
+    Ended(String),
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Self::Ended(why)
+    }
+}
+
 /// What a waiting session is sent to go on.
 #[derive(Debug, PartialEq)]
 enum Next {
@@ -982,6 +1011,9 @@ struct Session {
     /// What the user said beside tool results that the harness did not take
     /// for its running turn: its next prompt, once that turn ends.
     queued: Vec<Part>,
+    /// What of `queued` went with the last prompt: queued again if the
+    /// harness refuses that prompt.
+    unread: Vec<Part>,
     calls: mpsc::UnboundedReceiver<Call>,
     running: Running,
     entry: Entry,
@@ -1150,7 +1182,7 @@ impl Session {
                 tokio::select! {
                     event = self.running.events.recv() => match event {
                         Some(Event::Stopped | Event::Done(Ok(_))) => return true,
-                        Some(Event::Done(Err(_))) | None => return false,
+                        Some(Event::Done(Err(_)) | Event::Refused(_)) | None => return false,
                         Some(Event::Saved(name)) => self.saved = Some(name),
                         Some(_) => {}
                     },
@@ -1179,6 +1211,7 @@ impl Session {
             Next::Prompt(parts) => {
                 // What the user said that the harness has not read is first.
                 let mut asked = std::mem::take(&mut self.queued);
+                self.unread.clone_from(&asked);
                 asked.extend(parts);
                 self.sent += 1;
                 // A call that comes before the prompt is of a turn that is
@@ -1217,16 +1250,21 @@ impl Session {
     /// Streams the harness into `out` until its turn ends or it calls
     /// tools, which stay open. A turn that ends with a message of the
     /// user's waiting goes on into the turn that answers it. Sets `emitted`
-    /// once any output or tool call is forwarded to `out`.
+    /// once any output or tool call is forwarded to `out`. A prompt the
+    /// harness refuses is [`Failed::Refused`] when it is the request's own
+    /// and nothing was forwarded.
     async fn answer(
         &mut self,
         out: &mpsc::UnboundedSender<Wrote>,
         bridge: &Bridge,
         emitted: &mut bool,
-    ) -> Result<Finish, String> {
+    ) -> Result<Finish, Failed> {
         self.said = Said::default();
         let mut usage = TurnUsage::default();
         let mut settle = SettleState::Idle { counting: false };
+        // Whether a turn of this reply ended and the harness was prompted
+        // again, with a message that waited.
+        let mut went_on = false;
         // Whether the next text starts the answer to a waiting message,
         // after text of the turn before it.
         let mut apart = false;
@@ -1258,28 +1296,35 @@ impl Session {
                             self.context_limit = Some(tokens);
                             bridge.report_window(self.vendor, &self.setup.model, tokens);
                         }
-                        usage.context_used = used.or(usage.context_used);
+                        usage.context_used = used.filter(|tokens| *tokens > 0).or(usage.context_used);
                     }
                     // A turn that ends with calls open gave them up: Rig
                     // must not run them for a harness that no longer waits.
                     Some(Event::Done(Ok(_))) if !self.open.is_empty() => {
-                        return Err("the harness ended its turn before its tools answered".to_owned());
+                        return Err("the harness ended its turn before its tools answered".to_owned().into());
                     }
                     Some(Event::Done(Ok(_))) if !self.queued.is_empty() => {
                         self.send(Next::Prompt(Vec::new())).await?;
                         self.prompts = self.prompts.saturating_add(1);
                         apart = !self.said.text.is_empty();
+                        went_on = true;
+                        // An inference of the turn that ended is not one
+                        // of the next.
+                        settle = SettleState::Idle { counting: false };
                     }
                     Some(Event::Done(Ok(reason))) => {
                         return Ok(finish(usage.total(), reason));
                     }
-                    Some(Event::Done(Err(why))) => return Err(why),
-                    Some(Event::Stopped) => return Err(STOPPED_TURN.to_owned()),
-                    None => return Err("the harness exited before it answered".to_owned()),
+                    Some(Event::Refused(why)) if !*emitted && !went_on => {
+                        return Err(Failed::Refused(why));
+                    }
+                    Some(Event::Done(Err(why)) | Event::Refused(why)) => return Err(why.into()),
+                    Some(Event::Stopped) => return Err(STOPPED_TURN.to_owned().into()),
+                    None => return Err("the harness exited before it answered".to_owned().into()),
                 },
                 call = self.calls.recv() => {
                     let Some(Call { name, arguments, answer }) = call else {
-                        return Err("the tool server closed".to_owned());
+                        return Err("the tool server closed".to_owned().into());
                     };
                     *emitted = true;
                     self.said.calls.push((name.clone(), arguments.clone()));

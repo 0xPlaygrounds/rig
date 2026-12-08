@@ -385,7 +385,7 @@ where
                     let _ = steer.taken.send(Err("no turn is running".to_owned()));
                 }
                 Some(stop) = stops.recv() => stopped = stopped.max(stop),
-                msg = wire.next_message() => drop(wire.handle(&msg?, None).await?),
+                msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
             }
         };
         let Some(prompt) = prompt else {
@@ -408,7 +408,7 @@ where
             // The session is as it was: the next prompt may well start.
             Err(refused) => {
                 let why = format!("the turn did not start: {refused}");
-                let _ = wire.events.send(Event::Done(Err(why)));
+                let _ = wire.events.send(Event::Refused(why));
                 continue;
             }
         };
@@ -426,7 +426,7 @@ where
                 continue;
             }
             tokio::select! {
-                msg = wire.next_message() => drop(wire.handle(&msg?, None).await?),
+                msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
                 Some(steer) = steers.recv() => {
                     let taken = match started.get("turnId").and_then(Value::as_str) {
                         Some(turn) => {
