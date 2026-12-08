@@ -54,7 +54,7 @@ impl ProviderExtension for AnthropicExt {
 /// Anthropic's request keys. The Messages API is its one route, so every
 /// key sits in the shared section.
 #[derive(Clone, Copy, Debug)]
-pub enum AnthropicMessages {}
+pub struct AnthropicMessages(());
 
 impl Supports<AnthropicMessages> for AnthropicExt {
     const SECTION: &'static str = SHARED;
@@ -66,35 +66,42 @@ impl OptionSchema for AnthropicMessages {
 
 /// `top_k`: sample from the `k` most likely tokens. Refused on models that
 /// fix their sampling.
-pub const TOP_K: Opt<AnthropicMessages, u32> = Opt::new(&["top_k"]);
+pub const TOP_K: Opt<AnthropicMessages, u32> = Opt::new(AnthropicMessages(()), &["top_k"]);
 /// `metadata.user_id`: an opaque id of the end user, at most 512
 /// characters.
-pub const METADATA_USER_ID: Opt<AnthropicMessages, String> = Opt::new(&["metadata", "user_id"]);
+pub const METADATA_USER_ID: Opt<AnthropicMessages, String> =
+    Opt::new(AnthropicMessages(()), &["metadata", "user_id"]);
 /// `inference_geo`: where inference runs.
-pub const INFERENCE_GEO: Opt<AnthropicMessages, InferenceGeo> = Opt::new(&["inference_geo"]);
+pub const INFERENCE_GEO: Opt<AnthropicMessages, InferenceGeo> =
+    Opt::new(AnthropicMessages(()), &["inference_geo"]);
 /// `speed`. [`Speed::Fast`] + beta [`FAST_MODE_BETA`], on Claude Fable 5.2,
 /// Opus 5.5, Opus 5 and Opus 4.8 only; refused on other listed models.
-pub const SPEED: Opt<AnthropicMessages, Speed> = Opt::new(&["speed"]);
+pub const SPEED: Opt<AnthropicMessages, Speed> = Opt::new(AnthropicMessages(()), &["speed"]);
 /// `output_config.task_budget` + beta [`TASK_BUDGETS_BETA`].
 pub const TASK_BUDGET: Opt<AnthropicMessages, TaskBudget> =
-    Opt::new(&["output_config", "task_budget"]);
+    Opt::new(AnthropicMessages(()), &["output_config", "task_budget"]);
 /// `fallbacks`: the models a refused request is re-run on, + beta
 /// [`SERVER_SIDE_FALLBACK_BETA`] or [`SERVER_SIDE_FALLBACK_MODELS_BETA`].
-pub const FALLBACKS: Opt<AnthropicMessages, Fallbacks> = Opt::new(&["fallbacks"]);
+pub const FALLBACKS: Opt<AnthropicMessages, Fallbacks> =
+    Opt::new(AnthropicMessages(()), &["fallbacks"]);
 /// `container`: the code-execution container to reuse, or the skills to
 /// load into it. It replaces the container the history names.
-pub const CONTAINER: Opt<AnthropicMessages, ContainerParam> = Opt::new(&["container"]);
+pub const CONTAINER: Opt<AnthropicMessages, ContainerParam> =
+    Opt::new(AnthropicMessages(()), &["container"]);
 /// `context_management` + beta [`CONTEXT_MANAGEMENT_BETA`].
 pub const CONTEXT_MANAGEMENT: Opt<AnthropicMessages, ContextManagement> =
-    Opt::new(&["context_management"]);
+    Opt::new(AnthropicMessages(()), &["context_management"]);
 /// `mcp_servers` + beta [`MCP_CLIENT_BETA`]. Each server also needs an
 /// `mcp_toolset` tool naming it.
-pub const MCP_SERVERS: Opt<AnthropicMessages, Vec<McpServer>> = Opt::new(&["mcp_servers"]);
+pub const MCP_SERVERS: Opt<AnthropicMessages, Vec<McpServer>> =
+    Opt::new(AnthropicMessages(()), &["mcp_servers"]);
 /// `diagnostics.previous_message_id` + beta [`CACHE_DIAGNOSIS_BETA`]: `None`
 /// sends `null` on a conversation's first request, `Some(id)` the previous
 /// reply's id.
-pub const DIAGNOSTICS_PREVIOUS_MESSAGE_ID: Opt<AnthropicMessages, Option<String>> =
-    Opt::new(&["diagnostics", "previous_message_id"]);
+pub const DIAGNOSTICS_PREVIOUS_MESSAGE_ID: Opt<AnthropicMessages, Option<String>> = Opt::new(
+    AnthropicMessages(()),
+    &["diagnostics", "previous_message_id"],
+);
 
 /// A one-key object: `{key: value}`.
 struct Nested<'a, T>(&'static str, &'a T);

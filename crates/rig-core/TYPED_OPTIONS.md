@@ -799,7 +799,11 @@ provider docs. Every `Extras` type reads `raw`. Sections are `"*"`
 A provider's request options are typed keys, each a `pub const` in its
 `extension` module. `Opt<S, V>` is the value of type `V` at one body path,
 and `MapOpt<S, K, V>` an object whose entries are set one at a time. `S` is
-an uninhabited schema marker, such as `OpenAiChat`. A provider takes a
+a schema marker, such as `OpenAiChat`: a struct with a private field,
+`pub struct OpenAiChat(());`. A key is declared with a value of its schema,
+`Opt::new(OpenAiChat(()), &["logprobs"])`, so only the schema's own crate
+declares keys of it and no other crate can forge a built-in key; a
+companion crate declares its own schema the same way. A provider takes a
 schema's keys by implementing `Supports<S>`, whose `SECTION` (no default)
 names the one route that sends them, or `SHARED` for every route.
 `OptionSchema::Provider` is the provider an unbound key sets, and
@@ -834,7 +838,11 @@ pointer and keeps every other. `overlay`, which a run's options apply over
 an agent's, does the same pointer by pointer, so a run that sets
 `top_logprobs` keeps the agent's `reasoning.summary` in the same section. A
 list is one pointer and is replaced whole. Overlay is associative, with the
-empty options as identity. A value that fails to serialize fails its
+empty options as identity. A pointer must be a strict RFC 6901 pointer of
+1 to 32 segments (`/` names the empty key), and a value nests at most 64
+levels below the body root, counting each pointer segment; deserializing
+rejects anything else. A value that fails to serialize, a key whose path is
+empty or too deep, or a list encoder that writes no list fails its
 provider's entry, which fails every encode and the serialization of the
 options until the entry is removed. A wire expands its provider's `"*"`
 section and then its route's section into body objects.
@@ -860,7 +868,8 @@ pairwise.
 The stored entries are plain data. A field a wire cannot send is the wire's
 answer, `ReplayTarget::refused_fields`, read from the `"*"` and route
 sections it merges: Anthropic's `top_k` and `speed` rules and Ollama's
-`keep_alive` on the Messages wire, each for its own dialect, and the gRPC
+`keep_alive` on the Messages wire, each for its own dialect, Groq's
+`include_reasoning` beside `reasoning_format` on the Chat wire, and the gRPC
 proto's gaps on the gRPC wire. Wire code reads body keys, never an
 `extension` path (guarantee 3). A request therefore refuses the same fields
 before and after serialization, and `check` under `OnUnsupported::Ignore`

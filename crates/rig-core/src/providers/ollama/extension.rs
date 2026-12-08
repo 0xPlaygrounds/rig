@@ -31,7 +31,7 @@ impl ProviderExtension for OllamaExt {
 
 /// The keys the OpenAI-compatible and native routes take.
 #[derive(Clone, Copy, Debug)]
-pub enum OllamaShared {}
+pub struct OllamaShared(());
 
 impl Supports<OllamaShared> for OllamaExt {
     const SECTION: &'static str = SHARED;
@@ -45,7 +45,7 @@ impl OptionSchema for OllamaShared {
 /// parameters beside the ones the request and its generation options set
 /// (`temperature`, `num_predict`, `top_p`, `seed` and `stop`).
 #[derive(Clone, Copy, Debug)]
-pub enum OllamaChat {}
+pub struct OllamaChat(());
 
 impl Supports<OllamaChat> for OllamaExt {
     const SECTION: &'static str = "ollama.chat";
@@ -57,31 +57,33 @@ impl OptionSchema for OllamaChat {
 
 /// `keep_alive`: how long the daemon keeps the model loaded after the
 /// request.
-pub const KEEP_ALIVE: Opt<OllamaShared, KeepAlive> = Opt::new(&["keep_alive"]);
+pub const KEEP_ALIVE: Opt<OllamaShared, KeepAlive> = Opt::new(OllamaShared(()), &["keep_alive"]);
 /// `options.num_ctx`: the context window, in tokens.
-pub const NUM_CTX: Opt<OllamaChat, u32> = Opt::new(&["options", "num_ctx"]);
+pub const NUM_CTX: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["options", "num_ctx"]);
 /// `options.num_keep`: the prompt tokens kept when the context is shifted.
-pub const NUM_KEEP: Opt<OllamaChat, u32> = Opt::new(&["options", "num_keep"]);
+pub const NUM_KEEP: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["options", "num_keep"]);
 /// `options.top_k`: sample from the `top_k` most likely tokens.
-pub const TOP_K: Opt<OllamaChat, u32> = Opt::new(&["options", "top_k"]);
+pub const TOP_K: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["options", "top_k"]);
 /// `options.min_p`: drop tokens below `min_p` times the likeliest token's
 /// probability.
-pub const MIN_P: Opt<OllamaChat, f64> = Opt::new(&["options", "min_p"]);
+pub const MIN_P: Opt<OllamaChat, f64> = Opt::new(OllamaChat(()), &["options", "min_p"]);
 /// `options.repeat_penalty`: penalize repeated tokens.
-pub const REPEAT_PENALTY: Opt<OllamaChat, f64> = Opt::new(&["options", "repeat_penalty"]);
+pub const REPEAT_PENALTY: Opt<OllamaChat, f64> =
+    Opt::new(OllamaChat(()), &["options", "repeat_penalty"]);
 /// `options.repeat_last_n`: how far back the repeat penalty looks, in
 /// tokens; `0` disables it and `-1` is the context window.
-pub const REPEAT_LAST_N: Opt<OllamaChat, i32> = Opt::new(&["options", "repeat_last_n"]);
+pub const REPEAT_LAST_N: Opt<OllamaChat, i32> =
+    Opt::new(OllamaChat(()), &["options", "repeat_last_n"]);
 /// `options.num_gpu`: the model layers offloaded to the GPU.
-pub const NUM_GPU: Opt<OllamaChat, i32> = Opt::new(&["options", "num_gpu"]);
+pub const NUM_GPU: Opt<OllamaChat, i32> = Opt::new(OllamaChat(()), &["options", "num_gpu"]);
 /// `options.num_thread`: the CPU threads generation uses.
-pub const NUM_THREAD: Opt<OllamaChat, u32> = Opt::new(&["options", "num_thread"]);
+pub const NUM_THREAD: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["options", "num_thread"]);
 /// `logprobs`: return each generated token's log probability, read back
 /// as [`OllamaExtras::logprobs`].
-pub const LOGPROBS: Opt<OllamaChat, bool> = Opt::new(&["logprobs"]);
+pub const LOGPROBS: Opt<OllamaChat, bool> = Opt::new(OllamaChat(()), &["logprobs"]);
 /// `top_logprobs`: the most likely alternatives returned beside each
 /// token.
-pub const TOP_LOGPROBS: Opt<OllamaChat, u32> = Opt::new(&["top_logprobs"]);
+pub const TOP_LOGPROBS: Opt<OllamaChat, u32> = Opt::new(OllamaChat(()), &["top_logprobs"]);
 
 /// How long the daemon keeps a model loaded after a request.
 #[non_exhaustive]

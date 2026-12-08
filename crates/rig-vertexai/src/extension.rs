@@ -75,7 +75,7 @@ pub const MEDIA_RESOLUTION: BoundOpt<VertexExt, MediaResolution> = gemini::MEDIA
 /// The fields of Vertex AI's `GenerateContentRequest` rig does not set and
 /// the Gemini API does not share.
 #[derive(Clone, Copy, Debug)]
-pub enum Vertex {}
+pub struct Vertex(());
 
 impl Supports<Vertex> for VertexExt {
     const SECTION: &'static str = API;
@@ -86,16 +86,19 @@ impl OptionSchema for Vertex {
 }
 
 /// `generationConfig.routingConfig`: how Vertex AI picks the model.
-pub const ROUTING: Opt<Vertex, RoutingConfig> = Opt::new(&["generationConfig", "routingConfig"]);
+pub const ROUTING: Opt<Vertex, RoutingConfig> =
+    Opt::new(Vertex(()), &["generationConfig", "routingConfig"]);
 /// `generationConfig.audioTimestamp`: read timestamps in audio inputs.
-pub const AUDIO_TIMESTAMP: Opt<Vertex, bool> = Opt::new(&["generationConfig", "audioTimestamp"]);
+pub const AUDIO_TIMESTAMP: Opt<Vertex, bool> =
+    Opt::new(Vertex(()), &["generationConfig", "audioTimestamp"]);
 /// `safetySettings`, which take the place of the `null` sent otherwise.
-pub const SAFETY_SETTINGS: Opt<Vertex, Vec<VertexSafetySetting>> = Opt::new(&["safetySettings"]);
+pub const SAFETY_SETTINGS: Opt<Vertex, Vec<VertexSafetySetting>> =
+    Opt::new(Vertex(()), &["safetySettings"]);
 /// `labels`: user metadata Vertex AI reports billing by.
-pub const LABELS: MapOpt<Vertex, String, String> = MapOpt::new(&["labels"]);
+pub const LABELS: MapOpt<Vertex, String, String> = MapOpt::new(Vertex(()), &["labels"]);
 /// `modelArmorConfig`: the Model Armor templates that screen the prompt and
 /// the reply.
-pub const MODEL_ARMOR: Opt<Vertex, ModelArmorConfig> = Opt::new(&["modelArmorConfig"]);
+pub const MODEL_ARMOR: Opt<Vertex, ModelArmorConfig> = Opt::new(Vertex(()), &["modelArmorConfig"]);
 
 /// How Vertex AI picks the model that answers.
 #[non_exhaustive]

@@ -29,7 +29,7 @@ impl ProviderExtension for MiniMaxExt {
 
 /// The keys MiniMax's OpenAI-format API takes.
 #[derive(Clone, Copy, Debug)]
-pub enum MiniMaxChat {}
+pub struct MiniMaxChat(());
 
 impl Supports<MiniMaxChat> for MiniMaxExt {
     const SECTION: &'static str = "openai.chat";
@@ -41,7 +41,7 @@ impl OptionSchema for MiniMaxChat {
 
 /// The keys MiniMax's Messages API takes.
 #[derive(Clone, Copy, Debug)]
-pub enum MiniMaxMessages {}
+pub struct MiniMaxMessages(());
 
 impl Supports<MiniMaxMessages> for MiniMaxExt {
     const SECTION: &'static str = "anthropic.messages";
@@ -53,9 +53,10 @@ impl OptionSchema for MiniMaxMessages {
 
 /// `reasoning_split`: whether the reasoning comes back in
 /// `reasoning_details` rather than in `<think>` tags in the content.
-pub const REASONING_SPLIT: Opt<MiniMaxChat, bool> = Opt::new(&["reasoning_split"]);
+pub const REASONING_SPLIT: Opt<MiniMaxChat, bool> = Opt::new(MiniMaxChat(()), &["reasoning_split"]);
 /// `metadata.user_id`: an opaque id of the end user.
-pub const METADATA_USER_ID: Opt<MiniMaxMessages, String> = Opt::new(&["metadata", "user_id"]);
+pub const METADATA_USER_ID: Opt<MiniMaxMessages, String> =
+    Opt::new(MiniMaxMessages(()), &["metadata", "user_id"]);
 
 /// MiniMax's reply fields. Each is `None` when the reply lacks it.
 #[non_exhaustive]

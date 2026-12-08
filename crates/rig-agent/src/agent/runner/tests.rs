@@ -215,7 +215,7 @@ mod extension {
     }
 
     pub(super) struct Alpha;
-    pub(super) enum AlphaKeys {}
+    pub(super) struct AlphaKeys(());
 
     impl ProviderExtension for Alpha {
         const PROVIDER: &'static str = "alpha";
@@ -229,7 +229,7 @@ mod extension {
     }
 
     pub(super) struct Beta;
-    pub(super) enum BetaKeys {}
+    pub(super) struct BetaKeys(());
 
     impl ProviderExtension for Beta {
         const PROVIDER: &'static str = "beta";
@@ -242,9 +242,9 @@ mod extension {
         type Provider = Beta;
     }
 
-    pub(super) const TOP_K: Opt<AlphaKeys, u32> = Opt::new(&["top_k"]);
-    pub(super) const TAGS: Opt<AlphaKeys, Vec<String>> = Opt::new(&["tags"]);
-    pub(super) const MIN_P: Opt<BetaKeys, f64> = Opt::new(&["min_p"]);
+    pub(super) const TOP_K: Opt<AlphaKeys, u32> = Opt::new(AlphaKeys(()), &["top_k"]);
+    pub(super) const TAGS: Opt<AlphaKeys, Vec<String>> = Opt::new(AlphaKeys(()), &["tags"]);
+    pub(super) const MIN_P: Opt<BetaKeys, f64> = Opt::new(BetaKeys(()), &["min_p"]);
 }
 
 #[tokio::test]

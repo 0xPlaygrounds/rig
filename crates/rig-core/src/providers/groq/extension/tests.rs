@@ -5,11 +5,13 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::completion::ProviderOptions;
+use crate::completion::{CompletionRequest, OnUnsupported, ProviderOptions};
+use crate::error::ProviderError;
 use crate::providers::openai::wire::{Chat, GROQ, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_keys_reserve_no_leaf, body_of, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, encoded_body, recorded_reply, reply_of,
 };
+use crate::wire::Mode;
 
 fn chat_wire(model: &str) -> Chat {
     OpenAIConfig::with_key(&GROQ, "key").chat(model)
@@ -25,6 +27,85 @@ fn reasoning_keys_land_at_top_level() {
     assert_eq!(body["reasoning_format"], "hidden");
     let body = self::body(ProviderOptions::new().set(INCLUDE_REASONING, false));
     assert_eq!(body["include_reasoning"], false);
+}
+
+/// An agent's `reasoning_format` with a run's `include_reasoning` overlaid,
+/// which Groq rejects together.
+fn both_reasoning_keys(policy: OnUnsupported) -> CompletionRequest {
+    let agent = ProviderOptions::new().set(REASONING_FORMAT, ReasoningFormat::Parsed);
+    let run = ProviderOptions::new().set(INCLUDE_REASONING, true);
+    CompletionRequest::new("hi")
+        .provider_options(agent.overlay(&run))
+        .on_unsupported(policy)
+}
+
+/// What `request` gets: the option it is refused for with the reason, or
+/// the body it sends.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Refused(String, String),
+    Sent(Value),
+}
+
+fn answer(request: CompletionRequest) -> Answer {
+    match encoded_body(&chat_wire("qwen/qwen3-32b"), request, Mode::Unary) {
+        Ok(body) => Answer::Sent(body),
+        Err(ProviderError::UnsupportedOption(refused)) => {
+            Answer::Refused(refused.option.into_owned(), refused.reason)
+        }
+        Err(other) => panic!("{other}"),
+    }
+}
+
+/// The body `request` sends.
+fn sent(request: CompletionRequest) -> Value {
+    match answer(request) {
+        Answer::Sent(body) => body,
+        refused => panic!("{refused:?}"),
+    }
+}
+
+/// `request` after a serde round trip.
+fn round_trip(request: &CompletionRequest) -> CompletionRequest {
+    let value = serde_json::to_value(request).unwrap_or_else(|error| panic!("{error}"));
+    serde_json::from_value(value).unwrap_or_else(|error| panic!("{error}"))
+}
+
+#[test]
+fn include_reasoning_beside_reasoning_format_is_refused() {
+    let request = both_reasoning_keys(OnUnsupported::Error);
+    let refused = Answer::Refused(
+        "groq.*.include_reasoning".to_owned(),
+        "Groq rejects `include_reasoning` together with `reasoning_format`".to_owned(),
+    );
+    assert_eq!(answer(request.clone()), refused);
+    assert_eq!(answer(round_trip(&request)), refused);
+}
+
+#[test]
+fn under_ignore_reasoning_format_wins() {
+    let request = both_reasoning_keys(OnUnsupported::Ignore);
+    for request in [round_trip(&request), request] {
+        let body = sent(request);
+        assert_eq!(body["reasoning_format"], "parsed");
+        assert!(body.get("include_reasoning").is_none(), "{body}");
+    }
+}
+
+#[test]
+fn either_reasoning_key_alone_is_sent() {
+    for options in [
+        ProviderOptions::new().set(REASONING_FORMAT, ReasoningFormat::Raw),
+        ProviderOptions::new().set(INCLUDE_REASONING, true),
+    ] {
+        let request = CompletionRequest::new("hi").provider_options(options);
+        let body = sent(request);
+        assert_eq!(
+            body.get("reasoning_format").is_some(),
+            body.get("include_reasoning").is_none(),
+            "{body}"
+        );
+    }
 }
 
 #[test]

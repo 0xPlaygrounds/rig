@@ -30,7 +30,7 @@ impl ProviderExtension for ZaiExt {
 /// The keys Z.AI's OpenAI-format API takes; the Messages API takes none of
 /// them.
 #[derive(Clone, Copy, Debug)]
-pub enum ZaiChat {}
+pub struct ZaiChat(());
 
 impl Supports<ZaiChat> for ZaiExt {
     const SECTION: &'static str = "openai.chat";
@@ -41,14 +41,15 @@ impl OptionSchema for ZaiChat {
 }
 
 /// `do_sample`: whether to sample; `false` decodes greedily.
-pub const DO_SAMPLE: Opt<ZaiChat, bool> = Opt::new(&["do_sample"]);
+pub const DO_SAMPLE: Opt<ZaiChat, bool> = Opt::new(ZaiChat(()), &["do_sample"]);
 /// `request_id`: the caller's id for the request.
-pub const REQUEST_ID: Opt<ZaiChat, String> = Opt::new(&["request_id"]);
+pub const REQUEST_ID: Opt<ZaiChat, String> = Opt::new(ZaiChat(()), &["request_id"]);
 /// `user_id`: a stable id of the end user.
-pub const USER_ID: Opt<ZaiChat, String> = Opt::new(&["user_id"]);
+pub const USER_ID: Opt<ZaiChat, String> = Opt::new(ZaiChat(()), &["user_id"]);
 /// `thinking.clear_thinking`: whether earlier turns' thinking is dropped
 /// from context, sent beside the thinking type the generation options map.
-pub const CLEAR_THINKING: Opt<ZaiChat, bool> = Opt::new(&["thinking", "clear_thinking"]);
+pub const CLEAR_THINKING: Opt<ZaiChat, bool> =
+    Opt::new(ZaiChat(()), &["thinking", "clear_thinking"]);
 
 /// Z.AI's reply fields. Each is `None` when the reply lacks it.
 #[non_exhaustive]

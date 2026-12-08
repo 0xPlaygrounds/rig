@@ -35,7 +35,7 @@ impl ProviderExtension for BedrockExt {
 
 /// The Converse body keys every Bedrock call takes.
 #[derive(Clone, Copy, Debug)]
-pub enum BedrockShared {}
+pub struct BedrockShared(());
 
 impl Supports<BedrockShared> for BedrockExt {
     const SECTION: &'static str = SHARED;
@@ -46,26 +46,32 @@ impl OptionSchema for BedrockShared {
 }
 
 /// `guardrailConfig`: the guardrail applied to the request.
-pub const GUARDRAIL: Opt<BedrockShared, Guardrail> = Opt::new(&["guardrailConfig"]);
+pub const GUARDRAIL: Opt<BedrockShared, Guardrail> =
+    Opt::new(BedrockShared(()), &["guardrailConfig"]);
 /// `performanceConfig.latency`: the latency profile asked for.
 pub const PERFORMANCE_LATENCY: Opt<BedrockShared, PerformanceLatency> =
-    Opt::new(&["performanceConfig", "latency"]);
+    Opt::new(BedrockShared(()), &["performanceConfig", "latency"]);
 /// `requestMetadata`: tags for invocation logs and cost allocation, at
 /// most 16 pairs.
 pub const REQUEST_METADATA: MapOpt<BedrockShared, String, String> =
-    MapOpt::new(&["requestMetadata"]);
+    MapOpt::new(BedrockShared(()), &["requestMetadata"]);
 /// `additionalModelResponseFieldPaths`: the JSON Pointers of the model's
 /// own reply fields to return, at most 10.
 pub const ADDITIONAL_RESPONSE_FIELD_PATHS: Opt<BedrockShared, Vec<String>> =
-    Opt::new(&["additionalModelResponseFieldPaths"]);
+    Opt::new(BedrockShared(()), &["additionalModelResponseFieldPaths"]);
 /// `additionalModelRequestFields.anthropic_beta`: the Anthropic betas
 /// enabled for a Claude model.
-pub const ANTHROPIC_BETA: Opt<BedrockShared, Vec<String>> =
-    Opt::new(&["additionalModelRequestFields", "anthropic_beta"]);
+pub const ANTHROPIC_BETA: Opt<BedrockShared, Vec<String>> = Opt::new(
+    BedrockShared(()),
+    &["additionalModelRequestFields", "anthropic_beta"],
+);
 /// `additionalModelRequestFields.top_k`: sample from the `top_k` most
 /// likely tokens, the spelling Claude models read. Other model families
 /// reject it.
-pub const TOP_K: Opt<BedrockShared, u32> = Opt::new(&["additionalModelRequestFields", "top_k"]);
+pub const TOP_K: Opt<BedrockShared, u32> = Opt::new(
+    BedrockShared(()),
+    &["additionalModelRequestFields", "top_k"],
+);
 
 /// A [Bedrock guardrail](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html)
 /// to apply. An intervention ends the reply with

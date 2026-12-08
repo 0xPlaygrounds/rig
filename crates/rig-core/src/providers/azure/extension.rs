@@ -39,7 +39,7 @@ impl Supports<OpenAiChat> for AzureExt {
 
 /// The Chat Completions keys only Azure takes.
 #[derive(Clone, Copy, Debug)]
-pub enum AzureChat {}
+pub struct AzureChat(());
 
 impl Supports<AzureChat> for AzureExt {
     const SECTION: &'static str = "openai.chat";
@@ -72,7 +72,7 @@ pub const WEB_SEARCH_OPTIONS: BoundOpt<AzureExt, WebSearchOptions> =
 /// `data_sources`: the data sources the model answers from
 /// (<https://learn.microsoft.com/en-us/azure/ai-foundry/openai/references/on-your-data>),
 /// each sent as given.
-pub const DATA_SOURCES: Opt<AzureChat, Vec<Value>> = Opt::new(&["data_sources"]);
+pub const DATA_SOURCES: Opt<AzureChat, Vec<Value>> = Opt::new(AzureChat(()), &["data_sources"]);
 
 /// Azure OpenAI's Chat reply fields. Each is `None` when the reply lacks
 /// it.

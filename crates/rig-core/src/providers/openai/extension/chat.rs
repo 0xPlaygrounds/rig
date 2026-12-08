@@ -8,30 +8,32 @@ use crate::completion::{MapOpt, Opt};
 /// The keys only Chat Completions takes
 /// (<https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create>).
 #[derive(Clone, Copy, Debug)]
-pub enum OpenAiChat {}
+pub struct OpenAiChat(());
 
 /// `logit_bias`: bias per token id, from -100 to 100.
-pub const LOGIT_BIAS: MapOpt<OpenAiChat, u32, i32> = MapOpt::new(&["logit_bias"]);
+pub const LOGIT_BIAS: MapOpt<OpenAiChat, u32, i32> = MapOpt::new(OpenAiChat(()), &["logit_bias"]);
 /// `prediction`: predicted output, which speeds up a regeneration that
 /// mostly repeats it.
-pub const PREDICTION: Opt<OpenAiChat, Prediction> = Opt::new(&["prediction"]);
+pub const PREDICTION: Opt<OpenAiChat, Prediction> = Opt::new(OpenAiChat(()), &["prediction"]);
 /// `logprobs`: whether the reply carries each output token's log
 /// probability.
-pub const LOGPROBS: Opt<OpenAiChat, bool> = Opt::new(&["logprobs"]);
+pub const LOGPROBS: Opt<OpenAiChat, bool> = Opt::new(OpenAiChat(()), &["logprobs"]);
 /// `top_logprobs`: how many of the most likely tokens to report per
 /// position, 0 to 20.
-pub const TOP_LOGPROBS: Opt<OpenAiChat, u8> = Opt::new(&["top_logprobs"]);
+pub const TOP_LOGPROBS: Opt<OpenAiChat, u8> = Opt::new(OpenAiChat(()), &["top_logprobs"]);
 /// `frequency_penalty`: penalizes tokens by how often they already appear,
 /// -2.0 to 2.0.
-pub const FREQUENCY_PENALTY: Opt<OpenAiChat, f64> = Opt::new(&["frequency_penalty"]);
+pub const FREQUENCY_PENALTY: Opt<OpenAiChat, f64> =
+    Opt::new(OpenAiChat(()), &["frequency_penalty"]);
 /// `presence_penalty`: penalizes tokens that already appear, -2.0 to 2.0.
-pub const PRESENCE_PENALTY: Opt<OpenAiChat, f64> = Opt::new(&["presence_penalty"]);
+pub const PRESENCE_PENALTY: Opt<OpenAiChat, f64> = Opt::new(OpenAiChat(()), &["presence_penalty"]);
 /// `modalities`: the output modalities, for models that also speak.
-pub const MODALITIES: Opt<OpenAiChat, Vec<Modality>> = Opt::new(&["modalities"]);
+pub const MODALITIES: Opt<OpenAiChat, Vec<Modality>> = Opt::new(OpenAiChat(()), &["modalities"]);
 /// `audio`: the spoken output, when `modalities` holds audio.
-pub const AUDIO: Opt<OpenAiChat, AudioOutput> = Opt::new(&["audio"]);
+pub const AUDIO: Opt<OpenAiChat, AudioOutput> = Opt::new(OpenAiChat(()), &["audio"]);
 /// `web_search_options`: web search, for the search models.
-pub const WEB_SEARCH_OPTIONS: Opt<OpenAiChat, WebSearchOptions> = Opt::new(&["web_search_options"]);
+pub const WEB_SEARCH_OPTIONS: Opt<OpenAiChat, WebSearchOptions> =
+    Opt::new(OpenAiChat(()), &["web_search_options"]);
 
 /// Predicted output.
 #[non_exhaustive]

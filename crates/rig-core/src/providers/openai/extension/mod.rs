@@ -57,7 +57,7 @@ impl ProviderExtension for OpenAiExt {
 
 /// The keys both OpenAI routes take at the top level of the body.
 #[derive(Clone, Copy, Debug)]
-pub enum OpenAiShared {}
+pub struct OpenAiShared(());
 
 impl Supports<OpenAiShared> for OpenAiExt {
     const SECTION: &'static str = SHARED;
@@ -85,13 +85,16 @@ impl OptionSchema for OpenAiResponses {
 
 /// `store`: whether the provider keeps the response. On Responses, `false`
 /// also sends prior reasoning with its ciphertext instead of by reference.
-pub const STORE: Opt<OpenAiShared, bool> = Opt::new(&["store"]);
+pub const STORE: Opt<OpenAiShared, bool> = Opt::new(OpenAiShared(()), &["store"]);
 /// `metadata`: string pairs the provider keeps with the response.
-pub const METADATA: MapOpt<OpenAiShared, String, String> = MapOpt::new(&["metadata"]);
+pub const METADATA: MapOpt<OpenAiShared, String, String> =
+    MapOpt::new(OpenAiShared(()), &["metadata"]);
 /// `prompt_cache_key`: the key the provider routes cached prompts by.
-pub const PROMPT_CACHE_KEY: Opt<OpenAiShared, String> = Opt::new(&["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: Opt<OpenAiShared, String> =
+    Opt::new(OpenAiShared(()), &["prompt_cache_key"]);
 /// `safety_identifier`: a stable, hashed id of the end user.
-pub const SAFETY_IDENTIFIER: Opt<OpenAiShared, String> = Opt::new(&["safety_identifier"]);
+pub const SAFETY_IDENTIFIER: Opt<OpenAiShared, String> =
+    Opt::new(OpenAiShared(()), &["safety_identifier"]);
 
 /// The typed view of an OpenAI reply. A field the reply does not carry,
 /// including one only the other route returns, is `None`.

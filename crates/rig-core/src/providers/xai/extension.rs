@@ -26,7 +26,7 @@ impl ProviderExtension for XaiExt {
 
 /// The keys xAI takes, on both routes.
 #[derive(Clone, Copy, Debug)]
-pub enum XaiShared {}
+pub struct XaiShared(());
 
 impl Supports<XaiShared> for XaiExt {
     const SECTION: &'static str = SHARED;
@@ -38,7 +38,7 @@ impl OptionSchema for XaiShared {
 
 /// `prompt_cache_key`: routes requests that share a prefix to the same
 /// cache.
-pub const PROMPT_CACHE_KEY: Opt<XaiShared, String> = Opt::new(&["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: Opt<XaiShared, String> = Opt::new(XaiShared(()), &["prompt_cache_key"]);
 
 /// xAI's reply fields, from `usage` on both routes. Each is `None` when
 /// the reply lacks it.

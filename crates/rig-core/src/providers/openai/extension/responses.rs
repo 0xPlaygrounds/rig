@@ -9,50 +9,57 @@ use crate::completion::provider_options::reply_field;
 
 /// The keys only OpenAI's Responses route sends.
 #[derive(Clone, Copy, Debug)]
-pub enum OpenAiResponses {}
+pub struct OpenAiResponses(());
 
 /// `input` items the caller built and holds, such as the window
 /// `/responses/compact` returns, sent as given ahead of the items the
 /// request's messages encode. The request's first tool results may answer
 /// calls among them.
-pub const INPUT: Opt<OpenAiResponses, Vec<Value>> = Opt::new(&["input"]);
+pub const INPUT: Opt<OpenAiResponses, Vec<Value>> = Opt::new(OpenAiResponses(()), &["input"]);
 /// `reasoning.summary`, beside the `reasoning.effort` that
 /// `GenerationOptions::reasoning` sends.
 pub const REASONING_SUMMARY: Opt<OpenAiResponses, ReasoningSummary> =
-    Opt::new(&["reasoning", "summary"]);
+    Opt::new(OpenAiResponses(()), &["reasoning", "summary"]);
 /// `reasoning.mode`.
-pub const REASONING_MODE: Opt<OpenAiResponses, ReasoningMode> = Opt::new(&["reasoning", "mode"]);
+pub const REASONING_MODE: Opt<OpenAiResponses, ReasoningMode> =
+    Opt::new(OpenAiResponses(()), &["reasoning", "mode"]);
 /// `reasoning.context`.
 pub const REASONING_CONTEXT: Opt<OpenAiResponses, ReasoningContext> =
-    Opt::new(&["reasoning", "context"]);
+    Opt::new(OpenAiResponses(()), &["reasoning", "context"]);
 /// `include`: extra output to return. The wire adds
 /// `reasoning.encrypted_content` itself when it replays reasoning.
-pub const INCLUDE: Opt<OpenAiResponses, Vec<Include>> = Opt::new(&["include"]);
+pub const INCLUDE: Opt<OpenAiResponses, Vec<Include>> = Opt::new(OpenAiResponses(()), &["include"]);
 /// `conversation`: the id of a stored conversation the request joins. The
 /// history before it is then the provider's to hold.
-pub const CONVERSATION: Opt<OpenAiResponses, String> = Opt::new(&["conversation"]);
+pub const CONVERSATION: Opt<OpenAiResponses, String> =
+    Opt::new(OpenAiResponses(()), &["conversation"]);
 /// `truncation`: what the provider does when the input outgrows the
 /// context window.
-pub const TRUNCATION: Opt<OpenAiResponses, Truncation> = Opt::new(&["truncation"]);
+pub const TRUNCATION: Opt<OpenAiResponses, Truncation> =
+    Opt::new(OpenAiResponses(()), &["truncation"]);
 /// `context_management`: server-side compaction of the context.
 pub const CONTEXT_MANAGEMENT: Opt<OpenAiResponses, Vec<ContextManagement>> =
-    Opt::new(&["context_management"]);
+    Opt::new(OpenAiResponses(()), &["context_management"]);
 /// `prompt_cache_options.comparison_response_id`: an earlier response whose
 /// cache use this one is compared with, beside the `ttl` and `mode` that
 /// `GenerationOptions::cache` sends.
-pub const PROMPT_CACHE_COMPARISON: Opt<OpenAiResponses, String> =
-    Opt::new(&["prompt_cache_options", "comparison_response_id"]);
+pub const PROMPT_CACHE_COMPARISON: Opt<OpenAiResponses, String> = Opt::new(
+    OpenAiResponses(()),
+    &["prompt_cache_options", "comparison_response_id"],
+);
 /// `background`: run the response asynchronously. HTTP only: a WebSocket
 /// session refuses it through the request's
 /// [`OnUnsupported`](crate::completion::OnUnsupported) policy.
-pub const BACKGROUND: Opt<OpenAiResponses, bool> = Opt::new(&["background"]);
+pub const BACKGROUND: Opt<OpenAiResponses, bool> = Opt::new(OpenAiResponses(()), &["background"]);
 /// `max_tool_calls`: the most built-in tool calls the response makes.
-pub const MAX_TOOL_CALLS: Opt<OpenAiResponses, u32> = Opt::new(&["max_tool_calls"]);
+pub const MAX_TOOL_CALLS: Opt<OpenAiResponses, u32> =
+    Opt::new(OpenAiResponses(()), &["max_tool_calls"]);
 /// `top_logprobs`: 0 to 20 most likely tokens per position. A model that
 /// samples only without reasoning refuses it while it reasons.
-pub const TOP_LOGPROBS: Opt<OpenAiResponses, u8> = Opt::new(&["top_logprobs"]);
+pub const TOP_LOGPROBS: Opt<OpenAiResponses, u8> = Opt::new(OpenAiResponses(()), &["top_logprobs"]);
 /// `access_programs`: the access programs the request runs under.
-pub const ACCESS_PROGRAMS: Opt<OpenAiResponses, AccessPrograms> = Opt::new(&["access_programs"]);
+pub const ACCESS_PROGRAMS: Opt<OpenAiResponses, AccessPrograms> =
+    Opt::new(OpenAiResponses(()), &["access_programs"]);
 
 /// How much of its reasoning the model summarizes.
 #[non_exhaustive]

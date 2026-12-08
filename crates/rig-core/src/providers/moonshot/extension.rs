@@ -30,7 +30,7 @@ impl ProviderExtension for MoonshotExt {
 /// The keys Moonshot's OpenAI-format API takes; the Messages API takes
 /// none of them.
 #[derive(Clone, Copy, Debug)]
-pub enum MoonshotChat {}
+pub struct MoonshotChat(());
 
 impl Supports<MoonshotChat> for MoonshotExt {
     const SECTION: &'static str = "openai.chat";
@@ -42,10 +42,12 @@ impl OptionSchema for MoonshotChat {
 
 /// `thinking.keep`: which earlier turns' thinking the model keeps in
 /// context, sent beside the thinking type the generation options map.
-pub const THINKING_KEEP: Opt<MoonshotChat, ThinkingKeep> = Opt::new(&["thinking", "keep"]);
+pub const THINKING_KEEP: Opt<MoonshotChat, ThinkingKeep> =
+    Opt::new(MoonshotChat(()), &["thinking", "keep"]);
 /// `prompt_cache_key`: routes requests that share a prefix to the same
 /// cache.
-pub const PROMPT_CACHE_KEY: Opt<MoonshotChat, String> = Opt::new(&["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: Opt<MoonshotChat, String> =
+    Opt::new(MoonshotChat(()), &["prompt_cache_key"]);
 
 /// Which earlier turns' thinking the model keeps in context.
 #[non_exhaustive]

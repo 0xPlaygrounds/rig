@@ -31,7 +31,7 @@ impl ProviderExtension for ChatGptExt {
 /// The keys the ChatGPT backend takes at the top level of a Responses
 /// body.
 #[derive(Clone, Copy, Debug)]
-pub enum ChatGptResponses {}
+pub struct ChatGptResponses(());
 
 impl Supports<ChatGptResponses> for ChatGptExt {
     const SECTION: &'static str = "openai.responses";
@@ -43,12 +43,14 @@ impl OptionSchema for ChatGptResponses {
 
 /// `prompt_cache_key`: the key the backend routes cached prompts by. A
 /// stable one, such as a conversation id, keeps a conversation's cache.
-pub const PROMPT_CACHE_KEY: Opt<ChatGptResponses, String> = Opt::new(&["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: Opt<ChatGptResponses, String> =
+    Opt::new(ChatGptResponses(()), &["prompt_cache_key"]);
 /// `client_metadata`: string pairs describing the client.
 pub const CLIENT_METADATA: MapOpt<ChatGptResponses, String, String> =
-    MapOpt::new(&["client_metadata"]);
+    MapOpt::new(ChatGptResponses(()), &["client_metadata"]);
 /// `access_programs`: the access programs the request runs under.
-pub const ACCESS_PROGRAMS: Opt<ChatGptResponses, AccessPrograms> = Opt::new(&["access_programs"]);
+pub const ACCESS_PROGRAMS: Opt<ChatGptResponses, AccessPrograms> =
+    Opt::new(ChatGptResponses(()), &["access_programs"]);
 
 /// The typed view of a ChatGPT reply: the terminal response object of its
 /// event stream. A field the reply does not carry is `None`.

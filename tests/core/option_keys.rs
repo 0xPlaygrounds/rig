@@ -56,6 +56,7 @@ impl<'ast> Visit<'ast> for Declared {
         if let Some(schema) = key_schema(&item.ty) {
             let path = key_path(&item.expr)
                 .unwrap_or_else(|| panic!("key `{name}`: its path is not a literal array"));
+            assert!(!path.is_empty(), "key `{name}` has an empty path");
             self.keys.push(Key { name, schema, path });
         }
     }
@@ -119,13 +120,14 @@ fn key_schema(ty: &syn::Type) -> Option<String> {
     first_type_arg(&last.arguments)
 }
 
-/// The path array a key's constructor takes first, as in
-/// `Opt::new(&["a", "b"])`.
+/// The path array a key's constructor takes after its schema, as in
+/// `Opt::new(Schema(()), &["a", "b"])`, `Opt::with_encoder(Schema(()),
+/// &["a"], encode)` or `MapOpt::new(Schema(()), &["a"])`.
 fn key_path(expr: &syn::Expr) -> Option<Vec<String>> {
     let syn::Expr::Call(call) = expr else {
         return None;
     };
-    let syn::Expr::Reference(reference) = call.args.first()? else {
+    let syn::Expr::Reference(reference) = call.args.iter().nth(1)? else {
         return None;
     };
     let syn::Expr::Array(array) = reference.expr.as_ref() else {
@@ -163,7 +165,8 @@ fn section(expr: &syn::Expr, strings: &BTreeMap<String, String>) -> Option<Strin
     }
 }
 
-/// Every non-test Rust file under `dir`.
+/// Every non-test Rust file under `dir`: neither under a `tests` directory
+/// nor named `tests.rs` or `*_tests.rs`.
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -173,11 +176,15 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
             .flatten();
         for entry in entries {
             let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
             if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs")
-                && path.file_name().is_some_and(|name| name != "tests.rs")
-            {
+                if name != "tests" {
+                    pending.push(path);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
                 files.push(path);
             }
         }

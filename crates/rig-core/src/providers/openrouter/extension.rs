@@ -40,7 +40,7 @@ impl ProviderExtension for OpenRouterExt {
 
 /// The keys OpenRouter takes, on every route.
 #[derive(Clone, Copy, Debug)]
-pub enum OpenRouterShared {}
+pub struct OpenRouterShared(());
 
 impl Supports<OpenRouterShared> for OpenRouterExt {
     const SECTION: &'static str = SHARED;
@@ -52,33 +52,39 @@ impl OptionSchema for OpenRouterShared {
 
 /// `provider`: which upstream providers may serve the request, and in what
 /// order.
-pub const PROVIDER: Opt<OpenRouterShared, ProviderPreferences> = Opt::new(&["provider"]);
+pub const PROVIDER: Opt<OpenRouterShared, ProviderPreferences> =
+    Opt::new(OpenRouterShared(()), &["provider"]);
 /// `models`: the models tried after the request's own, in order.
-pub const MODELS: Opt<OpenRouterShared, ModelFallbacks> = Opt::new(&["models"]);
+pub const MODELS: Opt<OpenRouterShared, ModelFallbacks> =
+    Opt::new(OpenRouterShared(()), &["models"]);
 /// `plugins`: plugins such as `{"id": "web"}`.
-pub const PLUGINS: Opt<OpenRouterShared, Vec<Value>> = Opt::new(&["plugins"]);
+pub const PLUGINS: Opt<OpenRouterShared, Vec<Value>> = Opt::new(OpenRouterShared(()), &["plugins"]);
 /// `session_id`: groups requests into one session in OpenRouter's logs.
-pub const SESSION_ID: Opt<OpenRouterShared, String> = Opt::new(&["session_id"]);
+pub const SESSION_ID: Opt<OpenRouterShared, String> =
+    Opt::new(OpenRouterShared(()), &["session_id"]);
 /// `metadata`: string pairs attached to the request.
-pub const METADATA: MapOpt<OpenRouterShared, String, String> = MapOpt::new(&["metadata"]);
+pub const METADATA: MapOpt<OpenRouterShared, String, String> =
+    MapOpt::new(OpenRouterShared(()), &["metadata"]);
 /// `reasoning.exclude`: reason, but leave the reasoning out of the reply.
 /// Sent beside the effort or budget the generation options map.
-pub const REASONING_EXCLUDE: Opt<OpenRouterShared, bool> = Opt::new(&["reasoning", "exclude"]);
+pub const REASONING_EXCLUDE: Opt<OpenRouterShared, bool> =
+    Opt::new(OpenRouterShared(()), &["reasoning", "exclude"]);
 /// `reasoning.summary`: how much of the reasoning the reply summarizes.
 pub const REASONING_SUMMARY: Opt<OpenRouterShared, ReasoningSummary> =
-    Opt::new(&["reasoning", "summary"]);
+    Opt::new(OpenRouterShared(()), &["reasoning", "summary"]);
 /// `top_k`: sample from the `k` most likely tokens.
-pub const TOP_K: Opt<OpenRouterShared, u32> = Opt::new(&["top_k"]);
+pub const TOP_K: Opt<OpenRouterShared, u32> = Opt::new(OpenRouterShared(()), &["top_k"]);
 /// `min_p`: the minimum probability of a token, relative to the most likely
 /// one.
-pub const MIN_P: Opt<OpenRouterShared, f64> = Opt::new(&["min_p"]);
+pub const MIN_P: Opt<OpenRouterShared, f64> = Opt::new(OpenRouterShared(()), &["min_p"]);
 /// `top_a`: top-a sampling.
-pub const TOP_A: Opt<OpenRouterShared, f64> = Opt::new(&["top_a"]);
+pub const TOP_A: Opt<OpenRouterShared, f64> = Opt::new(OpenRouterShared(()), &["top_a"]);
 /// `repetition_penalty`: penalizes tokens already in the prompt and the
 /// output.
-pub const REPETITION_PENALTY: Opt<OpenRouterShared, f64> = Opt::new(&["repetition_penalty"]);
+pub const REPETITION_PENALTY: Opt<OpenRouterShared, f64> =
+    Opt::new(OpenRouterShared(()), &["repetition_penalty"]);
 /// `user`: a stable id of the end user.
-pub const USER: Opt<OpenRouterShared, String> = Opt::new(&["user"]);
+pub const USER: Opt<OpenRouterShared, String> = Opt::new(OpenRouterShared(()), &["user"]);
 
 /// How much of the reasoning a reply summarizes.
 #[non_exhaustive]

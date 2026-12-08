@@ -854,6 +854,26 @@ impl crate::completion::ReplayTarget for Chat {
         (self.provider.dialect.quirks.option_policy.0)(self, request, fields)
     }
 
+    /// Groq refuses `include_reasoning` beside `reasoning_format`, so the
+    /// format is sent and `include_reasoning` refused.
+    fn refused_fields(
+        &self,
+        _request: &CompletionRequest,
+        fields: &Map<String, Value>,
+    ) -> Vec<(&'static str, String)> {
+        let groq = self.provider.dialect.name == crate::providers::groq::PROVIDER_NAME;
+        match groq
+            && fields.contains_key("reasoning_format")
+            && fields.contains_key("include_reasoning")
+        {
+            true => vec![(
+                "include_reasoning",
+                "Groq rejects `include_reasoning` together with `reasoning_format`".to_owned(),
+            )],
+            false => Vec::new(),
+        }
+    }
+
     fn facts(&self) -> Option<&ModelFacts> {
         Some(&self.facts)
     }

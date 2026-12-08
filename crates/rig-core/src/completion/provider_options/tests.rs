@@ -19,11 +19,11 @@ struct Fake;
 struct Other;
 
 /// The keys both fake routes read.
-enum FakeShared {}
+struct FakeShared(());
 /// The keys only `fake.chat` reads.
-enum FakeChat {}
+struct FakeChat(());
 /// The keys only `fake.responses` reads.
-enum FakeResponses {}
+struct FakeResponses(());
 
 impl Supports<FakeShared> for Fake {
     const SECTION: &'static str = SHARED;
@@ -47,17 +47,17 @@ impl OptionSchema for FakeResponses {
     type Provider = Fake;
 }
 
-const TOP_K: Opt<FakeShared, u32> = Opt::new(&["top_k"]);
-const SAMPLING: Opt<FakeShared, Value> = Opt::new(&["sampling"]);
-const STORE: Opt<FakeShared, bool> = Opt::new(&["store"]);
-const TAGS: Opt<FakeShared, Vec<String>> = Opt::new(&["tags"]);
-const LABELS: MapOpt<FakeShared, String, String> = MapOpt::new(&["labels"]);
-const BROKEN: Opt<FakeShared, Broken> = Opt::new(&["broken"]);
-const CHAT_TOP_K: Opt<FakeChat, u32> = Opt::new(&["top_k"]);
-const LOGIT_BIAS: MapOpt<FakeChat, u32, i32> = MapOpt::new(&["logit_bias"]);
-const TRUNCATION: Opt<FakeResponses, String> = Opt::new(&["truncation"]);
-const SUMMARY: Opt<FakeResponses, String> = Opt::new(&["reasoning", "summary"]);
-const MODE: Opt<FakeResponses, String> = Opt::new(&["reasoning", "mode"]);
+const TOP_K: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["top_k"]);
+const SAMPLING: Opt<FakeShared, Value> = Opt::new(FakeShared(()), &["sampling"]);
+const STORE: Opt<FakeShared, bool> = Opt::new(FakeShared(()), &["store"]);
+const TAGS: Opt<FakeShared, Vec<String>> = Opt::new(FakeShared(()), &["tags"]);
+const LABELS: MapOpt<FakeShared, String, String> = MapOpt::new(FakeShared(()), &["labels"]);
+const BROKEN: Opt<FakeShared, Broken> = Opt::new(FakeShared(()), &["broken"]);
+const CHAT_TOP_K: Opt<FakeChat, u32> = Opt::new(FakeChat(()), &["top_k"]);
+const LOGIT_BIAS: MapOpt<FakeChat, u32, i32> = MapOpt::new(FakeChat(()), &["logit_bias"]);
+const TRUNCATION: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["truncation"]);
+const SUMMARY: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["reasoning", "summary"]);
+const MODE: Opt<FakeResponses, String> = Opt::new(FakeResponses(()), &["reasoning", "mode"]);
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
 struct FakeExtras {
@@ -827,4 +827,131 @@ fn a_multi_provider_request_sends_only_the_active_providers_keys() {
         "{anthropic}"
     );
     assert!(anthropic.get("generationConfig").is_none(), "{anthropic}");
+}
+
+/// An encoder that writes a number whatever the value.
+fn not_a_list<V>(_: &V) -> Result<Value, serde_json::Error> {
+    Ok(json!(1))
+}
+
+/// The error `options`' failed entry reads, when one failed.
+fn failure_of(options: &ProviderOptions) -> Option<String> {
+    options.failure().map(|error| error.to_string())
+}
+
+/// `options` read back from `value`, or the error doing so.
+fn from_json(value: Value) -> Result<ProviderOptions, String> {
+    serde_json::from_value(value).map_err(|error| error.to_string())
+}
+
+/// `1` inside `depth` nested lists.
+fn nested(depth: usize) -> Value {
+    (0..depth).fold(json!(1), |value, _| json!([value]))
+}
+
+#[test]
+fn a_key_with_no_path_fails_its_entry() {
+    const ROOT: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &[]);
+    let options = ProviderOptions::new().set(TOP_K, 1).set(ROOT, 2);
+    assert_eq!(options.get::<Fake>(), None);
+    assert_eq!(
+        failure_of(&options).as_deref(),
+        Some("fake option `` is not a JSON pointer of 1 to 32 body keys")
+    );
+}
+
+#[test]
+fn deserializing_rejects_what_is_not_a_strict_pointer() {
+    for at in ["", "plain", "/a~2", "/a~", "a/b"] {
+        let error = from_json(json!({"fake": {"*": {at: 1}}})).err();
+        assert_eq!(
+            error,
+            Some(format!(
+                "fake option `{at}` is not a JSON pointer of 1 to 32 body keys"
+            ))
+        );
+    }
+}
+
+/// Escaped and empty member names read and write alike through typed keys
+/// and serde.
+#[test]
+fn escaped_and_empty_names_round_trip() {
+    const EMPTY: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &[""]);
+    const TILDE: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["a~b"]);
+    const SLASH: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["a/b"]);
+    const BOTH: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["a~1b"]);
+    const NAMES: MapOpt<FakeChat, String, u32> = MapOpt::new(FakeChat(()), &[]);
+    let typed = ProviderOptions::new()
+        .set(EMPTY, 1)
+        .set(TILDE, 2)
+        .set(SLASH, 3)
+        .set(BOTH, 4)
+        .insert(NAMES, "", 5)
+        .insert(NAMES, "a~1b", 6);
+    let pointers = json!({"fake": {
+        "*": {"/": 1, "/a~0b": 2, "/a~1b": 3, "/a~01b": 4},
+        "fake.chat": {"/": 5, "/a~01b": 6},
+    }});
+    assert_eq!(serde_json::to_value(&typed).ok(), Some(pointers.clone()));
+    assert_eq!(from_json(pointers), Ok(typed.clone()));
+    assert_eq!(through_serde(&typed), typed);
+    assert_eq!(
+        typed.get::<Fake>(),
+        Some(sections(json!({
+            "*": {"": 1, "a~b": 2, "a/b": 3, "a~1b": 4},
+            "fake.chat": {"": 5, "a~1b": 6},
+        })))
+    );
+}
+
+#[test]
+fn pointer_depth_is_bounded_on_write_and_read() {
+    const AT_LIMIT: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["k"; 32]);
+    const OVER: Opt<FakeShared, u32> = Opt::new(FakeShared(()), &["k"; 33]);
+    assert_eq!(failure_of(&ProviderOptions::new().set(AT_LIMIT, 1)), None);
+    let over = ProviderOptions::new().set(OVER, 1);
+    let message = format!(
+        "fake option `{}` is not a JSON pointer of 1 to 32 body keys",
+        "/k".repeat(33)
+    );
+    assert_eq!(failure_of(&over), Some(message.clone()));
+
+    assert!(from_json(json!({"fake": {"*": {"/k".repeat(32): 1}}})).is_ok());
+    let error = from_json(json!({"fake": {"*": {"/k".repeat(33): 1}}})).err();
+    assert_eq!(error, Some(message));
+}
+
+#[test]
+fn expanded_depth_is_bounded_on_write_and_read() {
+    const DEEP: Opt<FakeShared, Value> = Opt::new(FakeShared(()), &["k"; 32]);
+    assert_eq!(
+        failure_of(&ProviderOptions::new().set(DEEP, nested(32))),
+        None
+    );
+    let message = format!(
+        "fake option `{}` nests deeper than 64 levels",
+        "/k".repeat(32)
+    );
+    let over = ProviderOptions::new().set(DEEP, nested(33));
+    assert_eq!(failure_of(&over), Some(message));
+
+    assert!(from_json(json!({"fake": {"*": {"/k": nested(63)}}})).is_ok());
+    let error = from_json(json!({"fake": {"*": {"/k": nested(64)}}})).err();
+    assert_eq!(
+        error,
+        Some("fake option `/k` nests deeper than 64 levels".to_owned())
+    );
+}
+
+#[test]
+fn a_list_encoder_that_writes_no_list_fails_push() {
+    const NOT_A_LIST: Opt<FakeShared, Vec<u32>> =
+        Opt::with_encoder(FakeShared(()), &["not_a_list"], not_a_list::<Vec<u32>>);
+    let options = ProviderOptions::new().push(TAGS, "a").push(NOT_A_LIST, 1);
+    assert_eq!(options.get::<Fake>(), None);
+    assert_eq!(
+        failure_of(&options).as_deref(),
+        Some("fake list option `/not_a_list` did not encode to a list")
+    );
 }

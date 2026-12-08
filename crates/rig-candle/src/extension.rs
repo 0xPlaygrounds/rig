@@ -34,7 +34,7 @@ impl ProviderExtension for CandleExt {
 /// The sampler keys every generation reads. A key left unset keeps the
 /// model's default.
 #[derive(Clone, Copy, Debug)]
-pub enum CandleShared {}
+pub struct CandleShared(());
 
 impl Supports<CandleShared> for CandleExt {
     const SECTION: &'static str = SHARED;
@@ -46,12 +46,12 @@ impl OptionSchema for CandleShared {
 
 /// `top_k`: sample from the `top_k` most likely tokens. It must be positive
 /// and no larger than the vocabulary.
-pub const TOP_K: Opt<CandleShared, usize> = Opt::new(&["top_k"]);
+pub const TOP_K: Opt<CandleShared, usize> = Opt::new(CandleShared(()), &["top_k"]);
 /// `repeat_penalty`: penalize tokens repeated in the recent context; `1.0`
 /// disables it.
-pub const REPEAT_PENALTY: Opt<CandleShared, f32> = Opt::new(&["repeat_penalty"]);
+pub const REPEAT_PENALTY: Opt<CandleShared, f32> = Opt::new(CandleShared(()), &["repeat_penalty"]);
 /// `repeat_last_n`: how many recent tokens the repeat penalty considers.
-pub const REPEAT_LAST_N: Opt<CandleShared, usize> = Opt::new(&["repeat_last_n"]);
+pub const REPEAT_LAST_N: Opt<CandleShared, usize> = Opt::new(CandleShared(()), &["repeat_last_n"]);
 
 /// The local generation record of a reply, the fields of
 /// [`CandleCompletionResponse`](crate::CandleCompletionResponse). A field

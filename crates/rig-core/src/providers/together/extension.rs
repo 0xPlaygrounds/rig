@@ -30,7 +30,7 @@ impl ProviderExtension for TogetherExt {
 
 /// The keys Together AI takes, on every route.
 #[derive(Clone, Copy, Debug)]
-pub enum TogetherShared {}
+pub struct TogetherShared(());
 
 impl Supports<TogetherShared> for TogetherExt {
     const SECTION: &'static str = SHARED;
@@ -43,17 +43,19 @@ impl OptionSchema for TogetherShared {
 /// `chat_template_kwargs`: arguments to the model's chat template, such as
 /// `enable_thinking`.
 pub const CHAT_TEMPLATE_KWARGS: MapOpt<TogetherShared, String, Value> =
-    MapOpt::new(&["chat_template_kwargs"]);
+    MapOpt::new(TogetherShared(()), &["chat_template_kwargs"]);
 /// `top_k`: sample from the `k` most likely tokens.
-pub const TOP_K: Opt<TogetherShared, i32> = Opt::new(&["top_k"]);
+pub const TOP_K: Opt<TogetherShared, i32> = Opt::new(TogetherShared(()), &["top_k"]);
 /// `min_p`: the minimum probability of a token, relative to the most likely
 /// one.
-pub const MIN_P: Opt<TogetherShared, f64> = Opt::new(&["min_p"]);
+pub const MIN_P: Opt<TogetherShared, f64> = Opt::new(TogetherShared(()), &["min_p"]);
 /// `repetition_penalty`: penalizes tokens already in the prompt and the
 /// output.
-pub const REPETITION_PENALTY: Opt<TogetherShared, f64> = Opt::new(&["repetition_penalty"]);
+pub const REPETITION_PENALTY: Opt<TogetherShared, f64> =
+    Opt::new(TogetherShared(()), &["repetition_penalty"]);
 /// `safety_model`: the moderation model that screens the request.
-pub const SAFETY_MODEL: Opt<TogetherShared, String> = Opt::new(&["safety_model"]);
+pub const SAFETY_MODEL: Opt<TogetherShared, String> =
+    Opt::new(TogetherShared(()), &["safety_model"]);
 
 /// Together AI's reply fields. Each is `None` when the reply lacks it.
 #[non_exhaustive]

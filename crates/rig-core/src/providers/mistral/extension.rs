@@ -30,7 +30,7 @@ impl ProviderExtension for MistralExt {
 
 /// The keys Mistral takes, on every route.
 #[derive(Clone, Copy, Debug)]
-pub enum MistralShared {}
+pub struct MistralShared(());
 
 impl Supports<MistralShared> for MistralExt {
     const SECTION: &'static str = SHARED;
@@ -41,17 +41,21 @@ impl OptionSchema for MistralShared {
 }
 
 /// `prompt_mode`: the system prompt Mistral adds for a reasoning model.
-pub const PROMPT_MODE: Opt<MistralShared, PromptMode> = Opt::new(&["prompt_mode"]);
+pub const PROMPT_MODE: Opt<MistralShared, PromptMode> =
+    Opt::new(MistralShared(()), &["prompt_mode"]);
 /// `safe_prompt`: whether Mistral prepends its safety prompt.
-pub const SAFE_PROMPT: Opt<MistralShared, bool> = Opt::new(&["safe_prompt"]);
+pub const SAFE_PROMPT: Opt<MistralShared, bool> = Opt::new(MistralShared(()), &["safe_prompt"]);
 /// `prompt_cache_key`: the prompt-cache routing key.
-pub const PROMPT_CACHE_KEY: Opt<MistralShared, String> = Opt::new(&["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: Opt<MistralShared, String> =
+    Opt::new(MistralShared(()), &["prompt_cache_key"]);
 /// `frequency_penalty`: penalizes tokens by how often they already appear.
-pub const FREQUENCY_PENALTY: Opt<MistralShared, f64> = Opt::new(&["frequency_penalty"]);
+pub const FREQUENCY_PENALTY: Opt<MistralShared, f64> =
+    Opt::new(MistralShared(()), &["frequency_penalty"]);
 /// `presence_penalty`: penalizes tokens that already appear.
-pub const PRESENCE_PENALTY: Opt<MistralShared, f64> = Opt::new(&["presence_penalty"]);
+pub const PRESENCE_PENALTY: Opt<MistralShared, f64> =
+    Opt::new(MistralShared(()), &["presence_penalty"]);
 /// `prediction`: predicted output.
-pub const PREDICTION: Opt<MistralShared, Prediction> = Opt::new(&["prediction"]);
+pub const PREDICTION: Opt<MistralShared, Prediction> = Opt::new(MistralShared(()), &["prediction"]);
 
 /// The system prompt Mistral adds.
 #[non_exhaustive]

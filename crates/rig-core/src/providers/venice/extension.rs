@@ -32,7 +32,7 @@ impl ProviderExtension for VeniceExt {
 /// is its own key; an unset one keeps Venice's default
 /// (`include_venice_system_prompt` defaults to `true`).
 #[derive(Clone, Copy, Debug)]
-pub enum VeniceShared {}
+pub struct VeniceShared(());
 
 impl Supports<VeniceShared> for VeniceExt {
     const SECTION: &'static str = SHARED;
@@ -43,42 +43,57 @@ impl OptionSchema for VeniceShared {
 }
 
 /// `prompt_cache_key`: the prompt-cache routing key.
-pub const PROMPT_CACHE_KEY: Opt<VeniceShared, String> = Opt::new(&["prompt_cache_key"]);
+pub const PROMPT_CACHE_KEY: Opt<VeniceShared, String> =
+    Opt::new(VeniceShared(()), &["prompt_cache_key"]);
 /// `venice_parameters.character_slug`: a public character to converse
 /// with, by slug.
 pub const CHARACTER_SLUG: Opt<VeniceShared, String> =
-    Opt::new(&["venice_parameters", "character_slug"]);
+    Opt::new(VeniceShared(()), &["venice_parameters", "character_slug"]);
 /// `venice_parameters.strip_thinking_response`: strip `<think>` blocks
 /// from the reply.
-pub const STRIP_THINKING_RESPONSE: Opt<VeniceShared, bool> =
-    Opt::new(&["venice_parameters", "strip_thinking_response"]);
+pub const STRIP_THINKING_RESPONSE: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "strip_thinking_response"],
+);
 /// `venice_parameters.enable_web_search`: the web-search mode.
-pub const ENABLE_WEB_SEARCH: Opt<VeniceShared, WebSearchMode> =
-    Opt::new(&["venice_parameters", "enable_web_search"]);
+pub const ENABLE_WEB_SEARCH: Opt<VeniceShared, WebSearchMode> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "enable_web_search"],
+);
 /// `venice_parameters.enable_web_scraping`: scrape URLs found in the
 /// prompt.
-pub const ENABLE_WEB_SCRAPING: Opt<VeniceShared, bool> =
-    Opt::new(&["venice_parameters", "enable_web_scraping"]);
+pub const ENABLE_WEB_SCRAPING: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "enable_web_scraping"],
+);
 /// `venice_parameters.enable_x_search`: use xAI's own search on Grok
 /// models.
 pub const ENABLE_X_SEARCH: Opt<VeniceShared, bool> =
-    Opt::new(&["venice_parameters", "enable_x_search"]);
+    Opt::new(VeniceShared(()), &["venice_parameters", "enable_x_search"]);
 /// `venice_parameters.enable_web_citations`: cite sources as `[REF]`
 /// markers.
-pub const ENABLE_WEB_CITATIONS: Opt<VeniceShared, bool> =
-    Opt::new(&["venice_parameters", "enable_web_citations"]);
+pub const ENABLE_WEB_CITATIONS: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "enable_web_citations"],
+);
 /// `venice_parameters.include_search_results_in_stream`: stream the search
 /// results too.
-pub const INCLUDE_SEARCH_RESULTS_IN_STREAM: Opt<VeniceShared, bool> =
-    Opt::new(&["venice_parameters", "include_search_results_in_stream"]);
+pub const INCLUDE_SEARCH_RESULTS_IN_STREAM: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "include_search_results_in_stream"],
+);
 /// `venice_parameters.return_search_results_as_documents`: return the
 /// search results as tool-call documents.
-pub const RETURN_SEARCH_RESULTS_AS_DOCUMENTS: Opt<VeniceShared, bool> =
-    Opt::new(&["venice_parameters", "return_search_results_as_documents"]);
+pub const RETURN_SEARCH_RESULTS_AS_DOCUMENTS: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "return_search_results_as_documents"],
+);
 /// `venice_parameters.include_venice_system_prompt`: include Venice's
 /// default system prompt.
-pub const INCLUDE_VENICE_SYSTEM_PROMPT: Opt<VeniceShared, bool> =
-    Opt::new(&["venice_parameters", "include_venice_system_prompt"]);
+pub const INCLUDE_VENICE_SYSTEM_PROMPT: Opt<VeniceShared, bool> = Opt::new(
+    VeniceShared(()),
+    &["venice_parameters", "include_venice_system_prompt"],
+);
 
 /// How Venice's web search behaves for a request.
 #[non_exhaustive]

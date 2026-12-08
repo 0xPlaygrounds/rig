@@ -31,7 +31,7 @@ impl ProviderExtension for CohereExt {
 
 /// The keys both Cohere APIs take.
 #[derive(Clone, Copy, Debug)]
-pub enum CohereShared {}
+pub struct CohereShared(());
 
 impl Supports<CohereShared> for CohereExt {
     const SECTION: &'static str = SHARED;
@@ -43,7 +43,7 @@ impl OptionSchema for CohereShared {
 
 /// The keys only the native chat API takes.
 #[derive(Clone, Copy, Debug)]
-pub enum CohereChat {}
+pub struct CohereChat(());
 
 impl Supports<CohereChat> for CohereExt {
     const SECTION: &'static str = "cohere.chat";
@@ -55,22 +55,25 @@ impl OptionSchema for CohereChat {
 
 /// `frequency_penalty`: penalizes tokens by how often they appeared, 0.0
 /// to 1.0.
-pub const FREQUENCY_PENALTY: Opt<CohereShared, f64> = Opt::new(&["frequency_penalty"]);
+pub const FREQUENCY_PENALTY: Opt<CohereShared, f64> =
+    Opt::new(CohereShared(()), &["frequency_penalty"]);
 /// `presence_penalty`: penalizes tokens that appeared at all, 0.0 to 1.0.
-pub const PRESENCE_PENALTY: Opt<CohereShared, f64> = Opt::new(&["presence_penalty"]);
+pub const PRESENCE_PENALTY: Opt<CohereShared, f64> =
+    Opt::new(CohereShared(()), &["presence_penalty"]);
 /// `citation_options.mode`: how the native API cites the documents.
-pub const CITATION_MODE: Opt<CohereChat, CitationMode> = Opt::new(&["citation_options", "mode"]);
+pub const CITATION_MODE: Opt<CohereChat, CitationMode> =
+    Opt::new(CohereChat(()), &["citation_options", "mode"]);
 /// `safety_mode`: the safety instruction the native API adds.
-pub const SAFETY_MODE: Opt<CohereChat, SafetyMode> = Opt::new(&["safety_mode"]);
+pub const SAFETY_MODE: Opt<CohereChat, SafetyMode> = Opt::new(CohereChat(()), &["safety_mode"]);
 /// `priority`: the request's queue priority on the native API. Lower is
 /// served first, and 0 is the default.
-pub const PRIORITY: Opt<CohereChat, u32> = Opt::new(&["priority"]);
+pub const PRIORITY: Opt<CohereChat, u32> = Opt::new(CohereChat(()), &["priority"]);
 /// `k`: sample from the `k` most likely tokens on the native API, 0 to
 /// 500.
-pub const TOP_K: Opt<CohereChat, u32> = Opt::new(&["k"]);
+pub const TOP_K: Opt<CohereChat, u32> = Opt::new(CohereChat(()), &["k"]);
 /// `logprobs`: return each generated token's log probability on the native
 /// API, read back as [`CohereExtras::logprobs`].
-pub const LOGPROBS: Opt<CohereChat, bool> = Opt::new(&["logprobs"]);
+pub const LOGPROBS: Opt<CohereChat, bool> = Opt::new(CohereChat(()), &["logprobs"]);
 
 /// How the native API cites the documents a reply uses.
 #[non_exhaustive]

@@ -31,7 +31,7 @@ impl ProviderExtension for LlamaCppExt {
 
 /// The keys `llama-server` takes, on every route.
 #[derive(Clone, Copy, Debug)]
-pub enum LlamaCppShared {}
+pub struct LlamaCppShared(());
 
 impl Supports<LlamaCppShared> for LlamaCppExt {
     const SECTION: &'static str = SHARED;
@@ -44,30 +44,32 @@ impl OptionSchema for LlamaCppShared {
 /// `chat_template_kwargs`: arguments to the model's chat template, such as
 /// `enable_thinking`.
 pub const CHAT_TEMPLATE_KWARGS: MapOpt<LlamaCppShared, String, Value> =
-    MapOpt::new(&["chat_template_kwargs"]);
+    MapOpt::new(LlamaCppShared(()), &["chat_template_kwargs"]);
 /// `reasoning_format`: how the reply carries the reasoning.
-pub const REASONING_FORMAT: Opt<LlamaCppShared, ReasoningFormat> = Opt::new(&["reasoning_format"]);
+pub const REASONING_FORMAT: Opt<LlamaCppShared, ReasoningFormat> =
+    Opt::new(LlamaCppShared(()), &["reasoning_format"]);
 /// `n_probs`: how many of the most likely tokens to report per position.
-pub const N_PROBS: Opt<LlamaCppShared, u32> = Opt::new(&["n_probs"]);
+pub const N_PROBS: Opt<LlamaCppShared, u32> = Opt::new(LlamaCppShared(()), &["n_probs"]);
 /// `samplers`: the samplers, in the order they run.
-pub const SAMPLERS: Opt<LlamaCppShared, Vec<String>> = Opt::new(&["samplers"]);
+pub const SAMPLERS: Opt<LlamaCppShared, Vec<String>> = Opt::new(LlamaCppShared(()), &["samplers"]);
 /// `top_k`: sample from the `k` most likely tokens.
-pub const TOP_K: Opt<LlamaCppShared, i32> = Opt::new(&["top_k"]);
+pub const TOP_K: Opt<LlamaCppShared, i32> = Opt::new(LlamaCppShared(()), &["top_k"]);
 /// `min_p`: the minimum probability of a token, relative to the most likely
 /// one.
-pub const MIN_P: Opt<LlamaCppShared, f64> = Opt::new(&["min_p"]);
+pub const MIN_P: Opt<LlamaCppShared, f64> = Opt::new(LlamaCppShared(()), &["min_p"]);
 /// `typical_p`: locally typical sampling.
-pub const TYPICAL_P: Opt<LlamaCppShared, f64> = Opt::new(&["typical_p"]);
+pub const TYPICAL_P: Opt<LlamaCppShared, f64> = Opt::new(LlamaCppShared(()), &["typical_p"]);
 /// `mirostat`: Mirostat sampling, 0 off, 1 Mirostat, 2 Mirostat 2.0.
-pub const MIROSTAT: Opt<LlamaCppShared, u8> = Opt::new(&["mirostat"]);
+pub const MIROSTAT: Opt<LlamaCppShared, u8> = Opt::new(LlamaCppShared(()), &["mirostat"]);
 /// `mirostat_tau`: Mirostat's target entropy.
-pub const MIROSTAT_TAU: Opt<LlamaCppShared, f64> = Opt::new(&["mirostat_tau"]);
+pub const MIROSTAT_TAU: Opt<LlamaCppShared, f64> = Opt::new(LlamaCppShared(()), &["mirostat_tau"]);
 /// `mirostat_eta`: Mirostat's learning rate.
-pub const MIROSTAT_ETA: Opt<LlamaCppShared, f64> = Opt::new(&["mirostat_eta"]);
+pub const MIROSTAT_ETA: Opt<LlamaCppShared, f64> = Opt::new(LlamaCppShared(()), &["mirostat_eta"]);
 /// `id_slot`: the server slot that runs the request.
-pub const ID_SLOT: Opt<LlamaCppShared, i32> = Opt::new(&["id_slot"]);
+pub const ID_SLOT: Opt<LlamaCppShared, i32> = Opt::new(LlamaCppShared(()), &["id_slot"]);
 /// `timings_per_token`: whether every streamed chunk carries timings.
-pub const TIMINGS_PER_TOKEN: Opt<LlamaCppShared, bool> = Opt::new(&["timings_per_token"]);
+pub const TIMINGS_PER_TOKEN: Opt<LlamaCppShared, bool> =
+    Opt::new(LlamaCppShared(()), &["timings_per_token"]);
 
 /// How a reply carries the reasoning.
 #[non_exhaustive]

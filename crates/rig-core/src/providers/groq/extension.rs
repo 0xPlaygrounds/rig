@@ -27,7 +27,7 @@ impl ProviderExtension for GroqExt {
 
 /// The keys Groq takes, on every route.
 #[derive(Clone, Copy, Debug)]
-pub enum GroqShared {}
+pub struct GroqShared(());
 
 impl Supports<GroqShared> for GroqExt {
     const SECTION: &'static str = SHARED;
@@ -39,14 +39,19 @@ impl OptionSchema for GroqShared {
 
 /// `reasoning_format`: how the reply carries the reasoning. Groq refuses
 /// it beside [`INCLUDE_REASONING`].
-pub const REASONING_FORMAT: Opt<GroqShared, ReasoningFormat> = Opt::new(&["reasoning_format"]);
+pub const REASONING_FORMAT: Opt<GroqShared, ReasoningFormat> =
+    Opt::new(GroqShared(()), &["reasoning_format"]);
 /// `include_reasoning`: whether the reply carries the reasoning. Groq
-/// refuses it beside [`REASONING_FORMAT`].
-pub const INCLUDE_REASONING: Opt<GroqShared, bool> = Opt::new(&["include_reasoning"]);
+/// refuses it beside [`REASONING_FORMAT`], so the Chat wire refuses it
+/// there, and under `OnUnsupported::Ignore` sends the format alone.
+pub const INCLUDE_REASONING: Opt<GroqShared, bool> =
+    Opt::new(GroqShared(()), &["include_reasoning"]);
 /// `search_settings`: which sites the built-in web search may read.
-pub const SEARCH_SETTINGS: Opt<GroqShared, SearchSettings> = Opt::new(&["search_settings"]);
+pub const SEARCH_SETTINGS: Opt<GroqShared, SearchSettings> =
+    Opt::new(GroqShared(()), &["search_settings"]);
 /// `citation_options`: whether the reply cites its documents.
-pub const CITATION_OPTIONS: Opt<GroqShared, CitationOptions> = Opt::new(&["citation_options"]);
+pub const CITATION_OPTIONS: Opt<GroqShared, CitationOptions> =
+    Opt::new(GroqShared(()), &["citation_options"]);
 
 /// How a reply carries the reasoning.
 #[non_exhaustive]

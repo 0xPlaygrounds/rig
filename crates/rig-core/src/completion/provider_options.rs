@@ -116,6 +116,56 @@ fn encode_serde<V: Serialize>(value: &V) -> Result<Value, serde_json::Error> {
 
 /// A typed key of schema `S`: the value of type `V` at `path` in the
 /// section the provider reads `S` from.
+///
+/// A key is declared with a value of its schema, so only the crate that can
+/// make one declares keys of it. A schema with a private field, such as
+/// `struct MySchema(());`, takes keys from its own crate alone; another
+/// crate reuses them with `.on::<P>()` instead of forging its own.
+///
+/// ```
+/// use rig_core::completion::{Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports};
+/// use rig_core::message::Api;
+/// use rig_core::providers::openai::extension as openai;
+///
+/// pub struct Gateway;
+/// impl ProviderExtension for Gateway {
+///     const PROVIDER: &'static str = "gateway";
+///     type Extras = NoExtras;
+/// }
+/// pub struct NoExtras;
+/// impl ReplyExtras for NoExtras {
+///     fn from_reply(_: &Api, _: &serde_json::Value) -> Result<Self, serde_json::Error> {
+///         Ok(Self)
+///     }
+/// }
+///
+/// #[derive(Clone, Copy, Debug)]
+/// pub struct GatewayKeys(());
+/// impl Supports<GatewayKeys> for Gateway {
+///     const SECTION: &'static str = SHARED;
+/// }
+/// impl Supports<openai::OpenAiShared> for Gateway {
+///     const SECTION: &'static str = SHARED;
+/// }
+/// impl OptionSchema for GatewayKeys {
+///     type Provider = Gateway;
+/// }
+///
+/// const ROUTE: Opt<GatewayKeys, String> = Opt::new(GatewayKeys(()), &["route"]);
+/// let options = rig_core::completion::ProviderOptions::new()
+///     .set(ROUTE, "eu")
+///     .set(openai::STORE.on::<Gateway>(), false);
+/// assert!(options.contains::<Gateway>());
+/// ```
+///
+/// Another crate cannot make a value of a built-in schema:
+///
+/// ```compile_fail,E0423
+/// use rig_core::completion::Opt;
+/// use rig_core::providers::openai::extension::OpenAiShared;
+///
+/// const FORGED: Opt<OpenAiShared, bool> = Opt::new(OpenAiShared(()), &["forged"]);
+/// ```
 pub struct Opt<S, V> {
     path: &'static [&'static str],
     encode: Encoder<V>,
@@ -123,16 +173,25 @@ pub struct Opt<S, V> {
 }
 
 impl<S, V: Serialize> Opt<S, V> {
-    /// The key at `path`, each element one body object key
-    /// (`&["reasoning", "summary"]`), written as `V` serializes.
-    pub const fn new(path: &'static [&'static str]) -> Self {
-        Self::with_encoder(path, encode_serde::<V>)
+    /// The key of `schema` at `path`, each element one body object key
+    /// (`&["reasoning", "summary"]`), written as `V` serializes. A key
+    /// whose path is empty or deeper than 32 segments fails the entry it
+    /// is set on.
+    pub const fn new(schema: S, path: &'static [&'static str]) -> Self {
+        Self::with_encoder(schema, path, encode_serde::<V>)
     }
 }
 
 impl<S, V> Opt<S, V> {
-    /// The key at `path`, written by `encode`.
-    pub const fn with_encoder(path: &'static [&'static str], encode: Encoder<V>) -> Self {
+    /// The key of `schema` at `path`, written by `encode`. A list key's
+    /// encoder must write a list of one item for a list of one item, which
+    /// [`ProviderOptions::push`] appends.
+    pub(crate) const fn with_encoder(
+        schema: S,
+        path: &'static [&'static str],
+        encode: Encoder<V>,
+    ) -> Self {
+        std::mem::forget(schema);
         Self {
             path,
             encode,
@@ -167,8 +226,9 @@ pub struct MapOpt<S, K, V> {
 }
 
 impl<S, K, V> MapOpt<S, K, V> {
-    /// The map at `path`.
-    pub const fn new(path: &'static [&'static str]) -> Self {
+    /// The map of `schema` at `path`.
+    pub const fn new(schema: S, path: &'static [&'static str]) -> Self {
+        std::mem::forget(schema);
         Self {
             path,
             marker: PhantomData,
@@ -221,6 +281,30 @@ impl<P, K, V> Copy for BoundMapOpt<P, K, V> {}
 impl<S, V> fmt::Debug for Opt<S, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Opt").field(&self.path).finish()
+    }
+}
+
+impl<P, V> fmt::Debug for BoundOpt<P, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BoundOpt")
+            .field(&self.section)
+            .field(&self.path)
+            .finish()
+    }
+}
+
+impl<S, K, V> fmt::Debug for MapOpt<S, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MapOpt").field(&self.path).finish()
+    }
+}
+
+impl<P, K, V> fmt::Debug for BoundMapOpt<P, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BoundMapOpt")
+            .field(&self.section)
+            .field(&self.path)
+            .finish()
     }
 }
 
@@ -361,13 +445,31 @@ pub enum OptionsError {
         #[source]
         source: serde_json::Error,
     },
+    /// A key's pointer, or the value set there, is not one a body takes.
+    #[error("{provider} option `{pointer}` {reason}")]
+    InvalidPointer {
+        /// The provider key.
+        provider: &'static str,
+        /// The JSON pointer the value was set at.
+        pointer: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// A list key's encoder did not write a list for a list of one item.
+    #[error("{provider} list option `{pointer}` did not encode to a list")]
+    NotAList {
+        /// The provider key.
+        provider: &'static str,
+        /// The JSON pointer of the list.
+        pointer: String,
+    },
 }
 
 /// One section: each JSON pointer set and its value.
 type Leaves = BTreeMap<String, Value>;
 
 /// One provider's entry: its sections, none empty, or the error a value
-/// failed to serialize with.
+/// failed to be stored with.
 #[derive(Clone, PartialEq)]
 enum Entry {
     Sections(BTreeMap<String, Leaves>),
@@ -395,7 +497,8 @@ impl PartialEq for Failure {
 /// section, so two equal values are refused the same fields by the same
 /// wire and encode the same body.
 ///
-/// A value that does not serialize leaves its provider's entry failed. It
+/// A value that does not serialize, or a key whose pointer or nesting a
+/// body does not take, leaves its provider's entry failed. It
 /// fails the encode of every request that carries it, whichever provider
 /// the request goes to, and it fails serializing this value, so the error
 /// is never dropped. It stays under [`Self::overlay`] and later writes, and
@@ -427,8 +530,8 @@ impl ProviderOptions {
         let slot = key.slot();
         let pointer = pointer(slot.path, None);
         match key.encode(&value.into_opt()) {
-            Ok(value) => self.put(slot.provider, slot.section, pointer, value),
-            Err(source) => self.fail(slot.provider, pointer, source),
+            Ok(value) => self.put(slot, pointer, value),
+            Err(source) => self.fail_serialize(slot.provider, pointer, source),
         }
         self
     }
@@ -443,12 +546,22 @@ impl ProviderOptions {
         let slot = key.slot();
         let pointer = pointer(slot.path, None);
         match key.encode(&vec![item.into_opt()]) {
-            Ok(Value::Array(items)) => match self.leaf_mut(slot, &pointer) {
-                Some(Value::Array(list)) => list.extend(items),
-                _ => self.put(slot.provider, slot.section, pointer, Value::Array(items)),
-            },
-            Ok(value) => self.put(slot.provider, slot.section, pointer, value),
-            Err(source) => self.fail(slot.provider, pointer, source),
+            Ok(Value::Array(items)) => {
+                let mut list = match self.leaf_mut(slot, &pointer) {
+                    Some(Value::Array(list)) => std::mem::take(list),
+                    _ => Vec::new(),
+                };
+                list.extend(items);
+                self.put(slot, pointer, Value::Array(list));
+            }
+            Ok(_) => self.fail(
+                slot.provider,
+                OptionsError::NotAList {
+                    provider: slot.provider,
+                    pointer,
+                },
+            ),
+            Err(source) => self.fail_serialize(slot.provider, pointer, source),
         }
         self
     }
@@ -465,8 +578,8 @@ impl ProviderOptions {
         let slot = key.slot();
         let pointer = pointer(slot.path, Some(&name.into_opt().to_string()));
         match serde_json::to_value(value.into_opt()) {
-            Ok(value) => self.put(slot.provider, slot.section, pointer, value),
-            Err(source) => self.fail(slot.provider, pointer, source),
+            Ok(value) => self.put(slot, pointer, value),
+            Err(source) => self.fail_serialize(slot.provider, pointer, source),
         }
         self
     }
@@ -538,7 +651,7 @@ impl ProviderOptions {
         }
     }
 
-    /// The error of the first entry a value of which did not serialize.
+    /// The error of the first entry that failed.
     pub(crate) fn failure(&self) -> Option<&Arc<OptionsError>> {
         self.0.values().find_map(|entry| match entry {
             Entry::Failed(Failure(error)) => Some(error),
@@ -574,33 +687,103 @@ impl ProviderOptions {
         }
     }
 
-    /// Set `value` at `pointer` of `section` in `provider`'s entry, unless
-    /// the entry failed.
-    fn put(&mut self, provider: &str, section: &str, pointer: String, value: Value) {
+    /// Set `value` at `pointer` of `slot`, unless the entry failed. A
+    /// pointer or value a body does not take fails the entry instead.
+    fn put(&mut self, slot: Slot, pointer: String, value: Value) {
+        if let Err(reason) = check_leaf(&pointer, &value) {
+            let error = OptionsError::InvalidPointer {
+                provider: slot.provider,
+                pointer,
+                reason,
+            };
+            return self.fail(slot.provider, error);
+        }
         let entry = self
             .0
-            .entry(provider.to_owned())
+            .entry(slot.provider.to_owned())
             .or_insert_with(|| Entry::Sections(BTreeMap::new()));
         if let Entry::Sections(sections) = entry {
             sections
-                .entry(section.to_owned())
+                .entry(slot.section.to_owned())
                 .or_default()
                 .insert(pointer, value);
         }
     }
 
-    /// Fail `provider`'s entry, unless it failed already.
-    fn fail(&mut self, provider: &'static str, pointer: String, source: serde_json::Error) {
+    /// Fail `provider`'s entry with the error `source` serializing the
+    /// value at `pointer`.
+    fn fail_serialize(
+        &mut self,
+        provider: &'static str,
+        pointer: String,
+        source: serde_json::Error,
+    ) {
+        let error = OptionsError::Serialize {
+            provider,
+            pointer,
+            source,
+        };
+        self.fail(provider, error);
+    }
+
+    /// Fail `provider`'s entry with `error`, unless it failed already.
+    fn fail(&mut self, provider: &'static str, error: OptionsError) {
         if !matches!(self.0.get(provider), Some(Entry::Failed(_))) {
-            let error = OptionsError::Serialize {
-                provider,
-                pointer,
-                source,
-            };
             self.0
                 .insert(provider.to_owned(), Entry::Failed(Failure(Arc::new(error))));
         }
     }
+}
+
+/// The most segments a pointer has.
+const MAX_POINTER_DEPTH: usize = 32;
+
+/// The most levels of objects and lists a value set at a pointer reaches in
+/// the body, counting one per pointer segment.
+const MAX_EXPANDED_DEPTH: usize = 64;
+
+/// Whether `at` is an RFC 6901 pointer to a body key: it starts with `/`,
+/// each `~` begins `~0` or `~1`, and it has at most [`MAX_POINTER_DEPTH`]
+/// segments. `/` points at the empty key.
+fn valid_pointer(at: &str) -> bool {
+    let Some(rest) = at.strip_prefix('/') else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return false;
+        }
+    }
+    rest.split('/').count() <= MAX_POINTER_DEPTH
+}
+
+/// The levels of objects and lists in `value`: 0 for a scalar.
+fn value_depth(value: &Value) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(value, 0_usize)];
+    while let Some((value, depth)) = stack.pop() {
+        let depth = depth.saturating_add(1);
+        match value {
+            Value::Array(items) => stack.extend(items.iter().map(|child| (child, depth))),
+            Value::Object(map) => stack.extend(map.values().map(|child| (child, depth))),
+            _ => continue,
+        }
+        deepest = deepest.max(depth);
+    }
+    deepest
+}
+
+/// Why `value` cannot be set at `at`, when it cannot.
+fn check_leaf(at: &str, value: &Value) -> Result<(), &'static str> {
+    if !valid_pointer(at) {
+        return Err("is not a JSON pointer of 1 to 32 body keys");
+    }
+    let segments = at.split('/').count().saturating_sub(1);
+    if segments.saturating_add(value_depth(value)) > MAX_EXPANDED_DEPTH {
+        return Err("nests deeper than 64 levels");
+    }
+    Ok(())
 }
 
 /// The RFC 6901 pointer of `path`, then `last`.
@@ -684,14 +867,12 @@ impl<'de> Deserialize<'de> for ProviderOptions {
         let entries = BTreeMap::<String, BTreeMap<String, Leaves>>::deserialize(deserializer)?;
         let mut options = BTreeMap::new();
         for (provider, mut sections) in entries {
-            if let Some(at) = sections
-                .values()
-                .flat_map(Leaves::keys)
-                .find(|at| !at.starts_with('/') || at.len() < 2)
-            {
-                return Err(serde::de::Error::custom(format!(
-                    "{provider} option `{at}` is not a JSON pointer to a body key"
-                )));
+            for (at, value) in sections.values().flat_map(|leaves| leaves.iter()) {
+                if let Err(reason) = check_leaf(at, value) {
+                    return Err(serde::de::Error::custom(format!(
+                        "{provider} option `{at}` {reason}"
+                    )));
+                }
             }
             sections.retain(|_, leaves| !leaves.is_empty());
             if !sections.is_empty() {
