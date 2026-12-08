@@ -625,7 +625,7 @@ pub struct SessionDeleted(pub SessionId);
 /// are removed.
 struct DeletingSession {
     session: SessionDir,
-    _lock: File,
+    lock: File,
 }
 
 fn delete_session(
@@ -644,7 +644,7 @@ fn delete_session(
             .and_then(|()| {
                 let deleting = DeletingSession {
                     session: session.clone(),
-                    _lock: lock,
+                    lock,
                 };
                 finish_delete(deleting, &stores)
             })
@@ -664,23 +664,26 @@ fn delete_session(
 }
 
 /// Removes the session in `deleting`, marked deleting while its launcher
-/// lock is held: everything its store holds, then its directory. Running
-/// it again after a crash finishes it. A session in the layout before
-/// `rig-session/2` has nothing outside it.
+/// lock is held: destroys everything its store holds, atomically detaches
+/// its directory to a private trash path while still locked, then releases
+/// the lock and removes the trash directory. Running it again after a crash
+/// finishes it. A session in the layout before `rig-session/2` has nothing
+/// outside it.
 fn finish_delete(deleting: DeletingSession, stores: &StoreOpener) -> Result<(), SessionError> {
-    let DeletingSession { session, _lock } = deleting;
+    let DeletingSession { session, lock } = deleting;
     match (stores.open)(&session) {
         Ok(store) => store.destroy()?,
         Err(SessionError::OldLayout) => {}
         Err(failure) => return Err(failure),
     }
-    fs::remove_dir_all(session.path())?;
-    drop(_lock);
+    let trash = session.detach_for_delete()?;
+    drop(lock);
+    rig_harness_protocol::fs::optional(fs::remove_dir_all(&trash))?;
     Ok(())
 }
 
 /// Finishes the deletes a crash cut short: every session of the app's
-/// home marked deleting that no other rig runs.
+/// home marked deleting or detached to a trash path that no other rig runs.
 fn finish_deletes(
     home: Option<Res<RigHome>>,
     (paths, stores): (Res<SessionPaths>, Res<StoreOpener>),
@@ -693,7 +696,33 @@ fn finish_deletes(
     };
     for entry in entries.flatten() {
         let session = SessionDir::at(entry.path());
-        if !session.is_deleting() || session.path() == paths.path() {
+        if session.path() == paths.path() {
+            continue;
+        }
+        if session.is_deleting_trash() {
+            if session.runs_elsewhere() {
+                continue;
+            }
+            let id = session.deleting_trash_id();
+            match rig_harness_protocol::fs::optional(fs::remove_dir_all(session.path())) {
+                Ok(_) => {
+                    if let Some(id) = id {
+                        deleted.write(SessionDeleted(id));
+                    }
+                }
+                Err(failure) => {
+                    notices.write(Notice::warn(
+                        None,
+                        format!(
+                            "Could not finish deleting the session in {}: {failure}.",
+                            session.path().display()
+                        ),
+                    ));
+                }
+            }
+            continue;
+        }
+        if !session.is_deleting() {
             continue;
         }
         let lock = match session.hold_existing() {
@@ -719,7 +748,7 @@ fn finish_deletes(
         let id = session.id();
         let deleting = DeletingSession {
             session: session.clone(),
-            _lock: lock,
+            lock,
         };
         match (finish_delete(deleting, &stores), id) {
             (Ok(()), Some(id)) => {

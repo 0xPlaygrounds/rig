@@ -574,7 +574,7 @@ fn a_resumed_session_whose_directory_is_gone_says_where_it_runs() {
         session.set_working_directory(&gone)?;
         fs::create_dir_all(&here)?;
         let (claimed, _) = claim(&home, Start::Resume(id), Some(&here))?;
-        Ok((claimed.directory, claimed.moved))
+        Ok((claimed.directory.clone(), claimed.moved.clone()))
     });
     fs::remove_dir_all(&root).ok();
     let moved = format!(
@@ -2709,4 +2709,146 @@ fn an_advisory_resume_scan_never_refuses_a_valid_option_value() {
     fs::remove_dir_all(&root).ok();
     let outcome = outcome.map_err(|why| why.to_string());
     assert_eq!(outcome, Ok(ExitCode::SUCCESS));
+}
+
+/// Resuming a session whose directory vanished or was deleted fails without
+/// recreating the vanished directory.
+#[cfg(unix)]
+#[test]
+fn a_resume_of_a_vanished_session_does_not_recreate_its_directory() {
+    let root = std::env::temp_dir().join(format!("rig-vanished-resume-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let here = root.join("here");
+    let outcome = (|| -> Result<_> {
+        fs::create_dir_all(&here)?;
+        let (id, session) = home.new_session()?;
+        session.mark_saved()?;
+        fs::remove_dir_all(session.path())?;
+        let res = claim(&home, Start::Resume(id.clone()), Some(&here));
+        Ok((res.is_err(), home.session(&id).path().exists()))
+    })();
+    fs::remove_dir_all(&root).ok();
+    assert_eq!(outcome.ok(), Some((true, false)));
+}
+
+/// Resuming a saved session that is already locked in another rig fails
+/// immediately without creating any new provisional session directory.
+#[cfg(unix)]
+#[test]
+fn a_resume_of_a_locked_session_fails_without_creating_a_new_directory() {
+    let root = std::env::temp_dir().join(format!("rig-locked-resume-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let here = root.join("here");
+    let agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"; exit 0; }\nexit 0";
+    let outcome = (|| -> Result<_> {
+        fs::create_dir_all(&here)?;
+        let (id, session) = home.new_session()?;
+        session.mark_saved()?;
+        let _lock = session.hold_existing()?;
+        let launch = launch_with_stub_build(&home, Some(&here), agent)?;
+        let args = vec!["--resume".to_owned(), id.as_str().to_owned()];
+        let err = run(launch, &args, false).is_err();
+        let dirs: Vec<_> = fs::read_dir(home.sessions())?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .collect();
+        Ok((err, dirs, id.as_str().to_owned()))
+    })();
+    fs::remove_dir_all(&root).ok();
+    let outcome = outcome.map_err(|why| why.to_string());
+    let Ok((err, dirs, id)) = outcome else {
+        return assert!(outcome.is_ok(), "{outcome:?}");
+    };
+    assert!(err, "resuming a locked session must fail");
+    assert_eq!(
+        dirs,
+        vec![id],
+        "locked --resume must not leak any new session directory"
+    );
+}
+
+/// A syntactically valid resume whose saved directory is gone leaves that
+/// saved directory untouched when the agent refuses the run (even after
+/// signalling ready) or fails to spawn, and updates it once the agent
+/// actually succeeds.
+#[cfg(unix)]
+#[test]
+fn a_resume_refused_by_agent_or_failed_to_spawn_leaves_cwd_untouched() {
+    let root = std::env::temp_dir().join(format!("rig-agent-refused-cwd-{}", std::process::id()));
+    fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let (gone, here) = (root.join("gone"), root.join("here"));
+    // Mimics `launcher.rs`: signals `ready` even on refusal, writes `end` as
+    // `refused`, and exits with `REFUSED_EXIT_CODE`.
+    let refusing_agent = format!(
+        "[ -n \"$RIG_DESCRIBE\" ] && {{ printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"; exit 0; }}\n\
+         : > \"$RIG_RUN/ready\"\n\
+         printf 'refused\\nno piped input\\n' > \"$RIG_RUN/end\"\n\
+         exit {REFUSED_EXIT_CODE}"
+    );
+    let outcome = (|| -> Result<_> {
+        fs::create_dir_all(&here)?;
+        let (id, session) = home.new_session()?;
+        session.mark_saved()?;
+        session.set_working_directory(&gone)?;
+
+        // 1. Syntactically valid resume refused by the agent (even after ready).
+        let launch = launch_with_stub_build(&home, Some(&here), &refusing_agent)?;
+        let args = vec!["--resume".to_owned(), id.as_str().to_owned()];
+        let refused_code = run(launch, &args, false)?;
+        let after_refusal = session.saved_directory()?;
+
+        // 2. Syntactically valid resume whose agent fails to spawn.
+        let spawn_failed = locks::hold_run(&home).and_then(|run_lock| {
+            let (claimed, _) = claim(&home, Start::Resume(id.clone()), Some(&here))?;
+            let missing = Running {
+                current: BuildRef {
+                    executable: root.join("missing-agent-binary"),
+                    description: AgentDescription::default(),
+                    role: Role::Proven,
+                },
+                previous: None,
+            };
+            let mut launch = at(&home, Path::new(NO_LAUNCHER))?;
+            Ok(run_agent(
+                &mut launch,
+                run_lock.dir(),
+                &Invocation::default(),
+                true,
+                claimed,
+                missing,
+            )
+            .is_err())
+        })?;
+        let after_spawn_err = session.saved_directory()?;
+
+        // 3. Successful resume updates the saved directory to `here`.
+        let ok_agent = "[ -n \"$RIG_DESCRIBE\" ] && { printf 'rig-describe 1\\n' > \"$RIG_DESCRIBE\"; exit 0; }\nexit 0";
+        let launch = launch_with_stub_build(&home, Some(&here), ok_agent)?;
+        let ok_code = run(launch, &args, false)?;
+        let after_success = session.saved_directory()?;
+
+        Ok((
+            refused_code,
+            after_refusal,
+            spawn_failed,
+            after_spawn_err,
+            ok_code,
+            after_success,
+        ))
+    })();
+    fs::remove_dir_all(&root).ok();
+    let outcome = outcome.map_err(|why| why.to_string());
+    assert_eq!(
+        outcome,
+        Ok((
+            ExitCode::from(REFUSED_EXIT_CODE),
+            Some(gone.clone()),
+            true,
+            Some(gone),
+            ExitCode::SUCCESS,
+            Some(here),
+        ))
+    );
 }

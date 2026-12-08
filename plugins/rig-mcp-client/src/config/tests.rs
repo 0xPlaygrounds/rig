@@ -362,3 +362,37 @@ fn a_non_object_mcp_json_is_rejected_on_read_and_edit() {
     assert_eq!(fs::read_to_string(user.path()).unwrap_or_default(), "[]\n");
     fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn a_blank_mcp_json_can_be_edited_while_non_objects_stay_rejected() {
+    for blank in ["", "\n", "   \n\t "] {
+        let dir = scratch("blank-edit");
+        let user = user_file(&dir);
+        fs::write(user.path(), blank).ok();
+        assert!(
+            user.servers().is_err(),
+            "read of blank `{blank:?}` must fail"
+        );
+        assert_eq!(user.add("x", json!({ "command": "x" })), Ok(()));
+        let listed = user.servers();
+        assert_eq!(
+            listed,
+            Ok(vec![("x".to_owned(), json!({ "command": "x" }))]),
+            "blank `{blank:?}`"
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+    for bad in ["[]", "123", "\"hi\"", "null"] {
+        let dir = scratch("non-object-edit");
+        let user = user_file(&dir);
+        fs::write(user.path(), bad).ok();
+        let edit = user.add("x", json!({ "command": "x" }));
+        assert!(
+            edit.as_ref()
+                .is_err_and(|why| why.ends_with("is not a JSON object")),
+            "input `{bad}`: {edit:?}"
+        );
+        assert_eq!(fs::read_to_string(user.path()).unwrap_or_default(), bad);
+        fs::remove_dir_all(dir).ok();
+    }
+}

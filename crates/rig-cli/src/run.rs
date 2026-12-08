@@ -116,7 +116,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
     };
     // What the launcher this one replaced handed on, for the first start.
     let carried = std::mem::take(&mut launch.carry);
-    let (run, mut claimed, mut claim_notice, asked, build_notice, build_failure, running) = {
+    let (run, mut claimed, mut claim_notice, build_notice, build_failure, running) = {
         let _typing = (terminal && !print)
             .then(|| TypeAhead::hold(&launch))
             .flatten();
@@ -125,15 +125,7 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
         // dead launcher are removed too.
         locks::sweep(home);
         let run = locks::hold_run(home)?;
-        let (claimed, claim_notice, asked) =
-            match (claim(home, start, launch.here.as_deref()), asked) {
-                (Ok((claimed, notice)), asked) => (claimed, notice, asked),
-                (Err(_), Some(_)) => {
-                    let (claimed, notice) = claim(home, Start::New, launch.here.as_deref())?;
-                    (claimed, notice, None)
-                }
-                (Err(failure), None) => return Err(failure),
-            };
+        let (claimed, claim_notice) = claim(home, start, launch.here.as_deref())?;
         let (failure, running) = if safe {
             build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
             let reloaded = carried.reason == Some(StartReason::Reloaded);
@@ -154,7 +146,6 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
             run,
             claimed,
             claim_notice,
-            asked,
             built,
             failure.map(|failure| failure.details()),
             running,
@@ -189,7 +180,6 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
             return Ok(ExitCode::from(REFUSED_EXIT_CODE));
         }
     };
-    claimed.commit_working_directory(home)?;
     let command = invocation
         .command
         .as_deref()
@@ -318,7 +308,6 @@ fn run_agent(
     };
     let mut invocation: &Invocation = invocation;
     let legacy = super::legacy::warnings(home);
-    claimed.commit_working_directory(home)?;
     loop {
         let session = claimed.id.clone();
         let directory = home.session(&session);
@@ -430,6 +419,16 @@ fn run_agent(
             replaced: Stamp::of(&launch.launcher).is_ok_and(|now| installed.replaced(&now)),
             saved: directory.is_saved(),
         };
+        // Persist a deferred working directory only once the agent actually
+        // started or completed without refusing the run.
+        let accepted = match &left.end {
+            AgentEnd::Refused(_) => false,
+            AgentEnd::Quit | AgentEnd::Reload | AgentEnd::Switch(_) => true,
+            AgentEnd::Signal | AgentEnd::Failed(_) => left.ready,
+        };
+        if accepted {
+            claimed.commit_working_directory(home)?;
+        }
         let runs = Runs {
             headless,
             answers_prompt,
@@ -935,13 +934,10 @@ fn is_format(c: char) -> bool {
 /// the session named, else a new one. A build `/reload` staged for it goes
 /// with the switch. When the target cannot be run, the current session
 /// carries on, told why.
-fn switch(home: &Home, current: Claimed, target: Start) -> Result<(Claimed, Option<String>)> {
+fn switch(home: &Home, mut current: Claimed, target: Start) -> Result<(Claimed, Option<String>)> {
     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
     let here = current.directory.clone();
-    match claim(home, target, here.as_deref()).and_then(|(mut next, notice)| {
-        next.commit_working_directory(home)?;
-        Ok((next, notice))
-    }) {
+    match claim(home, target, here.as_deref()) {
         Ok((next, notice)) => {
             current.discard_if_unsaved(home);
             fs::optional(fs::rename(
@@ -959,41 +955,43 @@ fn switch(home: &Home, current: Claimed, target: Start) -> Result<(Claimed, Opti
 
 /// The session this launcher runs, held locked while it lives.
 struct Claimed {
+    home: Home,
     id: SessionId,
     /// Why its first start starts it: `New` or `Resumed`.
     reason: StartReason,
     /// The directory the session runs in, when known and still there.
     directory: Option<PathBuf>,
-    /// Working directory update deferred until final command-line validation
-    /// succeeds while the session lock is held.
+    /// Working directory update deferred until the agent genuinely starts
+    /// while the session lock is held.
     pending_directory: Option<PathBuf>,
     /// Why it runs elsewhere than the directory it saved, which is gone.
     moved: Option<String>,
     /// The session the agent switched away from to start this one, which
     /// its first start, when refused, goes back to.
     left: Option<SessionId>,
-    _lock: File,
+    lock: Option<File>,
 }
 
 impl Claimed {
     /// Persists any deferred working directory update while this launcher
     /// holds the session lock.
     fn commit_working_directory(&mut self, home: &Home) -> Result<()> {
-        if let Some(directory) = self.pending_directory.take() {
-            home.session(&self.id).set_working_directory(&directory)?;
+        if let Some(directory) = self.pending_directory.as_deref() {
+            home.session(&self.id).set_working_directory(directory)?;
+            self.pending_directory = None;
         }
         Ok(())
     }
+
     /// Removes the session's directory when it is not saved and its agent
     /// logs hold nothing ([`SessionDir::holds_logs`]), such as a `/new`
     /// session left at once: a session with nothing to resume leaves
     /// nothing behind. Call it once the agent exited for good or switched
     /// away. Best effort: a directory left behind is not marked saved, so
     /// `/resume` does not list it.
-    fn discard_if_unsaved(&self, home: &Home) {
-        let session = home.session(&self.id);
-        if !session.is_saved() && !session.holds_logs() {
-            fs::remove_dir_all(session.path()).ok();
+    fn discard_if_unsaved(&mut self, home: &Home) {
+        if let Some(lock) = self.lock.take() {
+            home.session(&self.id).discard_unsaved_locked(lock).ok();
         }
     }
 
@@ -1002,7 +1000,7 @@ impl Claimed {
     /// a run that failed into `run`, which keeps it, and returns where the
     /// text log is. A sessionless run that failed, and a refused run, moved
     /// it there themselves.
-    fn leave(&self, home: &Home, run: &RunDir, end: &AgentEnd) -> PathBuf {
+    fn leave(mut self, home: &Home, run: &RunDir, end: &AgentEnd) -> PathBuf {
         let session = home.session(&self.id);
         if session.is_saved() {
             return if matches!(end, AgentEnd::Refused(_)) {
@@ -1019,19 +1017,39 @@ impl Claimed {
     }
 }
 
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            self.home
+                .session(&self.id)
+                .discard_unsaved_locked(lock)
+                .ok();
+        }
+    }
+}
+
 /// The session to run for `start` from the working directory `here`, held
 /// locked, and the line the agent shows about it. Call it holding
 /// [`locks::hold_build_lock`].
 fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Option<String>)> {
     let (id, lock, notice, reason) = match start {
         Start::Resume(id) => {
-            if !home.session(&id).is_saved() {
+            let session = home.session(&id);
+            if !session.is_saved() {
                 return Err(format!("session {id} has no saved conversation").into());
             }
-            let lock = home
-                .session(&id)
-                .hold()?
-                .ok_or_else(|| format!("session {id} is open in another rig"))?;
+            let lock = match session.hold_existing() {
+                Ok(Some(lock)) => lock,
+                Ok(None) => return Err(format!("session {id} is open in another rig").into()),
+                Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("session {id} has no saved conversation").into());
+                }
+                Err(failure) => return Err(failure.into()),
+            };
+            if !session.is_saved() || session.is_deleting() {
+                drop(lock);
+                return Err(format!("session {id} has no saved conversation").into());
+            }
             (
                 id,
                 lock,
@@ -1040,15 +1058,24 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
             )
         }
         Start::New => {
-            let (id, _) = home.new_session()?;
-            let lock = home
-                .session(&id)
-                .hold()?
+            let (id, session) = home.new_session()?;
+            let lock = session
+                .hold_existing()?
                 .ok_or_else(|| format!("session {id} is already running"))?;
             (id, lock, None, StartReason::New)
         }
     };
-    let session = home.session(&id);
+    let mut claimed = Claimed {
+        home: home.clone(),
+        id,
+        reason,
+        directory: None,
+        pending_directory: None,
+        moved: None,
+        left: None,
+        lock: Some(lock),
+    };
+    let session = home.session(&claimed.id);
     let mut moved = None;
     let (directory, pending_directory) = match session.working_directory()? {
         Some(directory) => (Some(directory), None),
@@ -1066,18 +1093,10 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
             (here.clone(), here)
         }
     };
-    Ok((
-        Claimed {
-            id,
-            reason,
-            directory,
-            pending_directory,
-            moved,
-            left: None,
-            _lock: lock,
-        },
-        notice,
-    ))
+    claimed.directory = directory;
+    claimed.pending_directory = pending_directory;
+    claimed.moved = moved;
+    Ok((claimed, notice))
 }
 
 /// Puts the terminal back after an agent that could not restore it: leaves

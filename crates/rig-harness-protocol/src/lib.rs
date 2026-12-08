@@ -972,6 +972,28 @@ pub fn without_secrets(command: &mut std::process::Command) -> &mut std::process
     command
 }
 
+/// Prefix of session directories detached from their live path while
+/// being removed. Listings ignore them and delete recovery removes any
+/// left behind by a crash.
+pub const DELETING_PREFIX: &str = ".deleting-";
+
+/// Whether `file` still refers to the file at `path`, confirming the
+/// session directory was not detached or replaced after `file` was opened.
+fn same_lock_file(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+    let on_disk = fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file.metadata().map_err(fs::named("look at", path))?;
+        Ok(opened.dev() == on_disk.dev() && opened.ino() == on_disk.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, on_disk);
+        Ok(true)
+    }
+}
+
 /// A session's directory. The agent keeps the session there through its
 /// store, which a plugin may replace (by default in the folders `logs`,
 /// `blobs` and `files`), so only the plain files beside the store are
@@ -1052,6 +1074,103 @@ impl SessionDir {
         self.0.join("deleting")
     }
 
+    /// Whether this directory is a detached trash path created by
+    /// [`Self::detach_for_delete`].
+    pub fn is_deleting_trash(&self) -> bool {
+        self.0
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(DELETING_PREFIX))
+    }
+
+    /// The session id carried by a detached trash directory
+    /// ([`Self::is_deleting_trash`]), when its name parses as one.
+    pub fn deleting_trash_id(&self) -> Option<SessionId> {
+        let name = self
+            .0
+            .file_name()?
+            .to_str()?
+            .strip_prefix(DELETING_PREFIX)?;
+        let id = name.split_once('.').map_or(name, |(id, _)| id);
+        id.parse().ok()
+    }
+
+    /// Atomically renames this session directory to a private sibling path
+    /// prefixed with [`DELETING_PREFIX`], detaching it from its live name so
+    /// no other process can lock or reopen it under that name while it is
+    /// removed. Call while holding [`Self::launcher_lock`].
+    ///
+    /// # Errors
+    ///
+    /// When the directory has no parent or name, or the rename fails.
+    pub fn detach_for_delete(&self) -> std::io::Result<PathBuf> {
+        let parent = self.0.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", self.0.display()),
+            )
+        })?;
+        let name = self.0.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no directory name", self.0.display()),
+            )
+        })?;
+        for attempt in 0u32..1024 {
+            let candidate = if attempt == 0 {
+                parent.join(format!("{DELETING_PREFIX}{name}"))
+            } else {
+                parent.join(format!("{DELETING_PREFIX}{name}.{attempt}"))
+            };
+            if fs::symlink_metadata(&candidate).is_ok() {
+                continue;
+            }
+            match fs::rename(&self.0, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "could not allocate a deleting path for {}",
+                self.0.display()
+            ),
+        ))
+    }
+
+    /// Removes this session directory when it is neither saved nor holding
+    /// conversation logs, detaching it to a private trash path while holding
+    /// `lock`, then dropping `lock` and removing the detached directory.
+    /// Returns `Ok(true)` when removed and `Ok(false)` when kept or already
+    /// absent.
+    ///
+    /// # Errors
+    ///
+    /// When detaching or removing the directory fails with an error other
+    /// than [`std::io::ErrorKind::NotFound`].
+    pub fn discard_unsaved_locked(&self, lock: std::fs::File) -> std::io::Result<bool> {
+        if self.is_saved() || self.holds_logs() {
+            drop(lock);
+            return Ok(false);
+        }
+        let Some(trash) = fs::optional(self.detach_for_delete())? else {
+            drop(lock);
+            return Ok(false);
+        };
+        drop(lock);
+        fs::optional(fs::remove_dir_all(&trash))?;
+        Ok(true)
+    }
+
     /// Marks the session saved, as the harness does once the session's log
     /// wrote and an agent's conversation has a user or assistant message.
     ///
@@ -1112,16 +1231,27 @@ impl SessionDir {
     }
 
     /// Takes [`Self::launcher_lock`] without creating the directory, unless
-    /// another launcher holds it. `None` when another holds it.
+    /// another launcher holds it, and verifies that the locked file still
+    /// belongs to this directory's path. `None` when another holds it.
     ///
     /// # Errors
     ///
-    /// When the directory does not exist ([`std::io::ErrorKind::NotFound`]),
-    /// or the lock file cannot be opened or locked otherwise.
+    /// When the directory does not exist or was detached
+    /// ([`std::io::ErrorKind::NotFound`]), or the lock file cannot be opened
+    /// or locked otherwise.
     pub fn hold_existing(&self) -> std::io::Result<Option<std::fs::File>> {
-        let file = lock_file(&self.launcher_lock(), true)?;
+        let path = self.launcher_lock();
+        let file = lock_file(&path, true)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => {
+                if !same_lock_file(&file, &path)? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("{} was removed", path.display()),
+                    ));
+                }
+                Ok(Some(file))
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(failure)) => Err(failure),
         }

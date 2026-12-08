@@ -100,6 +100,7 @@ pub fn sweep(home: &Home) {
             && !session.is_saved()
             && !session.holds_logs()
             && !session.is_deleting()
+            && !session.is_deleting_trash()
         {
             fs::remove_dir_all(session.path()).ok();
         }

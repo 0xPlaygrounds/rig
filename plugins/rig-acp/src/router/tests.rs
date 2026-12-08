@@ -200,7 +200,11 @@ fn child_process_exiting_immediately_leaves_no_entry_in_sessions() {
                 .name("rig-acp-router-exit-test")
                 .connect_with(agent_transport, async move |cx| {
                     let (id, lock) = router_ref.new_session(&cwd_ref)?;
-                    let _guard = UnsavedSessionGuard::new(router_ref.home.clone(), id.clone());
+                    let _guard = UnsavedSessionGuard::new(
+                        router_ref.home.clone(),
+                        id.clone(),
+                        router_ref.writer.clone(),
+                    );
                     let res = router_ref
                         .start(&id, &cwd_ref, StartReason::New, lock, cx, Vec::new())
                         .await;
@@ -232,4 +236,66 @@ fn child_process_exiting_immediately_leaves_no_entry_in_sessions() {
         remaining.is_empty(),
         "session dir must be cleaned up after immediate child exit: {remaining:?}"
     );
+}
+
+#[test]
+fn dropping_unsaved_guard_while_locked_leaves_directory_intact() {
+    let setup = test_router("guard-locked", PathBuf::from("/bin/true"));
+    assert!(setup.is_some());
+    let Some((root, router)) = setup else { return };
+    let created = router.home.new_session();
+    assert!(created.is_ok(), "{created:?}");
+    let Ok((id, dir)) = created else {
+        std::fs::remove_dir_all(&root).ok();
+        return;
+    };
+    let held = dir.hold_existing();
+    assert!(matches!(held, Ok(Some(_))), "{held:?}");
+    let Ok(Some(lock)) = held else {
+        std::fs::remove_dir_all(&root).ok();
+        return;
+    };
+    {
+        let _guard =
+            UnsavedSessionGuard::new(router.home.clone(), id.clone(), router.writer.clone());
+    }
+    assert!(
+        dir.path().is_dir(),
+        "dropping UnsavedSessionGuard while another holder owns launcher.lock must leave dir intact"
+    );
+    drop(lock);
+    {
+        let _guard =
+            UnsavedSessionGuard::new(router.home.clone(), id.clone(), router.writer.clone());
+    }
+    assert!(
+        !dir.path().exists(),
+        "dropping UnsavedSessionGuard once unlocked removes the unsaved session dir"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn resuming_a_vanished_session_does_not_recreate_its_directory() {
+    let setup = test_router("vanished-saved", PathBuf::from("/bin/true"));
+    assert!(setup.is_some());
+    let Some((root, router)) = setup else { return };
+    let cwd = root.join("project");
+    std::fs::create_dir_all(&cwd).ok();
+    let created = router.home.new_session();
+    assert!(created.is_ok(), "{created:?}");
+    let Ok((id, dir)) = created else {
+        std::fs::remove_dir_all(&root).ok();
+        return;
+    };
+    assert!(dir.mark_saved().is_ok());
+    assert!(std::fs::remove_dir_all(dir.path()).is_ok());
+
+    let res = router.saved(&acp::SessionId::new(id.as_str().to_owned()), &cwd);
+    assert!(res.is_err(), "resuming a vanished session must fail");
+    assert!(
+        !dir.path().exists(),
+        "resuming a vanished session must not recreate its directory"
+    );
+    std::fs::remove_dir_all(&root).ok();
 }

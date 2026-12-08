@@ -1236,3 +1236,94 @@ fn relist_does_not_overwrite_corrupt_metadata() {
     );
     fs::remove_dir_all(home.root()).ok();
 }
+
+/// Leftover `.deleting-*` trash directories are ignored by session listing
+/// and cleaned up by `finish_deletes` unless locked, and a detached session
+/// cannot be re-locked or resurrected under its live name.
+#[test]
+fn detached_deleting_trash_is_recovered_and_live_name_cannot_be_relocked() {
+    let home = scratch_home("rig-session-delete-detach");
+    let (Some(leftover_id), Some(locked_trash_id), Some(live_id), Some(here_id)) = (
+        "1700000000-50".parse::<SessionId>().ok(),
+        "1700000000-51".parse::<SessionId>().ok(),
+        "1700000000-52".parse::<SessionId>().ok(),
+        "1700000000-53".parse::<SessionId>().ok(),
+    ) else {
+        return;
+    };
+    let here_dir = home.session(&here_id);
+    fs::create_dir_all(here_dir.path()).ok();
+
+    // Create two leftover `.deleting-*` trash directories (even with a `saved`
+    // marker inside to prove `saved_sessions()` ignores `.deleting-*`).
+    let leftover_trash = SessionDir::at(home.sessions().join(format!(
+        "{}{leftover_id}",
+        rig_harness_protocol::DELETING_PREFIX
+    )));
+    let locked_trash = SessionDir::at(home.sessions().join(format!(
+        "{}{locked_trash_id}",
+        rig_harness_protocol::DELETING_PREFIX
+    )));
+    fs::create_dir_all(leftover_trash.path()).ok();
+    fs::create_dir_all(locked_trash.path()).ok();
+    assert!(leftover_trash.mark_saved().is_ok());
+    assert!(locked_trash.mark_saved().is_ok());
+    let trash_lock = File::create(locked_trash.launcher_lock()).ok();
+    assert!(
+        trash_lock
+            .as_ref()
+            .is_some_and(|lock| lock.try_lock().is_ok())
+    );
+    assert!(
+        home.saved_sessions().is_empty(),
+        "saved_sessions must ignore .deleting-* directories"
+    );
+
+    // Detach a live session while locked and verify its live name cannot be
+    // re-locked or recreated by `hold_existing`.
+    let live_dir = home.session(&live_id);
+    fs::create_dir_all(live_dir.path()).ok();
+    assert!(live_dir.mark_saved().is_ok());
+    let live_lock = live_dir.hold_existing().ok().flatten();
+    assert!(live_lock.is_some());
+    let detached = live_dir.detach_for_delete();
+    assert!(detached.is_ok(), "{detached:?}");
+    drop(live_lock);
+    let relock = live_dir.hold_existing();
+    assert!(
+        relock
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        "detached session must not be re-lockable under its live name: {relock:?}"
+    );
+    assert!(
+        !live_dir.path().exists(),
+        "failed hold_existing must not recreate detached session directory"
+    );
+
+    // Recovery cleans up both the leftover unlocked trash dir and the detached
+    // trash dir, while leaving the locked trash dir intact.
+    let mut app = App::new();
+    app.add_message::<Notice>()
+        .init_resource::<Seen>()
+        .insert_resource(RigHome(home.clone()))
+        .insert_resource(SessionPaths(here_dir))
+        .add_plugins(SessionPlugin)
+        .add_systems(Last, watch);
+    drop(std::panic::take_hook());
+    app.update();
+
+    assert!(!leftover_trash.path().exists(), "leftover trash cleaned up");
+    assert!(
+        detached.as_ref().is_ok_and(|path| !path.exists()),
+        "detached trash cleaned up"
+    );
+    assert!(locked_trash.path().is_dir(), "locked trash stays intact");
+    let deleted = &app.world().resource::<Seen>().deleted;
+    assert!(deleted.contains(&leftover_id), "{deleted:?}");
+    assert!(deleted.contains(&live_id), "{deleted:?}");
+    assert!(!deleted.contains(&locked_trash_id), "{deleted:?}");
+
+    drop(trash_lock);
+    fs::remove_dir_all(home.root()).ok();
+}

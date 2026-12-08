@@ -296,9 +296,10 @@ impl McpFile {
     /// When it cannot be read, is not a JSON object, or its `mcpServers` is
     /// not an object, saying so with its path.
     pub fn servers(&self) -> Result<Vec<(String, Value)>, String> {
-        let Some((_, object)) = self.read_object()? else {
+        let Some(text) = self.text()? else {
             return Ok(Vec::new());
         };
+        let object = self.parse_object(&text)?;
         match object.get(SERVERS) {
             None => Ok(Vec::new()),
             Some(Value::Object(servers)) => Ok(servers.clone().into_iter().collect()),
@@ -332,8 +333,11 @@ impl McpFile {
     fn change(&self, change: Change) -> Result<bool, String> {
         let _lock = self.locked()?;
         let path = self.path();
-        let (text, mut object) = match self.read_object()? {
-            Some((text, object)) => (Some(text), object),
+        let (text, mut object) = match self.text()?.filter(|text| !text.trim().is_empty()) {
+            Some(text) => {
+                let object = self.parse_object(&text)?;
+                (Some(text), object)
+            }
             None => (None, Map::new()),
         };
         let servers = object
@@ -369,14 +373,10 @@ impl McpFile {
         Ok(true)
     }
 
-    /// Reads and parses the file as a JSON object; `Ok(None)` only when the
-    /// file does not exist.
-    fn read_object(&self) -> Result<Option<(String, Map<String, Value>)>, String> {
-        let Some(text) = self.text()? else {
-            return Ok(None);
-        };
-        match self.parse(&text)? {
-            Value::Object(object) => Ok(Some((text, object))),
+    /// Parses `text` as a JSON object.
+    fn parse_object(&self, text: &str) -> Result<Map<String, Value>, String> {
+        match self.parse(text)? {
+            Value::Object(object) => Ok(object),
             _ => Err(format!("{} is not a JSON object", self.path().display())),
         }
     }

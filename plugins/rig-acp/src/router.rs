@@ -144,20 +144,35 @@ fn remove_session(sessions: &Mutex<HashMap<String, SessionSlot>>, key: &str, run
     }
 }
 
+/// Removes an unsaved session directory while holding its launcher lock,
+/// reporting unexpected non-`NotFound` I/O errors through `writer`.
+fn cleanup_unsaved_locked(home: &Home, id: &SessionId, lock: File, writer: &Writer) {
+    let session = home.session(id);
+    if let Err(error) = session.discard_unsaved_locked(lock)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        let said = format!("rig acp: could not remove unsaved session {id}: {error}\n");
+        writer.write(Stream::Err, said.into_bytes());
+    }
+}
+
 /// Removes a newly allocated session directory if opening fails before the
-/// session is opened and owned by its child process, provided it is not saved
-/// and holds no conversation logs (mirroring `Claimed::discard_if_unsaved`).
+/// session is opened and owned by its supervisor, acquiring the session lock
+/// first so a directory owned by another holder or live supervisor is never
+/// touched.
 struct UnsavedSessionGuard {
     home: Home,
     id: SessionId,
+    writer: Writer,
     armed: bool,
 }
 
 impl UnsavedSessionGuard {
-    fn new(home: Home, id: SessionId) -> Self {
+    fn new(home: Home, id: SessionId, writer: Writer) -> Self {
         Self {
             home,
             id,
+            writer,
             armed: true,
         }
     }
@@ -173,8 +188,17 @@ impl Drop for UnsavedSessionGuard {
             return;
         }
         let session = self.home.session(&self.id);
-        if !session.is_saved() && !session.holds_logs() {
-            std::fs::remove_dir_all(session.path()).ok();
+        match session.hold_existing() {
+            Ok(Some(lock)) => cleanup_unsaved_locked(&self.home, &self.id, lock, &self.writer),
+            Ok(None) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let said = format!(
+                    "rig acp: could not lock unsaved session {} for cleanup: {error}\n",
+                    self.id
+                );
+                self.writer.write(Stream::Err, said.into_bytes());
+            }
         }
     }
 }
@@ -329,7 +353,8 @@ impl Router {
         let output = tokio::process::ChildStdout::from_std(output).map_err(internal)?;
         let (ready, connected) = oneshot::channel();
         let (stop, stopping) = watch::channel(false);
-        let (router, key) = (self.clone(), id.as_str().to_owned());
+        let (router, key, session_id) = (self.clone(), id.as_str().to_owned(), id.clone());
+        let cleanup_unsaved = reason == StartReason::New;
         let pending = Pending::new();
         let (transport, input) = lines(input, output, self.writer.clone(), self.limit);
         let owed = pending.clone();
@@ -366,7 +391,12 @@ impl Router {
                 .await
                 .ok();
             std::fs::remove_dir_all(run.path()).ok();
-            drop((run_lock, lock));
+            drop(run_lock);
+            if cleanup_unsaved {
+                cleanup_unsaved_locked(&router.home, &session_id, lock, &router.writer);
+            } else {
+                drop(lock);
+            }
             remove_session(&router.sessions, &key, number);
         });
         let gone = gone.map(drop).boxed().shared();
@@ -460,11 +490,15 @@ impl Router {
     /// A new session in `cwd`, locked, with its directory written.
     fn new_session(&self, cwd: &Path) -> Result<(SessionId, File), Error> {
         let (id, dir) = self.home.new_session().map_err(internal)?;
-        let mut guard = UnsavedSessionGuard::new(self.home.clone(), id.clone());
-        let lock = dir.hold().map_err(internal)?;
-        let lock = lock.ok_or_else(|| internal(format!("session {id} is already running")))?;
-        dir.set_working_directory(cwd).map_err(internal)?;
-        guard.disarm();
+        let lock = match dir.hold_existing() {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Err(internal(format!("session {id} is already running"))),
+            Err(error) => return Err(internal(error)),
+        };
+        if let Err(error) = dir.set_working_directory(cwd) {
+            cleanup_unsaved_locked(&self.home, &id, lock, &self.writer);
+            return Err(internal(error));
+        }
         Ok((id, lock))
     }
 
@@ -479,8 +513,18 @@ impl Router {
         if !dir.is_saved() {
             return Err(Error::session_not_found(id.as_str().to_owned()));
         }
-        let lock = dir.hold().map_err(internal)?;
-        let lock = lock.ok_or_else(|| invalid(format!("session {id} is open in another rig")))?;
+        let lock = match dir.hold_existing() {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Err(invalid(format!("session {id} is open in another rig"))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::session_not_found(id.as_str().to_owned()));
+            }
+            Err(error) => return Err(internal(error)),
+        };
+        if !dir.is_saved() || dir.is_deleting() {
+            drop(lock);
+            return Err(Error::session_not_found(id.as_str().to_owned()));
+        }
         match dir.working_directory().map_err(internal)? {
             Some(directory) => runs_in(&id, &directory, cwd)?,
             None => dir.set_working_directory(cwd).map_err(internal)?,
@@ -926,8 +970,9 @@ where
             refuse_directories(&others)?;
             let cwd = Router::cwd(&cwd)?;
             let (id, lock) = found(&router, &cwd)?;
-            let mut guard = (reason == StartReason::New)
-                .then(|| UnsavedSessionGuard::new(router.home.clone(), id.clone()));
+            let mut guard = (reason == StartReason::New).then(|| {
+                UnsavedSessionGuard::new(router.home.clone(), id.clone(), router.writer.clone())
+            });
             let opened = router
                 .open(id, &cwd, reason, lock, cx, request, reply.clone())
                 .await?;
