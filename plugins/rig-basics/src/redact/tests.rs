@@ -1793,6 +1793,23 @@ fn a_known_header_leaves_the_base64_whole_on_both_passes() {
     let redacted = json!({ "type": "‹SECRET_1›", "value": "AKIA0123456789ABCDEF" });
     assert_eq!(secrets.redacted(&redacted), Redaction::Unchanged);
     assert_eq!(secrets.vault().secrets.len(), 1);
+
+    // A valid `data:` URL whose header parameter holds a placeholder that
+    // expands to text containing `;base64,` still keeps its real body whole
+    // and learns nothing new, whether the `data:` header is literal or
+    // itself a placeholder.
+    let secrets = Secrets::default();
+    let _ = secrets.redacted(&json!({ "DB_PASSWORD": "param;base64,not_the_body" }));
+    let url = "data:image/png;x=‹SECRET_1›;base64,AKIA0123456789ABCDEF";
+    assert_eq!(secrets.redacted(&json!(url)), Redaction::Unchanged);
+    assert_eq!(secrets.vault().secrets.len(), 1);
+    let _ = secrets.redacted(&json!({ "API_KEY": "data:image/png" }));
+    let redacted_header = "‹SECRET_2›;x=‹SECRET_1›;base64,AKIA0123456789ABCDEF";
+    assert_eq!(
+        secrets.redacted(&json!(redacted_header)),
+        Redaction::Unchanged
+    );
+    assert_eq!(secrets.vault().secrets.len(), 2);
 }
 
 /// Streamed arguments that are a JSON string are redacted as the text it

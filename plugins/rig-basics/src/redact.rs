@@ -553,10 +553,18 @@ impl Redactor for &Secrets {
     }
 
     /// A `data:` URL's base64, after `;base64,`: its header, such as a
-    /// media type's parameters, is redacted. Placeholders already placed
-    /// in the header are resolved so redacting a value again still leaves
+    /// media type's parameters, is redacted. Check the literal delimiter
+    /// first so a placeholder in a header parameter that expands to
+    /// `;base64,` does not shadow the real one, then fall back to resolving
+    /// placeholders across the URL so redacting a value again still leaves
     /// its base64 whole.
     fn kept(&self, text: &str) -> Option<Range<usize>> {
+        if let Some((header, encoded)) = text.split_once(";base64,")
+            && is_base64(encoded)
+            && (header.starts_with("data:") || self.reveal(header).starts_with("data:"))
+        {
+            return Some(text.len() - encoded.len()..text.len());
+        }
         let revealed = self.reveal(text);
         let (_, encoded) = revealed.strip_prefix("data:")?.split_once(";base64,")?;
         (is_base64(encoded) && text.ends_with(encoded))
