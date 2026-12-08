@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
+use super::completion::{CACHED_CONTENT, SYSTEM_INSTRUCTION, TOOL_CONFIG};
 use crate::json_utils::remove_preserving_order;
 
 /// Unix seconds.
@@ -534,18 +535,25 @@ pub(crate) fn short_digest(digest: &str) -> &str {
 // ---------------------------------------------------------------------------
 // Request bodies: parsing, digests, stripping and cache bodies.
 
-const PREFIX_KEYS: [&str; 3] = ["systemInstruction", "tools", "toolConfig"];
+/// The prefix fields, each by its spellings: the camelCase one, which a
+/// cache is created with, first.
+const PREFIX_KEYS: [&[&str]; 3] = [&SYSTEM_INSTRUCTION, &["tools"], &TOOL_CONFIG];
 
 /// A `generateContent` body, its contents kept as their exact bytes.
 pub(crate) struct Parsed {
     /// Every other top-level field, in order, as exact bytes.
     pub(crate) rest: Vec<(String, Box<RawValue>)>,
-    /// `systemInstruction`, `tools` and `toolConfig`, when present and not null.
+    /// `systemInstruction`, `tools` and `toolConfig`, when present and not
+    /// null, in either spelling.
     pub(crate) prefix: [Option<Box<RawValue>>; 3],
     pub(crate) contents: Vec<Box<RawValue>>,
     pub(crate) has_cached_content: bool,
 }
 
+/// Read a `generateContent` body. `None` is a body automatic caching leaves
+/// as it is: one that is no JSON object of the expected shape, or one that
+/// sets a prefix field in both of its spellings, which only the provider
+/// can choose between.
 pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed> {
     // A repeated key keeps its first place and its last value, as `IndexMap::insert` does.
     let members: IndexMap<String, Box<RawValue>> = serde_json::from_slice(bytes).ok()?;
@@ -558,14 +566,18 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed> {
     for (key, value) in members {
         if key == "contents" {
             parsed.contents = serde_json::from_str(value.get()).ok()?;
-        } else if let Some(slot) = PREFIX_KEYS.iter().position(|prefix| *prefix == key) {
+        } else if let Some(slot) = PREFIX_KEYS
+            .iter()
+            .position(|spellings| spellings.contains(&key.as_str()))
+        {
             if value.get() != "null"
                 && let Some(field) = parsed.prefix.get_mut(slot)
+                && field.replace(value).is_some()
             {
-                *field = Some(value);
+                return None;
             }
         } else {
-            if key == "cachedContent" && value.get() != "null" {
+            if CACHED_CONTENT.contains(&key.as_str()) && value.get() != "null" {
                 parsed.has_cached_content = true;
             }
             parsed.rest.push((key, value));
@@ -673,7 +685,7 @@ pub(crate) fn stripped(parsed: &Parsed, lease: &Lease) -> Option<Vec<u8>> {
         parsed
             .rest
             .iter()
-            .filter(|(key, _)| key != "cachedContent")
+            .filter(|(key, _)| !CACHED_CONTENT.contains(&key.as_str()))
             .map(|(key, value)| (key.as_str(), &**value)),
     );
     serde_json::to_vec(&out).ok()
@@ -702,8 +714,8 @@ pub(crate) fn cache_body(
     );
     field("displayName", &serde_json::to_string(display_name).ok()?);
     field("ttl", &format!("\"{ttl_secs}s\""));
-    for (key, value) in PREFIX_KEYS.iter().zip(&parsed.prefix) {
-        if let Some(value) = value {
+    for (spellings, value) in PREFIX_KEYS.iter().zip(&parsed.prefix) {
+        if let (Some(key), Some(value)) = (spellings.first(), value) {
             field(key, value.get());
         }
     }
@@ -774,17 +786,16 @@ impl CacheBook {
             .cloned()
             .collect();
 
-        // The longest live cache this request starts with; never the newest content.
-        let read = (0..n.max(1))
-            .rev()
-            .find_map(|k| {
-                book.leases
-                    .get(at(k))
-                    .filter(|lease| lease.model == model)
-                    .filter(|lease| lease.live_at(now))
-                    .cloned()
-            })
-            .filter(|lease| !idle.iter().any(|gone| gone.name == lease.name));
+        // The longest live cache this request starts with that is not being
+        // retired; never the newest content.
+        let read = (0..n.max(1)).rev().find_map(|k| {
+            book.leases
+                .get(at(k))
+                .filter(|lease| lease.model == model)
+                .filter(|lease| lease.live_at(now))
+                .filter(|lease| !idle.iter().any(|gone| gone.name == lease.name))
+                .cloned()
+        });
         let covered = read.as_ref().map_or(0, |lease| lease.covers);
         let tail: u64 = content_estimates
             .get(covered..n.saturating_sub(1).max(covered))

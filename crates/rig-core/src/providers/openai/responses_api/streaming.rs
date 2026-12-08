@@ -1014,6 +1014,14 @@ impl Decoder<Completion> for ResponsesDecoder {
                     Ok(Flow::More)
                 }
             },
+            // A whole body that failed with the provider's error is that
+            // error, as a stream's `response.failed` is.
+            ResponsesEvent::Whole(body)
+                if body.str("status") == Some("failed")
+                    && body.get("error").is_some_and(|error| !error.is_null()) =>
+            {
+                Err(ProviderError::from_provider_body(body.to_string()))
+            }
             // The unary reply is the terminal response with no stream before it.
             ResponsesEvent::Whole(body) => self.finish(body, out),
             ResponsesEvent::Failure(raw) => Err(ProviderError::from_provider_body(raw)),

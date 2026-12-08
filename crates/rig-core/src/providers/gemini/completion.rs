@@ -600,7 +600,7 @@ fn declaration(tool: &crate::completion::ToolDefinition) -> Value {
 /// Proto3 JSON accepts both lowerCamelCase and original proto field names.
 pub(super) const SYSTEM_INSTRUCTION: [&str; 2] = ["systemInstruction", "system_instruction"];
 pub(super) const TOOL_CONFIG: [&str; 2] = ["toolConfig", "tool_config"];
-const CACHED_CONTENT: [&str; 2] = ["cachedContent", "cached_content"];
+pub(super) const CACHED_CONTENT: [&str; 2] = ["cachedContent", "cached_content"];
 
 /// The first of `spellings` set to a value other than `null` in `body`.
 pub(super) fn present<'a>(body: &Map<String, Value>, spellings: &[&'a str]) -> Option<&'a str> {
