@@ -790,6 +790,65 @@ pub(crate) struct StreamingTurnSource {
     has_hooks: bool,
 }
 
+/// Aggregated delta buffers and hook dispatch for one streamed model turn.
+struct DeltaObserver<'a> {
+    hooks: &'a HookStack,
+    ctx: &'a HookContext,
+    observes_text: bool,
+    observes_reasoning: bool,
+    observes_tool_call: bool,
+    text: String,
+    reasoning: BTreeMap<usize, String>,
+    arguments: BTreeMap<usize, String>,
+}
+
+impl DeltaObserver<'_> {
+    /// Observe one streamed delta through its matching hook, appending to its
+    /// aggregated buffer first. Returns the stop reason when a hook cancels.
+    async fn observe<'b>(
+        &mut self,
+        event: &StreamEvent,
+        tool_name: impl FnOnce(usize) -> Option<&'b ToolName>,
+    ) -> Option<String> {
+        let action = match event {
+            StreamEvent::Text { text: delta, .. } if self.observes_text => {
+                self.text.push_str(delta);
+                let event = TextDelta {
+                    delta,
+                    aggregated: &self.text,
+                };
+                self.hooks.on_text_delta(self.ctx, event).await
+            }
+            StreamEvent::Reasoning { part, text: delta } if self.observes_reasoning => {
+                let aggregated = self.reasoning.entry(part.index()).or_default();
+                aggregated.push_str(delta);
+                let event = ReasoningDelta {
+                    part: *part,
+                    delta,
+                    aggregated,
+                };
+                self.hooks.on_reasoning_delta(self.ctx, event).await
+            }
+            StreamEvent::Arguments { part, json } if self.observes_tool_call => {
+                let aggregated = self.arguments.entry(part.index()).or_default();
+                aggregated.push_str(json);
+                let tool_name = tool_name(part.index())
+                    .map(ToolName::as_str)
+                    .unwrap_or_default();
+                let event = ToolCallDelta {
+                    part: *part,
+                    tool_name,
+                    delta: json,
+                    aggregated,
+                };
+                self.hooks.on_tool_call_delta(self.ctx, event).await
+            }
+            _ => return None,
+        };
+        observe_action(action)
+    }
+}
+
 impl StreamingTurnSource {
     pub(crate) fn new(
         hooks: &HookStack,
@@ -830,10 +889,16 @@ impl TurnSource for StreamingTurnSource {
             let mut stream =
                 chat_span.in_scope(|| scope.dispatch_stream(runner, &prepared.model))?;
             let mut assembler = StreamedTurnAssembler::new(prepared.policy);
-            // What the delta hooks read as `aggregated`, kept only for them.
-            let mut text = String::new();
-            let mut reasoning: BTreeMap<usize, String> = BTreeMap::new();
-            let mut arguments: BTreeMap<usize, String> = BTreeMap::new();
+            let mut deltas = DeltaObserver {
+                hooks: &runner.config.hooks,
+                ctx: hook_ctx,
+                observes_text: self.observes_text_delta,
+                observes_reasoning: self.observes_reasoning_delta,
+                observes_tool_call: self.observes_tool_call_delta,
+                text: String::new(),
+                reasoning: BTreeMap::new(),
+                arguments: BTreeMap::new(),
+            };
             // A turn whose invalid tool call was repaired is a recovered turn:
             // neither the response hook nor `ModelTurnFinished` fires for it.
             let mut turn_recovered = false;
@@ -860,84 +925,11 @@ impl TurnSource for StreamingTurnSource {
                 let mut item_slot = Some(item);
                 while let Some(event) = next.take() {
                     match event {
-                        StreamedTurnEvent::EmitIngested => {
-                            if self.observes_text_delta
-                                && let Some(Item::Event(StreamEvent::Text { text: delta, .. })) =
-                                    item_slot.as_ref()
-                                && let Some(reason) = observe_action(
-                                    runner
-                                        .config.hooks
-                                        .on_text_delta(
-                                            hook_ctx,
-                                            TextDelta {
-                                                delta,
-                                                aggregated: {
-                                                    text.push_str(delta);
-                                                    &text
-                                                },
-                                            },
-                                        )
-                                        .await,
-                                )
-                            {
-                                drop(stream);
-                                return Err(run.cancel_error(reason))?;
-                            }
-                            if self.observes_reasoning_delta
-                                && let Some(Item::Event(StreamEvent::Reasoning { part, text: delta })) =
-                                    item_slot.as_ref()
-                                && let Some(reason) = observe_action(
-                                    runner
-                                        .config.hooks
-                                        .on_reasoning_delta(
-                                            hook_ctx,
-                                            ReasoningDelta {
-                                                part: *part,
-                                                delta,
-                                                aggregated: {
-                                                    let aggregated =
-                                                        reasoning.entry(part.index()).or_default();
-                                                    aggregated.push_str(delta);
-                                                    aggregated
-                                                },
-                                            },
-                                        )
-                                        .await,
-                                )
-                            {
-                                drop(stream);
-                                return Err(run.cancel_error(reason))?;
-                            }
-                            if let Some(item) = item_slot.take() {
-                                yield Surfaced::Provider(item);
-                            }
-                        }
-                        StreamedTurnEvent::EmitToolCallDelta => {
-                            if self.observes_tool_call_delta
-                                && let Some(Item::Event(StreamEvent::Arguments { part, json })) =
-                                    item_slot.as_ref()
-                                && let Some(reason) = observe_action(
-                                    runner
-                                        .config.hooks
-                                        .on_tool_call_delta(
-                                            hook_ctx,
-                                            ToolCallDelta {
-                                                part: *part,
-                                                tool_name: assembler
-                                                    .streaming_tool_name(part.index())
-                                                    .map(ToolName::as_str)
-                                                    .unwrap_or_default(),
-                                                delta: json,
-                                                aggregated: {
-                                                    let aggregated =
-                                                        arguments.entry(part.index()).or_default();
-                                                    aggregated.push_str(json);
-                                                    aggregated
-                                                },
-                                            },
-                                        )
-                                        .await,
-                                )
+                        StreamedTurnEvent::EmitIngested | StreamedTurnEvent::EmitToolCallDelta => {
+                            if let Some(Item::Event(event)) = item_slot.as_ref()
+                                && let Some(reason) = deltas
+                                    .observe(event, |index| assembler.streaming_tool_name(index))
+                                    .await
                             {
                                 drop(stream);
                                 return Err(run.cancel_error(reason))?;
@@ -963,30 +955,16 @@ impl TurnSource for StreamingTurnSource {
                             let replay = end
                                 .and_then(|part| held.remove(&part))
                                 .unwrap_or_default();
-                            let mut aggregated = String::new();
+                            if let Some(part) = end {
+                                deltas.arguments.remove(&part.index());
+                            }
                             for mut event in replay {
                                 if let StreamEvent::Start { name, .. } = &mut event {
                                     *name = Some(call.function.name.clone());
                                 }
-                                if let StreamEvent::Arguments { json, .. } = &event {
-                                    aggregated.push_str(json);
-                                }
-                                if self.observes_tool_call_delta
-                                    && let StreamEvent::Arguments { part, json } = &event
-                                    && let Some(reason) = observe_action(
-                                        runner
-                                            .config.hooks
-                                            .on_tool_call_delta(
-                                                hook_ctx,
-                                                ToolCallDelta {
-                                                    part: *part,
-                                                    tool_name: call.function.name.as_str(),
-                                                    delta: json,
-                                                    aggregated: &aggregated,
-                                                },
-                                            )
-                                            .await,
-                                    )
+                                if let Some(reason) = deltas
+                                    .observe(&event, |_| Some(&call.function.name))
+                                    .await
                                 {
                                     drop(stream);
                                     return Err(run.cancel_error(reason))?;

@@ -116,7 +116,10 @@ impl Decoder<Completion> for GenerateContentDecoder {
             out.note(Note::Record("gen_ai.response.model", model.to_owned()));
             self.model_version = Some(model.to_owned());
         }
-        if let Some(usage) = data.get_mut("usageMetadata") {
+        if let Some(usage) = data
+            .get_mut("usageMetadata")
+            .filter(|usage| usage.is_object())
+        {
             let usage = usage.take();
             out.usage(usage_of(&usage));
             self.usage = Some(usage);

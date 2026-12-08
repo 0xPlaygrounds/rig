@@ -1045,3 +1045,19 @@ fn usage_counts_audio_tokens_reported_beside_the_prompt_as_input() {
     );
     assert_eq!(text.input_tokens, Some(19));
 }
+
+/// A padded `[DONE]` sentinel still classifies as `Done` rather than
+/// failing the completed reply as corrupt JSON.
+#[test]
+fn padded_done_sentinel_classifies_as_done() {
+    let decoder = ChatDecoder::default();
+    for frame in ["[DONE] ", " [DONE]", " [DONE] "] {
+        assert!(
+            matches!(
+                decoder.classify(crate::wire::WireFrame::Text(frame.into())),
+                crate::wire::WireEvent::Known(ChatEvent::Done)
+            ),
+            "expected Done for {frame:?}"
+        );
+    }
+}
