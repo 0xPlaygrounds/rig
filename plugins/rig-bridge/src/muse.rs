@@ -18,7 +18,7 @@ use crate::harness::{
     Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, arm,
     clear_nested_tmpdir, env_path, link, note, spawn, sum_io,
 };
-use crate::rpc::{Transport, method_not_found};
+use crate::rpc::{RpcCodec, RpcError, method_not_found};
 
 #[cfg(test)]
 mod tests;
@@ -154,168 +154,100 @@ pub(crate) fn uuidv7() -> String {
 }
 
 /// The client's end of a Muse MSP stdio session.
-pub(crate) struct Wire<R, W> {
-    transport: Transport<R, W>,
-    events: mpsc::UnboundedSender<Event>,
+pub(crate) type Wire<R, W> = crate::rpc::Wire<R, W, Codec>;
+
+/// What the program said that a turn waits for.
+#[derive(Default)]
+pub(crate) struct Codec {
     /// `itemId` -> item `kind` (`agentMessage`, `reasoning`, ...).
     items: HashMap<String, String>,
     /// How the active turn ended, once `turn/completed` arrives.
     ended: Option<Event>,
 }
 
-impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
-    pub(crate) fn new(reader: R, writer: W, events: mpsc::UnboundedSender<Event>) -> Self {
-        Self {
-            transport: Transport::new(reader, writer),
-            events,
-            items: HashMap::new(),
-            ended: None,
+impl RpcCodec for Codec {
+    const VERSIONED: bool = true;
+
+    /// Refuses unexpected server requests (`userInput/request` or non-Rig approvals).
+    fn decide(&self, method: &str, params: &Value) -> Value {
+        if method != "approval/request" {
+            return method_not_found(method);
         }
-    }
-
-    /// Reads the next JSON object. Cancel-safe for use in `tokio::select!`.
-    async fn next_message(&mut self) -> Result<Value, String> {
-        self.transport.next_message().await
-    }
-
-    async fn handle(&mut self, message: Value) -> Result<(), String> {
-        let events = &self.events;
-        let items = &mut self.items;
-        let ended = &mut self.ended;
-        let _ = self
-            .transport
-            .dispatch(message, None, true, decide, |method, params| {
-                notify(events, items, ended, method, params);
+        let tool = params
+            .pointer("/subject/tool")
+            .or_else(|| params.pointer("/subject/toolName"))
+            .and_then(Value::as_str);
+        let ours = tool.is_some_and(|name| {
+            name.starts_with(&format!("mcp__{SERVER}__"))
+                || name.starts_with(&format!("mcp__{SERVER}."))
+        });
+        let wanted = if ours { "approved" } else { "denied" };
+        let choice = params
+            .get("availableChoices")
+            .and_then(Value::as_array)
+            .and_then(|choices| {
+                choices
+                    .iter()
+                    .find(|choice| choice.get("decision").and_then(Value::as_str) == Some(wanted))
             })
-            .await?;
-        Ok(())
-    }
-
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let events = &self.events;
-        let items = &mut self.items;
-        let ended = &mut self.ended;
-        self.transport
-            .request(method, params, true, decide, |method, params| {
-                notify(events, items, ended, method, params);
-            })
-            .await
-    }
-
-    async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
-        self.transport
-            .write(&json!({
-                "jsonrpc": "2.0",
-                "method": method,
-                "params": params,
-            }))
-            .await
-            .map_err(|()| "the program exited".to_owned())
-    }
-}
-
-fn notify(
-    events: &mpsc::UnboundedSender<Event>,
-    items: &mut HashMap<String, String>,
-    ended: &mut Option<Event>,
-    method: &str,
-    params: &Value,
-) {
-    match method {
-        "item/started" => {
-            if let Some(item) = params.get("item")
-                && let (Some(id), Some(kind)) = (
-                    item.get("itemId").and_then(Value::as_str),
-                    item.get("kind").and_then(Value::as_str),
-                )
-            {
-                items.insert(id.to_owned(), kind.to_owned());
-            }
+            .and_then(|choice| choice.get("choiceId"))
+            .and_then(Value::as_str);
+        match choice {
+            Some(choice_id) => json!({ "result": { "choiceId": choice_id } }),
+            None => json!({ "error": { "code": -32000, "message": "approval declined" } }),
         }
-        "item/delta" => {
-            let Some(id) = params.get("itemId").and_then(Value::as_str) else {
-                return;
-            };
-            let Some(delta) = params
-                .get("delta")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-            else {
-                return;
-            };
-            let field = params.get("field").and_then(Value::as_str);
-            match items.get(id).map(String::as_str) {
-                Some("agentMessage") if field.is_none() || field == Some("text") => {
-                    let _ = events.send(Event::Text(delta.to_owned()));
+    }
+
+    fn step(&mut self, method: &str, params: &Value) -> Vec<Event> {
+        let text = |name: &str| params.get(name).and_then(Value::as_str);
+        let event = match method {
+            "item/started" => {
+                let item = params.get("item").unwrap_or(&Value::Null);
+                let text = |name: &str| item.get(name).and_then(Value::as_str);
+                if let (Some(id), Some(kind)) = (text("itemId"), text("kind")) {
+                    self.items.insert(id.to_owned(), kind.to_owned());
                 }
-                Some("reasoning") => {
-                    let _ = events.send(Event::Reasoning(delta.to_owned()));
+                None
+            }
+            "item/delta" => {
+                let kind = text("itemId").and_then(|id| self.items.get(id));
+                let delta = text("delta").filter(|delta| !delta.is_empty());
+                match (kind.map(String::as_str), delta, text("field")) {
+                    (Some("agentMessage"), Some(delta), None | Some("text")) => {
+                        Some(Event::Text(delta.to_owned()))
+                    }
+                    (Some("reasoning"), Some(delta), _) => Some(Event::Reasoning(delta.to_owned())),
+                    _ => None,
                 }
-                _ => {}
             }
-        }
-        "item/completed" => {
-            if let Some(id) = params.pointer("/item/itemId").and_then(Value::as_str) {
-                items.remove(id);
-            }
-        }
-        "turn/modelAttemptStarted" => {
-            let _ = events.send(Event::Began);
-        }
-        "session/tokenUsage" => {
-            if let Some(usage) = token_usage(params) {
-                let _ = events.send(Event::Usage(usage));
-            }
-        }
-        "turn/completed" => {
-            items.clear();
-            *ended = Some(match params.get("terminal").and_then(Value::as_str) {
-                Some("completed") => Event::Done(Ok(FinishReason::Stop)),
-                Some("maxTokens" | "max_tokens" | "length") => {
-                    Event::Done(Ok(FinishReason::Length))
+            "item/completed" => {
+                if let Some(id) = params.pointer("/item/itemId").and_then(Value::as_str) {
+                    self.items.remove(id);
                 }
-                Some("cancelled") => Event::Stopped,
-                _ => Event::Done(Err(params
-                    .pointer("/error/message")
-                    .or_else(|| params.get("reason"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("the turn failed")
-                    .to_owned())),
-            });
-        }
-        _ => {}
-    }
-}
-
-/// Refuses unexpected server requests (`userInput/request` or non-Rig approvals).
-fn decide(method: &str, params: &Value) -> Value {
-    match method {
-        "approval/request" => {
-            let tool = params
-                .pointer("/subject/tool")
-                .or_else(|| params.pointer("/subject/toolName"))
-                .and_then(Value::as_str);
-            let ours = tool.is_some_and(|name| {
-                name.starts_with(&format!("mcp__{SERVER}__"))
-                    || name.starts_with(&format!("mcp__{SERVER}."))
-            });
-            let wanted = if ours { "approved" } else { "denied" };
-            let choice = params
-                .get("availableChoices")
-                .and_then(Value::as_array)
-                .and_then(|choices| {
-                    choices.iter().find(|choice| {
-                        choice.get("decision").and_then(Value::as_str) == Some(wanted)
-                    })
-                })
-                .and_then(|choice| choice.get("choiceId"))
-                .and_then(Value::as_str);
-            match choice {
-                Some(choice_id) => json!({ "result": { "choiceId": choice_id } }),
-                None => json!({ "error": { "code": -32000, "message": "approval declined" } }),
+                None
             }
-        }
-        _ => method_not_found(method),
+            "turn/modelAttemptStarted" => Some(Event::Began),
+            "session/tokenUsage" => token_usage(params).map(Event::Usage),
+            "turn/completed" => {
+                self.items.clear();
+                self.ended = Some(match text("terminal") {
+                    Some("completed") => Event::Done(Ok(FinishReason::Stop)),
+                    Some("maxTokens" | "max_tokens" | "length") => {
+                        Event::Done(Ok(FinishReason::Length))
+                    }
+                    Some("cancelled") => Event::Stopped,
+                    _ => Event::Done(Err(params
+                        .pointer("/error/message")
+                        .or_else(|| params.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("the turn failed")
+                        .to_owned())),
+                });
+                None
+            }
+            _ => None,
+        };
+        event.into_iter().collect()
     }
 }
 
@@ -385,7 +317,8 @@ where
         if !has_mcp {
             return Err("muse did not grant the `sessionMcp` capability".to_owned());
         }
-        wire.notify("initialized", json!({})).await?;
+        let initialized = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
+        wire.write(&initialized).await?;
 
         let mut config = json!({
             "mcpServers": {
@@ -452,7 +385,7 @@ where
                     let _ = steer.taken.send(Err("no turn is running".to_owned()));
                 }
                 Some(stop) = stops.recv() => stopped = stopped.max(stop),
-                msg = wire.next_message() => wire.handle(msg?).await?,
+                msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
             }
         };
         let Some(prompt) = prompt else {
@@ -468,13 +401,19 @@ where
         if let (Some(effort), Some(obj)) = (prompt.effort, params.as_object_mut()) {
             obj.insert("reasoningEffort".to_owned(), effort.as_str().into());
         }
-        wire.ended = None;
-        let started = wire
-            .request("turn/start", params)
-            .await
-            .map_err(|why| format!("the turn did not start: {why}"))?;
+        wire.codec.ended = None;
+        let started = match wire.request("turn/start", params).await {
+            Ok(started) => started,
+            Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
+            // The session is as it was: the next prompt may well start.
+            Err(refused) => {
+                let why = format!("the turn did not start: {refused}");
+                let _ = wire.events.send(Event::Refused(why));
+                continue;
+            }
+        };
         let done = loop {
-            if let Some(done) = wire.ended.take() {
+            if let Some(done) = wire.codec.ended.take() {
                 break done;
             }
             // The turn then completes as cancelled.
@@ -487,7 +426,7 @@ where
                 continue;
             }
             tokio::select! {
-                msg = wire.next_message() => wire.handle(msg?).await?,
+                msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
                 Some(steer) = steers.recv() => {
                     let taken = match started.get("turnId").and_then(Value::as_str) {
                         Some(turn) => {
@@ -497,7 +436,8 @@ where
                                 "expectedTurnId": turn,
                                 "input": input(&steer.parts),
                             });
-                            wire.request("turn/steer", steered).await.map(drop)
+                            let steered = wire.request("turn/steer", steered).await;
+                            steered.map(drop).map_err(String::from)
                         }
                         None => Err("the turn has no id".to_owned()),
                     };

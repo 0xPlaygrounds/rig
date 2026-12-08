@@ -18,11 +18,11 @@ use std::path::Path;
 use rig_harness::rig_core::completion::{FinishReason, Usage};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
 use crate::harness::{
-    Event, Harness, Launch, Part, Running, arm, effort_wire, note, spawn, sum_io,
+    Event, Harness, Launch, LossyLines, Part, Running, arm, effort_wire, note, spawn, sum_io,
 };
 
 #[cfg(test)]
@@ -130,7 +130,7 @@ impl Harness for Claude {
         tokio::spawn(async move {
             let mut stdin = pipes.stdin;
             let mut reader = Reader::default();
-            let mut lines = BufReader::new(pipes.stdout).lines();
+            let mut lines = LossyLines::new(pipes.stdout);
             // The number of the prompt last written, whether the program is
             // answering it, and the number of the last prompt stopped.
             let (mut turn, mut answering, mut stopped_to) = (0u64, false, 0u64);
@@ -205,7 +205,7 @@ impl Harness for Claude {
                         }
                     }
                     line = lines.next_line() => match line {
-                        Ok(Some(line)) => {
+                        Some(line) => {
                             for event in reader.read(&line) {
                                 answering &= !matches!(event, Event::Done(_) | Event::Stopped);
                                 if ends.events.send(event).is_err() {
@@ -213,7 +213,7 @@ impl Harness for Claude {
                                 }
                             }
                         }
-                        Ok(None) | Err(_) => break,
+                        None => break,
                     }
                 }
             }
@@ -416,9 +416,8 @@ impl Counted {
         let mut usage = Usage::new();
         let read = self.cache_read_input_tokens;
         let written = self.cache_creation_input_tokens;
-        usage.input_tokens = self
-            .input_tokens
-            .map(|fresh| fresh + read.unwrap_or(0) + written.unwrap_or(0));
+        let cached = read.unwrap_or(0).saturating_add(written.unwrap_or(0));
+        usage.input_tokens = self.input_tokens.map(|fresh| fresh.saturating_add(cached));
         usage.output_tokens = self.output_tokens;
         usage.cached_input_tokens = read;
         usage.cache_creation_input_tokens = written;
@@ -530,6 +529,7 @@ impl Reader {
                 errors,
             } => {
                 self.streamed.clear();
+                self.input = Counted::default();
                 if is_error {
                     // The program goes on with nothing of a turn that failed
                     // or was stopped: a line it held then is not waited for.

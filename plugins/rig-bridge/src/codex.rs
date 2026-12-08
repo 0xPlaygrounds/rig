@@ -10,16 +10,16 @@ use std::sync::Arc;
 
 use base64::Engine;
 use rig_harness::rig_core::catalog::ReasoningSupport;
-use rig_harness::rig_core::completion::{FinishReason, Usage};
+use rig_harness::rig_core::completion::FinishReason;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::harness::{
     ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Part, Prompt, Running,
-    Steer, arm, effort_wire, env_path, link, note, parse_effort, spawn, sum_io,
+    Steer, arm, effort_wire, env_path, link, note, parse_effort, parse_usage, spawn,
 };
-use crate::rpc::{Transport, method_not_found, positive_u32};
+use crate::rpc::{RpcCodec, RpcError, method_not_found, positive_u32};
 
 #[cfg(test)]
 mod tests;
@@ -270,156 +270,94 @@ pub(crate) struct Opening {
     pub resume: Option<String>,
 }
 
-/// The client's end of the connection: JSON lines, each request answered
-/// under its id. The program's own requests carry a method and ids of
-/// their own numbering.
-pub(crate) struct Wire<R, W> {
-    transport: Transport<R, W>,
-    events: mpsc::UnboundedSender<Event>,
+/// The client's end of the connection, without `jsonrpc` in its messages.
+pub(crate) type Wire<R, W> = crate::rpc::Wire<R, W, Codec>;
+
+/// What the program said that a turn waits for.
+#[derive(Default)]
+pub(crate) struct Codec {
     /// Whether the program reached Rig's MCP server, once it said.
     server: Option<Result<(), String>>,
     /// How the turn being answered ended, once it did.
     ended: Option<Event>,
 }
 
-impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Wire<R, W> {
-    pub(crate) fn new(reader: R, writer: W, events: mpsc::UnboundedSender<Event>) -> Self {
-        Self {
-            transport: Transport::new(reader, writer),
-            events,
-            server: None,
-            ended: None,
+impl RpcCodec for Codec {
+    const VERSIONED: bool = false;
+
+    /// Yes to a call of one of Rig's tools, and a refusal of anything else.
+    fn decide(&self, method: &str, params: &Value) -> Value {
+        let ours = params.get("serverName").and_then(Value::as_str) == Some(SERVER);
+        if method == "mcpServer/elicitation/request" && ours {
+            json!({ "result": { "action": "accept", "content": null } })
+        } else {
+            method_not_found(method)
         }
     }
 
-    async fn write(&mut self, message: &Value) -> Result<(), String> {
-        self.transport
-            .write(message)
-            .await
-            .map_err(|()| "the program exited".to_owned())
-    }
-
-    /// Reads the next JSON object. Cancel-safe for use in `tokio::select!`.
-    async fn next_message(&mut self) -> Result<Value, String> {
-        self.transport.next_message().await
-    }
-
-    /// Handles one incoming notification or server request.
-    async fn handle(&mut self, message: Value) -> Result<(), String> {
-        let events = &self.events;
-        let server = &mut self.server;
-        let ended = &mut self.ended;
-        let _ = self
-            .transport
-            .dispatch(message, None, false, decide, |method, params| {
-                notify(events, server, ended, method, params);
-            })
-            .await?;
-        Ok(())
-    }
-
-    /// Sends a request and waits for its result.
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let events = &self.events;
-        let server = &mut self.server;
-        let ended = &mut self.ended;
-        self.transport
-            .request(method, params, false, decide, |method, params| {
-                notify(events, server, ended, method, params);
-            })
-            .await
-    }
-}
-
-/// The answer to a request of the program's: yes to a call of one of
-/// Rig's tools, and a refusal of anything else.
-fn decide(method: &str, params: &Value) -> Value {
-    let ours = params.get("serverName").and_then(Value::as_str) == Some(SERVER);
-    if method == "mcpServer/elicitation/request" && ours {
-        json!({ "result": { "action": "accept", "content": null } })
-    } else {
-        method_not_found(method)
-    }
-}
-
-/// Reports what a notification says.
-fn notify(
-    events: &mpsc::UnboundedSender<Event>,
-    server: &mut Option<Result<(), String>>,
-    ended: &mut Option<Event>,
-    method: &str,
-    params: &Value,
-) {
-    let delta = || {
-        params
-            .get("delta")
-            .and_then(Value::as_str)
-            .filter(|delta| !delta.is_empty())
-            .map(str::to_owned)
-    };
-    let event = match method {
-        "item/agentMessage/delta" => delta().map(Event::Text),
-        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-            delta().map(Event::Reasoning)
-        }
-        // A new part of a reasoning summary is a new paragraph.
-        "item/reasoning/summaryPartAdded" => (params.get("summaryIndex").and_then(Value::as_u64)
-            > Some(0))
-        .then(|| Event::Reasoning("\n\n".to_owned())),
-        "thread/tokenUsage/updated" => params.get("tokenUsage").and_then(|counted| {
-            if let Some(window) = positive_u32(counted.get("modelContextWindow")) {
-                let _ = events.send(Event::Context(ContextSnapshot {
+    fn step(&mut self, method: &str, params: &Value) -> Vec<Event> {
+        let delta = || {
+            params
+                .get("delta")
+                .and_then(Value::as_str)
+                .filter(|delta| !delta.is_empty())
+                .map(str::to_owned)
+        };
+        let event = match method {
+            "item/agentMessage/delta" => delta().map(Event::Text),
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                delta().map(Event::Reasoning)
+            }
+            // A new part of a reasoning summary is a new paragraph.
+            "item/reasoning/summaryPartAdded" => {
+                (params.get("summaryIndex").and_then(Value::as_u64) > Some(0))
+                    .then(|| Event::Reasoning("\n\n".to_owned()))
+            }
+            // The counters of one model call. Its input counts what was
+            // read from the cache.
+            "thread/tokenUsage/updated" => {
+                let counted = params.get("tokenUsage").unwrap_or(&Value::Null);
+                let window = positive_u32(counted.get("modelContextWindow"));
+                let context = window.map(|window| ContextSnapshot {
                     used: None,
                     window: Some(window),
-                }));
+                });
+                let last = counted
+                    .get("last")
+                    .and_then(|last| parse_usage(last, false));
+                let events = [context.map(Event::Context), last.map(Event::Usage)];
+                return events.into_iter().flatten().collect();
             }
-            counted.get("last").map(|last| Event::Usage(usage(last)))
-        }),
-        "mcpServer/startupStatus/updated" => {
-            if params.get("name").and_then(Value::as_str) == Some(SERVER) {
-                match params.get("status").and_then(Value::as_str) {
-                    Some("ready") => *server = Some(Ok(())),
-                    Some("failed") => {
-                        let why = params.get("error").and_then(Value::as_str);
-                        *server = Some(Err(why.unwrap_or("it failed").to_owned()));
+            "mcpServer/startupStatus/updated" => {
+                if params.get("name").and_then(Value::as_str) == Some(SERVER) {
+                    match params.get("status").and_then(Value::as_str) {
+                        Some("ready") => self.server = Some(Ok(())),
+                        Some("failed") => {
+                            let why = params.get("error").and_then(Value::as_str);
+                            self.server = Some(Err(why.unwrap_or("it failed").to_owned()));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                None
             }
-            None
-        }
-        "turn/completed" => {
-            let turn = params.get("turn").unwrap_or(&Value::Null);
-            *ended = Some(match turn.get("status").and_then(Value::as_str) {
-                Some("completed") => Event::Done(Ok(FinishReason::Stop)),
-                Some("interrupted") => Event::Stopped,
-                _ => Event::Done(Err(turn
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("the turn failed")
-                    .to_owned())),
-            });
-            None
-        }
-        _ => None,
-    };
-    if let Some(event) = event {
-        let _ = events.send(event);
+            "turn/completed" => {
+                let turn = params.get("turn").unwrap_or(&Value::Null);
+                self.ended = Some(match turn.get("status").and_then(Value::as_str) {
+                    Some("completed") => Event::Done(Ok(FinishReason::Stop)),
+                    Some("interrupted") => Event::Stopped,
+                    _ => Event::Done(Err(turn
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("the turn failed")
+                        .to_owned())),
+                });
+                None
+            }
+            _ => None,
+        };
+        event.into_iter().collect()
     }
-}
-
-/// The counters of one model call. Its input counts what was read from
-/// the cache.
-fn usage(last: &Value) -> Usage {
-    let count = |name: &str| last.get(name).and_then(Value::as_u64);
-    let mut usage = Usage::new();
-    usage.input_tokens = count("inputTokens");
-    usage.output_tokens = count("outputTokens");
-    usage.cached_input_tokens = count("cachedInputTokens");
-    usage.cache_creation_input_tokens = count("cacheWriteInputTokens");
-    usage.reasoning_tokens = count("reasoningOutputTokens");
-    usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens);
-    usage
 }
 
 /// Maps a MIME type to a safe filename extension for `localImage`.
@@ -519,12 +457,12 @@ where
             .to_owned();
         // A turn started before the server is reached runs without Rig's tools.
         loop {
-            if let Some(reached) = wire.server.take() {
+            if let Some(reached) = wire.codec.server.take() {
                 reached.map_err(|why| format!("it did not reach rig's tools: {why}"))?;
                 break;
             }
             let msg = wire.next_message().await?;
-            wire.handle(msg).await?;
+            wire.handle(&msg, None).await?;
         }
         Ok::<_, String>(thread)
     })
@@ -550,7 +488,7 @@ where
                     let _ = steer.taken.send(Err("no turn is running".to_owned()));
                 }
                 Some(stop) = stops.recv() => stopped = stopped.max(stop),
-                msg = wire.next_message() => wire.handle(msg?).await?,
+                msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
             }
         };
         let Some(prompt) = prompt else {
@@ -566,10 +504,10 @@ where
         if let (Some(effort), Some(turn)) = (prompt.effort, turn.as_object_mut()) {
             turn.insert("effort".to_owned(), effort_wire(effort, true).into());
         }
-        wire.ended = None;
+        wire.codec.ended = None;
         let done = match wire.request("turn/start", turn).await {
             Ok(started) => loop {
-                if let Some(ended) = wire.ended.take() {
+                if let Some(ended) = wire.codec.ended.take() {
                     break ended;
                 }
                 // The turn then completes as interrupted.
@@ -580,7 +518,7 @@ where
                     continue;
                 }
                 tokio::select! {
-                    msg = wire.next_message() => wire.handle(msg?).await?,
+                    msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
                     Some(steer) = steers.recv() => {
                         let id = started.pointer("/turn/id").and_then(Value::as_str);
                         let input = input(&steer.parts, &opening.dir, &mut images);
@@ -591,7 +529,8 @@ where
                                     "expectedTurnId": id,
                                     "input": input,
                                 });
-                                wire.request("turn/steer", steered).await.map(drop)
+                                let steered = wire.request("turn/steer", steered).await;
+                                steered.map(drop).map_err(String::from)
                             }
                             (None, _) => Err("the turn has no id".to_owned()),
                             (_, Err(why)) => Err(why),
@@ -604,7 +543,10 @@ where
                     }
                 }
             },
-            Err(why) => Event::Done(Err(why)),
+            // The program is gone: the caller says why, once.
+            Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
+            // The thread is as it was: the next prompt may well start.
+            Err(refused) => Event::Refused(refused.into()),
         };
         let _ = wire.events.send(done);
     }

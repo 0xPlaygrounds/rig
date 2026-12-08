@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Codex, Opening, Wire, converse, image_extension, notify};
+use super::{Codec, Codex, Opening, Wire, converse, image_extension};
 use crate::harness::{ContextSnapshot, Event, Listed, Part, Prompt, Steer};
+use crate::rpc::RpcCodec;
 
 #[test]
 fn the_catalog_lists_the_shown_models_and_gives_none_of_them_tools() {
@@ -69,8 +70,9 @@ type Received = Arc<Mutex<Vec<Value>>>;
 /// A scripted app server on the other end of `stream`. It answers a turn
 /// with a reasoning summary, an approval request for one of Rig's tools
 /// and for something else, a counted model call and a sentence; a turn
-/// whose text is `fail` fails, and one whose text is `wait` goes on until
-/// it is steered.
+/// whose text is `fail` fails, one whose text is `refuse` does not start,
+/// one whose text is `wait` goes on until it is steered, and one whose text
+/// is `exit` is the program's last.
 async fn server(stream: DuplexStream, received: Received, signed_in: bool) {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
@@ -113,8 +115,15 @@ async fn server(stream: DuplexStream, received: Received, signed_in: bool) {
             Some("turn/start") => {
                 let text = message.pointer("/params/input/0/text");
                 let failing = text == Some(&json!("fail"));
-                out.push(json!({ "id": id, "result": { "turn": { "id": "u1", "status": "inProgress" } } }));
-                if text == Some(&json!("wait")) {
+                if text == Some(&json!("exit")) {
+                    return;
+                }
+                let refusing = text == Some(&json!("refuse"));
+                out.push(match refusing {
+                    true => json!({ "id": id, "error": { "code": -32000, "message": "busy" } }),
+                    false => json!({ "id": id, "result": { "turn": { "id": "u1", "status": "inProgress" } } }),
+                });
+                if refusing || text == Some(&json!("wait")) {
                 } else if failing {
                     out.push(notify(
                         "turn/completed",
@@ -343,28 +352,29 @@ fn effective_context_window_percent_and_image_extension_are_handled() {
 
 #[test]
 fn token_usage_update_emits_runtime_model_context_window() {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let (mut server, mut ended) = (None, None);
-    notify(
-        &tx,
-        &mut server,
-        &mut ended,
-        "thread/tokenUsage/updated",
-        &json!({
-            "tokenUsage": {
-                "last": { "inputTokens": 100, "outputTokens": 20 },
-                "modelContextWindow": 475_000,
-            }
-        }),
-    );
+    let counted = json!({
+        "tokenUsage": {
+            "last": { "inputTokens": 100, "outputTokens": 20 },
+            "modelContextWindow": 475_000,
+        }
+    });
+    let mut events = Codec::default()
+        .step("thread/tokenUsage/updated", &counted)
+        .into_iter();
     assert_eq!(
-        rx.try_recv().ok(),
+        events.next(),
         Some(Event::Context(ContextSnapshot {
             used: None,
             window: Some(475_000),
         }))
     );
-    assert!(matches!(rx.try_recv().ok(), Some(Event::Usage(_))));
+    assert!(matches!(events.next(), Some(Event::Usage(_))));
+    // A report with no counter in it is not an inference's.
+    let empty = json!({ "tokenUsage": { "last": {} } });
+    assert_eq!(
+        Codec::default().step("thread/tokenUsage/updated", &empty),
+        []
+    );
 }
 
 #[tokio::test]
@@ -544,4 +554,31 @@ async fn a_prompt_that_was_stopped_before_it_came_is_stopped_once_the_program_ha
     assert_eq!((asked("turn/start"), asked("turn/interrupt")), (1, 1));
     assert_eq!(reported.try_recv(), Ok(Event::Saved("t1".to_owned())));
     assert_eq!(reported.try_recv(), Ok(Event::Stopped));
+}
+
+#[tokio::test]
+async fn a_turn_the_program_refuses_to_start_fails_alone() {
+    let (events, _) = conversation(&["refuse", "fail"], true).await;
+    // The thread is the same one for the second prompt.
+    assert_eq!(
+        events,
+        [
+            Event::Saved("t1".to_owned()),
+            Event::Refused("busy (-32000)".to_owned()),
+            Event::Done(Err("The model is not supported.".to_owned())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_program_that_exits_as_a_turn_starts_fails_the_session_once() {
+    let (events, _) = conversation(&["exit", "again"], true).await;
+    // The caller reports the exit, with what the program last said.
+    assert_eq!(
+        events,
+        [
+            Event::Saved("t1".to_owned()),
+            Event::Done(Err("the program exited".to_owned())),
+        ]
+    );
 }

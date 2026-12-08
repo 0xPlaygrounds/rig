@@ -11,7 +11,8 @@ use std::time::Duration;
 use rig_harness::rig_core::catalog::ReasoningSupport;
 use rig_harness::rig_core::completion::{Effort, FinishReason, ToolDefinition, Usage};
 use rig_harness::rig_tools::process::Process;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::mcp::Entry;
@@ -157,6 +158,67 @@ pub(crate) fn sum_io(input: Option<u64>, output: Option<u64>) -> Option<u64> {
     input?.checked_add(output?)
 }
 
+/// The token counters in `counted`, under any name a harness gives them.
+/// With `cache_apart` its input counter leaves out the tokens read from and
+/// written to the cache, which Rig's holds. `None` when it reports none.
+pub(crate) fn parse_usage(counted: &Value, cache_apart: bool) -> Option<Usage> {
+    let count = |names: &[&str]| {
+        let named = |name| counted.get(name).and_then(Value::as_u64);
+        names.iter().find_map(named)
+    };
+    let mut usage = Usage::new();
+    usage.input_tokens = count(&["inputTokens", "input_tokens"]);
+    usage.output_tokens = count(&["outputTokens", "output_tokens"]);
+    let read = ["cachedReadTokens", "cacheReadTokens", "cachedInputTokens"];
+    usage.cached_input_tokens = count(&read).or_else(|| count(&["cache_read_input_tokens"]));
+    let written = [
+        "cachedWriteTokens",
+        "cacheCreationTokens",
+        "cacheWriteInputTokens",
+    ];
+    usage.cache_creation_input_tokens =
+        count(&written).or_else(|| count(&["cache_creation_input_tokens"]));
+    let thought = ["thoughtTokens", "reasoningTokens", "reasoningOutputTokens"];
+    usage.reasoning_tokens = count(&thought).or_else(|| count(&["reasoning_tokens"]));
+    if cache_apart {
+        let cached = usage.cached_input_tokens.unwrap_or(0);
+        let cached = cached.saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
+        usage.input_tokens = usage.input_tokens.map(|fresh| fresh.saturating_add(cached));
+    }
+    usage.total_tokens = sum_io(usage.input_tokens, usage.output_tokens)
+        .or_else(|| count(&["totalTokens", "total_tokens"]));
+    usage.is_reported().then_some(usage)
+}
+
+/// The lines of a program's output. A byte that is not UTF-8 is replaced,
+/// not taken for the output's end.
+pub(crate) struct LossyLines<R> {
+    reader: BufReader<R>,
+    /// The line being read, kept across a cancelled read.
+    line: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> LossyLines<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        let (reader, line) = (BufReader::new(reader), Vec::new());
+        Self { reader, line }
+    }
+
+    /// The next line without its ending, or `None` once the output ended
+    /// or cannot be read. Cancel-safe for use in `tokio::select!`.
+    pub(crate) async fn next_line(&mut self) -> Option<String> {
+        let read = self.reader.read_until(b'\n', &mut self.line).await;
+        if read.is_err() || self.line.is_empty() {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&self.line);
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        let line = line.strip_suffix('\r').unwrap_or(line).to_owned();
+        self.line.clear();
+        Some(line)
+    }
+}
+
 /// The harness task's ends of the channels wired into [`Running`].
 pub(crate) struct Ends {
     pub prompted: mpsc::UnboundedReceiver<Prompt>,
@@ -210,6 +272,9 @@ pub(crate) enum Event {
     Saved(String),
     /// The prompt is answered with its finish reason, or failed.
     Done(Result<FinishReason, String>),
+    /// The program did not take the prompt, and why: it is as it was
+    /// before the prompt, and takes the next.
+    Refused(String),
     /// The turn was stopped: the program has the prompt and what it had
     /// answered of it, and takes the next.
     Stopped,
@@ -419,8 +484,8 @@ impl Stderr {
         let (done_tx, done) = watch::channel(false);
         let shared = tail.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut lines = LossyLines::new(stderr);
+            while let Some(line) = lines.next_line().await {
                 let mut tail = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 tail.push_str(&line);
                 tail.push('\n');

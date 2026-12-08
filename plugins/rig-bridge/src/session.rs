@@ -38,6 +38,7 @@ use rig_harness::rig_core::operation::Finish;
 use rig_harness::rig_core::serve::{Dispatch, Reply, Serve};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::commands::BridgeSignal;
 use crate::harness::{
@@ -247,16 +248,16 @@ impl Bridge {
     }
 
     /// The kept directory of a saved session that `history` goes on from,
-    /// with the program's name for the session and what to send it. The
-    /// session is one of the same model and system prompt, and of the same
-    /// tools unless a saved session takes others (`retools`).
+    /// with its saved stand and what to send it. The session is one of the
+    /// same model and system prompt, and of the same tools unless a saved
+    /// session takes others (`retools`).
     fn saved(
         &self,
         vendor: Vendor,
         retools: bool,
         setup: &Setup,
         history: &[Arc<Message>],
-    ) -> Option<(SessionDir, String, Vec<Part>)> {
+    ) -> Option<(SessionDir, Resumed, Vec<Part>)> {
         let system = saved::digest(&setup.system);
         let tools = setup.tools_digest();
         let keys = std::cell::OnceCell::new();
@@ -281,8 +282,32 @@ impl Bridge {
                 && (retools || record.tools == tools)
                 && asked(stands).is_some()
         })?;
-        let parts = asked(record.stands.as_ref()?)?;
-        Some((dir, record.session, parts))
+        let stands = record.stands.as_ref()?;
+        let parts = asked(stands)?;
+        let seen = history.get(..stands.seen)?.to_vec();
+        let (said, cut) = match &stands.said {
+            Replied::Whole(_) => match history.get(stands.seen).map(Arc::as_ref) {
+                Some(Message::Assistant(reply)) => (Said::of(&reply.content), false),
+                _ => return None,
+            },
+            Replied::Cut(text) => (
+                Said {
+                    text: text.clone(),
+                    calls: Vec::new(),
+                },
+                true,
+            ),
+        };
+        Some((
+            dir,
+            Resumed {
+                name: record.session,
+                seen,
+                said,
+                cut,
+            },
+            parts,
+        ))
     }
 
     /// Stops every warm idle harness process. What each saved stays.
@@ -341,7 +366,7 @@ impl Bridge {
         if let Some(output) = usage.output_tokens {
             entry.output_tokens = entry.output_tokens.saturating_add(output);
         }
-        if let Some(ctx) = usage.context_tokens() {
+        if let Some(ctx) = usage.context_tokens().filter(|tokens| *tokens > 0) {
             entry.last_context_tokens = Some(ctx);
             entry.last_context_limit = context_limit;
         }
@@ -587,7 +612,7 @@ impl Model {
             Err(why) => return Some(Err(why)),
         };
         // Nothing is said of this reply yet, also if it is stopped at once.
-        session.said = Said::default();
+        let said = std::mem::take(&mut session.said);
         let mut emitted = false;
         let finish = loop {
             // A reply that is dropped is stopped, whatever of it is ready.
@@ -613,10 +638,23 @@ impl Model {
                     return None;
                 }
                 Some(Ok(finish)) => break finish,
+                // The harness is as it was before the prompt: its session
+                // waits, where it last stood, for what is said next. One
+                // that answered nothing yet has nowhere to stand.
+                Some(Err(Failed::Refused(why))) => {
+                    if !session.seen.is_empty() {
+                        session.said = said;
+                        session.queued = std::mem::take(&mut session.unread);
+                        session.prompts = session.prompts.saturating_sub(1);
+                        session.stand();
+                        self.bridge.keep(session);
+                    }
+                    return Some(Err(why));
+                }
                 // Transparently recover once if a session that was gone on
                 // in fails before streaming any output (e.g. corrupt session
                 // state or sudden exit).
-                Some(Err(why)) if warm && !emitted && !is_non_recoverable(&why) => {
+                Some(Err(Failed::Ended(why))) if warm && !emitted && !is_non_recoverable(&why) => {
                     self.bridge.record_note(
                         self.vendor,
                         format!("restarted warm session after error before output: {why}"),
@@ -628,11 +666,11 @@ impl Model {
                         Err(why) => return Some(Err(why)),
                     };
                 }
-                Some(Err(why)) => return Some(Err(why)),
+                Some(Err(Failed::Ended(why))) => return Some(Err(why)),
             }
         };
         session.turns = session.turns.saturating_add(1);
-        if let Some(ctx) = finish.usage.context_tokens() {
+        if let Some(ctx) = finish.usage.context_tokens().filter(|tokens| *tokens > 0) {
             session.last_context_tokens = Some(ctx);
         }
         self.bridge.record_usage(
@@ -702,8 +740,9 @@ impl Model {
             }
         }
         let retools = self.harness.retools_saved();
-        if let Some((dir, name, prompt)) = self.bridge.saved(self.vendor, retools, setup, history)
-            && let Ok(session) = self.launch(setup.clone(), dir, Some(name), prompt).await
+        if let Some((dir, resumed, prompt)) =
+            self.bridge.saved(self.vendor, retools, setup, history)
+            && let Ok(session) = self.launch(setup.clone(), dir, Some(resumed), prompt).await
         {
             let note = "went on from a saved session".to_owned();
             self.bridge.record_note(self.vendor, note);
@@ -729,12 +768,12 @@ impl Model {
     }
 
     /// A session in `dir`, sent `prompt`: on the session the harness saved
-    /// there as `saved`, or on a new one.
+    /// there as `resumed`, or on a new one.
     async fn launch(
         &self,
         setup: Setup,
         dir: SessionDir,
-        saved: Option<String>,
+        resumed: Option<Resumed>,
         prompt: Vec<Part>,
     ) -> Result<Session, String> {
         let server = self
@@ -749,6 +788,10 @@ impl Model {
             (system, "") => system.to_owned(),
             ("", note) => note.to_owned(),
             (system, note) => format!("{system}\n\n{note}"),
+        };
+        let (saved, seen, said, cut) = match resumed {
+            Some(resumed) => (Some(resumed.name), resumed.seen, resumed.said, resumed.cut),
+            None => (None, Vec::new(), Said::default(), false),
         };
         let running = self.harness.start(Launch {
             command: self.bridge.processes.launcher().command(&setup.program),
@@ -773,11 +816,12 @@ impl Model {
             warned_cache_drop: false,
             last_context_tokens: None,
             context_limit: self.context_limit,
-            seen: Vec::new(),
-            said: Said::default(),
-            cut: false,
+            seen,
+            said,
+            cut,
             open: Vec::new(),
             queued: Vec::new(),
+            unread: Vec::new(),
             calls,
             running,
             entry,
@@ -892,6 +936,29 @@ fn is_non_recoverable(why: &str) -> bool {
 /// Why a reply failed whose turn the harness says was stopped, not by Rig.
 const STOPPED_TURN: &str = "the turn was stopped";
 
+/// Why a session did not answer.
+enum Failed {
+    /// The harness did not take the request's prompt and is as it was
+    /// before it: the session can take the next.
+    Refused(String),
+    /// The session cannot go on.
+    Ended(String),
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Self::Ended(why)
+    }
+}
+
+/// A saved session ready to reopen from disk, at the stand it left off on.
+struct Resumed {
+    name: String,
+    seen: Vec<Arc<Message>>,
+    said: Said,
+    cut: bool,
+}
+
 /// What a waiting session is sent to go on.
 #[derive(Debug, PartialEq)]
 enum Next {
@@ -981,6 +1048,9 @@ struct Session {
     /// What the user said beside tool results that the harness did not take
     /// for its running turn: its next prompt, once that turn ends.
     queued: Vec<Part>,
+    /// What of `queued` went with the last prompt: queued again if the
+    /// harness refuses that prompt.
+    unread: Vec<Part>,
     calls: mpsc::UnboundedReceiver<Call>,
     running: Running,
     entry: Entry,
@@ -1149,7 +1219,7 @@ impl Session {
                 tokio::select! {
                     event = self.running.events.recv() => match event {
                         Some(Event::Stopped | Event::Done(Ok(_))) => return true,
-                        Some(Event::Done(Err(_))) | None => return false,
+                        Some(Event::Done(Err(_)) | Event::Refused(_)) | None => return false,
                         Some(Event::Saved(name)) => self.saved = Some(name),
                         Some(_) => {}
                     },
@@ -1178,6 +1248,7 @@ impl Session {
             Next::Prompt(parts) => {
                 // What the user said that the harness has not read is first.
                 let mut asked = std::mem::take(&mut self.queued);
+                self.unread.clone_from(&asked);
                 asked.extend(parts);
                 self.sent += 1;
                 // A call that comes before the prompt is of a turn that is
@@ -1216,23 +1287,21 @@ impl Session {
     /// Streams the harness into `out` until its turn ends or it calls
     /// tools, which stay open. A turn that ends with a message of the
     /// user's waiting goes on into the turn that answers it. Sets `emitted`
-    /// once any output or tool call is forwarded to `out`.
+    /// once any output or tool call is forwarded to `out`. A prompt the
+    /// harness refuses is [`Failed::Refused`] when it is the request's own
+    /// and nothing was forwarded.
     async fn answer(
         &mut self,
         out: &mpsc::UnboundedSender<Wrote>,
         bridge: &Bridge,
         emitted: &mut bool,
-    ) -> Result<Finish, String> {
+    ) -> Result<Finish, Failed> {
         self.said = Said::default();
-        let mut usage = Usage::new();
-        let mut usage_reports: u32 = 0;
-        let mut last_inference_context: Option<u64> = None;
-        let mut context_used: Option<u64> = None;
-        let mut settled = None;
-        let mut count_deadline = None;
-        // Whether an inference began whose counters have not arrived: a
-        // harness may call a tool before it finishes reading the message.
-        let mut counting = false;
+        let mut usage = TurnUsage::default();
+        let mut settle = SettleState::Idle { counting: false };
+        // Whether a turn of this reply ended and the harness was prompted
+        // again, with a message that waited.
+        let mut went_on = false;
         // Whether the next text starts the answer to a waiting message,
         // after text of the turn before it.
         let mut apart = false;
@@ -1251,16 +1320,11 @@ impl Session {
                         *emitted = true;
                         drop(out.send(Wrote::Reasoning(text)));
                     }
-                    Some(Event::Began) => counting = true,
+                    Some(Event::Began) => settle = settle.began(Instant::now()),
                     Some(Event::Saved(name)) => self.saved = Some(name),
                     Some(Event::Usage(counted)) => {
-                        if let Some(ctx) = counted.context_tokens().filter(|tokens| *tokens > 0) {
-                            last_inference_context = Some(ctx);
-                        }
-                        usage_reports = usage_reports.saturating_add(1);
-                        usage += counted;
-                        counting = false;
-                        count_deadline = None;
+                        usage.count(counted);
+                        settle = settle.counted();
                     }
                     Some(Event::Context(ContextSnapshot { used, window })) => {
                         if let Some(tokens) = window
@@ -1269,57 +1333,138 @@ impl Session {
                             self.context_limit = Some(tokens);
                             bridge.report_window(self.vendor, &self.setup.model, tokens);
                         }
-                        if let Some(tokens) = used {
-                            context_used = Some(tokens);
-                        }
+                        usage.context_used = used.filter(|tokens| *tokens > 0).or(usage.context_used);
                     }
                     // A turn that ends with calls open gave them up: Rig
                     // must not run them for a harness that no longer waits.
                     Some(Event::Done(Ok(_))) if !self.open.is_empty() => {
-                        return Err("the harness ended its turn before its tools answered".to_owned());
+                        return Err("the harness ended its turn before its tools answered".to_owned().into());
                     }
                     Some(Event::Done(Ok(_))) if !self.queued.is_empty() => {
                         self.send(Next::Prompt(Vec::new())).await?;
                         self.prompts = self.prompts.saturating_add(1);
                         apart = !self.said.text.is_empty();
+                        went_on = true;
+                        // An inference of the turn that ended is not one
+                        // of the next.
+                        settle = SettleState::Idle { counting: false };
                     }
                     Some(Event::Done(Ok(reason))) => {
-                        return Ok(finish(
-                            apply_context(usage, context_used, last_inference_context, usage_reports),
-                            reason,
-                        ));
+                        return Ok(finish(usage.total(), reason));
                     }
-                    Some(Event::Done(Err(why))) => return Err(why),
-                    Some(Event::Stopped) => return Err(STOPPED_TURN.to_owned()),
-                    None => return Err("the harness exited before it answered".to_owned()),
+                    Some(Event::Refused(why)) if !*emitted && !went_on => {
+                        return Err(Failed::Refused(why));
+                    }
+                    Some(Event::Done(Err(why)) | Event::Refused(why)) => return Err(why.into()),
+                    Some(Event::Stopped) => return Err(STOPPED_TURN.to_owned().into()),
+                    None => return Err("the harness exited before it answered".to_owned().into()),
                 },
                 call = self.calls.recv() => {
                     let Some(Call { name, arguments, answer }) = call else {
-                        return Err("the tool server closed".to_owned());
+                        return Err("the tool server closed".to_owned().into());
                     };
                     *emitted = true;
                     self.said.calls.push((name.clone(), arguments.clone()));
                     let _ = out.send(Wrote::Call { name, arguments: Value::Object(arguments) });
                     self.open.push(answer);
-                    let now = tokio::time::Instant::now();
-                    settled.get_or_insert(now + SETTLE);
-                    if counting {
-                        count_deadline.get_or_insert(now + COUNT_SETTLE);
-                    }
+                    settle = settle.called(Instant::now());
                 }
                 () = async {
-                    match if counting { count_deadline } else { settled } {
+                    match settle.deadline() {
                         Some(at) => tokio::time::sleep_until(at).await,
                         None => std::future::pending().await,
                     }
-                } => {
-                    return Ok(finish(
-                        apply_context(usage, context_used, last_inference_context, usage_reports),
-                        FinishReason::ToolCalls,
-                    ));
-                }
+                } => return Ok(finish(usage.total(), FinishReason::ToolCalls)),
             }
         }
+    }
+}
+
+/// When a reply with tool calls open is over. A call with no deadline to
+/// wait for cannot be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleState {
+    /// No call is open. `counting` says an inference began whose counters
+    /// have not arrived: a harness may call a tool before it finishes
+    /// reading the message.
+    Idle { counting: bool },
+    /// Calls are open and every inference is counted: over at `at`.
+    Waiting { at: Instant },
+    /// Calls are open beside an inference not yet counted: over at
+    /// `count_deadline`, or at `at` once it is counted.
+    Counting {
+        at: Instant,
+        count_deadline: Instant,
+    },
+}
+
+impl SettleState {
+    /// An inference began at `now`.
+    fn began(self, now: Instant) -> Self {
+        let count_deadline = now + COUNT_SETTLE;
+        match self {
+            Self::Idle { .. } => Self::Idle { counting: true },
+            Self::Waiting { at } => Self::Counting { at, count_deadline },
+            counting @ Self::Counting { .. } => counting,
+        }
+    }
+
+    /// The counters of the inference that began arrived.
+    fn counted(self) -> Self {
+        match self {
+            Self::Idle { .. } => Self::Idle { counting: false },
+            Self::Waiting { at } | Self::Counting { at, .. } => Self::Waiting { at },
+        }
+    }
+
+    /// A tool call came at `now`.
+    fn called(self, now: Instant) -> Self {
+        let (at, count_deadline) = (now + SETTLE, now + COUNT_SETTLE);
+        match self {
+            Self::Idle { counting: false } => Self::Waiting { at },
+            Self::Idle { counting: true } => Self::Counting { at, count_deadline },
+            open => open,
+        }
+    }
+
+    /// When the reply is over, if a call is open.
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::Idle { .. } => None,
+            Self::Waiting { at } => Some(at),
+            Self::Counting { count_deadline, .. } => Some(count_deadline),
+        }
+    }
+}
+
+/// The counters of one reply, summed over its inferences.
+#[derive(Debug, Default)]
+struct TurnUsage {
+    usage: Usage,
+    reports: u32,
+    /// The context fill of the last inference that reported one.
+    last_inference_context: Option<u64>,
+    /// The context fill the harness last reported by itself.
+    context_used: Option<u64>,
+}
+
+impl TurnUsage {
+    /// Adds the counters of one inference.
+    fn count(&mut self, counted: Usage) {
+        let context = counted.context_tokens().filter(|tokens| *tokens > 0);
+        self.last_inference_context = context.or(self.last_inference_context);
+        self.reports = self.reports.saturating_add(1);
+        self.usage += counted;
+    }
+
+    /// The sum, whose `total_tokens` (read by Rig's `LastUsage::context()`
+    /// and compaction) is the latest inference's context fill rather than a
+    /// sum across inferences or tool-call rounds.
+    fn total(&self) -> Usage {
+        let mut usage = self.usage;
+        let last = self.last_inference_context.filter(|_| self.reports > 1);
+        usage.total_tokens = self.context_used.or(last).or(usage.total_tokens);
+        usage
     }
 }
 
@@ -1363,25 +1508,6 @@ fn asked(
 /// its place, as Rig saves it.
 fn digested(message: &Message) -> String {
     serde_json::to_string(message).unwrap_or_else(|_| format!("{message:?}"))
-}
-
-/// Ensures `usage.total_tokens` (read by Rig's `LastUsage::context()` and
-/// compaction) reflects the single latest inference's context fill rather than
-/// a sum across multiple inferences or tool-call rounds.
-fn apply_context(
-    mut usage: Usage,
-    context_used: Option<u64>,
-    last_inference_context: Option<u64>,
-    usage_reports: u32,
-) -> Usage {
-    if let Some(used) = context_used {
-        usage.total_tokens = Some(used);
-    } else if usage_reports > 1
-        && let Some(ctx) = last_inference_context
-    {
-        usage.total_tokens = Some(ctx);
-    }
-    usage
 }
 
 fn finish(usage: Usage, reason: FinishReason) -> Finish {

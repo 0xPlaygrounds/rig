@@ -2,13 +2,13 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rig_harness::rig_core::completion::{Effort, FinishReason};
+use rig_harness::rig_core::completion::{Effort, FinishReason, Usage};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Agent, Opening, Peer, Steering, converse};
-use crate::harness::{ContextSnapshot, Event, Part, Prompt, Steer};
+use super::{Agent, Opening, Peer, Steering, converse, step_cumulative};
+use crate::harness::{ContextSnapshot, Event, Part, Prompt, Steer, parse_usage};
 
 /// An agent with no system prompt channel, one sign-in and a model request.
 struct Plain {
@@ -804,4 +804,120 @@ async fn a_stop_cancels_the_prompt_being_answered() {
         Some(&json!({ "sessionId": "s1" })),
     );
     assert_eq!(events.last(), Some(&Event::Stopped));
+}
+
+#[tokio::test]
+async fn a_stop_for_the_next_prompt_that_comes_during_this_one_cancels_the_next() {
+    let (stops, stopped) = mpsc::unbounded_channel();
+    let mut first = Value::Null;
+    let prompt = |text: &str| Prompt {
+        parts: vec![Part::Text(text.to_owned())],
+        effort: None,
+    };
+    let (_, received) = run_acp_on(
+        Arc::new(Plain::basic()),
+        "",
+        None,
+        vec![prompt("one"), prompt("two")],
+        mpsc::unbounded_channel().1,
+        stopped,
+        move |message| {
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            match message.get("method").and_then(Value::as_str) {
+                Some("session/new") => vec![json!({ "id": id, "result": { "sessionId": "s1" } })],
+                // The first prompt waits. The second is stopped before the
+                // first, which ends once it is stopped itself.
+                Some("session/prompt") if first.is_null() => {
+                    first = id;
+                    let _ = stops.send(2);
+                    let _ = stops.send(1);
+                    Vec::new()
+                }
+                Some("session/cancel") => {
+                    vec![json!({ "id": first, "result": { "stopReason": "cancelled" } })]
+                }
+                _ => vec![json!({ "id": id, "result": {} })],
+            }
+        },
+    )
+    .await;
+
+    assert_eq!(sent(&received, "session/prompt").len(), 2);
+    assert_eq!(sent(&received, "session/cancel").len(), 2);
+}
+
+#[tokio::test]
+async fn a_cumulative_counter_left_out_of_one_result_keeps_its_total() {
+    let prompt = |text: &str| Prompt {
+        parts: vec![Part::Text(text.to_owned())],
+        effort: None,
+    };
+    let agent = Plain {
+        cumulative_usage: true,
+        ..Plain::basic()
+    };
+    let mut results = vec![
+        json!({ "inputTokens": 2000, "outputTokens": 400, "cachedReadTokens": 1200 }),
+        json!({ "inputTokens": 1500, "outputTokens": 300 }),
+        json!({ "inputTokens": 1000, "outputTokens": 200, "cachedReadTokens": 800 }),
+    ];
+    let prompts = vec![prompt("one"), prompt("two"), prompt("three")];
+    let (events, _) = run_acp(Arc::new(agent), "", prompts, move |message| {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let result = match message.get("method").and_then(Value::as_str) {
+            Some("session/new") => json!({ "sessionId": "s1" }),
+            Some("session/prompt") => json!({ "stopReason": "end_turn", "usage": results.pop() }),
+            _ => json!({}),
+        };
+        vec![json!({ "id": id, "result": result })]
+    })
+    .await;
+
+    let counted = |event: Event| match event {
+        Event::Usage(usage) => Some((usage.input_tokens, usage.cached_input_tokens)),
+        _ => None,
+    };
+    let counted: Vec<_> = events.into_iter().filter_map(counted).collect();
+    assert_eq!(
+        counted,
+        [
+            (Some(1000), Some(800)),
+            (Some(500), None),
+            (Some(500), Some(400)),
+        ]
+    );
+}
+
+#[test]
+fn a_cumulative_total_is_counted_once_past_a_result_that_leaves_counters_out() {
+    let steps = |results: &[Value]| {
+        let mut totals = Usage::new();
+        let mut steps = Vec::new();
+        for result in results {
+            let (kept, step) = step_cumulative(totals, parse_usage(result, false)?);
+            totals = kept;
+            steps.push(step.total_tokens);
+        }
+        Some(steps)
+    };
+    // A result with only a total, between two that sum their own.
+    let only_total = steps(&[
+        json!({ "inputTokens": 100, "outputTokens": 20 }),
+        json!({ "totalTokens": 180 }),
+        json!({ "inputTokens": 160, "outputTokens": 40 }),
+    ]);
+    assert_eq!(only_total, Some(vec![Some(120), Some(60), Some(20)]));
+    let no_output = steps(&[
+        json!({ "inputTokens": 100, "outputTokens": 20, "totalTokens": 120 }),
+        json!({ "inputTokens": 120, "totalTokens": 150 }),
+        json!({ "inputTokens": 130, "outputTokens": 35, "totalTokens": 165 }),
+    ]);
+    assert_eq!(no_output, Some(vec![Some(120), Some(30), Some(15)]));
+    // A total that went down alone starts the totals over.
+    let reset = steps(&[
+        json!({ "inputTokens": 100, "outputTokens": 20 }),
+        json!({ "totalTokens": 50 }),
+        json!({ "totalTokens": 70 }),
+    ]);
+    assert_eq!(reset, Some(vec![Some(120), Some(50), Some(20)]));
 }
