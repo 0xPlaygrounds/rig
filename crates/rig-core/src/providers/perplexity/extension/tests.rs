@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::providers::openai::wire::{OpenAIConfig, PERPLEXITY};
-use crate::providers::openrouter::extension::OpenRouterExt;
+use crate::providers::openrouter::extension::reply as openrouter;
 use crate::test_utils::provider_extensions::{recorded_reply, reply_of};
 
 #[tokio::test]
@@ -42,7 +42,7 @@ async fn extras_from_a_unary_recording() {
     assert_eq!(cost.output_tokens_cost, Some(5e-5));
     assert_eq!(extras.search_context_size.as_deref(), Some("low"));
     assert_eq!(extras.images, None);
-    assert!(reply.extras::<OpenRouterExt>().is_none());
+    assert!(matches!(reply.extra(openrouter::COST), Ok(None)));
 }
 
 /// A stream's `raw` is the unary document, so the extras of the recorded

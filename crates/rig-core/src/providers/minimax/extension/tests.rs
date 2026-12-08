@@ -10,7 +10,7 @@ use crate::completion::ProviderOptions;
 use crate::completion::{CompletionRequest, CompletionResponse};
 use crate::error::ProviderError;
 use crate::operation::Completion;
-use crate::providers::anthropic::extension::AnthropicExt;
+use crate::providers::anthropic::extension::reply as anthropic;
 use crate::providers::anthropic::wire::{AnthropicConfig, MINIMAX as MESSAGES_MINIMAX, Messages};
 use crate::providers::minimax::{MINIMAX_M2_5, MINIMAX_M2_7};
 use crate::providers::openai::wire::{Chat, MINIMAX, OpenAIConfig};
@@ -125,5 +125,5 @@ fn extras_read_the_messages_stop_fields() {
         .expect("the extras read");
     assert_eq!(extras.stop_reason.as_deref(), Some("stop_sequence"));
     assert_eq!(extras.stop_sequence.as_deref(), Some("alpha"));
-    assert!(response.extras::<AnthropicExt>().is_none());
+    assert!(matches!(response.extra(anthropic::STOP_REASON), Ok(None)));
 }

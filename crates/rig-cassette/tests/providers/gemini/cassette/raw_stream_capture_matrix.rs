@@ -16,7 +16,7 @@
 use futures::StreamExt;
 use rig::completion::FinishReason;
 use rig::message::{AssistantContent, ToolCall, ToolChoice};
-use rig::providers::gemini::extension::GeminiExt;
+use rig::providers::gemini::extension::reply;
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
 use rig::tool::Tool;
@@ -217,25 +217,53 @@ async fn raw_terminal_keeps_stop_on_forced_function_call() {
 
     // The typed extras read the streamed document as they read the unary
     // recording of the same prompt; only the minted response id differs.
-    let extras = |raw: Value| {
+    let on = |raw: Value| {
         let mut response = terminal.clone();
         response.raw = raw;
         response
-            .extras::<GeminiExt>()
-            .expect("a Gemini API reply has Gemini extras")
-            .expect("the document holds the extras' shape")
     };
-    let streamed = extras(raw.clone());
-    let mut unary = extras(crate::cassettes::recorded_json_response(
+    let fields = |response: &rig::completion::CompletionResponse| {
+        let text = [
+            reply::MODEL_VERSION,
+            reply::SERVICE_TIER,
+            reply::FINISH_MESSAGE,
+        ]
+        .map(|key| response.extra(key).expect("the field reads"));
+        let details = [
+            reply::PROMPT_TOKENS_DETAILS,
+            reply::CACHE_TOKENS_DETAILS,
+            reply::CANDIDATES_TOKENS_DETAILS,
+            reply::TOOL_USE_PROMPT_TOKENS_DETAILS,
+        ]
+        .map(|key| response.extra(key).expect("the field reads"));
+        (
+            text,
+            details,
+            response
+                .extra(reply::SAFETY_RATINGS)
+                .expect("the field reads"),
+            response
+                .extra(reply::AVG_LOGPROBS)
+                .expect("the field reads"),
+        )
+    };
+    let streamed = on(raw.clone());
+    let unary = on(crate::cassettes::recorded_json_response(
         PROVIDER,
         "raw_capture_matrix/raw_exposes_forced_function_call",
     ));
-    assert_eq!(streamed.response_id.as_deref(), terminal.response_id());
     assert_eq!(
-        streamed.finish_message.as_deref(),
+        streamed
+            .extra(reply::RESPONSE_ID)
+            .expect("the field reads")
+            .as_deref(),
+        terminal.response_id()
+    );
+    let [_, service_tier, finish_message] = &fields(&streamed).0;
+    assert_eq!(
+        finish_message.as_deref(),
         Some("Model generated function call(s).")
     );
-    assert_eq!(streamed.service_tier.as_deref(), Some("standard"));
-    unary.response_id = streamed.response_id.clone();
-    assert_eq!(streamed, unary);
+    assert_eq!(service_tier.as_deref(), Some("standard"));
+    assert_eq!(fields(&streamed), fields(&unary));
 }

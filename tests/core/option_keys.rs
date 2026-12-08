@@ -10,6 +10,10 @@
 //! key's schema and path and each `impl Supports<S> for P` section, and
 //! checks every provider's keys pairwise. A section it cannot resolve, or a
 //! schema a provider supports with no key, fails the guard.
+//!
+//! Reply keys, `pub const` items of type `Extra<S, _>`, read rather than
+//! write, so they may overlap; each needs a literal path of non-empty
+//! segments and a schema some provider supports.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +41,8 @@ struct Key {
 #[derive(Default)]
 struct Declared {
     keys: Vec<Key>,
+    /// The reply keys.
+    extras: Vec<Key>,
     /// `(provider, schema, section expression)`.
     supports: Vec<(String, String, syn::Expr)>,
     /// The file's `const NAME: &str = "..."` items.
@@ -53,11 +59,20 @@ impl<'ast> Visit<'ast> for Declared {
         {
             self.strings.insert(name.clone(), value.value());
         }
-        if let Some(schema) = key_schema(&item.ty) {
+        if let Some((kind, schema)) = key_schema(&item.ty) {
             let path = key_path(&item.expr)
                 .unwrap_or_else(|| panic!("key `{name}`: its path is not a literal array"));
             assert!(!path.is_empty(), "key `{name}` has an empty path");
-            self.keys.push(Key { name, schema, path });
+            assert!(
+                path.iter().all(|segment| !segment.is_empty()),
+                "key `{name}` has an empty segment"
+            );
+            let key = Key { name, schema, path };
+            if kind == "Extra" {
+                self.extras.push(key);
+            } else {
+                self.keys.push(key);
+            }
         }
     }
 
@@ -108,21 +123,24 @@ fn first_type_arg(arguments: &syn::PathArguments) -> Option<String> {
     })
 }
 
-/// The schema of a key's type, `Opt<S, _>` or `MapOpt<S, _, _>`.
-fn key_schema(ty: &syn::Type) -> Option<String> {
+/// The kind and schema of a key's type, `Opt<S, _>`, `MapOpt<S, _, _>` or
+/// `Extra<S, _>`.
+fn key_schema(ty: &syn::Type) -> Option<(String, String)> {
     let syn::Type::Path(path) = ty else {
         return None;
     };
     let last = path.path.segments.last()?;
-    if last.ident != "Opt" && last.ident != "MapOpt" {
+    let kind = last.ident.to_string();
+    if !["Opt", "MapOpt", "Extra"].contains(&kind.as_str()) {
         return None;
     }
-    first_type_arg(&last.arguments)
+    Some((kind, first_type_arg(&last.arguments)?))
 }
 
 /// The path array a key's constructor takes after its schema, as in
 /// `Opt::new(Schema(()), &["a", "b"])`, `Opt::with_encoder(Schema(()),
-/// &["a"], encode)` or `MapOpt::new(Schema(()), &["a"])`.
+/// &["a"], encode)`, `MapOpt::new(Schema(()), &["a"])` or
+/// `Extra::with_decoder(Schema(()), &["a"], decode)`.
 fn key_path(expr: &syn::Expr) -> Option<Vec<String>> {
     let syn::Expr::Call(call) = expr else {
         return None;
@@ -201,6 +219,7 @@ fn overlap(a: &[String], b: &[String]) -> bool {
 fn every_providers_keys_are_prefix_free() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut keys: BTreeMap<String, Vec<Key>> = BTreeMap::new();
+    let mut extras: BTreeMap<String, Vec<Key>> = BTreeMap::new();
     let mut supports: Vec<(String, String, String)> = Vec::new();
     for dir in SOURCES {
         for file in rust_files(&root.join(dir)) {
@@ -212,6 +231,9 @@ fn every_providers_keys_are_prefix_free() {
             declared.visit_file(&parsed);
             for key in declared.keys {
                 keys.entry(key.schema.clone()).or_default().push(key);
+            }
+            for key in declared.extras {
+                extras.entry(key.schema.clone()).or_default().push(key);
             }
             for (provider, schema, expr) in declared.supports {
                 let section = section(&expr, &declared.strings).unwrap_or_else(|| {
@@ -227,14 +249,29 @@ fn every_providers_keys_are_prefix_free() {
 
     let mut by_provider: BTreeMap<&str, Vec<(&str, &Key)>> = BTreeMap::new();
     for (provider, schema, section) in &supports {
-        let schema_keys = keys
-            .get(schema)
-            .unwrap_or_else(|| panic!("{provider} supports `{schema}`, which declares no key"));
-        by_provider
-            .entry(provider)
-            .or_default()
-            .extend(schema_keys.iter().map(|key| (section.as_str(), key)));
+        assert!(
+            keys.contains_key(schema) || extras.contains_key(schema),
+            "{provider} supports `{schema}`, which declares no key"
+        );
+        by_provider.entry(provider).or_default().extend(
+            keys.get(schema)
+                .into_iter()
+                .flatten()
+                .map(|key| (section.as_str(), key)),
+        );
     }
+    let unread: Vec<&str> = extras
+        .values()
+        .flatten()
+        .filter(|key| !supports.iter().any(|(_, schema, _)| *schema == key.schema))
+        .map(|key| key.name.as_str())
+        .collect();
+    assert!(
+        unread.is_empty(),
+        "reply keys no provider reads: {unread:?}"
+    );
+    let replies: usize = extras.values().map(Vec::len).sum();
+    assert!(replies >= 50, "only {replies} reply keys found");
     let declared: usize = keys.values().map(Vec::len).sum();
     assert!(declared >= 150, "only {declared} keys found");
     assert!(

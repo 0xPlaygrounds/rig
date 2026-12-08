@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::completion::{CompletionRequest, CompletionResponse, ProviderOptions, Reasoning};
-use crate::providers::anthropic::extension::AnthropicExt;
+use crate::providers::anthropic::extension::reply as anthropic;
 use crate::providers::anthropic::wire::{AnthropicConfig, MOONSHOT as MESSAGES_MOONSHOT, Messages};
 use crate::providers::moonshot::{KIMI_K2_6, KIMI_K3};
 use crate::providers::openai::wire::{Chat, MOONSHOT, OpenAIConfig};
@@ -111,5 +111,5 @@ fn extras_read_the_messages_stop_fields() {
         .expect("the extras read");
     assert_eq!(extras.stop_reason.as_deref(), Some("stop_sequence"));
     assert_eq!(extras.stop_sequence.as_deref(), Some("alpha"));
-    assert!(response.extras::<AnthropicExt>().is_none());
+    assert!(matches!(response.extra(anthropic::STOP_REASON), Ok(None)));
 }

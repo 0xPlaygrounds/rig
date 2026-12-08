@@ -15,10 +15,10 @@
 //! stops producing the shape fails instead of passing vacuously.
 
 use futures::StreamExt;
-use rig::completion::{CompletionRequest, ToolDefinition};
+use rig::completion::{CompletionRequest, CompletionResponse, ToolDefinition};
 use rig::driver::Model;
 use rig::providers::anthropic;
-use rig::providers::anthropic::extension::{AnthropicExt, AnthropicExtras};
+use rig::providers::anthropic::extension::reply;
 use rig::providers::anthropic::wire::Messages;
 use serde_json::json;
 
@@ -44,8 +44,8 @@ fn weather_tool() -> ToolDefinition {
     }
 }
 
-/// Drain a provider-native stream and return its terminal record's extras.
-async fn terminal_extras(model: &AnthropicModel, request: CompletionRequest) -> AnthropicExtras {
+/// Drain a provider-native stream and return its terminal record.
+async fn terminal_extras(model: &AnthropicModel, request: CompletionRequest) -> CompletionResponse {
     let mut stream = model
         .stream(request)
         .expect("stop-sequence stream should open");
@@ -57,9 +57,6 @@ async fn terminal_extras(model: &AnthropicModel, request: CompletionRequest) -> 
         .await
         .expect("stream should yield a terminal record");
     record
-        .extras::<AnthropicExt>()
-        .expect("the terminal record comes from Anthropic")
-        .expect("the terminal record decodes")
 }
 
 /// Assert the terminal record a streamed cell produced.
@@ -69,17 +66,18 @@ async fn terminal_extras(model: &AnthropicModel, request: CompletionRequest) -> 
 /// record mode the fixture is written by `finish_after_test`, so an in-body
 /// read would assert against the previous recording.
 fn assert_terminal(
-    terminal: &AnthropicExtras,
+    terminal: &CompletionResponse,
     expected_sequence: Option<&str>,
     expected_reason: &str,
 ) {
+    let read = |key| terminal.extra(key).expect("the terminal record decodes");
     assert_eq!(
-        terminal.stop_sequence.as_deref(),
+        read(reply::STOP_SEQUENCE).as_deref(),
         expected_sequence,
         "the terminal record must carry the sequence the wire reported"
     );
     assert_eq!(
-        terminal.stop_reason.as_deref(),
+        read(reply::STOP_REASON).as_deref(),
         Some(expected_reason),
         "unexpected stop reason"
     );

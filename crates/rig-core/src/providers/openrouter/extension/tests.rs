@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::completion::{CompletionRequest, Effort, ProviderOptions};
-use crate::providers::deepseek::extension::DeepSeekExt;
 use crate::providers::openai::wire::{Chat, OPENROUTER, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
     assert_keys_reserve_no_leaf, body_of, encoded_body, recorded_reply, reply_of,
@@ -236,6 +235,14 @@ fn model_fallbacks_survive_a_streaming_encode() {
     assert_eq!(body["stream"], true);
 }
 
+/// The value `key` reads from `reply`.
+fn read<K: crate::completion::ExtraKey>(
+    reply: &crate::completion::CompletionResponse,
+    key: K,
+) -> Option<K::Value> {
+    reply.extra(key).unwrap_or_else(|error| panic!("{error}"))
+}
+
 #[tokio::test]
 async fn chat_extras_from_a_unary_recording() {
     let reply = reply_of(
@@ -247,32 +254,31 @@ async fn chat_extras_from_a_unary_recording() {
         ),
     )
     .await;
-    let extras = reply
-        .extras::<OpenRouterExt>()
-        .unwrap_or_else(|| panic!("an OpenRouter reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.provider.as_deref(), Some("Azure"));
-    assert_eq!(extras.cost, Some(2.7e-6));
-    assert_eq!(extras.native_finish_reason.as_deref(), Some("stop"));
-    assert_eq!(extras.system_fingerprint.as_deref(), Some("fp_369e662417"));
-    assert_eq!(extras.service_tier, None);
-    assert_eq!(extras.is_byok, Some(false));
+    assert_eq!(read(&reply, reply::PROVIDER).as_deref(), Some("Azure"));
+    assert_eq!(read(&reply, reply::COST), Some(2.7e-6));
     assert_eq!(
-        extras
-            .cost_details
+        read(&reply, reply::NATIVE_FINISH_REASON).as_deref(),
+        Some("stop")
+    );
+    assert_eq!(
+        read(&reply, reply::SYSTEM_FINGERPRINT).as_deref(),
+        Some("fp_369e662417")
+    );
+    assert_eq!(read(&reply, reply::SERVICE_TIER), None);
+    assert_eq!(read(&reply, reply::IS_BYOK), Some(false));
+    assert_eq!(
+        read(&reply, reply::COST_DETAILS)
             .as_ref()
             .and_then(|details| details.get("upstream_inference_cost")),
         Some(&json!(2.7e-6))
     );
     assert_eq!(
-        extras
-            .prompt_tokens_details
+        read(&reply, reply::PROMPT_TOKENS_DETAILS)
             .as_ref()
             .and_then(|details| details.get("cached_tokens")),
         Some(&json!(0))
     );
-    assert_eq!(extras.annotations, None);
-    assert!(reply.extras::<DeepSeekExt>().is_none());
+    assert_eq!(read(&reply, reply::ANNOTATIONS), None);
 }
 
 #[tokio::test]
@@ -286,18 +292,17 @@ async fn responses_extras_from_a_unary_recording() {
         ),
     )
     .await;
-    let extras = reply
-        .extras::<OpenRouterExt>()
-        .unwrap_or_else(|| panic!("an OpenRouter reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.cost, Some(2.85e-5));
-    assert_eq!(extras.service_tier.as_deref(), Some("default"));
-    assert_eq!(extras.is_byok, Some(false));
-    assert_eq!(extras.provider, None);
-    assert_eq!(extras.native_finish_reason, None);
+    assert_eq!(read(&reply, reply::COST), Some(2.85e-5));
     assert_eq!(
-        extras
-            .prompt_tokens_details
+        read(&reply, reply::SERVICE_TIER).as_deref(),
+        Some("default")
+    );
+    assert_eq!(read(&reply, reply::IS_BYOK), Some(false));
+    assert_eq!(read(&reply, reply::PROVIDER), None);
+    assert_eq!(read(&reply, reply::NATIVE_FINISH_REASON), None);
+    assert_eq!(read(&reply, reply::PROMPT_TOKENS_DETAILS), None);
+    assert_eq!(
+        read(&reply, reply::INPUT_TOKENS_DETAILS)
             .as_ref()
             .and_then(|details| details.get("cache_write_tokens")),
         Some(&json!(0))
@@ -311,13 +316,30 @@ async fn responses_extras_from_a_unary_recording() {
 async fn chat_extras_read_alike_from_a_recorded_stream() {
     use crate::test_utils::provider_extensions::{recorded_reply, streamed_reply_of};
 
-    let read = |reply: crate::completion::CompletionResponse| {
-        reply
-            .extras::<OpenRouterExt>()
-            .unwrap_or_else(|| panic!("an OpenRouter reply"))
-            .unwrap_or_else(|error| panic!("{error}"))
+    let fields = |reply: crate::completion::CompletionResponse| {
+        let text = [
+            reply::PROVIDER,
+            reply::NATIVE_FINISH_REASON,
+            reply::SERVICE_TIER,
+            reply::SYSTEM_FINGERPRINT,
+        ]
+        .map(|key| read(&reply, key));
+        let values = [
+            reply::PROMPT_TOKENS_DETAILS,
+            reply::SERVER_TOOL_USE_DETAILS,
+            reply::OPENROUTER_METADATA,
+        ]
+        .map(|key| read(&reply, key));
+        (
+            text,
+            values,
+            read(&reply, reply::COST),
+            read(&reply, reply::COST_DETAILS),
+            read(&reply, reply::IS_BYOK),
+            read(&reply, reply::ANNOTATIONS),
+        )
     };
-    let streamed = read(
+    let streamed = fields(
         streamed_reply_of(
             chat(MODEL),
             recorded_reply(
@@ -328,7 +350,7 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
         )
         .await,
     );
-    let unary = read(
+    let unary = fields(
         reply_of(
             chat(MODEL),
             recorded_reply(
@@ -340,9 +362,10 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
         .await,
     );
     assert_eq!(streamed, unary);
-    assert_eq!(streamed.provider.as_deref(), Some("Azure"));
-    assert_eq!(streamed.cost, Some(2.7e-6));
-    assert_eq!(streamed.native_finish_reason.as_deref(), Some("stop"));
+    let [provider, native_finish_reason, _, _] = &streamed.0;
+    assert_eq!(provider.as_deref(), Some("Azure"));
+    assert_eq!(streamed.2, Some(2.7e-6));
+    assert_eq!(native_finish_reason.as_deref(), Some("stop"));
 }
 
 /// A threshold refuses a short array and a repeated percentile, and reads

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::providers::openai::wire::{DEEPSEEK, OpenAIConfig};
-use crate::providers::openrouter::extension::OpenRouterExt;
+use crate::providers::openrouter::extension::reply as openrouter;
 use crate::test_utils::provider_extensions::{recorded_reply, reply_of};
 
 const MODEL: &str = crate::providers::deepseek::DEEPSEEK_FLASH;
@@ -26,7 +26,7 @@ async fn extras_from_a_unary_recording() {
         extras.system_fingerprint.as_deref(),
         Some("aeb56401ca74e127821c4f9126dcb669")
     );
-    assert!(reply.extras::<OpenRouterExt>().is_none());
+    assert!(matches!(reply.extra(openrouter::COST), Ok(None)));
 }
 
 /// A stream's `raw` is the unary document, so the extras of the recorded

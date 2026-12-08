@@ -1,6 +1,7 @@
 //! Azure OpenAI's typed request options and reply extras, on Chat
 //! Completions: OpenAI's Chat keys, re-exported here bound to
-//! [`AzureExt`], and Azure's own data sources.
+//! [`AzureExt`], and Azure's own data sources. Its reply keys are in
+//! [`reply`].
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
@@ -14,14 +15,9 @@
 
 use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{
-    BoundMapOpt, BoundOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports,
-};
-use crate::message::Api;
+use crate::completion::{BoundMapOpt, BoundOpt, Opt, OptionSchema, ProviderExtension, Supports};
 use crate::providers::openai::extension::{
-    self as openai, AudioOutput, CompletionTokensDetails, Modality, OpenAiChat, Prediction,
-    PromptTokensDetails, WebSearchOptions,
+    self as openai, AudioOutput, Modality, OpenAiChat, OpenAiReply, Prediction, WebSearchOptions,
 };
 
 /// Azure OpenAI's extension marker.
@@ -30,7 +26,7 @@ pub struct AzureExt;
 
 impl ProviderExtension for AzureExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = AzureExtras;
+    type Extras = ();
 }
 
 impl Supports<OpenAiChat> for AzureExt {
@@ -74,36 +70,40 @@ pub const WEB_SEARCH_OPTIONS: BoundOpt<AzureExt, WebSearchOptions> =
 /// each sent as given.
 pub const DATA_SOURCES: Opt<AzureChat, Vec<Value>> = Opt::new(AzureChat(()), &["data_sources"]);
 
-/// Azure OpenAI's Chat reply fields. Each is `None` when the reply lacks
-/// it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AzureExtras {
-    /// The service tier that served the request.
-    pub service_tier: Option<String>,
-    /// The backend configuration's fingerprint.
-    pub system_fingerprint: Option<String>,
-    /// Prompt token details.
-    pub prompt_tokens_details: Option<PromptTokensDetails>,
-    /// Completion token details.
-    pub completion_tokens_details: Option<CompletionTokensDetails>,
-    /// The content filter's verdicts on the prompt, one per prompt.
-    pub prompt_filter_results: Option<Vec<Value>>,
-    /// The content filter's verdict on the first choice.
-    pub content_filter_results: Option<Value>,
+impl Supports<OpenAiReply> for AzureExt {
+    const SECTION: &'static str = "openai.chat";
 }
 
-impl ReplyExtras for AzureExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            service_tier: reply_field(raw, "/service_tier")?,
-            system_fingerprint: reply_field(raw, "/system_fingerprint")?,
-            prompt_tokens_details: reply_field(raw, "/usage/prompt_tokens_details")?,
-            completion_tokens_details: reply_field(raw, "/usage/completion_tokens_details")?,
-            prompt_filter_results: reply_field(raw, "/prompt_filter_results")?,
-            content_filter_results: reply_field(raw, "/choices/0/content_filter_results")?,
-        })
-    }
+/// Azure OpenAI's reply keys: OpenAI's Chat ones bound to [`AzureExt`],
+/// and Azure's content filter verdicts.
+pub mod reply {
+    use serde_json::Value;
+
+    use super::{AzureChat, AzureExt};
+    use crate::completion::{BoundExtra, Extra};
+    use crate::providers::openai::extension::reply as openai;
+    use crate::providers::openai::extension::{CompletionTokensDetails, PromptTokensDetails};
+
+    /// OpenAI's [`SERVICE_TIER`](openai::SERVICE_TIER) on Azure.
+    pub const SERVICE_TIER: BoundExtra<AzureExt, String> = openai::SERVICE_TIER.on();
+    /// OpenAI's [`SYSTEM_FINGERPRINT`](openai::SYSTEM_FINGERPRINT) on Azure.
+    pub const SYSTEM_FINGERPRINT: BoundExtra<AzureExt, String> = openai::SYSTEM_FINGERPRINT.on();
+    /// OpenAI's [`PROMPT_TOKENS_DETAILS`](openai::PROMPT_TOKENS_DETAILS) on
+    /// Azure.
+    pub const PROMPT_TOKENS_DETAILS: BoundExtra<AzureExt, PromptTokensDetails> =
+        openai::PROMPT_TOKENS_DETAILS.on();
+    /// OpenAI's [`COMPLETION_TOKENS_DETAILS`](openai::COMPLETION_TOKENS_DETAILS)
+    /// on Azure.
+    pub const COMPLETION_TOKENS_DETAILS: BoundExtra<AzureExt, CompletionTokensDetails> =
+        openai::COMPLETION_TOKENS_DETAILS.on();
+    /// `prompt_filter_results`: the content filter's verdicts on the
+    /// prompt, one per prompt.
+    pub const PROMPT_FILTER_RESULTS: Extra<AzureChat, Vec<Value>> =
+        Extra::new(AzureChat(()), &["prompt_filter_results"]);
+    /// The first choice's `content_filter_results`: the content filter's
+    /// verdict on it.
+    pub const CONTENT_FILTER_RESULTS: Extra<AzureChat, Value> =
+        Extra::new(AzureChat(()), &["choices", "0", "content_filter_results"]);
 }
 
 #[cfg(test)]

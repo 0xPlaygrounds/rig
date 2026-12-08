@@ -9,8 +9,8 @@
 //! and [`interactions`] and re-exported here, but for `SAFETY_SETTINGS` and
 //! `SPEECH_CONFIG`, which both routes take, each in its own spelling.
 //!
-//! [`GeminiExtras`] reads the reply document of either route. A field the
-//! route taken does not return reads `None`.
+//! The keys in [`reply`] read the reply document of either route. A key of
+//! the route not taken reads `None`.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
@@ -24,13 +24,10 @@
 
 use std::collections::BTreeMap;
 
-use serde::de::Error as _;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::completion::provider_options::{ProviderExtension, ReplyExtras};
-use crate::completion::{IntoOpt, MapOpt, Opt, OptionSchema, SHARED, Supports};
-use crate::message::Api;
+use crate::completion::{IntoOpt, MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
 use super::ImageSize;
 
@@ -40,13 +37,13 @@ const GENERATE_CONTENT: &str = "gemini.generate_content";
 /// The API name of the Interactions route.
 const INTERACTIONS: &str = "gemini.interactions";
 
-/// The Gemini API's extension: its keys and [`GeminiExtras`].
+/// The Gemini API's extension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GeminiExt;
 
 impl ProviderExtension for GeminiExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = GeminiExtras;
+    type Extras = ();
 }
 
 /// The keys both Gemini routes read, at the top level of the body.
@@ -594,181 +591,138 @@ pub enum Visualization {
     Off,
 }
 
-/// The Gemini API's reply fields rig does not normalize, from the reply
-/// document of either route. Each field says which route returns it; on the
-/// other route it reads `None`, as does a field the reply left out. A
-/// candidate field is the first candidate's, the one rig reads.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GeminiExtras {
+/// The reply fields of a GenerateContent document, which the Gemini API,
+/// Vertex AI and the gRPC API all return.
+#[derive(Clone, Copy, Debug)]
+pub struct GenerateContentReply(());
+
+impl Supports<GenerateContentReply> for GeminiExt {
+    const SECTION: &'static str = GENERATE_CONTENT;
+}
+
+impl OptionSchema for GenerateContentReply {
+    type Provider = GeminiExt;
+}
+
+/// The Gemini API's reply fields rig does not normalize, read with
+/// [`CompletionResponse::extra`](crate::completion::CompletionResponse::extra).
+/// A [`GenerateContentReply`] key reads a GenerateContent reply, a
+/// [`GeminiInteractions`] key an interaction; on the other route each reads
+/// `None`. A candidate key reads the first candidate, the one rig reads.
+pub mod reply {
+    use super::{
+        CitationMetadata, GeminiInteractions, GenerateContentReply, GroundingMetadata,
+        GroundingToolCount, InteractionStatus, LogprobsResult, ModalityTokenCount, ModalityTokens,
+        PromptFeedback, SafetyRating, UrlContextMetadata,
+    };
+    use crate::completion::Extra;
+
     /// GenerateContent `modelVersion`.
-    pub model_version: Option<String>,
+    pub const MODEL_VERSION: Extra<GenerateContentReply, String> =
+        Extra::new(GenerateContentReply(()), &["modelVersion"]);
     /// GenerateContent `responseId`.
-    pub response_id: Option<String>,
-    /// The tier that served the request: GenerateContent
-    /// `usageMetadata.serviceTier`, Interactions `service_tier`.
-    pub service_tier: Option<String>,
+    pub const RESPONSE_ID: Extra<GenerateContentReply, String> =
+        Extra::new(GenerateContentReply(()), &["responseId"]);
+    /// GenerateContent `usageMetadata.serviceTier`: the tier that served
+    /// the request.
+    pub const SERVICE_TIER: Extra<GenerateContentReply, String> =
+        Extra::new(GenerateContentReply(()), &["usageMetadata", "serviceTier"]);
     /// GenerateContent `usageMetadata.promptTokensDetails`.
-    pub prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
+    pub const PROMPT_TOKENS_DETAILS: Extra<GenerateContentReply, Vec<ModalityTokenCount>> =
+        Extra::new(
+            GenerateContentReply(()),
+            &["usageMetadata", "promptTokensDetails"],
+        );
     /// GenerateContent `usageMetadata.cacheTokensDetails`.
-    pub cache_tokens_details: Option<Vec<ModalityTokenCount>>,
+    pub const CACHE_TOKENS_DETAILS: Extra<GenerateContentReply, Vec<ModalityTokenCount>> =
+        Extra::new(
+            GenerateContentReply(()),
+            &["usageMetadata", "cacheTokensDetails"],
+        );
     /// GenerateContent `usageMetadata.candidatesTokensDetails`.
-    pub candidates_tokens_details: Option<Vec<ModalityTokenCount>>,
+    pub const CANDIDATES_TOKENS_DETAILS: Extra<GenerateContentReply, Vec<ModalityTokenCount>> =
+        Extra::new(
+            GenerateContentReply(()),
+            &["usageMetadata", "candidatesTokensDetails"],
+        );
     /// GenerateContent `usageMetadata.toolUsePromptTokensDetails`.
-    pub tool_use_prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
+    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: Extra<GenerateContentReply, Vec<ModalityTokenCount>> =
+        Extra::new(
+            GenerateContentReply(()),
+            &["usageMetadata", "toolUsePromptTokensDetails"],
+        );
     /// GenerateContent `promptFeedback`.
-    pub prompt_feedback: Option<PromptFeedback>,
+    pub const PROMPT_FEEDBACK: Extra<GenerateContentReply, PromptFeedback> =
+        Extra::new(GenerateContentReply(()), &["promptFeedback"]);
     /// GenerateContent `safetyRatings` of the candidate.
-    pub safety_ratings: Option<Vec<SafetyRating>>,
+    pub const SAFETY_RATINGS: Extra<GenerateContentReply, Vec<SafetyRating>> = Extra::new(
+        GenerateContentReply(()),
+        &["candidates", "0", "safetyRatings"],
+    );
     /// GenerateContent `finishMessage` of the candidate.
-    pub finish_message: Option<String>,
+    pub const FINISH_MESSAGE: Extra<GenerateContentReply, String> = Extra::new(
+        GenerateContentReply(()),
+        &["candidates", "0", "finishMessage"],
+    );
     /// GenerateContent `citationMetadata` of the candidate.
-    pub citation_metadata: Option<CitationMetadata>,
+    pub const CITATION_METADATA: Extra<GenerateContentReply, CitationMetadata> = Extra::new(
+        GenerateContentReply(()),
+        &["candidates", "0", "citationMetadata"],
+    );
     /// GenerateContent `groundingMetadata` of the candidate.
-    pub grounding_metadata: Option<GroundingMetadata>,
+    pub const GROUNDING_METADATA: Extra<GenerateContentReply, GroundingMetadata> = Extra::new(
+        GenerateContentReply(()),
+        &["candidates", "0", "groundingMetadata"],
+    );
     /// GenerateContent `urlContextMetadata` of the candidate.
-    pub url_context_metadata: Option<UrlContextMetadata>,
+    pub const URL_CONTEXT_METADATA: Extra<GenerateContentReply, UrlContextMetadata> = Extra::new(
+        GenerateContentReply(()),
+        &["candidates", "0", "urlContextMetadata"],
+    );
     /// GenerateContent `avgLogprobs` of the candidate.
-    pub avg_logprobs: Option<f64>,
+    pub const AVG_LOGPROBS: Extra<GenerateContentReply, f64> = Extra::new(
+        GenerateContentReply(()),
+        &["candidates", "0", "avgLogprobs"],
+    );
     /// GenerateContent `logprobsResult` of the candidate.
-    pub logprobs_result: Option<LogprobsResult>,
+    pub const LOGPROBS_RESULT: Extra<GenerateContentReply, LogprobsResult> = Extra::new(
+        GenerateContentReply(()),
+        &["candidates", "0", "logprobsResult"],
+    );
     /// Interactions `id`.
-    pub id: Option<String>,
+    pub const ID: Extra<GeminiInteractions, String> = Extra::new(GeminiInteractions(()), &["id"]);
     /// Interactions `status`.
-    pub status: Option<InteractionStatus>,
+    pub const STATUS: Extra<GeminiInteractions, InteractionStatus> =
+        Extra::new(GeminiInteractions(()), &["status"]);
+    /// Interactions `service_tier`: the tier that served the request.
+    pub const INTERACTION_SERVICE_TIER: Extra<GeminiInteractions, String> =
+        Extra::new(GeminiInteractions(()), &["service_tier"]);
     /// Interactions `created`, an RFC 3339 timestamp.
-    pub created: Option<String>,
+    pub const CREATED: Extra<GeminiInteractions, String> =
+        Extra::new(GeminiInteractions(()), &["created"]);
     /// Interactions `updated`, an RFC 3339 timestamp.
-    pub updated: Option<String>,
+    pub const UPDATED: Extra<GeminiInteractions, String> =
+        Extra::new(GeminiInteractions(()), &["updated"]);
     /// Interactions `usage.input_tokens_by_modality`.
-    pub input_tokens_by_modality: Option<Vec<ModalityTokens>>,
+    pub const INPUT_TOKENS_BY_MODALITY: Extra<GeminiInteractions, Vec<ModalityTokens>> = Extra::new(
+        GeminiInteractions(()),
+        &["usage", "input_tokens_by_modality"],
+    );
     /// Interactions `usage.output_tokens_by_modality`.
-    pub output_tokens_by_modality: Option<Vec<ModalityTokens>>,
+    pub const OUTPUT_TOKENS_BY_MODALITY: Extra<GeminiInteractions, Vec<ModalityTokens>> =
+        Extra::new(
+            GeminiInteractions(()),
+            &["usage", "output_tokens_by_modality"],
+        );
     /// Interactions `usage.cached_tokens_by_modality`.
-    pub cached_tokens_by_modality: Option<Vec<ModalityTokens>>,
+    pub const CACHED_TOKENS_BY_MODALITY: Extra<GeminiInteractions, Vec<ModalityTokens>> =
+        Extra::new(
+            GeminiInteractions(()),
+            &["usage", "cached_tokens_by_modality"],
+        );
     /// Interactions `usage.grounding_tool_count`.
-    pub grounding_tool_count: Option<Vec<GroundingToolCount>>,
-}
-
-impl ReplyExtras for GeminiExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        match api.as_str() {
-            GENERATE_CONTENT => {
-                Ok(crate::json_utils::from_value::<GenerateContentReply>(raw)?.into())
-            }
-            INTERACTIONS => Ok(crate::json_utils::from_value::<InteractionReply>(raw)?.into()),
-            other => Err(serde_json::Error::custom(format!(
-                "the Gemini API returns no `{other}` reply"
-            ))),
-        }
-    }
-}
-
-/// The parts of a `generateContent` reply [`GeminiExtras`] reads.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GenerateContentReply {
-    model_version: Option<String>,
-    response_id: Option<String>,
-    usage_metadata: Option<UsageDetails>,
-    prompt_feedback: Option<PromptFeedback>,
-    #[serde(default)]
-    candidates: Vec<CandidateDetails>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UsageDetails {
-    service_tier: Option<String>,
-    prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
-    cache_tokens_details: Option<Vec<ModalityTokenCount>>,
-    candidates_tokens_details: Option<Vec<ModalityTokenCount>>,
-    tool_use_prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CandidateDetails {
-    safety_ratings: Option<Vec<SafetyRating>>,
-    finish_message: Option<String>,
-    citation_metadata: Option<CitationMetadata>,
-    grounding_metadata: Option<GroundingMetadata>,
-    url_context_metadata: Option<UrlContextMetadata>,
-    avg_logprobs: Option<f64>,
-    logprobs_result: Option<LogprobsResult>,
-}
-
-impl From<GenerateContentReply> for GeminiExtras {
-    fn from(reply: GenerateContentReply) -> Self {
-        let mut extras = Self {
-            model_version: reply.model_version,
-            response_id: reply.response_id,
-            prompt_feedback: reply.prompt_feedback,
-            ..Self::default()
-        };
-        if let Some(usage) = reply.usage_metadata {
-            extras.service_tier = usage.service_tier;
-            extras.prompt_tokens_details = listed(usage.prompt_tokens_details);
-            extras.cache_tokens_details = listed(usage.cache_tokens_details);
-            extras.candidates_tokens_details = listed(usage.candidates_tokens_details);
-            extras.tool_use_prompt_tokens_details = listed(usage.tool_use_prompt_tokens_details);
-        }
-        if let Some(candidate) = reply.candidates.into_iter().next() {
-            extras.safety_ratings = listed(candidate.safety_ratings);
-            extras.finish_message = candidate.finish_message;
-            extras.citation_metadata = candidate.citation_metadata;
-            extras.grounding_metadata = candidate.grounding_metadata;
-            extras.url_context_metadata = candidate.url_context_metadata;
-            extras.avg_logprobs = candidate.avg_logprobs;
-            extras.logprobs_result = candidate.logprobs_result;
-        }
-        extras
-    }
-}
-
-/// `items`, or `None` when the list is empty, as `reply_field` reads a
-/// list for every other `Extras` type.
-fn listed<T>(items: Option<Vec<T>>) -> Option<Vec<T>> {
-    items.filter(|items| !items.is_empty())
-}
-
-/// The parts of an interaction resource [`GeminiExtras`] reads.
-#[derive(Deserialize)]
-struct InteractionReply {
-    id: Option<String>,
-    status: Option<InteractionStatus>,
-    service_tier: Option<String>,
-    created: Option<String>,
-    updated: Option<String>,
-    usage: Option<InteractionUsage>,
-}
-
-#[derive(Deserialize)]
-struct InteractionUsage {
-    input_tokens_by_modality: Option<Vec<ModalityTokens>>,
-    output_tokens_by_modality: Option<Vec<ModalityTokens>>,
-    cached_tokens_by_modality: Option<Vec<ModalityTokens>>,
-    grounding_tool_count: Option<Vec<GroundingToolCount>>,
-}
-
-impl From<InteractionReply> for GeminiExtras {
-    fn from(reply: InteractionReply) -> Self {
-        let mut extras = Self {
-            id: reply.id,
-            status: reply.status,
-            service_tier: reply.service_tier,
-            created: reply.created,
-            updated: reply.updated,
-            ..Self::default()
-        };
-        if let Some(usage) = reply.usage {
-            extras.input_tokens_by_modality = listed(usage.input_tokens_by_modality);
-            extras.output_tokens_by_modality = listed(usage.output_tokens_by_modality);
-            extras.cached_tokens_by_modality = listed(usage.cached_tokens_by_modality);
-            extras.grounding_tool_count = listed(usage.grounding_tool_count);
-        }
-        extras
-    }
+    pub const GROUNDING_TOOL_COUNT: Extra<GeminiInteractions, Vec<GroundingToolCount>> =
+        Extra::new(GeminiInteractions(()), &["usage", "grounding_tool_count"]);
 }
 
 /// A token count of one modality, as GenerateContent reports it.

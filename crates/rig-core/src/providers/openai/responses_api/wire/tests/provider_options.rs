@@ -11,9 +11,9 @@ use crate::providers::openai::extension::responses::TOP_LOGPROBS;
 use crate::providers::openai::extension::{
     ACCESS_PROGRAMS, AccessPrograms, BACKGROUND, CONTEXT_MANAGEMENT, CONVERSATION,
     ContextManagement, CyberAccess, INCLUDE, Include, ItemPhase, MAX_TOOL_CALLS, METADATA,
-    OpenAiExt, OpenAiExtras, PROMPT_CACHE_COMPARISON, PROMPT_CACHE_KEY, REASONING_CONTEXT,
-    REASONING_MODE, REASONING_SUMMARY, ReasoningContext, ReasoningMode, ReasoningSummary,
-    SAFETY_IDENTIFIER, STORE, TRUNCATION, Truncation,
+    OpenAiExt, PROMPT_CACHE_COMPARISON, PROMPT_CACHE_KEY, REASONING_CONTEXT, REASONING_MODE,
+    REASONING_SUMMARY, ReasoningContext, ReasoningMode, ReasoningSummary, SAFETY_IDENTIFIER, STORE,
+    TRUNCATION, Truncation, reply,
 };
 use crate::providers::openai::responses_api::Delivery;
 use crate::providers::openai::{GPT_5_6, GPT_5_6_SOL, GPT_6_SOL};
@@ -504,35 +504,55 @@ fn prompt_cache_options_serialize_at_request_top_level() {
 
 // ── extras from recorded replies ───────────────────────────────────────
 
+/// The value `key` reads from `response`.
+fn read<K: completion::ExtraKey>(
+    response: &completion::CompletionResponse,
+    key: K,
+) -> Option<K::Value> {
+    response.extra(key).expect("the reply holds the field")
+}
+
 /// The recorded pro-mode reply: its tier, effective reasoning, retention,
-/// message phase and payer. Another provider's extras are not read from it.
+/// message phase and payer. A Chat key reads nothing from it.
 #[tokio::test]
 async fn openai_extras_from_a_unary_recording() {
     let body = cassette_body("openai/gpt_5_6_reasoning/mode_pro_with_independent_effort.yaml");
     let response = folded_unary(OpenAIConfig::new("test-key").responses(GPT_5_6_SOL), &body).await;
 
-    let extras = response
-        .extras::<OpenAiExt>()
-        .expect("the reply is OpenAI's")
-        .expect("the reply holds the extras");
     assert_eq!(
-        extras,
-        OpenAiExtras {
-            service_tier: Some("default".to_owned()),
-            reasoning_effort: Some("high".to_owned()),
-            reasoning_summary: None,
-            reasoning_mode: Some("pro".to_owned()),
-            reasoning_context: Some("all_turns".to_owned()),
-            prompt_cache_retention: Some("24h".to_owned()),
-            incomplete_reason: None,
-            phases: Some(vec![ItemPhase {
-                id: "msg_01482f6e798b81cc006ab396ad536087d0bbd9124b114f5411".to_owned(),
-                phase: Some("final_answer".to_owned()),
-            }]),
-            billing_payer: Some("developer".to_owned()),
-            ..OpenAiExtras::default()
-        }
+        read(&response, reply::SERVICE_TIER).as_deref(),
+        Some("default")
     );
+    assert_eq!(
+        read(&response, reply::REASONING_EFFORT).as_deref(),
+        Some("high")
+    );
+    assert_eq!(read(&response, reply::REASONING_SUMMARY), None);
+    assert_eq!(
+        read(&response, reply::REASONING_MODE).as_deref(),
+        Some("pro")
+    );
+    assert_eq!(
+        read(&response, reply::REASONING_CONTEXT).as_deref(),
+        Some("all_turns")
+    );
+    assert_eq!(
+        read(&response, reply::PROMPT_CACHE_RETENTION).as_deref(),
+        Some("24h")
+    );
+    assert_eq!(read(&response, reply::INCOMPLETE_REASON), None);
+    assert_eq!(
+        read(&response, reply::PHASES),
+        Some(vec![ItemPhase {
+            id: "msg_01482f6e798b81cc006ab396ad536087d0bbd9124b114f5411".to_owned(),
+            phase: Some("final_answer".to_owned()),
+        }])
+    );
+    assert_eq!(
+        read(&response, reply::BILLING_PAYER).as_deref(),
+        Some("developer")
+    );
+    assert_eq!(read(&response, reply::SYSTEM_FINGERPRINT), None);
     assert!(response.extras::<ChatGptExt>().is_none());
 }
 
@@ -542,21 +562,35 @@ async fn openai_extras_of_an_incomplete_unary_recording() {
     let body = cassette_body("openai/reasoning_matrix_responses/capped.yaml");
     let response = folded_unary(gpt_6(), &body).await;
 
-    let extras = response
-        .extras::<OpenAiExt>()
-        .expect("the reply is OpenAI's")
-        .expect("the reply holds the extras");
     assert_eq!(
-        extras.incomplete_reason.as_deref(),
+        read(&response, reply::INCOMPLETE_REASON).as_deref(),
         Some("max_output_tokens")
     );
-    assert_eq!(extras.reasoning_effort.as_deref(), Some("low"));
-    assert_eq!(extras.reasoning_summary.as_deref(), Some("detailed"));
-    assert_eq!(extras.reasoning_mode.as_deref(), Some("standard"));
-    assert_eq!(extras.reasoning_context.as_deref(), Some("current_turn"));
-    assert_eq!(extras.prompt_cache_retention.as_deref(), Some("in_memory"));
-    assert_eq!(extras.phases, None);
-    assert_eq!(extras.billing_payer.as_deref(), Some("developer"));
+    assert_eq!(
+        read(&response, reply::REASONING_EFFORT).as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        read(&response, reply::REASONING_SUMMARY).as_deref(),
+        Some("detailed")
+    );
+    assert_eq!(
+        read(&response, reply::REASONING_MODE).as_deref(),
+        Some("standard")
+    );
+    assert_eq!(
+        read(&response, reply::REASONING_CONTEXT).as_deref(),
+        Some("current_turn")
+    );
+    assert_eq!(
+        read(&response, reply::PROMPT_CACHE_RETENTION).as_deref(),
+        Some("in_memory")
+    );
+    assert_eq!(read(&response, reply::PHASES), None);
+    assert_eq!(
+        read(&response, reply::BILLING_PAYER).as_deref(),
+        Some("developer")
+    );
 }
 
 /// ChatGPT answers a unary request with an event stream; its terminal
@@ -584,7 +618,7 @@ async fn chatgpt_extras_from_a_unary_recording() {
             phases: None,
         }
     );
-    assert!(response.extras::<OpenAiExt>().is_none());
+    assert_eq!(read(&response, reply::SERVICE_TIER), None);
 }
 
 /// One prompt answered unary and streamed: every field reads the same from
@@ -597,36 +631,39 @@ async fn openai_extras_read_the_same_from_streamed_and_unary_recordings() {
     );
     let streamed =
         cassette_body("openai/raw_stream_capture_matrix/responses_stream_raw_exposes_status.yaml");
-    let extras = |response: completion::CompletionResponse| {
-        response
-            .extras::<OpenAiExt>()
-            .expect("the reply is OpenAI's")
-            .expect("the reply holds the extras")
+    let from_body = folded_unary(wire(), &unary).await;
+    let from_stream = folded_stream(wire(), &streamed).await;
+    let fields = |response: &completion::CompletionResponse| {
+        // Keys of two schemas share one type once bound.
+        [
+            reply::SERVICE_TIER.on::<OpenAiExt>(),
+            reply::REASONING_EFFORT.on(),
+            reply::REASONING_SUMMARY.on(),
+            reply::REASONING_MODE.on(),
+            reply::REASONING_CONTEXT.on(),
+            reply::PROMPT_CACHE_RETENTION.on(),
+            reply::INCOMPLETE_REASON.on(),
+        ]
+        .map(|key| read(response, key))
     };
-    let from_body = extras(folded_unary(wire(), &unary).await);
-    let from_stream = extras(folded_stream(wire(), &streamed).await);
 
-    assert_eq!(from_body.billing_payer.as_deref(), Some("developer"));
-    assert_eq!(from_stream.billing_payer, None);
-    assert_eq!(from_stream.service_tier.as_deref(), Some("default"));
     assert_eq!(
-        from_stream.prompt_cache_retention.as_deref(),
+        read(&from_body, reply::BILLING_PAYER).as_deref(),
+        Some("developer")
+    );
+    assert_eq!(read(&from_stream, reply::BILLING_PAYER), None);
+    assert_eq!(
+        read(&from_stream, reply::SERVICE_TIER).as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        read(&from_stream, reply::PROMPT_CACHE_RETENTION).as_deref(),
         Some("in_memory")
     );
-    let phases = |extras: &OpenAiExtras| extras.phases.as_ref().map(Vec::len);
+    let phases = |response| read(response, reply::PHASES).as_ref().map(Vec::len);
     assert_eq!(phases(&from_stream), Some(1));
     assert_eq!(phases(&from_body), Some(1));
-    assert_eq!(
-        OpenAiExtras {
-            billing_payer: None,
-            phases: None,
-            ..from_body
-        },
-        OpenAiExtras {
-            phases: None,
-            ..from_stream
-        }
-    );
+    assert_eq!(fields(&from_body), fields(&from_stream));
 }
 
 /// The ChatGPT backend's terminal states no output: the message's phase

@@ -1,6 +1,6 @@
 //! OpenRouter's typed request options and reply extras. Every option is
 //! in the shared section, so one entry serves the Chat and the Responses
-//! route alike.
+//! route alike; the reply keys are in [`reply`].
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
@@ -21,13 +21,9 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{
-    MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
-};
-use crate::message::Api;
+use crate::completion::{MapOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 
 /// OpenRouter's extension marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,7 +31,7 @@ pub struct OpenRouterExt;
 
 impl ProviderExtension for OpenRouterExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = OpenRouterExtras;
+    type Extras = ();
 }
 
 /// The keys OpenRouter takes, on every route.
@@ -522,65 +518,59 @@ impl ProviderPreferences {
     }
 }
 
-/// OpenRouter's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct OpenRouterExtras {
-    /// The upstream provider that served the request. Chat; Responses when
-    /// sent.
-    pub provider: Option<String>,
-    /// The upstream provider's own finish reason. Chat only.
-    pub native_finish_reason: Option<String>,
-    /// The service tier that served the request. Both routes.
-    pub service_tier: Option<String>,
-    /// The upstream backend's fingerprint. Chat only.
-    pub system_fingerprint: Option<String>,
-    /// The request's cost in credits. Both routes.
-    pub cost: Option<f64>,
-    /// The cost broken down by upstream charge. Both routes, keyed as each
-    /// route spells them.
-    pub cost_details: Option<Map<String, Value>>,
-    /// Whether the request ran on the caller's own provider key. Both
-    /// routes.
-    pub is_byok: Option<bool>,
-    /// Prompt token details: `usage.prompt_tokens_details` on Chat,
-    /// `usage.input_tokens_details` on Responses.
-    pub prompt_tokens_details: Option<Value>,
-    /// Server tool usage, such as web searches. Chat only.
-    pub server_tool_use_details: Option<Value>,
-    /// OpenRouter's routing metadata. Chat only.
-    pub openrouter_metadata: Option<Value>,
-    /// The message's annotations, such as URL citations. Chat only.
-    pub annotations: Option<Vec<Value>>,
-}
+/// OpenRouter's reply keys. Each reads `None` when the reply lacks its
+/// field, as the route that does not return it does.
+pub mod reply {
+    use serde_json::{Map, Value};
 
-impl ReplyExtras for OpenRouterExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if api.as_str() == "openai.responses" {
-            return Ok(Self {
-                provider: reply_field(raw, "/provider")?,
-                service_tier: reply_field(raw, "/service_tier")?,
-                cost: reply_field(raw, "/usage/cost")?,
-                cost_details: reply_field(raw, "/usage/cost_details")?,
-                is_byok: reply_field(raw, "/usage/is_byok")?,
-                prompt_tokens_details: reply_field(raw, "/usage/input_tokens_details")?,
-                ..Self::default()
-            });
-        }
-        Ok(Self {
-            provider: reply_field(raw, "/provider")?,
-            native_finish_reason: reply_field(raw, "/choices/0/native_finish_reason")?,
-            service_tier: reply_field(raw, "/service_tier")?,
-            system_fingerprint: reply_field(raw, "/system_fingerprint")?,
-            cost: reply_field(raw, "/usage/cost")?,
-            cost_details: reply_field(raw, "/usage/cost_details")?,
-            is_byok: reply_field(raw, "/usage/is_byok")?,
-            prompt_tokens_details: reply_field(raw, "/usage/prompt_tokens_details")?,
-            server_tool_use_details: reply_field(raw, "/usage/server_tool_use_details")?,
-            openrouter_metadata: reply_field(raw, "/openrouter_metadata")?,
-            annotations: reply_field(raw, "/choices/0/message/annotations")?,
-        })
-    }
+    use super::OpenRouterShared;
+    use crate::completion::Extra;
+
+    /// `provider`: the upstream provider that served the request.
+    pub const PROVIDER: Extra<OpenRouterShared, String> =
+        Extra::new(OpenRouterShared(()), &["provider"]);
+    /// The first choice's `native_finish_reason` on Chat: the upstream
+    /// provider's own finish reason.
+    pub const NATIVE_FINISH_REASON: Extra<OpenRouterShared, String> = Extra::new(
+        OpenRouterShared(()),
+        &["choices", "0", "native_finish_reason"],
+    );
+    /// `service_tier`: the service tier that served the request.
+    pub const SERVICE_TIER: Extra<OpenRouterShared, String> =
+        Extra::new(OpenRouterShared(()), &["service_tier"]);
+    /// `system_fingerprint` on Chat: the upstream backend's fingerprint.
+    pub const SYSTEM_FINGERPRINT: Extra<OpenRouterShared, String> =
+        Extra::new(OpenRouterShared(()), &["system_fingerprint"]);
+    /// `usage.cost`: the request's cost in credits.
+    pub const COST: Extra<OpenRouterShared, f64> =
+        Extra::new(OpenRouterShared(()), &["usage", "cost"]);
+    /// `usage.cost_details`: the cost broken down by upstream charge, keyed
+    /// as each route spells them.
+    pub const COST_DETAILS: Extra<OpenRouterShared, Map<String, Value>> =
+        Extra::new(OpenRouterShared(()), &["usage", "cost_details"]);
+    /// `usage.is_byok`: whether the request ran on the caller's own
+    /// provider key.
+    pub const IS_BYOK: Extra<OpenRouterShared, bool> =
+        Extra::new(OpenRouterShared(()), &["usage", "is_byok"]);
+    /// `usage.prompt_tokens_details` on Chat.
+    pub const PROMPT_TOKENS_DETAILS: Extra<OpenRouterShared, Value> =
+        Extra::new(OpenRouterShared(()), &["usage", "prompt_tokens_details"]);
+    /// `usage.input_tokens_details` on Responses.
+    pub const INPUT_TOKENS_DETAILS: Extra<OpenRouterShared, Value> =
+        Extra::new(OpenRouterShared(()), &["usage", "input_tokens_details"]);
+    /// `usage.server_tool_use_details` on Chat: server tool usage, such as
+    /// web searches.
+    pub const SERVER_TOOL_USE_DETAILS: Extra<OpenRouterShared, Value> =
+        Extra::new(OpenRouterShared(()), &["usage", "server_tool_use_details"]);
+    /// `openrouter_metadata` on Chat: OpenRouter's routing metadata.
+    pub const OPENROUTER_METADATA: Extra<OpenRouterShared, Value> =
+        Extra::new(OpenRouterShared(()), &["openrouter_metadata"]);
+    /// The first choice's `message.annotations` on Chat, such as URL
+    /// citations.
+    pub const ANNOTATIONS: Extra<OpenRouterShared, Vec<Value>> = Extra::new(
+        OpenRouterShared(()),
+        &["choices", "0", "message", "annotations"],
+    );
 }
 
 #[cfg(test)]

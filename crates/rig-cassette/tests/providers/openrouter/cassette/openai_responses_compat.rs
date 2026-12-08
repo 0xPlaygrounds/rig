@@ -5,7 +5,7 @@ use crate::support::{assert_nonempty_response, collect_stream_final_response_and
 
 use super::super::support::with_openrouter_openai_cassette;
 use rig::completion::{CompletionRequest, Cost};
-use rig::providers::openrouter::extension::OpenRouterExt;
+use rig::providers::openrouter::extension::reply;
 use serde_json::Value;
 
 /// The cost the recorded Responses reply of `scenario` reports in its
@@ -51,10 +51,8 @@ async fn openai_responses_raw_response_accepts_service_tier_metadata() {
                 .expect("OpenRouter Responses API completion should deserialize");
 
             let service_tier = response
-                .extras::<OpenRouterExt>()
-                .expect("an OpenRouter reply")
-                .expect("OpenRouter extras decode")
-                .service_tier
+                .extra(reply::SERVICE_TIER)
+                .expect("OpenRouter's service tier decodes")
                 .expect("OpenRouter response should include service_tier");
 
             assert!(

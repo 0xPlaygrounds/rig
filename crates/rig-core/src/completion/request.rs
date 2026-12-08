@@ -16,7 +16,8 @@ use super::options::{
     CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
 };
 use super::provider_options::{
-    IntoOpt, MapOptionKey, OptionKey, ProviderExtension, ProviderOptions, ReplyExtras,
+    ExtraKey, IntoOpt, MapOptionKey, OptionKey, ProviderExtension, ProviderOptions, ReplyExtras,
+    read_extra,
 };
 use crate::error::ProviderError;
 use crate::json_utils::remove_preserving_order;
@@ -389,6 +390,18 @@ impl CompletionResponse {
     /// The provider descriptor name (`"openai"`).
     pub fn provider(&self) -> &str {
         &self.origin.provider
+    }
+
+    /// The value reply key `key` reads from [`Self::raw`]: `None` when the
+    /// key belongs to another provider or to a route other than the one
+    /// that produced the reply, or when the reply lacks the value. Only the
+    /// one field is decoded.
+    ///
+    /// # Errors
+    ///
+    /// When the value is present but is not the key's type.
+    pub fn extra<K: ExtraKey>(&self, key: K) -> Result<Option<K::Value>, serde_json::Error> {
+        read_extra(key, &self.origin.provider, &self.origin.api, &self.raw)
     }
 
     /// `P`'s typed view of [`Self::raw`]. `None` unless `P` is the provider

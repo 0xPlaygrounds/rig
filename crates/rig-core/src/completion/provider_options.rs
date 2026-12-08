@@ -1,7 +1,7 @@
 //! Typed per-provider request options and reply extras. A provider's
-//! [`ProviderExtension`] marker names its key and its `Extras` view of a
-//! reply. Its request options are typed keys: [`Opt`] for one value,
-//! [`MapOpt`] for a string-keyed map, each declared once as a `pub const`
+//! [`ProviderExtension`] marker names its key. Its request options are
+//! typed keys: [`Opt`] for one value, [`MapOpt`] for a string-keyed map,
+//! and its reply fields [`Extra`] keys, each declared once as a `pub const`
 //! of a schema marker. A provider accepts a schema's keys by implementing
 //! [`Supports`], which names the section it reads them from, so a gateway or
 //! a companion crate reuses another provider's keys without copying them.
@@ -39,6 +39,7 @@ use std::marker::PhantomData;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
@@ -310,6 +311,112 @@ impl<P, K, V> fmt::Debug for BoundMapOpt<P, K, V> {
     }
 }
 
+/// How a reply key reads the value found at its path.
+type Decoder<V> = fn(&Value) -> Result<Option<V>, serde_json::Error>;
+
+/// `value` as a `V`: `None` for an empty list, which a unary body may state
+/// where the document a stream rebuilds omits it.
+fn decode_serde<V: DeserializeOwned>(value: &Value) -> Result<Option<V>, serde_json::Error> {
+    match value {
+        Value::Array(items) if items.is_empty() => Ok(None),
+        value => crate::json_utils::from_value(value).map(Some),
+    }
+}
+
+/// A typed reply key of schema `S`: the value of type `V` at `path` in a
+/// reply's `raw` document, read on the routes the provider reads `S` from.
+/// It is the read-side twin of [`Opt`], declared and bound the same way.
+///
+/// ```
+/// use rig_core::providers::azure::extension as azure;
+/// use rig_core::providers::openai::extension as openai;
+///
+/// # fn run(reply: &rig_core::completion::CompletionResponse) -> Result<(), serde_json::Error> {
+/// let tier: Option<String> = reply.extra(openai::reply::SERVICE_TIER)?;
+/// let azure_tier = reply.extra(azure::reply::SERVICE_TIER)?;
+/// # let _ = (tier, azure_tier);
+/// # Ok(())
+/// # }
+/// ```
+pub struct Extra<S, V> {
+    path: &'static [&'static str],
+    decode: Decoder<V>,
+    schema: PhantomData<fn() -> S>,
+}
+
+impl<S: Copy, V: DeserializeOwned> Extra<S, V> {
+    /// The reply key of `schema` at `path`, each element one object key or
+    /// list index (`&["choices", "0", "message"]`), read as `V`
+    /// deserializes. An absent value, `null` or an empty list reads `None`.
+    pub const fn new(schema: S, path: &'static [&'static str]) -> Self {
+        Self::with_decoder(schema, path, decode_serde::<V>)
+    }
+}
+
+impl<S: Copy, V> Extra<S, V> {
+    /// The reply key of `schema` at `path`, whose present, non-`null` value
+    /// `decode` reads. For a value derived from what is at `path`.
+    pub(crate) const fn with_decoder(
+        _schema: S,
+        path: &'static [&'static str],
+        decode: Decoder<V>,
+    ) -> Self {
+        Self {
+            path,
+            decode,
+            schema: PhantomData,
+        }
+    }
+}
+
+impl<S, V> Extra<S, V> {
+    /// This reply key for provider `P`.
+    pub const fn on<P: Supports<S>>(self) -> BoundExtra<P, V> {
+        BoundExtra {
+            section: P::SECTION,
+            path: self.path,
+            decode: self.decode,
+            provider: PhantomData,
+        }
+    }
+}
+
+/// A typed reply key bound to provider `P`, from [`Extra::on`].
+pub struct BoundExtra<P, V> {
+    section: &'static str,
+    path: &'static [&'static str],
+    decode: Decoder<V>,
+    provider: PhantomData<fn() -> P>,
+}
+
+impl<S, V> Clone for Extra<S, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S, V> Copy for Extra<S, V> {}
+impl<P, V> Clone for BoundExtra<P, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<P, V> Copy for BoundExtra<P, V> {}
+
+impl<S, V> fmt::Debug for Extra<S, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Extra").field(&self.path).finish()
+    }
+}
+
+impl<P, V> fmt::Debug for BoundExtra<P, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BoundExtra")
+            .field(&self.section)
+            .field(&self.path)
+            .finish()
+    }
+}
+
 /// The key traits' internals, unnameable outside this crate.
 mod sealed {
     use serde::Serialize;
@@ -342,6 +449,16 @@ mod sealed {
         type Value: Serialize;
         /// Where the map is.
         fn slot(self) -> Slot;
+    }
+
+    /// What [`ExtraKey`](super::ExtraKey) needs of a reply key.
+    pub trait SealedExtra: Copy {
+        /// The value type.
+        type Value;
+        /// Where the key reads.
+        fn slot(self) -> Slot;
+        /// The value `found` at the key's path.
+        fn decode(self, found: &Value) -> Result<Option<Self::Value>, serde_json::Error>;
     }
 }
 
@@ -383,6 +500,67 @@ impl<P: ProviderExtension, V> sealed::Sealed for BoundOpt<P, V> {
     }
 }
 
+/// An [`Extra`] or a [`BoundExtra`], whose values are of type `Value`.
+/// Only this crate implements it.
+pub trait ExtraKey: sealed::SealedExtra {}
+
+impl<K: sealed::SealedExtra> ExtraKey for K {}
+
+impl<S: OptionSchema, V> sealed::SealedExtra for Extra<S, V> {
+    type Value = V;
+    fn slot(self) -> Slot {
+        self.on::<S::Provider>().slot()
+    }
+    fn decode(self, found: &Value) -> Result<Option<V>, serde_json::Error> {
+        (self.decode)(found)
+    }
+}
+
+impl<P: ProviderExtension, V> sealed::SealedExtra for BoundExtra<P, V> {
+    type Value = V;
+    fn slot(self) -> Slot {
+        Slot {
+            provider: P::PROVIDER,
+            section: self.section,
+            path: self.path,
+        }
+    }
+    fn decode(self, found: &Value) -> Result<Option<V>, serde_json::Error> {
+        (self.decode)(found)
+    }
+}
+
+/// The value `key` reads from `raw`, a reply of `provider` on route `api`:
+/// `None` when the key belongs to another provider or another route, or
+/// when the value is absent or `null`.
+///
+/// # Errors
+///
+/// When the value is present but `key` cannot read it.
+pub(crate) fn read_extra<K: ExtraKey>(
+    key: K,
+    provider: &str,
+    api: &Api,
+    raw: &Value,
+) -> Result<Option<K::Value>, serde_json::Error> {
+    let slot = key.slot();
+    if slot.provider != provider || (slot.section != SHARED && slot.section != api.as_str()) {
+        return Ok(None);
+    }
+    let found = slot
+        .path
+        .iter()
+        .try_fold(raw, |value, segment| match value {
+            Value::Object(map) => map.get(*segment),
+            Value::Array(items) => segment.parse::<usize>().ok().and_then(|at| items.get(at)),
+            _ => None,
+        });
+    match found {
+        None | Some(Value::Null) => Ok(None),
+        Some(found) => key.decode(found),
+    }
+}
+
 impl<S: OptionSchema, K: ToString, V: Serialize> sealed::SealedMap for MapOpt<S, K, V> {
     type Key = K;
     type Value = V;
@@ -411,6 +589,13 @@ pub trait ReplyExtras: Sized {
     ///
     /// When `raw` does not hold the view's shape.
     fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error>;
+}
+
+/// The empty view, of a provider whose reply fields are [`Extra`] keys.
+impl ReplyExtras for () {
+    fn from_reply(_: &Api, _: &Value) -> Result<Self, serde_json::Error> {
+        Ok(())
+    }
 }
 
 /// The value at `pointer` in a reply document, read as `T`: `None` when it

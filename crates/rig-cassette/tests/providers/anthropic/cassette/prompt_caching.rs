@@ -9,7 +9,7 @@ use rig::driver::Model;
 use rig::message::ToolChoice;
 use rig::providers::anthropic;
 use rig::providers::anthropic::completion::CacheTtl;
-use rig::providers::anthropic::extension::AnthropicExt;
+use rig::providers::anthropic::extension::reply;
 use rig::providers::anthropic::wire::AnthropicConfig;
 use rig::providers::anthropic::wire::Messages;
 use rig::streaming::Item;
@@ -123,11 +123,10 @@ fn assert_cache_creation_split(
 ) {
     let (can_write_5m, can_write_1h) = expected_buckets(mode, prefix_ttl);
     let usage = &response.usage;
-    let extras = response
-        .extras::<AnthropicExt>()
-        .expect("an Anthropic reply")
-        .expect("the extras read the recorded reply");
-    let Some(split) = extras.cache_creation else {
+    let cache_creation = response
+        .extra(reply::CACHE_CREATION)
+        .expect("the cache writes read the recorded reply");
+    let Some(split) = cache_creation else {
         panic!("{context}: Anthropic should report the per-TTL cache_creation split: {usage:?}");
     };
     let five = split.ephemeral_5m_input_tokens;
@@ -406,12 +405,11 @@ async fn static_prefix_with_explicit_tool_marker_at_marker_limit() {
             assert_text_contains_cache_probe(&text, CACHE_PROBE_RESPONSE);
             assert_cache_created_or_read(&response.usage, "marker-budget-limit request");
             // The typed view splits the recorded cache writes by lifetime.
-            let extras = response
-                .extras::<rig::providers::anthropic::extension::AnthropicExt>()
-                .expect("an Anthropic reply")
-                .expect("the extras read the recorded reply");
+            let cache_creation = response
+                .extra(reply::CACHE_CREATION)
+                .expect("the cache writes read the recorded reply");
             assert_eq!(
-                extras.cache_creation.map(|cache| (
+                cache_creation.map(|cache| (
                     cache.ephemeral_5m_input_tokens,
                     cache.ephemeral_1h_input_tokens
                 )),

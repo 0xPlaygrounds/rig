@@ -36,7 +36,7 @@ use rig_core::message::{
     ImageMediaType, ToolChoice, UserContent,
 };
 use rig_core::providers::anthropic;
-use rig_core::providers::anthropic::extension::AnthropicExt;
+use rig_core::providers::anthropic::extension::reply as anthropic_reply;
 use rig_core::providers::openai::extension::{self as openai, Include};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -960,7 +960,7 @@ pub async fn anthropic(
         "{}: stopped before delta: {text:?}",
         session.run
     );
-    let stop_reason = response.extras_lossy::<AnthropicExt>().stop_reason;
+    let stop_reason = response.extra(anthropic_reply::STOP_REASON).ok().flatten();
     assert!(
         stop_reason.as_deref() == Some("stop_sequence"),
         "{}: stop_reason stop_sequence, saw {stop_reason:?}",

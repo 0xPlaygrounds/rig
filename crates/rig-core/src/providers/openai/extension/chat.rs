@@ -8,7 +8,7 @@ use crate::completion::{MapOpt, Opt};
 /// The keys only Chat Completions takes
 /// (<https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create>).
 #[derive(Clone, Copy, Debug)]
-pub struct OpenAiChat(());
+pub struct OpenAiChat(pub(super) ());
 
 /// `logit_bias`: bias per token id, from -100 to 100.
 pub const LOGIT_BIAS: MapOpt<OpenAiChat, u32, i32> = MapOpt::new(OpenAiChat(()), &["logit_bias"]);

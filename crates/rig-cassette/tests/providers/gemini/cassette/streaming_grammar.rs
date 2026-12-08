@@ -16,7 +16,7 @@ use rig::completion::{CompletionResponse, Effort};
 use rig::message::{AssistantContent, Reasoning, ToolCall, ToolResultContent, UserContent};
 use rig::message::{Message, ToolChoice};
 use rig::providers::gemini;
-use rig::providers::gemini::extension::{GeminiExt, InteractionStatus, ThinkingSummaries};
+use rig::providers::gemini::extension::{InteractionStatus, ThinkingSummaries, reply};
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
 
@@ -221,17 +221,18 @@ async fn interactions_requires_action_roundtrip() {
             // The wire status transition under test, read from the typed
             // extras of the interaction resource the reply is; the fold is
             // the other view of it.
-            let interaction = raw
-                .extras::<GeminiExt>()
-                .expect("a Gemini reply")
-                .expect("the extras read the interaction resource");
+            let status = raw
+                .extra(reply::STATUS)
+                .expect("the status reads the interaction resource");
             assert_eq!(
-                interaction.status,
+                status,
                 Some(InteractionStatus::RequiresAction),
-                "declared client tool should leave the interaction in requires_action, got {:?}",
-                interaction.status
+                "declared client tool should leave the interaction in requires_action, got {status:?}",
             );
-            let interaction_id = interaction.id.unwrap_or_default();
+            let interaction_id = raw
+                .extra(reply::ID)
+                .expect("the id reads the interaction resource")
+                .unwrap_or_default();
             assert!(!interaction_id.is_empty(), "expected an interaction id");
 
             let normalized = raw;

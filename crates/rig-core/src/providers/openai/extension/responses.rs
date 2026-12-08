@@ -9,7 +9,7 @@ use crate::completion::provider_options::reply_field;
 
 /// The keys only OpenAI's Responses route sends.
 #[derive(Clone, Copy, Debug)]
-pub struct OpenAiResponses(());
+pub struct OpenAiResponses(pub(super) ());
 
 /// `input` items the caller built and holds, such as the window
 /// `/responses/compact` returns, sent as given ahead of the items the

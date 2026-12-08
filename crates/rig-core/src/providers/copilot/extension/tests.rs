@@ -5,7 +5,7 @@ use serde_json::json;
 use super::*;
 use crate::providers::copilot::DIALECT;
 use crate::providers::openai::OpenAIConfig;
-use crate::providers::openai::extension::OpenAiExt;
+use crate::providers::openai::extension::reply as openai;
 use crate::test_utils::provider_extensions::{recorded_reply, reply_of};
 
 fn copilot() -> OpenAIConfig {
@@ -40,7 +40,7 @@ async fn chat_extras_from_a_unary_recording() {
         filters.first().map(|result| &result["prompt_index"]),
         Some(&json!(0))
     );
-    assert!(reply.extras::<OpenAiExt>().is_none());
+    assert!(matches!(reply.extra(openai::SERVICE_TIER), Ok(None)));
 }
 
 #[tokio::test]

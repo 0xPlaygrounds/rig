@@ -219,34 +219,45 @@ fn extras_read_a_vertex_reply() {
             .call(CompletionRequest::new("hi")),
     )
     .expect("the reply decodes");
-    let extras = response
-        .extras::<VertexExt>()
-        .expect("a Vertex AI reply has Vertex extras")
-        .expect("the reply holds the extras' shape");
+    let text = |key| response.extra(key).expect("the field reads");
     assert_eq!(
-        extras.model_version.as_deref(),
+        text(reply::MODEL_VERSION).as_deref(),
         Some("gemini-2.5-flash-lite")
     );
     assert_eq!(
-        extras.response_id.as_deref(),
+        text(reply::RESPONSE_ID).as_deref(),
         Some("Ag7BauSXOKisz7IPlZS6iAg")
     );
     assert_eq!(
-        extras.finish_message.as_deref(),
+        text(reply::FINISH_MESSAGE).as_deref(),
         Some("Model generated function call(s).")
     );
-    assert_eq!(extras.traffic_type.as_deref(), Some("ON_DEMAND"));
-    assert_eq!(extras.create_time.as_deref(), Some("2026-10-06T12:00:00Z"));
-    let detail = extras
-        .prompt_tokens_details
+    assert_eq!(
+        response
+            .extra(reply::TRAFFIC_TYPE)
+            .expect("the field reads")
+            .as_deref(),
+        Some("ON_DEMAND")
+    );
+    assert_eq!(
+        response
+            .extra(reply::CREATE_TIME)
+            .expect("the field reads")
+            .as_deref(),
+        Some("2026-10-06T12:00:00Z")
+    );
+    let detail = response
+        .extra(reply::PROMPT_TOKENS_DETAILS)
+        .expect("the field reads")
         .unwrap_or_default()
         .into_iter()
         .next()
         .expect("a prompt token detail");
     assert_eq!(detail.modality.as_deref(), Some("TEXT"));
     assert_eq!(detail.token_count, Some(67));
-    let citation = extras
-        .citations
+    let citation = response
+        .extra(reply::CITATIONS)
+        .expect("the field reads")
         .unwrap_or_default()
         .into_iter()
         .next()
@@ -258,9 +269,10 @@ fn extras_read_a_vertex_reply() {
         Some(2024)
     );
     assert!(
-        response
-            .extras::<rig_core::providers::gemini::extension::GeminiExt>()
-            .is_none(),
+        matches!(
+            response.extra(rig_core::providers::gemini::extension::reply::MODEL_VERSION),
+            Ok(None)
+        ),
         "a Vertex AI reply is not the Gemini API's"
     );
 }

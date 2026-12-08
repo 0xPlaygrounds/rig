@@ -14,7 +14,7 @@
 //! returns.
 
 use rig::completion::FinishReason;
-use rig::providers::gemini::extension::{GeminiExt, InteractionStatus};
+use rig::providers::gemini::extension::{InteractionStatus, reply};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
@@ -147,20 +147,32 @@ async fn raw_exposes_lifecycle_fields() {
             assert_eq!(response.finish_reason(), Some(FinishReason::Stop));
 
             // The typed extras read the same recorded interaction.
-            let extras = response
-                .extras::<GeminiExt>()
-                .expect("an Interactions reply has Gemini extras")
-                .expect("the recorded interaction holds the extras' shape");
+            let text = |key| response.extra(key).expect("the field reads");
             assert_eq!(
-                extras.id.as_deref(),
+                text(reply::ID).as_deref(),
                 Some("v1_Chd6YTZ5YXAtVElLYkFxdHNQN28yMnVBaxIXemE2eWFwLVRJS2JBcXRzUDdvMjJ1QWs")
             );
-            assert_eq!(extras.status, Some(InteractionStatus::Completed));
-            assert_eq!(extras.service_tier.as_deref(), Some("standard"));
+            assert_eq!(
+                response.extra(reply::STATUS).expect("the field reads"),
+                Some(InteractionStatus::Completed)
+            );
+            assert_eq!(
+                text(reply::INTERACTION_SERVICE_TIER).as_deref(),
+                Some("standard")
+            );
             // The recorder's scrubbed timestamps.
-            assert_eq!(extras.created.as_deref(), Some("1970-01-01T00:00:00Z"));
-            assert_eq!(extras.updated.as_deref(), Some("1970-01-01T00:00:00Z"));
-            let input = extras.input_tokens_by_modality.unwrap_or_default();
+            assert_eq!(
+                text(reply::CREATED).as_deref(),
+                Some("1970-01-01T00:00:00Z")
+            );
+            assert_eq!(
+                text(reply::UPDATED).as_deref(),
+                Some("1970-01-01T00:00:00Z")
+            );
+            let input = response
+                .extra(reply::INPUT_TOKENS_BY_MODALITY)
+                .expect("the field reads")
+                .unwrap_or_default();
             assert_eq!(
                 input
                     .iter()
@@ -169,7 +181,10 @@ async fn raw_exposes_lifecycle_fields() {
                 [(Some("text"), Some(12))]
             );
             assert_eq!(
-                extras.model_version, None,
+                response
+                    .extra(reply::MODEL_VERSION)
+                    .expect("the field reads"),
+                None,
                 "a GenerateContent field on an Interactions reply"
             );
         },

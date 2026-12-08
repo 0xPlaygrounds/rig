@@ -15,7 +15,7 @@ use rig::completion::{
     AssistantContent, CompletionResponse as RigCompletionResponse, FinishReason,
 };
 use rig::message::ToolChoice;
-use rig::providers::gemini::extension::GeminiExt;
+use rig::providers::gemini::extension::reply;
 use rig::tool::Tool;
 use serde_json::Value;
 
@@ -228,24 +228,24 @@ async fn raw_exposes_forced_function_call() {
     );
 
     // The typed extras read the same recorded reply.
-    let extras = response
-        .extras::<GeminiExt>()
-        .expect("a Gemini API reply has Gemini extras")
-        .expect("the recorded reply holds the extras' shape");
+    let text = |key| response.extra(key).expect("the field reads");
     assert_eq!(
-        extras.model_version.as_deref(),
+        text(reply::MODEL_VERSION).as_deref(),
         Some("gemini-2.5-flash-lite")
     );
     assert_eq!(
-        extras.response_id.as_deref(),
+        text(reply::RESPONSE_ID).as_deref(),
         Some("Ag7BauSXOKisz7IPlZS6iAg")
     );
-    assert_eq!(extras.service_tier.as_deref(), Some("standard"));
+    assert_eq!(text(reply::SERVICE_TIER).as_deref(), Some("standard"));
     assert_eq!(
-        extras.finish_message.as_deref(),
+        text(reply::FINISH_MESSAGE).as_deref(),
         Some("Model generated function call(s).")
     );
-    let prompt = extras.prompt_tokens_details.unwrap_or_default();
+    let prompt = response
+        .extra(reply::PROMPT_TOKENS_DETAILS)
+        .expect("the field reads")
+        .unwrap_or_default();
     assert_eq!(
         prompt
             .iter()
@@ -254,7 +254,8 @@ async fn raw_exposes_forced_function_call() {
         [(Some("TEXT"), Some(67))]
     );
     assert_eq!(
-        extras.id, None,
+        response.extra(reply::ID).expect("the field reads"),
+        None,
         "an Interactions field on a GenerateContent reply"
     );
 }

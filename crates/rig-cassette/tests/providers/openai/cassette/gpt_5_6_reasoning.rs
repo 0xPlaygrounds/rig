@@ -21,8 +21,7 @@ use serde_json::{Value, json};
 use super::super::support::with_openai_cassette;
 use rig::completion::{CompletionRequest, Effort, ProviderOptions};
 use rig::providers::openai::extension::{
-    OpenAiExt, OpenAiExtras, REASONING_CONTEXT, REASONING_MODE, ReasoningContext, ReasoningMode,
-    STORE,
+    REASONING_CONTEXT, REASONING_MODE, ReasoningContext, ReasoningMode, STORE, reply,
 };
 
 const PROMPT: &str = "Reply with exactly: OK";
@@ -63,7 +62,7 @@ async fn prompt_with_reasoning(
     model: &Model<OpenAiWire>,
     effort: Effort,
     options: ProviderOptions,
-) -> (CompletionResponse, OpenAiExtras) {
+) -> (CompletionResponse, Reasoning) {
     let request = CompletionRequest::new(PROMPT)
         .reasoning(effort)
         .provider_options(options);
@@ -72,23 +71,29 @@ async fn prompt_with_reasoning(
         .call(request)
         .await
         .expect("completion with GPT-5.6 reasoning controls should succeed");
-    let extras = response
-        .extras::<OpenAiExt>()
-        .expect("the reply is OpenAI's")
-        .expect("the reply holds the extras");
+    let extras = reasoning(&response);
 
     (response, extras)
 }
 
-/// The effective reasoning `extras` report: effort, mode, context and
+/// The effective reasoning a reply reports: effort, mode, context and
 /// summary.
-fn reasoning_of(extras: &OpenAiExtras) -> [Option<&str>; 4] {
+type Reasoning = [Option<String>; 4];
+
+/// The effective reasoning `response` reports.
+fn reasoning(response: &CompletionResponse) -> Reasoning {
     [
-        extras.reasoning_effort.as_deref(),
-        extras.reasoning_mode.as_deref(),
-        extras.reasoning_context.as_deref(),
-        extras.reasoning_summary.as_deref(),
+        reply::REASONING_EFFORT,
+        reply::REASONING_MODE,
+        reply::REASONING_CONTEXT,
+        reply::REASONING_SUMMARY,
     ]
+    .map(|key| response.extra(key).expect("the reply holds the field"))
+}
+
+/// `extras` as text.
+fn reasoning_of(extras: &Reasoning) -> [Option<&str>; 4] {
+    extras.each_ref().map(Option::as_deref)
 }
 
 #[test]
@@ -194,10 +199,7 @@ async fn five_turn_reasoning_metadata_roundtrip() {
                 let raw_response = response.raw.clone();
 
                 assert_has_text(&response);
-                let extras = response
-                    .extras::<OpenAiExt>()
-                    .expect("the reply is OpenAI's")
-                    .expect("the reply holds the extras");
+                let extras = reasoning(&response);
                 assert_eq!(
                     reasoning_of(&extras),
                     [Some("low"), Some("pro"), Some("all_turns"), None]
@@ -289,10 +291,7 @@ async fn streaming_reasoning_metadata() {
                 .finish()
                 .await
                 .expect("GPT-5.6 reasoning stream should yield a final response");
-            let extras = record
-                .extras::<OpenAiExt>()
-                .expect("the reply is OpenAI's")
-                .expect("the reply holds the extras");
+            let extras = reasoning(&record);
             assert_eq!(
                 reasoning_of(&extras),
                 [Some("low"), Some("pro"), Some("current_turn"), None]

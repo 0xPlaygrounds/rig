@@ -1,7 +1,7 @@
 //! Typed request options and reply extras for Vertex AI, keyed by
 //! `"vertexai"`. Vertex AI takes the Gemini API's [`GenerationConfig`]
 //! keys, re-exported here bound to [`VertexExt`], and its own [`Vertex`]
-//! keys; [`VertexExtras`] reads its reply.
+//! keys; the keys in [`reply`] read its reply.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
@@ -15,31 +15,24 @@
 
 use std::collections::BTreeMap;
 
-use rig_core::completion::{
-    BoundOpt, MapOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, Supports,
-};
-use rig_core::message::Api;
+use rig_core::completion::{BoundOpt, MapOpt, Opt, OptionSchema, ProviderExtension, Supports};
 use rig_core::providers::gemini::extension::{
-    self as gemini, CandidateCount, GeminiExtras, GenerationConfig, GroundingMetadata,
-    HarmBlockThreshold, HarmCategory, ImageConfig, LogprobsResult, MediaResolution,
-    ModalityTokenCount, PromptFeedback, ResponseModality, SafetyRating, SpeechConfig,
-    UrlContextMetadata,
+    self as gemini, CandidateCount, GenerateContentReply, GenerationConfig, HarmBlockThreshold,
+    HarmCategory, ImageConfig, MediaResolution, ResponseModality, SpeechConfig,
 };
-use serde::de::Error as _;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
 
 /// The API name of the Vertex AI route.
 const API: &str = "vertexai.generate_content";
 
-/// Vertex AI's extension: its keys and [`VertexExtras`].
+/// Vertex AI's extension: its keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VertexExt;
 
 impl ProviderExtension for VertexExt {
     const PROVIDER: &'static str = crate::types::completion_response::PROVIDER_NAME;
-    type Extras = VertexExtras;
+    type Extras = ();
 }
 
 impl Supports<GenerationConfig> for VertexExt {
@@ -213,106 +206,72 @@ impl ModelArmorConfig {
     }
 }
 
-/// Vertex AI's reply fields rig does not normalize. A candidate field is
-/// the first candidate's, the one rig reads. A field the reply left out
-/// reads `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct VertexExtras {
-    /// `modelVersion`.
-    pub model_version: Option<String>,
-    /// `responseId`.
-    pub response_id: Option<String>,
+impl Supports<GenerateContentReply> for VertexExt {
+    const SECTION: &'static str = API;
+}
+
+/// Vertex AI's reply keys: the Gemini API's GenerateContent ones bound to
+/// [`VertexExt`], and Vertex AI's own. A candidate key reads the first
+/// candidate, the one rig reads.
+pub mod reply {
+    use rig_core::completion::{BoundExtra, Extra};
+    use rig_core::providers::gemini::extension::reply as gemini;
+    use rig_core::providers::gemini::extension::{
+        GroundingMetadata, LogprobsResult, ModalityTokenCount, PromptFeedback, SafetyRating,
+        UrlContextMetadata,
+    };
+
+    use super::{Vertex, VertexCitation, VertexExt};
+
+    /// Gemini's [`MODEL_VERSION`](gemini::MODEL_VERSION) on Vertex AI.
+    pub const MODEL_VERSION: BoundExtra<VertexExt, String> = gemini::MODEL_VERSION.on();
+    /// Gemini's [`RESPONSE_ID`](gemini::RESPONSE_ID) on Vertex AI.
+    pub const RESPONSE_ID: BoundExtra<VertexExt, String> = gemini::RESPONSE_ID.on();
     /// `createTime`, an RFC 3339 timestamp.
-    pub create_time: Option<String>,
+    pub const CREATE_TIME: Extra<Vertex, String> = Extra::new(Vertex(()), &["createTime"]);
     /// `usageMetadata.trafficType`, such as `ON_DEMAND`.
-    pub traffic_type: Option<String>,
-    /// `usageMetadata.promptTokensDetails`.
-    pub prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `usageMetadata.cacheTokensDetails`.
-    pub cache_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `usageMetadata.candidatesTokensDetails`.
-    pub candidates_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `usageMetadata.toolUsePromptTokensDetails`.
-    pub tool_use_prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `promptFeedback`.
-    pub prompt_feedback: Option<PromptFeedback>,
-    /// `safetyRatings` of the candidate.
-    pub safety_ratings: Option<Vec<SafetyRating>>,
-    /// `finishMessage` of the candidate.
-    pub finish_message: Option<String>,
+    pub const TRAFFIC_TYPE: Extra<Vertex, String> =
+        Extra::new(Vertex(()), &["usageMetadata", "trafficType"]);
+    /// Gemini's [`PROMPT_TOKENS_DETAILS`](gemini::PROMPT_TOKENS_DETAILS) on
+    /// Vertex AI.
+    pub const PROMPT_TOKENS_DETAILS: BoundExtra<VertexExt, Vec<ModalityTokenCount>> =
+        gemini::PROMPT_TOKENS_DETAILS.on();
+    /// Gemini's [`CACHE_TOKENS_DETAILS`](gemini::CACHE_TOKENS_DETAILS) on
+    /// Vertex AI.
+    pub const CACHE_TOKENS_DETAILS: BoundExtra<VertexExt, Vec<ModalityTokenCount>> =
+        gemini::CACHE_TOKENS_DETAILS.on();
+    /// Gemini's [`CANDIDATES_TOKENS_DETAILS`](gemini::CANDIDATES_TOKENS_DETAILS)
+    /// on Vertex AI.
+    pub const CANDIDATES_TOKENS_DETAILS: BoundExtra<VertexExt, Vec<ModalityTokenCount>> =
+        gemini::CANDIDATES_TOKENS_DETAILS.on();
+    /// Gemini's [`TOOL_USE_PROMPT_TOKENS_DETAILS`](gemini::TOOL_USE_PROMPT_TOKENS_DETAILS)
+    /// on Vertex AI.
+    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: BoundExtra<VertexExt, Vec<ModalityTokenCount>> =
+        gemini::TOOL_USE_PROMPT_TOKENS_DETAILS.on();
+    /// Gemini's [`PROMPT_FEEDBACK`](gemini::PROMPT_FEEDBACK) on Vertex AI.
+    pub const PROMPT_FEEDBACK: BoundExtra<VertexExt, PromptFeedback> = gemini::PROMPT_FEEDBACK.on();
+    /// Gemini's [`SAFETY_RATINGS`](gemini::SAFETY_RATINGS) on Vertex AI.
+    pub const SAFETY_RATINGS: BoundExtra<VertexExt, Vec<SafetyRating>> =
+        gemini::SAFETY_RATINGS.on();
+    /// Gemini's [`FINISH_MESSAGE`](gemini::FINISH_MESSAGE) on Vertex AI.
+    pub const FINISH_MESSAGE: BoundExtra<VertexExt, String> = gemini::FINISH_MESSAGE.on();
     /// `citationMetadata.citations` of the candidate.
-    pub citations: Option<Vec<VertexCitation>>,
-    /// `groundingMetadata` of the candidate.
-    pub grounding_metadata: Option<GroundingMetadata>,
-    /// `urlContextMetadata` of the candidate.
-    pub url_context_metadata: Option<UrlContextMetadata>,
-    /// `avgLogprobs` of the candidate.
-    pub avg_logprobs: Option<f64>,
-    /// `logprobsResult` of the candidate.
-    pub logprobs_result: Option<LogprobsResult>,
-}
-
-impl ReplyExtras for VertexExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if api.as_str() != API {
-            return Err(serde_json::Error::custom(format!(
-                "Vertex AI returns no `{}` reply",
-                api.as_str()
-            )));
-        }
-        // The reply is a GenerateContent document, as rig keeps it.
-        let shared = GeminiExtras::from_reply(&Api::from_static("gemini.generate_content"), raw)?;
-        let own: VertexReply = rig_core::json_utils::from_value(raw)?;
-        let candidate = own.candidates.into_iter().next();
-        Ok(Self {
-            model_version: shared.model_version,
-            response_id: shared.response_id,
-            create_time: own.create_time,
-            traffic_type: own.usage_metadata.and_then(|usage| usage.traffic_type),
-            prompt_tokens_details: shared.prompt_tokens_details,
-            cache_tokens_details: shared.cache_tokens_details,
-            candidates_tokens_details: shared.candidates_tokens_details,
-            tool_use_prompt_tokens_details: shared.tool_use_prompt_tokens_details,
-            prompt_feedback: shared.prompt_feedback,
-            safety_ratings: shared.safety_ratings,
-            finish_message: shared.finish_message,
-            citations: candidate
-                .and_then(|candidate| candidate.citation_metadata)
-                .and_then(|metadata| metadata.citations),
-            grounding_metadata: shared.grounding_metadata,
-            url_context_metadata: shared.url_context_metadata,
-            avg_logprobs: shared.avg_logprobs,
-            logprobs_result: shared.logprobs_result,
-        })
-    }
-}
-
-/// The parts of a Vertex AI reply only Vertex AI returns.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VertexReply {
-    create_time: Option<String>,
-    usage_metadata: Option<VertexUsage>,
-    #[serde(default)]
-    candidates: Vec<VertexCandidate>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VertexUsage {
-    traffic_type: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VertexCandidate {
-    citation_metadata: Option<VertexCitationMetadata>,
-}
-
-#[derive(Deserialize)]
-struct VertexCitationMetadata {
-    citations: Option<Vec<VertexCitation>>,
+    pub const CITATIONS: Extra<Vertex, Vec<VertexCitation>> = Extra::new(
+        Vertex(()),
+        &["candidates", "0", "citationMetadata", "citations"],
+    );
+    /// Gemini's [`GROUNDING_METADATA`](gemini::GROUNDING_METADATA) on Vertex
+    /// AI.
+    pub const GROUNDING_METADATA: BoundExtra<VertexExt, GroundingMetadata> =
+        gemini::GROUNDING_METADATA.on();
+    /// Gemini's [`URL_CONTEXT_METADATA`](gemini::URL_CONTEXT_METADATA) on
+    /// Vertex AI.
+    pub const URL_CONTEXT_METADATA: BoundExtra<VertexExt, UrlContextMetadata> =
+        gemini::URL_CONTEXT_METADATA.on();
+    /// Gemini's [`AVG_LOGPROBS`](gemini::AVG_LOGPROBS) on Vertex AI.
+    pub const AVG_LOGPROBS: BoundExtra<VertexExt, f64> = gemini::AVG_LOGPROBS.on();
+    /// Gemini's [`LOGPROBS_RESULT`](gemini::LOGPROBS_RESULT) on Vertex AI.
+    pub const LOGPROBS_RESULT: BoundExtra<VertexExt, LogprobsResult> = gemini::LOGPROBS_RESULT.on();
 }
 
 /// A source a Vertex AI candidate recites.

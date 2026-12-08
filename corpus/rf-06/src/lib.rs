@@ -310,13 +310,16 @@ impl Gem {
             .await
             .map_err(|error| GemError::from_report(&error.report(), String::new()))?;
         if response.finish_reason() == Some(FinishReason::ContentFilter) {
-            let extras = response.extras_lossy::<grpc::GeminiGrpcExt>();
             return Err(GemError::Blocked {
-                reason: extras
-                    .finish_message
+                reason: response
+                    .extra(grpc::reply::FINISH_MESSAGE)
+                    .ok()
+                    .flatten()
                     .unwrap_or_else(|| "content filter".to_owned()),
-                categories: extras
-                    .safety_ratings
+                categories: response
+                    .extra(grpc::reply::SAFETY_RATINGS)
+                    .ok()
+                    .flatten()
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|rating| rating.blocked == Some(true))

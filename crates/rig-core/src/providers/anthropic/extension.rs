@@ -22,9 +22,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use super::wire::MESSAGES_API;
-use crate::completion::{
-    IntoOpt, Opt, OptionSchema, ProviderExtension, ReplyExtras, SHARED, Supports,
-};
+use crate::completion::{IntoOpt, Opt, OptionSchema, ProviderExtension, SHARED, Supports};
 use crate::message::Api;
 
 /// The `anthropic-beta` flag fast mode needs.
@@ -48,7 +46,7 @@ pub struct AnthropicExt;
 
 impl ProviderExtension for AnthropicExt {
     const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Extras = AnthropicExtras;
+    type Extras = ();
 }
 
 /// Anthropic's request keys. The Messages API is its one route, so every
@@ -309,32 +307,68 @@ impl McpServer {
     }
 }
 
-/// The fields of an Anthropic Messages reply rig does not normalize. Each
-/// is `None` when the reply leaves it out.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AnthropicExtras {
+/// The reply fields of the Messages API. A gateway speaking the Messages
+/// format reads them on that route.
+#[derive(Clone, Copy, Debug)]
+pub struct AnthropicReply(());
+
+impl Supports<AnthropicReply> for AnthropicExt {
+    const SECTION: &'static str = "anthropic.messages";
+}
+
+impl OptionSchema for AnthropicReply {
+    type Provider = AnthropicExt;
+}
+
+/// The fields of an Anthropic Messages reply rig does not normalize, read
+/// with [`CompletionResponse::extra`](crate::completion::CompletionResponse::extra).
+pub mod reply {
+    use serde_json::Value;
+
+    use super::{AnthropicReply, CacheCreation, Container, ServerToolUse, StopDetails};
+    use crate::completion::Extra;
+
     /// `stop_reason`, verbatim.
-    pub stop_reason: Option<String>,
+    pub const STOP_REASON: Extra<AnthropicReply, String> =
+        Extra::new(AnthropicReply(()), &["stop_reason"]);
     /// `stop_sequence`: the stop sequence the turn ended on.
-    pub stop_sequence: Option<String>,
+    pub const STOP_SEQUENCE: Extra<AnthropicReply, String> =
+        Extra::new(AnthropicReply(()), &["stop_sequence"]);
     /// `stop_details`: why a refusal was declined.
-    pub stop_details: Option<StopDetails>,
+    pub const STOP_DETAILS: Extra<AnthropicReply, StopDetails> =
+        Extra::new(AnthropicReply(()), &["stop_details"]);
     /// `usage.cache_creation`: the cache writes per lifetime.
-    pub cache_creation: Option<CacheCreation>,
+    pub const CACHE_CREATION: Extra<AnthropicReply, CacheCreation> =
+        Extra::new(AnthropicReply(()), &["usage", "cache_creation"]);
     /// `usage.service_tier`: `standard`, `priority` or `batch`.
-    pub service_tier: Option<String>,
+    pub const SERVICE_TIER: Extra<AnthropicReply, String> =
+        Extra::new(AnthropicReply(()), &["usage", "service_tier"]);
     /// `usage.inference_geo`: where inference ran.
-    pub inference_geo: Option<String>,
+    pub const INFERENCE_GEO: Extra<AnthropicReply, String> =
+        Extra::new(AnthropicReply(()), &["usage", "inference_geo"]);
     /// `usage.speed`: the speed the reply ran at.
-    pub speed: Option<String>,
+    pub const SPEED: Extra<AnthropicReply, String> =
+        Extra::new(AnthropicReply(()), &["usage", "speed"]);
     /// `usage.server_tool_use`: the server tools' request counts.
-    pub server_tool_use: Option<ServerToolUse>,
+    pub const SERVER_TOOL_USE: Extra<AnthropicReply, ServerToolUse> =
+        Extra::new(AnthropicReply(()), &["usage", "server_tool_use"]);
     /// `container`: the code-execution container the reply ran in.
-    pub container: Option<Container>,
+    pub const CONTAINER: Extra<AnthropicReply, Container> =
+        Extra::new(AnthropicReply(()), &["container"]);
     /// The model a leading `fallback` block switched to, when the request
     /// was refused and re-run on another model.
-    pub fallback_model: Option<String>,
+    pub const FALLBACK_MODEL: Extra<AnthropicReply, String> =
+        Extra::with_decoder(AnthropicReply(()), &["content", "0"], fallback_model);
+
+    fn fallback_model(block: &Value) -> Result<Option<String>, serde_json::Error> {
+        if block.get("type").and_then(Value::as_str) != Some("fallback") {
+            return Ok(None);
+        }
+        Ok(block
+            .pointer("/to/model")
+            .and_then(Value::as_str)
+            .map(str::to_owned))
+    }
 }
 
 /// Why a reply was refused.
@@ -384,65 +418,6 @@ pub struct Container {
     /// When it expires, as an RFC 3339 time.
     #[serde(default)]
     pub expires_at: String,
-}
-
-/// The reply fields [`AnthropicExtras`] reads.
-#[derive(Deserialize)]
-struct Reply {
-    stop_reason: Option<String>,
-    stop_sequence: Option<String>,
-    stop_details: Option<StopDetails>,
-    usage: Option<ReplyUsage>,
-    container: Option<Container>,
-    /// Read for its shape only; the first block is read from the reply.
-    #[serde(default, rename = "content")]
-    _content: Vec<serde::de::IgnoredAny>,
-}
-
-#[derive(Default, Deserialize)]
-struct ReplyUsage {
-    cache_creation: Option<CacheCreation>,
-    service_tier: Option<String>,
-    inference_geo: Option<String>,
-    speed: Option<String>,
-    server_tool_use: Option<ServerToolUse>,
-}
-
-impl ReplyExtras for AnthropicExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if api.as_str() != MESSAGES_API {
-            return Err(serde::de::Error::custom(format!(
-                "Anthropic extras read a Messages reply, not one from `{api}`"
-            )));
-        }
-        let Reply {
-            stop_reason,
-            stop_sequence,
-            stop_details,
-            usage,
-            container,
-            _content,
-        } = crate::json_utils::from_value::<Reply>(raw)?;
-        let usage = usage.unwrap_or_default();
-        let fallback_model = raw
-            .pointer("/content/0")
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("fallback"))
-            .and_then(|block| block.pointer("/to/model"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        Ok(Self {
-            stop_reason,
-            stop_sequence,
-            stop_details,
-            cache_creation: usage.cache_creation,
-            service_tier: usage.service_tier,
-            inference_geo: usage.inference_geo,
-            speed: usage.speed,
-            server_tool_use: usage.server_tool_use,
-            container,
-            fallback_model,
-        })
-    }
 }
 
 /// The reply fields every Messages-format dialect returns, which the

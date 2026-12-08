@@ -1,8 +1,8 @@
 //! Reads provider-specific reply fields from a hook.
 //!
-//! `extras::<OpenAiExt>()` reads typed extras such as OpenAI's
-//! `system_fingerprint` and `service_tier` from the provider's reply, and returns
-//! `None` for another provider's. The whole reply is also on
+//! `extra(key)` reads one typed reply field, such as OpenAI's
+//! `system_fingerprint` or `service_tier`, from the provider's reply, and
+//! returns `None` for another provider's. The whole reply is also on
 //! `CompletionResponse::raw`, which an `on_outcome` hook sees for a completion on
 //! both the blocking and the streamed surface, rebuilt from the chunks when
 //! streaming. The hook below runs unchanged on both.
@@ -18,26 +18,27 @@ use rig_agent::{
     prelude::*,
 };
 use rig_core::providers::openai;
-use rig_core::providers::openai::extension::OpenAiExt;
+use rig_core::providers::openai::extension::{OpenAiExt, reply};
 use rig_core::providers::openai::{OpenAIConfig, Route};
 
 /// Prints the OpenAI-only fields of every completed call.
 struct PrintOpenAiFields;
 
 impl AgentHook for PrintOpenAiFields {
-    /// The extras read the Chat Completions reply document on both surfaces.
+    /// The keys read the Chat Completions reply document on both surfaces.
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let Some(response) = event.completion() else {
             return OutcomeAction::proceed();
         };
-        let (system_fingerprint, service_tier) = match response.extras::<OpenAiExt>() {
-            Some(Ok(extras)) => (extras.system_fingerprint, extras.service_tier),
-            Some(Err(error)) => {
-                println!("  the OpenAI reply did not decode: {error}");
-                (None, None)
-            }
-            None => (None, None),
+        let read = |key| {
+            response.extra(key).unwrap_or_else(|error| {
+                println!("  the OpenAI field did not decode: {error}");
+                None
+            })
         };
+        // Bound, keys of two schemas are one type the closure takes.
+        let system_fingerprint = read(reply::SYSTEM_FINGERPRINT.on::<OpenAiExt>());
+        let service_tier = read(reply::SERVICE_TIER.on::<OpenAiExt>());
         println!(
             "  streamed {} · id {:?} · system_fingerprint {:?} · service_tier {:?}",
             ctx.is_streaming(),

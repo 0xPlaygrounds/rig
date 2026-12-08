@@ -10,7 +10,6 @@ use super::*;
 use crate::completion::{CompletionRequest, OnUnsupported, ProviderOptions, Reasoning};
 use crate::providers::openai::completion::{GPT_4_1_MINI, GPT_6_SOL};
 use crate::providers::openai::wire::{OPENAI, OpenAIConfig};
-use crate::providers::openrouter::extension::OpenRouterExt;
 use crate::test_utils::TraceCapture;
 use crate::test_utils::provider_extensions::{
     assert_keys_reserve_no_leaf, body_of, encoded_body, recorded_reply, reply_of,
@@ -183,19 +182,25 @@ async fn chat_extras_from_a_unary_recording() {
         recorded_reply("openai", "corpus_matrix_chat/output_tool_thinking", 0),
     )
     .await;
-    let extras = reply
-        .extras::<OpenAiExt>()
-        .unwrap_or_else(|| panic!("an OpenAI reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.service_tier.as_deref(), Some("default"));
-    assert_eq!(extras.system_fingerprint, None);
-    let completion = extras.completion_tokens_details.unwrap_or_default();
+    assert_eq!(
+        read(&reply, reply::SERVICE_TIER).as_deref(),
+        Some("default")
+    );
+    assert_eq!(read(&reply, reply::SYSTEM_FINGERPRINT), None);
+    let completion = read(&reply, reply::COMPLETION_TOKENS_DETAILS).unwrap_or_default();
     assert_eq!(completion.reasoning_tokens, Some(64));
     assert_eq!(completion.accepted_prediction_tokens, Some(0));
-    let prompt = extras.prompt_tokens_details.unwrap_or_default();
+    let prompt = read(&reply, reply::PROMPT_TOKENS_DETAILS).unwrap_or_default();
     assert_eq!(prompt.cached_tokens, Some(0));
     assert_eq!(prompt.audio_tokens, Some(0));
-    assert!(reply.extras::<OpenRouterExt>().is_none());
+    assert_eq!(read(&reply, reply::REASONING_EFFORT), None);
+}
+
+fn read<K: crate::completion::ExtraKey>(
+    reply: &crate::completion::CompletionResponse,
+    key: K,
+) -> Option<K::Value> {
+    reply.extra(key).unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// The shared keys serialize under `"*"`, and no section is sent for a
@@ -219,27 +224,18 @@ fn the_shared_section_serializes_under_the_shared_key() {
 }
 
 /// A compatible server's text `reasoning` gives no reasoning fields rather
-/// than failing the whole view, and a reply with no envelope fields reads
-/// all `None`.
+/// than failing a read.
 #[test]
 fn a_text_reasoning_reads_as_no_reasoning() {
-    let api = Api::from_static("openai.responses");
-    let extras = OpenAiExtras::from_reply(
-        &api,
-        &json!({"reasoning": "thought about it", "service_tier": "flex", "output": []}),
-    )
-    .expect("the view reads");
-    assert_eq!(
-        extras,
-        OpenAiExtras {
-            service_tier: Some("flex".to_owned()),
-            ..OpenAiExtras::default()
-        }
+    let reply = crate::completion::CompletionResponse::new(
+        Vec::new(),
+        crate::completion::Usage::new(),
+        crate::message::Origin::new("openai.responses", OpenAiExt::PROVIDER, "gpt-5"),
+        json!({"reasoning": "thought about it", "service_tier": "flex", "output": []}),
     );
-    assert_eq!(
-        OpenAiExtras::from_reply(&api, &json!({})).expect("the view reads"),
-        OpenAiExtras::default()
-    );
+    assert_eq!(read(&reply, reply::SERVICE_TIER).as_deref(), Some("flex"));
+    assert_eq!(read(&reply, reply::REASONING_EFFORT), None);
+    assert_eq!(read(&reply, reply::PHASES), None);
 }
 
 /// A stream's `raw` is the unary document, so the extras of the recorded
@@ -248,13 +244,16 @@ fn a_text_reasoning_reads_as_no_reasoning() {
 async fn chat_extras_read_alike_from_a_recorded_stream() {
     use crate::test_utils::provider_extensions::{recorded_reply, streamed_reply_of};
 
-    let read = |reply: crate::completion::CompletionResponse| {
-        reply
-            .extras::<OpenAiExt>()
-            .unwrap_or_else(|| panic!("an OpenAI reply"))
-            .unwrap_or_else(|error| panic!("{error}"))
+    let fields = |reply: crate::completion::CompletionResponse| {
+        (
+            read(&reply, reply::SERVICE_TIER),
+            read(&reply, reply::SYSTEM_FINGERPRINT),
+            read(&reply, reply::PROMPT_TOKENS_DETAILS),
+            read(&reply, reply::COMPLETION_TOKENS_DETAILS),
+            read(&reply, reply::ANNOTATIONS),
+        )
     };
-    let streamed = read(
+    let streamed = fields(
         streamed_reply_of(
             chat_wire("gpt-4.1-nano"),
             recorded_reply(
@@ -265,7 +264,7 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
         )
         .await,
     );
-    let unary = read(
+    let unary = fields(
         reply_of(
             chat_wire("gpt-4.1-nano"),
             recorded_reply("openai", "raw_capture_matrix/chat_raw_round_trips_typed", 0),
@@ -273,7 +272,7 @@ async fn chat_extras_read_alike_from_a_recorded_stream() {
         .await,
     );
     assert_eq!(streamed, unary);
-    assert_eq!(streamed.service_tier.as_deref(), Some("default"));
+    assert_eq!(streamed.0.as_deref(), Some("default"));
 }
 
 /// A gateway that speaks OpenAI's Chat format under its own key.
@@ -281,7 +280,7 @@ struct GatewayExt;
 
 impl ProviderExtension for GatewayExt {
     const PROVIDER: &'static str = "gateway";
-    type Extras = OpenAiExtras;
+    type Extras = ();
 }
 
 impl Supports<OpenAiChat> for GatewayExt {

@@ -667,6 +667,55 @@ fn extras_are_read_only_from_the_providers_own_reply() {
     assert!(reply.extras::<Other>().is_none());
 }
 
+const COST: Extra<FakeShared, f64> = Extra::new(FakeShared(()), &["usage", "cost"]);
+const FIRST_TAG: Extra<FakeShared, String> = Extra::new(FakeShared(()), &["tags", "0"]);
+const ALL_TAGS: Extra<FakeShared, Vec<String>> = Extra::new(FakeShared(()), &["tags"]);
+const CHAT_ONLY: Extra<FakeChat, String> = Extra::new(FakeChat(()), &["usage", "cost"]);
+const TAG_COUNT: Extra<FakeShared, usize> =
+    Extra::with_decoder(FakeShared(()), &["tags"], |tags| {
+        Ok(tags.as_array().map(Vec::len))
+    });
+
+/// A reply key reads its one field of its own provider's reply on its own
+/// routes: `None` for another provider, another route, or an absent,
+/// `null` or empty value, and an error for a value of another type.
+#[test]
+fn a_reply_key_reads_its_field_of_its_providers_reply_on_its_routes() {
+    let own = reply(
+        "fake",
+        json!({"usage": {"cost": 0.25}, "tags": ["a", "b"], "other": "broken"}),
+    );
+    assert_eq!(own.extra(COST).ok().flatten(), Some(0.25));
+    assert_eq!(own.extra(COST.on::<Fake>()).ok().flatten(), Some(0.25));
+    assert_eq!(own.extra(FIRST_TAG).ok().flatten().as_deref(), Some("a"));
+    assert_eq!(own.extra(TAG_COUNT).ok().flatten(), Some(2));
+    assert_eq!(own.extra(CHAT_ONLY).ok().flatten(), None);
+    assert!(matches!(own.extra(COST.on::<Other>()), Ok(None)));
+    assert_eq!(
+        reply("other", json!({"usage": {"cost": 0.5}}))
+            .extra(COST.on::<Other>())
+            .ok()
+            .flatten(),
+        Some(0.5)
+    );
+
+    for raw in [
+        json!({}),
+        json!({"usage": null}),
+        json!({"usage": {"cost": null}}),
+    ] {
+        assert_eq!(reply("fake", raw).extra(COST).ok().flatten(), None);
+    }
+    let empty = reply("fake", json!({"tags": []}));
+    assert_eq!(empty.extra(ALL_TAGS).ok().flatten(), None);
+    assert_eq!(empty.extra(FIRST_TAG).ok().flatten(), None);
+    assert!(
+        reply("fake", json!({"usage": {"cost": "free"}}))
+            .extra(COST)
+            .is_err()
+    );
+}
+
 #[test]
 fn extras_of_the_wrong_shape_are_an_error() {
     let reply = reply("fake", json!({"cost": "free"}));
