@@ -55,8 +55,8 @@ pub mod prelude {
     pub use crate::agent::{
         ActiveTurn, Agent, AgentId, CacheKey, CallOf, Calls, ContextStale, Conversation,
         EffectParent, LastUsage, Notice, NoticeLevel, Partial, PartialCall, RunTools, Spawned,
-        SpawnedBy, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess, Turn, TurnOf,
-        TurnOutcome,
+        SpawnedBy, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure,
+        TurnOf, TurnOutcome,
     };
     pub use crate::fork::{AgentForked, ForkAgent, ForkError, ForkResult};
     pub use crate::inbox::{
@@ -96,6 +96,7 @@ pub mod prelude {
         MessageId, RequestId, STOPPED, Spliced, StopCause, TurnEnd, TurnRecord,
     };
     pub use rig_core::effect::Decider;
+    pub use rig_core::error::FailureClass;
     pub use rig_core::message::{self, AssistantContent, AssistantMessage, ToolCall, UserContent};
     pub use rig_core::now_ms;
     pub use rig_core::streaming::{Part, PartKind, StreamEvent};

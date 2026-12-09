@@ -11,13 +11,15 @@ use std::process::Command;
 use std::sync::Arc;
 
 use rig_harness::rig_core::completion::{Effort, FinishReason, Usage};
+use rig_harness::rig_core::error::ErrorReport;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::harness::{
     ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer,
-    ToolChannel, arm, parse_effort, parse_usage, spawn, spawn_driver, sum_io,
+    ToolChannel, arm, failure, parse_effort, parse_usage, refusal, signed_out, spawn, spawn_driver,
+    sum_io,
 };
 use crate::rpc::{
     Incoming, RpcError, Transport, incoming, method_not_found, parse_response, positive_u32,
@@ -584,7 +586,7 @@ pub(crate) async fn converse<R, W>(
     mut prompts: mpsc::UnboundedReceiver<Prompt>,
     mut steers: mpsc::UnboundedReceiver<Steer>,
     mut stops: mpsc::UnboundedReceiver<u64>,
-) -> Result<(), String>
+) -> Result<(), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -594,7 +596,7 @@ where
     let (session, mut system, effort_config) =
         tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(peer, &opening))
             .await
-            .map_err(|_| "it did not finish starting in time".to_owned())??;
+            .map_err(|_| failure("it did not finish starting in time"))??;
 
     // The number of the prompt being answered, and of the last one stopped.
     let (mut turn, mut stopped) = (0u64, 0u64);
@@ -631,7 +633,7 @@ where
                 Ok(_) => current_effort = prompt.effort,
                 Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
                 Err(refused) => {
-                    let _ = peer.events.send(Event::Done(Err(refused.to_string())));
+                    let _ = peer.events.send(Event::Done(Err(rpc_failure(refused))));
                     continue;
                 }
             }
@@ -665,7 +667,7 @@ where
                 peer.count(&result);
                 match result.get("stopReason").and_then(Value::as_str) {
                     Some("max_tokens") => Event::Done(Ok(FinishReason::Length)),
-                    Some("refusal") => Event::Done(Err("the model refused to answer".to_owned())),
+                    Some("refusal") => Event::Done(Err(refusal())),
                     Some("cancelled") => Event::Stopped,
                     _ => Event::Done(Ok(FinishReason::Stop)),
                 }
@@ -673,10 +675,23 @@ where
             Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
             Err(refused) => {
                 peer.counted = false;
-                Event::Done(Err(refused.to_string()))
+                Event::Done(Err(rpc_failure(refused)))
             }
         };
         let _ = peer.events.send(done);
+    }
+}
+
+/// The failure an agent's error response reports: rejected credentials
+/// when it asks for a sign-in ([`AUTH_REQUIRED`]), else its message and
+/// code, which classify nothing.
+fn rpc_failure(why: RpcError) -> ErrorReport {
+    match why {
+        RpcError::Refused {
+            code: AUTH_REQUIRED,
+            ..
+        } => signed_out(why.to_string()),
+        why => why.into(),
     }
 }
 
@@ -685,14 +700,14 @@ where
 async fn handshake<R, W>(
     peer: &mut Peer<R, W>,
     opening: &Opening,
-) -> Result<(String, Option<String>, EffortConfig), String>
+) -> Result<(String, Option<String>, EffortConfig), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let failed = |what: &str| {
         let what = what.to_owned();
-        move |why: RpcError| format!("{what}: {why}")
+        move |why: RpcError| failure(format!("{what}: {why}"))
     };
     let agent = peer.agent.clone();
     let mut hello = json!({
@@ -741,7 +756,7 @@ where
             } else if initialized.pointer("/agentCapabilities/loadSession") == Some(&true.into()) {
                 "session/load"
             } else {
-                return Err("it cannot go on from a saved session".to_owned());
+                return Err(failure("it cannot go on from a saved session"));
             }
         }
         _ => "session/new",
@@ -752,12 +767,19 @@ where
             code: AUTH_REQUIRED,
             ..
         }) => {
-            let not_signed_in = || format!("it is not signed in: run `{}`", agent.login_hint());
+            let not_signed_in =
+                || signed_out(format!("it is not signed in: run `{}`", agent.login_hint()));
             let method = agent.sign_in(&initialized).ok_or_else(not_signed_in)?;
             peer.request("authenticate", json!({ "methodId": method }))
                 .await
                 .map_err(|_| not_signed_in())?;
-            peer.request(open, new).await
+            match peer.request(open, new).await {
+                Err(RpcError::Refused {
+                    code: AUTH_REQUIRED,
+                    ..
+                }) => return Err(not_signed_in()),
+                opened => opened,
+            }
         }
         opened => opened,
     }
@@ -768,10 +790,10 @@ where
         .get("sessionId")
         .and_then(Value::as_str)
         .or(opening.resume.as_deref())
-        .ok_or("it opened a session without an id")?
+        .ok_or_else(|| failure("it opened a session without an id"))?
         .to_owned();
     let _ = peer.events.send(Event::Saved(session.clone()));
-    agent.opened(opening)?;
+    agent.opened(opening).map_err(failure)?;
     if let Some(window) = model_context_window(&opened, &opening.model) {
         let _ = peer.events.send(Event::Context(ContextSnapshot {
             used: None,

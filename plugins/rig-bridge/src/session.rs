@@ -29,7 +29,7 @@ use rig_harness::rig_core::completion::{
 };
 use rig_harness::rig_core::conversation::STOPPED;
 use rig_harness::rig_core::effect::{self, EffectKind, FamilyDescriptor, HandlerDescriptor};
-use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
+use rig_harness::rig_core::error::{ErrorKind, ErrorReport, FailureClass};
 use rig_harness::rig_core::message::{
     Api, CallId, DocumentSourceKind, Image, MimeType, Origin, ToolResult, ToolResultContent,
     UserContent,
@@ -43,7 +43,7 @@ use tokio::time::Instant;
 use crate::commands::BridgeSignal;
 use crate::harness::{
     Call, ContextSnapshot, Event, Harness, Launch, Outcome, Part, Prompt, Running, Steer, Vendor,
-    lock,
+    failure, lock,
 };
 use crate::mcp::McpHost;
 use crate::saved::{self, Record, Reply as Replied, SessionDir, Stand};
@@ -477,9 +477,7 @@ impl Serve for Model {
                         return;
                     }
                     Wrote::Failed(why) => {
-                        let _ = writer
-                            .error(ErrorReport::new(ErrorKind::Provider, why))
-                            .await;
+                        let _ = writer.error(why).await;
                         return;
                     }
                 };
@@ -532,7 +530,7 @@ enum Wrote {
     Reasoning(String),
     Call { name: String, arguments: Value },
     Finish(Box<Finish>),
-    Failed(String),
+    Failed(ErrorReport),
 }
 
 impl Model {
@@ -551,7 +549,7 @@ impl Model {
         &self,
         request: &CompletionRequest,
         out: &mpsc::UnboundedSender<Wrote>,
-    ) -> Option<Result<Finish, String>> {
+    ) -> Option<Result<Finish, ErrorReport>> {
         let (system, history) = split(&request.chat_history);
         let setup = Setup {
             program: self.program.clone(),
@@ -565,7 +563,7 @@ impl Model {
         // one dropped here would be ended in the middle of its turn.
         let (mut session, mut warm) = match self.open(&setup, &history).await {
             Ok(opened) => opened,
-            Err(why) => return Some(Err(why)),
+            Err(why) => return Some(Err(failure(why))),
         };
         // Collect what this reply says separately so a refused prompt leaves
         // `session.last_reply` untouched.
@@ -610,7 +608,7 @@ impl Model {
                 // Transparently recover once if a session that was gone on
                 // in fails before streaming any output (e.g. corrupt session
                 // state or sudden exit).
-                Some(Err(Failed::Ended(why))) if warm && !emitted && !is_non_recoverable(&why) => {
+                Some(Err(Failed::Ended(why))) if warm && !emitted && reopens(&why) => {
                     self.bridge.record_note(
                         self.vendor,
                         format!("restarted warm session after error before output: {why}"),
@@ -620,7 +618,7 @@ impl Model {
                     said = Said::default();
                     session = match self.start(setup.clone(), &history).await {
                         Ok(session) => session,
-                        Err(why) => return Some(Err(why)),
+                        Err(why) => return Some(Err(failure(why))),
                     };
                 }
                 Some(Err(Failed::Ended(why))) => return Some(Err(why)),
@@ -859,13 +857,20 @@ pub(crate) fn process_alive(_pid: u32) -> bool {
     true
 }
 
-/// Errors on a warm prompt that represent deterministic rejections or
-/// cancellation rather than stale-session corruption and should not be retried.
-fn is_non_recoverable(why: &str) -> bool {
-    matches!(
-        why,
-        "the model refused to answer" | STOPPED_TURN | "the tool server closed"
-    )
+/// Whether a warm session's failure before any output may be its own stale
+/// state, which a new session clears: a broken connection, a timeout of its
+/// own, or a failure no code or status classifies. One that names its
+/// meaning (a rate limit, an overload, a spent quota, rejected credentials,
+/// a refusal, a cancellation, an overflow, a timeout the provider answered
+/// with its status) meets a new session the same way, and the kernel's
+/// retry and compaction own it.
+fn reopens(why: &ErrorReport) -> bool {
+    match why.failure_class() {
+        FailureClass::Transport => true,
+        FailureClass::Timeout => why.http_status.is_none(),
+        FailureClass::Final => why.code.is_none() && why.http_status.is_none(),
+        _ => false,
+    }
 }
 
 /// Why a reply failed whose turn the harness says was stopped, not by Rig.
@@ -875,14 +880,15 @@ const STOPPED_TURN: &str = "the turn was stopped";
 enum Failed {
     /// The harness did not take the request's prompt and is as it was
     /// before it: the session can take the next.
-    Refused(String),
+    Refused(ErrorReport),
     /// The session cannot go on.
-    Ended(String),
+    Ended(ErrorReport),
 }
 
-impl From<String> for Failed {
-    fn from(why: String) -> Self {
-        Self::Ended(why)
+impl Failed {
+    /// The session cannot go on, for `why`, which classifies nothing.
+    fn ended(why: &str) -> Self {
+        Self::Ended(failure(why))
     }
 }
 
@@ -1340,10 +1346,10 @@ impl Session {
                     // A turn that ends with calls open gave them up: Rig
                     // must not run them for a harness that no longer waits.
                     Some(Event::Done(Ok(_))) if !self.open.is_empty() => {
-                        return Err("the harness ended its turn before its tools answered".to_owned().into());
+                        return Err(Failed::ended("the harness ended its turn before its tools answered"));
                     }
                     Some(Event::Done(Ok(_))) if !self.queued.is_empty() => {
-                        self.send(Next::Prompt(Vec::new())).await?;
+                        self.send(Next::Prompt(Vec::new())).await.map_err(|why| Failed::ended(&why))?;
                         self.prompts = self.prompts.saturating_add(1);
                         apart = !said.text.is_empty();
                         went_on = true;
@@ -1357,13 +1363,16 @@ impl Session {
                     Some(Event::Refused(why)) if !*emitted && !went_on => {
                         return Err(Failed::Refused(why));
                     }
-                    Some(Event::Done(Err(why)) | Event::Refused(why)) => return Err(why.into()),
-                    Some(Event::Stopped) => return Err(STOPPED_TURN.to_owned().into()),
-                    None => return Err("the harness exited before it answered".to_owned().into()),
+                    Some(Event::Done(Err(why)) | Event::Refused(why)) => return Err(Failed::Ended(why)),
+                    Some(Event::Stopped) => {
+                        return Err(Failed::Ended(ErrorReport::new(ErrorKind::Cancelled, STOPPED_TURN)));
+                    }
+                    None => return Err(Failed::ended("the harness exited before it answered")),
                 },
                 call = self.running.tools.recv() => {
                     let Some(Call { name, arguments, answer }) = call else {
-                        return Err("the tool server closed".to_owned().into());
+                        // Rig's side of the session went away: not the session's state.
+                        return Err(Failed::Ended(ErrorReport::new(ErrorKind::Cancelled, "the tool server closed")));
                     };
                     *emitted = true;
                     said.calls.push((name.clone(), arguments.clone()));

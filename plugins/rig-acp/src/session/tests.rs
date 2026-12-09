@@ -137,7 +137,13 @@ fn a_prompt_ends_as_its_last_turn_did_and_a_plugins_stop_is_no_cancel() {
     let exit = StopCause::Exit("the run ended".to_owned());
     assert_eq!(stopped(&exit), acp::StopReason::Cancelled);
     assert_eq!(stop(false, None), Some(acp::StopReason::EndTurn));
-    assert!(stop_reason(false, Some(&TurnOutcome::Failed("why".to_owned()))).is_err());
+    assert!(
+        stop_reason(
+            false,
+            Some(&TurnOutcome::Failed(TurnFailure::final_failure("why")))
+        )
+        .is_err()
+    );
 }
 
 #[test]

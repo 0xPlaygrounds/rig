@@ -138,12 +138,14 @@ for), rig drops that attempt, runs none of its tool calls, compacts and
 sends the request once more.
 
 - When there is nothing to compact, or that summary fails or is cancelled,
-  the turn stops there with a notice. The user's prompt and its attachments
-  stay in the conversation.
+  the turn fails there with a notice, as a failure that sending the same
+  request again does not fix (`failure_class` `final`). The user's prompt
+  and its attachments stay in the conversation.
 - A reply cut short that is left out stays in the saved session, where no
   request sends it.
-- One request is recovered once. A second refusal fails the turn, until a
-  message of yours goes into the turn or a whole reply comes.
+- One request is recovered once. A second refusal fails the turn, also as
+  `final`, until a message of yours goes into the turn or a whole reply
+  comes.
 
 ### When a summary fails
 

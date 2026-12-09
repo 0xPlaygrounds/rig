@@ -500,7 +500,7 @@ fn finished(conversation: &Conversation) -> (String, bool) {
             let none = "Failed: the subagent ended without a final message.";
             return (answer.unwrap_or_else(|| failed(none)), false);
         }
-        Some(TurnEnd::Failed { why }) => return (failed(&format!("Failed: {why}")), false),
+        Some(TurnEnd::Failed { why, .. }) => return (failed(&format!("Failed: {why}")), false),
         Some(TurnEnd::Stopped { by, .. }) => by,
         None => Some(StopCause::Restarted),
     };

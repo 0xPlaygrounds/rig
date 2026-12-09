@@ -904,9 +904,9 @@ fn a_held_summary_is_applied_as_reviewed_or_cancelled_and_a_blank_one_fails() {
 }
 
 /// A request refused as too long whose recovery does not go in, because its summary fails or
-/// there is nothing to compact, is dropped as pi omits it: the turn stops there with a notice of
-/// why, the provider's own reason for a failed summary included, and the user's prompt and its
-/// image stay in the conversation, not given back.
+/// there is nothing to compact, is dropped as pi omits it: the turn fails for good there with a
+/// notice of why, the provider's own reason for a failed summary included, and the user's prompt
+/// and its image stay in the conversation, not given back.
 #[test]
 fn a_refused_request_whose_recovery_does_not_go_in_keeps_the_prompt() {
     let refused = ProviderResponseError::without_status("invalid request: bad summary");
@@ -931,7 +931,8 @@ fn a_refused_request_whose_recovery_does_not_go_in_keeps_the_prompt() {
         });
         let ended = &app.world().resource::<Ended>().0;
         assert!(
-            matches!(ended.as_slice(), [TurnOutcome::Stopped(_)]),
+            matches!(ended.as_slice(), [TurnOutcome::Failed(failure)]
+                if failure.class() == FailureClass::Final && failure.keeps_prompt()),
             "{nothing}: {ended:?}"
         );
         let said = notices(&app);
@@ -1039,8 +1040,10 @@ fn overflow_recovery_follows_a_threshold_compaction_and_stops_when_disabled() {
             false => {
                 assert_eq!(sent(&model).len(), 1, "{:?}", notices(&app));
                 let ended = &app.world().resource::<Ended>().0;
+                // With no compaction to try, the overflow is the user's to act on.
                 assert!(
-                    matches!(ended.as_slice(), [TurnOutcome::Failed(_)]),
+                    matches!(ended.as_slice(), [TurnOutcome::Failed(failure)]
+                        if failure.class() == FailureClass::ContextOverflow),
                     "{ended:?}"
                 );
             }
@@ -1235,8 +1238,8 @@ fn what_compactions_replaced_stays_drawn_live_after_a_restart_and_in_a_fork() {
 }
 
 /// A reply cut short by the window is dropped before compaction is tried, as pi omits it: with
-/// nothing to summarize, or with the recovery summary cancelled by a reviewer, the turn stops
-/// there without the partial reply, the user's prompt and its image kept, as pi's run ends.
+/// nothing to summarize, or with the recovery summary cancelled by a reviewer, the turn fails for
+/// good there without the partial reply, the user's prompt and its image kept, as pi's run ends.
 #[test]
 fn a_reply_cut_short_is_dropped_when_recovery_does_not_go_through() {
     let cut = || {
@@ -1271,7 +1274,8 @@ fn a_reply_cut_short_is_dropped_when_recovery_does_not_go_through() {
         });
         let ended = &app.world().resource::<Ended>().0;
         assert!(
-            matches!(ended.as_slice(), [TurnOutcome::Stopped(_)]),
+            matches!(ended.as_slice(), [TurnOutcome::Failed(failure)]
+                if failure.class() == FailureClass::Final && failure.keeps_prompt()),
             "{cancel}: {ended:?}"
         );
         let live = serde_json::to_string(&entries(app.world(), agent)).unwrap_or_default();
@@ -1705,7 +1709,8 @@ fn a_second_refusal_after_recovery_is_not_compacted_again() {
     }
     let ended = &app.world().resource::<Ended>().0;
     assert!(
-        matches!(ended.as_slice(), [TurnOutcome::Failed(_)]),
+        matches!(ended.as_slice(), [TurnOutcome::Failed(failure)]
+            if failure.class() == FailureClass::Final),
         "{ended:?}"
     );
     assert_eq!(sent(&model).len(), 3, "{:?}", notices(&app));
@@ -2250,7 +2255,8 @@ fn new_user_input_allows_another_recovery_and_a_summary_does_not() {
             }
             false => {
                 assert!(
-                    matches!(ended.as_slice(), [TurnOutcome::Failed(_)]),
+                    matches!(ended.as_slice(), [TurnOutcome::Failed(failure)]
+                        if failure.class() == FailureClass::Final),
                     "{ended:?}"
                 );
                 assert_eq!(sent(&model).len(), 3, "{:?}", notices(&app));
@@ -2307,4 +2313,69 @@ fn the_output_clamp_drops_the_usage_when_a_prefix_is_added() {
             true => assert_eq!(asked, Some(8_000)),
         }
     }
+}
+
+/// A reply cut short again after the conversation was compacted for one fails the turn for good,
+/// keeping the prompt: the second reply never goes in, its tool call never runs, and it is kept as
+/// an aside like the first.
+#[test]
+fn a_second_reply_cut_short_after_compaction_fails_the_turn_and_runs_no_tool() {
+    let files = Arc::new(Files::default());
+    files.put("a.rs", "FILE_BODY");
+    let cut = |id: &str| {
+        vec![
+            MockStreamEvent::text("Reading"),
+            MockStreamEvent::tool_call(id, "read", serde_json::json!({ "path": "a.rs" })),
+            MockStreamEvent::FinalResponse(rig_core::operation::Finish {
+                reason: Some(FinishReason::Length),
+                ..rig_core::test_utils::mock_final(Usage::new().output_tokens(10))
+            }),
+        ]
+    };
+    let model = MockCompletionModel::from_stream_turns([
+        cut("call-one"),
+        reply("## Goal\nAnswer the questions."),
+        cut("call-two"),
+        reply("never asked"),
+    ]);
+    let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
+        app.insert_resource(ProjectWorkspace(files.clone()))
+            .insert_resource(ProjectRoot(PROJECT.into()))
+            .add_plugins(crate::coding_tools::ReadTool);
+    });
+    let agent = agent(&mut app, &model, 200_000, turns(0, 4));
+    let Some(agent) = agent else {
+        return;
+    };
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Read a.rs.", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    for _ in 0..10 {
+        app.update();
+    }
+    let ended = &app.world().resource::<Ended>().0;
+    assert!(
+        matches!(ended.as_slice(), [TurnOutcome::Failed(failure)]
+            if failure.class() == FailureClass::Final && failure.keeps_prompt()),
+        "{ended:?} {:?}",
+        notices(&app)
+    );
+    let requests = sent(&model);
+    assert_eq!(requests.len(), 3, "{:?}", notices(&app));
+    assert!(!requests.join("\n").contains("FILE_BODY"), "a call ran");
+    let live = serde_json::to_string(&entries(app.world(), agent)).unwrap_or_default();
+    assert!(!live.contains("call-two"), "{live}");
+    assert!(live.contains("Read a.rs."), "{live}");
+    let conversation = app.world().get::<Conversation>(agent);
+    let asides = conversation.into_iter().flat_map(|it| it.asides());
+    let omitted: Vec<String> = asides
+        .filter(|(_, aside)| aside.kind == OMITTED)
+        .map(|(_, aside)| aside.value.to_string())
+        .collect();
+    assert!(
+        omitted.iter().any(|it| it.contains("call-two")),
+        "{omitted:?}"
+    );
 }

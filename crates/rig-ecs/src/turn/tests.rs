@@ -23,7 +23,7 @@ use super::{
     Fed, ModelRequest, STEERED_SKIP, StreamDelta, TurnCall, feed, stream_partials, write_unstreamed,
 };
 use crate::AgentPlugin;
-use crate::agent::{ActiveTurn, CallOf, Conversation, StopTurn, TurnOutcome};
+use crate::agent::{ActiveTurn, CallOf, Conversation, StopTurn, TurnFailure, TurnOutcome};
 use crate::effects::Handler;
 use crate::inbox::{Deliver, DeliveryMode, Incoming};
 use crate::model::Connection;
@@ -849,7 +849,9 @@ fn decide_and_fail(
     );
     commands
         .entity(turn)
-        .insert(TurnOutcome::Failed("a plugin failed it".to_owned()));
+        .insert(TurnOutcome::Failed(TurnFailure::final_failure(
+            "a plugin failed it",
+        )));
 }
 
 /// A turn failed in the pass a running call was decided answers that call
@@ -1844,7 +1846,9 @@ fn fail_turn_on_reply(
         *done = true;
         commands
             .entity(turn)
-            .insert(TurnOutcome::Failed("failed as reply arrived".to_owned()));
+            .insert(TurnOutcome::Failed(TurnFailure::final_failure(
+                "failed as reply arrived",
+            )));
         commands.spawn(HoldOf(turn));
     }
 }

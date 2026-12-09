@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::harness::{Event, LossyLines, Prompt, Steer};
+use rig_harness::rig_core::error::ErrorReport;
+
+use crate::harness::{Event, LossyLines, Prompt, Steer, failure};
 
 /// Why a request failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +35,14 @@ impl fmt::Display for RpcError {
 impl From<RpcError> for String {
     fn from(why: RpcError) -> Self {
         why.to_string()
+    }
+}
+
+/// The failure an error response reports, in words: its message and its
+/// JSON-RPC code, which is the protocol's and names no provider's failure.
+impl From<RpcError> for ErrorReport {
+    fn from(why: RpcError) -> Self {
+        failure(why.to_string())
     }
 }
 

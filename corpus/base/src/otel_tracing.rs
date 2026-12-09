@@ -354,7 +354,7 @@ fn end_turn(
     }
     let (how, status) = match outcome {
         TurnOutcome::Answered(_) => ("answered", Status::Ok),
-        TurnOutcome::Failed(why) => ("failed", Status::error(why.clone())),
+        TurnOutcome::Failed(why) => ("failed", Status::error(why.to_string())),
         TurnOutcome::Stopped(stop) => (
             "interrupted",
             Status::error(match stop.cause() {
@@ -364,6 +364,10 @@ fn end_turn(
         ),
     };
     span.set_attribute(KeyValue::new("rig.turn.outcome", how));
+    if let TurnOutcome::Failed(failure) = outcome {
+        let class = failure.class().as_str();
+        span.set_attribute(KeyValue::new("rig.turn.failure_class", class));
+    }
     span.set_status(status);
     span.end();
 }

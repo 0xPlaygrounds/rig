@@ -2073,7 +2073,7 @@ fn a_rate_limit_asking_for_minutes_fails_the_turn_at_once() {
     let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
     assert!(done, "{:?}", notices(&app));
     let why = match ended(&app).as_slice() {
-        [TurnOutcome::Failed(why)] => why.clone(),
+        [TurnOutcome::Failed(why)] => why.to_string(),
         other => format!("{other:?}"),
     };
     assert!(
@@ -2081,6 +2081,35 @@ fn a_rate_limit_asking_for_minutes_fails_the_turn_at_once() {
         "{why}"
     );
     assert_eq!(model.request_count(), 1);
+}
+
+/// An overload whose retries ran out fails the turn as an overload, with
+/// the status it came with, not as a final failure.
+#[test]
+fn a_turn_that_gave_up_on_an_overload_fails_as_one() {
+    let mut app = app();
+    app.init_resource::<Ended>()
+        .add_observer(log_ended)
+        .insert_resource(no_retries());
+    let Ok(status) = rig_core::http_client::StatusCode::from_u16(529) else {
+        return;
+    };
+    let busy = ProviderResponseError::new(
+        status,
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+    );
+    let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+        MockError::ProviderResponse(busy),
+    )]]);
+    agent_on(&mut app, &model);
+    let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
+    assert!(done, "{:?}", notices(&app));
+    assert!(
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(failure)]
+            if failure.class() == FailureClass::Overloaded && failure.http_status() == Some(529)),
+        "{:?}",
+        ended(&app)
+    );
 }
 
 /// Whether [`refuse_when_asked`] refuses the turns' model calls.
@@ -2130,6 +2159,10 @@ fn each_turn_is_recorded_with_how_it_ended() {
         .collect();
     let failed = TurnEnd::Failed {
         why: "not now".to_owned(),
+        // A gate's refusal is a refusal, not a fault.
+        class: Some(FailureClass::Refusal),
+        code: None,
+        http_status: None,
     };
     let answered = TurnEnd::Answered {
         answer: hello.map(|entry| entry.id),
@@ -2157,7 +2190,7 @@ fn a_refused_turn_call_ends_the_turn_gives_the_message_back_and_is_not_retried()
         app.update();
     }
     assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why == "not now"),
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "not now"),
         "{:?}",
         ended(&app)
     );
@@ -2191,7 +2224,7 @@ fn a_request_too_big_for_the_context_window_fails_its_turn_without_a_retry() {
     }
     assert!(
         matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)]
-            if why.contains("does not fit the model's context window")),
+            if why.why().contains("does not fit the model's context window")),
         "{:?}",
         ended(&app)
     );
@@ -2360,7 +2393,7 @@ fn a_reply_after_its_turn_failed_is_kept_and_its_calls_are_answered_not_run() {
     let budget = |calls: Query<&CallOf, (ReadyToSettle, With<TurnCall>)>,
                   mut commands: Commands| {
         for &CallOf(turn) in &calls {
-            let over = TurnOutcome::Failed("over budget".to_owned());
+            let over = TurnOutcome::Failed(TurnFailure::final_failure("over budget"));
             commands.entity(turn).insert(over);
         }
     };
@@ -2375,7 +2408,7 @@ fn a_reply_after_its_turn_failed_is_kept_and_its_calls_are_answered_not_run() {
         app.update();
     }
     assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why == "over budget"),
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "over budget"),
         "{:?}",
         ended(&app)
     );
@@ -2931,12 +2964,12 @@ fn a_held_proposal_keeps_the_turn_until_a_reviewer_replaces_it() {
     let Some((turn, hold)) = world.resource::<Judging>().0 else {
         return;
     };
-    let failed = TurnOutcome::Failed("not good enough".to_owned());
+    let failed = TurnOutcome::Failed(TurnFailure::final_failure("not good enough"));
     world.entity_mut(turn).insert(failed);
     world.despawn(hold);
     app.update();
     assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why == "not good enough"),
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "not good enough"),
         "{:?}",
         ended(&app)
     );
@@ -3408,7 +3441,7 @@ fn a_turn_a_plugin_fails_starts_nothing_more_and_ends_with_its_reason() {
     let mut app = app();
     let budget = |calls: Query<&CallOf, (ReadyToStart, With<TurnCall>)>, mut commands: Commands| {
         for &CallOf(turn) in &calls {
-            let over = TurnOutcome::Failed("over budget".to_owned());
+            let over = TurnOutcome::Failed(TurnFailure::final_failure("over budget"));
             commands.entity(turn).insert(over);
         }
     };
@@ -3420,7 +3453,7 @@ fn a_turn_a_plugin_fails_starts_nothing_more_and_ends_with_its_reason() {
     let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
     assert!(
-        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why == "over budget"),
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(why)] if why.why() == "over budget"),
         "{:?}",
         ended(&app)
     );
@@ -4089,7 +4122,7 @@ fn a_call_of_a_failed_turn_answers_with_what_it_says_it_is_if_stopped() {
     let Some(turn) = turn else {
         return;
     };
-    let failed = TurnOutcome::Failed("over budget".to_owned());
+    let failed = TurnOutcome::Failed(TurnFailure::final_failure("over budget"));
     app.world_mut().entity_mut(turn).insert(failed);
     let done = |world: &mut World| !world.resource::<Ended>().0.is_empty();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));

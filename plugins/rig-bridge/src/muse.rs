@@ -10,14 +10,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, Usage};
+use rig_harness::rig_core::error::ErrorReport;
+use rig_harness::rig_core::http_client::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::harness::{
     Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, arm,
-    clear_nested_tmpdir, env_path, link_auth, note, spawn, spawn_driver, sum_io,
+    clear_nested_tmpdir, env_path, failure, link_auth, note, provider_failure, spawn, spawn_driver,
+    sum_io,
 };
 use crate::rpc::{RpcCodec, RpcError, method_not_found};
 
@@ -115,6 +119,7 @@ impl Harness for Muse {
                 ends.stopped,
             )
             .await
+            .map_err(failure)
         });
         Ok(running)
     }
@@ -233,12 +238,7 @@ impl RpcCodec for Codec {
                         Event::Done(Ok(FinishReason::Length))
                     }
                     Some("cancelled") => Event::Stopped,
-                    _ => Event::Done(Err(params
-                        .pointer("/error/message")
-                        .or_else(|| params.get("reason"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("the turn failed")
-                        .to_owned())),
+                    _ => Event::Done(Err(turn_failure(params))),
                 });
                 None
             }
@@ -246,6 +246,31 @@ impl RpcCodec for Codec {
         };
         event.into_iter().collect()
     }
+}
+
+/// The failure of a turn that ended neither completed nor cancelled: its
+/// `error.message`, else its `reason`, with the code its `error` names, a
+/// string as the provider's code and an HTTP status as one.
+fn turn_failure(params: &Value) -> ErrorReport {
+    let why = params
+        .pointer("/error/message")
+        .or_else(|| params.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("the turn failed");
+    let code = params.pointer("/error/code");
+    let status = code
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (400..=599).contains(code))
+        .and_then(|code| StatusCode::from_u16(code).ok());
+    let code = code.and_then(Value::as_str).map(str::to_owned);
+    if code.is_none() && status.is_none() {
+        return failure(why);
+    }
+    let reply = ProviderResponseError::without_status(why)
+        .with_status(status)
+        .with_code(code);
+    provider_failure(why, reply)
 }
 
 /// Parses a `session/tokenUsage` notification into Rig's [`Usage`].
@@ -386,9 +411,9 @@ where
             Ok(started) => started,
             Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
             Err(refused) => {
-                let _ = wire
-                    .events
-                    .send(Event::Refused(format!("the turn did not start: {refused}")));
+                let _ = wire.events.send(Event::Refused(failure(format!(
+                    "the turn did not start: {refused}"
+                ))));
                 continue;
             }
         };

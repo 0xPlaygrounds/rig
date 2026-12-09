@@ -1,5 +1,5 @@
 use rig_core::completion::Message;
-use rig_ecs::agent::{StopTurn, TurnOf, TurnOutcome};
+use rig_ecs::agent::{StopTurn, TurnFailure, TurnOf, TurnOutcome};
 use rig_ecs::prelude::Entity;
 use rig_ecs::spawn::{AgentSpec, Origin, spawn};
 
@@ -62,7 +62,7 @@ fn the_terminal_is_told_of_each_turn_of_the_main_agent_only() {
     );
     app.update();
     assert_eq!(told(&mut app, &mut seen), Vec::<String>::new());
-    let failed = TurnOutcome::Failed("no model".to_owned());
+    let failed = TurnOutcome::Failed(TurnFailure::final_failure("no model"));
     app.world_mut().entity_mut(turn).insert(failed);
     app.update();
     assert_eq!(
@@ -91,7 +91,7 @@ fn the_terminal_is_told_of_each_turn_of_the_main_agent_only() {
 
     // Only a failed turn is an error: a stop, the user's or a
     // compaction's, and a turn gone without an outcome are not.
-    let failed = TurnOutcome::Failed("refused".to_owned());
+    let failed = TurnOutcome::Failed(TurnFailure::final_failure("refused"));
     app.world_mut().spawn((TurnOf(agent), failed));
     app.update();
     told(&mut app, &mut seen);
@@ -102,8 +102,10 @@ fn the_terminal_is_told_of_each_turn_of_the_main_agent_only() {
         app.update();
         let marks = [&BUSY[..], &["133;D;0"], &IDLE[..], &["2;rig · idle"]].concat();
         assert_eq!(told(&mut app, &mut seen), marks);
-        app.world_mut()
-            .spawn((TurnOf(agent), TurnOutcome::Failed("refused".to_owned())));
+        app.world_mut().spawn((
+            TurnOf(agent),
+            TurnOutcome::Failed(TurnFailure::final_failure("refused")),
+        ));
         app.update();
         told(&mut app, &mut seen);
     }
@@ -209,7 +211,7 @@ fn concurrent_root_turns_stay_busy_until_the_last_ends_and_report_its_failure() 
     assert!(told(&mut app, &mut seen).is_empty());
     app.world_mut()
         .entity_mut(tb)
-        .insert(TurnOutcome::Failed("boom".to_owned()));
+        .insert(TurnOutcome::Failed(TurnFailure::final_failure("boom")));
     app.update();
     let end = [&["133;D;1"], &IDLE[..], &["2;rig · error"]].concat();
     assert_eq!(told(&mut app, &mut seen), end);

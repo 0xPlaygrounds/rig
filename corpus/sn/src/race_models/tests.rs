@@ -336,7 +336,7 @@ fn a_member_that_fails_first_drops_out_and_both_failing_fails_once() {
     let ended = &app.world().resource::<Ended>().0;
     assert_eq!(ended.len(), 2, "{ended:?}");
     let why = match ended.last() {
-        Some(TurnOutcome::Failed(why)) => why.clone(),
+        Some(TurnOutcome::Failed(why)) => why.to_string(),
         other => format!("not failed: {other:?}"),
     };
     assert!(why.contains("A broke") && why.contains("B broke"), "{why}");

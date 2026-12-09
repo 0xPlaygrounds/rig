@@ -20,7 +20,7 @@ use std::sync::Arc;
 use rig_core::catalog::ModelSpec;
 use rig_core::completion::{self, CompletionRequest, Reasoning, UnsupportedOption, tokens_label};
 use rig_core::conversation::Change;
-use rig_core::error::{ErrorKind, ErrorReport};
+use rig_core::error::{ErrorKind, ErrorReport, FailureClass};
 use rig_core::message::StopReason;
 use rig_ecs::prelude::*;
 use rig_ecs::retry::Verdict;
@@ -607,8 +607,9 @@ fn on_compact(
 /// After the model refused a turn's request as too long, or the window cut a reply short (it
 /// stopped at a limit having written less than its request asked for, [`Asked`]), compacts and
 /// sends the request again, once ([`Tried`]), as pi does; the reply cut short is dropped, its
-/// tool calls never run, and it is kept as an [`OMITTED`] aside. A second one after that is left
-/// as it is, with a notice that recovery failed. Not when compaction is disabled.
+/// tool calls never run, and it is kept as an [`OMITTED`] aside. A second refusal or reply cut
+/// short after that fails the turn for good ([`FailureClass::Final`]), the second reply dropped
+/// and kept as the first, with a notice that recovery failed. Not when compaction is disabled.
 fn recover_from_overflow(
     replied: Query<
         (
@@ -660,9 +661,21 @@ fn recover_from_overflow(
             continue;
         }
         if tried.is_some_and(|tried| tried.overflow) {
+            // Compacting again would meet the same window: the turn fails for good.
             if cut_short {
                 let why = "Truncated response recovery failed after one compact-and-retry attempt.";
                 notices.write(Notice::error(agent, why));
+                let omitted = reply.and_then(|it| it.message());
+                commands.queue(move |world: &mut World| {
+                    omit(world, agent, omitted);
+                    fail_recovered(world, (call, agent), Some("the reply was cut short again"));
+                });
+            } else if let Err(report) = &outcome.0 {
+                let why = format!("{OUTGREW}, even after compaction: {report}");
+                let failure = TurnFailure::from_report(why, report).with_class(FailureClass::Final);
+                commands
+                    .entity(turn)
+                    .try_insert_if_new(TurnOutcome::Failed(failure));
             }
             continue;
         }
@@ -735,6 +748,9 @@ fn stops(outcome: &TurnOutcome) -> bool {
 
 /// What the agent is told a compaction after an overflow is for.
 const OUTGREW: &str = "The conversation outgrew the model's context window";
+
+/// The code of a reply the window cut short that recovery failed in place of.
+const OVERFLOW_CODE: &str = "context_length_exceeded";
 
 /// Spawns the call that supersedes `call`, a turn's model call held while the conversation was
 /// compacted for it, built anew from the conversation on the same route ([`Rebuilt`]), under the
@@ -950,7 +966,7 @@ fn take_summary(
     match hold {
         // Built again unchanged, the refused call would be refused again: it settles as it is,
         // its failure naming why the summary that was to make room failed; a reply cut short is
-        // dropped, as pi omits it before it compacts, and the turn stops.
+        // dropped, as pi omits it before it compacts, and the turn fails.
         Some(call) if !summarized && summarizing.reason == CompactReason::Overflow => {
             let why = failure.or_else(|| Some("the compaction was cancelled".to_owned()));
             commands.queue(move |world: &mut World| {
@@ -972,34 +988,46 @@ const COMPACTED: &str = "compacted";
 
 /// Ends the recovery of `call`, `agent`'s turn's call refused as too long or whose reply the window
 /// cut short, whose compaction did not go in (`why`, when it failed or was cancelled, a notice
-/// already said). As pi omits the attempt and ends the run, the reply is dropped and the turn
-/// stops there, the user's prompt and its attachments kept; a refusal nothing could be compacted
-/// for is shown.
+/// already said). As pi omits the attempt and ends the run, the reply is dropped: the call keeps
+/// the overflow it failed with, or fails with one in place of the reply cut short, so none of that
+/// reply goes in or runs. The turn fails for good ([`FailureClass::Final`]), unless it already
+/// ended, the user's prompt and its attachments kept; a refusal nothing could be compacted for is
+/// shown.
 fn fail_recovered(world: &mut World, (call, agent): (Entity, Entity), why: Option<&str>) {
     let Some(mut outcome) = world.get_mut::<Outcome>(call) else {
         return;
     };
-    let (refused, cut) = match &outcome.0 {
-        Err(report) => (
-            Some(report.to_string()),
-            "the model refused the request as too long",
-        ),
-        Ok(_) => (None, "the context window cut the reply short"),
+    let (report, cut_short) = match &outcome.0 {
+        Err(report) => (report.clone(), false),
+        Ok(_) => {
+            let cut = "the context window cut the reply short";
+            let report = ErrorReport::new(ErrorKind::Response, cut).with_code(OVERFLOW_CODE);
+            outcome.0 = Err(report.clone());
+            (report, true)
+        }
     };
-    outcome.0 = Err(ErrorReport::new(ErrorKind::Cancelled, cut));
     world.entity_mut(call).remove::<Partial>();
-    if why.is_none() {
-        let text = match refused {
-            Some(refused) => {
-                format!("The model call failed: {refused}. There is nothing to compact.")
-            }
-            None => {
-                "The context window cut the reply short. There is nothing to compact.".to_owned()
-            }
-        };
-        world.write_message(Notice::error(agent, text));
+    let failure = match why {
+        Some(why) => format!("Context overflow recovery failed: {why}"),
+        None => {
+            let text = match cut_short {
+                true => "The context window cut the reply short. There is nothing to compact."
+                    .to_owned(),
+                false => format!("The model call failed: {report}. There is nothing to compact."),
+            };
+            world.write_message(Notice::error(agent, text.clone()));
+            text
+        }
+    };
+    let failure = TurnFailure::from_report(failure, &report)
+        .with_class(FailureClass::Final)
+        .keeping_prompt();
+    let turn = world.get::<CallOf>(call).map(|&CallOf(turn)| turn);
+    if let Some(mut turn) = turn.and_then(|turn| world.get_entity_mut(turn).ok())
+        && !turn.contains::<TurnOutcome>()
+    {
+        turn.insert(TurnOutcome::Failed(failure));
     }
-    world.trigger(StopTurn::plugin_alone(agent, "compaction", cut));
 }
 
 /// Says that `older` messages of so many tokens were summarized and `kept` were kept.

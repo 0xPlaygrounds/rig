@@ -291,7 +291,9 @@ fn judge(
         }
         let errors = answered.output().render();
         let why = format!("{MAX_INVALID} invalid {TOOL} calls; the last: {errors}");
-        commands.entity(turn).insert(TurnOutcome::Failed(why));
+        commands
+            .entity(turn)
+            .insert(TurnOutcome::Failed(TurnFailure::final_failure(why)));
         if !tool.interactive {
             commands.trigger(Exit(ExitReason::Failed(FailCode::or_failure(INVALID_EXIT))));
         }

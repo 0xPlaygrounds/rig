@@ -463,7 +463,7 @@ fn on_worker_end(
         TurnOutcome::Answered(message) => message
             .final_answer()
             .ok_or_else(|| "ended without a final message".to_owned()),
-        TurnOutcome::Failed(why) => Err(short(why)),
+        TurnOutcome::Failed(why) => Err(short(why.why())),
         TurnOutcome::Stopped(stop) => match stop.cause() {
             StopCause::User => Err("stopped".to_owned()),
             cause => Err(format!("stopped: {cause}")),
@@ -514,7 +514,9 @@ fn limit_model_calls(
                 "went past the limit of {} model calls",
                 config.per_file_turn_limit
             );
-            commands.entity(turn).insert(TurnOutcome::Failed(why));
+            commands
+                .entity(turn)
+                .insert(TurnOutcome::Failed(TurnFailure::final_failure(why)));
         }
     }
 }

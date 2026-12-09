@@ -750,7 +750,7 @@ fn on_item_end(
                 line
             })
         }
-        (None, TurnOutcome::Failed(why)) => ItemState::Failed(first_line(why)),
+        (None, TurnOutcome::Failed(why)) => ItemState::Failed(first_line(why.why())),
         (None, TurnOutcome::Stopped(_)) => ItemState::Cancelled,
     };
     plan.settle(*index, state, &mut notices);

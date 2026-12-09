@@ -215,7 +215,7 @@ fn ended(
             Some(answer) => format!("rig: done — {}", first_line(&answer)),
             None => "rig: done".to_owned(),
         },
-        TurnOutcome::Failed(reason) => format!("rig: failed — {}", first_line(reason)),
+        TurnOutcome::Failed(reason) => format!("rig: failed — {}", first_line(reason.why())),
         TurnOutcome::Stopped(stop) => match stop.cause() {
             StopCause::User => "rig: interrupted".to_owned(),
             cause => format!("rig: stopped — {}", first_line(&cause.to_string())),

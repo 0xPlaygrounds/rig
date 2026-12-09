@@ -114,7 +114,10 @@ Events, each with "agent" when it is an agent's:
         request; usage has the turn's tokens, calls, and cost in USD,
         with what its helpers reported while it ran, which leaves out
         the "unpriced" calls, such as a subscription model's;
-        first_token_ms is when a reply first streamed
+        first_token_ms is when a reply first streamed; a turn the
+        kernel or a plugin failed adds failure_class: final,
+        context_overflow, rate_limited, overloaded, transport, timeout,
+        auth, refusal or cancelled
   notice {level, text}                 info, warn or error; what is
         written at once puts its notices before the text streamed with it
   recalled {text, why}                 messages the agent did not answer

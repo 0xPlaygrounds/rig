@@ -20,7 +20,9 @@ use tokio::sync::{Notify, mpsc};
 use super::{
     Bridge, CacheHealth, Model, STOPPED, SettleState, TurnUsage, budgeted_opening, digested,
 };
-use crate::harness::{Event, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, Vendor};
+use crate::harness::{
+    Event, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, Vendor, failure, refusal,
+};
 use crate::mcp::tests::{post, request};
 
 /// What the scripted harness saw: each start's system prompt and prompts.
@@ -201,7 +203,7 @@ impl Harness for Scripted {
                     .filter_map(|rest| rest.split_whitespace().next())
                     .collect();
                 if forgot {
-                    let _ = events.send(Event::Done(Err("no such session".to_owned())));
+                    let _ = events.send(Event::Done(Err(failure("no such session"))));
                     return;
                 }
                 let _ = events.send(Event::Began);
@@ -210,7 +212,7 @@ impl Harness for Scripted {
                     let _ = events.send(Event::Text("Waiting.".to_owned()));
                     let _ = stopped.recv().await;
                     let _ = events.send(match asked.contains("crash") {
-                        true => Event::Done(Err("it crashed".to_owned())),
+                        true => Event::Done(Err(failure("it crashed"))),
                         false => Event::Stopped,
                     });
                     continue;
@@ -1218,7 +1220,7 @@ async fn a_prompt_the_harness_refuses_fails_alone_and_its_session_takes_the_next
                         .push(text.join("\n"));
                     turn += 1;
                     let _ = events.send(match turn {
-                        2 => Event::Refused("rate limited".to_owned()),
+                        2 => Event::Refused(failure("rate limited")),
                         _ => Event::Text(format!("turn-{turn}")),
                     });
                     if turn != 2 {
@@ -1285,7 +1287,7 @@ async fn a_refused_prompt_after_reopening_a_saved_session_restores_its_stand() {
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(text.join("\n"));
                     if run == 2 {
-                        let _ = events.send(Event::Refused("rate limited".to_owned()));
+                        let _ = events.send(Event::Refused(failure("rate limited")));
                     } else {
                         let _ = events.send(Event::Text(format!("run-{run}")));
                         let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
@@ -1639,8 +1641,8 @@ async fn warm_prompt_failing_before_output_recovers_on_fresh_session() {
                         .push(text);
                     turn += 1;
                     if run == 0 && turn == 2 {
-                        let _ = events
-                            .send(Event::Done(Err("corrupted thinking signature".to_owned())));
+                        let _ =
+                            events.send(Event::Done(Err(failure("corrupted thinking signature"))));
                         return;
                     }
                     let _ = events.send(Event::Text(format!("run-{run}-turn-{turn}")));
@@ -1721,7 +1723,7 @@ async fn warm_prompt_does_not_retry_after_partial_output_or_tool_call() {
                                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                             }
                         }
-                        let _ = events.send(Event::Done(Err("mid-turn boom".to_owned())));
+                        let _ = events.send(Event::Done(Err(failure("mid-turn boom"))));
                         return;
                     }
                     let _ = events.send(Event::Text(format!("ok-{run}-{turn}")));
@@ -1758,28 +1760,57 @@ async fn warm_prompt_does_not_retry_after_partial_output_or_tool_call() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn warm_prompt_retries_at_most_once_and_skips_non_recoverable_errors() {
+    use crate::claude::result_failure;
     for (error, expected_starts) in [
-        ("corrupted thinking signature", 2),
-        ("the model refused to answer", 1),
+        (Event::Done(Err(failure("corrupted thinking signature"))), 2),
+        (Event::Done(Err(failure("reset").with_retryable(true))), 2),
+        (Event::Done(Err(refusal())), 1),
         // A turn the harness says was stopped, though Rig stopped none.
-        ("the turn was stopped", 1),
+        (Event::Stopped, 1),
+        // An overload, a rate limit and a spent quota meet a new session the
+        // same way: the kernel's retry owns them.
+        (
+            Event::Done(Err(result_failure("API Error: 529 Overloaded".to_owned()))),
+            1,
+        ),
+        (
+            Event::Done(Err(result_failure("API Error: 429 Slow down".to_owned()))),
+            1,
+        ),
+        (
+            Event::Done(Err(result_failure(
+                "You've hit your weekly limit.".to_owned(),
+            ))),
+            1,
+        ),
+        // An upstream timeout the provider answered is the kernel's to retry.
+        (
+            Event::Done(Err(failure("late")
+                .with_http_status(504)
+                .with_retryable(true))),
+            1,
+        ),
+        (
+            Event::Done(Err(result_failure("API Error: 401 Invalid key".to_owned()))),
+            1,
+        ),
     ] {
         let (_, model, starts) = fn_model(
             Vendor::Antigravity,
             false,
-            move |run, _, _, mut prompted, events| async move {
-                let mut turn = 0;
-                while prompted.recv().await.is_some() {
-                    turn += 1;
-                    if run == 0 && turn == 1 {
-                        let _ = events.send(Event::Text("ok-0".to_owned()));
-                        let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
-                    } else {
-                        let _ = events.send(match error {
-                            "the turn was stopped" => Event::Stopped,
-                            error => Event::Done(Err(error.to_owned())),
-                        });
-                        return;
+            move |run, _, _, mut prompted, events| {
+                let error = error.clone();
+                async move {
+                    let mut turn = 0;
+                    while prompted.recv().await.is_some() {
+                        turn += 1;
+                        if run == 0 && turn == 1 {
+                            let _ = events.send(Event::Text("ok-0".to_owned()));
+                            let _ = events.send(Event::Done(Ok(FinishReason::Stop)));
+                        } else {
+                            let _ = events.send(error);
+                            return;
+                        }
                     }
                 }
             },

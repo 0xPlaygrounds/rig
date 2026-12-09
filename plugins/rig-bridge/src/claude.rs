@@ -16,15 +16,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, Usage};
+use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
+use rig_harness::rig_core::http_client::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
 use crate::harness::{
-    Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, arm, effort_wire, note, spawn,
-    sum_io,
+    Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, arm, effort_wire, failure,
+    note, provider_failure, refusal, spawn, sum_io,
 };
 
 #[cfg(test)]
@@ -198,7 +201,8 @@ impl Harness for Claude {
                         // goes on written out, the message in it.
                         if !reader.held.is_empty() || !reader.offered.is_empty() {
                             let unread = "it was stopped with a message of the user's unread";
-                            let _ = ends.events.send(Event::Done(Err(unread.to_owned())));
+                            let unread = ErrorReport::new(ErrorKind::Cancelled, unread);
+                            let _ = ends.events.send(Event::Done(Err(unread)));
                             continue;
                         }
                         let line = interrupts(&mut reader);
@@ -221,7 +225,7 @@ impl Harness for Claude {
             }
             // The program is gone: a prompt it left open failed.
             let why = ends.stderr.explain("claude exited").await;
-            let _ = ends.events.send(Event::Done(Err(why)));
+            let _ = ends.events.send(Event::Done(Err(failure(why))));
         });
         Ok(running)
     }
@@ -278,7 +282,7 @@ struct Reader {
     held: HashSet<String>,
     /// How the turn ended while the program held a line: the reply's end,
     /// unless the program starts on that line.
-    ended: Option<Result<FinishReason, String>>,
+    ended: Option<Result<FinishReason, ErrorReport>>,
     /// The id the program last said it saves the session under.
     session: Option<String>,
     /// Interrupt handshake state for the active turn.
@@ -436,8 +440,47 @@ impl Counted {
 }
 
 /// The model name of a message Claude Code wrote itself, such as a quota
-/// notice. Its text is in the result that follows.
+/// notice. Its text is in the result that follows, which classifies it.
 const SYNTHETIC: &str = "<synthetic>";
+
+/// The failure an error result reported, `why`. Claude Code writes a
+/// provider's error reply as `API Error: <status> <body>`, read as that
+/// reply. Else the result is in its own words: an overflow stays as words
+/// say it, a sign-in notice is rejected credentials
+/// (`authentication_error`), and a usage limit is a spent quota
+/// (`quota_exceeded`), which waiting does not refill within a turn.
+/// Anything else classifies nothing.
+pub(crate) fn result_failure(why: String) -> ErrorReport {
+    let reply = why.strip_prefix("API Error: ").and_then(|rest| {
+        let status = rest.get(..3)?.parse::<u16>().ok()?;
+        let status = StatusCode::from_u16(status).ok()?;
+        let body = rest.get(3..)?;
+        let body = (body.is_empty() || body.starts_with(' ')).then(|| body.trim())?;
+        Some(ProviderResponseError::new(status, body))
+    });
+    if let Some(reply) = reply {
+        return provider_failure(why, reply);
+    }
+    let report = failure(why);
+    let said = report.message.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| said.contains(word));
+    if report.is_context_overflow() {
+        report
+    } else if says(&["invalid api key", "not logged in", "/login"]) {
+        report.with_code("authentication_error")
+    } else if says(&[
+        "hit your",
+        "weekly limit",
+        "usage limit",
+        "out of usage",
+        "quota",
+        "credit",
+    ]) {
+        report.with_code("quota_exceeded")
+    } else {
+        report
+    }
+}
 
 impl Reader {
     /// The events one line of output stands for. A line that is not a
@@ -554,15 +597,14 @@ impl Reader {
                 }
                 let done = if is_error {
                     let why = result.unwrap_or_else(|| errors.join("; "));
-                    Err(if why.is_empty() {
-                        "Claude Code reported an error".to_owned()
-                    } else {
-                        why
+                    Err(match why.is_empty() {
+                        true => failure("Claude Code reported an error"),
+                        false => result_failure(why),
                     })
                 } else {
                     match stop_reason.as_deref() {
                         Some("max_tokens") => Ok(FinishReason::Length),
-                        Some("refusal") => Err("the model refused to answer".to_owned()),
+                        Some("refusal") => Err(refusal()),
                         _ => Ok(FinishReason::Stop),
                     }
                 };

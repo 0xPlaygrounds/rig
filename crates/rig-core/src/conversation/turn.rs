@@ -7,6 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::{Aside, AsideId, Author, CallRef, Conversation, MessageId};
+use crate::error::FailureClass;
 
 /// The kind of an aside holding a [`TurnRecord`].
 pub const TURN: &str = "rig.turn";
@@ -44,6 +45,16 @@ pub enum TurnEnd {
     Failed {
         /// Why.
         why: String,
+        /// What the failure means. `None` in a record saved before it was
+        /// recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<FailureClass>,
+        /// The provider's machine code for the failure, when it gave one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// The HTTP status of the failure, when it had one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        http_status: Option<u16>,
     },
     /// The turn was stopped before an answer, for `by`.
     Stopped {
