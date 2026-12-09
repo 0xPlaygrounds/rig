@@ -65,6 +65,7 @@ const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// the server's default `synchronous_commit`.
 #[derive(Clone, Debug)]
 pub struct PostgresSessionStore {
+    prefix: Option<String>,
     pool: PgPool,
 }
 
@@ -95,7 +96,52 @@ impl PostgresSessionStore {
                 .map_err(io::Error::other)?;
             tx.commit().await.map_err(io::Error::other)?;
         }
-        Ok(Self { pool })
+        Ok(Self { pool, prefix: None })
+    }
+
+    /// Shares this database connection but selects the named session instead.
+    /// Calling this on a scoped store selects a sibling, not a nested scope.
+    /// The unscoped store retains the original, unprefixed keys.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if the session ID is not a log name or contains NUL.
+    pub fn session(&self, session_id: impl Into<String>) -> io::Result<Self> {
+        let id = session_id.into();
+        check_log_name(&id)?;
+        if id.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("NUL in session ID {id:?}"),
+            ));
+        }
+        // A backslash is forbidden in every public name, including legacy nested files.
+        Ok(Self {
+            prefix: Some(format!("\\{id}/")),
+            pool: self.pool.clone(),
+        })
+    }
+
+    fn key(&self, name: &str) -> String {
+        match &self.prefix {
+            Some(prefix) => format!("{prefix}{name}"),
+            None => name.to_owned(),
+        }
+    }
+
+    async fn names(&self, sql: &'static str) -> io::Result<Vec<String>> {
+        let names: Vec<String> = sqlx::query_scalar(sql)
+            .bind(self.prefix.as_deref())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(match &self.prefix {
+            Some(prefix) => names
+                .into_iter()
+                .filter_map(|key| key.strip_prefix(prefix).map(str::to_owned))
+                .collect(),
+            None => names,
+        })
     }
 
     /// Writes `bytes` to the log `name` if it is `len` bytes long, after
@@ -108,6 +154,7 @@ impl PostgresSessionStore {
         replace: bool,
     ) -> Result<(), LogWriteError> {
         check_log_name(name)?;
+        let name = self.key(name);
         let start = if replace { 0 } else { len };
         // No log is longer than `i64::MAX`, so a write naming or reaching
         // such a length is refused.
@@ -131,11 +178,11 @@ impl PostgresSessionStore {
                  ON CONFLICT (name) DO UPDATE SET len = EXCLUDED.len
                  WHERE rig_memory_logs.len = 0",
             )
-            .bind(name)
+            .bind(&name)
             .bind(end)
         } else {
             sqlx::query("UPDATE rig_memory_logs SET len = $2 WHERE name = $1 AND len = $3")
-                .bind(name)
+                .bind(&name)
                 .bind(end)
                 .bind(held)
         };
@@ -145,7 +192,7 @@ impl PostgresSessionStore {
         }
         if replace {
             sqlx::query("DELETE FROM rig_memory_log_chunks WHERE name = $1")
-                .bind(name)
+                .bind(&name)
                 .execute(&mut *tx)
                 .await
                 .map_err(io::Error::other)?;
@@ -154,7 +201,7 @@ impl PostgresSessionStore {
             sqlx::query(
                 "INSERT INTO rig_memory_log_chunks (name, start, bytes) VALUES ($1, $2, $3)",
             )
-            .bind(name)
+            .bind(&name)
             .bind(start)
             .bind(bytes)
             .execute(&mut *tx)
@@ -167,16 +214,27 @@ impl PostgresSessionStore {
 }
 
 impl AsyncStore for PostgresSessionStore {
+    async fn logs_async(&self) -> io::Result<Vec<String>> {
+        self.names("SELECT name FROM rig_memory_logs
+                    WHERE CASE WHEN $1::text IS NULL THEN NOT starts_with(name, chr(92)) ELSE starts_with(name, $1) END").await
+    }
+
+    async fn files_async(&self) -> io::Result<Vec<String>> {
+        self.names("SELECT name FROM rig_memory_files
+                    WHERE CASE WHEN $1::text IS NULL THEN NOT starts_with(name, chr(92)) ELSE starts_with(name, $1) END").await
+    }
+
     /// The head and the chunks are read by one statement, so a log is read
     /// as one write left it.
     async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
         check_log_name(name)?;
+        let name = self.key(name);
         let rows: Vec<(i64, Option<Vec<u8>>)> = sqlx::query_as(
             "SELECT l.len, c.bytes FROM rig_memory_logs l
              LEFT JOIN rig_memory_log_chunks c ON c.name = l.name
              WHERE l.name = $1 ORDER BY c.start",
         )
-        .bind(name)
+        .bind(&name)
         .fetch_all(&self.pool)
         .await
         .map_err(io::Error::other)?;
@@ -215,9 +273,10 @@ impl AsyncStore for PostgresSessionStore {
 
     async fn read_file_async(&self, name: &str) -> io::Result<Vec<u8>> {
         check_name(name)?;
+        let name = self.key(name);
         let file: Option<(Vec<u8>,)> =
             sqlx::query_as("SELECT bytes FROM rig_memory_files WHERE name = $1")
-                .bind(name)
+                .bind(&name)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(io::Error::other)?;
@@ -227,6 +286,7 @@ impl AsyncStore for PostgresSessionStore {
 
     async fn write_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         check_name(name)?;
+        let name = self.key(name);
         let mut tx = self
             .pool
             .begin_with(BEGIN)
@@ -236,11 +296,45 @@ impl AsyncStore for PostgresSessionStore {
             "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
              ON CONFLICT (name) DO UPDATE SET bytes = EXCLUDED.bytes",
         )
-        .bind(name)
+        .bind(&name)
         .bind(bytes)
         .execute(&mut *tx)
         .await
         .map_err(io::Error::other)?;
+        tx.commit().await.map_err(io::Error::other)
+    }
+
+    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        check_name(name)?;
+        let mut tx = self
+            .pool
+            .begin_with(BEGIN)
+            .await
+            .map_err(io::Error::other)?;
+        sqlx::query(
+            "INSERT INTO rig_memory_files (name, bytes) VALUES ($1, $2)
+             ON CONFLICT (name) DO UPDATE SET bytes = rig_memory_files.bytes || EXCLUDED.bytes",
+        )
+        .bind(self.key(name))
+        .bind(bytes)
+        .execute(&mut *tx)
+        .await
+        .map_err(io::Error::other)?;
+        tx.commit().await.map_err(io::Error::other)
+    }
+
+    async fn remove_file_async(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        let mut tx = self
+            .pool
+            .begin_with(BEGIN)
+            .await
+            .map_err(io::Error::other)?;
+        sqlx::query("DELETE FROM rig_memory_files WHERE name = $1")
+            .bind(self.key(name))
+            .execute(&mut *tx)
+            .await
+            .map_err(io::Error::other)?;
         tx.commit().await.map_err(io::Error::other)
     }
 }

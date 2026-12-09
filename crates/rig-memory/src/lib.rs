@@ -13,13 +13,15 @@
 //! - [`recent`]: which newest messages a request sends.
 //! - [`prepare_compaction`], [`apply_summary`]: compacting a long conversation.
 //! - [`load`] and [`save`]: one [`Conversation`] log under one key. Use
-//!   [`load_async`] and [`save_async`] with an [`AsyncStore`], such as IndexedDB.
+//!   [`load_async`] and [`save_async`] with any [`AsyncStore`], such as a
+//!   database or IndexedDB.
 //! - [`Session`] and [`Writer`]: a multi-agent session in one store, with
 //!   `agents: Vec<SavedAgent>` and shared saved values in the [`SESSION`] log.
 //!   Use [`Session::read`] and [`Session::save`] for the whole session or
 //!   [`Writer`] to append changes as they happen. Both APIs use [`FORMAT`].
 //!   `Session::read` refuses the whole session if a log cannot be read.
-//! - [`history`], [`as_of`]: how a conversation got where it is.
+//! - [`history`], [`as_of`], [`Session::as_of`]: how a conversation or session
+//!   got where it is.
 //! - [`rewrite`] (what it promises is on it): rewriting a saved session.
 //! - [`SessionMeta`], [`read_conversation`]: what a session list shows, read without folding
 //!   every log.
@@ -30,6 +32,7 @@
 //!   one log the second is refused ([`SessionError::Changed`]) and writes nothing to it.
 //!   `rig-sqlite` and `rig-postgres` keep sessions in a database with their `memory` feature, and
 //!   `conformance` (feature `test-utils`) checks a store against the contract.
+//!   A [`Replica`] lets a synchronous host use an async store with ordered write-behind.
 //!
 //! ```
 //! use rig_core::message::Message;
@@ -60,6 +63,7 @@ mod format;
 mod listing;
 mod meta;
 pub mod recent;
+mod replica;
 mod rewrite;
 mod saved;
 mod session;
@@ -83,6 +87,7 @@ pub use dir::{DirFiles, DirStore};
 pub use format::{FORMAT, LogRewrite, Repair, SESSION, SessionError, Stamp};
 pub use listing::read_conversation;
 pub use meta::{META, SessionMeta, excerpt, title_of};
+pub use replica::Replica;
 pub use rewrite::{
     Messages, Place, Rewrite, Rewritten, RewrittenLog, Strings, map_strings, rewrite, rewrite_file,
 };

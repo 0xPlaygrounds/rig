@@ -11,4 +11,12 @@ that read one log the second is refused. Database stores ship in `rig-sqlite` (`
 and `rig-postgres` (`PostgresSessionStore`) behind their `memory` feature. Feature `test-utils`
 adds `conformance::check_store`, the contract suite every store's tests run against it.
 
+For multi-agent sessions, `Session::read_async` and `Session::save_async` use a
+`Replica`. The replica is a synchronous `Store`, even when the async backend
+cannot be shared across threads. Hydrate before starting a writer and await a
+FIFO drain to persist local writes. If a drain fails or is cancelled in flight,
+reopen from the remote instead of retrying. Drain is not an atomic session commit.
+`Session::as_of` folds records strictly before a stamp for inspection;
+`active_agents` excludes retired agents and the descendants they spawned.
+
 A session in another format is refused untouched. See the crate docs for the API.

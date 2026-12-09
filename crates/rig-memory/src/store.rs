@@ -129,6 +129,25 @@ pub trait Store: Files {
 /// is shared is `Clone` over an inner `Arc`: `Arc<S>` is an `AsyncStore`
 /// only when `S` is a [`Store`].
 pub trait AsyncStore {
+    /// The names of the logs, in no particular order.
+    fn logs_async(&self) -> impl Future<Output = io::Result<Vec<String>>> + WasmCompatSend;
+
+    /// The names of the files, in no particular order.
+    fn files_async(&self) -> impl Future<Output = io::Result<Vec<String>>> + WasmCompatSend;
+
+    /// Adds `bytes` to the file `name`, creating the file if absent.
+    fn append_file_async(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> impl Future<Output = io::Result<()>> + WasmCompatSend;
+
+    /// Removes the file `name`, succeeding also when it is absent.
+    fn remove_file_async(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = io::Result<()>> + WasmCompatSend;
+
     /// The whole log `name`.
     fn read_log_async(
         &self,
@@ -169,6 +188,29 @@ pub trait AsyncStore {
 
 /// A local store's calls, done when made.
 impl<S: Store + ?Sized> AsyncStore for S {
+    fn logs_async(&self) -> impl Future<Output = io::Result<Vec<String>>> + WasmCompatSend {
+        ready(self.logs())
+    }
+
+    fn files_async(&self) -> impl Future<Output = io::Result<Vec<String>>> + WasmCompatSend {
+        ready(self.files())
+    }
+
+    fn append_file_async(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> impl Future<Output = io::Result<()>> + WasmCompatSend {
+        ready(self.append_file(name, bytes))
+    }
+
+    fn remove_file_async(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = io::Result<()>> + WasmCompatSend {
+        ready(self.remove_file(name))
+    }
+
     fn read_log_async(
         &self,
         name: &str,
