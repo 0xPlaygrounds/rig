@@ -152,6 +152,7 @@ pub(crate) struct Listing<'a> {
     /// Whether several items may be ticked.
     pub(crate) multiple: bool,
     pub(crate) selected: usize,
+    pub(crate) open_all: bool,
     /// For a question answered in the input, the text it starts from.
     pub(crate) edit: Option<&'a str>,
     /// Its own keys ([`ChoiceKeys`]).
@@ -430,6 +431,7 @@ impl Choices<'_, '_> {
                 ticks: picker.multiple,
                 multiple: picker.multiple,
                 selected: picker.selected,
+                open_all: picker.open_all,
                 edit: None,
                 keys,
                 finds_more: true,
@@ -462,6 +464,7 @@ fn listing<'a>(ask: &'a Ask, keys: &'a [(KeyCode, ChoiceAction)]) -> Listing<'a>
         ticks: ask.multiple || (ask.free_text && !ask.choices.is_empty()),
         multiple: ask.multiple,
         selected: 0,
+        open_all: false,
         // One beside the work is answered in the input once the user
         // chooses to type the answer, which one of choices only never takes.
         edit: (ask.initial.as_deref())
@@ -751,7 +754,13 @@ pub(crate) fn show_first(
             more: false,
             picked,
             // The branches above the item selected at first are open.
-            open: shown.branches(selected).collect(),
+            open: if shown.open_all {
+                (0..shown.items.len())
+                    .filter(|&index| shown.is_branch(index))
+                    .collect()
+            } else {
+                shown.branches(selected).collect()
+            },
             listed: listed(&shown),
         };
         let rows = shown.rows(&state);

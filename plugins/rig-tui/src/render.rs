@@ -1353,13 +1353,15 @@ fn draw_choice(
     let area = frame.area();
     // With a preview, the list takes the left of its area, the preview the
     // right: text drawn here, a conversation by its pane.
-    let boxed = preview.map(|(preview, at)| {
-        let [columns, keys] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(at);
-        let [list, beside] =
-            Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(columns);
-        (at, list, preview, beside, keys)
-    });
+    let boxed = preview
+        .filter(|(_, at)| !shown.open_all || at.width >= 96)
+        .map(|(preview, at)| {
+            let [columns, keys] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(at);
+            let [list, beside] =
+                Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(columns);
+            (at, list, preview, beside, keys)
+        });
     let width = boxed.map_or(area.width.saturating_mul(4) / 5, |(_, list, ..)| list.width);
     let more = shown.more(choosing);
     let body = wrap_all(

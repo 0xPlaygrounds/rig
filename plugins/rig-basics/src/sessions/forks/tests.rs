@@ -279,8 +279,13 @@ fn a_forks_first_request_starts_with_the_bytes_of_its_sources_last() {
         app.update();
         ask(&mut app, &wakes, (agent, "first question"), 1);
         ask(&mut app, &wakes, (agent, "second question"), 2);
-        app.world_mut()
-            .trigger(RunCommand::new(agent, "fork".to_owned()));
+        app.world_mut().spawn(ForkAgent::new(agent, None)).observe(
+            |made: On<Add<ForkResult>>, results: Query<&ForkResult>, mut commands: Commands| {
+                if let Ok(ForkResult(Ok(fork))) = results.get(made.entity) {
+                    show(*fork, &mut commands);
+                }
+            },
+        );
         app.update();
         let fork = shown(&app).filter(|fork| *fork != agent);
         assert!(fork.is_some(), "{name}: the fork is shown");
@@ -306,6 +311,170 @@ fn a_forks_first_request_starts_with_the_bytes_of_its_sources_last() {
         assert!(
             key.is_some_and(|key| forked.contains(&key)),
             "{name}: the source's cache key: {forked}"
+        );
+    }
+}
+
+fn choose(app: &mut App, title: &str, item: impl Fn(&str) -> bool) {
+    use rig_harness::pick::{Chosen, Pick};
+    let world = app.world_mut();
+    let mut pickers = world.query::<(Entity, &Picker)>();
+    let selected = pickers.iter(world).find_map(|(entity, picker)| {
+        (picker.title == title)
+            .then(|| {
+                picker
+                    .items
+                    .iter()
+                    .position(|row| item(&row.label))
+                    .map(|index| (entity, index))
+            })
+            .flatten()
+    });
+    assert!(selected.is_some(), "no matching item in {title}");
+    if let Some((picker, item)) = selected {
+        world.trigger(Pick::person(picker, Some(Chosen::item(item))));
+    }
+    app.update();
+}
+
+#[test]
+fn tree_branches_through_a_reply_switches_without_forking_and_restores_bookmarks() {
+    use rig_core::message::Message;
+    use rig_harness::pick::{PickPlugin, ShowsPickers};
+    let model = MockCompletionModel::from_stream_turns([reply("Unused")]);
+    let store = MemoryStore::default();
+    let (mut app, _) = on(&store, &model);
+    app.add_plugins((PickPlugin, ForksPlugin));
+    app.world_mut().spawn(ShowsPickers);
+    let root = spawn_root(app.world_mut(), AgentId("root".to_owned())).id();
+    app.finish();
+    app.update();
+    if let Some(mut c) = app.world_mut().get_mut::<Conversation>(root) {
+        for m in [
+            Message::user("first"),
+            Message::assistant("first reply"),
+            Message::user("second"),
+            Message::assistant("second reply"),
+        ] {
+            c.push(m);
+        }
+    }
+    app.update();
+    let run = |app: &mut App, agent, text: &str| {
+        app.world_mut()
+            .trigger(RunCommand::new(agent, text.to_owned()));
+        app.update();
+    };
+    run(&mut app, root, "tree label m1 decision");
+    run(&mut app, root, "tree labeled");
+    choose(&mut app, "Session branches", |row| {
+        row.contains("[decision]")
+    });
+    let child = shown(&app);
+    assert_ne!(child, Some(root));
+    let Some(child) = child else { return };
+    assert_eq!(
+        app.world()
+            .get::<Conversation>(child)
+            .map(|c| c.messages().len()),
+        Some(2)
+    );
+    run(&mut app, child, "tree");
+    choose(&mut app, "Session branches", |row| {
+        row.contains("branch tip · root")
+    });
+    assert_eq!(shown(&app), Some(root));
+    let world = app.world_mut();
+    assert_eq!(
+        world
+            .query_filtered::<Entity, With<Agent>>()
+            .iter(world)
+            .count(),
+        2
+    );
+    drop(app);
+
+    let (mut restored, _) = on(&store, &model);
+    restored.add_plugins(ForksPlugin);
+    restored.finish();
+    restored.update();
+    let world = restored.world_mut();
+    assert!(world.query::<&ForkBase>().iter(world).next().is_some());
+    assert!(
+        world
+            .query::<&BranchLabels>()
+            .iter(world)
+            .any(|labels| labels.0.iter().any(|l| l.text == "decision"))
+    );
+}
+
+#[test]
+fn extraction_reopens_its_compacted_image_history_without_the_source_directory() {
+    fn check() -> Result<(Session, Vec<Entry>), Box<dyn std::error::Error>> {
+        use rig_core::message::{DocumentSourceKind, Image, Message, UserContent};
+        use rig_harness_test_support::{app_in, scratch_home};
+        let home = scratch_home("branch-extraction");
+        let (id, paths) = home.new_session()?;
+        let (mut app, _) = app_in(&home, &id);
+        app.add_plugins((AgentPlugin, SessionLogPlugin, ForksPlugin));
+        let root = spawn_root(app.world_mut(), SystemPrompt("portable prompt".to_owned())).id();
+        app.finish();
+        app.update();
+        let mut c = app
+            .world_mut()
+            .get_mut::<Conversation>(root)
+            .ok_or_else(|| io::Error::other("missing agent"))?;
+        c.push(Message::User {
+            content: vec![UserContent::Image(Image {
+                data: DocumentSourceKind::Base64("AQIDBA==".to_owned()),
+                ..Default::default()
+            })],
+        });
+        c.push(Message::assistant("image discussed"));
+        let prefix = c.messages().to_vec();
+        rig_memory::apply_summary(
+            &mut c,
+            &prefix,
+            &rig_memory::SummaryState {
+                summary: "We saw an image.".to_owned(),
+                ..Default::default()
+            },
+        )
+        .ok_or_else(|| io::Error::other("no summary"))?;
+        c.halt(Halt::Kept);
+        app.update();
+        let extracted = extract(app.world_mut(), root, None)?;
+        drop(app);
+        std::fs::remove_dir_all(paths.path())?;
+        let destination = StoreOpener::default().open(&home.session(&extracted))?;
+        let session = Session::read(&*destination)?;
+        let main = session
+            .main_agent()
+            .ok_or_else(|| io::Error::other("no destination agent"))?;
+        let entries = summarized_in_log(&*destination, &main.id)?
+            .into_values()
+            .flatten()
+            .collect();
+        std::fs::remove_dir_all(home.sessions())?;
+        Ok((session, entries))
+    }
+    let checked = check();
+    assert!(checked.is_ok(), "{checked:?}");
+    if let Ok((session, entries)) = checked {
+        assert_eq!(session.agents.len(), 1);
+        assert!(
+            session
+                .agents
+                .iter()
+                .all(|agent| agent.parent.is_none() && agent.saved.len() == 1)
+        );
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries
+                .iter()
+                .flat_map(|entry| entry.message.images())
+                .any(|image| image.data
+                    == rig_core::message::DocumentSourceKind::Base64("AQIDBA==".to_owned()))
         );
     }
 }

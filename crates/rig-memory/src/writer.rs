@@ -9,10 +9,10 @@ use rig_core::conversation::{Author, Change, ChangeRecord, Conversation, Lineage
 use serde_json::Value;
 
 use crate::blobs::{PutBlob, put_blob, read_blob, store_change};
-use crate::fork::turn_cut;
+use crate::fork::ForkPoint;
 use crate::format::{Header, LogLines, Meta, Out, SESSION, write};
 use crate::session::{
-    End, Fold, Folded, ends, fold_lines, log_lines, read_all, read_header, retired, session_of,
+    End, Fold, Folded, ends, fold_lines, log_lines, read_all, retired, session_of,
 };
 use crate::store::now;
 use crate::{LogWriteError, Repair, SavedAgent, Session, SessionError, Stamp, Store};
@@ -296,52 +296,67 @@ impl Book {
     /// of its own and a fresh lineage, and goes on after it; the copy as
     /// read. `from` must be written already. An agent with no log yet gets
     /// an empty one.
-    pub fn fork(
+    fn fork(
         &mut self,
         store: &dyn Store,
         (from, to): (&str, &str),
-        through: Option<MessageId>,
+        point: ForkPoint,
+        state: impl FnOnce(
+            Lineage,
+            Lineage,
+            u64,
+            &Conversation,
+        ) -> Result<BTreeMap<String, Value>, SessionError>,
     ) -> Result<Folded, SessionError> {
-        let refuse = |why: String| SessionError::from(io::Error::other(why));
-        if !self.is_live() {
-            return Err(refuse("the session is not logged".to_owned()));
+        if !self.is_live() || self.logs.contains_key(to) || log_lines(store, to)?.is_some() {
+            return Err(io::Error::other(format!("cannot start fork log `{to}`")).into());
         }
-        if self.logs.contains_key(to) || log_lines(store, to)?.is_some() {
-            return Err(refuse(format!("there is a log `{to}` already")));
-        }
-        let lines = log_lines(store, from)?.unwrap_or_else(|| LogLines::parse(Vec::new()));
+        let lines = log_lines(store, from)?.unwrap_or_default();
+        let selected = crate::fork::prefix(from, &lines, point)?;
         let mut bytes = Vec::new();
-        if let Some((_, start, first)) = lines.iter().next() {
-            let (stamp, _) = read_header(from, first)?;
-            let cut = turn_cut(from, &lines, through)?;
+        let header = Header::new(to, None);
+        let lineage = header.lineage;
+        write(
+            &mut bytes,
+            selected.header,
+            None,
+            Out::Meta(&Meta::Header(header)),
+        )
+        .map_err(io::Error::from)?;
+        bytes.extend_from_slice(selected.records);
+        let read = |blob: &str| read_blob(store, blob);
+        let copy = LogLines::parse(bytes);
+        let folded = fold_lines(to, &copy, Fold::WHOLE, &read)?
+            .ok_or_else(|| io::Error::other("empty copy"))?;
+        let values = state(
+            lineage,
+            selected.lineage,
+            selected.seq,
+            &folded.conversation,
+        )?;
+        let mut bytes = copy.prefix(u64::MAX).to_vec();
+        let mut next_n = self.next_n.max(folded.next_n);
+        for (seq, (key, value)) in (folded.next_seq..).zip(values) {
+            let meta = Meta::State {
+                key,
+                value: Some(value),
+            };
             let stamp = Stamp {
+                n: next_n,
+                seq,
                 t: now_ms(),
-                ..stamp
             };
-            let header = Meta::Header(Header::new(to, None));
-            write(&mut bytes, stamp, None, Out::Meta(&header)).map_err(io::Error::from)?;
-            let start = usize::try_from(start).unwrap_or(usize::MAX);
-            bytes.extend_from_slice(lines.prefix(cut).get(start..).unwrap_or_default());
-        } else if through.is_some() {
-            return Err(refuse(format!("the log `{from}` holds no message")));
-        }
-        if bytes.is_empty() {
-            let _ = self
-                .opened(to, None)
-                .ok_or_else(|| refuse("logging stopped".to_owned()))?;
-            let folded = Folded {
-                name: to.to_owned(),
-                ..Folded::default()
-            };
-            return Ok(folded);
+            write(&mut bytes, stamp, None, Out::Meta(&meta)).map_err(io::Error::from)?;
+            next_n += 1;
         }
         let copy = LogLines::parse(bytes);
-        let read = |blob: &str| read_blob(store, blob);
         let folded = fold_lines(to, &copy, Fold::WHOLE, &read)?
-            .ok_or_else(|| refuse(format!("the copy of the log `{from}` is empty")))?;
-        refused(to, store.append_log(to, 0, copy.prefix(u64::MAX)))?;
-        let log = Log::continuing(&folded, copy.len(), 0);
-        self.logs.insert(to.to_owned(), log);
+            .ok_or_else(|| io::Error::other("empty copy"))?;
+        refused(to, store.replace_log(to, 0, copy.prefix(u64::MAX)))?;
+        self.next_n = next_n;
+        self.wrote = true;
+        self.logs
+            .insert(to.to_owned(), Log::continuing(&folded, copy.len(), 0));
         Ok(folded)
     }
 
@@ -533,13 +548,33 @@ impl Writer {
         to: &str,
         through: Option<MessageId>,
     ) -> Result<SavedAgent, SessionError> {
+        self.fork_with_state(from, to, ForkPoint::Through(through), |_, _, _, _| {
+            Ok(BTreeMap::new())
+        })
+    }
+
+    /// Publishes a fork with initial saved values in the same atomic write as its prefix.
+    /// The callback receives the child lineage, source lineage, last included sequence,
+    /// and the copied conversation.
+    pub fn fork_with_state(
+        &self,
+        from: &str,
+        to: &str,
+        point: ForkPoint,
+        state: impl FnOnce(
+            Lineage,
+            Lineage,
+            u64,
+            &Conversation,
+        ) -> Result<BTreeMap<String, Value>, SessionError>,
+    ) -> Result<SavedAgent, SessionError> {
         let mut inner = self.inner();
         let Inner { store, book } = &mut *inner;
         let Some(store) = store else {
             return Err(io::Error::other("the session is not stored").into());
         };
         book.flush(&**store)?;
-        let folded = book.fork(&**store, (from, to), through)?;
+        let folded = book.fork(&**store, (from, to), point, state)?;
         Ok(SavedAgent {
             id: folded.name,
             started_ms: folded.started_ms,

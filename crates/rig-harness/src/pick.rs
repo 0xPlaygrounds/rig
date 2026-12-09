@@ -113,6 +113,8 @@ pub struct Picker {
     pub items: Vec<PickItem>,
     /// The position of the choice selected at first.
     pub selected: usize,
+    /// Open every branch when the picker first appears.
+    pub open_all: bool,
     /// Whether what the user types may be the answer itself
     /// ([`Chosen`]'s `text`), besides filtering the items.
     pub free_text: bool,

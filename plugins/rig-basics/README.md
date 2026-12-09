@@ -22,7 +22,7 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   add, so it is not listed on its own);
 - `agent_picker`: `/agents`, which lists the session's agents and shows one
   (`AgentPickerPlugin`, off by default; forks and subagents add it);
-- `sessions`: `/new`, `/resume` and `/name` (`SessionsPlugin`), and `/fork`
+- `sessions`: `/new`, `/resume` and `/name` (`SessionsPlugin`), and `/tree`, `/fork`
   and rewind (`forks::ForksPlugin`, off by default);
 - `compaction`: summarizing a conversation near the model's window, after an
   overflow and on `/compact`, as the pi coding agent does (`CompactionPlugin`);

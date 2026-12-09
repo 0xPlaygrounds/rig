@@ -1,17 +1,15 @@
-//! Rewind in the terminal view: Enter on a message of the user's selected
-//! in the transcript (Alt+Up) forks the shown agent just before it, shows
-//! the fork and puts the message back in the input.
+//! Enter on a message selected with Alt+Up in the transcript branches at
+//! that turn boundary, or before a user message and recalls its text.
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
-use rig_ecs::agent::{Conversation, Notice};
-use rig_harness::prelude::typed;
+use rig_ecs::agent::Notice;
 use rig_tui::crossterm::event::KeyCode;
 use rig_tui::{
     AppKeyBindingsExt, KeyBinding, KeyPress, KeyPressed, KeyScope, MainTranscript, TranscriptItem,
 };
 
-use super::ask_fork;
+use super::rewind_at;
 
 pub(super) fn add(app: &mut App) {
     let enter = KeyBinding::new(KeyPress::key(KeyCode::Enter), "Rewind to this message")
@@ -19,13 +17,10 @@ pub(super) fn add(app: &mut App) {
     app.add_key_binding(enter, rewind);
 }
 
-/// Forks the shown agent through the selected message, a user message
-/// that asked for a turn and so is at no turn boundary: the fork ends just
-/// before it, and gets its text back in the input.
+/// Branches from the selected transcript message using the tree cut rules.
 fn rewind(
     pressed: On<KeyPressed>,
     mut view: MainTranscript,
-    conversations: Query<&Conversation>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
@@ -36,15 +31,13 @@ fn rewind(
         Some(TranscriptItem::Message(id)) => Some(*id),
         _ => None,
     };
-    let conversation = conversations.get(agent).ok();
-    let text = selected
-        .zip(conversation)
-        .and_then(|(id, conversation)| typed(conversation, conversation.index_of(id)?));
-    let (Some(id), Some(text)) = (selected, text) else {
-        let why = "Select a message of yours with Alt+Up; Enter goes back to before it.";
-        notices.write(Notice::info(agent, why));
+    let Some(id) = selected else {
+        notices.write(Notice::info(
+            agent,
+            "Select a message with Alt+Up, then press Enter to branch.",
+        ));
         return;
     };
     view.selected = None;
-    ask_fork(&mut commands, (agent, Some(id)), Some(text));
+    commands.queue(move |world: &mut World| rewind_at(world, agent, id));
 }

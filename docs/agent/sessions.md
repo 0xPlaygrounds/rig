@@ -45,18 +45,25 @@ Forks are off by default. Turn them on with `/plugins` or:
 rig plugin enable rig_basics::sessions::forks::ForksPlugin
 ```
 
-`/fork` makes a new agent from the shown one and shows it. The new agent
-gets the conversation:
+`/tree` browses the shown agent’s branch family. Pick a branch tip to switch
+without making a copy. Pick a reply to start a branch there, or a user prompt to
+start just before it with its text back in the editor. Alt+Up and Enter do the
+same in the transcript. Attachments are not restored to the editor.
 
-- through its end, with `/fork`,
-- through a message you name, with `/fork m4`,
-- through a message you pick, with `/fork at`.
+Use `/tree all`, `/tree no-tools`, `/tree user`, or `/tree labeled` to change
+which messages are listed. `/tree label m4 Important decision` labels a message;
+omit the ID to label the current tip, or omit the text to clear the label.
+When leaving a branch with unshared history, you can ask a connected model to
+summarize that history for the destination. Cancelling the model call leaves
+you on the destination without adding a summary.
 
-Rewind is a fork too. Select an earlier message of yours with Alt+Up and
-press Enter. The shown agent forks just before it, with the message back in
-the input.
+`/fork` extracts the shown agent’s history into an independent session and
+prints its ID and resume command. Use `/fork m4` to cut at or before a message,
+or `/fork at` to pick one. The new session keeps image blobs, compaction
+history, and portable model settings, not other agents or scratch files.
 
-`/agents` comes with forks and shows the other agents.
+`/agents` still shows workers and subagents. Idle sibling branches are grouped
+under their family’s active row; `/agents <id>` can still show a named branch.
 
 ## Redaction
 

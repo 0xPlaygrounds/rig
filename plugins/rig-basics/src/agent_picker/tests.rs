@@ -49,6 +49,7 @@ fn agents_shows_the_columns_other_plugins_add_to_an_agents_line() {
 fn agents_marks_the_current_agent_and_forks_and_follows_their_state() {
     let mut app = App::new();
     app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    app.insert_resource(BranchGrouping(true));
     let first = AgentId("00000000-0000-4000-8000-000000000000".to_owned());
     let source = spawn_root(app.world_mut(), (Name::new("agent"), first)).id();
     let id = |app: &App, agent: Entity| {
@@ -86,13 +87,21 @@ fn agents_marks_the_current_agent_and_forks_and_follows_their_state() {
         lines.sort();
         lines
     };
-    assert_eq!(labels(&mut app), lines([" · current", ""], "idle"));
+    assert_eq!(
+        labels(&mut app),
+        [line(
+            &source_short,
+            " · current · 1 branches (/tree)",
+            "idle"
+        )]
+    );
 
-    app.world_mut().resource_mut::<ShownAgent>().0 = Some(fork);
     let turn = app.world_mut().spawn(TurnOf(fork)).id();
-    assert_eq!(labels(&mut app), lines(["", " · current"], "working"));
+    assert_eq!(labels(&mut app), lines([" · current", ""], "working"));
     app.world_mut().despawn(turn);
-    assert_eq!(labels(&mut app), lines(["", " · current"], "idle"));
+    app.world_mut().resource_mut::<ShownAgent>().0 = Some(fork);
+    let hint = format!(" · current · fork of {source_short} · 1 branches (/tree)");
+    assert_eq!(labels(&mut app), [line(&fork_short, &hint, "idle")]);
 }
 
 /// When a line above the selected one leaves an open `/agents`, such as a
