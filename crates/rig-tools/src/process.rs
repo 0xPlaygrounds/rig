@@ -469,8 +469,6 @@ pub struct Process {
     group: Group,
     /// The machine it is the local end of a transport to, if it is one.
     remote: Option<String>,
-    /// Whether it was [handed over](Self::release).
-    released: bool,
     /// How long a stop gives it to end before it is killed.
     grace: Duration,
     /// How many threads still read its pipes: none once every process
@@ -512,8 +510,8 @@ impl Process {
         // reading never ends.
         drop(command);
         let child = spawned?;
-        list(child.id(), grace);
-        let group = Group(Arc::new(AtomicU32::new(child.id())));
+        let (id, generation) = ledger().list(child.id(), grace);
+        let group = Group(Arc::new(AtomicU32::new(id)), generation);
         if let Some(calls) = &mut calls {
             calls.groups.retain(Group::running);
             calls.groups.push(group.clone());
@@ -524,7 +522,6 @@ impl Process {
             lines,
             group,
             remote: None,
-            released: false,
             grace,
             reading: Arc::default(),
         };
@@ -534,6 +531,11 @@ impl Process {
     /// The process's id, which is also its group's.
     pub fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    /// What the ledger lists its group under.
+    fn key(&self) -> Key {
+        (self.child.id(), self.group.1)
     }
 
     /// Its stdin, for a process [started with its own
@@ -559,9 +561,8 @@ impl Process {
     /// URL opener that may wait for the browser it starts. It can still be
     /// waited for, which reaps it.
     pub fn release(&mut self) {
-        self.released = true;
         self.group.0.store(0, Ordering::SeqCst);
-        unlist(self.child.id());
+        unlist(self.key());
     }
 
     /// The same process, marked as the local end of a transport that runs
@@ -597,9 +598,7 @@ impl Process {
         if !matches!(status, Ok(None)) && self.group.running() {
             // Reaped, or about to be: its id may be reused.
             self.group.0.store(0, Ordering::SeqCst);
-            if !self.released {
-                reaped(self.child.id(), false);
-            }
+            reaped(self.key(), false);
         }
         status
     }
@@ -797,24 +796,18 @@ impl Process {
 
     /// Kills its group (`SIGKILL`), also what is left of it after the
     /// process itself ended while the ledger still lists it, and says how
-    /// the process ended. A group taken off the list is empty, and its id
-    /// may name another group, so it is left alone.
+    /// the process ended. A group taken off the list is empty, killed or
+    /// handed over, and its id may name another group, so it is left alone.
     pub fn kill(&mut self) -> io::Result<ExitStatus> {
-        #[cfg(unix)]
-        let running = self.group.running();
         self.group.0.store(0, Ordering::SeqCst);
         #[cfg(unix)]
-        if running || ledger().groups.contains_key(&self.child.id()) {
-            kill_group_of(self.child.id());
-        }
+        signal_listed(&[self.key()], Signal::Kill);
         #[cfg(not(unix))]
         if self.child.try_wait()?.is_none() {
             self.child.kill()?;
         }
         // Off the ledger before the reap frees its id.
-        if !self.released {
-            reaped(self.child.id(), true);
-        }
+        reaped(self.key(), true);
         self.child.wait()
     }
 }
@@ -844,7 +837,11 @@ impl Drop for Process {
 /// A [`Process`]'s group, to stop from another thread. It acts only while
 /// the process runs: once it was reaped, its id may name another process.
 #[derive(Clone, Debug)]
-pub struct Group(Arc<AtomicU32>);
+pub struct Group(Arc<AtomicU32>, u64);
+
+/// A group's id and the generation the ledger listed it under: the id of
+/// a group taken off the list may name another, the pair never does.
+type Key = (u32, u64);
 
 impl Group {
     /// Kills the group (`SIGKILL`); elsewhere than unix, nothing.
@@ -860,12 +857,12 @@ impl Group {
     /// Whether its process still runs, unreaped: once it does not, the
     /// group is no longer this handle's to signal.
     pub fn running(&self) -> bool {
-        self.leader().is_some()
+        self.key().is_some()
     }
 
-    /// The id of its process, while it runs.
-    fn leader(&self) -> Option<u32> {
-        Some(self.0.load(Ordering::SeqCst)).filter(|&id| id != 0)
+    /// What the ledger lists it under, while its process runs.
+    fn key(&self) -> Option<Key> {
+        Some((self.0.load(Ordering::SeqCst), self.1)).filter(|key| key.0 != 0)
     }
 
     fn signal(&self, signal: Signal) {
@@ -890,14 +887,14 @@ pub struct KillOnDrop(pub Group);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        stop_groups(self.0.leader().into_iter().collect());
+        stop_groups(self.0.key().into_iter().collect());
     }
 }
 
 /// Asks each of the groups `ids` to stop (`SIGTERM`) and kills those still
 /// listed once the longest grace of theirs passed: so one whose leader
 /// ended on the request while a member ignores it is killed all the same.
-fn stop_groups(ids: Vec<u32>) {
+fn stop_groups(ids: Vec<Key>) {
     if ids.is_empty() {
         return;
     }
@@ -921,20 +918,22 @@ fn stop_groups(ids: Vec<u32>) {
 
 /// Kills the groups `ids` asked to stop, while listed, and forgets that
 /// they were.
-fn killed(ids: &[u32]) {
+fn killed(ids: &[Key]) {
     signal_listed(ids, Signal::Kill);
     ledger().mark_stopping(ids, false);
 }
 
 /// Sends `signal` to each of the groups `ids` the ledger still lists: one
 /// it took off is empty or killed, and its id may name another group.
-fn signal_listed(ids: &[u32], signal: Signal) {
-    let ledger = ledger();
-    for id in ids.iter().filter(|id| ledger.groups.contains_key(id)) {
+fn signal_listed(ids: &[Key], signal: Signal) {
+    let mut ledger = ledger();
+    for &key in ids {
         #[cfg(unix)]
-        signal_group(*id, signal);
+        if ledger.get(key).is_some() {
+            signal_group(key.0, signal);
+        }
         #[cfg(not(unix))]
-        let _ = (id, signal);
+        let _ = (ledger.get(key), signal);
     }
 }
 
@@ -1006,7 +1005,7 @@ impl Scope {
         calls.stopped = true;
         let groups = std::mem::take(&mut calls.groups);
         drop(calls);
-        stop_groups(groups.iter().filter_map(Group::leader).collect());
+        stop_groups(groups.iter().filter_map(Group::key).collect());
     }
 
     fn calls(&self) -> MutexGuard<'_, Calls> {
@@ -1027,15 +1026,19 @@ struct Ledger {
     /// The file [`record_groups`] mirrors the listed groups in.
     path: Option<PathBuf>,
     groups: BTreeMap<u32, Listed>,
+    /// How many groups were listed so far.
+    listed: u64,
     sweeping: bool,
 }
 
-/// A listed group: its grace ([`Spawn::grace`]), whether its leader exited
-/// with members still in it, which is checked every [`SWEEP`], and whether
-/// it was asked to stop, to be killed after its grace ([`stop_groups`]).
+/// A listed group: its grace ([`Spawn::grace`]), its generation, whether
+/// its leader exited with members still in it, which is checked every
+/// [`SWEEP`], and whether it was asked to stop, to be killed after its
+/// grace ([`stop_groups`]).
 #[derive(Default)]
 struct Listed {
     grace: Duration,
+    generation: u64,
     left: bool,
     stopping: bool,
 }
@@ -1043,6 +1046,7 @@ struct Listed {
 static LEDGER: Mutex<Ledger> = Mutex::new(Ledger {
     path: None,
     groups: BTreeMap::new(),
+    listed: 0,
     sweeping: false,
 });
 
@@ -1051,22 +1055,44 @@ fn ledger() -> MutexGuard<'static, Ledger> {
 }
 
 impl Ledger {
+    /// The group listed under `key`: none once it was taken off, also
+    /// while its id lists a later group.
+    fn get(&mut self, (id, generation): Key) -> Option<&mut Listed> {
+        let group = self.groups.get_mut(&id)?;
+        (group.generation == generation).then_some(group)
+    }
+
+    /// Lists the group `id` under a generation of its own, with the
+    /// `grace` a stop gives it, in place of a group its id named before.
+    fn list(&mut self, id: u32, grace: Duration) -> Key {
+        self.listed += 1;
+        let group = Listed {
+            grace,
+            generation: self.listed,
+            ..Listed::default()
+        };
+        if self.groups.insert(id, group).is_none() {
+            self.write();
+        }
+        (id, self.listed)
+    }
+
     /// The longest grace of the groups `ids`, at least [`STOP_GRACE`].
-    fn grace(&self, ids: &[u32]) -> Duration {
-        let graces = ids.iter().filter_map(|id| Some(self.groups.get(id)?.grace));
+    fn grace(&mut self, ids: &[Key]) -> Duration {
+        let graces = ids.iter().filter_map(|&key| Some(self.get(key)?.grace));
         graces.fold(STOP_GRACE, Duration::max)
     }
 
     /// The listed groups `pick` picks.
-    fn ids(&self, pick: impl Fn(&Listed) -> bool) -> Vec<u32> {
+    fn ids(&self, pick: impl Fn(&Listed) -> bool) -> Vec<Key> {
         let picked = self.groups.iter().filter(|(_, group)| pick(group));
-        picked.map(|(&id, _)| id).collect()
+        picked.map(|(&id, group)| (id, group.generation)).collect()
     }
 
     /// Marks those of `ids` listed as asked to stop, or no more.
-    fn mark_stopping(&mut self, ids: &[u32], stopping: bool) {
-        for id in ids {
-            if let Some(group) = self.groups.get_mut(id) {
+    fn mark_stopping(&mut self, ids: &[Key], stopping: bool) {
+        for &key in ids {
+            if let Some(group) = self.get(key) {
                 group.stopping = stopping;
             }
         }
@@ -1085,10 +1111,13 @@ impl Ledger {
             .ok();
     }
 
-    /// Lists `id` as a group left behind by its leader, and checks it
-    /// from now on until it is empty.
-    fn keep_left(&mut self, id: u32) {
-        self.groups.entry(id).or_default().left = true;
+    /// Marks the group `key`, while listed, as left behind by its leader,
+    /// and checks it from now on until it is empty.
+    fn keep_left(&mut self, key: Key) {
+        let Some(group) = self.get(key) else {
+            return;
+        };
+        group.left = true;
         if !std::mem::replace(&mut self.sweeping, true) {
             let swept = thread::Builder::new()
                 .name("rig-process-sweep".to_owned())
@@ -1113,7 +1142,8 @@ pub fn record_groups(path: impl Into<PathBuf>, adopted: impl IntoIterator<Item =
     let mut ledger = ledger();
     ledger.path = Some(path.into());
     for id in adopted.into_iter().filter(|&id| has_members(id)) {
-        ledger.keep_left(id);
+        let key = ledger.list(id, STOP_GRACE);
+        ledger.keep_left(key);
     }
     ledger.write();
 }
@@ -1142,15 +1172,15 @@ pub fn end_stopping() {
 /// to empty, kills what is left and lists none of them. As the agent exits,
 /// a longer grace is not given: its launcher kills an agent that takes
 /// longer than a few seconds, then ends what it left.
-fn end(ids: &[u32]) {
+fn end(ids: &[Key]) {
     signal_listed(ids, Signal::Terminate);
     let deadline = Instant::now() + STOP_GRACE;
-    while ids.iter().any(|&id| has_members(id)) && Instant::now() < deadline {
+    while ids.iter().any(|key| has_members(key.0)) && Instant::now() < deadline {
         thread::sleep(POLL);
     }
     signal_listed(ids, Signal::Kill);
-    for &id in ids {
-        unlist(id);
+    for &key in ids {
+        unlist(key);
     }
 }
 
@@ -1159,33 +1189,23 @@ fn ledger_path() -> Option<PathBuf> {
     ledger().path.clone()
 }
 
-/// Lists the group a process just started leads, with the `grace` a stop
-/// gives it.
-fn list(id: u32, grace: Duration) {
+/// Takes the group `key` off the list, while it is the one listed.
+fn unlist(key: Key) {
     let mut ledger = ledger();
-    let fresh = !ledger.groups.contains_key(&id);
-    ledger.groups.entry(id).or_default().grace = grace;
-    if fresh {
+    if ledger.get(key).is_some() {
+        ledger.groups.remove(&key.0);
         ledger.write();
     }
 }
 
-/// Takes the group `id` off the list.
-fn unlist(id: u32) {
-    let mut ledger = ledger();
-    if ledger.groups.remove(&id).is_some() {
-        ledger.write();
-    }
-}
-
-/// Takes the group of `id`, whose leader is reaped, off the list once it
+/// Takes the group `key`, whose leader is reaped, off the list once it
 /// is empty: now when it was `killed` or has no member left, else as soon
 /// as a sweep finds it empty.
-fn reaped(id: u32, killed: bool) {
-    if killed || !has_members(id) {
-        unlist(id);
+fn reaped(key: Key, killed: bool) {
+    if killed || !has_members(key.0) {
+        unlist(key);
     } else {
-        ledger().keep_left(id);
+        ledger().keep_left(key);
     }
 }
 

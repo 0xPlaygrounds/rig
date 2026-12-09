@@ -1,6 +1,7 @@
 use rig_core::tool::{FilesChanged, HunkLine, Tool, ToolContext};
 
 use super::{Edit, EditArgs, Replacement, apply, batch_failure};
+use crate::workspace::{Contents, Local, Workspace};
 
 /// A misspelled key inside an edit, such as `replaceAll`, is refused
 /// rather than ignored, which would replace one match instead of all.
@@ -380,4 +381,77 @@ fn the_closest_text_marks_a_line_it_cut() {
         why.ends_with(&format!("is line 1:\n{} […]", "0".repeat(300))),
         "{why}"
     );
+}
+
+/// This machine, where another writer changes a file right after its
+/// first read.
+#[derive(Debug)]
+struct Raced(std::sync::Mutex<Option<String>>);
+
+impl Workspace for Raced {
+    fn stat(&self, path: &std::path::Path) -> std::io::Result<crate::workspace::Stat> {
+        Local.stat(path)
+    }
+    fn read(&self, path: &std::path::Path, limit: u64) -> std::io::Result<Contents> {
+        let read = Local.read(path, limit);
+        let other = self.0.lock().ok().and_then(|mut other| other.take());
+        if let Some(other) = other {
+            std::fs::write(path, other)?;
+        }
+        read
+    }
+    fn write(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        Local.write(path, bytes)
+    }
+    fn write_if(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+        held: Option<&rig_core::tool::ContentHash>,
+    ) -> std::io::Result<Option<Contents>> {
+        Local.write_if(path, bytes, held)
+    }
+    fn remove(&self, path: &std::path::Path) -> std::io::Result<()> {
+        Local.remove(path)
+    }
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        Local.rename(from, to)
+    }
+    fn canonical(&self, path: &std::path::Path) -> std::path::PathBuf {
+        Local.canonical(path)
+    }
+    fn files(
+        &self,
+        root: &std::path::Path,
+        glob: Option<&str>,
+        listing: crate::workspace::Listing,
+    ) -> std::io::Result<crate::workspace::Listed> {
+        Local.files(root, glob, listing)
+    }
+    fn spawn(
+        &self,
+        launcher: &crate::process::Launcher,
+        dir: Option<&std::path::Path>,
+        program: &std::ffi::OsStr,
+        args: &[std::ffi::OsString],
+        how: crate::process::Spawn,
+    ) -> std::io::Result<crate::process::Process> {
+        Local.spawn(launcher, dir, program, args, how)
+    }
+}
+
+/// An edit of a file not seen before is made from what a read finds, and
+/// written only while the file still holds that: what another writer
+/// wrote between the two is kept, and the edit made to it.
+#[test]
+fn an_edit_keeps_what_was_written_between_its_read_and_its_write() {
+    let path = std::env::temp_dir().join(format!("rig-tools-raced-{}.txt", std::process::id()));
+    std::fs::write(&path, "one\ntwo\n").ok();
+    let raced = Raced(std::sync::Mutex::new(Some("one\ntwo\nthree\n".to_owned())));
+    let args = EditArgs::new(path.to_string_lossy(), [Replacement::new("one", "1")]);
+    let edited = super::edit(&raced, &crate::Seen::default(), path.clone(), args);
+    let written = std::fs::read_to_string(&path).ok();
+    std::fs::remove_file(&path).ok();
+    assert!(edited.is_ok(), "{:?}", edited.err());
+    assert_eq!(written.as_deref(), Some("1\ntwo\nthree\n"));
 }

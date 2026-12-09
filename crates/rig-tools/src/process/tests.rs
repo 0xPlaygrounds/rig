@@ -467,10 +467,10 @@ fn exiting_ends_what_a_stopped_call_still_stops() {
     let Ok(mut process) = started else {
         return assert!(started.is_ok());
     };
-    let leader = printed_pid(&process);
+    let (leader, key) = (printed_pid(&process), process.key());
     let waiting = std::thread::spawn(move || process.run(None, |_| true));
     scope.stop();
-    let asked = leader.is_some_and(stopping);
+    let asked = stopping(key);
     super::end_left();
     let dead = within(Duration::from_millis(200), || !leader.is_some_and(alive));
     assert!(waiting.join().is_ok());
@@ -574,12 +574,52 @@ fn a_failed_read_is_told_not_taken_for_the_end() {
 #[test]
 fn stopping_an_unlisted_group_leaves_the_ledger_as_it_was() {
     // No process group of a test has this id.
-    let unlisted = u32::MAX - 7;
+    let unlisted = (u32::MAX - 7, 0);
     stop_groups(vec![unlisted]);
     assert!(!stopping(unlisted));
 }
 
-/// Whether the ledger holds `id` as asked to stop.
-fn stopping(id: u32) -> bool {
-    ledger().groups.get(&id).is_some_and(|group| group.stopping)
+/// Whether the ledger holds the group `key` as asked to stop.
+fn stopping(key: super::Key) -> bool {
+    ledger().get(key).is_some_and(|group| group.stopping)
+}
+
+/// What a group asked to stop still has coming, and what its process does
+/// as it ends, reaches no later group listed under the id it had: that
+/// one is not signalled, not marked as asked to stop and stays listed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stopped_group_leaves_the_one_that_took_its_id_alone() {
+    let script = "trap '' TERM; echo $$; exec sleep 30";
+    let started = Launcher::default().spawn("sh", ["-c", script], Spawn::default());
+    let Ok(mut process) = started else {
+        return assert!(started.is_ok());
+    };
+    let ready = printed_pid(&process) == Some(process.id());
+    let old = process.key();
+    stop_groups(vec![old]);
+    let asked = stopping(old);
+    // The group ends and its id names a new one, which the same process
+    // stands in for: the kernel hands out no id on request.
+    super::unlist(old);
+    let new = ledger().list(old.0, super::STOP_GRACE);
+    // What the stop does once the grace passed, then every other late act.
+    super::killed(&[old]);
+    stop_groups(vec![old]);
+    super::signal_listed(&[old], super::Signal::Kill);
+    super::reaped(old, true);
+    let spared = !within(Duration::from_millis(200), || !alive(old.0));
+    let kept = ledger().get(new).is_some() && !stopping(new);
+    // The process still holds the old key, so its kill reaps it and no more.
+    if let Ok(group) = i32::try_from(old.0) {
+        // SAFETY: plain integers; the test's own `sleep`.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    let reaped = process.kill().is_ok();
+    let listed = ledger().get(new).is_some();
+    super::unlist(new);
+    assert!(
+        ready && asked && spared && kept && reaped && listed,
+        "{ready} {asked} {spared} {kept} {reaped} {listed}"
+    );
 }

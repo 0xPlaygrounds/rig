@@ -260,12 +260,6 @@ impl Remote {
     /// error, another an error with its stderr.
     fn checked(&self, script: &str, stdin: Option<&[u8]>, again: Again) -> io::Result<Vec<u8>> {
         let ran = self.run(script, stdin, again)?;
-        self.outcome(ran, again)
-    }
-
-    /// What `ran` comes to: what [`known`] says, else
-    /// [`failed`](Self::failed).
-    fn outcome(&self, ran: Ran, again: Again) -> io::Result<Vec<u8>> {
         known(ran).unwrap_or_else(|ran| Err(self.failed(&ran, again)))
     }
 
@@ -438,14 +432,7 @@ impl Workspace for Remote {
              wc -c < \"$p\" && head -c {limit} -- \"$p\"",
             quote_path(path)
         );
-        let out = self.checked(&script, None, Again::Once)?;
-        let Some((size, bytes)) = split_line(&out) else {
-            return Err(io::Error::other("the remote read said nothing"));
-        };
-        Ok(Contents {
-            bytes: bytes.to_vec(),
-            size: size.trim().parse().map_err(io::Error::other)?,
-        })
+        sized(&self.checked(&script, None, Again::Once)?)
     }
 
     /// One script that sends the file's size, its line count, its hash and
@@ -522,13 +509,13 @@ impl Workspace for Remote {
             );
             // The script names no exit status, so any but 0 is a failure
             // with what it said ([`failed`](Self::failed)).
-            let out = match self.run(&script, None, Again::Once) {
-                Ok(ran) if ran.code == Some(0) => ran.out,
-                Ok(ran) => {
-                    let error = self.failed(&ran, Again::Once);
-                    read.extend(chunk.iter().map(|_| failed_like(&error)));
-                    continue;
-                }
+            let ran = self.run(&script, None, Again::Once);
+            let out = ran.and_then(|ran| match ran.code {
+                Some(0) => Ok(ran.out),
+                _ => Err(self.failed(&ran, Again::Once)),
+            });
+            let out = match out {
+                Ok(out) => out,
                 Err(error) => {
                     read.extend(chunk.iter().map(|_| failed_like(&error)));
                     continue;
@@ -557,11 +544,11 @@ impl Workspace for Remote {
                             .parse::<usize>()
                             .ok()
                             .and_then(|size| after.split_at_checked(size));
+                        // After a file that came short, what follows may
+                        // be its bytes, not the next file's line.
+                        rest = file.map_or(&[], |(_, after)| after);
                         match file {
-                            Some((bytes, after)) => {
-                                rest = after;
-                                Observation::Found(bytes.to_vec())
-                            }
+                            Some((bytes, _)) => Observation::Found(bytes.to_vec()),
                             None => Observation::Failed(io::Error::other(
                                 "the remote read said no size",
                             )),
@@ -1005,16 +992,20 @@ impl Workspace for Hosts {
 /// What a [`write_if`](Workspace::write_if) script answered, `out`: `=`
 /// when it wrote, else the file's size on a line and its bytes.
 fn compared(out: &[u8]) -> io::Result<Option<Contents>> {
-    let Some((first, rest)) = split_line(out) else {
-        return Err(io::Error::other("the remote write said nothing"));
-    };
-    if first == "=" {
-        return Ok(None);
+    match out.starts_with(b"=\n") {
+        true => Ok(None),
+        false => sized(out).map(Some),
     }
-    Ok(Some(Contents {
-        bytes: rest.to_vec(),
-        size: first.trim().parse().map_err(io::Error::other)?,
-    }))
+}
+
+/// The file a script sent as `out`: its size on a line, then its bytes.
+fn sized(out: &[u8]) -> io::Result<Contents> {
+    let (size, bytes) =
+        split_line(out).ok_or_else(|| io::Error::other("the remote file came with no size"))?;
+    Ok(Contents {
+        bytes: bytes.to_vec(),
+        size: size.trim().parse().map_err(io::Error::other)?,
+    })
 }
 
 /// `bytes` split at its first `\n`: the line before it, as text, and

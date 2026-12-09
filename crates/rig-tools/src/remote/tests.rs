@@ -1327,3 +1327,20 @@ fn a_git_listing_there_holds_only_files_there() {
     assert_eq!(listed.ok(), Some(vec![root.join("kept.rs")]));
     assert!(broken.is_err(), "{broken:?}");
 }
+
+/// A batch read whose answer ends inside a file fails that file and every
+/// one after it: the bytes that came are the file's, so a line of them
+/// that reads as `m` does not say the next file is missing.
+#[test]
+fn a_batch_read_cut_inside_a_file_takes_no_bytes_for_the_next_files_line() {
+    let cut = Remote::new("cut", ["sh", "-c", "printf '9\\nm\\n'"], Launcher::default);
+    assert!(cut.is_ok());
+    let Ok(cut) = cut else {
+        return;
+    };
+    let read = cut.read_files(&[PathBuf::from("/a"), PathBuf::from("/b")], 1024);
+    let failed = |file: &crate::workspace::Observation<Vec<u8>>| {
+        matches!(file, crate::workspace::Observation::Failed(_))
+    };
+    assert_eq!(read.iter().map(failed).collect::<Vec<_>>(), [true, true]);
+}

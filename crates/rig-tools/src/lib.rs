@@ -227,6 +227,12 @@ impl<'l> Excerpt<'l> {
         self.kept.len() < self.bytes
     }
 
+    /// [`kept`](Self::kept), then ` […]` when the line was cut.
+    pub(crate) fn shown(&self) -> String {
+        let mark = if self.is_cut() { CUT_MARK } else { "" };
+        format!("{}{mark}", self.kept)
+    }
+
     /// The span, when the line was cut and the cut left it out, all of it
     /// or its end.
     pub(crate) fn hidden(&self) -> Option<&Range<usize>> {
