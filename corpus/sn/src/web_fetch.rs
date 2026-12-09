@@ -54,9 +54,7 @@ pub struct WebFetchPlugin;
 
 impl Plugin for WebFetchPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<ServicesPlugin>() {
-            app.add_plugins(ServicesPlugin);
-        }
+        app.ensure_plugin(ServicesPlugin);
         let path = RigHome::of(app.world()).root().join(CONFIG);
         let (config, problem) = FetchConfig::read(&path);
         if let Some(problem) = problem {

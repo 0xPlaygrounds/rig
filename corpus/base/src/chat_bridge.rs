@@ -174,9 +174,7 @@ pub struct ChatBridgePlugin;
 impl Plugin for ChatBridgePlugin {
     fn build(&self, app: &mut App) {
         // It answers questions with `Pick`, which this carries out.
-        if !app.is_plugin_added::<PickPlugin>() {
-            app.add_plugins(PickPlugin);
-        }
+        app.ensure_plugin(PickPlugin);
         app.add_setting::<ChatSettings>("chat")
             .add_front(Front::new("chat").on_flag("chat", "Answer a Slack or Matrix channel"))
             .init_resource::<ChatBridge>()

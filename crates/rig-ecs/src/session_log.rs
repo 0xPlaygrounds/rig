@@ -1,8 +1,8 @@
-//! The session log in the app. Each agent's log, in the session's
-//! [`SessionStore`], gets every change of the agent's [`Conversation`] and
-//! of its [`ReflectSaved`] components, such as its model, reasoning
-//! setting, system prompt, tool access and last usage. The format, its
-//! writer and its readers are rig-memory's.
+//! Each [`Agent`] entity owns one [`Conversation`] component. There is no
+//! session entity: [`SessionLog`] writes to [`SessionStore`], which holds every
+//! agent's log (conversation changes and [`ReflectSaved`] components) and
+//! the session-wide `ReflectSaved` resources in the [`SESSION`] log.
+//! The format, writer and readers are rig-memory's.
 //!
 //! Each change waits in the conversation's outbox until the kernel saves
 //! it: between the stages of every pass, at the end of the frame, before a

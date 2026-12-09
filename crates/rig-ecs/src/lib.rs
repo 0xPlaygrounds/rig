@@ -1,11 +1,14 @@
 //! rig-ecs, the kernel of the rig coding agent: agents, their turns and
 //! their calls are Bevy entities, and the calls run on Bevy's task pools.
 //! Every call goes through one effect dispatch path, recorded as it settles
-//! ([`effects`]); plugins register the tools. The kernel saves every change
-//! of an agent's [`Conversation`](agent::Conversation) to the
-//! [`session_log::SessionStore`] the app inserts. Time is Bevy's: a retried
+//! ([`effects`]); plugins register the tools. Time is Bevy's: a retried
 //! model call waits on a delayed command, and plugins that animate or poll
 //! run on `on_real_timer`, not on threads of their own.
+//!
+//! Each [`Agent`] entity owns one [`Conversation`](agent::Conversation) component.
+//! There is no session entity. The app's [`SessionLog`] writes each agent's
+//! changes and session-wide [`ReflectSaved`](session_log::ReflectSaved)
+//! resources to the [`session_log::SessionStore`].
 //!
 //! The kernel depends on no view and no file system: the app fills in what
 //! it needs, such as the store (any [`rig_memory::Store`]) and the
@@ -51,7 +54,6 @@ pub mod prelude {
     pub use bevy_time::common_conditions::{on_real_timer, on_timer};
     pub use bevy_time::prelude::*;
 
-    pub use crate::AgentPlugin;
     pub use crate::agent::{
         ActiveTurn, Agent, AgentId, CacheKey, CallOf, Calls, ContextStale, Conversation,
         EffectParent, LastUsage, Notice, NoticeLevel, Partial, PartialCall, RunTools, Spawned,
@@ -91,6 +93,7 @@ pub mod prelude {
         Adapted, Backoff, Exiting, FirstStreamed, ModelRequest, Rebuilt, Recovery, ReportedUsage,
         RetryVerdict, SentTo, SideCall, StreamDelta, StreamTiming, TurnCall,
     };
+    pub use crate::{AgentPlugin, AppPluginExt};
     pub use rig_core::conversation::{
         Aside, AsideId, Author, AuthorKind, CallRef, Change, ChangeRecord, Entry, EntryRef, Halt,
         MessageId, RequestId, STOPPED, Spliced, StopCause, TurnEnd, TurnRecord,
@@ -118,6 +121,26 @@ use bevy_time::TimePlugin;
 use agent::{Agent, Notice};
 use session_log::{SaveConversations, SaveFrame, SessionLog, save_now};
 use tasks::{PollTasks, Wake, finish, run_settle_frames};
+
+/// Idempotent plugin registration on [`App`].
+pub trait AppPluginExt {
+    /// Adds `plugin` unless the app already has one of type `P`.
+    ///
+    /// Use this for internal service plugins (`ClockPlugin`, `WatchPlugin`,
+    /// `SessionPickerPlugin`, `CurrentAgentPlugin`, etc.) that do not need
+    /// their own `PluginSource` / `ProvidedBy` attribution. User-facing
+    /// plugins that need attribution must still use `rig_harness::load`.
+    fn ensure_plugin<P: Plugin>(&mut self, plugin: P) -> &mut Self;
+}
+
+impl AppPluginExt for App {
+    fn ensure_plugin<P: Plugin>(&mut self, plugin: P) -> &mut Self {
+        if !self.is_plugin_added::<P>() {
+            self.add_plugins(plugin);
+        }
+        self
+    }
+}
 
 /// Runs `schedule`'s systems on the calling thread.
 pub(crate) fn single_threaded(schedule: &mut Schedule) {

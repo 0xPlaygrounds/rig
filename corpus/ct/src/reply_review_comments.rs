@@ -50,12 +50,8 @@ pub struct ReviewCommentSystems;
 
 impl Plugin for ReviewCommentsPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<rig_harness::pick::PickPlugin>() {
-            app.add_plugins(rig_harness::pick::PickPlugin);
-        }
-        if !app.is_plugin_added::<rig_harness::ask::AskPlugin>() {
-            app.add_plugins(rig_harness::ask::AskPlugin);
-        }
+        app.ensure_plugin(rig_harness::pick::PickPlugin);
+        app.ensure_plugin(rig_harness::ask::AskPlugin);
         app.configure_sets(
             AgentPass,
             ReviewCommentSystems.in_set(PrepareSystems::Edit),

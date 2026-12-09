@@ -71,9 +71,7 @@ impl Plugin for ModelsPlugin {
         )
         .init_resource::<TypedChoices>()
         .add_systems(First, choose_invoked_model);
-        if !app.is_plugin_added::<FirstPickPlugin>() {
-            app.add_plugins(FirstPickPlugin);
-        }
+        app.ensure_plugin(FirstPickPlugin);
         let relist = pick::relist.run_if(any_with_component::<pick::ModelList>);
         #[cfg(feature = "tui")]
         let relist = relist.before(rig_tui::ChoiceSystems);

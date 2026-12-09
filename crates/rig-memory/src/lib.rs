@@ -12,11 +12,13 @@
 //! Conversations over time, over rig-core's [`Conversation`]:
 //! - [`recent`]: which newest messages a request sends.
 //! - [`prepare_compaction`], [`apply_summary`]: compacting a long conversation.
-//! - [`load`], [`save`], [`Session`], [`Writer`]: saving and resuming, in the one format
-//!   [`FORMAT`]. Reading is strict: a session of another format, or that does not read whole,
-//!   is refused and nothing is written.
-//!   [`load_async`] and [`save_async`] keep a conversation
-//!   in any [`AsyncStore`], such as a database or IndexedDB.
+//! - [`load`] and [`save`]: one [`Conversation`] log under one key. Use
+//!   [`load_async`] and [`save_async`] with an [`AsyncStore`], such as IndexedDB.
+//! - [`Session`] and [`Writer`]: a multi-agent session in one store, with
+//!   `agents: Vec<SavedAgent>` and shared saved values in the [`SESSION`] log.
+//!   Use [`Session::read`] and [`Session::save`] for the whole session or
+//!   [`Writer`] to append changes as they happen. Both APIs use [`FORMAT`].
+//!   `Session::read` refuses the whole session if a log cannot be read.
 //! - [`history`], [`as_of`]: how a conversation got where it is.
 //! - [`rewrite`] (what it promises is on it): rewriting a saved session.
 //! - [`SessionMeta`], [`read_conversation`]: what a session list shows, read without folding

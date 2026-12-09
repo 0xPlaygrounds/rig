@@ -733,7 +733,7 @@ fn picked(pick: On<Pick>, mut pickers: Query<(&SessionView, &mut SessionPicked)>
 }
 
 /// Fills and previews every [`SessionPicker`]. A plugin that shows one
-/// adds it, unless `app.is_plugin_added::<SessionPickerPlugin>()`.
+/// calls `app.ensure_plugin(SessionPickerPlugin)`.
 #[derive(Default)]
 pub struct SessionPickerPlugin;
 

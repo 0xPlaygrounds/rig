@@ -37,8 +37,8 @@ use rig_harness::commands::{AppCommandsExt, CommandArgs, NoArgs};
 use rig_harness::host::session::MarkSaved;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::{
-    CurrentAgent, Exit, ExitReason, Files, MainAgentQuery, RigHome, SessionPaths, first_typed,
-    main_agent,
+    AppPluginExt, CurrentAgent, Exit, ExitReason, Files, MainAgentQuery, RigHome, SessionPaths,
+    first_typed, main_agent,
 };
 
 pub mod forks;
@@ -53,9 +53,7 @@ pub struct SessionsPlugin;
 
 impl Plugin for SessionsPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<SessionPickerPlugin>() {
-            app.add_plugins(SessionPickerPlugin);
-        }
+        app.ensure_plugin(SessionPickerPlugin);
         app.init_resource::<SessionTitle>()
             .init_resource::<Listed>()
             .init_resource::<ListedValues>()

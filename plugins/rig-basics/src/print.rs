@@ -138,12 +138,8 @@ impl Plugin for PrintPlugin {
         let json = "Write the run as JSON lines; without -p, read requests as JSON lines on \
                     stdin (rig help-agents)";
         let answer = "Answer the questions of a -p run with these choices";
-        if !app.is_plugin_added::<RunPlugin>() {
-            app.add_plugins(RunPlugin);
-        }
-        if !app.is_plugin_added::<FirstPickPlugin>() {
-            app.add_plugins(FirstPickPlugin);
-        }
+        app.ensure_plugin(RunPlugin);
+        app.ensure_plugin(FirstPickPlugin);
         app.add_front(Front::new(FRONT).headless())
             .add_front(Front::new(JSON).on_flag(JSON, json))
             .add_flag(Flag::new(ANSWER, answer).value("ID[,ID…]"));
@@ -530,9 +526,7 @@ pub trait AppHeadlessExt {
 
 impl AppHeadlessExt for App {
     fn run_headless(&mut self, prompt: Option<String>) -> &mut Self {
-        if !self.is_plugin_added::<FirstPickPlugin>() {
-            self.add_plugins(FirstPickPlugin);
-        }
+        self.ensure_plugin(FirstPickPlugin);
         let invoked = self.world().get_resource::<Invoked>();
         let model = invoked.is_some_and(|invoked| invoked.args.model.is_some());
         let world = self.world_mut();

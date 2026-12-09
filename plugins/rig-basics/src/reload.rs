@@ -48,9 +48,7 @@ impl Plugin for ReloadPlugin {
 
 /// Adds the rebuild `/reload` and `/update` share, once.
 fn rebuilds(app: &mut App) {
-    if !app.is_plugin_added::<RebuildPlugin>() {
-        app.add_plugins(RebuildPlugin);
-    }
+    app.ensure_plugin(RebuildPlugin);
 }
 
 /// [`ReloadStatus`], the rebuild's process and the restart.

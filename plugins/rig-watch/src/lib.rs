@@ -67,9 +67,7 @@ impl Plugin for WatchPlugin {
             footprint: Some(Touches::Independent),
         };
         // The wall clock the looks are timed by, which the agent has already.
-        if !app.is_plugin_added::<ClockPlugin>() {
-            app.add_plugins(ClockPlugin);
-        }
+        app.ensure_plugin(ClockPlugin);
         app.world_mut()
             .spawn((Name::new("watch timer"), WatchTimer));
         app.register_required_components::<Agent, Watching>()

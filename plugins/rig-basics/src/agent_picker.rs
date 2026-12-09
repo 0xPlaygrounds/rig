@@ -25,7 +25,7 @@ use rig_ecs::model::ModelChoice;
 use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::pick::{PickItem, Picker};
 use rig_harness::prelude::{
-    CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, main_agent,
+    AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, main_agent,
 };
 
 use bevy_app::prelude::*;
@@ -38,9 +38,7 @@ pub struct AgentPickerPlugin;
 
 impl Plugin for AgentPickerPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<CurrentAgentPlugin>() {
-            app.add_plugins(CurrentAgentPlugin);
-        }
+        app.ensure_plugin(CurrentAgentPlugin);
         app.add_command(
             "agents",
             "Pick an agent to show; /agents <id> shows it",

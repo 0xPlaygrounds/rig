@@ -65,9 +65,7 @@ pub struct IssueReferencesPlugin;
 
 impl Plugin for IssueReferencesPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<ServicesPlugin>() {
-            app.add_plugins(ServicesPlugin);
-        }
+        app.ensure_plugin(ServicesPlugin);
         app.add_setting::<TrackerSettings>("tracker");
         let settings = app.world().resource::<TrackerSettings>().clone();
         let runtime = app
