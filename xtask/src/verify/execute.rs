@@ -179,7 +179,8 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
                         && !CALLERS.iter().any(|caller| p.starts_with(caller))
                         && !matches!(
                             p.as_str(),
-                            "plugins/rig-devlog/src/model.rs" | "plugins/rig-linear/src/activity.rs"
+                            "plugins/rig-devlog/src/model.rs"
+                                | "plugins/rig-linear/src/activity.rs"
                         )
                 })
             {
