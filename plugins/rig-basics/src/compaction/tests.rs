@@ -2314,3 +2314,68 @@ fn the_output_clamp_drops_the_usage_when_a_prefix_is_added() {
         }
     }
 }
+
+/// A reply cut short again after the conversation was compacted for one fails the turn for good,
+/// keeping the prompt: the second reply never goes in, its tool call never runs, and it is kept as
+/// an aside like the first.
+#[test]
+fn a_second_reply_cut_short_after_compaction_fails_the_turn_and_runs_no_tool() {
+    let files = Arc::new(Files::default());
+    files.put("a.rs", "FILE_BODY");
+    let cut = |id: &str| {
+        vec![
+            MockStreamEvent::text("Reading"),
+            MockStreamEvent::tool_call(id, "read", serde_json::json!({ "path": "a.rs" })),
+            MockStreamEvent::FinalResponse(rig_core::operation::Finish {
+                reason: Some(FinishReason::Length),
+                ..rig_core::test_utils::mock_final(Usage::new().output_tokens(10))
+            }),
+        ]
+    };
+    let model = MockCompletionModel::from_stream_turns([
+        cut("call-one"),
+        reply("## Goal\nAnswer the questions."),
+        cut("call-two"),
+        reply("never asked"),
+    ]);
+    let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
+        app.insert_resource(ProjectWorkspace(files.clone()))
+            .insert_resource(ProjectRoot(PROJECT.into()))
+            .add_plugins(crate::coding_tools::ReadTool);
+    });
+    let agent = agent(&mut app, &model, 200_000, turns(0, 4));
+    let Some(agent) = agent else {
+        return;
+    };
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Read a.rs.", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    for _ in 0..10 {
+        app.update();
+    }
+    let ended = &app.world().resource::<Ended>().0;
+    assert!(
+        matches!(ended.as_slice(), [TurnOutcome::Failed(failure)]
+            if failure.class() == FailureClass::Final && failure.keeps_prompt()),
+        "{ended:?} {:?}",
+        notices(&app)
+    );
+    let requests = sent(&model);
+    assert_eq!(requests.len(), 3, "{:?}", notices(&app));
+    assert!(!requests.join("\n").contains("FILE_BODY"), "a call ran");
+    let live = serde_json::to_string(&entries(app.world(), agent)).unwrap_or_default();
+    assert!(!live.contains("call-two"), "{live}");
+    assert!(live.contains("Read a.rs."), "{live}");
+    let conversation = app.world().get::<Conversation>(agent);
+    let asides = conversation.into_iter().flat_map(|it| it.asides());
+    let omitted: Vec<String> = asides
+        .filter(|(_, aside)| aside.kind == OMITTED)
+        .map(|(_, aside)| aside.value.to_string())
+        .collect();
+    assert!(
+        omitted.iter().any(|it| it.contains("call-two")),
+        "{omitted:?}"
+    );
+}

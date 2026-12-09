@@ -14,6 +14,7 @@ use base64::Engine;
 use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, ToolDefinition};
 use rig_harness::rig_core::error::ErrorReport;
+use rig_harness::rig_core::http_client::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -21,7 +22,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::harness::{
     Call, ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Outcome, Part,
     Prompt, Running, Steer, ToolChannel, arm, effort_wire, env_path, failure, link_auth,
-    parse_effort, parse_reasoning_levels, parse_usage, provider_failure, spawn, spawn_driver,
+    parse_effort, parse_reasoning_levels, parse_usage, provider_failure, signed_out, spawn,
+    spawn_driver,
 };
 use crate::rpc::{RpcCodec, RpcError, method_not_found, positive_u32};
 
@@ -487,13 +489,13 @@ fn turn_failure(turn: &Value) -> ErrorReport {
         .and_then(|fields| fields.get("httpStatusCode"))
         .and_then(Value::as_u64)
         .and_then(|status| u16::try_from(status).ok())
-        .and_then(|status| http::StatusCode::from_u16(status).ok());
+        .and_then(|status| StatusCode::from_u16(status).ok());
     let (code, transient, status) = match name.as_str() {
         "usagelimitexceeded" => (Some("quota_exceeded"), None, status),
         "contextwindowexceeded" => (Some("context_length_exceeded"), None, status),
         "serveroverloaded" => (Some("server_is_overloaded"), None, status),
         "internalservererror" => (Some("server_error"), None, status),
-        "unauthorized" => (None, None, status.or(Some(http::StatusCode::UNAUTHORIZED))),
+        "unauthorized" => (None, None, status.or(Some(StatusCode::UNAUTHORIZED))),
         "httpconnectionfailed"
         | "responsestreamconnectionfailed"
         | "responsestreamdisconnected" => (None, Some(true), status),
@@ -564,7 +566,7 @@ pub(crate) async fn converse<R, W>(
     mut prompts: mpsc::UnboundedReceiver<Prompt>,
     mut steers: mpsc::UnboundedReceiver<Steer>,
     mut stops: mpsc::UnboundedReceiver<u64>,
-) -> Result<(), String>
+) -> Result<(), ErrorReport>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -580,7 +582,7 @@ where
             .request("account/read", json!({ "refreshToken": false }))
             .await?;
         if account.get("account").is_none_or(Value::is_null) {
-            return Err("it is not signed in: run `codex login`".to_owned());
+            return Err(signed_out("it is not signed in: run `codex login`"));
         }
         let mut thread = json!({
             "model": opening.model,
@@ -607,12 +609,12 @@ where
         let thread = started
             .pointer("/thread/id")
             .and_then(Value::as_str)
-            .ok_or("it started a thread without an id")?
+            .ok_or_else(|| failure("it started a thread without an id"))?
             .to_owned();
-        Ok::<_, String>(thread)
+        Ok::<_, ErrorReport>(thread)
     })
     .await
-    .map_err(|_| "it did not finish starting in time".to_owned())??;
+    .map_err(|_| failure("it did not finish starting in time"))??;
 
     let _ = wire.events.send(Event::Saved(thread.clone()));
     let mut images = 0;
@@ -625,7 +627,7 @@ where
         let mut interrupt = number <= stopped;
         let mut turn = json!({
             "threadId": thread,
-            "input": input(&prompt.parts, &opening.dir, &mut images)?,
+            "input": input(&prompt.parts, &opening.dir, &mut images).map_err(failure)?,
             "summary": "auto",
         });
         if let (Some(effort), Some(turn)) = (prompt.effort, turn.as_object_mut()) {

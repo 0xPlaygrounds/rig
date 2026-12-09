@@ -4,7 +4,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::ErrorReport;
+use super::{ErrorKind, ErrorReport};
 
 /// The code of a report that the request outgrew the context window.
 const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
@@ -51,7 +51,11 @@ impl ErrorReport {
     /// the same way every time (Bedrock's "too many tokens" throttling is
     /// retryable).
     pub fn is_context_overflow(&self) -> bool {
-        if self.code.as_deref() == Some(CONTEXT_OVERFLOW) {
+        if self.refusal || self.kind == ErrorKind::Cancelled {
+            return false;
+        }
+        let code = self.code.as_deref();
+        if code.is_some_and(|code| code.eq_ignore_ascii_case(CONTEXT_OVERFLOW)) {
             return true;
         }
         if self.is_retryable() {
@@ -63,8 +67,7 @@ impl ErrorReport {
         [Some(self.message.as_str()), self.provider_response_body()]
             .into_iter()
             .flatten()
-            .map(str::to_ascii_lowercase)
-            .any(|text| says_overflow(&text) && !says_rate_limit(&text))
+            .any(says_context_overflow)
     }
 }
 
@@ -98,6 +101,13 @@ const OVERFLOW: &[&str] = &[
     "too many tokens",
     "token limit exceeded",
 ];
+
+/// Whether `text`, in any case, says the context is full, less rate limits
+/// that happen to mention tokens.
+pub(crate) fn says_context_overflow(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    says_overflow(&text) && !says_rate_limit(&text)
+}
 
 /// Whether lower-case `text` says the context is full.
 fn says_overflow(text: &str) -> bool {

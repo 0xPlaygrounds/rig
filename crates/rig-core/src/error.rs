@@ -28,6 +28,7 @@ mod retry;
 
 pub(crate) use rate_limits::rfc3339;
 pub use rate_limits::{Allowance, RateLimits};
+pub(crate) use retry::says_context_overflow;
 
 /// What a failure means for whoever decides what to do next: retry, wait,
 /// compact, sign in, or give up. A transient class
@@ -244,12 +245,17 @@ impl ErrorReport {
     }
 
     /// What this failure means, read from the report's own fields: a
-    /// refusal, a cancellation and a context overflow first; then a
-    /// retryable report is a transient class, named by its code or status
-    /// when they name one, and any other is [`FailureClass::Auth`] for a
-    /// 401, 403 or an authentication code, else [`FailureClass::Final`].
-    /// So a retryable report is never [`FailureClass::Final`], and past
-    /// those first three only a retryable one is transient.
+    /// refusal, a cancellation and a context overflow first; then, among
+    /// the classes on the side of `retryable`, a final code of its own (as
+    /// rejected credentials or an expired cache stamp it), the class of the
+    /// provider reply it preserves
+    /// ([`ProviderResponseError::failure_class`]), and the class its code or
+    /// its status (else a status its code spells) names; else
+    /// [`FailureClass::Timeout`] or [`FailureClass::Transport`] when
+    /// retryable and [`FailureClass::Final`] when not. So a retryable report
+    /// is never [`FailureClass::Final`], past those first three only a
+    /// retryable one is transient, and the report of a [`ProviderError`]
+    /// has its class.
     pub fn failure_class(&self) -> FailureClass {
         if self.refusal {
             return FailureClass::Refusal;
@@ -260,15 +266,20 @@ impl ErrorReport {
         if self.is_context_overflow() {
             return FailureClass::ContextOverflow;
         }
-        let named = self
-            .code
-            .as_deref()
-            .and_then(crate::provider_response::classify_code);
+        let code = self.code.as_deref();
+        let named = code.and_then(crate::provider_response::classify_code);
+        let replied = self
+            .provider_response
+            .as_ref()
+            .map(ProviderResponseError::failure_class);
         let by_status = self
             .http_status
+            .or_else(|| code?.parse().ok())
             .and_then(crate::provider_response::classify_status);
         let fits = |class: &FailureClass| class.is_transient() == self.retryable;
-        if let Some(class) = named.into_iter().chain(by_status).find(fits) {
+        let stamped = named.filter(|class| !class.is_transient());
+        let mut found = [stamped, replied, named, by_status].into_iter().flatten();
+        if let Some(class) = found.find(fits) {
             return class;
         }
         match (self.retryable, self.kind) {
@@ -924,7 +935,20 @@ impl From<&ProviderError> for ErrorReport {
             return (**report).clone();
         }
         let response = error.provider_response().cloned();
-        Self::of(error.kind(), error.is_retryable(), error, response)
+        let mut report = Self::of(error.kind(), error.is_retryable(), error, response);
+        // The variant outranks what its reply says, so its report says so too.
+        match error {
+            ProviderError::InvalidAuthentication(_)
+                if report.failure_class() != FailureClass::Auth =>
+            {
+                report.code = Some("authentication_error".to_owned());
+            }
+            ProviderError::CacheExpired { .. } => {
+                report.code = Some(crate::provider_response::CACHE_EXPIRED.to_owned());
+            }
+            _ => {}
+        }
+        report
     }
 }
 
@@ -1076,13 +1100,17 @@ impl From<&VectorStoreError> for ErrorReport {
                 )),
             ),
         };
+        // A reply that names a final failure, such as a spent quota, is not
+        // retried whatever its status.
         let retryable = match error {
             VectorStoreError::Http(inner) => inner.is_transient(),
             VectorStoreError::ExternalAPIError(status, _) => {
                 retryable_status(Some(status.as_u16()))
             }
             _ => false,
-        };
+        } && provider_response
+            .as_ref()
+            .is_none_or(ProviderResponseError::is_retryable);
         Self::of(kind, retryable, error, provider_response)
     }
 }

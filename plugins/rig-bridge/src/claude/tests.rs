@@ -380,3 +380,52 @@ fn a_turn_s_input_is_not_the_next_turn_s_and_a_huge_counter_saturates() {
     // A message whose start was not seen has no input counter.
     assert_eq!(counted(read(&mut reader, delta())), Some((None, Some(10))));
 }
+
+/// An error result Claude Code words itself is classified by what it says,
+/// whether or not a message of its own came first: an overflow is no
+/// spent quota, a sign-in notice is rejected credentials, a usage limit is
+/// a spent quota, and anything else names nothing.
+#[test]
+fn an_error_result_in_claude_codes_words_is_classified_by_what_it_says() {
+    let cases = [
+        ("Prompt is too long", FailureClass::ContextOverflow, None),
+        (
+            "Invalid API key · Please run /login",
+            FailureClass::Auth,
+            Some("authentication_error"),
+        ),
+        (
+            "You've hit your weekly limit · resets Mon",
+            FailureClass::Final,
+            Some("quota_exceeded"),
+        ),
+        ("Something else went wrong", FailureClass::Final, None),
+    ];
+    for (why, class, code) in cases {
+        for synthetic in [false, true] {
+            let mut reader = Reader::default();
+            if synthetic {
+                read(
+                    &mut reader,
+                    json!({ "type": "assistant", "message": { "id": "n", "model": "<synthetic>",
+                    "content": [{ "type": "text", "text": why }] } }),
+                );
+            }
+            let ended = read(
+                &mut reader,
+                json!({ "type": "result", "subtype": "success", "is_error": true, "result": why }),
+            );
+            let report = match ended.as_slice() {
+                [Event::Done(Err(report))] => Some(report),
+                _ => None,
+            };
+            assert!(report.is_some(), "{why}: {ended:?}");
+            let Some(report) = report else {
+                continue;
+            };
+            assert_eq!(report.failure_class(), class, "{why} {synthetic}");
+            assert_eq!(report.code.as_deref(), code, "{why} {synthetic}");
+            assert_eq!(report.message, why);
+        }
+    }
+}

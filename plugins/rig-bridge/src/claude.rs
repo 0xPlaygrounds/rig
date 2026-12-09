@@ -19,6 +19,7 @@ use std::sync::Arc;
 use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, Usage};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
+use rig_harness::rig_core::http_client::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -282,9 +283,6 @@ struct Reader {
     /// How the turn ended while the program held a line: the reply's end,
     /// unless the program starts on that line.
     ended: Option<Result<FinishReason, ErrorReport>>,
-    /// Whether the program wrote a message of its own ([`SYNTHETIC`]) since
-    /// the last result.
-    synthetic: bool,
     /// The id the program last said it saves the session under.
     session: Option<String>,
     /// Interrupt handshake state for the active turn.
@@ -442,26 +440,45 @@ impl Counted {
 }
 
 /// The model name of a message Claude Code wrote itself, such as a quota
-/// notice. Its text is in the result that follows.
+/// notice. Its text is in the result that follows, which classifies it.
 const SYNTHETIC: &str = "<synthetic>";
 
 /// The failure an error result reported, `why`. Claude Code writes a
 /// provider's error reply as `API Error: <status> <body>`, read as that
-/// reply. Else, after a message it wrote itself (`synthetic`), the result
-/// tells of a spent quota (`quota_exceeded`), which waiting does not
-/// refill within a turn. Anything else classifies nothing.
-pub(crate) fn result_failure(why: String, synthetic: bool) -> ErrorReport {
+/// reply. Else the result is in its own words: an overflow stays as words
+/// say it, a sign-in notice is rejected credentials
+/// (`authentication_error`), and a usage limit is a spent quota
+/// (`quota_exceeded`), which waiting does not refill within a turn.
+/// Anything else classifies nothing.
+pub(crate) fn result_failure(why: String) -> ErrorReport {
     let reply = why.strip_prefix("API Error: ").and_then(|rest| {
         let status = rest.get(..3)?.parse::<u16>().ok()?;
-        let status = http::StatusCode::from_u16(status).ok()?;
+        let status = StatusCode::from_u16(status).ok()?;
         let body = rest.get(3..)?;
         let body = (body.is_empty() || body.starts_with(' ')).then(|| body.trim())?;
         Some(ProviderResponseError::new(status, body))
     });
-    match reply {
-        Some(reply) => provider_failure(why, reply),
-        None if synthetic => failure(why).with_code("quota_exceeded"),
-        None => failure(why),
+    if let Some(reply) = reply {
+        return provider_failure(why, reply);
+    }
+    let report = failure(why);
+    let said = report.message.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| said.contains(word));
+    if report.is_context_overflow() {
+        report
+    } else if says(&["invalid api key", "not logged in", "/login"]) {
+        report.with_code("authentication_error")
+    } else if says(&[
+        "hit your",
+        "weekly limit",
+        "usage limit",
+        "out of usage",
+        "quota",
+        "credit",
+    ]) {
+        report.with_code("quota_exceeded")
+    } else {
+        report
     }
 }
 
@@ -509,10 +526,6 @@ impl Reader {
                     .collect();
                 events.push(Event::Usage(message.usage.usage()));
                 events
-            }
-            Line::Assistant { message } if message.model == SYNTHETIC => {
-                self.synthetic = true;
-                Vec::new()
             }
             Line::Assistant { .. } | Line::Other => Vec::new(),
             Line::ControlResponse { response } => {
@@ -569,7 +582,6 @@ impl Reader {
             } => {
                 self.streamed.clear();
                 self.input = Counted::default();
-                let synthetic = std::mem::take(&mut self.synthetic);
                 if is_error {
                     // The program goes on with nothing of a turn that failed
                     // or was stopped: a line it held then is not waited for.
@@ -587,7 +599,7 @@ impl Reader {
                     let why = result.unwrap_or_else(|| errors.join("; "));
                     Err(match why.is_empty() {
                         true => failure("Claude Code reported an error"),
-                        false => result_failure(why, synthetic),
+                        false => result_failure(why),
                     })
                 } else {
                     match stop_reason.as_deref() {

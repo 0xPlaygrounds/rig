@@ -1770,31 +1770,28 @@ async fn warm_prompt_retries_at_most_once_and_skips_non_recoverable_errors() {
         // An overload, a rate limit and a spent quota meet a new session the
         // same way: the kernel's retry owns them.
         (
-            Event::Done(Err(result_failure(
-                "API Error: 529 Overloaded".to_owned(),
-                false,
-            ))),
+            Event::Done(Err(result_failure("API Error: 529 Overloaded".to_owned()))),
             1,
         ),
         (
-            Event::Done(Err(result_failure(
-                "API Error: 429 Slow down".to_owned(),
-                false,
-            ))),
+            Event::Done(Err(result_failure("API Error: 429 Slow down".to_owned()))),
             1,
         ),
         (
             Event::Done(Err(result_failure(
                 "You've hit your weekly limit.".to_owned(),
-                true,
             ))),
             1,
         ),
+        // An upstream timeout the provider answered is the kernel's to retry.
         (
-            Event::Done(Err(result_failure(
-                "API Error: 401 Invalid key".to_owned(),
-                false,
-            ))),
+            Event::Done(Err(failure("late")
+                .with_http_status(504)
+                .with_retryable(true))),
+            1,
+        ),
+        (
+            Event::Done(Err(result_failure("API Error: 401 Invalid key".to_owned()))),
             1,
         ),
     ] {

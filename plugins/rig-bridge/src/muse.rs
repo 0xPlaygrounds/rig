@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, Usage};
 use rig_harness::rig_core::error::ErrorReport;
+use rig_harness::rig_core::http_client::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -118,6 +119,7 @@ impl Harness for Muse {
                 ends.stopped,
             )
             .await
+            .map_err(failure)
         });
         Ok(running)
     }
@@ -260,7 +262,7 @@ fn turn_failure(params: &Value) -> ErrorReport {
         .and_then(Value::as_u64)
         .and_then(|code| u16::try_from(code).ok())
         .filter(|code| (400..=599).contains(code))
-        .and_then(|code| http::StatusCode::from_u16(code).ok());
+        .and_then(|code| StatusCode::from_u16(code).ok());
     let code = code.and_then(Value::as_str).map(str::to_owned);
     if code.is_none() && status.is_none() {
         return failure(why);

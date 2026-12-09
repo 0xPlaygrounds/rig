@@ -2083,6 +2083,35 @@ fn a_rate_limit_asking_for_minutes_fails_the_turn_at_once() {
     assert_eq!(model.request_count(), 1);
 }
 
+/// An overload whose retries ran out fails the turn as an overload, with
+/// the status it came with, not as a final failure.
+#[test]
+fn a_turn_that_gave_up_on_an_overload_fails_as_one() {
+    let mut app = app();
+    app.init_resource::<Ended>()
+        .add_observer(log_ended)
+        .insert_resource(no_retries());
+    let Ok(status) = rig_core::http_client::StatusCode::from_u16(529) else {
+        return;
+    };
+    let busy = ProviderResponseError::new(
+        status,
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+    );
+    let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+        MockError::ProviderResponse(busy),
+    )]]);
+    agent_on(&mut app, &model);
+    let done = run_until(&mut app, |world| !world.resource::<Ended>().0.is_empty());
+    assert!(done, "{:?}", notices(&app));
+    assert!(
+        matches!(ended(&app).as_slice(), [TurnOutcome::Failed(failure)]
+            if failure.class() == FailureClass::Overloaded && failure.http_status() == Some(529)),
+        "{:?}",
+        ended(&app)
+    );
+}
+
 /// Whether [`refuse_when_asked`] refuses the turns' model calls.
 #[derive(Resource, Default)]
 struct Refusing(bool);

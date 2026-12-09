@@ -858,14 +858,16 @@ pub(crate) fn process_alive(_pid: u32) -> bool {
 }
 
 /// Whether a warm session's failure before any output may be its own stale
-/// state, which a new session clears: a broken connection, a timeout, or a
-/// failure no code or status classifies. One that names its meaning (a
-/// rate limit, an overload, a spent quota, rejected credentials, a refusal,
-/// a cancellation, an overflow) meets a new session the same way, and the
-/// kernel's retry and compaction own it.
+/// state, which a new session clears: a broken connection, a timeout of its
+/// own, or a failure no code or status classifies. One that names its
+/// meaning (a rate limit, an overload, a spent quota, rejected credentials,
+/// a refusal, a cancellation, an overflow, a timeout the provider answered
+/// with its status) meets a new session the same way, and the kernel's
+/// retry and compaction own it.
 fn reopens(why: &ErrorReport) -> bool {
     match why.failure_class() {
-        FailureClass::Transport | FailureClass::Timeout => true,
+        FailureClass::Transport => true,
+        FailureClass::Timeout => why.http_status.is_none(),
         FailureClass::Final => why.code.is_none() && why.http_status.is_none(),
         _ => false,
     }

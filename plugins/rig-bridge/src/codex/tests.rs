@@ -218,7 +218,7 @@ async fn conversation(prompts: &[&str], signed_in: bool) -> (Vec<Event>, Vec<Val
         events.push(event);
     }
     if let Err(why) = ended {
-        events.push(Event::Done(Err(failure(why))));
+        events.push(Event::Done(Err(why)));
     }
     let received = received
         .lock()
@@ -324,11 +324,12 @@ async fn unexpected_server_requests_are_refused() {
 async fn a_program_that_is_not_signed_in_says_how_to_sign_in() {
     let (events, received) = conversation(&["one"], false).await;
 
-    assert_eq!(
-        events,
-        [Event::Done(Err(failure(
-            "it is not signed in: run `codex login`"
-        )))]
+    // Rejected credentials, which a new session meets the same way.
+    assert!(
+        matches!(events.as_slice(), [Event::Done(Err(report))]
+            if report.message == "it is not signed in: run `codex login`"
+                && report.failure_class() == rig_harness::rig_core::error::FailureClass::Auth),
+        "{events:?}"
     );
     assert_eq!(received.len(), 3);
 }

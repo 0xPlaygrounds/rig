@@ -513,7 +513,6 @@ fn normalize_keeps_ids_and_reanchors_asides() {
     assert_eq!(fold(&all), live);
 }
 
-/// A turn record opens after the last entry, numbered after the last one,
 /// A failed turn's record keeps what the failure means, and one saved
 /// before that was recorded reads back without it.
 #[test]
@@ -546,6 +545,7 @@ fn a_failed_turn_record_reads_with_or_without_its_class() {
     assert_eq!(serde_json::from_value::<TurnEnd>(wire).ok(), Some(classed));
 }
 
+/// A turn record opens after the last entry, numbered after the last one,
 /// and ends once: a record already ended, or none, is left alone. The
 /// records fold back from the outbox.
 #[test]

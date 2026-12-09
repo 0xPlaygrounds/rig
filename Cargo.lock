@@ -14178,7 +14178,6 @@ dependencies = [
  "bevy_app",
  "bevy_ecs",
  "futures",
- "http",
  "rig-core",
  "rig-harness",
  "rig-harness-test-support",

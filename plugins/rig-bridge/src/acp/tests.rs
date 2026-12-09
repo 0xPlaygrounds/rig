@@ -185,7 +185,7 @@ async fn run_acp_on(
         events.push(event);
     }
     if let Err(why) = ended {
-        events.push(Event::Done(Err(failure(why))));
+        events.push(Event::Done(Err(why)));
     }
     let received = received
         .lock()
@@ -941,5 +941,32 @@ fn an_error_response_is_rejected_credentials_only_when_it_asks_for_a_sign_in() {
     assert_eq!(
         crate::harness::refusal().failure_class(),
         FailureClass::Refusal
+    );
+}
+
+/// An agent that asks for a sign-in no method passes fails to start with
+/// rejected credentials and the way to sign in.
+#[tokio::test]
+async fn an_agent_left_signed_out_fails_to_start_with_rejected_credentials() {
+    use rig_harness::rig_core::error::FailureClass;
+    let prompt = Prompt {
+        parts: vec![Part::Text("one".to_owned())],
+        effort: None,
+    };
+    let (events, _) = run_acp(Arc::new(Plain::basic()), "", vec![prompt], move |message| {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        match message.get("method").and_then(Value::as_str) {
+            Some("initialize") => vec![json!({ "id": id, "result": { "protocolVersion": 1 } })],
+            Some(_) => vec![json!({ "id": id,
+                    "error": { "code": -32000, "message": "Authentication required" } })],
+            None => Vec::new(),
+        }
+    })
+    .await;
+    assert!(
+        matches!(events.as_slice(), [Event::Done(Err(report))]
+            if report.failure_class() == FailureClass::Auth
+                && report.message.contains("plain login")),
+        "{events:?}"
     );
 }

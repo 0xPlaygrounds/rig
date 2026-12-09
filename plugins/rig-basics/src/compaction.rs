@@ -607,9 +607,9 @@ fn on_compact(
 /// After the model refused a turn's request as too long, or the window cut a reply short (it
 /// stopped at a limit having written less than its request asked for, [`Asked`]), compacts and
 /// sends the request again, once ([`Tried`]), as pi does; the reply cut short is dropped, its
-/// tool calls never run, and it is kept as an [`OMITTED`] aside. A second refusal after that fails
-/// the turn for good ([`FailureClass::Final`]); a second reply cut short is left as it is, with a
-/// notice that recovery failed. Not when compaction is disabled.
+/// tool calls never run, and it is kept as an [`OMITTED`] aside. A second refusal or reply cut
+/// short after that fails the turn for good ([`FailureClass::Final`]), the second reply dropped
+/// and kept as the first, with a notice that recovery failed. Not when compaction is disabled.
 fn recover_from_overflow(
     replied: Query<
         (
@@ -661,12 +661,16 @@ fn recover_from_overflow(
             continue;
         }
         if tried.is_some_and(|tried| tried.overflow) {
+            // Compacting again would meet the same window: the turn fails for good.
             if cut_short {
                 let why = "Truncated response recovery failed after one compact-and-retry attempt.";
                 notices.write(Notice::error(agent, why));
-            }
-            // Compacting again would meet the same window: the turn fails for good.
-            if let Err(report) = &outcome.0 {
+                let omitted = reply.and_then(|it| it.message());
+                commands.queue(move |world: &mut World| {
+                    omit(world, agent, omitted);
+                    fail_recovered(world, (call, agent), Some("the reply was cut short again"));
+                });
+            } else if let Err(report) = &outcome.0 {
                 let why = format!("{OUTGREW}, even after compaction: {report}");
                 let failure = TurnFailure::from_report(why, report).with_class(FailureClass::Final);
                 commands

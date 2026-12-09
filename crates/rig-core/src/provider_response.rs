@@ -124,13 +124,16 @@ impl ProviderResponseError {
 
     /// What this reply means, decided in this order: a refusal is
     /// [`FailureClass::Refusal`]; a provider code the one table ([`CODES`])
-    /// classes as not transient (the explicit [`Self::code`], else the code
-    /// the body's error envelope names) decides whatever the status, as a
-    /// spent quota answers 429; a non-success HTTP status decides
-    /// ([`classify_status`]), named more closely by a transient code; then a
-    /// transient code; then the number the envelope names, read as a
-    /// status; then a `transient` hint is [`FailureClass::Transport`];
-    /// otherwise [`FailureClass::Final`].
+    /// classes as final or an overflow decides whatever the status, as a
+    /// spent quota answers 429 (the explicit [`Self::code`], else the code
+    /// the body's error envelope names, which also outranks an explicit
+    /// transient code); a non-success HTTP status decides
+    /// ([`classify_status`]), named more closely by a code on the same side
+    /// of retrying; then a code; then the number the envelope names, read
+    /// as a status; then a `transient` hint is [`FailureClass::Transport`];
+    /// otherwise [`FailureClass::Final`]. A class that is not transient is
+    /// [`FailureClass::ContextOverflow`] when the status is 413 or the body
+    /// says the context is full.
     ///
     /// The body is read on every call, so the same envelope gets the same
     /// verdict from every decoder and transport, streamed or unary.
@@ -138,26 +141,40 @@ impl ProviderResponseError {
         if self.refusal {
             return FailureClass::Refusal;
         }
-        let (named, number) = match &self.code {
-            Some(code) => (classify_code(code), None),
-            None => self
-                .located(|envelope| Some((envelope.class(), envelope.http_status())))
-                .unwrap_or_default(),
+        let envelope = self
+            .located(|envelope| Some((envelope.class(), envelope.http_status())))
+            .unwrap_or_default();
+        let (named, number) = match self.code.as_deref().map(classify_code) {
+            // A transport's own label, such as Codex's `server_error` beside
+            // a spent quota, yields to a final code the body names.
+            Some(explicit) => {
+                let mut named = [explicit, envelope.0].into_iter().flatten();
+                let decisive = named.find(|class| outranks_status(*class));
+                (decisive.or(explicit), None)
+            }
+            None => envelope,
         };
-        if let Some(class) = named.filter(|class| !class.is_transient()) {
-            return class;
+        let class = match (named, self.status.filter(|status| !status.is_success())) {
+            (Some(class), _) if outranks_status(class) => class,
+            (named, Some(status)) => {
+                let by_status = classify_status(status.as_u16()).unwrap_or(FailureClass::Final);
+                named
+                    .filter(|class| class.is_transient() == by_status.is_transient())
+                    .unwrap_or(by_status)
+            }
+            (named, None) => named
+                .or_else(|| number.and_then(classify_status))
+                .or_else(|| (self.transient == Some(true)).then_some(FailureClass::Transport))
+                .unwrap_or(FailureClass::Final),
+        };
+        let overflow = || {
+            self.status == Some(StatusCode::PAYLOAD_TOO_LARGE)
+                || crate::error::says_context_overflow(&self.body)
+        };
+        if !class.is_transient() && overflow() {
+            return FailureClass::ContextOverflow;
         }
-        if let Some(status) = self.status.filter(|status| !status.is_success()) {
-            let by_status = classify_status(status.as_u16()).unwrap_or(FailureClass::Final);
-            return match named {
-                Some(class) if by_status.is_transient() => class,
-                _ => by_status,
-            };
-        }
-        named
-            .or_else(|| number.and_then(classify_status))
-            .or_else(|| (self.transient == Some(true)).then_some(FailureClass::Transport))
-            .unwrap_or(FailureClass::Final)
+        class
     }
 
     /// Returns the explicit code, else the code the body's error envelope
@@ -286,7 +303,18 @@ const CODES: &[(&str, FailureClass)] = &[
     ("invalid_api_key", FailureClass::Auth),
     ("unauthenticated", FailureClass::Auth),
     ("permission_denied", FailureClass::Auth),
+    // Rig's own code for a context cache that is gone, whatever its reply says.
+    (CACHE_EXPIRED, FailureClass::Final),
 ];
+
+/// The code a report of an expired context cache carries.
+pub(crate) const CACHE_EXPIRED: &str = "cached_content_expired";
+
+/// Whether a code of `class` decides whatever the HTTP status says: a
+/// final failure or an overflow, which no retry or new credentials cure.
+const fn outranks_status(class: FailureClass) -> bool {
+    matches!(class, FailureClass::Final | FailureClass::ContextOverflow)
+}
 
 /// The class [`CODES`] gives `code`, whatever its case.
 pub(crate) fn classify_code(code: &str) -> Option<FailureClass> {

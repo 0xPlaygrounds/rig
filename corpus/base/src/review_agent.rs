@@ -476,7 +476,7 @@ fn reviewer_answered(
                 &mut decisions,
                 &mut commands,
                 review,
-                json!({ "failed": why.why() }),
+                json!({ "failed": why.why(), "failure_class": why.class() }),
             );
             return;
         }

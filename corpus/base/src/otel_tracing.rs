@@ -364,6 +364,10 @@ fn end_turn(
         ),
     };
     span.set_attribute(KeyValue::new("rig.turn.outcome", how));
+    if let TurnOutcome::Failed(failure) = outcome {
+        let class = failure.class().as_str();
+        span.set_attribute(KeyValue::new("rig.turn.failure_class", class));
+    }
     span.set_status(status);
     span.end();
 }

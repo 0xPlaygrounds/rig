@@ -552,17 +552,17 @@ pub(crate) fn link_auth(source: Option<std::path::PathBuf>, dest: &Path) -> Resu
 }
 
 /// Spawns a harness task and turns any returned error into an [`Event::Done`]
-/// annotated with `name` and the child's stderr tail.
+/// whose message is annotated with `name` and the child's stderr tail.
 pub(crate) fn spawn_driver(
     name: &'static str,
     stderr: Stderr,
     events: mpsc::UnboundedSender<Event>,
-    run: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+    run: impl std::future::Future<Output = Result<(), ErrorReport>> + Send + 'static,
 ) {
     tokio::spawn(async move {
-        if let Err(why) = run.await {
-            let why = stderr.explain(&format!("{name}: {why}")).await;
-            let _ = events.send(Event::Done(Err(failure(why))));
+        if let Err(mut why) = run.await {
+            why.message = stderr.explain(&format!("{name}: {}", why.message)).await;
+            let _ = events.send(Event::Done(Err(why)));
         }
     });
 }
@@ -584,6 +584,12 @@ pub(crate) fn provider_failure(
         message: why.into(),
         ..ProviderError::ProviderResponse(reply).report()
     }
+}
+
+/// A harness that is not signed in, `why`: rejected credentials, which a
+/// new session meets the same way.
+pub(crate) fn signed_out(why: impl Into<String>) -> ErrorReport {
+    failure(why).with_code("authentication_error")
 }
 
 /// The model's refusal to answer the prompt.
