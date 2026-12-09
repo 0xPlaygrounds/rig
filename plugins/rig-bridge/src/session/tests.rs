@@ -17,8 +17,10 @@ use rig_harness::rig_core::streaming::Relayed;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
-use super::{Bridge, Model, STOPPED, SettleState, TurnUsage, budgeted_opening, digested};
-use crate::harness::{Event, Harness, Launch, Part, Prompt, Running, Steer, Vendor};
+use super::{
+    Bridge, CacheHealth, Model, STOPPED, SettleState, TurnUsage, budgeted_opening, digested,
+};
+use crate::harness::{Event, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, Vendor};
 use crate::mcp::tests::{post, request};
 
 /// What the scripted harness saw: each start's system prompt and prompts.
@@ -132,10 +134,6 @@ impl Harness for Scripted {
         "Tools are `x__read`.".to_owned()
     }
 
-    fn relists(&self) -> bool {
-        !self.fixed_tools
-    }
-
     fn retools_saved(&self) -> bool {
         !self.fixed_tools
     }
@@ -158,7 +156,8 @@ impl Harness for Scripted {
                 .map_or_else(|| format!("saved-{index}"), str::to_owned);
             let _ = events.send(Event::Saved(name));
         }
-        let (url, token) = (launch.mcp.url().to_owned(), launch.mcp.token().to_owned());
+        let (entry, calls) = launch.mcp.open(Arc::clone(launch.tools))?;
+        let (url, token) = (entry.url().to_owned(), entry.token().to_owned());
         if self.listens {
             tokio::spawn(listen(
                 url.clone(),
@@ -288,6 +287,7 @@ impl Harness for Scripted {
             steers,
             stops,
             events: reported,
+            tools: ToolChannel::mcp(entry, calls, !self.fixed_tools),
             _alive: Box::new(Ended(self.ended.clone())),
         })
     }
@@ -1292,11 +1292,13 @@ async fn a_refused_prompt_after_reopening_a_saved_session_restores_its_stand() {
                     }
                 }
             });
+            let (_call_tx, calls) = mpsc::unbounded_channel();
             Ok(Running {
                 prompts,
                 steers: None,
                 stops: mpsc::unbounded_channel().0,
                 events: reported,
+                tools: ToolChannel::Direct(calls),
                 _alive: Box::new(()),
             })
         }
@@ -1479,10 +1481,11 @@ where
         let run = self.starts.fetch_add(1, Ordering::SeqCst);
         let (prompts, prompted) = mpsc::unbounded_channel::<Prompt>();
         let (events, reported) = mpsc::unbounded_channel();
+        let (entry, calls) = launch.mcp.open(Arc::clone(launch.tools))?;
         tokio::spawn((self.run)(
             run,
-            launch.mcp.url().to_owned(),
-            launch.mcp.token().to_owned(),
+            entry.url().to_owned(),
+            entry.token().to_owned(),
             prompted,
             events,
         ));
@@ -1491,6 +1494,7 @@ where
             steers: None,
             stops: mpsc::unbounded_channel().0,
             events: reported,
+            tools: ToolChannel::mcp(entry, calls, true),
             _alive: Box::new(()),
         })
     }
@@ -1864,4 +1868,45 @@ async fn warm_session_reuses_harness_across_effort_changes_only_when_supported()
         assert_eq!(snap.warm.len(), expected_warm);
         assert_eq!(snap.warm.last().and_then(|w| w.effort), Some(Effort::High));
     }
+}
+
+#[test]
+fn cache_health_warns_once_after_two_consecutive_warm_zero_cache_prompts() {
+    let usage = |input: u64, cached: Option<u64>| {
+        let mut u = Usage::new();
+        u.input_tokens = Some(input);
+        u.cached_input_tokens = cached;
+        u
+    };
+    let h = CacheHealth::Healthy;
+    // Prompt 1 (cold) never transitions.
+    assert_eq!(
+        h.observe(1, &usage(4096, Some(0))),
+        (CacheHealth::Healthy, None)
+    );
+    // Below threshold stays healthy.
+    assert_eq!(
+        h.observe(2, &usage(100, Some(0))),
+        (CacheHealth::Healthy, None)
+    );
+    // First warm zero-cache prompt records prompt 2; repeated step on prompt 2 does not double-count.
+    let (h, note) = h.observe(2, &usage(4096, Some(0)));
+    assert_eq!((h, note), (CacheHealth::ZeroOnce(2), None));
+    assert_eq!(
+        h.observe(2, &usage(4096, Some(0))),
+        (CacheHealth::ZeroOnce(2), None)
+    );
+    // A cache hit resets back to Healthy.
+    let (h, note) = h.observe(3, &usage(4096, Some(500)));
+    assert_eq!((h, note), (CacheHealth::Healthy, None));
+    // Two consecutive warm zero-cache prompts emit one warning, then stay Warned.
+    let (h, note) = h.observe(4, &usage(4096, Some(0)));
+    assert_eq!((h, note), (CacheHealth::ZeroOnce(4), None));
+    let (h, note) = h.observe(5, &usage(4096, Some(0)));
+    assert_eq!(h, CacheHealth::Warned);
+    assert!(note.is_some());
+    assert_eq!(
+        h.observe(6, &usage(4096, Some(0))),
+        (CacheHealth::Warned, None)
+    );
 }

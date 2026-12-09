@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use rig_harness::rig_core::completion::{FinishReason, Usage};
 use serde::Deserialize;
@@ -22,7 +23,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
 use crate::harness::{
-    Event, Harness, Launch, LossyLines, Part, Running, arm, effort_wire, note, spawn, sum_io,
+    Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, arm, effort_wire, note, spawn,
+    sum_io,
 };
 
 #[cfg(test)]
@@ -71,14 +73,15 @@ impl Harness for Claude {
             model,
             effort,
             mcp,
-            tools: _,
+            tools,
         } = launch;
+        let (entry, calls) = mcp.open(Arc::clone(tools))?;
         let system_file = dir.join("system.md");
         let mcp_file = dir.join("mcp.json");
         let servers = json!({ "mcpServers": { SERVER: {
             "type": "http",
-            "url": mcp.url(),
-            "headers": { "Authorization": format!("Bearer {}", mcp.token()) },
+            "url": entry.url(),
+            "headers": { "Authorization": format!("Bearer {}", entry.token()) },
         } } });
         std::fs::write(&system_file, system)
             .and_then(|()| std::fs::write(&mcp_file, servers.to_string()))
@@ -126,7 +129,7 @@ impl Harness for Claude {
             command.env_remove(name);
         }
         let (process, pipes) = spawn(command)?;
-        let (running, mut ends) = arm(process, pipes.stderr);
+        let (running, mut ends) = arm(process, pipes.stderr, ToolChannel::mcp(entry, calls, true));
         tokio::spawn(async move {
             let mut stdin = pipes.stdin;
             let mut reader = Reader::default();
@@ -138,7 +141,7 @@ impl Harness for Claude {
             // end is the stop's once the program has answered it.
             let interrupts = |reader: &mut Reader| {
                 let id = uuid::Uuid::new_v4().to_string();
-                reader.interrupt = Some(id.clone());
+                reader.stop = StopState::Requested(id.clone());
                 let request = json!({ "subtype": "interrupt" });
                 let line =
                     json!({ "type": "control_request", "request_id": id, "request": request });
@@ -154,8 +157,7 @@ impl Harness for Claude {
                         };
                         turn += 1;
                         answering = true;
-                        reader.interrupt = None;
-                        reader.stopping = false;
+                        reader.stop = StopState::Idle;
                         let id = uuid::Uuid::new_v4().to_string();
                         let mut line = user_message(&prompt.parts, &id, false).to_string();
                         line.push('\n');
@@ -250,6 +252,17 @@ fn user_message(prompt: &[Part], id: &str, steers: bool) -> Value {
     line
 }
 
+/// Interrupt handshake state for the running Claude Code turn.
+#[derive(Default)]
+enum StopState {
+    #[default]
+    Idle,
+    /// Sent an `interrupt` control request with this id; awaiting ack.
+    Requested(String),
+    /// The program acknowledged the interrupt; the next error result is [`Event::Stopped`].
+    Stopping,
+}
+
 /// Turns the lines of streamed output into events.
 #[derive(Default)]
 struct Reader {
@@ -268,13 +281,8 @@ struct Reader {
     ended: Option<Result<FinishReason, String>>,
     /// The id the program last said it saves the session under.
     session: Option<String>,
-    /// The id of the request to stop the turn, until the program answers
-    /// it.
-    interrupt: Option<String>,
-    /// Whether the program said it is stopping the turn: its result, an
-    /// error like any other, then says it did. A result that was on its way
-    /// before is the turn's own.
-    stopping: bool,
+    /// Interrupt handshake state for the active turn.
+    stop: StopState,
 }
 
 #[derive(Deserialize)]
@@ -480,9 +488,10 @@ impl Reader {
             Line::ControlResponse { response } => {
                 let answers = response.get("request_id").and_then(Value::as_str);
                 let stops = response.get("subtype").and_then(Value::as_str) == Some("success");
-                if stops && answers.is_some() && answers == self.interrupt.as_deref() {
-                    self.interrupt = None;
-                    self.stopping = true;
+                if stops
+                    && matches!(&self.stop, StopState::Requested(id) if Some(id.as_str()) == answers)
+                {
+                    self.stop = StopState::Stopping;
                 }
                 Vec::new()
             }
@@ -539,8 +548,8 @@ impl Reader {
                         let _ = taken.send(Err("the turn ended first".to_owned()));
                     }
                 }
-                self.interrupt = None;
-                if is_error && std::mem::take(&mut self.stopping) {
+                let stopping = matches!(std::mem::take(&mut self.stop), StopState::Stopping);
+                if is_error && stopping {
                     return vec![Event::Stopped];
                 }
                 let done = if is_error {

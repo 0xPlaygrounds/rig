@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
@@ -20,11 +20,10 @@ use rig_harness::rig_core::http_client::{self, DynHttpClient, HttpClientExt};
 use rig_harness::rig_core::providers::registry::ProviderId;
 use rig_harness::rig_ecs::stage::AgentLoop;
 use rig_harness::rig_ecs::tasks::Wake;
-use rig_harness::rig_tools::process::{Process, Spawn};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::harness::{Vendor, link};
+use crate::harness::{Vendor, lock, run_cli_probe};
 use crate::rpc;
 use crate::session::{Bridge, Dir, VendorStats};
 
@@ -106,10 +105,7 @@ pub(crate) fn drain_signals(
     let Some(inbox) = inbox else {
         return;
     };
-    let mut pending = inbox
-        .pending_refresh
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut pending = lock(&inbox.pending_refresh);
     // Run before draining new signals so `conn.spec` already holds the
     // updated window from an earlier frame rather than a stale pre-command value.
     for (entity, conn) in &updated_usage {
@@ -120,7 +116,7 @@ pub(crate) fn drain_signals(
             });
         }
     }
-    let mut rx = inbox.rx.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut rx = lock(&inbox.rx);
     while let Ok(signal) = rx.try_recv() {
         match signal {
             BridgeSignal::Notice {
@@ -176,6 +172,32 @@ pub(crate) fn drain_signals(
     }
 }
 
+/// Runs `work` off the UI thread while keeping headless `-p` alive, then
+/// delivers its result as an info notice for `agent`.
+fn spawn_notice(
+    commands: &mut Commands,
+    handle: &BridgeHandle,
+    wake: Option<&Wake>,
+    agent: Entity,
+    work: impl FnOnce(&BridgeHandle) -> String + Send + 'static,
+) {
+    let holder = commands.spawn(KeepRunning).id();
+    let handle = handle.clone();
+    let wake = wake.cloned();
+    std::thread::spawn(move || {
+        let text = work(&handle);
+        let _ = handle.signals.send(BridgeSignal::Notice {
+            agent: Some(agent),
+            warn: false,
+            text,
+            release: Some(holder),
+        });
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    });
+}
+
 /// Dispatches `/bridge [status | usage | reset | prune]`.
 pub(crate) fn command(
     In(args): In<CommandArgs>,
@@ -192,24 +214,14 @@ pub(crate) fn command(
     let notice = match args.args.split_whitespace().next().unwrap_or("status") {
         "status" => Notice::info(args.agent, format_status(&handle)),
         "usage" => {
-            // Probe harnesses off the UI thread while keeping headless `-p` alive.
-            let holder = commands.spawn(KeepRunning).id();
-            let handle = handle.clone();
             let http = models.and_then(|models| models.0.transport().shared());
-            let wake = wake.as_deref().cloned();
-            let agent = args.agent;
-            std::thread::spawn(move || {
-                let text = collect_usage(&handle, http);
-                let _ = handle.signals.send(BridgeSignal::Notice {
-                    agent: Some(agent),
-                    warn: false,
-                    text,
-                    release: Some(holder),
-                });
-                if let Some(wake) = wake {
-                    wake.wake();
-                }
-            });
+            spawn_notice(
+                &mut commands,
+                &handle,
+                wake.as_deref(),
+                args.agent,
+                move |h| collect_usage(h, http),
+            );
             return;
         }
         "reset" => {
@@ -221,28 +233,17 @@ pub(crate) fn command(
             Notice::info(args.agent, text)
         }
         "prune" => {
-            // Removing saved session directories may touch many files; run off
-            // the UI thread while keeping headless `-p` alive.
-            let holder = commands.spawn(KeepRunning).id();
-            let handle = handle.clone();
-            let wake = wake.as_deref().cloned();
-            let agent = args.agent;
-            std::thread::spawn(move || {
-                let text = match handle.bridge.prune() {
+            spawn_notice(
+                &mut commands,
+                &handle,
+                wake.as_deref(),
+                args.agent,
+                |h| match h.bridge.prune() {
                     0 => "No idle saved bridge sessions to prune.".to_owned(),
                     1 => "Pruned 1 saved bridge session.".to_owned(),
                     n => format!("Pruned {n} saved bridge sessions."),
-                };
-                let _ = handle.signals.send(BridgeSignal::Notice {
-                    agent: Some(agent),
-                    warn: false,
-                    text,
-                    release: Some(holder),
-                });
-                if let Some(wake) = wake {
-                    wake.wake();
-                }
-            });
+                },
+            );
             return;
         }
         other => Notice::warn(
@@ -289,7 +290,7 @@ fn format_status(handle: &BridgeHandle) -> String {
         ),
         String::new(),
     ];
-    for entry in &handle.installed {
+    lines.extend(handle.installed.iter().map(|entry| {
         let state = match &entry.program {
             Some(path) => format!("{} ({} model(s))", path.display(), entry.model_count),
             None => "not installed".to_owned(),
@@ -301,12 +302,11 @@ fn format_status(handle: &BridgeHandle) -> String {
                 line.push_str(&format!(" | note: {note}"));
             }
         }
-        lines.push(line);
-    }
+        line
+    }));
     if !snap.warm.is_empty() {
-        lines.push(String::new());
-        lines.push("Warm sessions:".to_owned());
-        for warm in &snap.warm {
+        lines.extend([String::new(), "Warm sessions:".to_owned()]);
+        lines.extend(snap.warm.iter().map(|warm| {
             let relist = if warm.relists {
                 "relists"
             } else {
@@ -317,17 +317,17 @@ fn format_status(handle: &BridgeHandle) -> String {
                 .map(|effort| format!(" [{}]", effort.as_str()))
                 .unwrap_or_default();
             let ctx = format_ctx(warm.context_tokens, warm.context_limit);
-            lines.push(format!(
+            format!(
                 "- {}/{}{effort} ({} turn(s){ctx}, {relist})",
                 warm.vendor, warm.model, warm.turns
-            ));
-        }
+            )
+        }));
     }
-    lines.push(String::new());
-    lines.push(
+    lines.extend([
+        String::new(),
         "Subcommands: `/bridge status`, `/bridge usage`, `/bridge reset`, `/bridge prune`."
             .to_owned(),
-    );
+    ]);
     lines.join("\n")
 }
 
@@ -347,27 +347,24 @@ fn format_session_stats(stats: &VendorStats) -> String {
 
 fn collect_usage(handle: &BridgeHandle, http: Option<DynHttpClient>) -> String {
     let snap = handle.bridge.snapshot();
-    let scratch_root = handle.bridge.scratch_root().to_path_buf();
-    let runtime = handle.bridge.runtime().clone();
+    let scratch_root = handle.bridge.scratch_root();
+    let runtime = handle.bridge.runtime();
     let results: Vec<(Vendor, String)> = std::thread::scope(|scope| {
         let jobs: Vec<_> = handle
             .installed
             .iter()
             .map(|entry| {
-                let processes = handle.processes.clone();
-                let scratch = scratch_root.clone();
-                let http = http.clone();
-                let runtime = runtime.clone();
+                let http = http.as_ref();
                 scope.spawn(move || {
                     let plan = match &entry.program {
                         None => "not installed".to_owned(),
                         Some(program) => probe_vendor_usage(
-                            &processes,
-                            &runtime,
-                            http.as_ref(),
+                            &handle.processes,
+                            runtime,
+                            http,
                             entry.vendor,
                             program,
-                            &scratch,
+                            scratch_root,
                         ),
                     };
                     (entry.vendor, plan)
@@ -376,23 +373,21 @@ fn collect_usage(handle: &BridgeHandle, http: Option<DynHttpClient>) -> String {
             .collect();
         jobs.into_iter().filter_map(|job| job.join().ok()).collect()
     });
-
-    let mut lines = vec![
-        "Bridge subscription usage & session totals:".to_owned(),
-        String::new(),
-    ];
-    for (vendor, plan) in results {
-        let session = snap
-            .vendors
-            .get(&vendor)
-            .map(format_session_stats)
-            .unwrap_or_else(|| "0 calls this session".to_owned());
-        lines.push(format!(
-            "- {} (`{vendor}`): {plan} | session: {session}",
-            vendor.label()
-        ));
-    }
-    lines.join("\n")
+    std::iter::once("Bridge subscription usage & session totals:".to_owned())
+        .chain(std::iter::once(String::new()))
+        .chain(results.into_iter().map(|(vendor, plan)| {
+            let session = snap
+                .vendors
+                .get(&vendor)
+                .map(format_session_stats)
+                .unwrap_or_else(|| "0 calls this session".to_owned());
+            format!(
+                "- {} (`{vendor}`): {plan} | session: {session}",
+                vendor.label()
+            )
+        }))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn probe_vendor_usage(
@@ -410,6 +405,19 @@ fn probe_vendor_usage(
         Vendor::GrokBuild => probe_grok_usage(processes, runtime, http, program),
         Vendor::Antigravity => probe_antigravity_usage(runtime, http),
         Vendor::Copilot => probe_copilot_usage(processes),
+    }
+}
+
+/// Runs one short-lived JSON-RPC usage probe and formats the response.
+fn probe_rpc_usage(
+    command: std::process::Command,
+    requests: Vec<Value>,
+    predicate: impl Fn(&Value) -> bool + Send + 'static,
+    parse: fn(&Value) -> String,
+) -> String {
+    match rpc::probe(command, requests, PROBE_TIMEOUT, predicate) {
+        Ok(msg) => parse(&msg),
+        Err(why) => format!("unavailable ({why})"),
     }
 }
 
@@ -438,21 +446,35 @@ fn probe_claude_usage(processes: &Processes, program: &Path) -> String {
         "request_id": "rig-usage",
         "request": { "subtype": "get_usage" },
     });
-    match rpc::probe(command, vec![req], PROBE_TIMEOUT, |msg| {
-        msg.get("type").and_then(Value::as_str) == Some("control_response")
-            && msg.pointer("/response/request_id").and_then(Value::as_str) == Some("rig-usage")
-    }) {
-        Ok(msg) => parse_claude_usage(&msg),
-        Err(why) => format!("unavailable ({why})"),
-    }
+    probe_rpc_usage(
+        command,
+        vec![req],
+        |msg| {
+            msg.get("type").and_then(Value::as_str) == Some("control_response")
+                && msg.pointer("/response/request_id").and_then(Value::as_str) == Some("rig-usage")
+        },
+        parse_claude_usage,
+    )
 }
 
-fn join_or(parts: Vec<String>, empty: &str) -> String {
+fn format_quota(
+    header: Option<String>,
+    windows: impl IntoIterator<Item = String>,
+    empty: &str,
+) -> String {
+    let parts: Vec<String> = header.into_iter().chain(windows).collect();
     if parts.is_empty() {
         empty.to_owned()
     } else {
         parts.join(", ")
     }
+}
+
+fn plan_label(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|plan| format!("plan {plan}"))
 }
 
 fn reset_iso(ts: Option<&str>) -> String {
@@ -480,26 +502,24 @@ pub(crate) fn parse_claude_usage(msg: &Value) -> String {
     let Some(limits) = body.get("rate_limits") else {
         return "unavailable".to_owned();
     };
-    let mut parts: Vec<String> = body
-        .get("subscription_type")
-        .and_then(Value::as_str)
-        .map(|plan| format!("plan {plan}"))
-        .into_iter()
-        .collect();
-    for (key, label) in [
+    let windows = [
         ("five_hour", "5h"),
         ("seven_day", "weekly"),
         ("seven_day_opus", "opus weekly"),
         ("seven_day_sonnet", "sonnet weekly"),
-    ] {
-        if let Some(win) = limits.get(key)
-            && let Some(pct) = win.get("utilization").and_then(Value::as_f64)
-        {
-            let reset = reset_iso(win.get("resets_at").and_then(Value::as_str));
-            parts.push(format!("{label} {pct:.0}% used{reset}"));
-        }
-    }
-    join_or(parts, "unavailable (no active quota windows)")
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| {
+        let win = limits.get(key)?;
+        let pct = win.get("utilization")?.as_f64()?;
+        let reset = reset_iso(win.get("resets_at").and_then(Value::as_str));
+        Some(format!("{label} {pct:.0}% used{reset}"))
+    });
+    format_quota(
+        plan_label(body, "subscription_type"),
+        windows,
+        "unavailable (no active quota windows)",
+    )
 }
 
 /// Queries Codex's official `codex app-server` `account/rateLimits/read` RPC.
@@ -507,9 +527,7 @@ fn probe_codex_usage(processes: &Processes, program: &Path, scratch_root: &Path)
     let Ok(dir) = Dir::create(scratch_root) else {
         return "unavailable (could not create probe dir)".to_owned();
     };
-    if let Some(auth) = crate::codex::signed_in().filter(|auth| auth.is_file()) {
-        let _ = link(&auth, &dir.path().join("auth.json"));
-    }
+    let _ = crate::harness::link_auth(crate::codex::signed_in(), &dir.path().join("auth.json"));
     let mut command = processes.launcher().command(program);
     command
         .current_dir(dir.path())
@@ -529,28 +547,18 @@ fn probe_codex_usage(processes: &Processes, program: &Path, scratch_root: &Path)
         .env_remove("OPENAI_BASE_URL");
     let requests = vec![
         json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": { "name": "rig", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": {},
-            },
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "clientInfo": { "name": "rig", "version": env!("CARGO_PKG_VERSION") }, "capabilities": {} },
         }),
         json!({ "method": "initialized" }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "account/rateLimits/read",
-            "params": {},
-        }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {} }),
     ];
-    match rpc::probe(command, requests, PROBE_TIMEOUT, |msg| {
-        msg.get("id").and_then(Value::as_u64) == Some(2)
-    }) {
-        Ok(msg) => parse_codex_usage(&msg),
-        Err(why) => format!("unavailable ({why})"),
-    }
+    probe_rpc_usage(
+        command,
+        requests,
+        |msg| msg.get("id").and_then(Value::as_u64) == Some(2),
+        parse_codex_usage,
+    )
 }
 
 /// Formats a Codex `account/rateLimits/read` JSON-RPC response.
@@ -564,16 +572,11 @@ pub(crate) fn parse_codex_usage(msg: &Value) -> String {
     else {
         return "unavailable (not signed in or no limits reported)".to_owned();
     };
-    let mut parts: Vec<String> = limits
-        .get("planType")
-        .and_then(Value::as_str)
-        .map(|plan| format!("plan {plan}"))
+    let windows = [("primary", "primary"), ("secondary", "secondary")]
         .into_iter()
-        .collect();
-    for (key, fallback) in [("primary", "primary"), ("secondary", "secondary")] {
-        if let Some(win) = limits.get(key)
-            && let Some(pct) = win.get("usedPercent").and_then(Value::as_f64)
-        {
+        .filter_map(|(key, fallback)| {
+            let win = limits.get(key)?;
+            let pct = win.get("usedPercent")?.as_f64()?;
             let label = match win.get("windowDurationMins").and_then(Value::as_u64) {
                 Some(10080) => "weekly".to_owned(),
                 Some(mins) if mins >= 60 && mins % 60 == 0 => format!("{}h", mins / 60),
@@ -581,10 +584,9 @@ pub(crate) fn parse_codex_usage(msg: &Value) -> String {
                 None => fallback.to_owned(),
             };
             let reset = reset_rel(win.get("resetsAt").and_then(Value::as_u64));
-            parts.push(format!("{label} {pct:.0}% used{reset}"));
-        }
-    }
-    join_or(parts, "unavailable")
+            Some(format!("{label} {pct:.0}% used{reset}"))
+        });
+    format_quota(plan_label(limits, "planType"), windows, "unavailable")
 }
 
 /// Runs `program` with `args` and `extra_env`, parsing stdout as JSON within
@@ -596,25 +598,8 @@ fn probe_cli_json(
     extra_env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Value, Option<String>> {
-    if timeout.is_zero() {
-        return Err(Some("timed out".to_owned()));
-    }
-    let mut command = processes.launcher().command(program);
-    command.args(args);
-    for (key, value) in crate::harness::PROBE_ENV.iter().chain(extra_env) {
-        command.env(key, value);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        crate::harness::clear_nested_tmpdir(&mut command, &cwd);
-    }
-    let process = match Process::start(command, Spawn::default()) {
-        Ok(process) => process,
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Err(None),
-        Err(_) => return Err(Some("failed to run".to_owned())),
-    };
-    let output = process
-        .output(Some(timeout))
-        .map_err(|_| Some("timed out or failed to run".to_owned()))?;
+    let output = run_cli_probe(processes, program, args, extra_env, None, timeout)
+        .map_err(|why| why.map(str::to_owned))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -642,25 +627,26 @@ pub(crate) fn parse_muse_usage(value: &Value) -> String {
         };
         return format!("unavailable ({reason})");
     };
-    let mut parts: Vec<String> = allowance
-        .get("tier")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    let windows = [("window", "window"), ("weekly", "weekly")]
         .into_iter()
-        .collect();
-    for (key, label) in [("window", "window"), ("weekly", "weekly")] {
-        if let Some(win) = allowance.get(key)
-            && let Some(pct) = win.get("usedPercent").and_then(Value::as_f64)
-        {
+        .filter_map(|(key, label)| {
+            let win = allowance.get(key)?;
+            let pct = win.get("usedPercent")?.as_f64()?;
             let reset = reset_rel(
                 win.get("resetsAtMs")
                     .and_then(Value::as_u64)
                     .map(|ms| ms / 1000),
             );
-            parts.push(format!("{label} {pct:.0}% used{reset}"));
-        }
-    }
-    join_or(parts, "unavailable")
+            Some(format!("{label} {pct:.0}% used{reset}"))
+        });
+    format_quota(
+        allowance
+            .get("tier")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        windows,
+        "unavailable",
+    )
 }
 
 enum FetchError {
@@ -668,42 +654,39 @@ enum FetchError {
     Failed,
 }
 
-struct JsonProbe<'a> {
-    method: Method,
-    url: &'a str,
-    bearer: &'a str,
-    user_agent: Option<&'a str>,
-    body: Option<&'static [u8]>,
-    deadline: Instant,
-}
-
 /// Sends one HTTP JSON request over Rig's shared HTTP transport within a
 /// single end-to-end `deadline`.
 fn fetch_json(
     runtime: &tokio::runtime::Handle,
     http: &DynHttpClient,
-    probe: JsonProbe<'_>,
+    method: Method,
+    url: &str,
+    bearer: &str,
+    user_agent: Option<&str>,
+    body: Option<&'static [u8]>,
+    deadline: Instant,
 ) -> Result<Value, FetchError> {
-    let remaining = probe.deadline.saturating_duration_since(Instant::now());
+    let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(FetchError::Failed);
     }
-    let mut auth = HeaderValue::from_str(&format!("Bearer {}", probe.bearer))
-        .map_err(|_| FetchError::Failed)?;
+    let mut auth =
+        HeaderValue::from_str(&format!("Bearer {bearer}")).map_err(|_| FetchError::Failed)?;
     auth.set_sensitive(true);
     let mut builder = Request::builder()
-        .method(probe.method)
-        .uri(probe.url)
+        .method(method)
+        .uri(url)
         .header(header::AUTHORIZATION, auth)
         .header(header::ACCEPT, "application/json");
-    if let Some(ua) = probe.user_agent {
+    if let Some(ua) = user_agent {
         builder = builder.header(header::USER_AGENT, ua);
     }
-    let payload = if let Some(bytes) = probe.body {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-        Bytes::from_static(bytes)
-    } else {
-        Bytes::new()
+    let payload = match body {
+        Some(bytes) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Bytes::from_static(bytes)
+        }
+        None => Bytes::new(),
     };
     let request = builder
         .body(http_client::RequestBody::Bytes(payload))
@@ -744,14 +727,12 @@ fn probe_grok_usage(
         && let Ok(value) = fetch_json(
             runtime,
             http,
-            JsonProbe {
-                method: Method::GET,
-                url: GROK_BILLING_URL,
-                bearer: &token,
-                user_agent: None,
-                body: None,
-                deadline,
-            },
+            Method::GET,
+            GROK_BILLING_URL,
+            &token,
+            None,
+            None,
+            deadline,
         )
         && let Some(formatted) = parse_grok_billing(&value)
     {
@@ -858,14 +839,12 @@ fn probe_antigravity_usage(
         match fetch_json(
             runtime,
             http,
-            JsonProbe {
-                method: Method::POST,
-                url: &url,
-                bearer: &token,
-                user_agent: Some(&ua),
-                body: Some(b"{}"),
-                deadline,
-            },
+            Method::POST,
+            &url,
+            &token,
+            Some(&ua),
+            Some(b"{}"),
+            deadline,
         ) {
             Ok(value) => {
                 if let Some(formatted) = parse_antigravity_usage(&value) {
@@ -898,38 +877,31 @@ pub(crate) fn antigravity_token(value: &Value) -> Option<(String, bool)> {
 /// Summarizes Antigravity's `fetchAvailableModels` per-model `quotaInfo` by
 /// model family (tightest remaining fraction per family).
 pub(crate) fn parse_antigravity_usage(value: &Value) -> Option<String> {
-    let models = value.get("models").and_then(Value::as_object)?;
-    let (mut gemini, mut claude): (Option<(f64, Option<&str>)>, Option<(f64, Option<&str>)>) =
-        (None, None);
-    for (id, entry) in models {
-        let Some(quota) = entry.get("quotaInfo") else {
-            continue;
-        };
-        let reset = quota.get("resetTime").and_then(Value::as_str);
-        // Proto3 JSON omits default `0.0`: a `quotaInfo` carrying `resetTime`
-        // without `remainingFraction` means the model's quota is 100% exhausted.
-        let rem = match quota.get("remainingFraction").and_then(Value::as_f64) {
-            Some(rem) => rem,
-            None if reset.is_some() => 0.0,
-            None => continue,
-        };
-        let slot = if id.starts_with("gemini-") {
-            &mut gemini
-        } else if id.starts_with("claude-") {
-            &mut claude
-        } else {
-            continue;
-        };
-        if slot.is_none_or(|(best, best_reset)| {
-            rem < best || (rem == best && best_reset.is_none() && reset.is_some())
-        }) {
-            *slot = Some((rem, reset));
-        }
-    }
-    let parts: Vec<String> = [("Gemini", gemini), ("Claude", claude)]
+    let models = value.get("models")?.as_object()?;
+    let parts: Vec<String> = [("Gemini", "gemini-"), ("Claude", "claude-")]
         .into_iter()
-        .filter_map(|(label, slot)| {
-            let (rem, reset) = slot?;
+        .filter_map(|(label, prefix)| {
+            let (rem, reset) = models
+                .iter()
+                .filter(|(id, _)| id.starts_with(prefix))
+                .filter_map(|(_, entry)| {
+                    let quota = entry.get("quotaInfo")?;
+                    let reset = quota.get("resetTime").and_then(Value::as_str);
+                    // Proto3 JSON omits default `0.0`: `resetTime` without
+                    // `remainingFraction` means 100% exhausted.
+                    let rem = quota
+                        .get("remainingFraction")
+                        .and_then(Value::as_f64)
+                        .or_else(|| reset.map(|_| 0.0))?;
+                    Some((rem, reset))
+                })
+                .reduce(|(best, best_reset), (rem, reset)| {
+                    if rem < best || (rem == best && best_reset.is_none() && reset.is_some()) {
+                        (rem, reset)
+                    } else {
+                        (best, best_reset)
+                    }
+                })?;
             let used = ((1.0 - rem.clamp(0.0, 1.0)) * 100.0).round();
             Some(format!("{label} {used:.0}% used{}", reset_iso(reset)))
         })
@@ -956,22 +928,19 @@ fn probe_copilot_usage(processes: &Processes) -> String {
 
 /// Formats GitHub's `/copilot_internal/user` quota response.
 pub(crate) fn parse_copilot_usage(value: &Value) -> String {
-    let mut parts: Vec<String> = value
-        .get("copilot_plan")
-        .and_then(Value::as_str)
-        .map(|plan| format!("plan {plan}"))
-        .into_iter()
-        .collect();
     let reset = value
         .get("quota_reset_date")
         .or_else(|| value.get("quota_reset_date_utc"))
         .and_then(Value::as_str)
         .map(|ts| format!(" (resets {})", ts.get(..10).unwrap_or(ts)))
         .unwrap_or_default();
-    if let Some(premium) = value.pointer("/quota_snapshots/premium_interactions") {
-        if premium.get("unlimited").and_then(Value::as_bool) == Some(true) {
-            parts.push("premium unlimited".to_owned());
-        } else if let Some(pct_rem) = premium.get("percent_remaining").and_then(Value::as_f64) {
+    let premium = value
+        .pointer("/quota_snapshots/premium_interactions")
+        .and_then(|premium| {
+            if premium.get("unlimited").and_then(Value::as_bool) == Some(true) {
+                return Some("premium unlimited".to_owned());
+            }
+            let pct_rem = premium.get("percent_remaining")?.as_f64()?;
             let used = (100.0 - pct_rem.clamp(0.0, 100.0)).round();
             let count = match (
                 premium.get("remaining").and_then(Value::as_i64),
@@ -980,10 +949,9 @@ pub(crate) fn parse_copilot_usage(value: &Value) -> String {
                 (Some(rem), Some(total)) if total > 0 => format!(" [{}/{total} left]", rem.max(0)),
                 _ => String::new(),
             };
-            parts.push(format!("premium {used:.0}% used{count}{reset}"));
-        }
-    }
-    join_or(parts, "unavailable")
+            Some(format!("premium {used:.0}% used{count}{reset}"))
+        });
+    format_quota(plan_label(value, "copilot_plan"), premium, "unavailable")
 }
 
 pub(crate) fn format_grok_usage_error(text: &str) -> String {

@@ -5,17 +5,23 @@
 use std::fmt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rig_harness::prelude::Processes;
 use rig_harness::rig_core::catalog::ReasoningSupport;
 use rig_harness::rig_core::completion::{Effort, FinishReason, ToolDefinition, Usage};
-use rig_harness::rig_tools::process::Process;
+use rig_harness::rig_tools::process::{Process, Spawn};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::mcp::Entry;
+use crate::mcp::{Entry, McpHost};
+
+/// Locks `mutex`, recovering the inner value if a thread panicked while holding it.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Every coding-agent vendor bridged by this plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -126,6 +132,131 @@ pub(crate) struct Steer {
     pub taken: oneshot::Sender<Result<(), String>>,
 }
 
+/// What Rig answered a tool call with.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Outcome {
+    /// Result content parts (text and images).
+    pub content: Vec<Part>,
+    /// Whether the call failed.
+    pub is_error: bool,
+}
+
+impl Outcome {
+    /// A failed call that says `why`.
+    pub(crate) fn error(why: impl Into<String>) -> Self {
+        Self {
+            content: vec![Part::Text(why.into())],
+            is_error: true,
+        }
+    }
+}
+
+/// A tool call a harness made, open until `answer` is sent or dropped.
+#[derive(Debug)]
+pub(crate) struct Call {
+    /// The tool's name, one of the session's.
+    pub name: String,
+    /// The arguments object.
+    pub arguments: serde_json::Map<String, Value>,
+    /// Where Rig's result goes.
+    pub answer: oneshot::Sender<Outcome>,
+}
+
+/// How a running harness receives Rig's tools and reports tool calls back.
+pub(crate) enum ToolChannel {
+    /// Served over Rig's loopback MCP server.
+    Mcp {
+        entry: Entry,
+        calls: mpsc::UnboundedReceiver<Call>,
+        relists: bool,
+    },
+    /// Delivered directly over the harness's own protocol (no loopback MCP server).
+    Direct(mpsc::UnboundedReceiver<Call>),
+}
+
+impl ToolChannel {
+    /// Creates an MCP-backed tool channel.
+    pub(crate) fn mcp(entry: Entry, calls: mpsc::UnboundedReceiver<Call>, relists: bool) -> Self {
+        Self::Mcp {
+            entry,
+            calls,
+            relists,
+        }
+    }
+
+    /// Receives the next tool call from the harness.
+    pub(crate) async fn recv(&mut self) -> Option<Call> {
+        match self {
+            Self::Mcp { calls, .. } => calls.recv().await,
+            Self::Direct(calls) => match calls.recv().await {
+                Some(call) => Some(call),
+                // Direct senders live in the harness task, so closing means
+                // the harness is exiting and its real result arrives on `events`.
+                None => std::future::pending().await,
+            },
+        }
+    }
+
+    /// Drains any buffered tool calls that are no longer waited on.
+    pub(crate) fn drain_buffered(&mut self) {
+        let calls = match self {
+            Self::Mcp { calls, .. } | Self::Direct(calls) => calls,
+        };
+        while calls.try_recv().is_ok() {}
+    }
+
+    /// Whether this channel can reload tools mid-session.
+    pub(crate) fn relists(&self) -> bool {
+        matches!(self, Self::Mcp { relists: true, .. })
+    }
+
+    /// Offers `tools` on a relisting MCP door and returns its relist counter.
+    pub(crate) fn retool(&self, tools: Arc<[Arc<ToolDefinition>]>) -> Option<watch::Receiver<u64>> {
+        match self {
+            Self::Mcp {
+                entry,
+                relists: true,
+                ..
+            } => entry.retool(tools),
+            Self::Mcp { relists: false, .. } | Self::Direct(_) => None,
+        }
+    }
+}
+
+/// Builds a [`ReasoningSupport::Listed`] with no token budget and `can_disable = false`.
+pub(crate) fn listed_reasoning(levels: Vec<Effort>, default: Option<Effort>) -> ReasoningSupport {
+    ReasoningSupport::Listed {
+        levels,
+        budget: None,
+        can_disable: false,
+        default,
+    }
+}
+
+/// Parses deduplicated reasoning effort levels from a JSON array of objects
+/// carrying `key`, returning [`ReasoningSupport::Unknown`] when empty.
+pub(crate) fn parse_reasoning_levels(
+    items: Option<&Vec<Value>>,
+    key: &str,
+    default: Option<Effort>,
+) -> ReasoningSupport {
+    let mut levels = Vec::new();
+    for effort in items
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get(key)?.as_str().and_then(parse_effort))
+    {
+        if !levels.contains(&effort) {
+            levels.push(effort);
+        }
+    }
+    if levels.is_empty() {
+        ReasoningSupport::Unknown { default }
+    } else {
+        listed_reasoning(levels, default)
+    }
+}
+
 /// Parses a lower-case reasoning effort wire word into [`Effort`].
 pub(crate) fn parse_effort(word: &str) -> Option<Effort> {
     match word {
@@ -228,9 +359,13 @@ pub(crate) struct Ends {
     pub stderr: Stderr,
 }
 
-/// Wires the four harness channels, stderr follower, and child handle into a
-/// [`Running`] session and its task-side [`Ends`].
-pub(crate) fn arm(process: Process, stderr: tokio::process::ChildStderr) -> (Running, Ends) {
+/// Wires the harness channels, tool channel, stderr follower, and child handle
+/// into a [`Running`] session and its task-side [`Ends`].
+pub(crate) fn arm(
+    process: Process,
+    stderr: tokio::process::ChildStderr,
+    tools: ToolChannel,
+) -> (Running, Ends) {
     let (prompts, prompted) = mpsc::unbounded_channel();
     let (steers, steered) = mpsc::unbounded_channel();
     let (stops, stopped) = mpsc::unbounded_channel();
@@ -241,6 +376,7 @@ pub(crate) fn arm(process: Process, stderr: tokio::process::ChildStderr) -> (Run
             steers: Some(steers),
             stops,
             events: reported,
+            tools,
             _alive: Box::new(process),
         },
         Ends {
@@ -300,10 +436,10 @@ pub(crate) struct Launch<'a> {
     pub model: &'a str,
     /// The reasoning effort asked for, if any.
     pub effort: Option<Effort>,
-    /// The MCP server entry that serves Rig's tools.
-    pub mcp: &'a Entry,
-    /// Rig's tools, as the server lists them.
-    pub tools: &'a [Arc<ToolDefinition>],
+    /// Lazy loopback MCP server host for harnesses that reach Rig's tools over MCP.
+    pub mcp: &'a McpHost,
+    /// Rig's tools for this session.
+    pub tools: &'a Arc<[Arc<ToolDefinition>]>,
 }
 
 /// A started harness. Dropping it kills the program and everything the
@@ -322,6 +458,8 @@ pub(crate) struct Running {
     pub stops: mpsc::UnboundedSender<u64>,
     /// What the harness reports. It closes when the program is gone.
     pub events: mpsc::UnboundedReceiver<Event>,
+    /// The tool call channel (and optional MCP door) for this session.
+    pub tools: ToolChannel,
     /// What keeps the program alive: dropping it kills the program.
     pub _alive: Box<dyn Send>,
 }
@@ -337,13 +475,6 @@ pub(crate) trait Harness: Send + Sync + 'static {
     /// prompt: the names it gives Rig's tools, and what else it says that
     /// Rig's prompt does not mean.
     fn note(&self, project: Option<&Path>) -> String;
-
-    /// Whether the program offers its model a tool that is added while it
-    /// runs, once it is told the list changed and has listed the tools
-    /// again. One that fixes its tools as it starts says no.
-    fn relists(&self) -> bool {
-        true
-    }
 
     /// Whether a session the program saved offers its model, when a new
     /// process goes on from it, the tools that process is given. One whose
@@ -403,14 +534,34 @@ pub(crate) fn env_path(var: &str) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-/// Makes `to` a symlink to `from` so renewed credentials stay shared with the
-/// user's own sessions. A link a session before this one left is replaced.
-pub(crate) fn link(from: &Path, to: &Path) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(to);
+/// Symlinks `source` to `dest` when `source` names an existing file, so
+/// renewed credentials stay shared with the user's own sessions.
+pub(crate) fn link_auth(source: Option<std::path::PathBuf>, dest: &Path) -> Result<(), String> {
+    let Some(auth) = source.filter(|path| path.is_file()) else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(dest);
     #[cfg(unix)]
-    return std::os::unix::fs::symlink(from, to);
+    let linked = std::os::unix::fs::symlink(&auth, dest);
     #[cfg(not(unix))]
-    return Err(std::io::Error::other("this platform has no links"));
+    let linked = Err(std::io::Error::other("this platform has no links"));
+    linked.map_err(|why| format!("could not reach the sign-in: {why}"))
+}
+
+/// Spawns a harness task and turns any returned error into an [`Event::Done`]
+/// annotated with `name` and the child's stderr tail.
+pub(crate) fn spawn_driver(
+    name: &'static str,
+    stderr: Stderr,
+    events: mpsc::UnboundedSender<Event>,
+    run: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        if let Err(why) = run.await {
+            let why = stderr.explain(&format!("{name}: {why}")).await;
+            let _ = events.send(Event::Done(Err(why)));
+        }
+    });
 }
 
 /// The pipes of a process started with all three piped.
@@ -428,6 +579,41 @@ pub(crate) const PROBE_ENV: &[(&str, &str)] = &[
     ("GROK_DISABLE_AUTOUPDATER", "1"),
     ("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),
 ];
+
+/// Runs a short-lived CLI probe with [`PROBE_ENV`] + `extra_env`, clearing any
+/// nested `TMPDIR`, and waits up to `timeout` for its captured output.
+/// Returns `Err(None)` when the executable cannot be found.
+pub(crate) fn run_cli_probe(
+    processes: &Processes,
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<std::process::Output, Option<&'static str>> {
+    if timeout.is_zero() {
+        return Err(Some("timed out"));
+    }
+    let mut command = processes.launcher().command(program);
+    command.args(args);
+    for (key, value) in PROBE_ENV.iter().chain(extra_env) {
+        command.env(key, value);
+    }
+    if let Some(dir) = cwd.filter(|dir| dir.is_dir()) {
+        command.current_dir(dir);
+        clear_nested_tmpdir(&mut command, dir);
+    } else if let Ok(dir) = std::env::current_dir() {
+        clear_nested_tmpdir(&mut command, &dir);
+    }
+    let process = match Process::start(command, Spawn::default()) {
+        Ok(process) => process,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Err(None),
+        Err(_) => return Err(Some("failed to run")),
+    };
+    process
+        .output(Some(timeout))
+        .map_err(|_| Some("timed out or failed to run"))
+}
 
 /// Starts `command` with its three pipes taken for tokio.
 pub(crate) fn spawn(mut command: Command) -> Result<(Process, Pipes), String> {
@@ -486,7 +672,7 @@ impl Stderr {
         tokio::spawn(async move {
             let mut lines = LossyLines::new(stderr);
             while let Some(line) = lines.next_line().await {
-                let mut tail = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut tail = lock(&shared);
                 tail.push_str(&line);
                 tail.push('\n');
                 let cut = tail.ceil_char_boundary(tail.len().saturating_sub(KEPT));
@@ -502,7 +688,7 @@ impl Stderr {
     pub(crate) async fn explain(&self, what: &str) -> String {
         let mut done = self.done.clone();
         let _ = tokio::time::timeout(STDERR_DRAIN, done.wait_for(|finished| *finished)).await;
-        let tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        let tail = lock(&self.tail);
         match tail.trim() {
             "" => what.to_owned(),
             said => format!("{what}: {said}"),

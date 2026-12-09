@@ -10,7 +10,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 use crate::acp::{Agent, Opening, SERVER, Steering};
-use crate::harness::{Part, link};
+use crate::harness::{Part, link_auth};
 
 #[cfg(test)]
 mod tests;
@@ -95,10 +95,7 @@ impl Agent for Antigravity {
         written.map_err(|why| format!("could not write the session's files: {why}"))?;
         // The sign-in is shared, so a token the program renews is renewed
         // for the user's own sessions too.
-        if let Some(token) = signed_in().filter(|token| token.is_file()) {
-            link(&token, &app_data.join(TOKEN))
-                .map_err(|why| format!("could not reach the sign-in: {why}"))?;
-        }
+        link_auth(signed_in(), &app_data.join(TOKEN))?;
         command
             .arg("acp")
             .arg("--gemini-dir")

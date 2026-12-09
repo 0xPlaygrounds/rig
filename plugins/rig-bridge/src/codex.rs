@@ -2,37 +2,29 @@
 //! for a whole conversation. The program runs on a home directory of its
 //! own, so it finds no settings, instructions, hooks or MCP servers of the
 //! user's, with each of its tools and features switched off, Rig's system
-//! prompt as its base instructions, and Rig's MCP server as its only one.
-//! Only its sign-in is the user's.
+//! prompt as its base instructions, and Rig's tools registered directly as
+//! app-server dynamic tools (no loopback MCP server, so managed MCP
+//! policies cannot block the bridge). Only its sign-in is the user's.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine;
-use rig_harness::rig_core::catalog::ReasoningSupport;
-use rig_harness::rig_core::completion::FinishReason;
+use rig_harness::rig_core::completion::{FinishReason, ToolDefinition};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::harness::{
-    ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Part, Prompt, Running,
-    Steer, arm, effort_wire, env_path, link, note, parse_effort, parse_usage, spawn,
+    Call, ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Outcome, Part,
+    Prompt, Running, Steer, ToolChannel, arm, effort_wire, env_path, link_auth, parse_effort,
+    parse_reasoning_levels, parse_usage, spawn, spawn_driver,
 };
 use crate::rpc::{RpcCodec, RpcError, method_not_found, positive_u32};
 
 #[cfg(test)]
 mod tests;
-
-/// The MCP server name Rig's tools are under: the model sees a tool as
-/// `mcp__rig.<name>`.
-const SERVER: &str = "rig";
-
-/// The variable the program reads the MCP server's bearer token from.
-const TOKEN_ENV: &str = "RIG_MCP_TOKEN";
-
-/// How long the program waits for one of Rig's tools, in seconds.
-const TOOL_TIMEOUT_SECS: u64 = 86_400;
 
 /// The features of Codex's own that a model does not need.
 const DISABLED: &[&str] = &[
@@ -105,11 +97,15 @@ impl Codex {
             // A model's catalog entry decides which tools it is sent, and
             // no setting overrides it: the code-running wrapper around MCP
             // tools, the multi-agent tools, patching and tool search.
-            model.insert("tool_mode".to_owned(), "direct".into());
-            model.insert("multi_agent_version".to_owned(), Value::Null);
-            model.insert("experimental_supported_tools".to_owned(), json!([]));
-            model.insert("apply_patch_tool_type".to_owned(), Value::Null);
-            model.insert("supports_search_tool".to_owned(), false.into());
+            for (key, value) in [
+                ("tool_mode", json!("direct")),
+                ("multi_agent_version", Value::Null),
+                ("experimental_supported_tools", json!([])),
+                ("apply_patch_tool_type", Value::Null),
+                ("supports_search_tool", json!(false)),
+            ] {
+                model.insert(key.to_owned(), value);
+            }
             let text = |key: &str| model.get(key).and_then(Value::as_str);
             if let (Some(id), Some("list")) = (text("slug"), text("visibility")) {
                 let window = model
@@ -124,33 +120,14 @@ impl Codex {
                             _ => raw,
                         }
                     });
-                let mut levels = Vec::new();
-                if let Some(supported) = model
-                    .get("supported_reasoning_levels")
-                    .and_then(Value::as_array)
-                {
-                    for entry in supported {
-                        if let Some(effort) = entry
-                            .get("effort")
-                            .and_then(Value::as_str)
-                            .and_then(parse_effort)
-                            && !levels.contains(&effort)
-                        {
-                            levels.push(effort);
-                        }
-                    }
-                }
                 let default = text("default_reasoning_level").and_then(parse_effort);
-                let reasoning = if levels.is_empty() {
-                    ReasoningSupport::Unknown { default }
-                } else {
-                    ReasoningSupport::Listed {
-                        levels,
-                        budget: None,
-                        can_disable: false,
-                        default,
-                    }
-                };
+                let reasoning = parse_reasoning_levels(
+                    model
+                        .get("supported_reasoning_levels")
+                        .and_then(Value::as_array),
+                    "effort",
+                    default,
+                );
                 listed.push(Listed {
                     id: id.to_owned(),
                     name: Some(text("display_name").unwrap_or(id).to_owned()),
@@ -173,13 +150,13 @@ pub(crate) fn signed_in() -> Option<PathBuf> {
 }
 
 impl Harness for Codex {
+    /// Dynamic tools keep Rig's own tool names, so no MCP prefix note is needed.
     fn note(&self, _: Option<&Path>) -> String {
-        note(&format!("mcp__{SERVER}.read"), "", None)
+        String::new()
     }
 
-    /// Codex 0.171 disables `mcp_tool_list_changed` by default, so waiting on
-    /// `tools/list` after `notifications/tools/list_changed` would time out.
-    fn relists(&self) -> bool {
+    /// `thread/resume` restores the dynamic tools stored when the thread started.
+    fn retools_saved(&self) -> bool {
         false
     }
 
@@ -195,8 +172,8 @@ impl Harness for Codex {
             system,
             model,
             effort: _,
-            mcp,
-            tools: _,
+            mcp: _,
+            tools,
         } = launch;
         // The program's home, where it saves the thread.
         let home = dir.join("codex");
@@ -206,55 +183,141 @@ impl Harness for Codex {
             .map_err(|why| format!("could not write the session's files: {why}"))?;
         // The sign-in is shared, so a token the program renews is renewed
         // for the user's own sessions too.
-        if let Some(auth) = signed_in().filter(|auth| auth.is_file()) {
-            link(&auth, &home.join("auth.json"))
-                .map_err(|why| format!("could not reach the sign-in: {why}"))?;
-        }
+        link_auth(signed_in(), &home.join("auth.json"))?;
         command.current_dir(dir).arg("app-server");
         for feature in DISABLED {
             command.args(["--disable", feature]);
         }
-        let server = format!("mcp_servers.{SERVER}");
-        let settings = SETTINGS.iter().map(|setting| (*setting).to_owned()).chain([
-            format!("model_catalog_json={}", json!(catalog.to_string_lossy())),
-            format!("{server}.url={}", json!(mcp.url())),
-            format!("{server}.bearer_token_env_var={}", json!(TOKEN_ENV)),
-            format!("{server}.tool_timeout_sec={TOOL_TIMEOUT_SECS}"),
-            // Rig gates its own tools.
-            format!("{server}.default_tools_approval_mode=\"approve\""),
-        ]);
+        let settings = SETTINGS
+            .iter()
+            .map(|setting| (*setting).to_owned())
+            .chain([format!(
+                "model_catalog_json={}",
+                json!(catalog.to_string_lossy())
+            )]);
         for setting in settings {
             command.args(["-c", &setting]);
         }
         command
             .env("CODEX_HOME", &home)
-            .env(TOKEN_ENV, mcp.token())
             // The sign-in answers, not an API key.
             .env_remove("OPENAI_API_KEY")
             .env_remove("OPENAI_BASE_URL");
         let (process, pipes) = spawn(command)?;
-        let (running, ends) = arm(process, pipes.stderr);
+        let (call_tx, call_rx) = mpsc::unbounded_channel();
+        let (running, ends) = arm(process, pipes.stderr, ToolChannel::Direct(call_rx));
+        let (tool_map, dynamic_tools) = build_dynamic_tools(tools);
         let opening = Opening {
             dir: dir.to_path_buf(),
             system: system.to_owned(),
             model: model.to_owned(),
             resume: resume.map(str::to_owned),
+            dynamic_tools,
         };
-        tokio::spawn(async move {
-            let mut wire = Wire::new(pipes.stdout, pipes.stdin, ends.events.clone());
-            let run = converse(
+        let events = ends.events.clone();
+        spawn_driver("codex", ends.stderr, ends.events, async move {
+            let (reply_tx, reply_rx) = mpsc::unbounded_channel();
+            let codec = Codec::new(tool_map, call_tx, reply_tx);
+            let mut wire =
+                Wire::with_codec(pipes.stdout, pipes.stdin, events, codec, Some(reply_rx));
+            converse(
                 &mut wire,
                 opening,
                 ends.prompted,
                 ends.steered,
                 ends.stopped,
-            );
-            if let Err(why) = run.await {
-                let why = ends.stderr.explain(&format!("codex: {why}")).await;
-                let _ = ends.events.send(Event::Done(Err(why)));
-            }
+            )
+            .await
         });
         Ok(running)
+    }
+}
+
+/// Whether `name` is accepted verbatim as a Codex dynamic tool name
+/// (`^[a-zA-Z0-9_-]+$` and not in the reserved `mcp__` prefix).
+fn is_valid_dynamic_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("mcp__")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Deterministic, collision-free mapping between Codex dynamic tool wire names
+/// and Rig tool names, paired with the `dynamicTools` specs for `thread/start`.
+pub(crate) fn build_dynamic_tools(
+    tools: &[Arc<ToolDefinition>],
+) -> (HashMap<String, String>, Vec<Value>) {
+    let mut seen = HashSet::new();
+    let unique: Vec<&ToolDefinition> = tools
+        .iter()
+        .map(Arc::as_ref)
+        .filter(|tool| seen.insert(tool.name.as_str()))
+        .collect();
+    // Reserve already-valid names first so a sanitized alias never steals one.
+    let mut used: HashSet<String> = unique
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .filter(|name| is_valid_dynamic_name(name))
+        .map(str::to_owned)
+        .collect();
+    let mut wire_to_rig = HashMap::with_capacity(unique.len());
+    let mut specs = Vec::with_capacity(unique.len());
+    for tool in unique {
+        let rig_name = tool.name.as_str();
+        let wire_name = if is_valid_dynamic_name(rig_name) {
+            rig_name.to_owned()
+        } else {
+            let cleaned: String = rig_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let base = format!("rig_tool_{cleaned}");
+            std::iter::once(base.clone())
+                .chain((2usize..).map(|n| format!("{base}_{n}")))
+                .find(|candidate| used.insert(candidate.clone()))
+                .unwrap_or(base)
+        };
+        wire_to_rig.insert(wire_name.clone(), rig_name.to_owned());
+        specs.push(json!({
+            "type": "function",
+            "name": wire_name,
+            "description": tool.description,
+            "inputSchema": tool.parameters,
+        }));
+    }
+    (wire_to_rig, specs)
+}
+
+/// Encodes a Rig tool [`Outcome`] as a Codex `DynamicToolCallResponse` payload.
+pub(crate) fn dynamic_tool_result(outcome: &Outcome) -> Value {
+    let items: Vec<Value> = outcome
+        .content
+        .iter()
+        .map(|part| match part {
+            Part::Text(text) => json!({ "type": "inputText", "text": text }),
+            Part::Image { media_type, data } => json!({
+                "type": "inputImage",
+                "imageUrl": format!("data:{media_type};base64,{data}"),
+            }),
+        })
+        .collect();
+    json!({ "result": { "contentItems": items, "success": !outcome.is_error } })
+}
+
+/// Parses `item/tool/call` `arguments` into an object map, handling either a
+/// JSON object or a stringified JSON object.
+fn call_arguments(value: Option<&Value>) -> serde_json::Map<String, Value> {
+    match value {
+        Some(Value::Object(map)) => map.clone(),
+        Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or_default(),
+        _ => serde_json::Map::new(),
     }
 }
 
@@ -268,31 +331,87 @@ pub(crate) struct Opening {
     pub model: String,
     /// The thread a process before this one saved, to go on from.
     pub resume: Option<String>,
+    /// `FunctionDynamicToolSpec` entries registered on `thread/start`.
+    pub dynamic_tools: Vec<Value>,
 }
 
 /// The client's end of the connection, without `jsonrpc` in its messages.
 pub(crate) type Wire<R, W> = crate::rpc::Wire<R, W, Codec>;
 
-/// What the program said that a turn waits for.
+/// Wired dynamic-tool state held together so channels and map always agree.
+struct DynamicTools {
+    tools: HashMap<String, String>,
+    calls: mpsc::UnboundedSender<Call>,
+    replies: mpsc::UnboundedSender<(Value, Value)>,
+}
+
+/// What the program said that a turn waits for, and where dynamic tool calls go.
 #[derive(Default)]
 pub(crate) struct Codec {
-    /// Whether the program reached Rig's MCP server, once it said.
-    server: Option<Result<(), String>>,
+    dynamic: Option<DynamicTools>,
     /// How the turn being answered ended, once it did.
     ended: Option<Event>,
+}
+
+impl Codec {
+    pub(crate) fn new(
+        tools: HashMap<String, String>,
+        calls: mpsc::UnboundedSender<Call>,
+        replies: mpsc::UnboundedSender<(Value, Value)>,
+    ) -> Self {
+        Self {
+            dynamic: Some(DynamicTools {
+                tools,
+                calls,
+                replies,
+            }),
+            ended: None,
+        }
+    }
 }
 
 impl RpcCodec for Codec {
     const VERSIONED: bool = false;
 
-    /// Yes to a call of one of Rig's tools, and a refusal of anything else.
-    fn decide(&self, method: &str, params: &Value) -> Value {
-        let ours = params.get("serverName").and_then(Value::as_str) == Some(SERVER);
-        if method == "mcpServer/elicitation/request" && ours {
-            json!({ "result": { "action": "accept", "content": null } })
-        } else {
-            method_not_found(method)
+    /// Forwards `item/tool/call` for registered Rig tools asynchronously, and
+    /// refuses any other server request.
+    fn decide(&mut self, id: &Value, method: &str, params: &Value) -> Option<Value> {
+        if method != "item/tool/call" {
+            return Some(method_not_found(method));
         }
+        let wire_name = params
+            .get("tool")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(dynamic) = &self.dynamic else {
+            return Some(dynamic_tool_result(&Outcome::error(
+                "The call was cancelled.",
+            )));
+        };
+        let Some(rig_name) = dynamic.tools.get(wire_name) else {
+            return Some(dynamic_tool_result(&Outcome::error(format!(
+                "No tool named `{wire_name}`."
+            ))));
+        };
+        let (answer, answered) = oneshot::channel();
+        let call = Call {
+            name: rig_name.clone(),
+            arguments: call_arguments(params.get("arguments")),
+            answer,
+        };
+        if dynamic.calls.send(call).is_err() {
+            return Some(dynamic_tool_result(&Outcome::error(
+                "The call was cancelled.",
+            )));
+        }
+        let (req_id, replies) = (id.clone(), dynamic.replies.clone());
+        tokio::spawn(async move {
+            let outcome = answered
+                .await
+                .unwrap_or_else(|_| Outcome::error("The call was cancelled."));
+            let _ = replies.send((req_id, dynamic_tool_result(&outcome)));
+        });
+        None
     }
 
     fn step(&mut self, method: &str, params: &Value) -> Vec<Event> {
@@ -327,19 +446,6 @@ impl RpcCodec for Codec {
                     .and_then(|last| parse_usage(last, false));
                 let events = [context.map(Event::Context), last.map(Event::Usage)];
                 return events.into_iter().flatten().collect();
-            }
-            "mcpServer/startupStatus/updated" => {
-                if params.get("name").and_then(Value::as_str) == Some(SERVER) {
-                    match params.get("status").and_then(Value::as_str) {
-                        Some("ready") => self.server = Some(Ok(())),
-                        Some("failed") => {
-                            let why = params.get("error").and_then(Value::as_str);
-                            self.server = Some(Err(why.unwrap_or("it failed").to_owned()));
-                        }
-                        _ => {}
-                    }
-                }
-                None
             }
             "turn/completed" => {
                 let turn = params.get("turn").unwrap_or(&Value::Null);
@@ -422,7 +528,7 @@ where
     let thread = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let hello = json!({
             "clientInfo": { "name": "rig", "title": "Rig", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": {},
+            "capabilities": { "experimentalApi": true },
         });
         wire.request("initialize", hello).await?;
         wire.write(&json!({ "method": "initialized" })).await?;
@@ -447,7 +553,11 @@ where
                 thread.insert("excludeTurns".to_owned(), true.into());
                 "thread/resume"
             }
-            _ => "thread/start",
+            (None, Some(thread)) => {
+                thread.insert("dynamicTools".to_owned(), opening.dynamic_tools.into());
+                "thread/start"
+            }
+            (_, None) => "thread/start",
         };
         let started = wire.request(open, thread).await?;
         let thread = started
@@ -455,45 +565,18 @@ where
             .and_then(Value::as_str)
             .ok_or("it started a thread without an id")?
             .to_owned();
-        // A turn started before the server is reached runs without Rig's tools.
-        loop {
-            if let Some(reached) = wire.codec.server.take() {
-                reached.map_err(|why| format!("it did not reach rig's tools: {why}"))?;
-                break;
-            }
-            let msg = wire.next_message().await?;
-            wire.handle(&msg, None).await?;
-        }
         Ok::<_, String>(thread)
     })
     .await
     .map_err(|_| "it did not finish starting in time".to_owned())??;
 
     let _ = wire.events.send(Event::Saved(thread.clone()));
-
     let mut images = 0;
-    // The number of the prompt being answered, and of the last one stopped.
     let (mut number, mut stopped) = (0u64, 0u64);
-    loop {
-        // Between prompts the program still sends notifications. A prompt
-        // is taken before a stop, which may be the one for it. A stop with
-        // no turn running is for one that is over, or for a prompt that is
-        // only now on its way: that one is stopped once it has started, so
-        // that the program has it.
-        let prompt = loop {
-            tokio::select! {
-                biased;
-                prompt = prompts.recv() => break prompt,
-                Some(steer) = steers.recv() => {
-                    let _ = steer.taken.send(Err("no turn is running".to_owned()));
-                }
-                Some(stop) = stops.recv() => stopped = stopped.max(stop),
-                msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
-            }
-        };
-        let Some(prompt) = prompt else {
-            return Ok(());
-        };
+    while let Some(prompt) = wire
+        .next_prompt(&mut prompts, &mut steers, &mut stops, &mut stopped)
+        .await?
+    {
         number += 1;
         let mut interrupt = number <= stopped;
         let mut turn = json!({
@@ -510,44 +593,44 @@ where
                 if let Some(ended) = wire.codec.ended.take() {
                     break ended;
                 }
-                // The turn then completes as interrupted.
                 if let (true, Some(id)) = (interrupt, started.pointer("/turn/id")) {
                     interrupt = false;
-                    let interrupted = json!({ "threadId": thread, "turnId": id });
-                    let _ = wire.request("turn/interrupt", interrupted).await;
+                    let asked = json!({ "threadId": thread, "turnId": id });
+                    if let Err(RpcError::Closed) = wire.request("turn/interrupt", asked).await {
+                        return Err(RpcError::Closed.into());
+                    }
                     continue;
                 }
                 tokio::select! {
-                    msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
+                    biased;
+                    Some(stop) = stops.recv() => {
+                        stopped = stopped.max(stop);
+                        interrupt = stop == number;
+                    }
+                    event = wire.next() => { wire.process(event?, None).await?; }
                     Some(steer) = steers.recv() => {
                         let id = started.pointer("/turn/id").and_then(Value::as_str);
-                        let input = input(&steer.parts, &opening.dir, &mut images);
-                        let taken = match (id, input) {
-                            (Some(id), Ok(input)) => {
-                                let steered = json!({
-                                    "threadId": thread,
-                                    "expectedTurnId": id,
-                                    "input": input,
-                                });
-                                let steered = wire.request("turn/steer", steered).await;
-                                steered.map(drop).map_err(String::from)
-                            }
+                        let taken = match (id, input(&steer.parts, &opening.dir, &mut images)) {
+                            (Some(id), Ok(input)) => wire
+                                .request("turn/steer", json!({
+                                    "threadId": thread, "expectedTurnId": id, "input": input,
+                                }))
+                                .await
+                                .map(drop)
+                                .map_err(String::from),
                             (None, _) => Err("the turn has no id".to_owned()),
                             (_, Err(why)) => Err(why),
                         };
                         let _ = steer.taken.send(taken);
                     }
-                    Some(stop) = stops.recv() => {
-                        stopped = stopped.max(stop);
-                        interrupt = stop == number;
-                    }
                 }
             },
-            // The program is gone: the caller says why, once.
             Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
-            // The thread is as it was: the next prompt may well start.
             Err(refused) => Event::Refused(refused.into()),
         };
-        let _ = wire.events.send(done);
+        if wire.events.send(done).is_err() {
+            return Ok(());
+        }
     }
+    Ok(())
 }

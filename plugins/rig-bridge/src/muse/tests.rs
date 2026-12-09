@@ -150,39 +150,38 @@ fn a_turn_ends_as_the_program_says_and_forgets_its_items() {
 
 #[test]
 fn only_a_call_of_rig_s_tools_is_approved() {
-    let codec = Codec::default();
+    let mut codec = Codec::default();
     let asked = |tool: &str| {
         json!({ "subject": { "tool": tool }, "availableChoices": [
             { "choiceId": "no", "decision": "denied" },
             { "choiceId": "yes", "decision": "approved" },
         ] })
     };
-    let decided = |params: &Value| codec.decide("approval/request", params);
+    let mut decided =
+        |method: &str, params: &Value| codec.decide(&json!(1), method, params).unwrap_or_default();
 
     assert_eq!(
-        decided(&asked("mcp__rig__read")),
+        decided("approval/request", &asked("mcp__rig__read")),
         json!({ "result": { "choiceId": "yes" } })
     );
     assert_eq!(
-        decided(&asked("mcp__rig.read")),
+        decided("approval/request", &asked("mcp__rig.read")),
         json!({ "result": { "choiceId": "yes" } })
     );
     for other in ["mcp__rigged__read", "shell"] {
         assert_eq!(
-            decided(&asked(other)),
+            decided("approval/request", &asked(other)),
             json!({ "result": { "choiceId": "no" } })
         );
     }
     // The tool's name may be under another key, and no choice may fit.
     let named = json!({ "subject": { "toolName": "mcp__rig__read" }, "availableChoices": [] });
     assert_eq!(
-        decided(&named).pointer("/error/message"),
+        decided("approval/request", &named).pointer("/error/message"),
         Some(&json!("approval declined"))
     );
     assert_eq!(
-        codec
-            .decide("userInput/request", &json!({}))
-            .pointer("/error/code"),
+        decided("userInput/request", &json!({})).pointer("/error/code"),
         Some(&json!(-32601))
     );
 }
