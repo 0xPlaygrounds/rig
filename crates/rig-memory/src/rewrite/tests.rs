@@ -13,6 +13,7 @@ use crate::{
     Files, LogRewrite, MemoryStore, SESSION, Session, SessionError, Store, Writer, load, rewrite,
     save,
 };
+use rig_core::tool::content_hash;
 
 /// Replaces `sk-1` with `[R]` everywhere.
 fn redact() -> Strings<impl Fn(&mut String) -> bool + Send + Sync> {
@@ -272,6 +273,87 @@ fn a_session_it_cannot_read_is_refused_before_anything_is_written() {
         "{refused:?}"
     );
     assert_eq!(everything(&store), before);
+}
+
+/// A rewrite reads every log before it writes, then sets every torn tail
+/// aside, as opening the session does: a cut last record, and a log whose
+/// first write was cut short, so what each held is mapped as a file.
+#[test]
+fn a_rewrite_sets_aside_every_torn_tail_once_every_log_reads() {
+    let store = MemoryStore::default();
+    let mut conversation = Conversation::from_messages([Message::user("sk-1")]);
+    save(&store, "main", &mut conversation).expect("saved");
+    let held = |log| store.read_log(log).map_or(0, |bytes| bytes.len() as u64);
+    let (tail, first): (&[u8], &[u8]) = (b"{\"seq\":2,\"sk-1", b"{\"seq\":0,\"sk-1");
+    store.append_log("main", held("main"), tail).expect("torn");
+    store.append_log("fresh", 0, first).expect("torn");
+    // Sort last in key order so premature repair of `fresh` or `main`
+    // before every log validates would mutate the store before refusal.
+    store
+        .append_log("z-bad", 0, b"{\"seq\":0}\n")
+        .expect("written");
+    let before = everything(&store);
+    let refused = rewrite(&store, Author::plugin("redact"), &redact());
+    assert!(
+        matches!(&refused, Err(SessionError::Format { log, .. }) if log == "z-bad"),
+        "{refused:?}"
+    );
+    assert_eq!(everything(&store), before);
+
+    store
+        .replace_log("z-bad", held("z-bad"), b"")
+        .expect("emptied");
+    let rewritten = rewrite(&store, Author::plugin("redact"), &redact()).expect("rewritten");
+    let part = |log, tail| format!("recovered/{log}-{}.part", content_hash(tail).0);
+    let (main, fresh) = (part("main", tail), part("fresh", first));
+    let mut parts = [fresh.clone(), main.clone()];
+    parts.sort();
+    assert_eq!(rewritten.files, parts);
+    assert_eq!(
+        store.read_file(&main).expect("set aside"),
+        b"{\"seq\":2,\"[R]"
+    );
+    assert_eq!(
+        store.read_file(&fresh).expect("set aside"),
+        b"{\"seq\":0,\"[R]"
+    );
+    assert_eq!(store.read_log("fresh").expect("a log"), b"");
+    assert_eq!(Session::read(&store).expect("read").repairs, []);
+}
+
+/// A 200-byte log name fits `<log>.jsonl` on a 255-byte filesystem component
+/// limit, while `<log>-<sha256>.part` would exceed it. Setting aside its
+/// torn first header on `DirStore` uses `recovered/long/<log>/<sha256>.part`,
+/// which also avoids colliding with a flat recovery file whose name matches
+/// a second log's name.
+#[cfg(feature = "fs")]
+#[test]
+fn a_long_log_name_sets_aside_a_torn_first_header_on_dirstore() {
+    let dir = std::env::temp_dir().join(format!("rig-memory-long-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let outcome = (|| {
+        let store = crate::DirStore::open(&dir)?;
+        let short = "a".repeat(120);
+        let first = b"{\"seq\":0,\"sk-1";
+        let hash = content_hash(first).0;
+        let colliding = format!("{short}-{hash}.part");
+        store.append_log(&short, 0, first)?;
+        store.append_log(&colliding, 0, first)?;
+        let rewritten = rewrite(&store, Author::plugin("redact"), &redact())?;
+        let flat = format!("recovered/{short}-{hash}.part");
+        let nested = format!("recovered/long/{colliding}/{hash}.part");
+        let mut expected = vec![flat.clone(), nested.clone()];
+        expected.sort();
+        assert_eq!(rewritten.files, expected);
+        assert_eq!(store.read_file(&flat)?, b"{\"seq\":0,\"[R]");
+        assert_eq!(store.read_file(&nested)?, b"{\"seq\":0,\"[R]");
+        assert_eq!(store.read_log(&short)?, b"");
+        assert_eq!(store.read_log(&colliding)?, b"");
+        assert_eq!(Session::read(&store)?.repairs, []);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 /// A map that also changes a field name or a tag of a message keeps the

@@ -763,19 +763,7 @@ impl Stopper<'_, '_> {
             }
             let (source, raw) = match call.outcome {
                 Some(outcome) => (StopSource::Existing, outcome.clone()),
-                None => {
-                    let ran = (true, call.started, call.restored, call.footprint);
-                    match stop_fallback(
-                        &why,
-                        call.if_stopped,
-                        call.decision.get(),
-                        call.interrupted,
-                        ran,
-                    ) {
-                        Fallback::Decided(decided) => (StopSource::Decided, decided.clone()),
-                        Fallback::Answer(answer) => (StopSource::Fallback, answer),
-                    }
-                }
+                None => stopped_answer(&why, call),
             };
             let reviewed = filter.and_then(|filter| (filter.0)(&raw));
             stopped_calls.insert(
@@ -793,10 +781,7 @@ impl Stopper<'_, '_> {
             }
             match call.outcome {
                 Some(outcome) => Some(outcome.clone()),
-                None => call
-                    .if_stopped
-                    .map(|stopped| stopped.0.clone())
-                    .or_else(|| Some(stopped_answer(&why, call))),
+                None => Some(stopped_answer(&why, call).1),
             }
         });
         if let Some(results) = results {
@@ -992,8 +977,8 @@ struct StoppedCall {
 }
 
 /// What a stop for `why` answers a call of the reply with that has no
-/// answer ([`stop_fallback`]).
-fn stopped_answer(why: &str, call: &ReplyCallItem) -> Outcome {
+/// answer ([`stop_fallback`]), and how.
+fn stopped_answer(why: &str, call: &ReplyCallItem) -> (StopSource, Outcome) {
     let ran = (true, call.started, call.restored, call.footprint);
     match stop_fallback(
         why,
@@ -1002,8 +987,8 @@ fn stopped_answer(why: &str, call: &ReplyCallItem) -> Outcome {
         call.interrupted,
         ran,
     ) {
-        Fallback::Decided(decided) => decided.clone(),
-        Fallback::Answer(answer) => answer,
+        Fallback::Decided(decided) => (StopSource::Decided, decided.clone()),
+        Fallback::Answer(answer) => (StopSource::Fallback, answer),
     }
 }
 
