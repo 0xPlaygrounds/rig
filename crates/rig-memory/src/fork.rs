@@ -102,18 +102,7 @@ pub(crate) fn prefix<'a>(
 ) -> Result<Prefix<'a>, SessionError> {
     let invalid = || io::Error::other(format!("invalid fork point in `{name}`"));
     let Some((_, start, first)) = lines.iter().next() else {
-        return match point {
-            ForkPoint::Through(None) => Ok(Prefix {
-                header: Stamp {
-                    t: rig_core::now_ms(),
-                    ..Stamp::default()
-                },
-                lineage: Lineage::default(),
-                seq: 0,
-                records: &[],
-            }),
-            _ => Err(invalid().into()),
-        };
+        return Err(invalid().into());
     };
     let (stamp, header) = read_header(name, first)?;
     let cut = match point {
@@ -172,14 +161,32 @@ pub fn extract(
     if !destination.logs()?.is_empty() {
         return Err(io::Error::other("the destination store already holds logs").into());
     }
-    let lines = log_lines(source, from)?.unwrap_or_default();
-    let prefix = prefix(from, &lines, ForkPoint::Through(through))?;
+    let lines = log_lines(source, from)?;
+    let (mut stamp, records): (Stamp, &[u8]) = match (lines.as_ref(), through) {
+        (Some(lines), _) => {
+            let selected = prefix(from, lines, ForkPoint::Through(through))?;
+            (selected.header, selected.records)
+        }
+        (None, None) => (
+            Stamp {
+                t: rig_core::now_ms(),
+                ..Stamp::default()
+            },
+            &[],
+        ),
+        (None, Some(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no source log `{from}` for fork"),
+            )
+            .into());
+        }
+    };
     let header = Meta::Header(Header::new(to, None));
     let mut bytes = Vec::new();
-    let mut stamp = prefix.header;
     write(&mut bytes, stamp, None, Out::Meta(&header)).map_err(io::Error::from)?;
     let blobs = std::cell::RefCell::new(BTreeSet::new());
-    for (line, _, record) in LogLines::parse(prefix.records.to_vec()).iter() {
+    for (line, _, record) in LogLines::parse(records.to_vec()).iter() {
         let (at, body) = parse(record).map_err(|why| SessionError::record(from, line + 1, why))?;
         let Body::Change(original) = body else {
             continue;
@@ -187,9 +194,9 @@ pub fn extract(
         let mut change = original.clone();
         messages_mut(&mut change.change, &mut |message| {
             load_images_with(message, &|name| {
-                let data = read_blob(source, name)?;
                 // The visitor only needs to collect the referenced names.
                 if !blobs.borrow().contains(name) {
+                    let data = read_blob(source, name)?;
                     put_blob(destination, name, &data)?;
                     blobs.borrow_mut().insert(name.to_owned());
                 }

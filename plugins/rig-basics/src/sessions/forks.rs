@@ -11,6 +11,7 @@ use rig_ecs::prelude::*;
 use rig_ecs::session_log::{SessionLog, SessionStore};
 use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::harness_protocol::Home;
+use rig_harness::host::cli::Cli;
 use rig_harness::pick::{Highlighted, PickPreview, Picked, Picker};
 use rig_harness::prelude::{RigHome, SessionPaths, ShownAgent, StoreOpener};
 use rig_memory::{Session, SessionError, history, summarized_in_log};
@@ -119,14 +120,16 @@ fn browse(In(args): In<CommandArgs>, mut commands: Commands) {
             }
         };
         let input = args.args.trim();
+        let (command, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        if command == "label" {
+            return label(world, agent, &tree, rest.trim());
+        }
         let filter = match input {
             "" => TreeFilter::Default,
             "all" => TreeFilter::All,
             "no-tools" => TreeFilter::NoTools,
             "user" => TreeFilter::UserOnly,
             "labeled" => TreeFilter::LabeledOnly,
-            "label" => return label(world, agent, &tree, ""),
-            input if let Some(input) = input.strip_prefix("label ") => return label(world, agent, &tree, input),
             _ => {
                 world.write_message(Notice::error(agent, "Use /tree [all|no-tools|user|labeled] or /tree label [m4] [text]."));
                 return;
@@ -205,7 +208,9 @@ fn label(world: &mut World, agent: Entity, tree: &Tree, input: &str) {
         world.write_message(Notice::error(agent, "The original branch is unavailable."));
         return;
     };
-    let mut owner = world.entity_mut(origin);
+    let Ok(mut owner) = world.get_entity_mut(origin) else {
+        return;
+    };
     let mut labels = owner.entry::<BranchLabels>().or_default().into_mut();
     labels
         .0
@@ -361,18 +366,8 @@ fn execute(world: &mut World, plan: Plan) {
             switched(world, *agent, plan, None);
             return;
         }
-        Selection::BranchAfter { cut, through } => {
-            let _ = through;
-            (*cut, None)
-        }
-        Selection::RewindUser {
-            cut,
-            before_user,
-            draft,
-        } => {
-            let _ = before_user;
-            (*cut, Some(draft.clone()))
-        }
+        Selection::BranchAfter { cut } => (*cut, None),
+        Selection::RewindUser { cut, draft } => (*cut, Some(draft.clone())),
         Selection::NotAtBoundary {
             fallback_target,
             notice,
@@ -400,6 +395,8 @@ fn execute(world: &mut World, plan: Plan) {
                         commands.queue(move |world: &mut World| {
                             if allowed(world, &plan) {
                                 switched(world, target, plan, draft);
+                            } else {
+                                world.trigger(Retire { entity: target });
                             }
                         });
                     }
@@ -452,7 +449,9 @@ fn switched(world: &mut World, target: Entity, plan: Plan, draft: Option<String>
 fn fork(In(args): In<CommandArgs>, mut commands: Commands) {
     commands.queue(move |world: &mut World| {
         let agent = args.agent;
-        if !world.contains_resource::<SessionPaths>() || !world.contains_resource::<SessionStore>()
+        if world.get_resource::<Cli>().is_some_and(Cli::sessionless)
+            || !world.contains_resource::<SessionPaths>()
+            || !world.contains_resource::<SessionStore>()
         {
             world.write_message(Notice::error(
                 agent,
@@ -544,18 +543,24 @@ fn extract(
         .get_resource::<RigHome>()
         .map_or_else(Home::from_env, |home| home.0.clone());
     let (session_id, paths) = home.new_session()?;
-    let destination = opener.open(&paths)?;
-    rig_memory::fork::extract(
-        &*source.0,
-        &*destination,
-        (&id.0, &AgentId::default().0),
-        through,
-        settings,
-    )?;
-    let session = Session::read(&*destination)?;
-    opener.relist(&*destination, &session)?;
-    paths.mark_saved()?;
-    Ok(session_id)
+    let result = (|| {
+        let destination = opener.open(&paths)?;
+        rig_memory::fork::extract(
+            &*source.0,
+            &*destination,
+            (&id.0, &AgentId::default().0),
+            through,
+            settings,
+        )?;
+        let session = Session::read(&*destination)?;
+        opener.relist(&*destination, &session)?;
+        paths.mark_saved()?;
+        Ok(session_id)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(paths.path());
+    }
+    result
 }
 
 #[cfg(test)]

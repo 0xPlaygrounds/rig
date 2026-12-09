@@ -48,3 +48,49 @@ fn a_summary_is_kept_without_a_model_turn_and_errors_leave_no_entry() {
         assert!(c.is_some_and(|c| !c.awaits_model()));
     }
 }
+
+#[test]
+fn r1_summary_without_a_live_conversation_does_not_open_a_turn() {
+    use rig_core::test_utils::MockCompletionModel;
+    use rig_harness_test_support::{connect, reply};
+
+    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let mut world = World::new();
+    let connection = connect(&model);
+    assert!(connection.is_some());
+    let Some(connection) = connection else { return };
+    let agent = world.spawn(connection).id();
+    start(
+        &mut world,
+        agent,
+        &[Entry::new(Message::assistant("abandoned"))],
+    );
+    assert!(world.query::<&TurnOf>().iter(&world).next().is_none());
+}
+
+#[test]
+fn r1_failed_summary_turn_reports_failure_not_cancellation() {
+    let mut world = World::new();
+    world.init_resource::<Messages<Notice>>();
+    let conversation = Conversation::default();
+    let version = (conversation.lineage(), conversation.revision());
+    let agent = world.spawn(conversation).id();
+    let turn = world.spawn(TurnOutcome::Failed("offline".into())).id();
+    let call = world
+        .spawn((
+            Transfer(version),
+            ForAgent(agent),
+            CallOf(turn),
+            Outcome::refused("offline"),
+        ))
+        .observe(take)
+        .id();
+    world.entity_mut(call).insert(Settled);
+    let notices = world.resource::<Messages<Notice>>();
+    assert!(
+        notices
+            .get_cursor()
+            .read(notices)
+            .any(|notice| notice.text.contains("Branch summarization failed"))
+    );
+}

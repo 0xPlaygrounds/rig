@@ -121,3 +121,47 @@ fn a_fork_made_after_a_compaction_holds_what_it_replaced() {
     let then = as_of(&*store, "fork", stamp.n).expect("as of");
     assert_eq!(then.messages(), said(&["one?", "one."]));
 }
+
+#[test]
+fn r1_a_fork_of_an_unlogged_empty_agent_uses_a_real_source_header() {
+    use super::ForkPoint;
+    use crate::session::{log_lines, read_header};
+
+    fn check() -> Result<bool, crate::SessionError> {
+        let (store, writer) = writer();
+        say(
+            &writer,
+            "earlier",
+            &mut Conversation::new(),
+            &[Message::user("earlier")],
+        );
+        writer.flush()?;
+        let header = |name| {
+            let lines = log_lines(&*store, name)?.unwrap_or_default();
+            let (_, _, first) = lines
+                .iter()
+                .next()
+                .ok_or_else(|| std::io::Error::other(format!("missing {name} header")))?;
+            read_header(name, first)
+        };
+        let mut base = (Default::default(), 0);
+        let child = writer.fork_with_state(
+            "empty",
+            "child",
+            ForkPoint::Through(None),
+            |_, source, seq, _| {
+                base = (source, seq);
+                Ok(Default::default())
+            },
+        )?;
+        let (source_stamp, source) = header("empty")?;
+        let (child_stamp, _) = header("child")?;
+        Ok(child.conversation.messages().is_empty()
+            && base.0 != Default::default()
+            && base == (source.lineage, source_stamp.seq)
+            && child_stamp.n == source_stamp.n
+            && source_stamp.n > header("earlier")?.0.n)
+    }
+    let checked = check();
+    assert!(matches!(checked, Ok(true)), "{checked:?}");
+}

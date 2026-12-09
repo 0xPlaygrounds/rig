@@ -35,6 +35,9 @@ pub(super) fn start(world: &mut World, agent: Entity, entries: &[Entry]) {
     if entries.is_empty() {
         return;
     }
+    let Some(conversation) = world.get::<Conversation>(agent) else {
+        return;
+    };
     let Some(connection) = world.get::<Connection>(agent) else {
         return;
     };
@@ -48,6 +51,8 @@ pub(super) fn start(world: &mut World, agent: Entity, entries: &[Entry]) {
     };
     let mut retained = newest(entries, (window / 2).min(64_000));
     let max = spec.max_output_tokens.map_or(OUTPUT, u64::from).min(OUTPUT);
+
+    let target = request_tokens((None, None), conversation.messages(), None);
     let request = loop {
         if retained.is_empty() || max == 0 {
             world.write_message(Notice::info(
@@ -62,9 +67,6 @@ pub(super) fn start(world: &mut World, agent: Entity, entries: &[Entry]) {
             &[Message::user(prompt.as_str())],
             None,
         );
-        let target = world
-            .get::<Conversation>(agent)
-            .map_or(0, |c| request_tokens((None, None), c.messages(), None));
         if clamp_max_tokens(spec, input.saturating_add(256), max) == max
             && target.saturating_add(max).saturating_add(4096) < window
         {
@@ -83,7 +85,9 @@ pub(super) fn start(world: &mut World, agent: Entity, entries: &[Entry]) {
         retained.drain(..retained.len().saturating_sub(keep));
     };
     let turn = world.spawn(TurnOf(agent)).id();
+    // Opening a turn records a change. Watch for edits from that revision.
     let Some(version) = version(world, agent) else {
+        world.despawn(turn);
         return;
     };
     world
@@ -114,15 +118,22 @@ fn take(
     let Ok(mut conversation) = agents.get_mut(agent) else {
         return;
     };
-    if turns
-        .get(turn)
-        .is_ok_and(|outcome| matches!(outcome, TurnOutcome::Stopped(_) | TurnOutcome::Failed(_)))
-    {
-        notices.write(Notice::info(
-            agent,
-            "Branch summarization cancelled; switched without summary.",
-        ));
-        return;
+    match turns.get(turn) {
+        Ok(TurnOutcome::Stopped(_)) => {
+            notices.write(Notice::info(
+                agent,
+                "Branch summarization cancelled; switched without summary.",
+            ));
+            return;
+        }
+        Ok(TurnOutcome::Failed(why)) => {
+            notices.write(Notice::warn(
+                agent,
+                format!("Branch summarization failed: {why}"),
+            ));
+            return;
+        }
+        _ => {}
     }
     let result = if (conversation.lineage(), conversation.revision()) != *version {
         Err("the destination changed".to_owned())

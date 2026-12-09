@@ -217,3 +217,203 @@ fn mid_turn_tool_row_snaps_to_the_prior_resting_record() {
     assert_eq!(count(TreeFilter::Default), 4);
     assert_eq!(count(TreeFilter::NoTools), 3);
 }
+
+fn snapshot(store: &MemoryStore, live: Conversation) -> Result<Snapshot, rig_memory::SessionError> {
+    Ok(Snapshot {
+        entity: Entity::PLACEHOLDER,
+        id: AgentId("root".into()),
+        base: None,
+        from: None,
+        live,
+        history: history(store, "root")?,
+        archives: rig_memory::summarized_in_log(store, "root")?,
+    })
+}
+
+#[test]
+fn r1_selecting_a_compaction_summary_snaps_to_the_archived_turn_not_its_descendant() {
+    fn build() -> Result<(Tree, u64), Box<dyn std::error::Error>> {
+        let store = Arc::new(MemoryStore::default());
+        let (writer, _) = Writer::open(store.clone())?;
+        writer.start();
+        let mut live = Conversation::new();
+        write(
+            &writer,
+            "root",
+            &mut live,
+            [
+                Message::user("one?"),
+                Message::assistant("one"),
+                Message::user("two?"),
+                Message::assistant("two"),
+            ],
+        );
+        let prefix = live
+            .messages()
+            .get(..2)
+            .ok_or_else(|| io::Error::other("missing prefix"))?
+            .to_vec();
+        rig_memory::apply_summary(
+            &mut live,
+            &prefix,
+            &rig_memory::SummaryState {
+                summary: "first exchange".into(),
+                ..Default::default()
+            },
+        )
+        .ok_or_else(|| io::Error::other("no compaction"))?;
+        writer.save("root", &mut live);
+        writer.flush()?;
+        let snapshot = snapshot(&store, live)?;
+        let checkpoint = snapshot
+            .history
+            .get(1)
+            .ok_or_else(|| io::Error::other("missing first reply"))?
+            .0
+            .seq;
+        Ok((project_tree(&[snapshot], Entity::PLACEHOLDER), checkpoint))
+    }
+    let built = build();
+    assert!(built.is_ok(), "{:?}", built.as_ref().err());
+    let Ok((tree, checkpoint)) = built else {
+        return;
+    };
+    let entity = Entity::PLACEHOLDER;
+    let lookup = |id: &str| tree.node_at(entity, id.parse().ok()?);
+    let summary = lookup("m4");
+    let Some((index, action)) =
+        summary.and_then(|index| Some((index, tree.resolve_selection(index, true)?)))
+    else {
+        assert!(summary.is_some(), "missing compaction summary");
+        return;
+    };
+    assert!(
+        matches!(action, Selection::NotAtBoundary { fallback_target: Cut { seq, .. }, .. } if seq == checkpoint)
+    );
+    let target = tree.nodes.get(index).and_then(|node| node.target.as_ref());
+    assert!(target.is_some());
+    assert_eq!(
+        target,
+        lookup("m1")
+            .and_then(|i| tree.label_key(i))
+            .map(|(key, _)| key)
+    );
+    let ids: Vec<_> = tree
+        .abandoned_suffix((Some(index), &action))
+        .iter()
+        .filter_map(|entry| entry.id)
+        .map(|id| id.to_string())
+        .collect();
+    assert_eq!(ids, ["m3", "m2", "m4"]);
+}
+
+#[test]
+fn r1_a_live_image_is_projected_when_the_log_reloads_it_in_a_different_representation() {
+    use rig_core::message::{DocumentSourceKind, Image, UserContent};
+    fn build() -> Result<Tree, rig_memory::SessionError> {
+        let store = Arc::new(MemoryStore::default());
+        let (writer, _) = Writer::open(store.clone())?;
+        writer.start();
+        let mut live = Conversation::new();
+        write(
+            &writer,
+            "root",
+            &mut live,
+            [
+                Message::User {
+                    content: vec![UserContent::Image(Image {
+                        data: DocumentSourceKind::Raw(vec![1, 2, 3, 4]),
+                        ..Default::default()
+                    })],
+                },
+                Message::assistant("I see it"),
+            ],
+        );
+        writer.flush()?;
+        Ok(project_tree(
+            &[snapshot(&store, live)?],
+            Entity::PLACEHOLDER,
+        ))
+    }
+    let built = build();
+    assert!(built.is_ok(), "{:?}", built.as_ref().err());
+    if let Ok(tree) = built {
+        assert!(
+            tree.node_at(Entity::PLACEHOLDER, MessageId::default())
+                .is_some()
+        );
+        assert_eq!(tree.nodes.len(), 2);
+    }
+}
+
+#[test]
+fn r1_a_tip_on_a_split_is_a_child_of_the_foldable_split_row() {
+    fn build() -> Result<(Tree, Entity), rig_memory::SessionError> {
+        let store = Arc::new(MemoryStore::default());
+        let (writer, _) = Writer::open(store.clone())?;
+        writer.start();
+        let mut live = Conversation::new();
+        write(
+            &writer,
+            "root",
+            &mut live,
+            [Message::user("question"), Message::assistant("answer")],
+        );
+        let mut world = World::new();
+        let left = world.spawn_empty().id();
+        let right = world.spawn_empty().id();
+        writer.flush()?;
+        let mut snapshots = vec![snapshot(&store, live)?];
+        for (name, entity) in [("left", left), ("right", right)] {
+            let mut base = None;
+            let mut live = writer
+                .fork_with_state(
+                    "root",
+                    name,
+                    rig_memory::fork::ForkPoint::Through(None),
+                    |child_lineage, source_lineage, last_included_seq, _| {
+                        base = Some(ForkBase {
+                            child_lineage,
+                            source_lineage,
+                            last_included_seq,
+                            source_agent: AgentId("root".into()),
+                        });
+                        Ok(Default::default())
+                    },
+                )?
+                .conversation;
+            write(&writer, name, &mut live, [Message::user(name)]);
+            writer.flush()?;
+            snapshots.push(Snapshot {
+                entity,
+                id: AgentId(name.into()),
+                base,
+                from: None,
+                live,
+                history: history(&*store, name)?,
+                archives: Default::default(),
+            });
+        }
+        Ok((project_tree(&snapshots, left), left))
+    }
+    let built = build();
+    assert!(built.is_ok(), "{:?}", built.as_ref().err());
+    if let Ok((tree, left)) = built {
+        let rows = tree.rows(TreeFilter::All, |_, _| None);
+        let split = rows
+            .iter()
+            .position(|row| row.label.contains("assistant m1"));
+        assert!(split.is_some());
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.tip == Some(Entity::PLACEHOLDER))
+                .map(|row| row.parent),
+            Some(split),
+            "{:?}",
+            rows.iter()
+                .map(|row| (&row.label, row.parent))
+                .collect::<Vec<_>>()
+        );
+        assert!(rows.iter().any(|row| row.tip == Some(left)));
+    }
+}

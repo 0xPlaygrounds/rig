@@ -294,8 +294,7 @@ impl Book {
     /// Starts the log `to` in `store` as a copy of the log `from` up to a
     /// turn boundary at or before `through` ([`turn_cut`]), with a header
     /// of its own and a fresh lineage, and goes on after it; the copy as
-    /// read. `from` must be written already. An agent with no log yet gets
-    /// an empty one.
+    /// read. A fork of an empty source writes its header if not yet stored.
     fn fork(
         &mut self,
         store: &dyn Store,
@@ -308,10 +307,31 @@ impl Book {
             &Conversation,
         ) -> Result<BTreeMap<String, Value>, SessionError>,
     ) -> Result<Folded, SessionError> {
-        if !self.is_live() || self.logs.contains_key(to) || log_lines(store, to)?.is_some() {
+        if !self.is_live()
+            || from == to
+            || self.logs.contains_key(to)
+            || log_lines(store, to)?.is_some()
+        {
             return Err(io::Error::other(format!("cannot start fork log `{to}`")).into());
         }
-        let lines = log_lines(store, from)?.unwrap_or_default();
+        let missing = || io::Error::other(format!("no source log `{from}` for fork"));
+        let lines = match log_lines(store, from)? {
+            Some(lines) => lines,
+            None => {
+                let source = match point {
+                    ForkPoint::Through(None) => self.opened(from, None),
+                    ForkPoint::Checkpoint { lineage, seq: 0 } => {
+                        self.logs.get_mut(from).filter(|log| log.lineage == lineage)
+                    }
+                    _ => None,
+                }
+                .ok_or_else(missing)?;
+                // Keep the source's allocated lineage and stamp even when no changes started it.
+                source.started = true;
+                self.flush(store)?;
+                log_lines(store, from)?.ok_or_else(missing)?
+            }
+        };
         let selected = crate::fork::prefix(from, &lines, point)?;
         let mut bytes = Vec::new();
         let header = Header::new(to, None);
@@ -536,7 +556,8 @@ impl Writer {
     /// [`summarized_in_log`](crate::summarized_in_log) read it as they read `from`,
     /// and has its own header and lineage. Returns the agent of the copy:
     /// its conversation continues the new log, and its saved values are
-    /// those `from` had at the cut.
+    /// those `from` had at the cut. A whole fork of an empty source also
+    /// writes the source's header if not yet stored.
     ///
     /// # Errors
     ///

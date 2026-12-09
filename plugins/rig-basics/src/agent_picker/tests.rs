@@ -89,19 +89,64 @@ fn agents_marks_the_current_agent_and_forks_and_follows_their_state() {
     };
     assert_eq!(
         labels(&mut app),
-        [line(
-            &source_short,
-            " · current · 1 branches (/tree)",
-            "idle"
-        )]
+        [line(&source_short, " · current · 1 branch (/tree)", "idle")]
     );
 
     let turn = app.world_mut().spawn(TurnOf(fork)).id();
     assert_eq!(labels(&mut app), lines([" · current", ""], "working"));
     app.world_mut().despawn(turn);
     app.world_mut().resource_mut::<ShownAgent>().0 = Some(fork);
-    let hint = format!(" · current · fork of {source_short} · 1 branches (/tree)");
+    let hint = format!(" · current · fork of {source_short} · 1 branch (/tree)");
     assert_eq!(labels(&mut app), [line(&fork_short, &hint, "idle")]);
+}
+
+#[test]
+fn a_grouped_idle_fork_does_not_leave_its_idle_child_under_another_root() {
+    use rig_ecs::spawn::{AgentSpec, Origin, spawn};
+
+    let mut app = App::new();
+    app.add_plugins((AgentPlugin, AgentPickerPlugin));
+    app.insert_resource(BranchGrouping(true));
+    let world = app.world_mut();
+    let source = spawn_root(world, AgentId("source".into())).id();
+    let fork = spawn_root(
+        world,
+        ForkedFrom(vec![Ancestor {
+            agent: "source".into(),
+            since: MessageId::default(),
+        }]),
+    )
+    .id();
+    let child = spawn(
+        world,
+        Origin::ChildOf(fork),
+        AgentSpec {
+            name: "idle helper".into(),
+            ..Default::default()
+        },
+    );
+    assert!(child.is_ok(), "{child:?}");
+    app.update();
+    app.world_mut().resource_mut::<ShownAgent>().0 = Some(source);
+    app.world_mut().trigger(RunCommand::new(source, "agents"));
+    app.update();
+    let world = app.world_mut();
+    let mut pickers = world.query::<&Picker>();
+    let labels: Vec<_> = pickers
+        .iter(world)
+        .flat_map(|picker| &picker.items)
+        .map(|item| item.label.as_str())
+        .collect();
+    assert!(
+        !labels.iter().any(|label| label.contains("idle helper")),
+        "{labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("1 branch (/tree)")),
+        "{labels:?}"
+    );
 }
 
 /// When a line above the selected one leaves an open `/agents`, such as a

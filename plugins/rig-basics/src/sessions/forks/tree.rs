@@ -9,7 +9,7 @@ use rig_core::message::Message;
 use rig_ecs::agent::AgentId;
 use rig_ecs::fork::{ForkBase, ForkedFrom};
 use rig_ecs::session_log::{Never, ReflectSaved};
-use rig_memory::{LogRecord, Stamp, fork::at_rest, summary_author};
+use rig_memory::{LogRecord, Stamp, fork::at_rest, summary_author, summary_in};
 use serde::{Deserialize, Serialize};
 
 pub(super) const PURPOSE: &str = "branch_summary";
@@ -71,11 +71,9 @@ pub(super) enum Selection {
     SwitchToExistingTip(Entity),
     BranchAfter {
         cut: Cut,
-        through: MessageId,
     },
     RewindUser {
         cut: Cut,
-        before_user: MessageId,
         draft: String,
     },
     NotAtBoundary {
@@ -130,6 +128,19 @@ impl Replay {
                 Change::Reset { .. } => (0, usize::MAX),
                 _ => (0, 0),
             };
+            let summary = summary_in(&change.change);
+            let before_summary = match &change.change {
+                Change::Splice { from, removed, .. } if summary.is_some() => {
+                    // The summary is shown after its archive, not after the retained tail.
+                    conversation
+                        .entries()
+                        .take(from.saturating_add(removed.len()))
+                        .rev()
+                        .find_map(|entry| versions.get(&entry.id)?.last()?.after)
+                        .unwrap_or_default()
+                }
+                _ => rest,
+            };
             conversation.apply(change).ok()?;
             for entry in conversation.entries().skip(start).take(count) {
                 let own = conversation.entry(entry.index)?;
@@ -140,7 +151,11 @@ impl Replay {
                     versions.push(Version {
                         entry: own,
                         seq: stamp.seq,
-                        before: rest,
+                        before: if summary == Some(entry.id) {
+                            before_summary
+                        } else {
+                            rest
+                        },
                         after: None,
                     });
                 }
@@ -275,10 +290,14 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
         let mut parent = None;
         for entry in expanded(branch) {
             let Some(id) = entry.id else { continue };
-            let Some(version) = replay
-                .versions
-                .get(&id)
-                .and_then(|versions| versions.iter().rev().find(|v| v.entry == entry))
+            let Some(versions) = replay.versions.get(&id) else {
+                continue;
+            };
+            let newest = || versions.iter().rev();
+            // Prefer the exact archived version; live blobs can differ from the replay.
+            let Some(version) = newest()
+                .find(|v| v.entry == entry)
+                .or_else(|| newest().find(|v| v.entry.made == entry.made))
             else {
                 continue;
             };
@@ -287,7 +306,7 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
             if let Some(index) = known.get(&identity).copied().filter(|index| {
                 tree.nodes
                     .get(*index)
-                    .is_some_and(|node| node.entry == entry)
+                    .is_some_and(|node| node.entry.made == entry.made)
             }) {
                 parent = Some(index);
                 continue;
@@ -304,19 +323,12 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
                 (
                     Selection::RewindUser {
                         cut: cut(version.before),
-                        before_user: id,
                         draft,
                     },
                     version.before,
                 )
             } else if let Some(after) = version.after {
-                (
-                    Selection::BranchAfter {
-                        cut: cut(after),
-                        through: id,
-                    },
-                    after,
-                )
+                (Selection::BranchAfter { cut: cut(after) }, after)
             } else {
                 (
                     Selection::NotAtBoundary {
@@ -521,7 +533,7 @@ impl Tree {
             }
             for (tip, leaf) in &self.tips {
                 if *leaf == Some(index) {
-                    rows.push(Self::tip_row(*tip, parent, self.active));
+                    rows.push(Self::tip_row(*tip, owner, self.active));
                 }
             }
         }

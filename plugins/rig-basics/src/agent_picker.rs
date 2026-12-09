@@ -169,12 +169,13 @@ impl Agents<'_, '_> {
                 }
             }
         }
-        let listed = roots.iter().flat_map(|root| {
-            let spawned = self.spawned.iter_descendants_depth_first(root.entity);
-            std::iter::once(root.entity)
-                .filter(|root| !hidden.contains(root))
-                .chain(spawned)
-        });
+        let listed = roots
+            .iter()
+            .filter(|root| !hidden.contains(&root.entity))
+            .flat_map(|root| {
+                std::iter::once(root.entity)
+                    .chain(self.spawned.iter_descendants_depth_first(root.entity))
+            });
         let (mut items, mut selected) = (Vec::new(), 0);
         for listed in listed.filter_map(|listed| self.agents.get(listed).ok()) {
             if Some(listed.entity) == agent {
@@ -207,7 +208,10 @@ impl Agents<'_, '_> {
                 .collect();
             let branches = counts
                 .get(&listed.entity)
-                .map_or_else(String::new, |count| format!(" · {count} branches (/tree)"));
+                .map_or_else(String::new, |count| {
+                    let noun = if *count == 1 { "branch" } else { "branches" };
+                    format!(" · {count} {noun} (/tree)")
+                });
             let label = format!(
                 "{}{} {} · {model} · {state}{current}{from}{own}{branches}",
                 "  ".repeat(depth),
