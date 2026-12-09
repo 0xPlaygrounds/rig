@@ -882,6 +882,40 @@ pub(crate) struct Wrapped {
 }
 
 impl Wrapped {
+    fn logical_rows(&self, row: usize) -> Range<usize> {
+        let continues = |row| self.continues.get(row).is_some_and(Option::is_some);
+        let mut start = row;
+        while start > 0 && continues(start) {
+            start -= 1;
+        }
+        let mut end = row + 1;
+        while continues(end) {
+            end += 1;
+        }
+        start..end
+    }
+
+    fn blank(&self, rows: &Range<usize>) -> bool {
+        self.rows
+            .get(rows.clone())
+            .into_iter()
+            .flatten()
+            .flat_map(|row| &row.spans)
+            .all(|span| span.content.trim().is_empty())
+    }
+
+    fn list_start(&self, row: usize) -> bool {
+        let Some(row) = self.rows.get(row) else {
+            return false;
+        };
+        let text = row.to_string();
+        let text = text.trim_start();
+        text.starts_with("• ")
+            || text.split_once(". ").is_some_and(|(number, _)| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    }
+
     /// Rows `range` as drawn: those of a line with code wrapped again from
     /// the line colored, which wraps to the same rows, their text the same.
     fn drawn(&self, range: Range<usize>) -> Vec<Line<'static>> {
@@ -1238,6 +1272,68 @@ impl Transcript {
         None
     }
 
+    /// The wrapped part containing a row, its offset, and the local row.
+    fn part_at<'a>(&'a self, parts: &'a [Part], row: usize) -> Option<(&'a Wrapped, usize, usize)> {
+        let mut start = 0;
+        for wrapped in parts.iter().filter_map(|part| self.wrapped(part)) {
+            let local = row - start;
+            if local < wrapped.rows.len() {
+                return Some((wrapped, start, local));
+            }
+            start += wrapped.rows.len();
+        }
+        None
+    }
+
+    pub(crate) fn logical_rows(&self, parts: &[Part], row: usize) -> Option<Range<usize>> {
+        let (part, start, local) = self.part_at(parts, row)?;
+        let line = part.logical_rows(local);
+        Some(start + line.start..start + line.end)
+    }
+
+    /// The nonblank block at `row`, without crossing the innermost item.
+    pub(crate) fn block_rows(&self, parts: &[Part], row: usize) -> Option<Range<usize>> {
+        let (part, start, local) = self.part_at(parts, row)?;
+        let line = part.logical_rows(local);
+        if part.blank(&line) {
+            return None;
+        }
+        let Some((_, item)) = part
+            .marks
+            .iter()
+            .rev()
+            .filter(|(_, rows)| rows.contains(&local))
+            .min_by_key(|(_, rows)| rows.len())
+        else {
+            return Some(start + line.start..start + line.end);
+        };
+        let mut block = line;
+        while block.start > item.start && !part.list_start(block.start) {
+            let before = part.logical_rows(block.start - 1);
+            if before.start < item.start || part.blank(&before) {
+                break;
+            }
+            block.start = before.start;
+        }
+        while block.end < item.end && block.end < part.rows.len() && !part.list_start(block.end) {
+            let after = part.logical_rows(block.end);
+            if after.end > item.end || part.blank(&after) {
+                break;
+            }
+            block.end = after.end;
+        }
+        Some(start + block.start..start + block.end)
+    }
+
+    /// Borrows the requested range of wrapped rows.
+    pub(crate) fn rows_in<'a>(
+        &'a self,
+        parts: &'a [Part],
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)> + 'a {
+        self.joined(parts).skip(range.start).take(range.len())
+    }
+
     /// Every row of `parts`, with how it continues the row before it.
     fn joined<'a>(
         &'a self,
@@ -1266,15 +1362,11 @@ impl Transcript {
         if !lights.any() {
             return wrapped.drawn(range);
         }
-        let continues = |row: usize| wrapped.continues.get(row).is_some_and(Option::is_some);
-        let mut first = range.start;
-        while first > 0 && continues(first) {
-            first -= 1;
+        if range.is_empty() {
+            return Vec::new();
         }
-        let mut end = range.end;
-        while continues(end) {
-            end += 1;
-        }
+        let first = wrapped.logical_rows(range.start).start;
+        let end = wrapped.logical_rows(range.end - 1).end;
         let rows = wrapped.drawn(first..end);
         let joints = wrapped.continues.get(first..end).unwrap_or_default();
         let lit = light(&rows, joints, start + first, lights);

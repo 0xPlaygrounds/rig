@@ -27,7 +27,7 @@ use super::pane::{MainPane, PaneState};
 use super::panel::{TerminalSize, TuiPanel};
 use super::pick::{self, Choices, PickerInput, Showing};
 use super::render::selectable;
-use super::selection::{Drag, Selection};
+use super::selection::{ClickClock, ClickStreak, Gesture, SelectUnit, Selection};
 use super::status::{AppStatus, Side, StatusItem, Tone};
 use super::terminal::TerminalFocus;
 use super::view::{ItemRow, TranscriptItem, TranscriptView, TuiView};
@@ -287,8 +287,8 @@ pub(crate) fn run_keys(world: &mut World) {
     while let Some(item) = queue.pop_front() {
         let view = world.get_resource::<TuiView>();
         let copying = matches!(
-            view.and_then(|view| view.selection),
-            Some(drag) if drag.phase == Drag::CopyPending
+            view.and_then(|view| view.selection.as_ref()),
+            Some(Selection::CopyPending(_))
         );
         if done == KEYS_PER_FRAME || (done > 0 && copying) {
             queue.push_front(item);
@@ -485,7 +485,7 @@ pub(crate) fn read_input(
         Res<Wake>,
         Res<PromptHistory>,
     ),
-    (mut screen, mut focus): (ResMut<TerminalSize>, ResMut<TerminalFocus>),
+    (mut screen, mut focus, clock): (ResMut<TerminalSize>, ResMut<TerminalFocus>, Res<ClickClock>),
     (mut index, sources): (ResMut<FileIndex>, Sources),
     mut commands: Commands,
 ) {
@@ -585,9 +585,7 @@ pub(crate) fn read_input(
                         continue;
                     }
                     Event::Key(key) => {
-                        if view.selection.is_some() {
-                            view.selection = None;
-                        }
+                        clear_mouse(&mut view);
                         // A question answered in the input leaves the keys to it.
                         let picked = showing.iter_mut().find(|(_, c)| !c.in_input()).map(
                             |(entity, mut c)| {
@@ -623,6 +621,7 @@ pub(crate) fn read_input(
                     // A paste arrives whole, newlines included, so it is not sent
                     // line by line. A panel with the keys reads it from the event.
                     Event::Paste(text) => {
+                        clear_mouse(&mut view);
                         match showing.iter_mut().find(|(_, c)| !c.in_input()) {
                             Some((entity, mut choosing)) => {
                                 // As its key does, it ends a binding of
@@ -647,9 +646,7 @@ pub(crate) fn read_input(
                         continue;
                     }
                     Event::Resize(width, height) => {
-                        if view.selection.is_some() {
-                            view.selection = None;
-                        }
+                        clear_mouse(&mut view);
                         screen.set_if_neq(TerminalSize(Rect::new(0, 0, width, height)));
                         continue;
                     }
@@ -659,7 +656,12 @@ pub(crate) fn read_input(
                     }
                     Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => continue,
                     Event::Mouse(mouse) => {
-                        moused(mouse, &mut view, target_pane.take().map(|(_, _, s, _)| s));
+                        moused(
+                            mouse,
+                            &clock,
+                            &mut view,
+                            target_pane.take().map(|(_, _, s, _)| s),
+                        );
                         continue;
                     }
                 }
@@ -700,37 +702,60 @@ fn forget_changed_refusal(view: &mut TuiView, editors: &Editors) {
     }
 }
 
+fn clear_mouse(view: &mut ResMut<TuiView>) {
+    if view.selection.is_some() {
+        view.selection = None;
+    }
+    view.bypass_change_detection().click_streak = None;
+}
+
 /// Scrolls `pane` on the wheel, and follows a drag of the left button.
-fn moused(mouse: MouseEvent, view: &mut TuiView, pane: Option<Mut<PaneState>>) {
+fn moused(
+    mouse: MouseEvent,
+    clock: &ClickClock,
+    view: &mut ResMut<TuiView>,
+    pane: Option<Mut<PaneState>>,
+) {
     let at = Position::new(mouse.column, mouse.row);
     match mouse.kind {
         ScrollUp | ScrollDown => {
-            view.selection = None;
+            clear_mouse(view);
             let Some(mut pane) = pane else { return };
             match mouse.kind {
                 ScrollUp => pane.scroll.up(3), // Rows a notch of the wheel.
                 _ => pane.scroll.down(3),
             }
         }
+        MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight
+        | MouseEventKind::Down(MouseButton::Right | MouseButton::Middle) => clear_mouse(view),
         MouseEventKind::Down(MouseButton::Left) => {
-            view.selection = Some(Selection {
+            let streak = ClickStreak::press(
+                view.click_streak,
+                at,
+                view.surfaces.surface_at(at),
+                clock.now(),
+            );
+            view.click_streak = Some(streak);
+            view.selection = Some(Selection::Dragging(Gesture {
                 from: at,
                 to: at,
-                phase: Drag::Dragging,
-            });
+                unit: streak.unit(),
+            }));
         }
         MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
-            if let Some(selection) = view
-                .selection
-                .as_mut()
-                .filter(|drag| drag.phase == Drag::Dragging)
-            {
-                selection.to = at;
-                selection.phase = if matches!(mouse.kind, MouseEventKind::Drag(_)) {
-                    Drag::Dragging
-                } else {
-                    Drag::CopyPending
-                };
+            let Some(Selection::Dragging(mut drag)) = view.selection else {
+                return;
+            };
+            drag.to = at;
+            if matches!(mouse.kind, MouseEventKind::Drag(_)) {
+                view.selection = Some(Selection::Dragging(drag));
+            } else {
+                if drag.from != drag.to {
+                    view.click_streak = None;
+                }
+                view.selection = (drag.from != drag.to || drag.unit != SelectUnit::Char)
+                    .then_some(Selection::CopyPending(drag));
             }
         }
         _ => {}
@@ -743,10 +768,10 @@ pub(crate) const COPIED: StatusItem = StatusItem::new("copied", Side::Left, 95, 
 /// Shows `Copied N lines`, N the lines of the text a drag copied, while
 /// it stays selected, so it goes with the selection.
 pub(crate) fn show_copied(view: Res<TuiView>, mut status: ResMut<AppStatus>) {
-    let copied = view.selection.and_then(|drag| match drag.phase {
-        Drag::Done(lines) => lines,
-        Drag::Dragging | Drag::CopyPending => None,
-    });
+    let copied = match &view.selection {
+        Some(Selection::Done(done)) => Some(done.text.lines().count()),
+        _ => None,
+    };
     let text = match copied {
         None => String::new(),
         Some(1) => "Copied 1 line".to_owned(),
