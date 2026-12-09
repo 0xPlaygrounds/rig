@@ -773,7 +773,13 @@ where
             peer.request("authenticate", json!({ "methodId": method }))
                 .await
                 .map_err(|_| not_signed_in())?;
-            peer.request(open, new).await
+            match peer.request(open, new).await {
+                Err(RpcError::Refused {
+                    code: AUTH_REQUIRED,
+                    ..
+                }) => return Err(not_signed_in()),
+                opened => opened,
+            }
         }
         opened => opened,
     }

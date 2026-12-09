@@ -28,7 +28,7 @@ mod retry;
 
 pub(crate) use rate_limits::rfc3339;
 pub use rate_limits::{Allowance, RateLimits};
-pub(crate) use retry::says_context_overflow;
+pub(crate) use retry::{CONTEXT_OVERFLOW, says_context_overflow};
 
 /// What a failure means for whoever decides what to do next: retry, wait,
 /// compact, sign in, or give up. A transient class
@@ -263,22 +263,44 @@ impl ErrorReport {
         if self.kind == ErrorKind::Cancelled {
             return FailureClass::Cancelled;
         }
-        if self.is_context_overflow() {
-            return FailureClass::ContextOverflow;
-        }
         let code = self.code.as_deref();
         let named = code.and_then(crate::provider_response::classify_code);
+        let fits = |class: &FailureClass| class.is_transient() == self.retryable;
+        // A code stamped onto the report over its preserved reply (for
+        // `InvalidAuthentication` or `CacheExpired`) outranks the reply and
+        // overflow heuristics.
+        let stamped = named.filter(|class| {
+            !class.is_transient()
+                && (code == Some(crate::provider_response::CACHE_EXPIRED)
+                    || self
+                        .provider_response
+                        .as_ref()
+                        .is_some_and(|response| response.machine_code().as_deref() != code))
+        });
+        if let Some(class) = stamped.filter(fits) {
+            return class;
+        }
+        if code.is_some_and(|code| code.eq_ignore_ascii_case(CONTEXT_OVERFLOW)) {
+            return FailureClass::ContextOverflow;
+        }
         let replied = self
             .provider_response
             .as_ref()
             .map(ProviderResponseError::failure_class);
+        if replied
+            .filter(|class| *class == FailureClass::ContextOverflow)
+            .is_some_and(|class| fits(&class))
+        {
+            return FailureClass::ContextOverflow;
+        }
+        if !self.retryable && self.has_overflow_signal() {
+            return FailureClass::ContextOverflow;
+        }
         let by_status = self
             .http_status
             .or_else(|| code?.parse().ok())
             .and_then(crate::provider_response::classify_status);
-        let fits = |class: &FailureClass| class.is_transient() == self.retryable;
-        let stamped = named.filter(|class| !class.is_transient());
-        let mut found = [stamped, replied, named, by_status].into_iter().flatten();
+        let mut found = [replied, named, by_status].into_iter().flatten();
         if let Some(class) = found.find(fits) {
             return class;
         }
@@ -720,6 +742,9 @@ impl ProviderError {
             Self::Relayed(report) => report.failure_class(),
             Self::Truncated => FailureClass::Transport,
             Self::Stalled(_) | Self::Link(LinkError::Stuck { .. }) => FailureClass::Timeout,
+            Self::Provider(message) | Self::Response(message) if says_context_overflow(message) => {
+                FailureClass::ContextOverflow
+            }
             _ => FailureClass::Final,
         }
     }
@@ -938,12 +963,20 @@ impl From<&ProviderError> for ErrorReport {
         let mut report = Self::of(error.kind(), error.is_retryable(), error, response);
         // The variant outranks what its reply says, so its report says so too.
         match error {
-            ProviderError::InvalidAuthentication(_)
-                if report.failure_class() != FailureClass::Auth =>
-            {
-                report.code = Some("authentication_error".to_owned());
+            ProviderError::InvalidAuthentication(_) => {
+                report.refusal = false;
+                if report.failure_class() != FailureClass::Auth {
+                    let stamp = match report.code.as_deref() {
+                        Some(code) if code.eq_ignore_ascii_case("authentication_error") => {
+                            "invalid_api_key"
+                        }
+                        _ => "authentication_error",
+                    };
+                    report.code = Some(stamp.to_owned());
+                }
             }
             ProviderError::CacheExpired { .. } => {
+                report.refusal = false;
                 report.code = Some(crate::provider_response::CACHE_EXPIRED.to_owned());
             }
             _ => {}
@@ -1100,17 +1133,13 @@ impl From<&VectorStoreError> for ErrorReport {
                 )),
             ),
         };
-        // A reply that names a final failure, such as a spent quota, is not
-        // retried whatever its status.
-        let retryable = match error {
-            VectorStoreError::Http(inner) => inner.is_transient(),
-            VectorStoreError::ExternalAPIError(status, _) => {
-                retryable_status(Some(status.as_u16()))
-            }
-            _ => false,
-        } && provider_response
-            .as_ref()
-            .is_none_or(ProviderResponseError::is_retryable);
+        // A preserved provider reply owns its own retryability (so a 429 quota
+        // is final and a 200 error envelope with code 503 is retryable); plain
+        // transport errors fall back to `http_client::Error::is_transient`.
+        let retryable = match provider_response.as_ref() {
+            Some(response) => response.is_retryable(),
+            None => matches!(error, VectorStoreError::Http(inner) if inner.is_transient()),
+        };
         Self::of(kind, retryable, error, provider_response)
     }
 }

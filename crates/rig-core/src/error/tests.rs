@@ -137,9 +137,25 @@ fn vector_reply_reports_preserve_machine_codes_and_status_retryability() {
                 assert_eq!(report.kind, ErrorKind::ProviderResponse, "{error}");
                 assert_eq!(report.http_status, Some(status.as_u16()));
                 assert_eq!(report.provider_response_status(), Some(status));
-                // A spent quota is final whatever the status.
-                let retryable = retryable && code != Some("quota_exceeded");
-                assert_eq!(report.retryable, retryable, "{error}");
+                // The preserved reply owns retryability: a spent quota is final
+                // whatever the status, and a 2xx error envelope carrying a
+                // transient code (`RESOURCE_EXHAUSTED`, `overloaded_error`,
+                // numeric `429`) is retryable.
+                let transient_envelope = matches!(
+                    code,
+                    Some("RESOURCE_EXHAUSTED" | "overloaded_error" | "429")
+                );
+                let expected_retryable = if status.is_success() {
+                    transient_envelope
+                } else {
+                    retryable && code != Some("quota_exceeded")
+                };
+                assert_eq!(report.retryable, expected_retryable, "{error}");
+                assert_eq!(
+                    report.retryable,
+                    ProviderResponseError::new(status, body).is_retryable(),
+                    "{error}"
+                );
                 assert_eq!(report.code.as_deref(), code, "{error}");
                 assert_eq!(report.provider_response_body(), Some(body));
                 assert_eq!(report.provider_response_headers(), headers.as_ref());
@@ -787,11 +803,59 @@ fn a_provider_error_and_its_report_agree_on_the_class() {
             ),
             FailureClass::Overloaded,
         ),
+        (
+            ProviderError::Provider("prompt is too long".to_owned()),
+            FailureClass::ContextOverflow,
+        ),
+        (
+            ProviderError::Response("prompt is too long".to_owned()),
+            FailureClass::ContextOverflow,
+        ),
+        (
+            ProviderError::from_provider_body(r#"{"type":"error","code":413,"message":"x"}"#),
+            FailureClass::ContextOverflow,
+        ),
+        (
+            ProviderError::ProviderResponse(
+                ProviderResponseError::new(
+                    status(429),
+                    r#"{"error":{"code":"context_length_exceeded","message":"rate limit"}}"#,
+                )
+                .with_code(Some("server_error".to_owned())),
+            ),
+            FailureClass::ContextOverflow,
+        ),
+        (
+            ProviderError::ProviderResponse(
+                ProviderResponseError::new(status(400), quota)
+                    .with_code(Some("authentication_error".to_owned())),
+            ),
+            FailureClass::Final,
+        ),
+        (
+            ProviderError::InvalidAuthentication(
+                ProviderResponseError::new(status(413), "payload too large").with_refusal(true),
+            ),
+            FailureClass::Auth,
+        ),
+        (
+            ProviderError::CacheExpired {
+                name: "cachedContents/a".to_owned(),
+                response: ProviderResponseError::new(status(413), "payload too large")
+                    .with_refusal(true),
+            },
+            FailureClass::Final,
+        ),
     ];
     for (error, class) in cases {
         let report = error.report();
         assert_eq!(error.failure_class(), class, "{error}");
         assert_eq!(report.failure_class(), class, "{error}");
+        assert_eq!(
+            report.is_context_overflow(),
+            class == FailureClass::ContextOverflow,
+            "{error}"
+        );
         assert_eq!(error.is_retryable(), class.is_transient(), "{error}");
         assert_eq!(report.retryable, class.is_transient(), "{error}");
     }
@@ -810,8 +874,8 @@ fn a_refusal_is_never_an_overflow_and_the_overflow_code_ignores_case() {
     assert!(shouted.is_context_overflow());
 }
 
-/// A store's 429 that names a spent quota is final, as the same reply from
-/// a provider is.
+/// A store's 429 that names a spent quota is final, and a 200 error envelope
+/// naming 503 stays retryable `Overloaded`, matching `ProviderResponseError`.
 #[test]
 fn a_vector_store_quota_reply_is_not_retried() {
     let body = r#"{"error":{"code":"insufficient_quota","message":"x"}}"#;
@@ -819,4 +883,12 @@ fn a_vector_store_quota_reply_is_not_retried() {
     let report = ErrorReport::from(&error);
     assert!(!report.retryable);
     assert_eq!(report.failure_class(), FailureClass::Final);
+
+    let overloaded = VectorStoreError::ExternalAPIError(
+        StatusCode::OK,
+        r#"{"error":{"code":503,"message":"x"}}"#.to_owned(),
+    );
+    let report = ErrorReport::from(&overloaded);
+    assert!(report.retryable);
+    assert_eq!(report.failure_class(), FailureClass::Overloaded);
 }

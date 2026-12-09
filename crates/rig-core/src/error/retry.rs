@@ -4,10 +4,10 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::{ErrorKind, ErrorReport};
+use super::ErrorReport;
 
 /// The code of a report that the request outgrew the context window.
-const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
+pub(crate) const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
 
 impl ErrorReport {
     /// The wait the provider asked for, as of `now`: the `retry-after-ms`
@@ -45,22 +45,15 @@ impl ErrorReport {
     }
 
     /// Whether this report says the request does not fit the model's
-    /// context window: the `context_length_exceeded` code, a 413, or the
-    /// provider saying so in its own words, less rate limits that happen to
-    /// mention tokens. A retryable failure is never an overflow, which fails
-    /// the same way every time (Bedrock's "too many tokens" throttling is
-    /// retryable).
+    /// context window: agrees with [`Self::failure_class`] being
+    /// [`FailureClass::ContextOverflow`].
     pub fn is_context_overflow(&self) -> bool {
-        if self.refusal || self.kind == ErrorKind::Cancelled {
-            return false;
-        }
-        let code = self.code.as_deref();
-        if code.is_some_and(|code| code.eq_ignore_ascii_case(CONTEXT_OVERFLOW)) {
-            return true;
-        }
-        if self.is_retryable() {
-            return false;
-        }
+        self.failure_class() == crate::error::FailureClass::ContextOverflow
+    }
+
+    /// Whether a non-retryable report carries a 413 status or overflow wording
+    /// in its message or preserved provider body.
+    pub(crate) fn has_overflow_signal(&self) -> bool {
         if self.http_status == Some(413) {
             return true;
         }

@@ -970,3 +970,39 @@ async fn an_agent_left_signed_out_fails_to_start_with_rejected_credentials() {
         "{events:?}"
     );
 }
+
+/// If `authenticate` succeeds but reopening the session still replies
+/// `AUTH_REQUIRED`, startup still reports `Auth` with the login hint.
+#[tokio::test]
+async fn an_agent_still_signed_out_after_authenticate_fails_with_rejected_credentials() {
+    use rig_harness::rig_core::error::FailureClass;
+    let prompt = Prompt {
+        parts: vec![Part::Text("one".to_owned())],
+        effort: None,
+    };
+    let (events, _) = run_acp(Arc::new(Plain::basic()), "", vec![prompt], move |message| {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        match message.get("method").and_then(Value::as_str) {
+            Some("initialize") => vec![json!({
+                "id": id,
+                "result": {
+                    "protocolVersion": 1,
+                    "authMethods": [{ "id": "oauth" }]
+                }
+            })],
+            Some("authenticate") => vec![json!({ "id": id, "result": {} })],
+            Some(_) => vec![json!({
+                "id": id,
+                "error": { "code": -32000, "message": "Authentication required" }
+            })],
+            None => Vec::new(),
+        }
+    })
+    .await;
+    assert!(
+        matches!(events.as_slice(), [Event::Done(Err(report))]
+            if report.failure_class() == FailureClass::Auth
+                && report.message.contains("plain login")),
+        "{events:?}"
+    );
+}
