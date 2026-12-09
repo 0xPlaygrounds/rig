@@ -146,3 +146,29 @@ test("a call whose args cannot be sent takes no id from the next", async () => {
     assert.equal((await runtime.until(done)).value, "A");
     assert.equal(runtime.posted.filter((message) => message.type === "log").length, 2);
 });
+
+test("a re-entrant toJSON tool call gets distinct ids and resolves both calls", async () => {
+    const runtime = worker();
+    exec(
+        runtime,
+        `let innerPromise;
+         const arg = {
+             toJSON() {
+                 innerPromise = tools.read({ path: "inner" });
+                 return { path: "outer" };
+             },
+         };
+         const outer = await tools.read(arg);
+         const inner = await innerPromise;
+         return outer + ":" + inner;`,
+    );
+    await runtime.until(() => runtime.posted.filter((m) => m.type === "call_tool").length === 2);
+    const calls = runtime.posted.filter((m) => m.type === "call_tool");
+    assert.deepEqual(calls, [
+        { type: "call_tool", id: 1, name: "read", args: { path: "inner" } },
+        { type: "call_tool", id: 2, name: "read", args: { path: "outer" } },
+    ]);
+    runtime.send({ type: "tool_reply", id: 2, result: { status: "ok", text: "OUT" } });
+    runtime.send({ type: "tool_reply", id: 1, result: { status: "ok", text: "IN" } });
+    assert.equal((await runtime.until(done)).value, "OUT:IN");
+});

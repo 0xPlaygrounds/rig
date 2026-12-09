@@ -13,7 +13,7 @@
 //! every limit ([`bridge::Limits`]) in Rust: the code's size, the number of
 //! tool calls in all and at once, message and output sizes, and a wall
 //! clock timeout after which the iframe and its worker are removed. Tool
-//! calls go through the kernel's [`Harness`](rig_ecs::harness::Harness) as
+//! calls go through the kernel's [`Harness`] as
 //! tool call effects of the `run_js` call: gated, recorded, and ended with
 //! it. A worker has no memory limit, and the page's own CSP applies to the
 //! iframe too, so it must allow inline scripts, `eval` and `blob:` workers.
@@ -50,7 +50,7 @@ use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolDef, ToolOptions};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use bridge::{Bridge, Limits, failure};
+use bridge::{Bridge, Limits};
 
 /// The tool that runs a program.
 pub const RUN_JS: &str = "run_js";
@@ -233,6 +233,7 @@ fn on_run_js(
     let (stop, stopped) = oneshot::channel();
     let program = run(
         spawner.clone(),
+        limits.0.max_output_bytes,
         Bridge::new(limits.0, called.args.code.clone(), names),
         harness.within(called.call),
         called.agent_id.clone(),
@@ -249,6 +250,7 @@ fn on_run_js(
 /// call ended first.
 async fn run(
     spawner: WorkerSpawner,
+    max_output_bytes: usize,
     bridge: Result<Bridge, bridge::CodeTooLarge>,
     harness: Harness,
     agent: AgentId,
@@ -256,14 +258,22 @@ async fn run(
 ) -> ToolResult {
     let bridge = match bridge {
         Ok(bridge) => bridge,
-        Err(too_large) => return failure(format!("The program did not run: {too_large}.")),
+        Err(too_large) => {
+            return bridge::failure_within(
+                &format!("The program did not run: {too_large}."),
+                max_output_bytes,
+            );
+        }
     };
     if stopped.try_recv().is_err() {
         return bridge.result(&bridge::Ended::Cancelled);
     }
     match spawner.spawn(bridge.limits()) {
         Ok(worker) => bridge::drive(worker, bridge, harness, agent, stopped).await,
-        Err(error) => failure(format!("The program did not run: {error}.")),
+        Err(error) => bridge::failure_within(
+            &format!("The program did not run: {error}."),
+            max_output_bytes,
+        ),
     }
 }
 

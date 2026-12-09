@@ -356,3 +356,123 @@ fn without_a_browser_run_js_says_it_needs_one() {
         .is_some_and(|(ok, text)| !ok && text.contains("run_js needs a browser"));
     assert!(refused, "{result:?}");
 }
+
+#[test]
+fn a_late_done_after_the_deadline_cannot_win_over_timeout() {
+    struct LateDone {
+        step: u8,
+        terminated: Arc<AtomicBool>,
+    }
+
+    impl JsWorker for LateDone {
+        fn post(&mut self, _: String) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn next(&mut self) -> WasmBoxedFuture<'_, Option<String>> {
+            let step = self.step;
+            self.step = self.step.saturating_add(1);
+            Box::pin(async move {
+                match step {
+                    0 => Some(json!({ "type": "ready" }).to_string()),
+                    1 => {
+                        std::thread::sleep(Duration::from_millis(25));
+                        Some(
+                            json!({ "type": "done", "ok": true, "value": "late", "error": null })
+                                .to_string(),
+                        )
+                    }
+                    _ => None,
+                }
+            })
+        }
+
+        fn sleep(&self, _: Duration) -> Result<WasmBoxedFuture<'static, ()>, WorkerError> {
+            Ok(Box::pin(futures::future::pending()))
+        }
+
+        fn terminate(&mut self) {
+            self.terminated.store(true, Ordering::Release);
+        }
+    }
+
+    struct LateSpawner(Mutex<Option<LateDone>>);
+    impl SpawnWorker for LateSpawner {
+        fn spawn(&self, _: &Limits) -> Result<Box<dyn JsWorker>, WorkerError> {
+            self.0
+                .lock()
+                .ok()
+                .and_then(|mut worker| worker.take())
+                .map(|worker| Box::new(worker) as Box<dyn JsWorker>)
+                .ok_or_else(|| WorkerError::Start("already spawned".to_owned()))
+        }
+    }
+
+    let terminated = Arc::new(AtomicBool::new(false));
+    let worker = LateDone {
+        step: 0,
+        terminated: terminated.clone(),
+    };
+    let limits = Limits {
+        timeout: Duration::from_millis(10),
+        ..Limits::default()
+    };
+    let (mut app, wakes, agent) = app(None, limits);
+    app.insert_resource(WorkerSpawner::new(LateSpawner(Mutex::new(Some(worker)))));
+    let call = start(&mut app, agent, "return 'late'");
+    assert!(call.is_some());
+    let Some(call) = call else { return };
+    run_until(&mut app, &wakes, |world| settled(world, call).is_some());
+    let result = settled(app.world(), call);
+    assert!(
+        result
+            .as_ref()
+            .is_some_and(|(ok, text)| !ok && text.contains("ran for more than 10 ms")),
+        "{result:?}"
+    );
+    assert!(terminated.load(Ordering::Acquire));
+}
+
+#[test]
+fn an_already_cancelled_run_never_spawns_a_worker() {
+    struct RecordSpawn(Arc<AtomicBool>);
+    impl SpawnWorker for RecordSpawn {
+        fn spawn(&self, _: &Limits) -> Result<Box<dyn JsWorker>, WorkerError> {
+            self.0.store(true, Ordering::Release);
+            Err(WorkerError::Start("should not spawn".to_owned()))
+        }
+    }
+
+    let (app, _, _) = app(None, Limits::default());
+    let harness = app.world().resource::<Harness>().clone();
+    let spawned = Arc::new(AtomicBool::new(false));
+    let spawner = WorkerSpawner::new(RecordSpawn(spawned.clone()));
+    let (stop, stopped) = oneshot::channel();
+    drop(stop);
+    let bridge = Bridge::new(Limits::default(), "return 1".to_owned(), Vec::new());
+    let result = futures::executor::block_on(run(
+        spawner,
+        Limits::default().max_output_bytes,
+        bridge,
+        harness,
+        AgentId("a".to_owned()),
+        stopped,
+    ));
+    assert!(!result.is_success());
+    assert!(!spawned.load(Ordering::Acquire), "spawner was never called");
+}
+
+#[test]
+fn early_failures_obey_max_output_bytes() {
+    let limits = Limits {
+        max_output_bytes: 0,
+        ..Limits::default()
+    };
+    let (mut app, wakes, agent) = app(None, limits);
+    let call = start(&mut app, agent, "return 1");
+    assert!(call.is_some());
+    let Some(call) = call else { return };
+    run_until(&mut app, &wakes, |world| settled(world, call).is_some());
+    let result = settled(app.world(), call);
+    assert_eq!(result, Some((false, String::new())));
+}

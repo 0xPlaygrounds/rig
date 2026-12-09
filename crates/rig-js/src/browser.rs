@@ -7,11 +7,11 @@
 use std::time::Duration;
 
 use async_channel::{Receiver, TrySendError};
-use js_sys::{Array, Promise};
+use futures::channel::oneshot;
+use js_sys::Array;
 use rig_core::wasm_compat::WasmBoxedFuture;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::JsFuture;
 use web_sys::{HtmlIFrameElement, MessageChannel, MessageEvent, MessagePort, Window};
 
 use crate::bridge::Limits;
@@ -124,18 +124,27 @@ impl JsWorker for SandboxedWorker {
         let window =
             web_sys::window().ok_or_else(|| WorkerError::Start("no window to time".to_owned()))?;
         let millis = i32::try_from(duration.as_millis()).unwrap_or(i32::MAX);
-        let mut set = Err(JsValue::UNDEFINED);
-        let fired = Promise::new(&mut |resolve, _| {
-            set = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis);
+        let (fire, fired) = oneshot::channel();
+        let mut fire = Some(fire);
+        let on_timeout = Closure::<dyn FnMut()>::new(move || {
+            if let Some(fire) = fire.take() {
+                fire.send(()).ok();
+            }
         });
-        let handle = set.map_err(|error| WorkerError::Start(describe(&error)))?;
-        let mut timer = Timer {
+        let handle = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                on_timeout.as_ref().unchecked_ref(),
+                millis,
+            )
+            .map_err(|error| WorkerError::Start(describe(&error)))?;
+        let timer = Timer {
             window,
             handle,
-            fired: JsFuture::from(fired),
+            _on_timeout: on_timeout,
         };
         Ok(Box::pin(async move {
-            (&mut timer.fired).await.ok();
+            let _timer = timer;
+            fired.await.ok();
         }))
     }
 
@@ -158,11 +167,12 @@ impl Drop for SandboxedWorker {
     }
 }
 
-/// A `setTimeout` timer, cleared when dropped.
+/// A `setTimeout` timer whose handle and JS closure are both released on drop,
+/// avoiding any unsettled `JsFuture` callback cycle when cleared early.
 struct Timer {
     window: Window,
     handle: i32,
-    fired: JsFuture,
+    _on_timeout: Closure<dyn FnMut()>,
 }
 
 impl Drop for Timer {

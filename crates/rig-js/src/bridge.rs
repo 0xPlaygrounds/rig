@@ -397,6 +397,12 @@ pub(crate) fn failure(why: String) -> ToolResult {
     ToolResult::failed(ToolExecutionError::other(why))
 }
 
+/// The result of a call that failed, saying `why`, bounded to
+/// `max_output_bytes`.
+pub(crate) fn failure_within(why: &str, max_output_bytes: usize) -> ToolResult {
+    failure(capped(why, max_output_bytes, max_output_bytes))
+}
+
 /// Runs the program `bridge` holds on `worker` to its end and answers with
 /// its result. Its tool calls go through `harness`, the `run_js` call's
 /// own ([`Harness::within`]), as the agent `agent`, so they are children
@@ -415,7 +421,10 @@ pub async fn drive(
         Ok(deadline) => deadline,
         Err(error) => {
             worker.terminate();
-            return failure(format!("The program did not run: {error}."));
+            return failure_within(
+                &format!("The program did not run: {error}."),
+                bridge.limits().max_output_bytes,
+            );
         }
     };
     let ended = pump(
@@ -434,8 +443,8 @@ pub async fn drive(
 }
 
 /// Passes messages between the worker, the bridge and the harness until
-/// the run ends. Past its timeout it starts no more work, though the
-/// `deadline` timer fires late.
+/// the run ends. Past its timeout it accepts no late completion and starts
+/// no more work, though the `deadline` timer fires late.
 async fn pump(
     worker: &mut dyn JsWorker,
     bridge: &mut Bridge,
@@ -443,26 +452,35 @@ async fn pump(
     cancelled: oneshot::Receiver<()>,
     deadline: WasmBoxedFuture<'static, ()>,
 ) -> Ended {
+    enum Event {
+        Cancelled,
+        TimedOut,
+        Reply(u64, crate::protocol::ToolReply),
+        Message(Option<String>),
+    }
+
     let started = Instant::now();
     let mut cancelled = cancelled.fuse();
     let mut deadline = deadline.fuse();
     let mut calls = FuturesUnordered::new();
     loop {
-        let mut actions = {
+        let event = {
             let mut next = worker.next().fuse();
             futures::select_biased! {
-                _ = cancelled => bridge.end(Ended::Cancelled),
-                () = deadline => bridge.end(Ended::TimedOut),
-                (id, reply) = calls.select_next_some() => bridge.on_reply(id, reply),
-                message = next => match message {
-                    Some(raw) => bridge.on_message(&raw),
-                    None => bridge.end(Ended::WorkerLost),
-                },
+                _ = cancelled => Event::Cancelled,
+                () = deadline => Event::TimedOut,
+                (id, reply) = calls.select_next_some() => Event::Reply(id, reply),
+                message = next => Event::Message(message),
             }
         };
-        if !bridge.is_ended() && started.elapsed() >= bridge.limits().timeout {
-            actions = bridge.end(Ended::TimedOut);
-        }
+        let actions = match event {
+            Event::Cancelled => bridge.end(Ended::Cancelled),
+            Event::TimedOut => bridge.end(Ended::TimedOut),
+            _ if started.elapsed() >= bridge.limits().timeout => bridge.end(Ended::TimedOut),
+            Event::Reply(id, reply) => bridge.on_reply(id, reply),
+            Event::Message(Some(raw)) => bridge.on_message(&raw),
+            Event::Message(None) => bridge.end(Ended::WorkerLost),
+        };
         for action in actions {
             match action {
                 Action::Post(message) => {

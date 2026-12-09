@@ -70,16 +70,24 @@
                     if (finished) {
                         return Promise.reject(new Error("the program ended"));
                     }
-                    // The id is taken only once the call can be sent, so a
-                    // call whose args do not serialise leaves no gap.
-                    const id = lastId + 1;
-                    let payload;
+                    // Serialise user-controlled args before taking an id so a
+                    // throwing getter or re-entrant `toJSON` neither leaves a
+                    // gap nor collides on the same wire id.
+                    let encodedArgs;
                     try {
-                        payload = JSON.stringify({ type: "call_tool", id, name, args });
+                        encodedArgs = JSON.stringify(args === undefined ? null : args);
                     } catch (error) {
                         return Promise.reject(error);
                     }
-                    lastId = id;
+                    if (encodedArgs === undefined) {
+                        encodedArgs = "null";
+                    }
+                    if (finished) {
+                        return Promise.reject(new Error("the program ended"));
+                    }
+                    const id = ++lastId;
+                    const payload =
+                        `{"type":"call_tool","id":${id},"name":${JSON.stringify(name)},"args":${encodedArgs}}`;
                     return new Promise((resolve, reject) => {
                         pending.set(id, { resolve, reject });
                         post(payload);

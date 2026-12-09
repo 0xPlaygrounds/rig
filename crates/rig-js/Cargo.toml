@@ -34,7 +34,6 @@ web-time = { workspace = true }
 async-channel = { workspace = true }
 js-sys = { workspace = true }
 wasm-bindgen = { workspace = true }
-wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = [
     "Document",
     "Element",
