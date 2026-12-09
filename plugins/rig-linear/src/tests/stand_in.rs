@@ -49,8 +49,14 @@ impl Request {
 /// A status, extra headers and a body.
 pub(crate) type Reply = (u16, Vec<(&'static str, String)>, String);
 
-/// Tracked `(state_id, state_name, state_type)` for unscripted stand-in queries.
-type TrackedIssueState = Arc<Mutex<(String, String, String)>>;
+/// Workflow state and delegate returned by unscripted stand-in queries.
+#[derive(Clone)]
+struct IssueSnapshot {
+    state: (String, String, String),
+    delegate: Value,
+}
+
+type TrackedIssueState = Arc<Mutex<IssueSnapshot>>;
 
 /// What answers each request: the request and how many came before it.
 type Answer = dyn Fn(&Request, usize) -> Option<Reply> + Send + Sync;
@@ -74,11 +80,14 @@ impl StandIn {
         script: impl Fn(&Request, usize) -> Option<Reply> + Send + Sync + 'static,
     ) -> Self {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let issue_state: TrackedIssueState = Arc::new(Mutex::new((
-            "state-todo".to_owned(),
-            "Todo".to_owned(),
-            "unstarted".to_owned(),
-        )));
+        let issue_state: TrackedIssueState = Arc::new(Mutex::new(IssueSnapshot {
+            state: (
+                "state-todo".to_owned(),
+                "Todo".to_owned(),
+                "unstarted".to_owned(),
+            ),
+            delegate: Value::Null,
+        }));
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
             return Self {
                 url: "http://127.0.0.1:9/graphql".to_owned(),
@@ -126,46 +135,47 @@ fn sync_tracked_state(request: &Request, status: u16, body: &str, issue_state: &
         return;
     }
     let query = request.query();
-    if query.contains("issueUpdate")
-        && let Some(target_id) = request
-            .json()
-            .pointer("/variables/input/stateId")
-            .and_then(Value::as_str)
-        && let Some(matched) = team_states().as_array().and_then(|states| {
-            states
-                .iter()
-                .find(|s| s.get("id").and_then(Value::as_str) == Some(target_id))
-                .cloned()
-        })
-        && let (Some(name), Some(kind)) = (
-            matched.get("name").and_then(Value::as_str),
-            matched.get("type").and_then(Value::as_str),
-        )
-    {
-        let mut guard = issue_state.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = (target_id.to_owned(), name.to_owned(), kind.to_owned());
+    let Ok(parsed) = serde_json::from_str::<Value>(body) else {
         return;
-    }
-    if !query.contains("IssueCurrentState")
-        && let Ok(parsed) = serde_json::from_str::<Value>(body)
-    {
-        let state_node = parsed
-            .pointer("/data/agentSession/issue/state")
-            .or_else(|| parsed.pointer("/data/issue/state"));
-        if let Some(node) = state_node
-            && let (Some(id), Some(name)) = (
-                node.get("id").and_then(Value::as_str),
-                node.get("name").and_then(Value::as_str),
-            )
+    };
+    let mut snapshot = issue_state.lock().unwrap_or_else(PoisonError::into_inner);
+    if parsed.pointer("/data/issueUpdate/success") == Some(&Value::Bool(true)) {
+        let variables = request.json();
+        if let Some(delegate) = variables.pointer("/variables/input/delegateId") {
+            snapshot.delegate = json!({ "id": delegate });
+        }
+        let states = team_states();
+        if let Some(target_id) = variables.pointer("/variables/input/stateId")
+            && let Some(states) = states.as_array()
+            && let Some(matched) = states
+                .iter()
+                .find(|state| state.get("id") == Some(target_id))
+            && let Some(state) = workflow_state(matched)
         {
-            let kind = node
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("started");
-            let mut guard = issue_state.lock().unwrap_or_else(PoisonError::into_inner);
-            *guard = (id.to_owned(), name.to_owned(), kind.to_owned());
+            snapshot.state = state;
+        }
+    } else if !query.contains("IssueCurrentState")
+        && let Some(issue) = parsed
+            .pointer("/data/agentSession/issue")
+            .or_else(|| parsed.pointer("/data/issue"))
+    {
+        snapshot.delegate = issue.get("delegate").cloned().unwrap_or(Value::Null);
+        if let Some(state) = issue.get("state").and_then(workflow_state) {
+            snapshot.state = state;
         }
     }
+}
+
+fn workflow_state(state: &Value) -> Option<(String, String, String)> {
+    Some((
+        state.get("id")?.as_str()?.to_owned(),
+        state.get("name")?.as_str()?.to_owned(),
+        state
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("started")
+            .to_owned(),
+    ))
 }
 
 /// Answers the requests of one connection until it closes.
@@ -262,13 +272,13 @@ pub(crate) fn team_states() -> Value {
     ])
 }
 
-/// What Linear answers `request` with the given tracked `(id, name, type)` workflow state.
-pub(crate) fn linear_with_state(request: &Request, state: &(String, String, String)) -> Reply {
+/// What Linear answers `request` with the tracked workflow state and delegate.
+fn linear_with_state(request: &Request, snapshot: &IssueSnapshot) -> Reply {
     if request.path == "/oauth/token" {
         let token = json!({ "access_token": "app-token", "token_type": "Bearer" });
         return (200, Vec::new(), token.to_string());
     }
-    let (state_id, state_name, state_type) = state;
+    let (state_id, state_name, state_type) = &snapshot.state;
     let query = request.query();
     let data = if query.contains("issueUpdate") {
         json!({ "issueUpdate": { "success": true } })
@@ -276,7 +286,7 @@ pub(crate) fn linear_with_state(request: &Request, state: &(String, String, Stri
         json!({
             "issue": {
                 "id": "issue-uuid",
-                "delegate": null,
+                "delegate": snapshot.delegate,
                 "state": { "id": state_id, "name": state_name, "type": state_type },
             }
         })
@@ -291,7 +301,7 @@ pub(crate) fn linear_with_state(request: &Request, state: &(String, String, Stri
                 "description": null,
                 "branchName": null,
                 "priorityLabel": null,
-                "delegate": null,
+                "delegate": snapshot.delegate,
                 "state": { "id": state_id, "name": state_name, "type": state_type },
                 "assignee": null,
                 "parent": null,
@@ -328,7 +338,7 @@ pub(crate) fn linear_with_state(request: &Request, state: &(String, String, Stri
                     "description": null,
                     "branchName": null,
                     "priorityLabel": null,
-                    "delegate": null,
+                    "delegate": snapshot.delegate,
                     "state": { "id": state_id, "name": state_name, "type": state_type },
                     "assignee": null,
                     "parent": null,
