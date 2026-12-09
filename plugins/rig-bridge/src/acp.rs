@@ -156,6 +156,13 @@ pub(crate) trait Agent: Send + Sync + 'static {
     fn steered(&self, _result: &Value) -> bool {
         true
     }
+
+    /// Maximum byte size of the first prompt sent to open a new session, when
+    /// the agent silently truncates single prompts past a ceiling below the
+    /// model's context window.
+    fn opening_prompt_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// How an agent takes a user message for the prompt it is answering.
@@ -182,6 +189,10 @@ impl<A: Agent> Harness for Acp<A> {
 
     fn changes_effort(&self) -> bool {
         self.0.effort_value(Effort::High).is_some()
+    }
+
+    fn opening_prompt_bytes(&self) -> Option<usize> {
+        self.0.opening_prompt_bytes()
     }
 
     fn start(&self, launch: Launch<'_>) -> Result<Running, String> {

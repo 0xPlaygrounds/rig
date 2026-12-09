@@ -141,8 +141,9 @@ other windows reads.";
 Subagents add it.";
             off rig_basics::sessions::forks::ForksPlugin, "rig-basics",
                 "Forks and rewind", [], None,
-                "/fork and rewind (Alt+Up to an earlier message of yours, then Enter): a new agent \
-from the shown one, through the end or an earlier message. Adds the agent picker.";
+                "/tree (browse branches and /tree label), rewind (Alt+Up to an earlier message \
+of yours, then Enter), and /fork (extract an independent session). Adds the agent \
+picker.";
             on rig_basics::compaction::CompactionPlugin, "rig-basics",
                 "Compaction", [], None,
                 "Summarizing a conversation near the context window, and /compact.";
