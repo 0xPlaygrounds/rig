@@ -75,7 +75,11 @@ fn r1_failed_summary_turn_reports_failure_not_cancellation() {
     let conversation = Conversation::default();
     let version = (conversation.lineage(), conversation.revision());
     let agent = world.spawn(conversation).id();
-    let turn = world.spawn(TurnOutcome::Failed("offline".into())).id();
+    let turn = world
+        .spawn(TurnOutcome::Failed(
+            rig_ecs::agent::TurnFailure::final_failure("offline"),
+        ))
+        .id();
     let call = world
         .spawn((
             Transfer(version),
