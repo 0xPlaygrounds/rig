@@ -12,51 +12,76 @@ repository = "https://github.com/0xPlaygrounds/rig"
 workspace = true
 
 [features]
+default = ["native"]
+# The host: the session on disk, the launcher protocol, the headless loop,
+# signals, settings, file watches, processes and the tools' services.
+# Without it only the portable ECS slice is built (slash commands, asks,
+# plugin loading, the main agent, successors, the clock and timings), which
+# builds for the browser too.
+native = [
+    "dep:async-channel",
+    "dep:bevy",
+    "dep:bevy_tasks",
+    "dep:crossbeam-channel",
+    "dep:futures",
+    "dep:rig-harness-protocol",
+    "dep:rig-tools",
+    "dep:rig-http",
+    "dep:tokio",
+    "dep:toml",
+    "dep:libc",
+    "dep:signal-hook",
+    "dep:ctrlc",
+    "rig-core/reqwest",
+    "rig-memory/fs",
+]
 # Bevy's span around every system run, which `SystemTimings` times.
 trace = ["bevy_ecs/trace"]
 
 [dependencies]
 # The front's output queue and line readers.
-async-channel = { workspace = true }
+async-channel = { workspace = true, optional = true }
 # `MinimalPlugins`, the base of `HeadlessPlugins`, and its clock.
-bevy = { workspace = true }
+bevy = { workspace = true, optional = true }
 bevy_app = { workspace = true }
 # `debug` keeps the names of systems and data, which say which plugin added
 # a system (`PluginSystems`) and what a stage conflict is on.
 bevy_ecs = { workspace = true, features = ["debug"] }
 bevy_log = { workspace = true }
 bevy_reflect = { workspace = true }
-bevy_tasks = { workspace = true }
-crossbeam-channel = { workspace = true }
-futures = { workspace = true }
+bevy_tasks = { workspace = true, optional = true }
+crossbeam-channel = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
 # The launcher protocol, shared with the `rig` binary.
-rig-harness-protocol = { path = "../rig-harness-protocol", version = "0.47.2" }
-# `reqwest`: the shared HTTP client rig-ecs connects models on.
-rig-core = { workspace = true, features = ["reqwest"] }
+rig-harness-protocol = { path = "../rig-harness-protocol", version = "0.47.2", optional = true }
+# `reqwest` (with `native`): the shared HTTP client rig-ecs connects models on.
+rig-core = { workspace = true }
 # The kernel.
 rig-ecs = { path = "../rig-ecs", version = "0.47.2" }
-# The session's store, kept by default in its directory (`fs`).
-rig-memory = { path = "../rig-memory", version = "0.47.2", features = ["fs"] }
+# The session's store, kept by default in its directory (`fs`, with `native`).
+rig-memory = { path = "../rig-memory", version = "0.47.2" }
 # The file and process helpers, and spill files.
-rig-tools = { path = "../rig-tools", version = "0.47.2" }
+rig-tools = { path = "../rig-tools", version = "0.47.2", optional = true }
 # The tokio runtime rig's HTTP requests run on, shared with plugins.
-rig-http = { path = "../rig-http", version = "0.47.2", features = ["tokio"] }
-tokio = { workspace = true, features = ["rt", "sync"] }
+rig-http = { path = "../rig-http", version = "0.47.2", features = ["tokio"], optional = true }
+tokio = { workspace = true, features = ["rt", "sync"], optional = true }
 # Questions' answers, and the user's settings for plugins.
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-toml = { workspace = true }
+toml = { workspace = true, optional = true }
+# The wall clock and `Instant`, which std's panic on in the browser.
+web-time = { workspace = true }
 
 # SIGINT, SIGTERM and SIGHUP, each heard on its own, and whether one was
 # ignored from the start; whether stdout's reader is gone.
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
-signal-hook = { workspace = true }
+libc = { workspace = true, optional = true }
+signal-hook = { workspace = true, optional = true }
 
-# Ctrl+C elsewhere.
-[target.'cfg(not(unix))'.dependencies]
-ctrlc = { workspace = true }
+# Ctrl+C elsewhere; never in the browser, which is not unix either.
+[target.'cfg(all(not(unix), not(target_family = "wasm")))'.dependencies]
+ctrlc = { workspace = true, optional = true }
 
 [dev-dependencies]
 rig-memory = { path = "../rig-memory", features = ["test-utils"] }

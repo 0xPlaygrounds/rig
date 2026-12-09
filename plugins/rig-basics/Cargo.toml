@@ -68,6 +68,6 @@ http = { workspace = true }
 # pseudo-terminals its tests write to.
 libc = { workspace = true }
 
-[target.'cfg(not(unix))'.dependencies]
-# The terminal's width for `-p`'s answer.
+[target.'cfg(all(not(unix), not(target_family = "wasm")))'.dependencies]
+# The terminal's width for `-p`'s answer; the browser is not unix either.
 crossterm = { workspace = true }

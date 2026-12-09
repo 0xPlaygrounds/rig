@@ -15,8 +15,6 @@ workspace = true
 bevy_app = { workspace = true }
 bevy_ecs = { workspace = true }
 bevy_tasks = { workspace = true }
-# The channel `Harness` calls come in on.
-crossbeam-channel = { workspace = true }
 futures = { workspace = true }
 # The watchdog that enforces the execution time limit.
 futures-timer = { workspace = true }
@@ -30,8 +28,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 # The Scheme interpreter, in process.
 steel-core = { workspace = true }
-# The ids of requests a program sends.
-uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 # The app on a session store and the scripted model the tests run on.

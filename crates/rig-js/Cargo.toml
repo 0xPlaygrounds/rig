@@ -1,0 +1,47 @@
+[package]
+name = "rig-js"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "JavaScript code mode for rig-ecs agents in the browser: a `run_js` tool whose program runs in a sandboxed iframe's worker and calls the agent's tools, with every limit enforced by the host."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_app = { workspace = true }
+bevy_ecs = { workspace = true }
+# The task pool a run's future is spawned on.
+bevy_tasks = { workspace = true }
+futures = { workspace = true }
+rig-core = { path = "../rig-core", version = "0.47.2", default-features = false }
+# The kernel: the tool registry, tasks and the `Harness` tool calls go through.
+rig-ecs = { path = "../rig-ecs", version = "0.47.2" }
+# `run_js`'s parameters, derived from its arguments type.
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# The run's clock, which the browser has too.
+web-time = { workspace = true }
+
+# The browser: the sandboxed iframe, its worker's channel and the timeout.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The bounded queue of the worker's messages.
+async-channel = { workspace = true }
+js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
+web-sys = { workspace = true, features = [
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlIFrameElement",
+    "MessageChannel",
+    "MessageEvent",
+    "MessagePort",
+    "Node",
+    "Window",
+] }

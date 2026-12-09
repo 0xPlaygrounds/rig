@@ -373,7 +373,7 @@ fn a_queued_job_whose_call_was_stopped_does_nothing() {
     let unbound = app.world().resource::<Harness>().clone();
     let reply = unbound.reply(before.unwrap_or(RequestId(String::new())));
     let reply = answered(&mut app, &wakes, reply);
-    let gone = matches!(&reply, Some(Err(why)) if why.starts_with("no request"));
+    let gone = matches!(&reply, Some(Err(HarnessError::RequestNotFound(_))));
     assert!(gone, "{reply:?}");
 }
 
@@ -446,6 +446,19 @@ fn ran_in(app: &mut App, wakes: &Receiver<()>, (agent, id): (Entity, &str), code
     result
         .map(|result| result.output().render())
         .unwrap_or_default()
+}
+
+/// A program cannot start another code mode's program, so code modes never
+/// nest.
+#[test]
+fn a_program_cannot_call_a_code_mode() {
+    for tool in ["run_js", "run_rust", RUN_STEEL] {
+        let said = ran_with(crate::Limits::default(), &format!("(call-tool \"{tool}\")"));
+        assert!(
+            said.contains(&format!("a program cannot call {tool}")),
+            "{said}"
+        );
+    }
 }
 
 /// A program's calls are limited by `[steel] max_calls`, and the refusal
