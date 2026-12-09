@@ -161,7 +161,7 @@ fn read_lines(
         if let Some(until) = until
             && stamp_of(bytes).map_err(|why| refuse(line, why))?.0.n >= until
         {
-            continue;
+            break;
         }
         let (stamp, body) = parse(bytes).map_err(|why| refuse(line, why))?;
         if matches!(body, Body::Meta(Meta::Header(_))) {

@@ -226,6 +226,12 @@ async fn files<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> {
     ensure(is_kind(&read, io::ErrorKind::NotFound), check, || {
         format!("removed file read {read:?}")
     })?;
+    let remaining = b.files_async().await;
+    ensure(
+        matches!(&remaining, Ok(found) if !found.iter().any(|it| it == name)),
+        check,
+        || format!("removed file `{name}` still listed in {remaining:?}"),
+    )?;
     let check = "a file and a log of one name are apart";
     let read = a.read_file_async("appends").await;
     ensure(is_kind(&read, io::ErrorKind::NotFound), check, || {
@@ -250,6 +256,14 @@ async fn names<S: AsyncStore + ?Sized>(a: &S) -> Result<(), Violation> {
         let write = a.write_file_async(name, b"x").await;
         ensure(is_kind(&write, io::ErrorKind::InvalidInput), check, || {
             format!("write_file_async({name:?}) gave {write:?}")
+        })?;
+        let append = a.append_file_async(name, b"x").await;
+        ensure(is_kind(&append, io::ErrorKind::InvalidInput), check, || {
+            format!("append_file_async({name:?}) gave {append:?}")
+        })?;
+        let remove = a.remove_file_async(name).await;
+        ensure(is_kind(&remove, io::ErrorKind::InvalidInput), check, || {
+            format!("remove_file_async({name:?}) gave {remove:?}")
         })?;
     }
     for name in ["", "..", "../up", "/root", "a\\b", "nested/log"] {

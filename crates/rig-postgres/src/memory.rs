@@ -325,11 +325,16 @@ impl AsyncStore for PostgresSessionStore {
 
     async fn remove_file_async(&self, name: &str) -> io::Result<()> {
         check_name(name)?;
-        sqlx::query("DELETE FROM rig_memory_files WHERE name = $1")
-            .bind(self.key(name))
-            .execute(&self.pool)
+        let mut tx = self
+            .pool
+            .begin_with(BEGIN)
             .await
             .map_err(io::Error::other)?;
-        Ok(())
+        sqlx::query("DELETE FROM rig_memory_files WHERE name = $1")
+            .bind(self.key(name))
+            .execute(&mut *tx)
+            .await
+            .map_err(io::Error::other)?;
+        tx.commit().await.map_err(io::Error::other)
     }
 }

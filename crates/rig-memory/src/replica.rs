@@ -29,14 +29,6 @@ enum DrainState {
     Failed(String),
 }
 
-enum Op<'a> {
-    AppendLog(u64, &'a [u8]),
-    ReplaceLog(u64, &'a [u8]),
-    WriteFile(&'a [u8]),
-    AppendFile(&'a [u8]),
-    RemoveFile,
-}
-
 enum PendingOp {
     AppendLog(String, u64, Vec<u8>),
     ReplaceLog(String, u64, Vec<u8>),
@@ -46,6 +38,16 @@ enum PendingOp {
 }
 
 impl PendingOp {
+    fn apply_local(&self, local: &MemoryStore) -> Result<(), LogWriteError> {
+        match self {
+            Self::AppendLog(name, len, bytes) => local.append_log(name, *len, bytes),
+            Self::ReplaceLog(name, len, bytes) => local.replace_log(name, *len, bytes),
+            Self::WriteFile(name, bytes) => Ok(local.write_file(name, bytes)?),
+            Self::AppendFile(name, bytes) => Ok(local.append_file(name, bytes)?),
+            Self::RemoveFile(name) => Ok(local.remove_file(name)?),
+        }
+    }
+
     async fn apply(&self, remote: &(impl AsyncStore + ?Sized)) -> Result<(), SessionError> {
         match self {
             Self::AppendLog(name, len, bytes) => {
@@ -64,6 +66,10 @@ impl PendingOp {
 struct Drain<'a>(Option<&'a Replica>);
 
 impl Drain<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+
     fn finish(mut self, outcome: DrainState) {
         if let Some(replica) = self.0.take() {
             replica.state().drain = outcome;
@@ -129,10 +135,16 @@ impl Replica {
         };
         let mut count = 0;
         loop {
-            let next = self.state().queue.front().cloned();
-            let Some(next) = next else {
-                guard.finish(DrainState::Idle);
-                return Ok(count);
+            let next = {
+                let mut state = self.state();
+                match state.queue.front().cloned() {
+                    Some(op) => op,
+                    None => {
+                        state.drain = DrainState::Idle;
+                        guard.disarm();
+                        return Ok(count);
+                    }
+                }
             };
             if let Err(error) = next.apply(remote).await {
                 guard.finish(DrainState::Failed(error.to_string()));
@@ -156,45 +168,24 @@ impl Replica {
         }
     }
 
-    fn write(&self, name: &str, op: Op<'_>) -> Result<(), LogWriteError> {
+    fn write(&self, op: PendingOp) -> Result<(), LogWriteError> {
         let mut state = self.state();
         if let DrainState::Failed(why) = &state.drain {
             return Err(io::Error::other(why.clone()).into());
         }
-        let write = match op {
-            Op::AppendLog(len, bytes) => {
-                self.local.append_log(name, len, bytes)?;
-                PendingOp::AppendLog(name.to_owned(), len, bytes.to_vec())
-            }
-            Op::ReplaceLog(len, bytes) => {
-                self.local.replace_log(name, len, bytes)?;
-                PendingOp::ReplaceLog(name.to_owned(), len, bytes.to_vec())
-            }
-            Op::WriteFile(bytes) => {
-                self.local.write_file(name, bytes)?;
-                PendingOp::WriteFile(name.to_owned(), bytes.to_vec())
-            }
-            Op::AppendFile(bytes) => {
-                self.local.append_file(name, bytes)?;
-                PendingOp::AppendFile(name.to_owned(), bytes.to_vec())
-            }
-            Op::RemoveFile => {
-                self.local.remove_file(name)?;
-                PendingOp::RemoveFile(name.to_owned())
-            }
-        };
-        state.queue.push_back(Arc::new(write));
+        op.apply_local(&self.local)?;
+        state.queue.push_back(Arc::new(op));
         Ok(())
     }
 }
 
 impl Files for Replica {
     fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        Ok(self.write(name, Op::WriteFile(bytes))?)
+        Ok(self.write(PendingOp::WriteFile(name.to_owned(), bytes.to_vec()))?)
     }
 
     fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        Ok(self.write(name, Op::AppendFile(bytes))?)
+        Ok(self.write(PendingOp::AppendFile(name.to_owned(), bytes.to_vec()))?)
     }
 
     fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
@@ -202,7 +193,7 @@ impl Files for Replica {
     }
 
     fn remove_file(&self, name: &str) -> io::Result<()> {
-        Ok(self.write(name, Op::RemoveFile)?)
+        Ok(self.write(PendingOp::RemoveFile(name.to_owned()))?)
     }
 
     fn files(&self) -> io::Result<Vec<String>> {
@@ -220,11 +211,11 @@ impl Store for Replica {
     }
 
     fn append_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
-        self.write(name, Op::AppendLog(len, bytes))
+        self.write(PendingOp::AppendLog(name.to_owned(), len, bytes.to_vec()))
     }
 
     fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
-        self.write(name, Op::ReplaceLog(len, bytes))
+        self.write(PendingOp::ReplaceLog(name.to_owned(), len, bytes.to_vec()))
     }
 
     /// Not supported: [`AsyncStore`] has no operation to destroy a session.
