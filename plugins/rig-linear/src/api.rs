@@ -197,11 +197,12 @@ pub(crate) fn resolve_state_id<'a>(states: &'a [TeamState], target: &str) -> Opt
 }
 
 /// Resolves the target "started" state id by name first, then falling back to
-/// the lowest-position `started` state that is not protected.
+/// the lowest-position `started` state that is neither protected nor excluded.
 pub(crate) fn resolve_started_state_id<'a>(
     states: &'a [TeamState],
     wanted: Option<&str>,
     protected_states: &[String],
+    excluded_name: Option<&str>,
 ) -> Option<&'a str> {
     if let Some(id) = wanted.and_then(|name| resolve_state_id(states, name)) {
         return Some(id);
@@ -210,6 +211,7 @@ pub(crate) fn resolve_started_state_id<'a>(
         .iter()
         .filter(|state| {
             (state.state_type.is_empty() || state.state_type.eq_ignore_ascii_case("started"))
+                && !excluded_name.is_some_and(|name| state.name.trim().eq_ignore_ascii_case(name))
                 && !is_terminal_or_protected(
                     Some(&state.name),
                     Some(&state.state_type),
@@ -252,7 +254,7 @@ impl IssueDetails {
             !terminal_or_protected && (started_state.is_some() || !is_started_type);
         if allow_from_current
             && let Some(target_id) =
-                resolve_started_state_id(&self.team_states, started_state, protected_states)
+                resolve_started_state_id(&self.team_states, started_state, protected_states, None)
         {
             let already_target = self.state_id.as_deref() == Some(target_id)
                 || started_state.is_some_and(|wanted| {
