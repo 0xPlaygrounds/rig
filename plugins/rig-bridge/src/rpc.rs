@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::harness::{Event, LossyLines};
+use crate::harness::{Event, LossyLines, Prompt, Steer};
 
 /// Why a request failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -150,15 +150,24 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Transport<R, W> {
 }
 
 /// What differs between the programs a [`Wire`] talks to.
-pub(crate) trait RpcCodec: Default {
+pub(crate) trait RpcCodec {
     /// Whether each message carries `jsonrpc: "2.0"`.
     const VERSIONED: bool;
 
-    /// The answer to a request of the program's.
-    fn decide(&self, method: &str, params: &Value) -> Value;
+    /// Returns `Some(payload)` to reply immediately to a request of the
+    /// program's, or `None` when the codec deferred the reply over `Wire`.
+    fn decide(&mut self, id: &Value, method: &str, params: &Value) -> Option<Value>;
 
     /// The events a notification stands for.
     fn step(&mut self, method: &str, params: &Value) -> Vec<Event>;
+}
+
+/// The next cancel-safe item ready on a [`Wire`].
+pub(crate) enum WireEvent {
+    /// An incoming JSON-RPC message from the program.
+    Message(Value),
+    /// A deferred JSON-RPC reply ready to be written back to the program.
+    Reply { id: Value, answer: Value },
 }
 
 /// The client's end of a connection: JSON lines, each request answered
@@ -168,14 +177,28 @@ pub(crate) struct Wire<R, W, C> {
     transport: Transport<R, W>,
     pub(crate) events: mpsc::UnboundedSender<Event>,
     pub(crate) codec: C,
+    replies: Option<mpsc::UnboundedReceiver<(Value, Value)>>,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec + Default> Wire<R, W, C> {
+    pub(crate) fn new(reader: R, writer: W, events: mpsc::UnboundedSender<Event>) -> Self {
+        Self::with_codec(reader, writer, events, C::default(), None)
+    }
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec> Wire<R, W, C> {
-    pub(crate) fn new(reader: R, writer: W, events: mpsc::UnboundedSender<Event>) -> Self {
+    pub(crate) fn with_codec(
+        reader: R,
+        writer: W,
+        events: mpsc::UnboundedSender<Event>,
+        codec: C,
+        replies: Option<mpsc::UnboundedReceiver<(Value, Value)>>,
+    ) -> Self {
         Self {
             transport: Transport::new(reader, writer),
             events,
-            codec: C::default(),
+            codec,
+            replies,
         }
     }
 
@@ -184,23 +207,44 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec> Wire<R, W, C> {
         self.transport.write(message).await
     }
 
-    /// Reads the next JSON object. Cancel-safe for use in `tokio::select!`.
-    pub(crate) async fn next_message(&mut self) -> Result<Value, RpcError> {
-        self.transport.next_object().await
+    /// Waits for the next incoming message or deferred reply without performing
+    /// any write. Cancel-safe for use in `tokio::select!`.
+    pub(crate) async fn next(&mut self) -> Result<WireEvent, RpcError> {
+        tokio::select! {
+            message = self.transport.next_object() => message.map(WireEvent::Message),
+            Some((id, answer)) = async {
+                match &mut self.replies {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => Ok(WireEvent::Reply { id, answer }),
+        }
     }
 
-    /// Handles one incoming message: a request of the program's is
-    /// answered and a notification reported. Whether it answers `awaiting`.
-    pub(crate) async fn handle(
+    /// Handles one [`WireEvent`]: sends a deferred reply, answers (or defers)
+    /// a request of the program's, or emits notification events. Returns the
+    /// response message if it answers `awaiting`.
+    pub(crate) async fn process(
         &mut self,
-        message: &Value,
+        event: WireEvent,
         awaiting: Option<u64>,
-    ) -> Result<bool, RpcError> {
-        match incoming(message) {
-            Incoming::Answer(id) => return Ok(awaiting.is_some() && id == awaiting),
+    ) -> Result<Option<Value>, RpcError> {
+        let message = match event {
+            WireEvent::Reply { id, answer } => {
+                self.transport.reply(&id, answer, C::VERSIONED).await?;
+                return Ok(None);
+            }
+            WireEvent::Message(message) => message,
+        };
+        match incoming(&message) {
+            Incoming::Answer(id) if awaiting.is_some() && id == awaiting => {
+                return Ok(Some(message));
+            }
+            Incoming::Answer(_) => {}
             Incoming::Asked { id, method, params } => {
-                let answer = self.codec.decide(method, params);
-                self.transport.reply(id, answer, C::VERSIONED).await?;
+                if let Some(answer) = self.codec.decide(id, method, params) {
+                    self.transport.reply(id, answer, C::VERSIONED).await?;
+                }
             }
             Incoming::Told { method, params } => {
                 for event in self.codec.step(method, params) {
@@ -208,18 +252,42 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, C: RpcCodec> Wire<R, W, C> {
                 }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// Sends a request and waits for its result, handling what the program
-    /// sends meanwhile.
+    /// Sends a request and waits for its result, handling incoming messages
+    /// and deferred replies meanwhile.
     pub(crate) async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let id = self.transport.send_request(method, params, C::VERSIONED);
-        let id = id.await?;
+        let id = self
+            .transport
+            .send_request(method, params, C::VERSIONED)
+            .await?;
         loop {
-            let message = self.transport.next_object().await?;
-            if self.handle(&message, Some(id)).await? {
+            let event = self.next().await?;
+            if let Some(message) = self.process(event, Some(id)).await? {
                 return parse_response(&message);
+            }
+        }
+    }
+
+    /// Waits between turns for the next prompt while servicing incoming wire
+    /// events, declining idle steers, and recording any preemptive stops.
+    pub(crate) async fn next_prompt(
+        &mut self,
+        prompts: &mut mpsc::UnboundedReceiver<Prompt>,
+        steers: &mut mpsc::UnboundedReceiver<Steer>,
+        stops: &mut mpsc::UnboundedReceiver<u64>,
+        stopped: &mut u64,
+    ) -> Result<Option<Prompt>, RpcError> {
+        loop {
+            tokio::select! {
+                biased;
+                prompt = prompts.recv() => return Ok(prompt),
+                Some(steer) = steers.recv() => {
+                    let _ = steer.taken.send(Err("no turn is running".to_owned()));
+                }
+                Some(stop) = stops.recv() => *stopped = (*stopped).max(stop),
+                event = self.next() => { self.process(event?, None).await?; }
             }
         }
     }

@@ -52,10 +52,11 @@ the tools; the program is started with everything of its own turned off:
 - **Codex**: a home directory of its own, so none of your settings,
   `AGENTS.md`, hooks or MCP servers, with its shell, patching, web search,
   apps, plugins, subagents, memories and the rest switched off, and rig's
-  system prompt as its base instructions. Codex adds `list_mcp_resources`,
-  `list_mcp_resource_templates` and `read_mcp_resource`, which cannot be
-  turned off and find nothing. The model sees rig's tools as
-  `mcp__rig.<tool>`.
+  system prompt as its base instructions. Rig registers its tools directly as
+  app-server dynamic tools (`dynamicTools` / `item/tool/call`) rather than over
+  a loopback MCP server, so managed MCP policies cannot block the bridge and
+  the model sees rig's tools under their own names without an `mcp__rig.`
+  prefix.
 - **Meta AI Muse**: private XDG directories (sharing only `auth.json`),
   `--preset empty`, and shell/write/user-input tools disabled. Rig's system prompt is passed as `config.developerPrompt` and
   Rig's MCP server as `config.mcpServers.rig`, so the model sees only
@@ -80,11 +81,12 @@ calls together, treat downloaded files as untrusted), and a note in front of
 your first message that holds the signed-in account's email address; on Grok,
 the list of skills bundled with the program and a rule of Grok's own on
 phrasing (and Grok's own preamble when switching away from Grok's default
-model via `session/set_model`); and Codex and Antigravity call tools one at a
+model via `session/set_model`); and Antigravity calls tools one at a
 time, never several at once.
 
-Rig's tools reach the program as one MCP server the plugin serves on loopback,
-named by a bearer token only that process is given. When the model calls a
+Rig's tools reach MCP-based programs through one MCP server the plugin serves on
+loopback, named by a bearer token only that process is given (Codex uses native
+app-server `dynamicTools` over stdio instead). When the model calls a
 tool, rig runs it as it runs any model's tool call: approvals, the transcript,
 sessions and replay all see it, and the program waits for the result.
 
@@ -200,9 +202,9 @@ after the ten seconds are up, the model reads it twice.
 When rig's tools change mid-conversation, a running program is told so over
 MCP and lists them again, and the conversation goes on in the same process.
 Claude Code does this. A program that keeps no connection open to be told on
-(Grok), or that fixes its tools as it starts (Antigravity), gets a new
-process instead: Grok's on its saved session, Antigravity's on the
-conversation written out, as its saved session keeps the tools it had.
+(Grok), or that fixes its tools as it starts (Antigravity, Codex), gets a new
+process instead: Grok's on its saved session, Antigravity's and Codex's on the
+conversation written out, as their saved sessions keep the tools they had.
 
 `[bridge]` in `RIG_HOME/settings.toml`:
 

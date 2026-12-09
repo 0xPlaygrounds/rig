@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -18,41 +18,13 @@ use rig_harness::rig_core::completion::ToolDefinition;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::harness::{Call, Outcome, Part, lock};
+
 #[cfg(test)]
 pub(crate) mod tests;
 
 /// The MCP revision answered when a client names none.
 const PROTOCOL_VERSION: &str = "2025-06-18";
-
-/// What Rig answered a tool call with.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Outcome {
-    /// MCP content blocks.
-    pub content: Vec<Value>,
-    /// Whether the call failed.
-    pub is_error: bool,
-}
-
-impl Outcome {
-    /// A failed call that says `why`.
-    pub(crate) fn error(why: impl Into<String>) -> Self {
-        Self {
-            content: vec![json!({ "type": "text", "text": why.into() })],
-            is_error: true,
-        }
-    }
-}
-
-/// A tool call a harness made, open until `answer` is sent or dropped.
-#[derive(Debug)]
-pub(crate) struct Call {
-    /// The tool's name, one of the door's.
-    pub name: String,
-    /// The arguments object.
-    pub arguments: serde_json::Map<String, Value>,
-    /// Where Rig's result goes.
-    pub answer: oneshot::Sender<Outcome>,
-}
 
 /// One session's side of the server.
 struct Door {
@@ -65,6 +37,34 @@ struct Door {
 }
 
 type Doors = Arc<Mutex<HashMap<String, Door>>>;
+
+/// Lazily started loopback MCP server shared by sessions that use MCP.
+#[derive(Default)]
+pub(crate) struct McpHost {
+    server: Mutex<Option<Server>>,
+}
+
+impl McpHost {
+    /// Opens an MCP door for `tools`, binding the loopback server on first use.
+    /// Must be called inside a tokio runtime.
+    pub(crate) fn open(
+        &self,
+        tools: Arc<[Arc<ToolDefinition>]>,
+    ) -> Result<(Entry, mpsc::UnboundedReceiver<Call>), String> {
+        let server = {
+            let mut guard = lock(&self.server);
+            match guard.as_ref() {
+                Some(server) => server.clone(),
+                None => {
+                    let started = Server::start_sync()
+                        .map_err(|why| format!("could not serve the tools: {why}"))?;
+                    guard.insert(started).clone()
+                }
+            }
+        };
+        Ok(server.open(tools))
+    }
+}
 
 /// The running server.
 #[derive(Clone)]
@@ -95,7 +95,7 @@ impl Entry {
     /// The count of the harness's listings, to wait for its next one on;
     /// `None` when the harness holds no stream open to be told on.
     pub(crate) fn retool(&self, tools: Arc<[Arc<ToolDefinition>]>) -> Option<watch::Receiver<u64>> {
-        let mut doors = self.doors.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut doors = lock(&self.doors);
         let door = doors.get_mut(&self.token)?;
         door.tools = tools;
         let listed = door.listed.subscribe();
@@ -108,17 +108,16 @@ impl Entry {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        self.doors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.token);
+        lock(&self.doors).remove(&self.token);
     }
 }
 
 impl Server {
     /// Binds a loopback port and serves it on the current tokio runtime.
-    pub(crate) async fn start() -> std::io::Result<Self> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    pub(crate) fn start_sync() -> std::io::Result<Self> {
+        let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        std_listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(std_listener)?;
         let addr = listener.local_addr()?;
         let doors = Doors::default();
         let router = axum::Router::new()
@@ -138,18 +137,15 @@ impl Server {
     ) -> (Entry, mpsc::UnboundedReceiver<Call>) {
         let (calls, receiver) = mpsc::unbounded_channel();
         let token = uuid::Uuid::new_v4().simple().to_string();
-        self.doors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                token.clone(),
-                Door {
-                    tools,
-                    calls,
-                    streams: Vec::new(),
-                    listed: watch::Sender::new(0),
-                },
-            );
+        lock(&self.doors).insert(
+            token.clone(),
+            Door {
+                tools,
+                calls,
+                streams: Vec::new(),
+                listed: watch::Sender::new(0),
+            },
+        );
         let entry = Entry {
             token,
             url: format!("http://{}/mcp", self.addr),
@@ -173,7 +169,7 @@ fn named<'a>(doors: &'a mut HashMap<String, Door>, headers: &HeaderMap) -> Optio
 async fn stream(State(doors): State<Doors>, headers: HeaderMap) -> Response {
     let (sender, receiver) = mpsc::unbounded_channel::<Value>();
     {
-        let mut doors = doors.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut doors = lock(&doors);
         let Some(door) = named(&mut doors, &headers) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
@@ -192,7 +188,7 @@ async fn stream(State(doors): State<Doors>, headers: HeaderMap) -> Response {
 /// Answers one JSON-RPC message for the door the bearer token names.
 async fn post(State(doors): State<Doors>, headers: HeaderMap, body: String) -> Response {
     let door = {
-        let mut doors = doors.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut doors = lock(&doors);
         named(&mut doors, &headers)
             .map(|door| (door.tools.clone(), door.calls.clone(), door.listed.clone()))
     };
@@ -285,7 +281,17 @@ async fn call(
     } else {
         Outcome::error(format!("No tool named `{name}`."))
     };
-    json!({ "content": outcome.content, "isError": outcome.is_error })
+    let content: Vec<Value> = outcome
+        .content
+        .iter()
+        .map(|part| match part {
+            Part::Text(text) => json!({ "type": "text", "text": text }),
+            Part::Image { media_type, data } => {
+                json!({ "type": "image", "data": data, "mimeType": media_type })
+            }
+        })
+        .collect();
+    json!({ "content": content, "isError": outcome.is_error })
 }
 
 /// A JSON-RPC error response.

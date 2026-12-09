@@ -1,13 +1,17 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rig_harness::rig_core::catalog::ReasoningSupport;
-use rig_harness::rig_core::completion::{Effort, FinishReason};
+use rig_harness::rig_core::completion::{Effort, FinishReason, ToolDefinition};
+use rig_harness::rig_core::message::ToolName;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Codec, Codex, Opening, Wire, converse, image_extension};
-use crate::harness::{ContextSnapshot, Event, Listed, Part, Prompt, Steer};
+use super::{
+    Codec, Codex, Opening, Wire, build_dynamic_tools, converse, dynamic_tool_result,
+    image_extension,
+};
+use crate::harness::{ContextSnapshot, Event, Harness, Listed, Outcome, Part, Prompt, Steer};
 use crate::rpc::RpcCodec;
 
 #[test]
@@ -98,19 +102,9 @@ async fn server(stream: DuplexStream, received: Received, signed_in: bool) {
                 out.push(json!({ "id": id, "result": { "account": account } }));
             }
             Some("thread/start" | "thread/resume") => {
-                out.push(notify(
-                    "mcpServer/startupStatus/updated",
-                    json!({ "name": "rig", "status": "starting" }),
-                ));
+                // No `mcpServer/startupStatus/updated` is sent: Codex uses native
+                // dynamic tools and does not depend on a local MCP server.
                 out.push(json!({ "id": id, "result": { "thread": { "id": "t1" } } }));
-                out.push(notify(
-                    "mcpServer/startupStatus/updated",
-                    json!({ "name": "other", "status": "failed" }),
-                ));
-                out.push(notify(
-                    "mcpServer/startupStatus/updated",
-                    json!({ "name": "rig", "status": "ready" }),
-                ));
             }
             Some("turn/start") => {
                 let text = message.pointer("/params/input/0/text");
@@ -143,9 +137,8 @@ async fn server(stream: DuplexStream, received: Received, signed_in: bool) {
                         "item/reasoning/summaryPartAdded",
                         json!({ "summaryIndex": 1 }),
                     ));
-                    // The program's request ids are its own, from 0.
-                    out.push(json!({ "id": 0, "method": "mcpServer/elicitation/request",
-                        "params": { "serverName": "rig", "message": "Allow?" } }));
+                    // Any non-tool server request (such as command execution approval)
+                    // is refused with -32601.
                     out.push(json!({ "id": 1, "method": "item/commandExecution/requestApproval", "params": {} }));
                     out.push(notify("thread/tokenUsage/updated", json!({ "tokenUsage": {
                         "total": { "inputTokens": 999 },
@@ -212,6 +205,7 @@ async fn conversation(prompts: &[&str], signed_in: bool) -> (Vec<Event>, Vec<Val
         system: "Be brief.".to_owned(),
         model: "gpt-a".to_owned(),
         resume: None,
+        dynamic_tools: Vec::new(),
     };
     let (steers, stops) = (mpsc::unbounded_channel().1, mpsc::unbounded_channel().1);
     let ended = converse(&mut wire, opening, prompted, steers, stops).await;
@@ -290,10 +284,17 @@ async fn the_thread_opens_with_rig_s_prompt_and_nothing_to_approve() {
         ]
     );
     assert_eq!(
+        sent("initialize"),
+        Some(json!({
+            "clientInfo": { "name": "rig", "title": "Rig", "version": env!("CARGO_PKG_VERSION") },
+            "capabilities": { "experimentalApi": true },
+        })),
+    );
+    assert_eq!(
         sent("thread/start"),
         Some(json!({
             "model": "gpt-a", "cwd": "/session", "approvalPolicy": "never", "sandbox": "read-only",
-            "baseInstructions": "Be brief.",
+            "baseInstructions": "Be brief.", "dynamicTools": [],
         })),
     );
     assert_eq!(
@@ -305,7 +306,7 @@ async fn the_thread_opens_with_rig_s_prompt_and_nothing_to_approve() {
 }
 
 #[tokio::test]
-async fn only_a_call_of_rig_s_tools_is_approved() {
+async fn unexpected_server_requests_are_refused() {
     let (_, received) = conversation(&["one"], true).await;
 
     let answer = |id: u64| {
@@ -314,10 +315,6 @@ async fn only_a_call_of_rig_s_tools_is_approved() {
         };
         received.iter().find(answered).cloned().unwrap_or_default()
     };
-    assert_eq!(
-        answer(0).get("result"),
-        Some(&json!({ "action": "accept", "content": null }))
-    );
     assert_eq!(answer(1).pointer("/error/code"), Some(&json!(-32601)));
 }
 
@@ -398,6 +395,7 @@ async fn a_steer_goes_into_the_running_turn_by_its_id() {
         system: String::new(),
         model: "gpt-a".to_owned(),
         resume: None,
+        dynamic_tools: Vec::new(),
     };
     let sent = |method: &str| {
         let received = received.lock().unwrap_or_else(PoisonError::into_inner);
@@ -453,6 +451,7 @@ async fn a_saved_thread_is_resumed_and_a_stop_interrupts_the_turn_it_names() {
         system: "Be brief.".to_owned(),
         model: "gpt-a".to_owned(),
         resume: Some("t9".to_owned()),
+        dynamic_tools: Vec::new(),
     };
     let asked = |method: &str| {
         let received = received.lock().unwrap_or_else(PoisonError::into_inner);
@@ -526,6 +525,7 @@ async fn a_prompt_that_was_stopped_before_it_came_is_stopped_once_the_program_ha
         system: String::new(),
         model: "gpt-a".to_owned(),
         resume: None,
+        dynamic_tools: Vec::new(),
     };
     // The stop for the first prompt is seen before the prompt is.
     let _ = stops.send(1);
@@ -580,5 +580,242 @@ async fn a_program_that_exits_as_a_turn_starts_fails_the_session_once() {
             Event::Saved("t1".to_owned()),
             Event::Done(Err("the program exited".to_owned())),
         ]
+    );
+}
+
+#[test]
+fn dynamic_tool_mapping_preserves_valid_names_and_sanitizes_invalid_or_reserved_ones() {
+    let def = |name: &str| {
+        ToolName::new(name).ok().map(|name| {
+            Arc::new(ToolDefinition::new(
+                name,
+                "desc",
+                json!({ "type": "object" }),
+            ))
+        })
+    };
+    let tools: Vec<Arc<ToolDefinition>> = [
+        "read",
+        "shell",
+        "rig_tool_ns_tool",
+        "ns.tool",
+        "mcp__ext__run",
+        "read",
+    ]
+    .into_iter()
+    .filter_map(def)
+    .collect();
+    let (wire_to_rig, specs) = build_dynamic_tools(&tools);
+    let wire_names: Vec<&str> = specs
+        .iter()
+        .filter_map(|spec| spec.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        wire_names,
+        [
+            "read",
+            "shell",
+            "rig_tool_ns_tool",
+            "rig_tool_ns_tool_2",
+            "rig_tool_mcp__ext__run",
+        ]
+    );
+    assert_eq!(
+        wire_to_rig.get("rig_tool_ns_tool").map(String::as_str),
+        Some("rig_tool_ns_tool")
+    );
+    assert_eq!(
+        wire_to_rig.get("rig_tool_ns_tool_2").map(String::as_str),
+        Some("ns.tool")
+    );
+    assert_eq!(
+        wire_to_rig
+            .get("rig_tool_mcp__ext__run")
+            .map(String::as_str),
+        Some("mcp__ext__run")
+    );
+
+    let result = dynamic_tool_result(&Outcome {
+        content: vec![
+            Part::Text("ok".to_owned()),
+            Part::Image {
+                media_type: "image/png".to_owned(),
+                data: "AAAA".to_owned(),
+            },
+        ],
+        is_error: false,
+    });
+    assert_eq!(
+        result,
+        json!({
+            "result": {
+                "contentItems": [
+                    { "type": "inputText", "text": "ok" },
+                    { "type": "inputImage", "imageUrl": "data:image/png;base64,AAAA" },
+                ],
+                "success": true,
+            }
+        })
+    );
+    let codex = Codex {
+        catalog: Arc::from("{}"),
+    };
+    assert_eq!(codex.note(None), "");
+    assert!(!codex.retools_saved());
+}
+
+#[tokio::test]
+async fn dynamic_tool_calls_run_in_parallel_and_reject_unknown_or_cancelled_calls() {
+    let def = |name: &str| {
+        ToolName::new(name).ok().map(|name| {
+            Arc::new(ToolDefinition::new(
+                name,
+                "desc",
+                json!({ "type": "object" }),
+            ))
+        })
+    };
+    let tools: Vec<Arc<ToolDefinition>> = ["read", "ns.tool"].into_iter().filter_map(def).collect();
+    let (tool_map, dynamic_tools) = build_dynamic_tools(&tools);
+
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let replies_seen = Received::default();
+    let seen_copy = replies_seen.clone();
+    let scripted = tokio::spawn(async move {
+        let (reader, mut writer) = tokio::io::split(theirs);
+        let mut lines = BufReader::new(reader).lines();
+        let mut tool_replies = 0usize;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            seen_copy
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(msg.clone());
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let mut out = Vec::new();
+            match msg.get("method").and_then(Value::as_str) {
+                Some("initialize") => out.push(json!({ "id": id, "result": { "userAgent": "x" } })),
+                Some("account/read") => {
+                    out.push(json!({ "id": id, "result": { "account": { "type": "chatgpt" } } }));
+                }
+                Some("thread/start") => {
+                    out.push(json!({ "id": id, "result": { "thread": { "id": "t1" } } }));
+                }
+                Some("turn/start") => {
+                    out.push(json!({ "id": id, "result": { "turn": { "id": "u1" } } }));
+                    // Two valid parallel calls (one remapped, one stringified args) + one unknown.
+                    out.push(json!({
+                        "id": 10,
+                        "method": "item/tool/call",
+                        "params": { "tool": "read", "arguments": { "path": "a.txt" } }
+                    }));
+                    out.push(json!({
+                        "id": 11,
+                        "method": "item/tool/call",
+                        "params": { "tool": "rig_tool_ns_tool", "arguments": "{\"k\":1}" }
+                    }));
+                    out.push(json!({
+                        "id": 12,
+                        "method": "item/tool/call",
+                        "params": { "tool": "missing", "arguments": {} }
+                    }));
+                }
+                None => {
+                    tool_replies += 1;
+                    if tool_replies == 3 {
+                        out.push(json!({
+                            "method": "turn/completed",
+                            "params": { "turn": { "status": "completed", "error": null } }
+                        }));
+                    }
+                }
+                _ => {}
+            }
+            for item in out {
+                if writer
+                    .write_all(format!("{item}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+
+    let (reader, writer) = tokio::io::split(ours);
+    let (events, mut reported) = mpsc::unbounded_channel();
+    let (call_tx, mut call_rx) = mpsc::unbounded_channel();
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel();
+    let codec = Codec::new(tool_map, call_tx, reply_tx);
+    let mut wire = Wire::with_codec(reader, writer, events, codec, Some(reply_rx));
+    let (prompts, prompted) = mpsc::unbounded_channel();
+    let _ = prompts.send(Prompt {
+        parts: vec![Part::Text("go".to_owned())],
+        effort: None,
+    });
+    drop(prompts);
+    let opening = Opening {
+        dir: "/session".into(),
+        system: String::new(),
+        model: "gpt-a".to_owned(),
+        resume: None,
+        dynamic_tools,
+    };
+
+    let answer_calls = async {
+        // Both parallel calls arrive before either is answered.
+        let first = call_rx.recv().await;
+        let second = call_rx.recv().await;
+        if let Some(call) = second {
+            assert_eq!(call.name, "ns.tool");
+            assert_eq!(call.arguments.get("k"), Some(&json!(1)));
+            // Drop second call's sender to verify cancellation produces success: false.
+            drop(call.answer);
+        }
+        if let Some(call) = first {
+            assert_eq!(call.name, "read");
+            assert_eq!(call.arguments.get("path"), Some(&json!("a.txt")));
+            let _ = call.answer.send(Outcome {
+                content: vec![Part::Text("contents".to_owned())],
+                is_error: false,
+            });
+        }
+    };
+
+    let (steers, stops) = (mpsc::unbounded_channel().1, mpsc::unbounded_channel().1);
+    let (ended, ()) = tokio::join!(
+        converse(&mut wire, opening, prompted, steers, stops),
+        answer_calls,
+    );
+    drop(wire);
+    let _ = scripted.await;
+
+    assert_eq!(ended, Ok(()));
+    assert_eq!(reported.try_recv(), Ok(Event::Saved("t1".to_owned())));
+    assert_eq!(reported.try_recv(), Ok(Event::Done(Ok(FinishReason::Stop))));
+
+    let seen = replies_seen.lock().unwrap_or_else(PoisonError::into_inner);
+    let reply_for = |id: u64| {
+        seen.iter()
+            .find(|m| m.get("method").is_none() && m.get("id").and_then(Value::as_u64) == Some(id))
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        reply_for(10).get("result"),
+        Some(
+            &json!({ "contentItems": [{ "type": "inputText", "text": "contents" }], "success": true })
+        )
+    );
+    assert_eq!(
+        reply_for(11).pointer("/result/success"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        reply_for(12).pointer("/result/success"),
+        Some(&json!(false))
     );
 }

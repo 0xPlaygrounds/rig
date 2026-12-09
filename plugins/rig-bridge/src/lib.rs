@@ -68,7 +68,6 @@ mod plugin {
     use rig_harness::rig_core::providers::anthropic;
     use rig_harness::rig_core::providers::registry::{ConnectError, ProviderId};
     use rig_harness::rig_core::serve::ErasedHandler;
-    use rig_harness::rig_tools::process::{Process, Spawn};
     use serde::Deserialize;
 
     use tokio::sync::mpsc;
@@ -76,7 +75,7 @@ mod plugin {
     use crate::BridgePlugin;
     use crate::acp::Acp;
     use crate::commands::{BridgeHandle, BridgeSignal, HarnessEntry};
-    use crate::harness::{Harness, Listed, Vendor};
+    use crate::harness::{Harness, Listed, Vendor, listed_reasoning, run_cli_probe};
     use crate::session::{Bridge, Model, reap_stale_dirs};
 
     /// How long a program has to list its models as the agent starts.
@@ -159,34 +158,16 @@ mod plugin {
 
                 // Discover installed harness model catalogs in parallel so startup
                 // stays bounded by a single `LISTING` timeout.
-                let (grok_out, agy_out, codex_out, muse_out, copilot_models) =
+                let cli_probes: [(&Path, &[&str]); 4] = [
+                    (&settings.grok, &["models"]),
+                    (&settings.antigravity, &["models"]),
+                    (&settings.codex, &["debug", "models"]),
+                    (&settings.muse, &["exec", "--list-models"]),
+                ];
+                let ([grok_out, agy_out, codex_out, muse_out], copilot_models) =
                     std::thread::scope(|scope| {
-                        let grok_h = scope.spawn(|| {
-                            listing(&processes, &settings.grok, &["models"], &scratch_root)
-                        });
-                        let agy_h = scope.spawn(|| {
-                            listing(
-                                &processes,
-                                &settings.antigravity,
-                                &["models"],
-                                &scratch_root,
-                            )
-                        });
-                        let codex_h = scope.spawn(|| {
-                            listing(
-                                &processes,
-                                &settings.codex,
-                                &["debug", "models"],
-                                &scratch_root,
-                            )
-                        });
-                        let muse_h = scope.spawn(|| {
-                            listing(
-                                &processes,
-                                &settings.muse,
-                                &["exec", "--list-models"],
-                                &scratch_root,
-                            )
+                        let handles = cli_probes.map(|(program, args)| {
+                            scope.spawn(|| listing(&processes, program, args, &scratch_root))
                         });
                         let copilot_h = scope.spawn(|| {
                             installed(&settings.copilot)
@@ -201,68 +182,13 @@ mod plugin {
                                 .unwrap_or_default()
                         });
                         (
-                            grok_h.join().unwrap_or_default(),
-                            agy_h.join().unwrap_or_default(),
-                            codex_h.join().unwrap_or_default(),
-                            muse_h.join().unwrap_or_default(),
+                            handles.map(|handle| handle.join().unwrap_or_default()),
                             copilot_h.join().unwrap_or_default(),
                         )
                     });
 
                 let mut models = world.get_resource_or_init::<Models>();
-                let mut file = |vendor: Vendor,
-                                program: &Path,
-                                harness: Arc<dyn Harness>,
-                                ids: Ids|
-                 -> HarnessEntry {
-                    let count = ProviderId::declare(vendor.as_str())
-                        .map(|pid| {
-                            let specs: Vec<ModelSpec> = match ids {
-                                Ids::Of(other) => models
-                                    .0
-                                    .catalog()
-                                    .iter()
-                                    .filter(|spec| spec.provider.vendor() == other)
-                                    .cloned()
-                                    .map(|mut spec| {
-                                        spec.provider = pid;
-                                        spec.pricing = None;
-                                        spec.reasoning =
-                                            enrich_reasoning(vendor, &spec.id, spec.reasoning);
-                                        spec
-                                    })
-                                    .collect(),
-                                Ids::Listed(listed) => listed
-                                    .into_iter()
-                                    .map(|item| spec(models.0.catalog(), vendor, pid, item))
-                                    .collect(),
-                            };
-                            let count = specs.len();
-                            if count > 0 {
-                                for spec in specs {
-                                    models.0.catalog_mut().insert(spec);
-                                }
-                                models.0.provide(
-                                    pid,
-                                    Provider {
-                                        bridge: bridge.clone(),
-                                        harness,
-                                        program: program.to_path_buf(),
-                                        vendor,
-                                    },
-                                );
-                            }
-                            count
-                        })
-                        .unwrap_or(0);
-                    HarnessEntry {
-                        vendor,
-                        program: installed(program),
-                        model_count: count,
-                    }
-                };
-                let listed =
-                    |ids: Vec<String>| Ids::Listed(ids.into_iter().map(Listed::id).collect());
+                let listed = |ids: Vec<String>| ids.into_iter().map(Listed::id).collect::<Vec<_>>();
                 let agy_models = crate::antigravity::models(&agy_out)
                     .into_iter()
                     .map(|(id, name)| Listed {
@@ -270,53 +196,110 @@ mod plugin {
                         ..Listed::id(id)
                     })
                     .collect();
-                let entries = vec![
-                    // Claude Code takes the ids of Anthropic's API.
-                    file(
+                let specs_for =
+                    |catalog: &Catalog, vendor: Vendor, items: Vec<Listed>| -> Vec<ModelSpec> {
+                        let Ok(pid) = ProviderId::declare(vendor.as_str()) else {
+                            return Vec::new();
+                        };
+                        items
+                            .into_iter()
+                            .map(|item| spec(catalog, vendor, pid, item))
+                            .collect()
+                    };
+                let catalog = models.0.catalog();
+                let claude_ready: Vec<ModelSpec> = catalog
+                    .iter()
+                    .filter(|spec| spec.provider.vendor() == anthropic::PROVIDER_NAME)
+                    .cloned()
+                    .map(|mut spec| {
+                        spec.pricing = None;
+                        spec.reasoning =
+                            enrich_reasoning(Vendor::ClaudeCode, &spec.id, spec.reasoning);
+                        spec
+                    })
+                    .collect();
+                let grok_specs = specs_for(
+                    catalog,
+                    Vendor::GrokBuild,
+                    listed(crate::grok::models(&grok_out)),
+                );
+                let agy_specs = specs_for(catalog, Vendor::Antigravity, agy_models);
+                let codex_built = crate::codex::Codex::new(&codex_out).map(|(codex, list)| {
+                    let specs = specs_for(catalog, Vendor::Codex, list);
+                    (Arc::new(codex) as Arc<dyn Harness>, specs)
+                });
+                let muse_specs = specs_for(
+                    catalog,
+                    Vendor::Muse,
+                    listed(crate::muse::models(&muse_out)),
+                );
+                let copilot_specs = specs_for(catalog, Vendor::Copilot, copilot_models);
+                let vendors: [(Vendor, &Path, Option<(Arc<dyn Harness>, Vec<ModelSpec>)>); 6] = [
+                    (
                         Vendor::ClaudeCode,
                         &settings.claude,
-                        Arc::new(crate::claude::Claude),
-                        Ids::Of(anthropic::PROVIDER_NAME),
+                        Some((Arc::new(crate::claude::Claude), claude_ready)),
                     ),
-                    file(
+                    (
                         Vendor::GrokBuild,
                         &settings.grok,
-                        Arc::new(Acp(Arc::new(crate::grok::Grok))),
-                        listed(crate::grok::models(&grok_out)),
+                        Some((Arc::new(Acp(Arc::new(crate::grok::Grok))), grok_specs)),
                     ),
-                    file(
+                    (
                         Vendor::Antigravity,
                         &settings.antigravity,
-                        Arc::new(Acp(Arc::new(crate::antigravity::Antigravity))),
-                        Ids::Listed(agy_models),
+                        Some((
+                            Arc::new(Acp(Arc::new(crate::antigravity::Antigravity))),
+                            agy_specs,
+                        )),
                     ),
-                    if let Some((codex, models_list)) = crate::codex::Codex::new(&codex_out) {
-                        file(
-                            Vendor::Codex,
-                            &settings.codex,
-                            Arc::new(codex),
-                            Ids::Listed(models_list),
-                        )
-                    } else {
-                        HarnessEntry {
-                            vendor: Vendor::Codex,
-                            program: installed(&settings.codex),
-                            model_count: 0,
-                        }
-                    },
-                    file(
+                    (Vendor::Codex, &settings.codex, codex_built),
+                    (
                         Vendor::Muse,
                         &settings.muse,
-                        Arc::new(crate::muse::Muse),
-                        listed(crate::muse::models(&muse_out)),
+                        Some((Arc::new(crate::muse::Muse), muse_specs)),
                     ),
-                    file(
+                    (
                         Vendor::Copilot,
                         &settings.copilot,
-                        Arc::new(Acp(Arc::new(crate::copilot::Copilot))),
-                        Ids::Listed(copilot_models),
+                        Some((
+                            Arc::new(Acp(Arc::new(crate::copilot::Copilot))),
+                            copilot_specs,
+                        )),
                     ),
                 ];
+                let entries: Vec<HarnessEntry> = vendors
+                    .into_iter()
+                    .map(|(vendor, program, built)| {
+                        let model_count = built
+                            .and_then(|(harness, specs)| {
+                                let pid = ProviderId::declare(vendor.as_str()).ok()?;
+                                let count = specs.len();
+                                if count > 0 {
+                                    for mut spec in specs {
+                                        spec.provider = pid;
+                                        models.0.catalog_mut().insert(spec);
+                                    }
+                                    models.0.provide(
+                                        pid,
+                                        Provider {
+                                            bridge: bridge.clone(),
+                                            harness,
+                                            program: program.to_path_buf(),
+                                            vendor,
+                                        },
+                                    );
+                                }
+                                Some(count)
+                            })
+                            .unwrap_or(0);
+                        HarnessEntry {
+                            vendor,
+                            program: installed(program),
+                            model_count,
+                        }
+                    })
+                    .collect();
                 (bridge, processes, entries, signal_tx, signal_rx)
             };
 
@@ -353,14 +336,6 @@ mod plugin {
         enrich_limits(catalog, vendor, spec)
     }
 
-    /// Where a harness's model ids come from.
-    enum Ids {
-        /// Another vendor's models in the catalog, under the same ids.
-        Of(&'static str),
-        /// Models reported by the program.
-        Listed(Vec<Listed>),
-    }
-
     /// What `program` prints when run with `args`; nothing when it is not
     /// installed, fails to start or takes too long. Runs in `scratch_root` so
     /// discovery never inspects the workspace or trips CLIs (like `muse`) that
@@ -374,17 +349,7 @@ mod plugin {
         let Some(program) = installed(program) else {
             return String::new();
         };
-        let mut command = processes.launcher().command(program);
-        command.args(args);
-        if scratch_root.is_dir() {
-            command.current_dir(scratch_root);
-            crate::harness::clear_nested_tmpdir(&mut command, scratch_root);
-        }
-        for (key, value) in crate::harness::PROBE_ENV {
-            command.env(key, value);
-        }
-        Process::start(command, Spawn::default())
-            .and_then(|process| process.output(Some(LISTING)))
+        run_cli_probe(processes, &program, args, &[], Some(scratch_root), LISTING)
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
             .unwrap_or_default()
     }
@@ -444,29 +409,18 @@ mod plugin {
                         Effort::Max,
                     ],
                 };
-                ReasoningSupport::Listed {
-                    levels,
-                    budget: None,
-                    can_disable: false,
-                    default,
-                }
+                listed_reasoning(levels, default)
             }
             Vendor::Codex | Vendor::Copilot => current,
             Vendor::GrokBuild => {
-                let levels = if id == "grok-4.5" {
-                    vec![Effort::Low, Effort::Medium, Effort::High]
-                } else {
-                    vec![Effort::Low, Effort::Medium, Effort::High, Effort::XHigh]
-                };
-                ReasoningSupport::Listed {
-                    levels,
-                    budget: None,
-                    can_disable: false,
-                    default: Some(Effort::High),
+                let mut levels = vec![Effort::Low, Effort::Medium, Effort::High];
+                if id != "grok-4.5" {
+                    levels.push(Effort::XHigh);
                 }
+                listed_reasoning(levels, Some(Effort::High))
             }
-            Vendor::Muse => ReasoningSupport::Listed {
-                levels: vec![
+            Vendor::Muse => listed_reasoning(
+                vec![
                     Effort::Minimal,
                     Effort::Low,
                     Effort::Medium,
@@ -474,10 +428,8 @@ mod plugin {
                     Effort::XHigh,
                     Effort::Max,
                 ],
-                budget: None,
-                can_disable: false,
-                default: Some(Effort::High),
-            },
+                Some(Effort::High),
+            ),
             Vendor::Antigravity => {
                 // Antigravity encodes effort in the model id itself (`-low`, `-high`, ...).
                 let default = [
@@ -488,12 +440,7 @@ mod plugin {
                 ]
                 .into_iter()
                 .find_map(|(suffix, effort)| id.ends_with(suffix).then_some(effort));
-                ReasoningSupport::Listed {
-                    levels: Vec::new(),
-                    budget: None,
-                    can_disable: false,
-                    default,
-                }
+                listed_reasoning(Vec::new(), default)
             }
         }
     }

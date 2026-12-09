@@ -288,7 +288,7 @@ fn a_result_after_a_stop_says_the_turn_was_stopped_and_no_line_stays_held() {
     let (taken, mut offered) = oneshot::channel();
     reader.offered.insert("late".to_owned(), taken);
     read(&mut reader, lifecycle("steer", "queued"));
-    reader.interrupt = Some("i1".to_owned());
+    reader.stop = super::StopState::Requested("i1".to_owned());
 
     // Once the program says it is stopping, the turn's end is the stop's.
     assert_eq!(read(&mut reader, stopping), Vec::new());
@@ -301,7 +301,7 @@ fn a_result_after_a_stop_says_the_turn_was_stopped_and_no_line_stays_held() {
         vec![Event::Done(Ok(FinishReason::Stop))]
     );
     // A turn whose failure was on its way before the program said so failed.
-    reader.interrupt = Some("i2".to_owned());
+    reader.stop = super::StopState::Requested("i2".to_owned());
     assert!(matches!(
         read(&mut reader, failed).as_slice(),
         [Event::Done(Err(_))]

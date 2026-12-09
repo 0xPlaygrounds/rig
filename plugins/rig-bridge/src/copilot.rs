@@ -16,7 +16,7 @@ use rig_harness::rig_core::completion::Effort;
 use serde_json::{Value, json};
 
 use crate::acp::{Agent, Opening, SERVER, config_option, set_effort_request};
-use crate::harness::{Listed, effort_wire, parse_effort};
+use crate::harness::{Listed, effort_wire, listed_reasoning, parse_effort, parse_reasoning_levels};
 use crate::rpc;
 use crate::session::Dir;
 
@@ -178,33 +178,15 @@ fn session_reasoning(result: &Value) -> ReasoningSupport {
     let Some(option) = config_option(result, "reasoning_effort") else {
         return ReasoningSupport::Unknown { default: None };
     };
-    let mut levels = Vec::new();
-    if let Some(items) = option.get("options").and_then(Value::as_array) {
-        for item in items {
-            if let Some(effort) = item
-                .get("value")
-                .and_then(Value::as_str)
-                .and_then(parse_effort)
-                && !levels.contains(&effort)
-            {
-                levels.push(effort);
-            }
-        }
-    }
     let default = option
         .get("currentValue")
         .and_then(Value::as_str)
         .and_then(parse_effort);
-    if levels.is_empty() {
-        ReasoningSupport::Unknown { default }
-    } else {
-        ReasoningSupport::Listed {
-            levels,
-            budget: None,
-            can_disable: false,
-            default,
-        }
-    }
+    parse_reasoning_levels(
+        option.get("options").and_then(Value::as_array),
+        "value",
+        default,
+    )
 }
 
 /// Extracts deduplicated models from a Copilot `session/new` response.
@@ -217,37 +199,31 @@ pub(crate) fn models_from_session(result: &Value) -> Vec<Listed> {
     };
     let base_reasoning = session_reasoning(result);
     let mut seen = HashSet::new();
-    let mut listed = Vec::new();
-    for entry in entries {
-        let Some(id) = entry.get("modelId").and_then(Value::as_str) else {
-            continue;
-        };
-        if id.is_empty() || !seen.insert(id.to_owned()) {
-            continue;
-        }
-        let name = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(id)
-            .to_owned();
-        let reasoning = if id == "auto" {
-            ReasoningSupport::Listed {
-                levels: Vec::new(),
-                budget: None,
-                can_disable: false,
-                default: None,
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("modelId")?.as_str()?;
+            if id.is_empty() || !seen.insert(id.to_owned()) {
+                return None;
             }
-        } else {
-            base_reasoning.clone()
-        };
-        listed.push(Listed {
-            name: Some(name),
-            reasoning,
-            ..Listed::id(id.to_owned())
-        });
-    }
-    listed
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id)
+                .to_owned();
+            let reasoning = if id == "auto" {
+                listed_reasoning(Vec::new(), None)
+            } else {
+                base_reasoning.clone()
+            };
+            Some(Listed {
+                name: Some(name),
+                reasoning,
+                ..Listed::id(id.to_owned())
+            })
+        })
+        .collect()
 }
 
 /// Discovers Copilot models via a short-lived `copilot --acp --stdio` probe

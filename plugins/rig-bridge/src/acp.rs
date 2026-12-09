@@ -16,8 +16,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::harness::{
-    ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, arm,
-    parse_effort, parse_usage, spawn, sum_io,
+    ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer,
+    ToolChannel, arm, parse_effort, parse_usage, spawn, spawn_driver, sum_io,
 };
 use crate::rpc::{
     Incoming, RpcError, Transport, incoming, method_not_found, parse_response, positive_u32,
@@ -89,8 +89,7 @@ pub(crate) trait Agent: Send + Sync + 'static {
     /// Whether an `agent_message_chunk` text fragment should be forwarded to
     /// Rig. Agents that emit CLI status banners as message chunks return
     /// `false` for those lines.
-    fn keep_text(&self, text: &str) -> bool {
-        let _ = text;
+    fn keep_text(&self, _text: &str) -> bool {
         true
     }
 
@@ -102,8 +101,7 @@ pub(crate) trait Agent: Send + Sync + 'static {
 
     /// Checks, once the session is open, that the agent runs as
     /// [`prepare`](Self::prepare) set it up.
-    fn opened(&self, opening: &Opening) -> Result<(), String> {
-        let _ = opening;
+    fn opened(&self, _opening: &Opening) -> Result<(), String> {
         Ok(())
     }
 
@@ -126,39 +124,34 @@ pub(crate) trait Agent: Send + Sync + 'static {
 
     /// The `_meta` of the `session/prompt` the client calls `prompt`, for
     /// an agent that names its prompts.
-    fn prompt_meta(&self, prompt: &str) -> Option<Value> {
-        let _ = prompt;
+    fn prompt_meta(&self, _prompt: &str) -> Option<Value> {
         None
     }
 
     /// The result of the prompt the client calls `prompt`, when the
     /// notification `method` with `params` is the agent's own word that it
     /// ended: some agents say so and leave the request unanswered.
-    fn ended(&self, method: &str, params: &Value, prompt: &str) -> Option<Value> {
-        let _ = (method, params, prompt);
+    fn ended(&self, _method: &str, _params: &Value, _prompt: &str) -> Option<Value> {
         None
     }
 
     /// The token counters of one inference, when the notification `method`
     /// with `params` is the agent's own report of them. An agent that
     /// reports none is counted by its prompt results, a turn at a time.
-    fn counted(&self, method: &str, params: &Value) -> Option<Usage> {
-        let _ = (method, params);
+    fn counted(&self, _method: &str, _params: &Value) -> Option<Usage> {
         None
     }
 
     /// How the agent that answered `initialize` with `started` takes
     /// `parts` as a user message for the prompt it is answering. The
     /// protocol has no way: `None` unless the agent has one of its own.
-    fn steer(&self, started: &Value, session: &str, parts: &[Part]) -> Option<Steering> {
-        let _ = (started, session, parts);
+    fn steer(&self, _started: &Value, _session: &str, _parts: &[Part]) -> Option<Steering> {
         None
     }
 
     /// Whether `result`, the answer to a [`Steering::Request`], says the
     /// agent holds the message for its running prompt.
-    fn steered(&self, result: &Value) -> bool {
-        let _ = result;
+    fn steered(&self, _result: &Value) -> bool {
         true
     }
 }
@@ -181,10 +174,6 @@ impl<A: Agent> Harness for Acp<A> {
         self.0.note(project)
     }
 
-    fn relists(&self) -> bool {
-        self.0.relists()
-    }
-
     fn retools_saved(&self) -> bool {
         self.0.retools_saved()
     }
@@ -204,14 +193,15 @@ impl<A: Agent> Harness for Acp<A> {
             mcp,
             tools,
         } = launch;
+        let (entry, calls) = mcp.open(Arc::clone(tools))?;
         let opening = Opening {
             dir: dir.to_path_buf(),
             resume: resume.map(str::to_owned),
             system: system.to_owned(),
             model: model.to_owned(),
             effort,
-            mcp_url: mcp.url().to_owned(),
-            mcp_token: mcp.token().to_owned(),
+            mcp_url: entry.url().to_owned(),
+            mcp_token: entry.token().to_owned(),
             tools: tools
                 .iter()
                 .map(|tool| tool.name.as_str().to_owned())
@@ -220,22 +210,23 @@ impl<A: Agent> Harness for Acp<A> {
         command.current_dir(dir);
         self.0.prepare(&mut command, &opening)?;
         let (process, pipes) = spawn(command)?;
-        let (running, ends) = arm(process, pipes.stderr);
+        let (running, ends) = arm(
+            process,
+            pipes.stderr,
+            ToolChannel::mcp(entry, calls, self.0.relists()),
+        );
         let agent = self.0.clone();
-        tokio::spawn(async move {
-            let name = agent.name();
-            let mut peer = Peer::new(pipes.stdout, pipes.stdin, ends.events.clone(), agent);
-            let run = converse(
+        let events = ends.events.clone();
+        spawn_driver(agent.name(), ends.stderr, ends.events, async move {
+            let mut peer = Peer::new(pipes.stdout, pipes.stdin, events, agent);
+            converse(
                 &mut peer,
                 opening,
                 ends.prompted,
                 ends.steered,
                 ends.stopped,
-            );
-            if let Err(why) = run.await {
-                let why = ends.stderr.explain(&format!("{name}: {why}")).await;
-                let _ = ends.events.send(Event::Done(Err(why)));
-            }
+            )
+            .await
         });
         Ok(running)
     }
@@ -304,6 +295,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
         }
     }
 
+    /// Returns the synthetic prompt completion payload if `message` is an
+    /// agent-specific notification ending the active prompt.
+    fn prompt_ended(&self, message: &Value) -> Option<Value> {
+        let prompt = self.prompt.as_deref()?;
+        let method = message.get("method")?.as_str()?;
+        let params = message.get("params").unwrap_or(&Value::Null);
+        self.agent.ended(method, params, prompt)
+    }
+
     /// Sends a request and waits for its answer, handling what the agent
     /// sends meanwhile.
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -313,12 +313,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
             let answers = message.get("method").is_none()
                 && message.get("id").and_then(Value::as_u64) == Some(id);
             if !answers {
-                let ended = self.prompt.as_deref().and_then(|prompt| {
-                    let method = message.get("method")?.as_str()?;
-                    let params = message.get("params").unwrap_or(&Value::Null);
-                    self.agent.ended(method, params, prompt)
-                });
-                if let Some(result) = ended {
+                if let Some(result) = self.prompt_ended(&message) {
                     return Ok(result);
                 }
                 self.incoming(&message).await?;
@@ -341,11 +336,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
         steers: &mut mpsc::UnboundedReceiver<Steer>,
         (turn, stopped, stops): (u64, &mut u64, &mut mpsc::UnboundedReceiver<u64>),
     ) -> Result<Value, RpcError> {
-        let send = self.transport.send_request("session/prompt", asked, true);
-        let mut id = send.await?;
-        // The steer the agent has not answered: its request's id, who waits
-        // to hear of it, and whether it is a prompt.
-        let mut steering: Option<(u64, oneshot::Sender<Result<(), String>>, bool)> = None;
+        enum PendingSteer {
+            Request(u64, oneshot::Sender<Result<(), String>>),
+            Prompt(u64, oneshot::Sender<Result<(), String>>),
+        }
+        let mut id = self
+            .transport
+            .send_request("session/prompt", asked, true)
+            .await?;
+        let mut steering: Option<PendingSteer> = None;
         let mut cancelled = turn <= *stopped;
         loop {
             if std::mem::take(&mut cancelled) {
@@ -364,22 +363,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                     continue;
                 }
                 Some(steer) = steers.recv(), if steering.is_none() => {
-                    let (method, params, prompt) =
-                        match self.agent.steer(&self.started, session, &steer.parts) {
-                            Some(Steering::Request(method, params)) => (method, params, false),
-                            Some(Steering::Prompt) => {
-                                let prompt = blocks(&steer.parts);
-                                let asked = json!({ "sessionId": session, "prompt": prompt });
-                                ("session/prompt", asked, true)
-                            }
-                            None => {
-                                let name = self.agent.name();
-                                let _ = steer.taken.send(Err(format!("{name} takes none")));
-                                continue;
-                            }
-                        };
-                    let send = self.transport.send_request(method, params, true);
-                    steering = Some((send.await?, steer.taken, prompt));
+                    steering = Some(match self.agent.steer(&self.started, session, &steer.parts) {
+                        Some(Steering::Request(method, params)) => PendingSteer::Request(
+                            self.transport.send_request(method, params, true).await?,
+                            steer.taken,
+                        ),
+                        Some(Steering::Prompt) => {
+                            let asked = json!({ "sessionId": session, "prompt": blocks(&steer.parts) });
+                            PendingSteer::Prompt(
+                                self.transport.send_request("session/prompt", asked, true).await?,
+                                steer.taken,
+                            )
+                        }
+                        None => {
+                            let _ = steer.taken.send(Err(format!("{} takes none", self.agent.name())));
+                            continue;
+                        }
+                    });
                     continue;
                 }
             };
@@ -391,7 +391,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
             if answers == Some(id) {
                 match (steering.take(), parse_response(&message)) {
                     // The agent ended this prompt to go on under the next.
-                    (Some((next, taken, true)), Ok(result)) => {
+                    (Some(PendingSteer::Prompt(next, taken)), Ok(result)) => {
                         self.count(&result);
                         let _ = taken.send(Ok(()));
                         id = next;
@@ -400,22 +400,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Peer<R, W> {
                     (_, result) => return result,
                 }
             }
-            if let Some((_, taken, prompt)) =
-                steering.take_if(|(steer, ..)| answers == Some(*steer))
-            {
+            if let Some(pending) = steering.take_if(|steer| match steer {
+                PendingSteer::Request(sid, _) | PendingSteer::Prompt(sid, _) => {
+                    answers == Some(*sid)
+                }
+            }) {
+                let (taken, is_prompt) = match pending {
+                    PendingSteer::Prompt(_, taken) => (taken, true),
+                    PendingSteer::Request(_, taken) => (taken, false),
+                };
                 let _ = taken.send(match parse_response(&message) {
-                    Ok(result) if prompt || self.agent.steered(&result) => Ok(()),
+                    Ok(result) if is_prompt || self.agent.steered(&result) => Ok(()),
                     Ok(_) => Err(format!("{} did not take the message", self.agent.name())),
                     Err(refused) => Err(refused.to_string()),
                 });
                 continue;
             }
-            let ended = self.prompt.as_deref().and_then(|prompt| {
-                let method = message.get("method")?.as_str()?;
-                let params = message.get("params").unwrap_or(&Value::Null);
-                self.agent.ended(method, params, prompt)
-            });
-            if let Some(result) = ended {
+            if let Some(result) = self.prompt_ended(&message) {
                 return Ok(result);
             }
             self.incoming(&message).await?;
@@ -795,17 +796,19 @@ pub(crate) fn config_option<'a>(opened: &'a Value, id: &str) -> Option<&'a Value
         .find(|opt| opt.get("id").and_then(Value::as_str) == Some(id))
 }
 
+/// Finds `model` in `session/new`'s `models.availableModels`.
+fn available_model<'a>(opened: &'a Value, model: &str) -> Option<&'a Value> {
+    opened
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model))
+}
+
 /// Inspects `session/new` metadata for whether the session supports runtime
 /// `reasoning_effort` configuration and what its unmodified default effort is.
 fn session_effort_config(opened: &Value, model: &str) -> EffortConfig {
-    let model_default = opened
-        .pointer("/models/availableModels")
-        .and_then(Value::as_array)
-        .and_then(|models| {
-            models
-                .iter()
-                .find(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model))
-        })
+    let model_default = available_model(opened, model)
         .and_then(|entry| entry.pointer("/_meta/reasoningEfforts"))
         .and_then(Value::as_array)
         .and_then(|efforts| {
@@ -836,27 +839,16 @@ fn session_effort_config(opened: &Value, model: &str) -> EffortConfig {
 /// Extracts a model's declared context window from `session/new` metadata
 /// (`models.availableModels[*]._meta.totalContextTokens`), when present.
 fn model_context_window(opened: &Value, model: &str) -> Option<u32> {
-    positive_u32(
-        opened
-            .pointer("/models/availableModels")
-            .and_then(Value::as_array)?
-            .iter()
-            .find(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model))?
-            .pointer("/_meta/totalContextTokens"),
-    )
+    positive_u32(available_model(opened, model)?.pointer("/_meta/totalContextTokens"))
 }
 
 /// One step of counters that count a whole session: the totals to keep, and
 /// what `current` adds to `prev`. A counter `current` leaves out keeps its
-/// total. A total `current` leaves out is the sum of its input and output,
-/// and the step's total is what the totals grew by, so a result that
-/// reports only some counters is not counted twice. Primary counters that
-/// went down (a backend reset, or a change to per-turn reporting), or the
-/// total where `current` has neither, start the totals over at `current`,
-/// which is the step: no counter from before the reset is kept.
+/// total. Primary counters that went down (a backend reset, or a change to
+/// per-turn reporting), or the total where `current` has neither, start the
+/// totals over at `current`, which is the step.
 fn step_cumulative(prev: Usage, mut current: Usage) -> (Usage, Usage) {
-    let decreased =
-        |cur: Option<u64>, old: Option<u64>| matches!((cur, old), (Some(c), Some(o)) if c < o);
+    let decreased = |cur, old| matches!((cur, old), (Some(c), Some(o)) if c < o);
     let primary = current.input_tokens.or(current.output_tokens).is_some();
     current.total_tokens = current
         .total_tokens
@@ -867,28 +859,27 @@ fn step_cumulative(prev: Usage, mut current: Usage) -> (Usage, Usage) {
     {
         return (current, current);
     }
-    let sub = |cur: Option<u64>, old: Option<u64>| cur.map(|c| c.saturating_sub(old.unwrap_or(0)));
-    let mut delta = Usage::new();
-    delta.input_tokens = sub(current.input_tokens, prev.input_tokens);
-    delta.output_tokens = sub(current.output_tokens, prev.output_tokens);
-    delta.cached_input_tokens = sub(current.cached_input_tokens, prev.cached_input_tokens);
-    delta.cache_creation_input_tokens = sub(
+    let step = |cur: Option<u64>, old: Option<u64>| {
+        (cur.or(old), cur.map(|c| c.saturating_sub(old.unwrap_or(0))))
+    };
+    let (mut totals, mut delta) = (current, Usage::new());
+    (totals.input_tokens, delta.input_tokens) = step(current.input_tokens, prev.input_tokens);
+    (totals.output_tokens, delta.output_tokens) = step(current.output_tokens, prev.output_tokens);
+    (totals.cached_input_tokens, delta.cached_input_tokens) =
+        step(current.cached_input_tokens, prev.cached_input_tokens);
+    (
+        totals.cache_creation_input_tokens,
+        delta.cache_creation_input_tokens,
+    ) = step(
         current.cache_creation_input_tokens,
         prev.cache_creation_input_tokens,
     );
-    delta.reasoning_tokens = sub(current.reasoning_tokens, prev.reasoning_tokens);
+    (totals.reasoning_tokens, delta.reasoning_tokens) =
+        step(current.reasoning_tokens, prev.reasoning_tokens);
+    totals.total_tokens = current.total_tokens.or(prev.total_tokens);
     delta.total_tokens = match (current.total_tokens, prev.total_tokens) {
         (Some(cur), Some(old)) => Some(cur.saturating_sub(old)),
         _ => sum_io(delta.input_tokens, delta.output_tokens).or(current.total_tokens),
     };
-    let mut totals = current;
-    totals.input_tokens = current.input_tokens.or(prev.input_tokens);
-    totals.output_tokens = current.output_tokens.or(prev.output_tokens);
-    totals.cached_input_tokens = current.cached_input_tokens.or(prev.cached_input_tokens);
-    totals.cache_creation_input_tokens = current
-        .cache_creation_input_tokens
-        .or(prev.cache_creation_input_tokens);
-    totals.reasoning_tokens = current.reasoning_tokens.or(prev.reasoning_tokens);
-    totals.total_tokens = current.total_tokens.or(prev.total_tokens);
     (totals, delta)
 }

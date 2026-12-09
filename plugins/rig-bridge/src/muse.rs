@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rig_harness::rig_core::completion::{FinishReason, Usage};
@@ -15,8 +16,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::harness::{
-    Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, arm,
-    clear_nested_tmpdir, env_path, link, note, spawn, sum_io,
+    Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, arm,
+    clear_nested_tmpdir, env_path, link_auth, note, spawn, spawn_driver, sum_io,
 };
 use crate::rpc::{RpcCodec, RpcError, method_not_found};
 
@@ -62,8 +63,9 @@ impl Harness for Muse {
             model,
             effort: _,
             mcp,
-            tools: _,
+            tools,
         } = launch;
+        let (entry, calls) = mcp.open(Arc::clone(tools))?;
         let xdg_config = dir.join("xdg_config");
         let muse_config = xdg_config.join("muse");
         let xdg_data = dir.join("xdg_data");
@@ -72,10 +74,7 @@ impl Harness for Muse {
             .and_then(|()| std::fs::create_dir_all(&xdg_data))
             .and_then(|()| std::fs::create_dir_all(&xdg_state))
             .map_err(|why| format!("could not write the session's files: {why}"))?;
-        if let Some(auth) = signed_in().filter(|auth| auth.is_file()) {
-            link(&auth, &muse_config.join("auth.json"))
-                .map_err(|why| format!("could not reach the sign-in: {why}"))?;
-        }
+        link_auth(signed_in(), &muse_config.join("auth.json"))?;
         command
             .current_dir(dir)
             .args([
@@ -97,27 +96,25 @@ impl Harness for Muse {
             command.env_remove(name);
         }
         let (process, pipes) = spawn(command)?;
-        let (running, ends) = arm(process, pipes.stderr);
         let opening = Opening {
             system: system.to_owned(),
             model: model.to_owned(),
             resume: resume.map(str::to_owned),
-            mcp_url: mcp.url().to_owned(),
-            mcp_token: mcp.token().to_owned(),
+            mcp_url: entry.url().to_owned(),
+            mcp_token: entry.token().to_owned(),
         };
-        tokio::spawn(async move {
-            let mut wire = Wire::new(pipes.stdout, pipes.stdin, ends.events.clone());
-            let run = converse(
+        let (running, ends) = arm(process, pipes.stderr, ToolChannel::mcp(entry, calls, true));
+        let events = ends.events.clone();
+        spawn_driver("muse", ends.stderr, ends.events, async move {
+            let mut wire = Wire::new(pipes.stdout, pipes.stdin, events);
+            converse(
                 &mut wire,
                 opening,
                 ends.prompted,
                 ends.steered,
                 ends.stopped,
-            );
-            if let Err(why) = run.await {
-                let why = ends.stderr.explain(&format!("muse: {why}")).await;
-                let _ = ends.events.send(Event::Done(Err(why)));
-            }
+            )
+            .await
         });
         Ok(running)
     }
@@ -169,9 +166,9 @@ impl RpcCodec for Codec {
     const VERSIONED: bool = true;
 
     /// Refuses unexpected server requests (`userInput/request` or non-Rig approvals).
-    fn decide(&self, method: &str, params: &Value) -> Value {
+    fn decide(&mut self, _: &Value, method: &str, params: &Value) -> Option<Value> {
         if method != "approval/request" {
-            return method_not_found(method);
+            return Some(method_not_found(method));
         }
         let tool = params
             .pointer("/subject/tool")
@@ -192,10 +189,10 @@ impl RpcCodec for Codec {
             })
             .and_then(|choice| choice.get("choiceId"))
             .and_then(Value::as_str);
-        match choice {
+        Some(match choice {
             Some(choice_id) => json!({ "result": { "choiceId": choice_id } }),
             None => json!({ "error": { "code": -32000, "message": "approval declined" } }),
-        }
+        })
     }
 
     fn step(&mut self, method: &str, params: &Value) -> Vec<Event> {
@@ -369,28 +366,11 @@ where
     .map_err(|_| "it did not finish starting in time".to_owned())??;
 
     let _ = wire.events.send(Event::Saved(session_id.clone()));
-
-    // The number of the prompt being answered, and of the last one stopped.
     let (mut turn, mut stopped) = (0u64, 0u64);
-    loop {
-        // A prompt is taken before a stop, which may be the one for it. A
-        // stop with no turn running is for one that is over, or for a
-        // prompt that is only now on its way: that one is stopped once it
-        // has started, so that the program has it.
-        let prompt = loop {
-            tokio::select! {
-                biased;
-                prompt = prompts.recv() => break prompt,
-                Some(steer) = steers.recv() => {
-                    let _ = steer.taken.send(Err("no turn is running".to_owned()));
-                }
-                Some(stop) = stops.recv() => stopped = stopped.max(stop),
-                msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
-            }
-        };
-        let Some(prompt) = prompt else {
-            return Ok(());
-        };
+    while let Some(prompt) = wire
+        .next_prompt(&mut prompts, &mut steers, &mut stops, &mut stopped)
+        .await?
+    {
         turn += 1;
         let mut interrupt = turn <= stopped;
         let mut params = json!({
@@ -405,10 +385,10 @@ where
         let started = match wire.request("turn/start", params).await {
             Ok(started) => started,
             Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
-            // The session is as it was: the next prompt may well start.
             Err(refused) => {
-                let why = format!("the turn did not start: {refused}");
-                let _ = wire.events.send(Event::Refused(why));
+                let _ = wire
+                    .events
+                    .send(Event::Refused(format!("the turn did not start: {refused}")));
                 continue;
             }
         };
@@ -416,36 +396,38 @@ where
             if let Some(done) = wire.codec.ended.take() {
                 break done;
             }
-            // The turn then completes as cancelled.
             if std::mem::take(&mut interrupt) {
                 let mut asked = json!({ "commandId": uuidv7(), "sessionId": session_id });
                 if let (Some(id), Some(asked)) = (started.get("turnId"), asked.as_object_mut()) {
                     asked.insert("turnId".to_owned(), id.clone());
                 }
-                let _ = wire.request("turn/interrupt", asked).await;
+                if let Err(RpcError::Closed) = wire.request("turn/interrupt", asked).await {
+                    return Err(RpcError::Closed.into());
+                }
                 continue;
             }
             tokio::select! {
-                msg = wire.next_message() => { wire.handle(&msg?, None).await?; }
+                biased;
+                Some(stop) = stops.recv() => {
+                    stopped = stopped.max(stop);
+                    interrupt = stop == turn;
+                }
+                event = wire.next() => { wire.process(event?, None).await?; }
                 Some(steer) = steers.recv() => {
                     let taken = match started.get("turnId").and_then(Value::as_str) {
-                        Some(turn) => {
-                            let steered = json!({
+                        Some(turn) => wire
+                            .request("turn/steer", json!({
                                 "commandId": uuidv7(),
                                 "sessionId": session_id,
                                 "expectedTurnId": turn,
                                 "input": input(&steer.parts),
-                            });
-                            let steered = wire.request("turn/steer", steered).await;
-                            steered.map(drop).map_err(String::from)
-                        }
+                            }))
+                            .await
+                            .map(drop)
+                            .map_err(String::from),
                         None => Err("the turn has no id".to_owned()),
                     };
                     let _ = steer.taken.send(taken);
-                }
-                Some(stop) = stops.recv() => {
-                    stopped = stopped.max(stop);
-                    interrupt = stop == turn;
                 }
             }
         };
@@ -453,16 +435,17 @@ where
             return Ok(());
         }
     }
+    Ok(())
 }
 
 /// The model ids `muse exec --list-models` prints, skipping diagnostic lines.
 pub(crate) fn models(listing: &str) -> Vec<String> {
     let mut ids = Vec::new();
-    for line in listing.lines() {
-        let id = line.trim();
-        if id.is_empty() || id.contains(char::is_whitespace) || id.contains(':') {
-            continue;
-        }
+    for id in listing
+        .lines()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace) && !id.contains(':'))
+    {
         if !ids.iter().any(|seen| seen == id) {
             ids.push(id.to_owned());
         }
