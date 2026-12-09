@@ -17,13 +17,8 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostToWorker {
     /// Runs `code` once, the worker being [`WorkerToHost::Ready`], with
-    /// `tools` callable as `tools.<name>(args)`. `timeout_ms` is the wall
-    /// clock time the host gives it; the host enforces it.
-    Exec {
-        code: String,
-        tools: Vec<String>,
-        timeout_ms: u64,
-    },
+    /// `tools` callable as `tools.<name>(args)`.
+    Exec { code: String, tools: Vec<String> },
     /// The answer to the tool call `id`.
     ToolReply { id: u64, result: ToolReply },
     /// Stop now: the host is about to kill the worker.

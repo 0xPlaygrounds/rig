@@ -2,10 +2,11 @@ use serde_json::json;
 
 use super::*;
 
-/// A running bridge for `code` with the tools `read` and `run_js`, the
-/// worker ready and `Exec` sent.
+/// A running bridge for `code` with the tool `read` and every code mode,
+/// the worker ready and `Exec` sent, offering `read` alone.
 fn running(limits: Limits) -> Option<Bridge> {
-    let tools = vec!["read".to_owned(), RUN_JS.to_owned()];
+    let tools = ["read", "run_js", "run_rust", "run_steel"].map(str::to_owned);
+    let tools = tools.to_vec();
     let mut bridge = Bridge::new(limits, "return 1".to_owned(), tools).ok()?;
     let exec = bridge.on_message(r#"{"type":"ready"}"#);
     let sent = matches!(exec.as_slice(), [Action::Post(HostToWorker::Exec { tools, .. })] if tools == &["read"]);
@@ -96,13 +97,15 @@ fn a_forged_reused_or_skipped_id_ends_the_run() {
 }
 
 #[test]
-fn run_js_and_tools_it_was_not_given_are_refused_to_the_program() {
+fn code_modes_and_tools_it_was_not_given_are_refused_to_the_program() {
     let bridge = running(Limits::default());
     assert!(bridge.is_some());
     let Some(mut bridge) = bridge else { return };
-    let recursive = refusal(&bridge.on_message(&call(1, RUN_JS)), 1);
-    assert_eq!(recursive, Some(format!("a program cannot call {RUN_JS}")));
-    let unknown = refusal(&bridge.on_message(&call(2, "shell")), 2);
+    for (id, tool) in [(1, "run_js"), (2, "run_steel"), (3, "run_rust")] {
+        let nested = refusal(&bridge.on_message(&call(id, tool)), id);
+        assert_eq!(nested, Some(format!("a program cannot call {tool}")));
+    }
+    let unknown = refusal(&bridge.on_message(&call(4, "shell")), 4);
     assert_eq!(unknown, Some("`shell` is not one of your tools".to_owned()));
     assert_eq!(bridge.in_flight(), 0);
     assert!(!bridge.is_ended());
@@ -190,6 +193,36 @@ fn a_malformed_oversized_early_or_contradictory_message_ends_the_run() {
 }
 
 #[test]
+fn a_failure_before_ready_keeps_the_browsers_reason() {
+    let booting = || Bridge::new(Limits::default(), String::new(), Vec::new()).ok();
+    let failed =
+        r#"{"type":"done","ok":false,"value":null,"error":"worker error: blocked by CSP"}"#;
+    let mut bridge = booting();
+    let actions = bridge.as_mut().map(|bridge| bridge.on_message(failed));
+    let reason = "worker error: blocked by CSP".to_owned();
+    assert_eq!(
+        actions.as_deref(),
+        Some([Action::End(Ended::Threw(reason.clone()))].as_slice())
+    );
+    let text = bridge
+        .map(|bridge| bridge.result(&Ended::Threw(reason.clone())))
+        .map(|result| result.output().render());
+    assert!(text.is_some_and(|text| text.contains(&reason)));
+    for early in [
+        r#"{"type":"done","ok":true,"value":"a","error":null}"#,
+        r#"{"type":"log","text":"a"}"#,
+    ] {
+        let mut bridge = booting();
+        let actions = bridge.as_mut().map(|bridge| bridge.on_message(early));
+        assert_eq!(
+            actions.as_deref().and_then(broke),
+            Some(&Violation::NotReady),
+            "{early}"
+        );
+    }
+}
+
+#[test]
 fn code_over_its_limit_never_runs() {
     let limits = Limits {
         max_code_bytes: 4,
@@ -200,29 +233,39 @@ fn code_over_its_limit_never_runs() {
 }
 
 #[test]
-fn the_log_and_the_value_are_cut_on_a_character_boundary() {
+fn the_whole_output_fits_its_limit_on_a_character_boundary() {
+    let value = "é".repeat(40);
+    for most in [0, 1, 5, 30, 64, 200] {
+        let limits = Limits {
+            max_output_bytes: most,
+            ..Limits::default()
+        };
+        let bridge = running(limits);
+        assert!(bridge.is_some());
+        let Some(mut bridge) = bridge else { return };
+        for text in ["ab", "édé", &"x".repeat(300)] {
+            bridge.on_message(&json!({ "type": "log", "text": text }).to_string());
+        }
+        for ended in [Ended::Returned(value.clone()), Ended::Threw(value.clone())] {
+            let text = bridge.result(&ended).output().render();
+            assert!(text.len() <= most, "{most}: {} bytes: {text}", text.len());
+            assert!(!text.contains('\u{FFFD}'), "{text}");
+        }
+    }
     let limits = Limits {
-        max_output_bytes: 5,
+        max_output_bytes: 200,
         ..Limits::default()
     };
     let bridge = running(limits);
     assert!(bridge.is_some());
     let Some(mut bridge) = bridge else { return };
-    for text in ["ab", "édé", "ignored"] {
-        bridge.on_message(&json!({ "type": "log", "text": text }).to_string());
-    }
-    let done = r#"{"type":"done","ok":true,"value":"ééé","error":null}"#;
-    let ended = bridge.on_message(done);
-    let ended = match ended.as_slice() {
-        [Action::End(ended)] => Some(ended.clone()),
-        _ => None,
-    };
-    assert_eq!(ended, Some(Ended::Returned("ééé".to_owned())));
-    let result = bridge.result(&Ended::Returned("ééé".to_owned()));
-    let text = result.output().render();
-    assert!(result.is_success());
-    assert!(text.contains("ab\né\n[log cut at 5 bytes]"), "{text}");
-    assert!(text.contains("éé\n[cut at 5 bytes]"), "{text}");
+    bridge.on_message(&json!({ "type": "log", "text": "x".repeat(300) }).to_string());
+    let text = bridge.result(&Ended::Returned("the value".to_owned()));
+    let text = text.output().render();
+    assert!(
+        text.starts_with("Logged:\nxxx") && text.contains("cut") && text.ends_with("\n\nthe value"),
+        "the value is kept past a long log: {text}"
+    );
 }
 
 #[test]

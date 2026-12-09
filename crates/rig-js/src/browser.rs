@@ -6,15 +6,15 @@
 
 use std::time::Duration;
 
-use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use async_channel::{Receiver, TrySendError};
 use js_sys::{Array, Promise};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{HtmlIFrameElement, MessageChannel, MessageEvent, MessagePort};
+use web_sys::{HtmlIFrameElement, MessageChannel, MessageEvent, MessagePort, Window};
 
+use crate::bridge::Limits;
 use crate::{JsWorker, SpawnWorker, WORKER_BOOTSTRAP, WorkerError};
 
 /// What the iframe may do: run its inline relay, `eval` (the program is
@@ -26,12 +26,16 @@ const CSP: &str = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 
 /// The iframe's script: starts the worker and relays its messages.
 const RELAY: &str = include_str!("sandbox_relay.js");
 
+/// Messages from the worker waiting for the host. The host reads each as it
+/// comes, so only a worker that floods it fills this; the run then ends.
+const QUEUED: usize = 128;
+
 /// Starts a sandboxed iframe and worker per run.
 pub(crate) struct SandboxedWorkers;
 
 impl SpawnWorker for SandboxedWorkers {
-    fn spawn(&self) -> Result<Box<dyn JsWorker>, WorkerError> {
-        SandboxedWorker::start()
+    fn spawn(&self, limits: &Limits) -> Result<Box<dyn JsWorker>, WorkerError> {
+        SandboxedWorker::start(limits.max_message_bytes)
             .map(|worker| Box::new(worker) as Box<dyn JsWorker>)
             .map_err(|error| WorkerError::Start(describe(&error)))
     }
@@ -41,13 +45,16 @@ impl SpawnWorker for SandboxedWorkers {
 struct SandboxedWorker {
     iframe: Option<HtmlIFrameElement>,
     port: MessagePort,
-    received: UnboundedReceiver<String>,
+    received: Receiver<String>,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
     _on_load: Closure<dyn FnMut()>,
 }
 
 impl SandboxedWorker {
-    fn start() -> Result<Self, JsValue> {
+    /// Starts a run's iframe and worker. A message over `max_message_bytes`,
+    /// or one more than the queue holds, closes the channel, which ends the
+    /// run, rather than be kept.
+    fn start(max_message_bytes: usize) -> Result<Self, JsValue> {
         let document = web_sys::window()
             .and_then(|window| window.document())
             .ok_or_else(|| JsValue::from_str("no document"))?;
@@ -63,16 +70,23 @@ impl SandboxedWorker {
         ));
         let channel = MessageChannel::new()?;
         let port = channel.port1();
-        let (sender, received) = unbounded();
+        let (sender, received) = async_channel::bounded(QUEUED);
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
-            if let Some(text) = event.data().as_string() {
-                sender.unbounded_send(text).ok();
+            let Some(text) = event.data().as_string() else {
+                return;
+            };
+            if text.len() > max_message_bytes
+                || matches!(sender.try_send(text), Err(TrySendError::Full(_)))
+            {
+                sender.close();
             }
         });
         port.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         let theirs = channel.port2();
         let loaded = iframe.clone();
         let on_load = Closure::<dyn FnMut()>::new(move || {
+            // The port goes once: a reload of the iframe gets nothing.
+            loaded.set_onload(None);
             if let Some(window) = loaded.content_window() {
                 let source = JsValue::from_str(WORKER_BOOTSTRAP);
                 window
@@ -103,21 +117,26 @@ impl JsWorker for SandboxedWorker {
     }
 
     fn next(&mut self) -> WasmBoxedFuture<'_, Option<String>> {
-        Box::pin(self.received.next())
+        Box::pin(async move { self.received.recv().await.ok() })
     }
 
-    fn sleep(&self, duration: Duration) -> WasmBoxedFuture<'static, ()> {
+    fn sleep(&self, duration: Duration) -> Result<WasmBoxedFuture<'static, ()>, WorkerError> {
+        let window =
+            web_sys::window().ok_or_else(|| WorkerError::Start("no window to time".to_owned()))?;
         let millis = i32::try_from(duration.as_millis()).unwrap_or(i32::MAX);
-        let timer = Promise::new(&mut |resolve, _| {
-            if let Some(window) = web_sys::window() {
-                window
-                    .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis)
-                    .ok();
-            }
+        let mut set = Err(JsValue::UNDEFINED);
+        let fired = Promise::new(&mut |resolve, _| {
+            set = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, millis);
         });
-        Box::pin(async move {
-            JsFuture::from(timer).await.ok();
-        })
+        let handle = set.map_err(|error| WorkerError::Start(describe(&error)))?;
+        let mut timer = Timer {
+            window,
+            handle,
+            fired: JsFuture::from(fired),
+        };
+        Ok(Box::pin(async move {
+            (&mut timer.fired).await.ok();
+        }))
     }
 
     fn terminate(&mut self) {
@@ -136,6 +155,19 @@ impl JsWorker for SandboxedWorker {
 impl Drop for SandboxedWorker {
     fn drop(&mut self) {
         self.terminate();
+    }
+}
+
+/// A `setTimeout` timer, cleared when dropped.
+struct Timer {
+    window: Window,
+    handle: i32,
+    fired: JsFuture,
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.window.clear_timeout_with_handle(self.handle);
     }
 }
 

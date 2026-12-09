@@ -62,6 +62,10 @@ pub(crate) fn build(app: &mut App) {
         .add_observer(despawn_open_children::<HarnessCall>);
 }
 
+/// The tools that run a program through a [`Harness`]. A program may call
+/// none of them, so code modes never nest.
+pub const CODE_MODE_TOOLS: [&str; 3] = ["run_js", "run_rust", "run_steel"];
+
 /// Why a [`Harness`] call failed. A tool that refuses or fails is not an
 /// error here: it answers with an error [`ToolResult`], and an agent's
 /// failed or stopped turn is its [`TurnOutcome`].
@@ -219,6 +223,15 @@ impl Default for Jobs {
     fn default() -> Self {
         let (sender, receiver) = async_channel::unbounded();
         Self { sender, receiver }
+    }
+}
+
+impl Drop for Jobs {
+    /// Drops the jobs still queued, and with them their answers, so every
+    /// caller is told [`HarnessError::Closed`] while [`Harness`] clones live on.
+    fn drop(&mut self) {
+        self.receiver.close();
+        while self.receiver.try_recv().is_ok() {}
     }
 }
 

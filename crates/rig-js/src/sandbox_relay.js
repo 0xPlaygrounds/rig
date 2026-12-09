@@ -12,22 +12,30 @@ addEventListener("message", (event) => {
     }
     started = true;
     const fail = (error) => port.postMessage(JSON.stringify({ type: "done", ok: false, value: null, error }));
-    const url = URL.createObjectURL(new Blob([event.data], { type: "text/javascript" }));
+    let url = URL.createObjectURL(new Blob([event.data], { type: "text/javascript" }));
+    // The worker's script is loaded once it sends or fails: the URL goes then.
+    const revoke = () => {
+        if (url !== null) {
+            URL.revokeObjectURL(url);
+            url = null;
+        }
+    };
     let worker;
     try {
         worker = new Worker(url);
     } catch (error) {
-        URL.revokeObjectURL(url);
+        revoke();
         fail(`the worker did not start: ${error}`);
         return;
     }
     worker.onmessage = (message) => {
-        URL.revokeObjectURL(url);
+        revoke();
         if (typeof message.data === "string") {
             port.postMessage(message.data);
         }
     };
     worker.onerror = (error) => {
+        revoke();
         error.preventDefault();
         fail(`worker error: ${error.message || "the script did not load"}`);
     };
@@ -44,6 +52,7 @@ addEventListener("message", (event) => {
         }
         worker.postMessage(message.data);
         if (type === "terminate") {
+            revoke();
             worker.terminate();
             port.close();
         }

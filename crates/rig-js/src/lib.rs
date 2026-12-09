@@ -43,7 +43,8 @@ use futures::channel::oneshot;
 use rig_core::tool::{Scope, ToolResult, Touches};
 use rig_core::wasm_compat::{WasmBoxedFuture, WasmCompatSend};
 use rig_ecs::agent::{AgentId, ToolAccess};
-use rig_ecs::harness::Harness;
+use rig_ecs::harness::{CODE_MODE_TOOLS, Harness};
+use rig_ecs::stage::Settled;
 use rig_ecs::tasks::{Running, Wake};
 use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolDef, ToolOptions};
 use schemars::JsonSchema;
@@ -91,7 +92,8 @@ impl Plugin for JsCodeModePlugin {
                     footprint: Some(Touches::Writes(Scope::Anything)),
                 },
                 on_run_js,
-            );
+            )
+            .add_observer(end_run);
     }
 }
 
@@ -111,8 +113,9 @@ pub trait JsWorker: WasmCompatSend {
     /// loses no message.
     fn next(&mut self) -> WasmBoxedFuture<'_, Option<String>>;
 
-    /// A future that resolves after `duration`, on the platform's clock.
-    fn sleep(&self, duration: Duration) -> WasmBoxedFuture<'static, ()>;
+    /// A future that resolves after `duration`, on the platform's clock,
+    /// and clears its timer when dropped; an error when no timer was set.
+    fn sleep(&self, duration: Duration) -> Result<WasmBoxedFuture<'static, ()>, WorkerError>;
 
     /// Kills the worker and everything it started. Later calls do nothing.
     fn terminate(&mut self);
@@ -120,8 +123,9 @@ pub trait JsWorker: WasmCompatSend {
 
 /// Starts a [`JsWorker`] for each run.
 pub trait SpawnWorker: Send + Sync + 'static {
-    /// A new worker, which says it is ready once it started.
-    fn spawn(&self) -> Result<Box<dyn JsWorker>, WorkerError>;
+    /// A new worker for a run within `limits`, which says it is ready once
+    /// it started.
+    fn spawn(&self, limits: &Limits) -> Result<Box<dyn JsWorker>, WorkerError>;
 }
 
 /// Why a worker did not start or took no message.
@@ -152,8 +156,8 @@ impl WorkerSpawner {
         Self(Arc::new(spawner))
     }
 
-    fn spawn(&self) -> Result<Box<dyn JsWorker>, WorkerError> {
-        self.0.spawn()
+    fn spawn(&self, limits: &Limits) -> Result<Box<dyn JsWorker>, WorkerError> {
+        self.0.spawn(limits)
     }
 }
 
@@ -173,7 +177,7 @@ struct NoWorkers;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SpawnWorker for NoWorkers {
-    fn spawn(&self) -> Result<Box<dyn JsWorker>, WorkerError> {
+    fn spawn(&self, _: &Limits) -> Result<Box<dyn JsWorker>, WorkerError> {
         Err(WorkerError::Unsupported)
     }
 }
@@ -188,15 +192,23 @@ struct JsArgs {
 }
 
 /// On a `run_js` call while its program runs: dropped with the call's
-/// entity, which ends the run, on every target.
+/// entity or once the call settled, which ends the run, on every target.
 #[derive(Component)]
 struct JsRun {
     _stop: oneshot::Sender<()>,
 }
 
+/// Ends a settled call's run: a settled call can stay for its siblings, and
+/// its worker must not.
+fn end_run(settled: On<Add<Settled>>, runs: Query<(), With<JsRun>>, mut commands: Commands) {
+    if runs.contains(settled.entity) {
+        commands.entity(settled.entity).try_remove::<JsRun>();
+    }
+}
+
 /// Starts a `run_js` call's program as the call's [`Running`] task; its
 /// result becomes the call's outcome. The program may call the calling
-/// agent's tools but `run_js`.
+/// agent's tools but the code modes ([`CODE_MODE_TOOLS`]).
 fn on_run_js(
     called: On<ToolCalled<JsArgs>>,
     harness: Res<Harness>,
@@ -211,7 +223,10 @@ fn on_run_js(
     let mut names: Vec<String> = tools
         .iter()
         .map(|tool| tool.0.name.as_str().to_owned())
-        .filter(|name| name != RUN_JS && access.is_none_or(|access| access.allows(name)))
+        .filter(|name| {
+            !CODE_MODE_TOOLS.contains(&name.as_str())
+                && access.is_none_or(|access| access.allows(name))
+        })
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -230,19 +245,23 @@ fn on_run_js(
     ));
 }
 
-/// Starts a worker and runs the program `bridge` holds on it.
+/// Starts a worker and runs the program `bridge` holds on it, unless its
+/// call ended first.
 async fn run(
     spawner: WorkerSpawner,
     bridge: Result<Bridge, bridge::CodeTooLarge>,
     harness: Harness,
     agent: AgentId,
-    stopped: oneshot::Receiver<()>,
+    mut stopped: oneshot::Receiver<()>,
 ) -> ToolResult {
     let bridge = match bridge {
         Ok(bridge) => bridge,
         Err(too_large) => return failure(format!("The program did not run: {too_large}.")),
     };
-    match spawner.spawn() {
+    if stopped.try_recv().is_err() {
+        return bridge.result(&bridge::Ended::Cancelled);
+    }
+    match spawner.spawn(bridge.limits()) {
         Ok(worker) => bridge::drive(worker, bridge, harness, agent, stopped).await,
         Err(error) => failure(format!("The program did not run: {error}.")),
     }

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use futures::channel::oneshot;
 use futures::future::Shared;
 use rig_ecs::agent::{AgentId, TurnOutcome};
+use rig_ecs::harness::CODE_MODE_TOOLS;
 use rig_ecs::prelude::{Author, RequestId, StopCause};
 use rig_ecs::spawn::AgentSpec;
 use serde_json::{Map, Value};
@@ -392,8 +393,8 @@ impl Host {
 
     fn call_tool(&self, name: &SteelVal, args: Option<&SteelVal>) -> Result<SteelVal, String> {
         let name = string(name, "the tool name")?;
-        if name == RUN_STEEL {
-            return Err(format!("a program cannot call {RUN_STEEL}"));
+        if CODE_MODE_TOOLS.contains(&name.as_str()) {
+            return Err(format!("a program cannot call {name}"));
         }
         let args = options(args, "the args")?;
         let result = self.wait(self.harness.call_tool(

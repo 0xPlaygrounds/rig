@@ -8,7 +8,6 @@ fn messages_are_json_tagged_by_type_as_the_worker_reads_them() {
     let exec = HostToWorker::Exec {
         code: "return 1".to_owned(),
         tools: vec!["read".to_owned()],
-        timeout_ms: 5,
     };
     let reply = HostToWorker::ToolReply {
         id: 2,
@@ -21,7 +20,7 @@ fn messages_are_json_tagged_by_type_as_the_worker_reads_them() {
     assert_eq!(
         sent,
         [
-            Some(json!({ "type": "exec", "code": "return 1", "tools": ["read"], "timeout_ms": 5 })),
+            Some(json!({ "type": "exec", "code": "return 1", "tools": ["read"] })),
             Some(
                 json!({ "type": "tool_reply", "id": 2, "result": { "status": "error", "message": "no" } })
             ),

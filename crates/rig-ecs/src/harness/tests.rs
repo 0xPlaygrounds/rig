@@ -118,3 +118,23 @@ fn a_handle_within_an_ended_call_does_nothing_and_one_of_a_gone_app_is_closed() 
         "{closed:?}"
     );
 }
+
+#[test]
+fn a_call_still_queued_when_the_app_goes_is_closed() {
+    let started = app();
+    assert!(started.is_some(), "the kernel inserts the harness");
+    let Some((app, harness, agent)) = started else {
+        return;
+    };
+    let mut queued = pin!(harness.call_tool(agent, "echo", Value::Null));
+    assert!(
+        queued.as_mut().now_or_never().is_none(),
+        "the job is queued"
+    );
+    drop(app);
+    let closed = queued.as_mut().now_or_never();
+    assert!(
+        matches!(closed, Some(Err(HarnessError::Closed))),
+        "{closed:?}"
+    );
+}

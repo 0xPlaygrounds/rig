@@ -70,16 +70,19 @@
                     if (finished) {
                         return Promise.reject(new Error("the program ended"));
                     }
-                    lastId += 1;
-                    const id = lastId;
+                    // The id is taken only once the call can be sent, so a
+                    // call whose args do not serialise leaves no gap.
+                    const id = lastId + 1;
+                    let payload;
+                    try {
+                        payload = JSON.stringify({ type: "call_tool", id, name, args });
+                    } catch (error) {
+                        return Promise.reject(error);
+                    }
+                    lastId = id;
                     return new Promise((resolve, reject) => {
                         pending.set(id, { resolve, reject });
-                        try {
-                            send({ type: "call_tool", id, name, args });
-                        } catch (error) {
-                            pending.delete(id);
-                            reject(error);
-                        }
+                        post(payload);
                     });
                 };
             },

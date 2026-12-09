@@ -41,7 +41,7 @@ function worker() {
 }
 
 function exec(runtime, code, tools = ["read"]) {
-    runtime.send({ type: "exec", code, tools, timeout_ms: 1000 });
+    runtime.send({ type: "exec", code, tools });
 }
 
 const done = (message) => message.type === "done";
@@ -128,4 +128,21 @@ test("a second exec, a reply for no call and garbage are ignored", async () => {
     runtime.send({ type: "tool_reply", id: 1, result: { status: "ok", text: "real" } });
     assert.equal((await runtime.until(done)).value, "real");
     assert.equal(runtime.posted.filter(done).length, 1);
+});
+
+test("a call whose args cannot be sent takes no id from the next", async () => {
+    const runtime = worker();
+    exec(
+        runtime,
+        `const circular = {}; circular.self = circular;
+         for (const args of [{ n: 1n }, circular]) {
+             try { await tools.read(args); } catch (error) { console.log("refused"); }
+         }
+         return await tools.read({ path: "a" });`,
+    );
+    const call = await runtime.until((message) => message.type === "call_tool");
+    assert.deepEqual(call, { type: "call_tool", id: 1, name: "read", args: { path: "a" } });
+    runtime.send({ type: "tool_reply", id: 1, result: { status: "ok", text: "A" } });
+    assert.equal((await runtime.until(done)).value, "A");
+    assert.equal(runtime.posted.filter((message) => message.type === "log").length, 2);
 });

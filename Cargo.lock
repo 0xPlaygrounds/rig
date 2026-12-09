@@ -14553,6 +14553,7 @@ dependencies = [
 name = "rig-js"
 version = "0.47.2"
 dependencies = [
+ "async-channel",
  "bevy_app",
  "bevy_ecs",
  "bevy_tasks",
@@ -14567,6 +14568,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "web-time",
 ]
 
 [[package]]

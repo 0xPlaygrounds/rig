@@ -42,6 +42,7 @@ pub(crate) const HARNESS_PACKAGES: &[&str] = &[
     "rig-cli",
     "rig-harness-test-support",
     "rig-defaults-test-support",
+    "rig-js",
 ];
 /// The plugin corpus (`corpus/*`), as one cargo package glob: plugins
 /// written against the harness's public API to shape and prove the kernel,

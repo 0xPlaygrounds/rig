@@ -63,11 +63,11 @@ impl JsWorker for Scripted {
         Box::pin(self.received.next())
     }
 
-    fn sleep(&self, _: Duration) -> WasmBoxedFuture<'static, ()> {
+    fn sleep(&self, _: Duration) -> Result<WasmBoxedFuture<'static, ()>, WorkerError> {
         if self.times_out {
-            Box::pin(futures::future::ready(()))
+            Ok(Box::pin(futures::future::ready(())))
         } else {
-            Box::pin(futures::future::pending())
+            Ok(Box::pin(futures::future::pending()))
         }
     }
 
@@ -86,7 +86,7 @@ impl Drop for Scripted {
 struct Once(Mutex<Option<Scripted>>);
 
 impl SpawnWorker for Once {
-    fn spawn(&self) -> Result<Box<dyn JsWorker>, WorkerError> {
+    fn spawn(&self, _: &Limits) -> Result<Box<dyn JsWorker>, WorkerError> {
         let worker = self.0.lock().ok().and_then(|mut worker| worker.take());
         worker
             .map(|worker| Box::new(worker) as Box<dyn JsWorker>)
@@ -104,15 +104,15 @@ fn echo(called: On<ToolCalled<Value>>, mut commands: Commands) {
 #[derive(Resource, Default)]
 struct Results(Vec<(Entity, ToolResult)>);
 
-/// A kernel app with code mode on `worker` (on none when `None`), the tools
-/// `echo` and `hold`, which never answers, and an agent.
-fn app(worker: Option<Scripted>) -> (App, Receiver<()>, Entity) {
+/// A kernel app with code mode within `limits` on `worker` (on none when
+/// `None`), the tools `echo` and `hold`, which never answers, and an agent.
+fn app(worker: Option<Scripted>, limits: Limits) -> (App, Receiver<()>, Entity) {
     let (sender, wakes) = channel();
     let mut app = App::new();
     app.add_plugins((
         TaskPoolPlugin::default(),
         AgentPlugin,
-        JsCodeModePlugin::default(),
+        JsCodeModePlugin { limits },
     ))
     .insert_resource(Wake::new(move || {
         sender.send(()).ok();
@@ -173,14 +173,23 @@ fn settled(world: &World, call: Entity) -> Option<(bool, String)> {
     Some((result.is_success(), result.output().render()))
 }
 
-/// A program run to its end: the call's result and whether its worker was
-/// killed.
-fn ran(worker: Scripted, terminated: &AtomicBool) -> Option<(bool, String, bool)> {
-    let (mut app, wakes, agent) = app(Some(worker));
+/// A program run within `limits` to its end: the call's result and whether
+/// its worker was killed.
+fn ran_within(
+    limits: Limits,
+    worker: Scripted,
+    terminated: &AtomicBool,
+) -> Option<(bool, String, bool)> {
+    let (mut app, wakes, agent) = app(Some(worker), limits);
     let call = start(&mut app, agent, "return 1")?;
     run_until(&mut app, &wakes, |world| settled(world, call).is_some());
     let (ok, text) = settled(app.world(), call)?;
     Some((ok, text, terminated.load(Ordering::Acquire)))
+}
+
+/// A program run to its end within the default limits.
+fn ran(worker: Scripted, terminated: &AtomicBool) -> Option<(bool, String, bool)> {
+    ran_within(Limits::default(), worker, terminated)
 }
 
 #[test]
@@ -267,6 +276,40 @@ fn a_program_past_its_deadline_is_stopped() {
 }
 
 #[test]
+fn a_run_past_its_deadline_starts_no_work_though_the_timer_is_late() {
+    let script: Script = Box::new(|message| match message {
+        HostToWorker::Exec { .. } => {
+            vec![json!({ "type": "done", "ok": true, "value": "ran", "error": null })]
+        }
+        _ => Vec::new(),
+    });
+    let (worker, terminated) = Scripted::new(script, false);
+    let limits = Limits {
+        timeout: Duration::ZERO,
+        ..Limits::default()
+    };
+    let ran = ran_within(limits, worker, &terminated);
+    assert!(ran.is_some(), "the run settled");
+    let Some((ok, text, killed)) = ran else {
+        return;
+    };
+    assert!(!ok && text.contains("ran for more than 0 ms"), "{text}");
+    assert!(killed);
+}
+
+#[test]
+fn a_settled_call_lets_go_of_its_run() {
+    let (mut app, _, _) = app(None, Limits::default());
+    let (stop, mut stopped) = oneshot::channel::<()>();
+    let world = app.world_mut();
+    let call = world.spawn(JsRun { _stop: stop }).id();
+    world.entity_mut(call).insert(Settled);
+    world.flush();
+    assert!(world.get::<JsRun>(call).is_none(), "the run is dropped");
+    assert!(stopped.try_recv().is_err(), "the run's stop fired");
+}
+
+#[test]
 fn ending_the_call_kills_the_worker_and_ends_its_open_tool_call() {
     let script: Script = Box::new(|message| match message {
         HostToWorker::Exec { .. } => {
@@ -275,7 +318,7 @@ fn ending_the_call_kills_the_worker_and_ends_its_open_tool_call() {
         _ => Vec::new(),
     });
     let (worker, terminated) = Scripted::new(script, false);
-    let (mut app, wakes, agent) = app(Some(worker));
+    let (mut app, wakes, agent) = app(Some(worker), Limits::default());
     let call = start(&mut app, agent, "await tools.hold()");
     assert!(call.is_some());
     let Some(call) = call else { return };
@@ -290,7 +333,9 @@ fn ending_the_call_kills_the_worker_and_ends_its_open_tool_call() {
     app.world_mut()
         .entity_mut(call)
         .insert(Outcome::refused("stopped"));
-    run_until(&mut app, &wakes, |world| !held(world));
+    run_until(&mut app, &wakes, |world| {
+        !held(world) && terminated.load(Ordering::Acquire)
+    });
     assert!(
         !held(app.world_mut()),
         "the open tool call ended with its parent"
@@ -300,7 +345,7 @@ fn ending_the_call_kills_the_worker_and_ends_its_open_tool_call() {
 
 #[test]
 fn without_a_browser_run_js_says_it_needs_one() {
-    let (mut app, wakes, agent) = app(None);
+    let (mut app, wakes, agent) = app(None, Limits::default());
     let call = start(&mut app, agent, "return 1");
     assert!(call.is_some());
     let Some(call) = call else { return };

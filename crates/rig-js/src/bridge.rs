@@ -24,12 +24,14 @@ use futures::channel::oneshot;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use rig_core::tool::{ToolExecutionError, ToolResult};
+use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_ecs::agent::AgentId;
-use rig_ecs::harness::Harness;
+use rig_ecs::harness::{CODE_MODE_TOOLS, Harness};
 use serde_json::Value;
+use web_time::Instant;
 
+use crate::JsWorker;
 use crate::protocol::{HostToWorker, ToolReply, WorkerToHost};
-use crate::{JsWorker, RUN_JS};
 
 /// The bounds a program runs within, all enforced by the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +42,8 @@ pub struct Limits {
     pub max_calls: u32,
     /// Tool calls waiting for their answer at once.
     pub max_in_flight: usize,
-    /// Bytes kept of what the program logged, and of its result.
+    /// Bytes of the call's whole output: what the program logged, and its
+    /// value or why it failed.
     pub max_output_bytes: usize,
     /// Bytes of one message from the worker.
     pub max_message_bytes: usize,
@@ -83,7 +86,7 @@ pub enum Violation {
     /// Not one of [`WorkerToHost`]'s messages.
     #[error("a message could not be read: {0}")]
     Malformed(String),
-    /// A message other than `ready` before it.
+    /// A message other than `ready`, or a failed `done`, before `ready`.
     #[error("the worker sent a message before it was ready")]
     NotReady,
     /// A second `ready`.
@@ -103,7 +106,8 @@ pub enum Violation {
 pub enum Ended {
     /// The program returned this text.
     Returned(String),
-    /// The program threw, or did not compile, with this message.
+    /// The program threw or did not compile, or its worker did not start,
+    /// with this message.
     Threw(String),
     /// The worker broke the protocol.
     Broke(Violation),
@@ -150,12 +154,12 @@ pub struct Bridge {
     calls: u32,
     in_flight: BTreeSet<u64>,
     logged: String,
-    cut: bool,
 }
 
 impl Bridge {
-    /// A run of `code` that may call `tools`, `run_js` left out of them.
-    /// Refused when `code` is over [`Limits::max_code_bytes`].
+    /// A run of `code` that may call `tools`, the code modes
+    /// ([`CODE_MODE_TOOLS`]) left out of them. Refused when `code` is over
+    /// [`Limits::max_code_bytes`].
     pub fn new(limits: Limits, code: String, tools: Vec<String>) -> Result<Self, CodeTooLarge> {
         if code.len() > limits.max_code_bytes {
             return Err(CodeTooLarge {
@@ -163,7 +167,10 @@ impl Bridge {
                 max: limits.max_code_bytes,
             });
         }
-        let tools = tools.into_iter().filter(|tool| tool != RUN_JS).collect();
+        let tools = tools
+            .into_iter()
+            .filter(|tool| !CODE_MODE_TOOLS.contains(&tool.as_str()))
+            .collect();
         Ok(Self {
             limits,
             code,
@@ -173,7 +180,6 @@ impl Bridge {
             calls: 0,
             in_flight: BTreeSet::new(),
             logged: String::new(),
-            cut: false,
         })
     }
 
@@ -224,41 +230,50 @@ impl Bridge {
     }
 
     /// The `run_js` call's result for a run that ended `ended`: what it
-    /// logged, then its value or why it failed, each within
-    /// [`Limits::max_output_bytes`].
+    /// logged, then its value or why it failed, all within
+    /// [`Limits::max_output_bytes`]. The log gives way first.
     pub fn result(&self, ended: &Ended) -> ToolResult {
         let most = self.limits.max_output_bytes;
+        let (ok, outcome) = match ended {
+            Ended::Returned(value) if value.is_empty() => {
+                (true, "The program ended without a result.".to_owned())
+            }
+            Ended::Returned(value) => (true, value.clone()),
+            Ended::Threw(error) => (false, format!("The program failed:\n{error}")),
+            Ended::Broke(violation) => (
+                false,
+                format!("The program was stopped: its worker broke the protocol: {violation}."),
+            ),
+            Ended::TimedOut => (
+                false,
+                format!(
+                    "The program was stopped: it ran for more than {} ms, waits on tools \
+                     included.",
+                    self.limits.timeout.as_millis()
+                ),
+            ),
+            Ended::Cancelled => (false, "The program was cancelled.".to_owned()),
+            Ended::WorkerLost => (
+                false,
+                "The program's worker stopped without a result.".to_owned(),
+            ),
+        };
+        let outcome = capped(&outcome, most, most);
         let mut text = String::new();
         if !self.logged.is_empty() {
-            text.push_str("Logged:\n");
-            text.push_str(&self.logged);
-            if self.cut {
-                text.push_str(&format!("\n[log cut at {most} bytes]"));
+            let room = most.saturating_sub(outcome.len() + "\n\n".len());
+            let logged = capped(&format!("Logged:\n{}", self.logged), room, most);
+            if !logged.is_empty() {
+                text.push_str(&logged);
+                text.push_str("\n\n");
             }
-            text.push_str("\n\n");
         }
-        let why = match ended {
-            Ended::Returned(value) if value.is_empty() => {
-                text.push_str("The program ended without a result.");
-                return ToolResult::success(text.into());
-            }
-            Ended::Returned(value) => {
-                text.push_str(&capped(value, most));
-                return ToolResult::success(text.into());
-            }
-            Ended::Threw(error) => format!("The program failed:\n{}", capped(error, most)),
-            Ended::Broke(violation) => {
-                format!("The program was stopped: its worker broke the protocol: {violation}.")
-            }
-            Ended::TimedOut => format!(
-                "The program was stopped: it ran for more than {} ms, waits on tools included.",
-                self.limits.timeout.as_millis()
-            ),
-            Ended::Cancelled => "The program was cancelled.".to_owned(),
-            Ended::WorkerLost => "The program's worker stopped without a result.".to_owned(),
-        };
-        text.push_str(&why);
-        failure(text)
+        text.push_str(&outcome);
+        if ok {
+            ToolResult::success(text.into())
+        } else {
+            failure(text)
+        }
     }
 
     fn read(&mut self, raw: &str) -> Result<Vec<Action>, Violation> {
@@ -277,10 +292,18 @@ impl Bridge {
                 let exec = HostToWorker::Exec {
                     code: std::mem::take(&mut self.code),
                     tools: self.tools.clone(),
-                    timeout_ms: u64::try_from(self.limits.timeout.as_millis()).unwrap_or(u64::MAX),
                 };
                 Ok(vec![Action::Post(exec)])
             }
+            // The worker did not start; the sandbox's relay says why.
+            (
+                Phase::Booting,
+                WorkerToHost::Done {
+                    ok: false,
+                    value: None,
+                    error: Some(error),
+                },
+            ) => Ok(self.end(Ended::Threw(error))),
             (Phase::Booting, _) => Err(Violation::NotReady),
             (_, WorkerToHost::Ready) => Err(Violation::ReadyTwice),
             (_, WorkerToHost::CallTool { id, name, args }) => self.call(id, name, args),
@@ -302,7 +325,7 @@ impl Bridge {
     /// The tool call `id`: made, or refused to the program, which can
     /// catch that.
     fn call(&mut self, id: u64, name: String, args: Value) -> Result<Vec<Action>, Violation> {
-        if id != self.last_id.saturating_add(1) {
+        if self.last_id.checked_add(1) != Some(id) {
             return Err(Violation::IdOutOfOrder {
                 id,
                 last: self.last_id,
@@ -314,8 +337,8 @@ impl Bridge {
                 "too many tool calls: {} at most",
                 self.limits.max_calls
             ))
-        } else if name == RUN_JS {
-            Some(format!("a program cannot call {RUN_JS}"))
+        } else if CODE_MODE_TOOLS.contains(&name.as_str()) {
+            Some(format!("a program cannot call {name}"))
         } else if !self.tools.contains(&name) {
             Some(format!("`{name}` is not one of your tools"))
         } else if self.in_flight.len() >= self.limits.max_in_flight {
@@ -335,38 +358,38 @@ impl Bridge {
         Ok(vec![Action::CallTool { id, name, args }])
     }
 
-    /// Keeps `text` as one more logged line, within
-    /// [`Limits::max_output_bytes`].
+    /// Keeps `text` as one more logged line, up to
+    /// [`Limits::max_output_bytes`] in all: more could never be shown.
     fn log(&mut self, text: &str) {
-        if self.cut {
+        let most = self.limits.max_output_bytes;
+        if self.logged.len() >= most {
             return;
         }
-        let separator = if self.logged.is_empty() { "" } else { "\n" };
-        let line = format!("{separator}{text}");
-        let room = self
-            .limits
-            .max_output_bytes
-            .saturating_sub(self.logged.len());
-        if line.len() <= room {
-            self.logged.push_str(&line);
-            return;
+        if !self.logged.is_empty() {
+            self.logged.push('\n');
         }
-        let kept = line.get(..line.floor_char_boundary(room));
+        let room = most.saturating_sub(self.logged.len());
+        let kept = text.get(..text.floor_char_boundary(room));
         self.logged.push_str(kept.unwrap_or_default());
-        self.cut = true;
     }
 }
 
-/// `text` cut to `most` bytes on a character boundary, with a note when it
-/// was cut.
-fn capped(text: &str, most: usize) -> String {
-    if text.len() <= most {
+/// `text` within `room` bytes, cut on a character boundary and ended with a
+/// note of the `limit` when it was cut; the note too is left out when there
+/// is no room for it.
+fn capped(text: &str, room: usize, limit: usize) -> String {
+    if text.len() <= room {
         return text.to_owned();
     }
-    let kept = text
-        .get(..text.floor_char_boundary(most))
-        .unwrap_or_default();
-    format!("{kept}\n[cut at {most} bytes]")
+    let note = format!("\n[cut at max_output_bytes = {limit}]");
+    let keep = |most: usize| {
+        text.get(..text.floor_char_boundary(most))
+            .unwrap_or_default()
+    };
+    match room.checked_sub(note.len()) {
+        Some(most) => format!("{}{note}", keep(most)),
+        None => keep(room).to_owned(),
+    }
 }
 
 /// The result of a call that failed, saying `why`.
@@ -380,6 +403,7 @@ pub(crate) fn failure(why: String) -> ToolResult {
 /// of that call and end with it. It stops at [`Limits::timeout`], when
 /// `cancelled` resolves (its sender dropped, as the call's entity goes),
 /// or on the worker's first protocol violation, and then kills the worker.
+/// It does not run when the worker cannot set its timer.
 pub async fn drive(
     mut worker: Box<dyn JsWorker>,
     mut bridge: Bridge,
@@ -387,7 +411,21 @@ pub async fn drive(
     agent: AgentId,
     cancelled: oneshot::Receiver<()>,
 ) -> ToolResult {
-    let ended = pump(worker.as_mut(), &mut bridge, &harness, &agent, cancelled).await;
+    let deadline = match worker.sleep(bridge.limits().timeout) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            worker.terminate();
+            return failure(format!("The program did not run: {error}."));
+        }
+    };
+    let ended = pump(
+        worker.as_mut(),
+        &mut bridge,
+        (&harness, &agent),
+        cancelled,
+        deadline,
+    )
+    .await;
     if let Ok(text) = serde_json::to_string(&HostToWorker::Terminate) {
         worker.post(text).ok();
     }
@@ -396,19 +434,21 @@ pub async fn drive(
 }
 
 /// Passes messages between the worker, the bridge and the harness until
-/// the run ends.
+/// the run ends. Past its timeout it starts no more work, though the
+/// `deadline` timer fires late.
 async fn pump(
     worker: &mut dyn JsWorker,
     bridge: &mut Bridge,
-    harness: &Harness,
-    agent: &AgentId,
+    (harness, agent): (&Harness, &AgentId),
     cancelled: oneshot::Receiver<()>,
+    deadline: WasmBoxedFuture<'static, ()>,
 ) -> Ended {
+    let started = Instant::now();
     let mut cancelled = cancelled.fuse();
-    let mut deadline = worker.sleep(bridge.limits().timeout).fuse();
+    let mut deadline = deadline.fuse();
     let mut calls = FuturesUnordered::new();
     loop {
-        let actions = {
+        let mut actions = {
             let mut next = worker.next().fuse();
             futures::select_biased! {
                 _ = cancelled => bridge.end(Ended::Cancelled),
@@ -420,6 +460,9 @@ async fn pump(
                 },
             }
         };
+        if !bridge.is_ended() && started.elapsed() >= bridge.limits().timeout {
+            actions = bridge.end(Ended::TimedOut);
+        }
         for action in actions {
             match action {
                 Action::Post(message) => {

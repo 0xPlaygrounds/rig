@@ -412,6 +412,19 @@ fn ran_in(app: &mut App, wakes: &Receiver<()>, (agent, id): (Entity, &str), code
         .unwrap_or_default()
 }
 
+/// A program cannot start another code mode's program, so code modes never
+/// nest.
+#[test]
+fn a_program_cannot_call_a_code_mode() {
+    for tool in ["run_js", "run_rust", RUN_STEEL] {
+        let said = ran_with(crate::Limits::default(), &format!("(call-tool \"{tool}\")"));
+        assert!(
+            said.contains(&format!("a program cannot call {tool}")),
+            "{said}"
+        );
+    }
+}
+
 /// A program's calls are limited by `[steel] max_calls`, and the refusal
 /// at it names the key.
 #[test]
