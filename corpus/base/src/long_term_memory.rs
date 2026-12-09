@@ -48,9 +48,7 @@ pub struct LongTermMemoryPlugin;
 
 impl Plugin for LongTermMemoryPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<WatchPlugin>() {
-            app.add_plugins(WatchPlugin);
-        }
+        app.ensure_plugin(WatchPlugin);
         app.init_resource::<ProjectRoot>()
             .init_resource::<RigHome>()
             .init_resource::<MemoryOff>()

@@ -29,8 +29,8 @@ use rig_core::serve::adapters::ToolAdapter;
 use rig_core::tool::{ToolContext, Touches, tool_definition};
 use rig_ecs::effects::Handler;
 use rig_ecs::prelude::{
-    Admitted, Agent, AgentPass, CallHandler, Footprint, ForAgent, PrepareSystems, Tool, ToolCalls,
-    ToolDef, ToolOptions, ToolRequest, Wake, WorldToolsExt,
+    Admitted, Agent, AgentPass, AppPluginExt, CallHandler, Footprint, ForAgent, PrepareSystems,
+    Tool, ToolCalls, ToolDef, ToolOptions, ToolRequest, Wake, WorldToolsExt,
 };
 use rig_tools::workspace::{Root, Workspace};
 use rig_tools::{
@@ -285,9 +285,7 @@ pub trait AppPerCallExt {
 
 impl AppPerCallExt for App {
     fn add_tool_per_call<T: PerCallTool>(&mut self, tool: T, options: ToolOptions) -> &mut Self {
-        if !self.is_plugin_added::<PerCallPlugin>() {
-            self.add_plugins(PerCallPlugin);
-        }
+        self.ensure_plugin(PerCallPlugin);
         let definition = tool_definition(&tool);
         // The annotations are the tool's own code's, so they give its default
         // footprint, as `add_tool_with` takes them, not as hints.

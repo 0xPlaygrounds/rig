@@ -100,9 +100,7 @@ pub struct InspectPlugin;
 
 impl Plugin for InspectPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<RemotePlugin>() {
-            app.add_plugins(RemotePlugin::default());
-        }
+        app.ensure_plugin(RemotePlugin::default());
         let world = app.world_mut();
         let read_only: Vec<Entity> = world
             .get_resource::<RemoteMethods>()

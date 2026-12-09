@@ -10,7 +10,7 @@ use crate::session_picker::{SessionPicker, SessionPickerPlugin, SessionSource};
 use rig_ecs::agent::{AgentId, Notice};
 use rig_ecs::fork::{ForkAgent, ForkResult};
 use rig_ecs::inbox::Recalled;
-use rig_ecs::prelude::MessageId;
+use rig_ecs::prelude::{AppPluginExt, MessageId};
 use rig_ecs::requests::RequestOf;
 use rig_harness::commands::{AppCommandsExt, CommandArgs};
 use rig_harness::pick::Picker;
@@ -27,9 +27,7 @@ pub struct ForksPlugin;
 
 impl Plugin for ForksPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<SessionPickerPlugin>() {
-            app.add_plugins(SessionPickerPlugin);
-        }
+        app.ensure_plugin(SessionPickerPlugin);
         rig_harness::load::<AgentPickerPlugin>(app, "rig-basics", "");
         app.add_command(
             "fork",

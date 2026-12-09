@@ -81,9 +81,7 @@ pub struct McpPlugin;
 
 impl Plugin for McpPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<McpCorePlugin>() {
-            app.add_plugins(McpCorePlugin);
-        }
+        app.ensure_plugin(McpCorePlugin);
         app.insert_resource(Files);
     }
 }
@@ -91,7 +89,7 @@ impl Plugin for McpPlugin {
 /// Connects the MCP servers code adds ([`AddMcpServer`]) and offers their
 /// tools, with `/mcp`, and reads no `mcp.json`: what a front adds for the
 /// servers its client names, so the user's own join only with [`McpPlugin`]
-/// on. Add it unless `app.is_plugin_added::<McpCorePlugin>()`.
+/// on. Add it with `app.ensure_plugin(McpCorePlugin)`.
 #[derive(Default)]
 pub struct McpCorePlugin;
 

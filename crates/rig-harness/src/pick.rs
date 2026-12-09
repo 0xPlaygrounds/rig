@@ -44,6 +44,7 @@ use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 use rig_core::conversation::{Conversation, MessageId};
 use rig_core::effect::Decider;
+use rig_ecs::AppPluginExt;
 use rig_ecs::agent::Notice;
 use rig_ecs::stage::{Decision, Outcome, Settled};
 
@@ -338,9 +339,7 @@ pub struct PickPlugin;
 
 impl Plugin for PickPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<CurrentAgentPlugin>() {
-            app.add_plugins(CurrentAgentPlugin);
-        }
+        app.ensure_plugin(CurrentAgentPlugin);
         app.add_observer(pick).add_observer(refuse_unshown);
     }
 }

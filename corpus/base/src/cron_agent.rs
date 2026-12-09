@@ -44,9 +44,7 @@ pub struct CronPlugin;
 
 impl Plugin for CronPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<ClockPlugin>() {
-            app.add_plugins(ClockPlugin);
-        }
+        app.ensure_plugin(ClockPlugin);
         rig_harness::load::<SubagentsPlugin>(app, "rig-basics", "");
         let options = ToolOptions {
             footprint: Some(Touches::Independent),

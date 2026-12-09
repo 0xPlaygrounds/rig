@@ -76,7 +76,9 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::common_conditions::any_match_filter;
 use rig_ecs::stage::AgentLoop;
 use rig_harness::prelude::launcher::{BUILD_ORIGIN, Refused};
-use rig_harness::prelude::{Answerer, AppCliExt, AppKeepsExt, Front, RigHome, ShownAgent};
+use rig_harness::prelude::{
+    Answerer, AppCliExt, AppKeepsExt, AppPluginExt, Front, RigHome, ShownAgent,
+};
 
 pub use complete::{Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger};
 pub use crossterm;
@@ -140,16 +142,11 @@ pub struct TuiPlugins;
 
 impl Plugin for TuiPlugins {
     fn build(&self, app: &mut App) {
-        fn add<P: Plugin + Default>(app: &mut App) {
-            if !app.is_plugin_added::<P>() {
-                app.add_plugins(P::default());
-            }
-        }
-        add::<TuiPlugin>(app);
-        add::<status::StatusLinePlugin>(app);
-        add::<hints::KeyHintsPlugin>(app);
-        add::<title::TerminalTitlePlugin>(app);
-        add::<sticky::StickyPromptPlugin>(app);
+        app.ensure_plugin(TuiPlugin)
+            .ensure_plugin(status::StatusLinePlugin)
+            .ensure_plugin(hints::KeyHintsPlugin)
+            .ensure_plugin(title::TerminalTitlePlugin)
+            .ensure_plugin(sticky::StickyPromptPlugin);
     }
 
     // Each part is added once, so it is no harm to add this again.

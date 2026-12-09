@@ -58,12 +58,8 @@ pub struct WatchAiCommentsPlugin;
 
 impl Plugin for WatchAiCommentsPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<rig_harness::watch::WatchPlugin>() {
-            app.add_plugins(rig_harness::watch::WatchPlugin);
-        }
-        if !app.is_plugin_added::<rig_harness::clock::ClockPlugin>() {
-            app.add_plugins(rig_harness::clock::ClockPlugin);
-        }
+        app.ensure_plugin(rig_harness::watch::WatchPlugin);
+        app.ensure_plugin(rig_harness::clock::ClockPlugin);
         let flagged = app
             .world()
             .get_resource::<Invoked>()

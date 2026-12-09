@@ -8,6 +8,9 @@
 //! (loss, order, the lane lifecycle, close and drop, the turn) follow the
 //! example: they are the crate's `CONTRACT.md`, kept in that one file.
 //!
+//! `Session<M>` is the low-level wire session for one link driven by a
+//! [`Machine`], unrelated to `rig_memory::Session` or [`crate::conversation::Conversation`].
+//!
 //! ```
 //! use rig_core::session::Tx;
 //!

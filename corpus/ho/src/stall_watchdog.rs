@@ -90,9 +90,7 @@ pub struct StallWatchdogPlugin;
 
 impl Plugin for StallWatchdogPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<ClockPlugin>() {
-            app.add_plugins(ClockPlugin);
-        }
+        app.ensure_plugin(ClockPlugin);
         app.add_setting::<StallSettings>(NAME)
             .add_systems(PostUpdate, show_overdue.in_set(StatusSystems::Show))
             .add_observer(arm)
