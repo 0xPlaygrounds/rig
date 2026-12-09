@@ -122,6 +122,47 @@ impl PostgresSessionStore {
         })
     }
 
+    /// Removes every log and file of this store's session in one
+    /// transaction, leaving every other session and the unscoped keys
+    /// alone. Removing a session that holds nothing succeeds, so a delete
+    /// cut short is finished by running it again. The log heads go first,
+    /// so a log write racing the delete waits on its head's row lock and
+    /// then finds no head; still, call it only on a session no writer
+    /// holds, as a write that starts after the delete makes a new log.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` on a store that selects no session ([`Self::session`]),
+    /// so the whole database is never removed; else when the database fails.
+    pub async fn destroy_async(&self) -> io::Result<()> {
+        let prefix = match self.prefix.as_deref() {
+            Some(prefix) if !prefix.is_empty() => prefix,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "only a store scoped to one session can be destroyed",
+                ));
+            }
+        };
+        let mut tx = self
+            .pool
+            .begin_with(BEGIN)
+            .await
+            .map_err(io::Error::other)?;
+        for delete in [
+            "DELETE FROM rig_memory_logs WHERE starts_with(name, $1)",
+            "DELETE FROM rig_memory_log_chunks WHERE starts_with(name, $1)",
+            "DELETE FROM rig_memory_files WHERE starts_with(name, $1)",
+        ] {
+            sqlx::query(delete)
+                .bind(prefix)
+                .execute(&mut *tx)
+                .await
+                .map_err(io::Error::other)?;
+        }
+        tx.commit().await.map_err(io::Error::other)
+    }
+
     fn key(&self, name: &str) -> String {
         match &self.prefix {
             Some(prefix) => format!("{prefix}{name}"),
@@ -338,3 +379,6 @@ impl AsyncStore for PostgresSessionStore {
         tx.commit().await.map_err(io::Error::other)
     }
 }
+
+#[cfg(test)]
+mod tests;

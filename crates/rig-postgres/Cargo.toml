@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 sqlx = { workspace = true, features = [
   "runtime-tokio",
   "postgres",
+  "derive",
   "uuid",
   "json",
 ] }
@@ -34,6 +35,8 @@ pgvector = { workspace = true, features = ["sqlx"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
+# `sqlx::migrate!`, which an example runs.
+sqlx = { workspace = true, features = ["macros", "migrate"] }
 rig-core = { path = "../rig-core", version = "0.47.2", features = ["reqwest"] }
 anyhow = { workspace = true }
 log = { workspace = true }

@@ -137,9 +137,59 @@ impl Debug for StoreOpener {
     }
 }
 
+/// The file of a session's directory naming the storage other than its
+/// directory that keeps the session: its kind, a space and the database,
+/// such as `sqlite /home/me/sessions.db`. The default [`StoreOpener`]
+/// refuses such a session instead of opening it empty.
+pub const BACKEND_MARKER: &str = "backend";
+
+/// The most of a [`BACKEND_MARKER`] that is read.
+const MARKER_MAX: u64 = 4096;
+
+/// The [`BACKEND_MARKER`] of the session directory `dir`, trimmed and
+/// without control characters; `None` when it has none. At most 4 KiB is
+/// read, and only from a plain file.
+///
+/// # Errors
+///
+/// When the marker is not a plain file or cannot be read.
+pub fn read_backend_marker(dir: &Path) -> io::Result<Option<String>> {
+    let path = dir.join(BACKEND_MARKER);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            let why = "the session's backend marker is not a plain file";
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(failure) => return Err(failure),
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(
+        &mut io::Read::take(File::open(&path)?, MARKER_MAX),
+        &mut bytes,
+    )?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(Some(
+        text.trim().chars().filter(|c| !c.is_control()).collect(),
+    ))
+}
+
 impl Default for StoreOpener {
     fn default() -> Self {
-        Self::new(|dir| Ok(Arc::new(DirStore::open(dir.path())?)))
+        Self::new(|dir| {
+            if let Some(marker) = read_backend_marker(dir.path())? {
+                let kind: String = (marker.chars())
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .take(32)
+                    .collect();
+                let why = format!(
+                    "session uses '{kind}' storage; enable rig-db-sessions with that backend to open it"
+                );
+                return Err(io::Error::new(io::ErrorKind::Unsupported, why).into());
+            }
+            Ok(Arc::new(DirStore::open(dir.path())?))
+        })
     }
 }
 
@@ -682,12 +732,16 @@ fn finish_delete(deleting: DeletingSession, stores: &StoreOpener) -> Result<(), 
 
 /// Finishes the deletes a crash cut short: every session of the app's
 /// home marked deleting or detached to a trash path that no other rig runs.
+/// A run whose front is read-only finishes none.
 fn finish_deletes(
     home: Option<Res<RigHome>>,
-    (paths, stores): (Res<SessionPaths>, Res<StoreOpener>),
+    (paths, stores, cli): (Res<SessionPaths>, Res<StoreOpener>, Option<Res<Cli>>),
     mut deleted: MessageWriter<SessionDeleted>,
     mut notices: MessageWriter<Notice>,
 ) {
+    if (cli.as_ref().and_then(|cli| cli.chosen())).is_some_and(|front| front.read_only) {
+        return;
+    }
     let home = home.map_or_else(Home::from_env, |home| home.0.clone());
     let Ok(entries) = fs::read_dir(home.sessions()) else {
         return;

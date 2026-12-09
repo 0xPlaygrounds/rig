@@ -14343,6 +14343,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-db-sessions"
+version = "0.47.2"
+dependencies = [
+ "bevy_ecs",
+ "bevy_log",
+ "percent-encoding",
+ "rig-basics",
+ "rig-harness",
+ "rig-harness-test-support",
+ "rig-memory",
+ "rig-postgres",
+ "rig-sqlite",
+ "serde",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rusqlite",
+ "url",
+]
+
+[[package]]
 name = "rig-defaults-test-support"
 version = "0.0.0"
 dependencies = [
@@ -16641,6 +16662,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -16651,6 +16673,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "webpki-roots 1.0.7",
 ]
 
 [[package]]

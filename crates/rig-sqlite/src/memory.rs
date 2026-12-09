@@ -100,6 +100,33 @@ impl SqliteSessionStore {
         })
     }
 
+    /// Removes every log and file of this store's session in one
+    /// transaction, leaving every other session and the unscoped keys
+    /// alone. Removing a session that holds nothing succeeds, so a delete
+    /// cut short is finished by running it again.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` on a store that selects no session ([`Self::session`]),
+    /// so the whole database is never removed; else when the database fails.
+    pub async fn destroy_async(&self) -> io::Result<()> {
+        let prefix = scope(self.prefix.as_deref())?;
+        self.conn
+            .call(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for delete in [
+                    "DELETE FROM rig_memory_log_chunks WHERE instr(name, ?1) = 1",
+                    "DELETE FROM rig_memory_logs WHERE instr(name, ?1) = 1",
+                    "DELETE FROM rig_memory_files WHERE instr(name, ?1) = 1",
+                ] {
+                    tx.execute(delete, [&prefix])?;
+                }
+                Ok(tx.commit()?)
+            })
+            .await
+            .map_err(io::Error::other)
+    }
+
     fn key(&self, name: &str) -> String {
         match &self.prefix {
             Some(prefix) => format!("{prefix}{name}"),
@@ -185,6 +212,17 @@ impl SqliteSessionStore {
         } else {
             Err(LogWriteError::Changed)
         }
+    }
+}
+
+/// The session prefix of a scoped store; `InvalidInput` for an unscoped one.
+fn scope(prefix: Option<&str>) -> io::Result<String> {
+    match prefix {
+        Some(prefix) if !prefix.is_empty() => Ok(prefix.to_owned()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only a store scoped to one session can be destroyed",
+        )),
     }
 }
 
