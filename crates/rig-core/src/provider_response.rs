@@ -123,17 +123,16 @@ impl ProviderResponseError {
     }
 
     /// What this reply means, decided in this order: a refusal is
-    /// [`FailureClass::Refusal`]; a provider code the one table ([`CODES`])
+    /// [`FailureClass::Refusal`]; a provider code the one table (`CODES`)
     /// classes as final or an overflow decides whatever the status, as a
     /// spent quota answers 429 (the explicit [`Self::code`], else the code
     /// the body's error envelope names, which also outranks an explicit
-    /// transient code); a non-success HTTP status decides
-    /// ([`classify_status`]), named more closely by a code on the same side
-    /// of retrying; then a code; then the number the envelope names, read
-    /// as a status; then a `transient` hint is [`FailureClass::Transport`];
-    /// otherwise [`FailureClass::Final`]. A class that is not transient is
-    /// [`FailureClass::ContextOverflow`] when the status is 413 or the body
-    /// says the context is full.
+    /// transient code); a non-success HTTP status decides, named more closely
+    /// by a code on the same side of retrying; then a code; then the number
+    /// the envelope names, read as a status; then a `transient` hint is
+    /// [`FailureClass::Transport`]; otherwise [`FailureClass::Final`]. A class
+    /// that is not transient is [`FailureClass::ContextOverflow`] when the
+    /// status is 413 or the body says the context is full.
     ///
     /// The body is read on every call, so the same envelope gets the same
     /// verdict from every decoder and transport, streamed or unary.
