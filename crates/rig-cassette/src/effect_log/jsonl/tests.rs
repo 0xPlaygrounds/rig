@@ -504,7 +504,16 @@ fn an_append_never_continues_a_line_the_file_does_not_end() {
         .append_log(&EffectLog::from_records(vec![record(4, "tool")]))
         .expect("append after a torn line");
     let text = std::fs::read_to_string(&path).expect("log text");
-    assert!(text.lines().any(|line| line == torn), "{text}");
+    let after: Vec<&str> = text.lines().skip_while(|line| *line != torn).collect();
+    assert_eq!(after.first().copied(), Some(torn), "{text}");
+    let header_after_tear: serde_json::Value =
+        serde_json::from_str(after.get(1).expect("header after torn line"))
+            .expect("valid header after torn line");
+    assert!(header_after_tear.get("header").is_some(), "{text}");
+    let trailing: serde_json::Value =
+        serde_json::from_str(after.get(2).expect("record after torn line"))
+            .expect("valid json after torn line");
+    assert_eq!(trailing["id"], 4, "{text}");
 }
 
 /// After a failed append, the writer reads the file again and states the
@@ -535,12 +544,18 @@ fn a_header_is_stated_again_after_a_failed_append() {
         .lines()
         .skip_while(|line| !line.ends_with(','))
         .collect();
-    assert!(
-        after
-            .get(1)
-            .is_some_and(|line| line.starts_with("{\"header\"")),
+    let recovered_header: serde_json::Value =
+        serde_json::from_str(after.get(1).expect("recovered header line"))
+            .expect("valid header json");
+    assert_eq!(
+        recovered_header["header"],
+        serde_json::to_value(&first.header).expect("expected header value"),
         "{text}"
     );
+    let recovered_record: serde_json::Value =
+        serde_json::from_str(after.get(2).expect("record after recovered header"))
+            .expect("valid record json");
+    assert_eq!(recovered_record["id"], 3, "{text}");
 }
 
 /// The golden effect logs, each with every completion request's messages

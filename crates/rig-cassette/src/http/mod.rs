@@ -1799,7 +1799,9 @@ fn miss_candidate_index(
 }
 
 fn axum_header(headers: &axum::http::HeaderMap, name: HeaderName) -> Option<&str> {
-    headers.get(name).and_then(|value| value.to_str().ok())
+    headers
+        .get(name)
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
 }
 
 fn name_value<'a>(headers: &'a [NameValue], name: &str) -> Option<&'a str> {
@@ -2124,8 +2126,8 @@ fn query_pair_counts(pairs: Vec<NameValue>) -> BTreeMap<(String, String), usize>
 }
 
 /// Whether each recorded header has a live value that matches it: the `n`th
-/// recorded value of a name is matched with the `n`th live one, read as
-/// recording reads it, as UTF-8.
+/// recorded value of a name is matched with the `n`th live recordable one,
+/// projected identically to recording via [`crate::scrub::recordable_pairs`].
 fn headers_match(request: &IncomingRequest, expected: &[NameValue]) -> bool {
     let mut scrubber = request.context().clone();
     let mut seen = BTreeMap::<String, usize>::new();
@@ -2134,20 +2136,27 @@ fn headers_match(request: &IncomingRequest, expected: &[NameValue]) -> bool {
             return false;
         };
         let nth = seen.entry(name.as_str().to_owned()).or_default();
-        let live = request.headers.get_all(name).iter().nth(*nth);
+        let live =
+            crate::scrub::recordable_pairs(request.headers.get_all(&name).iter().map(|value| {
+                (
+                    name.as_str(),
+                    crate::scrub::HeaderText::from(value.as_bytes()),
+                )
+            }))
+            .nth(*nth)
+            .map(|(_, value)| value);
         *nth += 1;
 
-        live.and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
-            .is_some_and(|value| {
-                if expected.name.eq_ignore_ascii_case("content-type")
-                    && crate::scrub::is_multipart(&expected.value)
-                {
-                    crate::scrub::is_multipart(value)
-                } else {
-                    scrubber.scrub_header_value(&expected.name, value)
-                        == scrubber.scrub_header_value(&expected.name, &expected.value)
-                }
-            })
+        live.is_some_and(|value| {
+            if expected.name.eq_ignore_ascii_case("content-type")
+                && crate::scrub::is_multipart(&expected.value)
+            {
+                crate::scrub::is_multipart(value)
+            } else {
+                scrubber.scrub_header_value(&expected.name, value)
+                    == scrubber.scrub_header_value(&expected.name, &expected.value)
+            }
+        })
     })
 }
 
