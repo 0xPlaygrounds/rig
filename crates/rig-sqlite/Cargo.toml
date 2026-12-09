@@ -31,6 +31,9 @@ tokio-rusqlite = { workspace = true, features = ["bundled"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+bevy_ecs = { workspace = true }
+bevy_reflect = { workspace = true }
+rig-ecs = { path = "../rig-ecs" }
 rig-memory = { path = "../rig-memory", features = ["test-utils"] }
 rig-core = { path = "../rig-core", version = "0.47.2", features = ["reqwest"] }
 anyhow = { workspace = true }

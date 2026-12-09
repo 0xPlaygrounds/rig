@@ -13,7 +13,9 @@ use crate::blobs::{BLOBS, load_images_with, messages_mut, named_blobs, put_blob,
 use crate::format::{Body, Header, LogLines, Meta, SESSION, parse, stamp_of};
 use crate::store::now;
 use crate::writer::Book;
-use crate::{FORMAT, LogRewrite, Repair, SessionError, Stamp, Store, check_log_name};
+use crate::{
+    AsyncStore, FORMAT, LogRewrite, Repair, Replica, SessionError, Stamp, Store, check_log_name,
+};
 
 /// A session as its logs left it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -106,7 +108,10 @@ struct Read {
 }
 
 /// The log `name` of `store` as stored; `None` when there is none.
-pub(crate) fn log_lines(store: &dyn Store, name: &str) -> Result<Option<LogLines>, SessionError> {
+pub(crate) fn log_lines(
+    store: &(impl Store + ?Sized),
+    name: &str,
+) -> Result<Option<LogLines>, SessionError> {
     match store.read_log(name) {
         Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(None),
         bytes => Ok(Some(LogLines::parse(bytes?))),
@@ -129,7 +134,7 @@ fn read(
     each: impl FnMut(Stamp, Body) -> Result<ControlFlow<()>, String>,
 ) -> Result<Option<Read>, SessionError> {
     match log_lines(store, name)? {
-        Some(lines) => read_lines(name, &lines, each),
+        Some(lines) => read_lines(name, &lines, None, each),
         None => Ok(None),
     }
 }
@@ -140,6 +145,7 @@ fn read(
 fn read_lines(
     name: &str,
     lines: &LogLines,
+    until: Option<u64>,
     mut each: impl FnMut(Stamp, Body) -> Result<ControlFlow<()>, String>,
 ) -> Result<Option<Read>, SessionError> {
     let Some((_, _, first)) = lines.iter().next() else {
@@ -147,8 +153,16 @@ fn read_lines(
     };
     let refuse = |line, why| SessionError::record(name, line, why);
     let (started, header) = read_header(name, first)?;
+    if until.is_some_and(|until| started.n >= until) {
+        return Ok(None);
+    }
     let mut last = started;
     for (line, _, bytes) in lines.iter().skip(1) {
+        if let Some(until) = until
+            && stamp_of(bytes).map_err(|why| refuse(line, why))?.0.n >= until
+        {
+            continue;
+        }
         let (stamp, body) = parse(bytes).map_err(|why| refuse(line, why))?;
         if matches!(body, Body::Meta(Meta::Header(_))) {
             return Err(refuse(line, "a second header".to_owned()));
@@ -249,10 +263,7 @@ fn fold_lines_with(
     let mut state = BTreeMap::new();
     let mut retired = false;
     let mut lost = Vec::new();
-    let read = read_lines(name, lines, |stamp, body| {
-        if how.until.is_some_and(|until| stamp.n >= until) {
-            return Ok(ControlFlow::Break(()));
-        }
+    let read = read_lines(name, lines, how.until, |_, body| {
         match body {
             Body::Meta(meta) => note_meta(meta, &mut state, &mut retired),
             Body::Change(mut recorded) => {
@@ -364,7 +375,8 @@ pub(crate) fn torn(name: &str, lines: &LogLines) -> Option<Repair> {
 /// With `unreadable`, a log that does not read is put there rather than
 /// refusing the session.
 pub(crate) fn read_all(
-    store: &dyn Store,
+    store: &(impl Store + ?Sized),
+    how: Fold,
     mut unreadable: Option<&mut Vec<Unreadable>>,
 ) -> Result<(Vec<Folded>, Vec<Repair>), SessionError> {
     let (mut folded, mut repairs) = (Vec::new(), Vec::new());
@@ -372,10 +384,7 @@ pub(crate) fn read_all(
         let read = log_lines(store, &log).and_then(|lines| {
             let lines = lines.unwrap_or_default();
             let blob = |blob: &str| read_blob(store, blob);
-            Ok((
-                fold_lines(&log, &lines, Fold::WHOLE, &blob)?,
-                torn(&log, &lines),
-            ))
+            Ok((fold_lines(&log, &lines, how, &blob)?, torn(&log, &lines)))
         });
         match (read, unreadable.as_deref_mut()) {
             (Ok((read, torn)), _) => {
@@ -398,21 +407,35 @@ pub(crate) fn read_all(
 /// The names of the logs a restore skips: those retired, and the agents
 /// they spawned, all the way down.
 pub(crate) fn retired(logs: &[Folded]) -> HashSet<String> {
-    let parents: HashMap<&str, Option<&str>> = logs
-        .iter()
-        .map(|log| (log.name.as_str(), log.header.parent.as_deref()))
-        .collect();
-    let gone: HashSet<&str> = logs
-        .iter()
-        .filter(|log| log.retired)
-        .map(|log| log.name.as_str())
-        .collect();
-    let skipped = logs.iter().map(|log| log.name.as_str()).filter(|name| {
-        // Parents come from the logs' headers; the bound stops a corrupt store's loop.
-        let up = std::iter::successors(Some(*name), |id| parents.get(id).copied().flatten());
-        up.take(logs.len() + 1).any(|id| gone.contains(id))
-    });
-    skipped.map(str::to_owned).collect()
+    retired_ids(
+        logs.iter()
+            .map(|log| (log.name.as_str(), log.header.parent.as_deref(), log.retired)),
+    )
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn retired_ids<'a>(
+    agents: impl Iterator<Item = (&'a str, Option<&'a str>, bool)>,
+) -> HashSet<&'a str> {
+    let (mut parents, mut gone) = (HashMap::new(), HashSet::new());
+    for (id, parent, retired) in agents {
+        parents.insert(id, parent);
+        if retired {
+            gone.insert(id);
+        }
+    }
+    parents
+        .keys()
+        .copied()
+        .filter(|name| {
+            let ancestors =
+                std::iter::successors(Some(*name), |id| parents.get(id).copied().flatten());
+            // A malformed parent cycle cannot make a read loop forever.
+            ancestors.take(parents.len()).any(|id| gone.contains(id))
+        })
+        .collect()
 }
 
 /// Where each log of `folded` ends.
@@ -459,8 +482,67 @@ impl Session {
     /// record that cannot be read or does not apply: the whole session is
     /// refused.
     pub fn read(store: &dyn Store) -> Result<Self, SessionError> {
-        let (folded, repairs) = read_all(store, None)?;
+        let (folded, repairs) = read_all(store, Fold::WHOLE, None)?;
         Ok(session_of(folded, repairs))
+    }
+
+    /// Reads the session from a quiescent async store, without writing to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`], or when hydrating the store fails.
+    pub async fn read_async<S: AsyncStore + ?Sized>(remote: &S) -> Result<Self, SessionError> {
+        Self::read(&Replica::hydrate(remote).await?)
+    }
+
+    /// Saves through a hydrated replica. On failure, `self` is unchanged,
+    /// but the remote may have received a prefix of the writes. Read the
+    /// session again before editing, rather than retrying an uncertain save.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::save`] or [`Replica::drain`], or when hydration fails.
+    pub async fn save_async<S: AsyncStore + ?Sized>(
+        &mut self,
+        remote: &S,
+    ) -> Result<(), SessionError> {
+        let replica = Replica::hydrate(remote).await?;
+        let mut staged = self.clone();
+        staged.save(&replica)?;
+        replica.drain(remote).await?;
+        *self = staged;
+        Ok(())
+    }
+
+    /// Reads the session for inspection using only headers and records with
+    /// `stamp.n < until`. Like [`Self::read`], it retains retired agents;
+    /// [`Self::active_agents`] filters them and their descendants at that cut.
+    /// This is a record cut, not a frame checkpoint. Legacy forks copy their
+    /// source stamps, so they can appear before the fork actually happened.
+    ///
+    /// # Errors
+    ///
+    /// When the store or an included record cannot be read.
+    pub fn as_of(store: &(impl Store + ?Sized), until: u64) -> Result<Self, SessionError> {
+        let how = Fold {
+            until: Some(until),
+            ..Fold::WHOLE
+        };
+        let (folded, repairs) = read_all(store, how, None)?;
+        Ok(session_of(folded, repairs))
+    }
+
+    /// Agents that are neither retired nor descended from a retired agent,
+    /// in the same order as [`Self::agents`].
+    pub fn active_agents(&self) -> impl Iterator<Item = &SavedAgent> {
+        let gone = retired_ids(
+            self.agents
+                .iter()
+                .map(|agent| (agent.id.as_str(), agent.parent.as_deref(), agent.retired)),
+        );
+        self.agents
+            .iter()
+            .filter(move |agent| !gone.contains(agent.id.as_str()))
     }
 
     /// Reads each log of the session kept in `store` that reads, as
@@ -474,7 +556,7 @@ impl Session {
     /// When the store cannot list its logs.
     pub fn read_lenient(store: &dyn Store) -> Result<(Self, Vec<Unreadable>), SessionError> {
         let mut unreadable = Vec::new();
-        let (folded, repairs) = read_all(store, Some(&mut unreadable))?;
+        let (folded, repairs) = read_all(store, Fold::WHOLE, Some(&mut unreadable))?;
         Ok((session_of(folded, repairs), unreadable))
     }
 

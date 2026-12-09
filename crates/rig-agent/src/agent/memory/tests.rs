@@ -44,6 +44,22 @@ impl Remote {
 }
 
 impl AsyncStore for Remote {
+    async fn logs_async(&self) -> io::Result<Vec<String>> {
+        self.call(Store::logs).await
+    }
+
+    async fn files_async(&self) -> io::Result<Vec<String>> {
+        self.call(Files::files).await
+    }
+
+    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.call(|store| store.append_file(name, bytes)).await
+    }
+
+    async fn remove_file_async(&self, name: &str) -> io::Result<()> {
+        self.call(|store| store.remove_file(name)).await
+    }
+
     async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
         if self.unreadable.load(Ordering::SeqCst) {
             return Err(io::Error::other("the database is down"));

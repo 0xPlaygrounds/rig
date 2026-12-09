@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS rig_memory_files (
 /// 5 seconds unless the caller set another.
 #[derive(Clone, Debug)]
 pub struct SqliteSessionStore {
+    prefix: Option<String>,
     conn: Connection,
 }
 
@@ -73,7 +74,56 @@ impl SqliteSessionStore {
         conn.call(|conn| Ok(conn.execute_batch(SCHEMA)?))
             .await
             .map_err(io::Error::other)?;
-        Ok(Self { conn })
+        Ok(Self { conn, prefix: None })
+    }
+
+    /// Shares this database connection but selects the named session instead.
+    /// Calling this on a scoped store selects a sibling, not a nested scope.
+    /// The unscoped store retains the original, unprefixed keys.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if the session ID is not a log name or contains NUL.
+    pub fn session(&self, session_id: impl Into<String>) -> io::Result<Self> {
+        let id = session_id.into();
+        check_log_name(&id)?;
+        if id.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("NUL in session ID {id:?}"),
+            ));
+        }
+        // A backslash is forbidden in every public name, including legacy nested files.
+        Ok(Self {
+            prefix: Some(format!("\\{id}/")),
+            conn: self.conn.clone(),
+        })
+    }
+
+    fn key(&self, name: &str) -> String {
+        match &self.prefix {
+            Some(prefix) => format!("{prefix}{name}"),
+            None => name.to_owned(),
+        }
+    }
+
+    async fn names(&self, sql: &'static str) -> io::Result<Vec<String>> {
+        let prefix = self.prefix.clone();
+        self.conn
+            .call(move |conn| {
+                let mut query = conn.prepare(sql)?;
+                let names = query.query_map([prefix.as_deref()], |row| row.get::<_, String>(0))?;
+                let names = names.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(match prefix {
+                    Some(prefix) => names
+                        .into_iter()
+                        .filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned))
+                        .collect(),
+                    None => names,
+                })
+            })
+            .await
+            .map_err(io::Error::other)
     }
 
     /// Writes `bytes` to the log `name` if it is `len` bytes long, after
@@ -96,7 +146,7 @@ impl SqliteSessionStore {
         ) else {
             return Err(LogWriteError::Changed);
         };
-        let (name, bytes) = (name.to_owned(), bytes.to_vec());
+        let (name, bytes) = (self.key(name), bytes.to_vec());
         let wrote = self
             .conn
             .call(move |conn| {
@@ -139,11 +189,21 @@ impl SqliteSessionStore {
 }
 
 impl AsyncStore for SqliteSessionStore {
+    async fn logs_async(&self) -> io::Result<Vec<String>> {
+        self.names("SELECT name FROM rig_memory_logs
+                    WHERE CASE WHEN ?1 IS NULL THEN instr(name, char(92)) <> 1 ELSE instr(name, ?1) = 1 END").await
+    }
+
+    async fn files_async(&self) -> io::Result<Vec<String>> {
+        self.names("SELECT name FROM rig_memory_files
+                    WHERE CASE WHEN ?1 IS NULL THEN instr(name, char(92)) <> 1 ELSE instr(name, ?1) = 1 END").await
+    }
+
     /// The head and the chunks are read in one transaction, so a log is
     /// read as one write left it.
     async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
         check_log_name(name)?;
-        let name = name.to_owned();
+        let name = self.key(name);
         let log = self
             .conn
             .call(move |conn| {
@@ -199,7 +259,7 @@ impl AsyncStore for SqliteSessionStore {
 
     async fn read_file_async(&self, name: &str) -> io::Result<Vec<u8>> {
         check_name(name)?;
-        let name = name.to_owned();
+        let name = self.key(name);
         self.conn
             .call(move |conn| {
                 Ok(conn
@@ -217,7 +277,7 @@ impl AsyncStore for SqliteSessionStore {
 
     async fn write_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         check_name(name)?;
-        let (name, bytes) = (name.to_owned(), bytes.to_vec());
+        let (name, bytes) = (self.key(name), bytes.to_vec());
         self.conn
             .call(move |conn| {
                 conn.execute(
@@ -225,6 +285,46 @@ impl AsyncStore for SqliteSessionStore {
                      ON CONFLICT (name) DO UPDATE SET bytes = excluded.bytes",
                     params![name, bytes],
                 )?;
+                Ok(())
+            })
+            .await
+            .map_err(io::Error::other)
+    }
+
+    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        check_name(name)?;
+        let (name, mut bytes) = (self.key(name), bytes.to_vec());
+        self.conn
+            .call(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if let Some(mut prior) = tx
+                    .query_row(
+                        "SELECT bytes FROM rig_memory_files WHERE name = ?1",
+                        [&name],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?
+                {
+                    prior.append(&mut bytes);
+                    bytes = prior;
+                }
+                tx.execute(
+                    "INSERT INTO rig_memory_files (name, bytes) VALUES (?1, ?2)
+                 ON CONFLICT (name) DO UPDATE SET bytes = excluded.bytes",
+                    params![name, bytes],
+                )?;
+                Ok(tx.commit()?)
+            })
+            .await
+            .map_err(io::Error::other)
+    }
+
+    async fn remove_file_async(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        let name = self.key(name);
+        self.conn
+            .call(move |conn| {
+                conn.execute("DELETE FROM rig_memory_files WHERE name = ?1", [&name])?;
                 Ok(())
             })
             .await

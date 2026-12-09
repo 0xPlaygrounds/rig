@@ -436,7 +436,7 @@ impl Writer {
     ///
     /// As [`Session::read`], or when setting a torn tail aside fails.
     pub fn open(store: Arc<dyn Store>) -> Result<(Self, Session), SessionError> {
-        let (mut folded, mut repairs) = read_all(&*store, None)?;
+        let (mut folded, mut repairs) = read_all(&*store, Fold::WHOLE, None)?;
         for repair in &mut repairs {
             set_aside_tail(&*store, repair)?;
         }

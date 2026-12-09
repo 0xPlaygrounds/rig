@@ -12,7 +12,9 @@
 //!
 //! The kernel depends on no view and no file system: the app fills in what
 //! it needs, such as the store (any [`rig_memory::Store`]) and the
-//! [`model::Models`].
+//! [`model::Models`]. A host can hydrate a [`rig_memory::Replica`] from a
+//! database before startup and drain it after a frame. For historical
+//! inspection without execution, use [`restore::project_session`].
 //!
 //! ```no_run
 //! use rig_ecs::session_log::SessionStore;

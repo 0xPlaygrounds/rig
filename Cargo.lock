@@ -14830,9 +14830,12 @@ name = "rig-sqlite"
 version = "0.47.2"
 dependencies = [
  "anyhow",
+ "bevy_ecs",
+ "bevy_reflect",
  "futures",
  "httpmock",
  "rig-core",
+ "rig-ecs",
  "rig-memory",
  "rusqlite",
  "serde",

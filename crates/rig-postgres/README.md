@@ -35,7 +35,10 @@ With the `memory` feature, `PostgresSessionStore` keeps
 [rig-memory](../rig-memory) sessions in PostgreSQL, so a conversation survives
 a restart and every worker connected to the database shares it. It is a
 rig-memory `AsyncStore`: use it with `load_async` and `save_async`, or give it
-to an agent with `AgentBuilder::memory`. It needs no extension.
+to an agent with `AgentBuilder::memory`. Use `store.session("my-session")?` to
+isolate a multi-agent session's logs and files in the same database. Existing
+unscoped keys are unchanged. Use `rig_memory::Replica` to attach the store to a
+rig-ecs world. It needs no extension.
 
 ```toml
 [dependencies]
