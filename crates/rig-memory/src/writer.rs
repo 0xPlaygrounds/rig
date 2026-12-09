@@ -578,9 +578,10 @@ impl Writer {
 /// Sets aside the torn tail `repair` reports, if it is one, noting in it
 /// the file the tail went to: copies the last `cut` bytes of the log `log`,
 /// `kept + cut` bytes long, to the file `recovered/<log>-<sha256 of
-/// them>.part`, then replaces the log with the bytes before them. A crash
-/// between the two leaves the tail in the log, set aside again by the next
-/// open.
+/// them>.part` (or `recovered/<log>/<sha256>.part` when the combined file
+/// name exceeds 255 bytes), then replaces the log with the bytes before
+/// them. A crash between the two leaves the tail in the log, set aside
+/// again by the next open.
 ///
 /// # Errors
 ///
@@ -615,7 +616,13 @@ async fn set_aside_tail_async<S: crate::AsyncStore + ?Sized>(
         let log = log.to_owned();
         return Err(SessionError::Changed { log });
     };
-    let name = format!("recovered/{log}-{}.part", content_hash(tail).0);
+    let hash = content_hash(tail).0;
+    let leaf = format!("{log}-{hash}.part");
+    let name = if leaf.len() <= 255 {
+        format!("recovered/{leaf}")
+    } else {
+        format!("recovered/{log}/{hash}.part")
+    };
     store.write_file_async(&name, tail).await?;
     let replaced = store.replace_log_async(log, kept + cut, prefix).await;
     refused(log, replaced)?;

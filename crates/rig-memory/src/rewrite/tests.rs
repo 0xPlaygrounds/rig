@@ -287,18 +287,22 @@ fn a_rewrite_sets_aside_every_torn_tail_once_every_log_reads() {
     let (tail, first): (&[u8], &[u8]) = (b"{\"seq\":2,\"sk-1", b"{\"seq\":0,\"sk-1");
     store.append_log("main", held("main"), tail).expect("torn");
     store.append_log("fresh", 0, first).expect("torn");
+    // Sort last in key order so premature repair of `fresh` or `main`
+    // before every log validates would mutate the store before refusal.
     store
-        .append_log("bad", 0, b"{\"seq\":0}\n")
+        .append_log("z-bad", 0, b"{\"seq\":0}\n")
         .expect("written");
     let before = everything(&store);
     let refused = rewrite(&store, Author::plugin("redact"), &redact());
     assert!(
-        matches!(&refused, Err(SessionError::Format { .. })),
+        matches!(&refused, Err(SessionError::Format { log, .. }) if log == "z-bad"),
         "{refused:?}"
     );
     assert_eq!(everything(&store), before);
 
-    store.replace_log("bad", held("bad"), b"").expect("emptied");
+    store
+        .replace_log("z-bad", held("z-bad"), b"")
+        .expect("emptied");
     let rewritten = rewrite(&store, Author::plugin("redact"), &redact()).expect("rewritten");
     let part = |log, tail| format!("recovered/{log}-{}.part", content_hash(tail).0);
     let (main, fresh) = (part("main", tail), part("fresh", first));
@@ -315,6 +319,31 @@ fn a_rewrite_sets_aside_every_torn_tail_once_every_log_reads() {
     );
     assert_eq!(store.read_log("fresh").expect("a log"), b"");
     assert_eq!(Session::read(&store).expect("read").repairs, []);
+}
+
+/// A 200-byte log name fits `<log>.jsonl` on a 255-byte filesystem component
+/// limit, while `<log>-<sha256>.part` would exceed it. Setting aside its
+/// torn first header on `DirStore` uses a subdirectory so rewrite succeeds.
+#[cfg(feature = "fs")]
+#[test]
+fn a_long_log_name_sets_aside_a_torn_first_header_on_dirstore() {
+    let dir = std::env::temp_dir().join(format!("rig-memory-long-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let outcome = (|| {
+        let store = crate::DirStore::open(&dir)?;
+        let long = "a".repeat(200);
+        let first = b"{\"seq\":0,\"sk-1";
+        store.append_log(&long, 0, first)?;
+        let rewritten = rewrite(&store, Author::plugin("redact"), &redact())?;
+        let expected = format!("recovered/{long}/{}.part", content_hash(first).0);
+        assert_eq!(rewritten.files, vec![expected.clone()]);
+        assert_eq!(store.read_file(&expected)?, b"{\"seq\":0,\"[R]");
+        assert_eq!(store.read_log(&long)?, b"");
+        assert_eq!(Session::read(&store)?.repairs, []);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(outcome.is_ok(), "{outcome:?}");
 }
 
 /// A map that also changes a field name or a tag of a message keeps the
