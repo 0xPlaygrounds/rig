@@ -71,13 +71,20 @@ const STEER: Duration = Duration::from_secs(10);
 /// not is ended itself.
 const STOP: Duration = Duration::from_secs(10);
 
-/// Maximum bytes of prior conversation history serialized into a cold
-/// session's opening replay. Kept well below harness tail-truncation limits
-/// so the latest user turn is never cut off.
-pub(crate) const REPLAY_BUDGET: usize = 160 * 1024;
+/// The input limit a new session's opening is held to when the model's is
+/// not known ([`replay_budget`]).
+const FALLBACK_CONTEXT_TOKENS: u64 = 200_000;
 
-/// Bytes kept from the head and tail when eliding an old tool output.
-const TOOL_PREVIEW_BYTES: usize = 1024;
+/// Characters a token of a replayed conversation counts for, as Rig
+/// estimates it.
+const CHARS_PER_TOKEN: u64 = 4;
+
+/// Tokens an image of a new session's opening counts for, as Rig estimates
+/// an attachment.
+const IMAGE_TOKENS: u64 = 1_200;
+
+/// The code of a report that a request does not fit the model's window.
+const CONTEXT_OVERFLOW: &str = "context_length_exceeded";
 
 /// Minimum input tokens before consecutive warm prompts with zero cached tokens
 /// trigger a cache-drop warning (below this, providers may skip caching).
@@ -563,7 +570,7 @@ impl Model {
         // one dropped here would be ended in the middle of its turn.
         let (mut session, mut warm) = match self.open(&setup, &history).await {
             Ok(opened) => opened,
-            Err(why) => return Some(Err(failure(why))),
+            Err(why) => return Some(Err(why)),
         };
         // Collect what this reply says separately so a refused prompt leaves
         // `session.last_reply` untouched.
@@ -618,7 +625,7 @@ impl Model {
                     said = Said::default();
                     session = match self.start(setup.clone(), &history).await {
                         Ok(session) => session,
-                        Err(why) => return Some(Err(failure(why))),
+                        Err(why) => return Some(Err(why)),
                     };
                 }
                 Some(Err(Failed::Ended(why))) => return Some(Err(why)),
@@ -663,7 +670,7 @@ impl Model {
         &self,
         setup: &Setup,
         history: &[Arc<Message>],
-    ) -> Result<(Session, bool), String> {
+    ) -> Result<(Session, bool), ErrorReport> {
         // A session that cannot take what is next, its harness gone or a
         // call given up, is ended: the conversation goes on in a new one.
         if let Some((mut session, next)) = self.bridge.resume(setup, history) {
@@ -692,25 +699,19 @@ impl Model {
         Ok((self.start(setup.clone(), history).await?, false))
     }
 
-    /// A new session, sent `history` as its first prompt.
-    async fn start(&self, setup: Setup, history: &[Arc<Message>]) -> Result<Session, String> {
-        let dir = SessionDir::create(&self.bridge.kept_root)
-            .map_err(|why| format!("could not make a directory: {why}"))?;
-        let (prompt, trimmed) = budgeted_opening(history, REPLAY_BUDGET);
-        if let Some(summary) = trimmed {
-            self.bridge
-                .record_note(self.vendor, format!("replay trimmed: {summary}"));
-            self.bridge.signal(BridgeSignal::Notice {
-                agent: None,
-                warn: true,
-                text: format!(
-                    "rig-bridge ({}/{}): history replay trimmed ({summary}); latest turn kept intact",
-                    self.vendor, self.model
-                ),
-                release: None,
-            });
+    /// A new session, sent the whole of `history` as its first prompt. One
+    /// that would not fit the model ([`replay_budget`]) is refused as an
+    /// overflow before any harness starts: none of it is left out.
+    async fn start(&self, setup: Setup, history: &[Arc<Message>]) -> Result<Session, ErrorReport> {
+        let prompt = opening(history);
+        let tokens = opening_tokens((&self.system(&setup), &setup.tools), &prompt);
+        let budget = replay_budget(self.context_limit);
+        if tokens > budget {
+            return Err(too_long(tokens, budget));
         }
-        self.launch(setup, dir, None, prompt).await
+        let dir = SessionDir::create(&self.bridge.kept_root)
+            .map_err(|why| failure(format!("could not make a directory: {why}")))?;
+        self.launch(setup, dir, None, prompt).await.map_err(failure)
     }
 
     /// A session in `dir`, sent `prompt`: on the session the harness saved
@@ -722,12 +723,7 @@ impl Model {
         resumed: Option<Resumed>,
         prompt: Vec<Part>,
     ) -> Result<Session, String> {
-        let note = self.harness.note(self.bridge.project.as_deref());
-        let system = match (setup.system.as_str(), note.as_str()) {
-            (system, "") => system.to_owned(),
-            ("", note) => note.to_owned(),
-            (system, note) => format!("{system}\n\n{note}"),
-        };
+        let system = self.system(&setup);
         let (saved, seen, last_reply) = match resumed {
             Some(resumed) => (Some(resumed.name), resumed.seen, resumed.last_reply),
             None => (None, Vec::new(), LastReply::Whole(Said::default())),
@@ -763,6 +759,17 @@ impl Model {
         };
         session.send(Next::Prompt(prompt)).await?;
         Ok(session)
+    }
+
+    /// The system prompt a session of `setup` starts with: Rig's, then the
+    /// harness's note.
+    fn system(&self, setup: &Setup) -> String {
+        let note = self.harness.note(self.bridge.project.as_deref());
+        match (setup.system.as_str(), note.as_str()) {
+            (system, "") => system.to_owned(),
+            ("", note) => note.to_owned(),
+            (system, note) => format!("{system}\n\n{note}"),
+        }
     }
 }
 
@@ -1599,76 +1606,32 @@ fn returned(result: &ToolResult) -> String {
         .collect()
 }
 
-/// One rendered piece of a replay unit: tool output bodies can be elided once.
-enum ReplayPiece {
-    Fixed(String),
-    ToolOutput(String),
-}
-
-impl ReplayPiece {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Fixed(text) | Self::ToolOutput(text) => text,
-        }
-    }
-}
-
-/// One atomic replay unit.
-struct ReplayUnit(Vec<ReplayPiece>);
-
-impl ReplayUnit {
-    fn byte_len(&self) -> usize {
-        self.0.iter().map(|piece| piece.as_str().len()).sum()
-    }
-}
-
-/// Elides the middle of a large tool output while keeping a UTF-8-safe head
-/// and tail preview plus the original byte count.
-fn elide_tool_output(text: &str) -> String {
-    if text.len() <= TOOL_PREVIEW_BYTES.saturating_mul(2).saturating_add(128) {
-        return text.to_owned();
-    }
-    let head = text
-        .get(..text.floor_char_boundary(TOOL_PREVIEW_BYTES))
-        .unwrap_or_default();
-    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(TOOL_PREVIEW_BYTES));
-    let tail = text.get(tail_start..).unwrap_or_default();
-    format!(
-        "{head}\n... [tool output elided: {} bytes] ...\n{tail}",
-        text.len()
-    )
-}
-
-/// A replayed message as [`ReplayPiece`]s. A tool's output has a heading of
-/// its own: it is not the user's.
-fn render_message_pieces(message: &Message) -> Vec<ReplayPiece> {
+/// A replayed message as text. A tool's output has a heading of its own: it
+/// is not the user's.
+fn render_message(message: &Message) -> String {
     match message {
         Message::User { content } => {
-            let mut out = Vec::new();
+            let mut out = String::new();
             let mut users = false;
             for item in content {
                 match item {
                     UserContent::ToolResult(result) => {
                         users = false;
-                        out.push(ReplayPiece::Fixed(format!(
-                            "## Tool {}\n",
-                            result_title(result)
-                        )));
-                        out.push(ReplayPiece::ToolOutput(format!("{}\n", returned(result))));
+                        out.push_str(&format!("## Tool {}\n", result_title(result)));
+                        out.push_str(&format!("{}\n", returned(result)));
                     }
                     other => {
                         if !std::mem::replace(&mut users, true) {
-                            out.push(ReplayPiece::Fixed("## User\n".to_owned()));
+                            out.push_str("## User\n");
                         }
-                        let line = match parts([other]).into_iter().next() {
-                            Some(Part::Text(said)) => format!("{said}\n"),
-                            _ => "[an image]\n".to_owned(),
-                        };
-                        out.push(ReplayPiece::Fixed(line));
+                        match parts([other]).into_iter().next() {
+                            Some(Part::Text(said)) => out.push_str(&format!("{said}\n")),
+                            _ => out.push_str("[an image]\n"),
+                        }
                     }
                 }
             }
-            out.push(ReplayPiece::Fixed("\n".to_owned()));
+            out.push('\n');
             out
         }
         Message::Assistant(reply) => {
@@ -1685,40 +1648,16 @@ fn render_message_pieces(message: &Message) -> Vec<ReplayPiece> {
                     _ => None,
                 })
                 .collect();
-            vec![ReplayPiece::Fixed(format!("## Assistant\n{body}\n"))]
+            format!("## Assistant\n{body}\n")
         }
-        Message::System { .. } => Vec::new(),
+        Message::System { .. } => String::new(),
     }
 }
 
-fn group_replay_units(messages: &[Arc<Message>]) -> Vec<ReplayUnit> {
-    let has_calls = |m: &Message| matches!(m, Message::Assistant(r) if r.content.iter().any(|c| matches!(c, AssistantContent::ToolCall(_))));
-    let has_results = |m: &Message| matches!(m, Message::User { content } if content.iter().any(|c| matches!(c, UserContent::ToolResult(_))));
-    let mut units = Vec::new();
-    let mut idx = 0;
-    while let Some(message) = messages.get(idx) {
-        let mut pieces = render_message_pieces(message);
-        if has_calls(message) {
-            while let Some(next) = messages.get(idx + 1).filter(|m| has_results(m)) {
-                idx += 1;
-                pieces.extend(render_message_pieces(next));
-            }
-        }
-        if !pieces.is_empty() {
-            units.push(ReplayUnit(pieces));
-        }
-        idx += 1;
-    }
-    units
-}
-
-/// The first prompt of a new session for `history`: the user's last
-/// messages, after the conversation before them written out as text under
-/// `budget`. The latest user turn is always preserved intact at the end.
-pub(crate) fn budgeted_opening(
-    history: &[Arc<Message>],
-    budget: usize,
-) -> (Vec<Part>, Option<String>) {
+/// The first prompt of a new session for `history`, whole: the
+/// conversation before the user's last messages written out as text, then
+/// those messages.
+pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
     let is_plain_user = |m: &Arc<Message>| matches!(&**m, Message::User { content } if !content.iter().any(|c| matches!(c, UserContent::ToolResult(_))));
     let latest_count = history
         .iter()
@@ -1726,104 +1665,62 @@ pub(crate) fn budgeted_opening(
         .take_while(|m| is_plain_user(m))
         .count();
     let (before, latest) = history.split_at(history.len().saturating_sub(latest_count));
-
-    let latest_parts: Vec<Part> = latest
-        .iter()
-        .filter_map(|m| match &**m {
-            Message::User { content } => Some(parts(content)),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    let latest_bytes: usize = latest_parts
-        .iter()
-        .map(|part| match part {
-            Part::Text(text) => text.len(),
-            Part::Image { data, .. } => data.len(),
-        })
-        .fold(0usize, usize::saturating_add);
-
     let mut prompt = Vec::new();
-    let mut trim_notes = Vec::new();
     if !before.is_empty() {
-        let header = "The conversation so far follows between the markers. Continue it: the tool calls \
-             in it were yours.\n\n<conversation>\n";
-        let footer = if latest.is_empty() {
-            "</conversation>\n\nGo on from where the conversation stops."
-        } else {
-            "</conversation>\n"
-        };
-        let history_budget = budget
-            .saturating_sub(latest_bytes)
-            .saturating_sub(header.len().saturating_add(footer.len()).saturating_add(96));
-
-        let mut units = group_replay_units(before);
-        let mut total: usize = units.iter().map(ReplayUnit::byte_len).sum();
-
-        // Pass 1: elide oldest tool results first.
-        let mut elided_tools = 0usize;
-        for piece in units.iter_mut().flat_map(|unit| &mut unit.0) {
-            if total <= history_budget {
-                break;
-            }
-            if let ReplayPiece::ToolOutput(body) = piece {
-                let shrunk = elide_tool_output(body);
-                if shrunk.len() < body.len() {
-                    total = total.saturating_sub(body.len() - shrunk.len());
-                    *piece = ReplayPiece::Fixed(shrunk);
-                    elided_tools += 1;
-                }
-            }
-        }
-        if elided_tools > 0 {
-            trim_notes.push(format!("elided {elided_tools} old tool output(s)"));
-        }
-
-        // Pass 2: drop oldest turns while pinning a leading compaction summary.
-        let pin_summary = units.first().is_some_and(|unit| {
-            unit.0.iter().any(|piece| {
-                piece
-                    .as_str()
-                    .contains("The conversation history before this point was compacted")
-                    || piece.as_str().contains("<summary>")
-            })
-        });
-        let (mut kept_summary, mut omitted_turns, mut start) =
-            (pin_summary, 0usize, usize::from(pin_summary));
-        while total > history_budget && start < units.len() {
-            total = total.saturating_sub(units.get(start).map_or(0, ReplayUnit::byte_len));
-            start += 1;
-            omitted_turns += 1;
-        }
-        if total > history_budget && kept_summary {
-            kept_summary = false;
-            omitted_turns += 1;
-        }
-        if omitted_turns > 0 {
-            trim_notes.push(format!("omitted {omitted_turns} earlier turn(s)"));
-        }
-
-        let mut text = String::from(header);
-        if kept_summary && let Some(summary) = units.first() {
-            text.extend(summary.0.iter().map(ReplayPiece::as_str));
-        }
-        if omitted_turns > 0 {
-            text.push_str(&format!(
-                "[{omitted_turns} earlier turn(s) omitted due to replay budget]\n\n"
-            ));
-        }
-        text.extend(
-            units
-                .get(start..)
-                .unwrap_or_default()
-                .iter()
-                .flat_map(|unit| unit.0.iter().map(ReplayPiece::as_str)),
+        let mut text = String::from(
+            "The conversation so far follows between the markers. Continue it: the tool calls \
+             in it were yours.\n\n<conversation>\n",
         );
-        text.push_str(footer);
+        text.extend(before.iter().map(|message| render_message(message)));
+        text.push_str(match latest.is_empty() {
+            true => "</conversation>\n\nGo on from where the conversation stops.",
+            false => "</conversation>\n",
+        });
         prompt.push(Part::Text(text));
     }
+    prompt.extend(latest.iter().flat_map(|message| match &**message {
+        Message::User { content } => parts(content),
+        _ => Vec::new(),
+    }));
+    prompt
+}
 
-    prompt.extend(latest_parts);
-    let summary = (!trim_notes.is_empty()).then(|| trim_notes.join("; "));
-    (prompt, summary)
+/// The tokens a new session's first input costs as Rig estimates them: its
+/// `system` prompt, its `tools` (their definitions as JSON) and its
+/// `prompt`, four UTF-16 code units of text a token, each rounded up, and
+/// [`IMAGE_TOKENS`] an image.
+fn opening_tokens((system, tools): (&str, &[Arc<ToolDefinition>]), prompt: &[Part]) -> u64 {
+    let text = |text: &str| (text.encode_utf16().count() as u64).div_ceil(CHARS_PER_TOKEN);
+    let tools: Vec<&ToolDefinition> = tools.iter().map(|tool| &**tool).collect();
+    let tools = serde_json::to_string(&tools).unwrap_or_default();
+    prompt
+        .iter()
+        .map(|part| match part {
+            Part::Text(prompt) => text(prompt),
+            Part::Image { .. } => IMAGE_TOKENS,
+        })
+        .fold(
+            text(system).saturating_add(text(&tools)),
+            u64::saturating_add,
+        )
+}
+
+/// The most tokens a new session's opening replays for a model whose input
+/// limit is `context_limit`, or [`FALLBACK_CONTEXT_TOKENS`] when that is
+/// not known or zero.
+pub(crate) fn replay_budget(context_limit: Option<u32>) -> u64 {
+    context_limit
+        .filter(|&limit| limit > 0)
+        .map_or(FALLBACK_CONTEXT_TOKENS, u64::from)
+}
+
+/// The refusal of an opening of about `tokens` over the `budget`: an
+/// overflow, which compaction answers by shortening the conversation before
+/// the call is sent again.
+fn too_long(tokens: u64, budget: u64) -> ErrorReport {
+    failure(format!(
+        "the conversation is too long to open a new session with: about {tokens} tokens, over \
+         the model's {budget}"
+    ))
+    .with_code(CONTEXT_OVERFLOW)
 }

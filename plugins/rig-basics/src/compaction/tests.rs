@@ -20,6 +20,7 @@ use rig_harness_test_support::{
     reply, run_until,
 };
 
+mod chunks;
 mod pending;
 
 /// The kernel and the compaction plugin on `store`, keeping `keep` tokens, after `before` set the
