@@ -337,7 +337,7 @@ fn gemini_interactions_policy_requires_api_key_header() {
         .headers
         .insert("x-goog-api-key", HeaderValue::from_static("[REDACTED]"));
 
-    assert!(required_headers_present(policy, &request.headers));
+    assert!(missing_required_headers(policy, &request.headers).is_empty());
 }
 
 /// A streamed reply through a direct session's client is kept whole, so a
@@ -1459,6 +1459,69 @@ fn fixture_normalization_withholds_binary_bytes_containing_credentials() {
         Some("[REDACTED]")
     );
     assert_eq!(scrub_cassette_contents(&scrubbed), scrubbed);
+}
+
+/// Each recorded value of a header is matched with a live recordable value
+/// of its own, in order, and live header values are read as UTF-8 across
+/// header, multipart body, and snapshot matching, as recording reads them.
+#[test]
+fn recorded_header_values_each_match_their_own_live_utf8_value() {
+    let mut request = incoming_request("/", Bytes::new());
+    for value in [&b"a"[..], &b"\xff"[..], &b"b"[..]] {
+        let value = HeaderValue::from_bytes(value).expect("header");
+        request.headers.append("anthropic-beta", value);
+    }
+    let recorded: Vec<NameValue> =
+        crate::scrub::recordable_pairs(request.headers.get_all("anthropic-beta").iter().map(
+            |value| {
+                (
+                    "anthropic-beta",
+                    crate::scrub::HeaderText::from(value.as_bytes()),
+                )
+            },
+        ))
+        .map(|(name, value)| query_pair(name, value))
+        .collect();
+    let beta = |value| query_pair("anthropic-beta", value);
+    let recorded_pairs: Vec<_> = recorded
+        .iter()
+        .map(|h| (h.name.as_str(), h.value.as_str()))
+        .collect();
+    assert_eq!(
+        recorded_pairs,
+        [("anthropic-beta", "a"), ("anthropic-beta", "b")]
+    );
+    assert!(headers_match(&request, &recorded));
+    assert!(!headers_match(&request, &[beta("a"), beta("a")]));
+    assert!(!headers_match(&request, &[beta("a"), beta("b"), beta("b")]));
+
+    let accented = "text/plain; note=caf\u{e9}";
+    let value = HeaderValue::from_bytes(accented.as_bytes()).expect("header");
+    request.headers.insert("accept", value);
+    assert!(headers_match(&request, &[query_pair("accept", accented)]));
+
+    let body =
+        b"--abc\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nhello\r\n--abc--\r\n";
+    let content_type = "multipart/form-data; boundary=abc; note=\"caf\u{e9}\"";
+    let mut multipart = incoming_request("/", Bytes::from_static(body));
+    multipart.headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_bytes(content_type.as_bytes()).expect("content-type"),
+    );
+    let expected_headers = vec![query_pair("content-type", content_type)];
+    assert!(headers_match(&multipart, &expected_headers));
+    assert!(body_matches(
+        multipart.context(),
+        &multipart.headers,
+        &expected_headers,
+        &multipart.body,
+        Some(body),
+        BodyEncoding::Utf8,
+    ));
+    assert_eq!(
+        incoming_body_view(&multipart).expect("snapshot view"),
+        snapshot::body_view(Some(content_type), body)
+    );
 }
 
 #[test]

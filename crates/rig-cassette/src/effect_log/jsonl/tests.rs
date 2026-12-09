@@ -478,6 +478,86 @@ fn a_log_that_cannot_be_read_back_is_continued_after_every_id_it_states() {
     );
 }
 
+/// A file whose last line has no `\n`, whole or torn, gets one before the
+/// next append, so nothing is written onto that line.
+#[test]
+fn an_append_never_continues_a_line_the_file_does_not_end() {
+    let dir = assert_fs::TempDir::new().expect("scratch directory");
+    let path = dir.path().join("effects.jsonl");
+    writer_at(&path)
+        .append_log(&EffectLog::from_records(vec![record(1, "tool")]))
+        .expect("append");
+    let text = std::fs::read_to_string(&path).expect("log text");
+    std::fs::write(&path, text.trim_end()).expect("rewrite");
+    writer_at(&path)
+        .append_log(&EffectLog::from_records(vec![record(2, "tool")]))
+        .expect("append after a whole line");
+    let ids = read(&path).expect("the log reads back").records;
+    let ids: Vec<u64> = ids.iter().map(|record| record.id.as_u64()).collect();
+    assert_eq!(ids, [1, 2]);
+
+    let torn = "{\"id\":3,\"key\":\"to";
+    let mut text = std::fs::read_to_string(&path).expect("log text");
+    text.push_str(torn);
+    std::fs::write(&path, text).expect("rewrite");
+    writer_at(&path)
+        .append_log(&EffectLog::from_records(vec![record(4, "tool")]))
+        .expect("append after a torn line");
+    let text = std::fs::read_to_string(&path).expect("log text");
+    let after: Vec<&str> = text.lines().skip_while(|line| *line != torn).collect();
+    assert_eq!(after.first().copied(), Some(torn), "{text}");
+    let header_after_tear: serde_json::Value =
+        serde_json::from_str(after.get(1).expect("header after torn line"))
+            .expect("valid header after torn line");
+    assert!(header_after_tear.get("header").is_some(), "{text}");
+    let trailing: serde_json::Value =
+        serde_json::from_str(after.get(2).expect("record after torn line"))
+            .expect("valid json after torn line");
+    assert_eq!(trailing["id"], 4, "{text}");
+}
+
+/// After a failed append, the writer reads the file again and states the
+/// header it lacks, though it is the header the writer appended last.
+#[test]
+fn a_header_is_stated_again_after_a_failed_append() {
+    let dir = assert_fs::TempDir::new().expect("scratch directory");
+    let path = dir.path().join("effects.jsonl");
+    let first = EffectLog::from_records(vec![record(1, "tool")]);
+    let mut writer = writer_at(&path);
+    writer.append_log(&first).expect("append");
+    let text = std::fs::read_to_string(&path).expect("log text");
+    // The append fails, and leaves a torn line, after which a reader knows
+    // no header.
+    std::fs::remove_file(&path).expect("file removed");
+    std::fs::create_dir(&path).expect("directory in the way");
+    writer
+        .append(&first.header, &[record(2, "tool")])
+        .expect_err("the write fails");
+    std::fs::remove_dir(&path).expect("directory removed");
+    std::fs::write(&path, format!("{text}{{\"id\":2,")).expect("torn line");
+
+    writer
+        .append(&first.header, &[record(3, "tool")])
+        .expect("append");
+    let text = std::fs::read_to_string(&path).expect("log text");
+    let after: Vec<&str> = text
+        .lines()
+        .skip_while(|line| !line.ends_with(','))
+        .collect();
+    let recovered_header: serde_json::Value =
+        serde_json::from_str(after.get(1).expect("recovered header line"))
+            .expect("valid header json");
+    assert_eq!(
+        recovered_header["header"],
+        serde_json::to_value(&first.header).expect("expected header value"),
+        "{text}"
+    );
+    let recovered_record: serde_json::Value =
+        serde_json::from_str(after.get(2).expect("record after recovered header"))
+            .expect("valid record json");
+    assert_eq!(recovered_record["id"], 3, "{text}");
+}
+
 /// The golden effect logs, each with every completion request's messages
 /// shared with the earlier requests that hold an equal message, as a
 /// conversation's requests share them.

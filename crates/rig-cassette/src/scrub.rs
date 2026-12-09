@@ -104,6 +104,10 @@ struct JsonObjectContext {
 }
 
 impl JsonContext {
+    fn is_credential(self) -> bool {
+        matches!(self, Self::Credential | Self::ApplicationCredential)
+    }
+
     fn object(self, fields: &Map<String, Value>) -> JsonObjectContext {
         JsonObjectContext {
             kind: match self {
@@ -590,6 +594,23 @@ pub(crate) fn decode_json(text: &str) -> Result<Value, JsonFailure> {
 
 /// Classify new captures once for both sinks; legacy fixture normalization bypasses it.
 fn capture_format(raw: &[u8], headers: &[(&str, &str)], is_part: bool) -> BodyFormat {
+    let repeats = |event: &SseEvent| {
+        let data = event.data.as_deref();
+        data.is_some_and(|data| decode_json(data) == Err(JsonFailure::DuplicateKey))
+    };
+    let events = || parse_sse(std::str::from_utf8(raw).ok()?, true);
+    match framed_format(raw, headers, is_part) {
+        // An event with a repeated key cannot be scrubbed, though the stream ended whole.
+        BodyFormat::Sse if events().is_none_or(|events| events.iter().any(repeats)) => {
+            BodyFormat::Opaque
+        }
+        format => format,
+    }
+}
+
+/// [`capture_format`] before it refuses an event stream an event of which
+/// repeats a key: whether the body ended whole is a matter of its frames.
+fn framed_format(raw: &[u8], headers: &[(&str, &str)], is_part: bool) -> BodyFormat {
     if encoded(headers) {
         return BodyFormat::Opaque;
     }
@@ -721,21 +742,9 @@ fn capture_format(raw: &[u8], headers: &[(&str, &str)], is_part: bool) -> BodyFo
             BodyFormat::Opaque
         };
     }
-    let sse = if media == "text/event-stream" {
-        parse_sse(text, true)
-    } else if media.is_empty() || media == "text/plain" {
-        parse_sse(text, false)
-    } else {
-        None
-    };
-    if let Some(events) = sse {
-        return if ends_at_frame_boundary(rig_core::http_client::framing::Framing::Sse, raw)
-            && events.iter().all(|event| {
-                event
-                    .data
-                    .as_deref()
-                    .is_none_or(|data| !matches!(decode_json(data), Err(JsonFailure::DuplicateKey)))
-            }) {
+    let untyped = media.is_empty() || media == "text/plain";
+    if media == "text/event-stream" || (untyped && parse_sse(text, false).is_some()) {
+        return if ends_at_frame_boundary(rig_core::http_client::framing::Framing::Sse, raw) {
             BodyFormat::Sse
         } else {
             BodyFormat::Opaque
@@ -927,14 +936,13 @@ impl Scrubber {
     }
 
     pub(crate) fn learn_body_parts(&mut self, body: &PreparedBody) {
-        match &body.format {
-            BodyFormat::TypedMultipart(parts) => {
+        match (&body.format, std::str::from_utf8(&body.bytes).ok()) {
+            (BodyFormat::TypedMultipart(parts), _) => {
                 for part in parts {
                     self.learn_body_parts(part);
                 }
-                return;
             }
-            BodyFormat::Multipart(layout) => {
+            (BodyFormat::Multipart(layout), _) => {
                 for (slice, prepared) in &layout.parts {
                     self.learn_part_metadata(&slice.part.headers);
                     if let Ok(text) = std::str::from_utf8(&slice.part.body) {
@@ -946,38 +954,24 @@ impl Scrubber {
                     }
                     self.learn_body_parts(prepared);
                 }
-                return;
             }
-            BodyFormat::Opaque | BodyFormat::Binary => return,
-            BodyFormat::Json(json) => {
-                self.learn_json(json);
-                return;
-            }
-            BodyFormat::JsonLines => {
-                if let Ok(text) = std::str::from_utf8(&body.bytes) {
-                    for line in text.lines() {
-                        if let Ok(json) = decode_json(line) {
-                            self.learn_json(&json);
-                        }
-                    }
-                }
-                return;
-            }
+            (BodyFormat::Json(json), _) => self.learn_json(json),
             #[cfg(feature = "bedrock")]
-            BodyFormat::EventStream => {
-                self.learn_event_stream(&body.bytes);
-                return;
+            (BodyFormat::EventStream, _) => self.learn_event_stream(&body.bytes),
+            // The text formats learn nothing from bytes that are not text.
+            (BodyFormat::Opaque | BodyFormat::Binary, _) | (_, None) => {}
+            (BodyFormat::JsonLines, Some(text)) => {
+                for json in text.lines().filter_map(|line| decode_json(line).ok()) {
+                    self.learn_json(&json);
+                }
             }
-            _ => {}
-        }
-        if let Ok(text) = std::str::from_utf8(&body.bytes) {
-            match body.format {
-                BodyFormat::Form => self.learn_form(text, SecretSource::Wire),
-                BodyFormat::Sse => self.learn_sse(&parse_sse(text, true).unwrap_or_default()),
-                #[cfg(feature = "http")]
-                BodyFormat::Legacy => self.learn_body(text),
-                _ => self.learn_text(text),
+            (BodyFormat::Form, Some(text)) => self.learn_form(text, SecretSource::Wire),
+            (BodyFormat::Sse, Some(text)) => {
+                self.learn_sse(&parse_sse(text, true).unwrap_or_default());
             }
+            #[cfg(feature = "http")]
+            (BodyFormat::Legacy, Some(text)) => self.learn_body(text),
+            (BodyFormat::Text, Some(text)) => self.learn_text(text),
         }
     }
 
@@ -1326,12 +1320,7 @@ impl Scrubber {
 
     fn learn_json_in(&mut self, value: &Value, context: JsonContext, source: SecretSource) {
         match value {
-            Value::String(text)
-                if matches!(
-                    context,
-                    JsonContext::Credential | JsonContext::ApplicationCredential
-                ) =>
-            {
+            Value::String(text) if context.is_credential() => {
                 let source = if source == SecretSource::Text {
                     source
                 } else if context == JsonContext::ApplicationCredential {
@@ -1343,12 +1332,7 @@ impl Scrubber {
                 };
                 self.learn_credential(text, source);
             }
-            Value::Number(number)
-                if matches!(
-                    context,
-                    JsonContext::Credential | JsonContext::ApplicationCredential
-                ) =>
-            {
+            Value::Number(number) if context.is_credential() => {
                 let source = if source == SecretSource::Text {
                     source
                 } else if context == JsonContext::ApplicationCredential {
@@ -1591,7 +1575,7 @@ impl Scrubber {
             data,
         };
         let end = body.metadata.bytes;
-        match body.format {
+        let sse = match body.format {
             BodyFormat::Opaque | BodyFormat::Binary => {
                 return vec![plain(end, body.metadata.value())];
             }
@@ -1604,12 +1588,18 @@ impl Scrubber {
                 );
                 return vec![plain(end, data)];
             }
-            _ => {}
-        }
+            BodyFormat::Sse => true,
+            BodyFormat::JsonLines | BodyFormat::Form | BodyFormat::Text => false,
+            BodyFormat::TypedMultipart(_) => false,
+            #[cfg(feature = "http")]
+            BodyFormat::Legacy => false,
+            #[cfg(feature = "bedrock")]
+            BodyFormat::EventStream => false,
+        };
         let Some((text, tail)) = text_prefix(&body.bytes) else {
             return vec![plain(body.bytes.len(), body.metadata.value())];
         };
-        let mut out = if matches!(body.format, BodyFormat::Sse) {
+        let mut out = if sse {
             let events = parse_sse_chunks(text, true, chunk_ends).unwrap_or_default();
             self.scrub_sse_events(events)
                 .into_iter()
@@ -1725,10 +1715,7 @@ impl Scrubber {
                 if is_redacted_placeholder(text) {
                     return;
                 }
-                if matches!(
-                    context,
-                    JsonContext::Credential | JsonContext::ApplicationCredential
-                ) {
+                if context.is_credential() {
                     *text = if cassette
                         && key_lower
                             .as_deref()
@@ -1762,18 +1749,17 @@ impl Scrubber {
                 }
             }
             Value::Number(number) => {
-                if matches!(
-                    context,
-                    JsonContext::Credential | JsonContext::ApplicationCredential
-                ) || self.learned.iter().any(|secret| {
-                    matches!(
-                        secret.source,
-                        SecretSource::Wire
-                            | SecretSource::Authorization
-                            | SecretSource::Number
-                            | SecretSource::SoftNumber
-                    ) && secret.value == number.to_string()
-                }) {
+                if context.is_credential()
+                    || self.learned.iter().any(|secret| {
+                        matches!(
+                            secret.source,
+                            SecretSource::Wire
+                                | SecretSource::Authorization
+                                | SecretSource::Number
+                                | SecretSource::SoftNumber
+                        ) && secret.value == number.to_string()
+                    })
+                {
                     *value = Value::String(REDACTED.to_owned());
                 } else if cassette
                     && key_lower
@@ -2663,7 +2649,7 @@ pub(crate) fn stopped_at_frame_boundary<'a>(
 ) -> bool {
     use rig_core::http_client::framing::Framing;
     let headers: Vec<_> = headers.into_iter().collect();
-    let framing = match capture_format(body, &headers, false) {
+    let framing = match framed_format(body, &headers, false) {
         BodyFormat::Sse => Framing::Sse,
         BodyFormat::JsonLines => Framing::Ndjson,
         _ => return false,
