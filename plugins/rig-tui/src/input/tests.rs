@@ -19,6 +19,28 @@ use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::Conversation;
 
+use crate::selection::{ClickClock, MULTI_CLICK_WINDOW};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+fn clock<const STEP: u32>(app: &mut App) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    app.insert_resource(ClickClock(|| {
+        *START.get_or_init(Instant::now) + (MULTI_CLICK_WINDOW + Duration::from_millis(1)) * STEP
+    }));
+}
+
+fn click(app: &mut App, column: u16, row: u16) {
+    mouse(app, MouseEventKind::Down(MouseButton::Left), column, row);
+    mouse(app, MouseEventKind::Up(MouseButton::Left), column, row);
+    app.update();
+}
+
+fn copied(app: &App, text: &str) -> bool {
+    let sequence = format!("\x1b]52;c;{}\x07", STANDARD.encode(text));
+    String::from_utf8_lossy(app.world().resource::<TuiTestScreen>().written()).contains(&sequence)
+}
+
 /// A mouse event of `kind` at `column` and `row`, among the frame's input.
 fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
     let modifiers = KeyModifiers::NONE;
@@ -36,6 +58,7 @@ fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
 fn transcript_app(questions: usize) -> App {
     let (mut app, agent) = view_app();
     app.insert_resource(TuiTestScreen::new(60, 20));
+    clock::<0>(&mut app);
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
         for index in 0..questions {
             conversation.push(Message::user(format!("question {index}")));
@@ -136,12 +159,14 @@ fn a_drag_copies_the_text_under_it_and_a_click_copies_nothing() {
     mouse(&mut app, MouseEventKind::Up(left), column, row);
     app.update();
     assert!(!written(&app).contains("\x1b]52;"));
+    clock::<1>(&mut app);
 
     mouse(&mut app, MouseEventKind::Down(left), column, row);
     mouse(&mut app, MouseEventKind::Up(left), column + 2, row);
     app.update();
     let copies = |app: &App| written(app).matches("\x1b]52;").count();
     assert_eq!(copies(&app), 1);
+    assert!(copied(&app, "que"));
     mouse(&mut app, MouseEventKind::Up(left), column + 4, row);
     app.update();
     assert_eq!(copies(&app), 1, "a release with no press copies nothing");
@@ -194,6 +219,7 @@ fn a_drag_says_how_many_lines_it_copied_until_the_next_click_or_key() {
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     release(&mut app, 2, 1);
     assert!(!says(&app, "Copied"));
+    clock::<1>(&mut app);
 
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     mouse(&mut app, MouseEventKind::Drag(left), 4, 2);
@@ -202,6 +228,7 @@ fn a_drag_says_how_many_lines_it_copied_until_the_next_click_or_key() {
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     app.update();
     assert!(!says(&app, "Copied"));
+    clock::<2>(&mut app);
 
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     release(&mut app, 6, 1);
@@ -1051,4 +1078,262 @@ fn a_panels_send_waits_for_a_question_beside_the_work_taken_to_the_main_input() 
     type_text(&mut app, "only in Go");
     press(&mut app, "enter");
     assert!(app.world().get::<Outcome>(ask).is_some());
+}
+
+fn screen_position(app: &App, text: &str) -> Option<ratatui::layout::Position> {
+    let buffer = app.world().resource::<TuiTestScreen>().buffer();
+    let first = text.chars().next()?;
+    let mut utf8 = [0; 4];
+    let first: &str = first.encode_utf8(&mut utf8);
+    buffer.area.positions().find(|at| {
+        buffer.cell(*at).is_some_and(|cell| cell.symbol() == first)
+            && text.chars().enumerate().all(|(i, c)| {
+                let x = at.x.saturating_add(u16::try_from(i).unwrap_or(u16::MAX));
+                buffer
+                    .cell((x, at.y))
+                    .is_some_and(|cell| cell.symbol().chars().eq([c]))
+            })
+    })
+}
+
+#[test]
+fn clicks_in_a_titled_scrolled_pane_use_logical_rows_but_not_the_badge_or_popup() {
+    use crate::{MainPane, TranscriptPane};
+    const URL: &str = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+    let (mut app, agent) = view_app();
+    app.insert_resource(TuiTestScreen::new(32, 12));
+    clock::<0>(&mut app);
+    app.add_command("model", "Choose model", |_: In<CommandArgs>| {});
+    app.update();
+    let world = app.world_mut();
+    let mut panes = world.query_filtered::<&mut TranscriptPane, With<MainPane>>();
+    for mut pane in panes.iter_mut(world) {
+        pane.title = Some("Transcript".into());
+    }
+    if let Some(mut conv) = world.get_mut::<Conversation>(agent) {
+        for n in 0..8 {
+            conv.push(Message::user(format!("question {n}")));
+        }
+        conv.push(Message::assistant(format!("- 界 [label]({URL}).")));
+        for n in 0..3 {
+            conv.push(Message::user(format!("after {n}")));
+        }
+    }
+    app.update();
+    mouse(&mut app, MouseEventKind::ScrollUp, 0, 2);
+    app.update();
+    for (cell, clock) in [(0, clock::<1> as fn(&mut App)), (1, clock::<2>)] {
+        let wide = screen_position(&app, "界");
+        assert!(wide.is_some());
+        let wide = wide.unwrap_or_default();
+        clock(&mut app);
+        let before = copy_count(&app);
+        click(&mut app, wide.x + cell, wide.y);
+        click(&mut app, wide.x + cell, wide.y);
+        assert_eq!(copy_count(&app), before + 1);
+        assert!(copied(&app, "界"));
+    }
+    for (piece, set_clock) in [
+        ("https://", clock::<3> as fn(&mut App)),
+        ("Rust_(", clock::<4>),
+    ] {
+        let link = screen_position(&app, piece);
+        assert!(link.is_some());
+        let link = link.unwrap_or_default();
+        set_clock(&mut app);
+        let before = copy_count(&app);
+        click(&mut app, link.x, link.y);
+        click(&mut app, link.x, link.y);
+        assert_eq!(copy_count(&app), before + 1);
+        assert!(copied(&app, URL));
+        click(&mut app, link.x, link.y);
+        assert!(copied(&app, &format!("• 界 label ({URL}).")));
+        if piece == "Rust_(" {
+            let blank = copy_count(&app);
+            clock::<5>(&mut app);
+            click(&mut app, 0, link.y);
+            click(&mut app, 0, link.y);
+            assert_eq!(
+                copy_count(&app),
+                blank,
+                "hanging indent is not part of the URL"
+            );
+        }
+    }
+    for (shown, word) in [("Transcript", "Transcript"), ("more below", "more")] {
+        let at = screen_position(&app, shown);
+        assert!(at.is_some());
+        let at = at.unwrap_or_default();
+        click(&mut app, at.x, at.y);
+        click(&mut app, at.x, at.y);
+        assert!(copied(&app, word));
+    }
+    let under = screen_position(&app, "after 0");
+    type_text(&mut app, "/");
+    let model = screen_position(&app, "model");
+    assert!(under.is_some() && model.is_some());
+    assert_eq!(under.map(|at| at.y), model.map(|at| at.y));
+    let model = model.unwrap_or_default();
+    click(&mut app, model.x, model.y);
+    click(&mut app, model.x, model.y);
+    assert!(copied(&app, "/model"));
+    assert!(!copied(&app, "after"));
+}
+
+fn copy_count(app: &App) -> usize {
+    String::from_utf8_lossy(app.world().resource::<TuiTestScreen>().written())
+        .matches("\x1b]52;")
+        .count()
+}
+
+#[test]
+fn a_backward_word_drag_keeps_the_whole_anchor_and_a_block_stops_at_blank_lines() {
+    let (mut app, agent) = view_app();
+    app.insert_resource(TuiTestScreen::new(48, 14));
+    clock::<0>(&mut app);
+    if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
+        conv.push(Message::assistant(
+            "first paragraph\n\nalpha foo_bar omega  \nnext hard line\n\nlast paragraph",
+        ));
+    }
+    app.update();
+    let anchor = screen_position(&app, "omega");
+    let head = screen_position(&app, "alpha");
+    assert!(anchor.is_some() && head.is_some());
+    let (anchor, head) = (anchor.unwrap_or_default(), head.unwrap_or_default());
+    click(&mut app, anchor.x + 1, anchor.y);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        anchor.x + 1,
+        anchor.y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        head.x + 1,
+        head.y,
+    );
+    app.update();
+    assert!(copied(&app, "alpha foo_bar omega"));
+
+    let before = copy_count(&app);
+    click(&mut app, anchor.x + 1, anchor.y);
+    assert_eq!(copy_count(&app), before, "the drag reset the streak");
+    click(&mut app, anchor.x + 1, anchor.y);
+    assert!(copied(&app, "omega"));
+    click(&mut app, anchor.x + 1, anchor.y);
+    click(&mut app, anchor.x + 1, anchor.y);
+    assert!(copied(&app, "alpha foo_bar omega\nnext hard line"));
+}
+
+#[test]
+fn released_highlight_does_not_move_when_streaming_scrolls_the_view() {
+    use ratatui::style::Modifier;
+    use rig_ecs::agent::{CallOf, Partial, TurnOf};
+    let (mut app, agent) = view_app();
+    app.insert_resource(TuiTestScreen::new(40, 10));
+    clock::<0>(&mut app);
+    if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
+        for n in 0..10 {
+            conv.push(Message::user(format!("question {n}")));
+        }
+    }
+    app.update();
+    let at = screen_position(&app, "question 9");
+    assert!(at.is_some());
+    let at = at.unwrap_or_default();
+    let reversed = |app: &App| {
+        app.world()
+            .resource::<TuiTestScreen>()
+            .buffer()
+            .cell(at)
+            .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED))
+    };
+    click(&mut app, at.x, at.y);
+    click(&mut app, at.x, at.y);
+    assert!(reversed(&app) && copied(&app, "question"));
+    let before = copy_count(&app);
+    let turn = app.world_mut().spawn(TurnOf(agent)).id();
+    let partial = Partial {
+        text: "new output ".repeat(25),
+        reasoning: String::new(),
+        calls: Vec::new(),
+    };
+    app.world_mut().spawn((CallOf(turn), partial));
+    app.update();
+    assert!(screen_position(&app, "new output").is_some());
+    assert!(!reversed(&app));
+    assert_eq!(copy_count(&app), before);
+}
+
+#[test]
+fn the_pickers_list_and_its_transcript_preview_each_own_their_text() {
+    use rig_harness::pick::PickPreview;
+    let (mut app, agent) = view_app();
+    app.insert_resource(TuiTestScreen::new(70, 16));
+    clock::<0>(&mut app);
+    if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
+        for _ in 0..10 {
+            conv.push(Message::user("hidden transcript ".repeat(3)));
+        }
+    }
+    app.update();
+    let picker = Picker::new("Select").item("choiceword", "");
+    let conversation = rig_core::conversation::Conversation::from_messages([Message::assistant(
+        "preview paragraph that wraps inside the picker column and stays one logical line",
+    )]);
+    app.world_mut().spawn((
+        picker,
+        PickPreview::Conversation {
+            conversation,
+            at: None,
+        },
+    ));
+    app.update();
+    app.update();
+    let choice = screen_position(&app, "choiceword");
+    assert!(choice.is_some());
+    let choice = choice.unwrap_or_default();
+    click(&mut app, choice.x, choice.y);
+    click(&mut app, choice.x, choice.y);
+    assert!(copied(&app, "choiceword"));
+    assert!(!copied(&app, "hidden"));
+
+    let preview = screen_position(&app, "preview paragraph");
+    assert!(preview.is_some());
+    let preview = preview.unwrap_or_default();
+    for _ in 0..3 {
+        click(&mut app, preview.x, preview.y);
+    }
+    assert!(copied(
+        &app,
+        "preview paragraph that wraps inside the picker column and stays one logical line"
+    ));
+}
+
+#[test]
+fn keys_wheel_and_resize_break_a_click_streak() {
+    let mut app = transcript_app(3);
+    let text = screen_position(&app, "question 1");
+    assert!(text.is_some());
+    let at = text.unwrap_or_default();
+    click(&mut app, at.x, at.y);
+    for event in [
+        Event::Key(KeyCode::Left.into()),
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollLeft,
+            column: at.x,
+            row: at.y,
+            modifiers: KeyModifiers::NONE,
+        }),
+        Event::Resize(60, 20),
+    ] {
+        push(&mut app, KeyInput::Event(event));
+        app.update();
+        click(&mut app, at.x, at.y);
+        assert_eq!(copy_count(&app), 0);
+    }
+    click(&mut app, at.x, at.y);
+    assert!(copied(&app, "question"));
 }

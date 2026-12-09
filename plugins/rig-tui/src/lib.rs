@@ -11,6 +11,9 @@
 //! a frame. [`ratatui`] and [`crossterm`] are re-exported so a plugin uses
 //! the same versions.
 //!
+//! Drag to copy text, double-click for a word, path or URL, triple-click
+//! for a logical line, or click four times for a nonblank transcript block.
+//!
 //! [`TuiPlugin`] is [`TuiViewPlugin`] plus [`DefaultScreenPlugin`];
 //! [`TuiPlugins`] adds it with the parts a user may leave out, such as
 //! the [`status`] line, the [`hints`], the terminal's title ([`title`])
@@ -188,6 +191,7 @@ impl Plugin for TuiViewPlugin {
             .init_resource::<PromptHistory>()
             .init_resource::<TerminalFocus>()
             .init_resource::<PendingInput>()
+            .init_resource::<selection::ClickClock>()
             .init_resource::<InputContext>()
             .add_message::<RequestRedraw>()
             .add_message::<RedrawArea>()

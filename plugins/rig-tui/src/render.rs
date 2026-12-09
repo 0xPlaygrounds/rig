@@ -35,6 +35,7 @@ use super::pick::{
 use super::renderers::{
     CallState, LookLine, Place, Renderers, ToolRender, UNNAMED_HOLD, reasoning_lines, reply_lines,
 };
+use super::selection::{Selection, SurfaceId, Surfaces};
 use super::status::{AppStatus, StatusItems, StatusLine};
 use super::terminal::{CopyToClipboard, Tui, TuiTestScreen};
 use super::theme::Theme;
@@ -1041,7 +1042,11 @@ pub(crate) fn render(
     mut view: ResMut<TuiView>,
     (state, focus, choices): (Res<InputContext>, Res<KeyFocus>, Choices),
     mut frame_layout: ResMut<FrameLayout>,
-    (panels, carets): (Query<(Entity, &TuiPanel, &PanelCanvas)>, Query<&Caret>),
+    (panels, carets, panes): (
+        Query<(Entity, &TuiPanel, &PanelCanvas)>,
+        Query<&Caret>,
+        Query<&PaneState, With<TranscriptPane>>,
+    ),
     (spawns, ticks): (PanelSpawns, SystemChangeTick),
     mut showing: Query<(Entity, &mut PickerInput, Option<&PickPreview>)>,
     (mut repaints, mut copies): (MessageReader<RedrawArea>, MessageWriter<CopyToClipboard>),
@@ -1079,31 +1084,29 @@ pub(crate) fn render(
         .iter()
         .find_map(|caret| caret.0)
         .map(|at| MoveTo(at.x, at.y));
-    // Copying it once is drawing's own bookkeeping, not a change to redraw for.
-    let selection = view.bypass_change_detection().selection.as_mut();
-    let released = selection.is_some_and(|selection| {
-        let pending = selection.phase == super::selection::Drag::CopyPending;
-        if pending {
-            selection.phase = super::selection::Drag::Done(None);
-        }
-        pending
-    });
-    let mut copied = None;
+    let pending = matches!(view.selection, Some(Selection::CopyPending(_)));
+    let mut released = None;
     let mut areas = TuiFrame::default();
     let draw_frame = |frame: &mut Frame| {
         let screen = frame.area();
         let mut overlays = Vec::new();
         let mut drawn = Vec::new();
-        let mut copy =
-            |frame: &mut Frame, (entity, panel, canvas): &(Entity, &TuiPanel, &PanelCanvas)| {
-                canvas.copy_to(frame.buffer_mut());
-                drawn.push((*entity, canvas.area()));
-                if layer(panel) > 0 {
-                    overlays.push(canvas.area());
-                }
-            };
+        let mut surfaces = Surfaces(vec![(SurfaceId::Screen, screen)]);
+        let mut copy = |frame: &mut Frame,
+                        (entity, panel, canvas): &(Entity, &TuiPanel, &PanelCanvas),
+                        surfaces: &mut Surfaces| {
+            canvas.copy_to(frame.buffer_mut());
+            drawn.push((*entity, canvas.area()));
+            surfaces.0.push((
+                SurfaceId::Panel(*entity),
+                canvas.area().intersection(screen),
+            ));
+            if layer(panel) > 0 {
+                overlays.push(canvas.area());
+            }
+        };
         for panel in &under {
-            copy(frame, panel);
+            copy(frame, panel, &mut surfaces);
         }
         let body = edit.as_ref().zip(keyed);
         let body = body.and_then(|(edit, at)| draw_body(frame, &theme, edit.body, at));
@@ -1111,20 +1114,26 @@ pub(crate) fn render(
         // own bookkeeping, not a change to redraw for.
         let shown = picker.and_then(|picker| {
             let (_, choosing, preview) = showing.get_mut(picker).ok()?;
-            Some((choices.shown(picker)?, choosing, preview))
+            Some((picker, choices.shown(picker)?, choosing, preview))
         });
         let mut over = body.into_iter().collect::<Vec<_>>();
+        surfaces.0.extend(body.map(|area| (SurfaceId::Body, area)));
         match (shown, view.completion.open(), keyed) {
-            (Some((shown, mut choosing, preview)), ..) => {
+            (Some((picker, shown, mut choosing, preview)), ..) => {
                 let preview = preview.zip(frame_layout.picker);
                 let choosing = choosing.bypass_change_detection();
-                over.push(draw_choice(frame, &theme, choosing, &shown, preview));
+                let area = draw_choice(frame, &theme, choosing, &shown, preview);
+                over.push(area);
+                surfaces.0.push((SurfaceId::Picker(picker), area));
                 for panel in &over_picker {
-                    copy(frame, panel);
+                    copy(frame, panel, &mut surfaces);
                 }
             }
             (None, Some(completion), Some(at)) if focus.0.is_none() => {
-                over.extend(draw_completion(frame, &theme, completion, at));
+                if let Some(area) = draw_completion(frame, &theme, completion, at) {
+                    surfaces.0.push((SurfaceId::Completion, area));
+                    over.push(area);
+                }
             }
             _ => {}
         }
@@ -1135,9 +1144,21 @@ pub(crate) fn render(
                     (Color::Reset, Color::Reset, Color::Reset);
             }
         }
-        if let Some(selection) = view.selection.filter(|drag| drag.from != drag.to) {
-            let text = selection.mark(frame.buffer_mut());
-            copied = released.then_some(text);
+        let pane = |entity: Option<Entity>| panes.get(entity?).ok();
+        let buffer = frame.buffer_mut();
+        match &view.selection {
+            Some(Selection::Dragging(drag)) | Some(Selection::CopyPending(drag)) => {
+                let hit = pane(surfaces.panel_at(drag.from));
+                let resolved = drag.resolve(buffer, &surfaces, hit);
+                if let Some(resolved) = &resolved {
+                    resolved.mark(buffer, &surfaces, hit);
+                }
+                if pending {
+                    released = resolved;
+                }
+            }
+            Some(Selection::Done(done)) => done.mark(buffer, &surfaces, pane(done.panel())),
+            None => {}
         }
         areas = TuiFrame {
             screen,
@@ -1172,18 +1193,19 @@ pub(crate) fn render(
         (None, None) => Ok(()),
     };
     drew.set_if_neq(areas);
-    // The status line, drawn already, says what was copied in the next
-    // frame, which this change to the view asks for.
-    if let Some(text) = copied.filter(|text| !text.is_empty()) {
-        if let Some(selection) = view.selection.as_mut() {
-            selection.phase = super::selection::Drag::Done(Some(text.lines().count()));
-        }
-        if let Some(wake) = wake.as_deref() {
-            wake.wake();
-        }
-        copies.write(CopyToClipboard(text));
-    }
     drawn?;
+    if pending {
+        if let Some(resolved) = released {
+            copies.write(CopyToClipboard(resolved.text.clone()));
+            // The status line has already drawn. Ask for the frame that shows the count.
+            view.selection = Some(Selection::Done(resolved));
+            if let Some(wake) = wake.as_deref() {
+                wake.wake();
+            }
+        } else {
+            view.bypass_change_detection().selection = None;
+        }
+    }
     Ok(())
 }
 

@@ -24,6 +24,12 @@ When the shell's marks carry a nonce, `mark_nonce_env` under `[title]` in
 Off, rig writes neither. `TuiPlugins` is `TuiPlugin` with it, for an app that
 lists its own plugins.
 
+A mouse drag copies text. Click twice for a word, path or URL, three times
+for a logical line, or four times for a nonblank transcript block. Drag after
+the last press to extend the selection by that unit. Transcript selections join
+soft wraps; a popup uses only its own painted rows. A single click clears
+the selection without copying.
+
 Plugins add panels, transcript looks, status line items, key bindings and
 completion without touching the view. The plugin guide points at an example of each
 ([PLUGINS.md](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md#the-terminal-view)),
