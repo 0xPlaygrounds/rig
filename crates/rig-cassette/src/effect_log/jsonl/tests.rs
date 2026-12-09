@@ -478,6 +478,71 @@ fn a_log_that_cannot_be_read_back_is_continued_after_every_id_it_states() {
     );
 }
 
+/// A file whose last line has no `\n`, whole or torn, gets one before the
+/// next append, so nothing is written onto that line.
+#[test]
+fn an_append_never_continues_a_line_the_file_does_not_end() {
+    let dir = assert_fs::TempDir::new().expect("scratch directory");
+    let path = dir.path().join("effects.jsonl");
+    writer_at(&path)
+        .append_log(&EffectLog::from_records(vec![record(1, "tool")]))
+        .expect("append");
+    let text = std::fs::read_to_string(&path).expect("log text");
+    std::fs::write(&path, text.trim_end()).expect("rewrite");
+    writer_at(&path)
+        .append_log(&EffectLog::from_records(vec![record(2, "tool")]))
+        .expect("append after a whole line");
+    let ids = read(&path).expect("the log reads back").records;
+    let ids: Vec<u64> = ids.iter().map(|record| record.id.as_u64()).collect();
+    assert_eq!(ids, [1, 2]);
+
+    let torn = "{\"id\":3,\"key\":\"to";
+    let mut text = std::fs::read_to_string(&path).expect("log text");
+    text.push_str(torn);
+    std::fs::write(&path, text).expect("rewrite");
+    writer_at(&path)
+        .append_log(&EffectLog::from_records(vec![record(4, "tool")]))
+        .expect("append after a torn line");
+    let text = std::fs::read_to_string(&path).expect("log text");
+    assert!(text.lines().any(|line| line == torn), "{text}");
+}
+
+/// After a failed append, the writer reads the file again and states the
+/// header it lacks, though it is the header the writer appended last.
+#[test]
+fn a_header_is_stated_again_after_a_failed_append() {
+    let dir = assert_fs::TempDir::new().expect("scratch directory");
+    let path = dir.path().join("effects.jsonl");
+    let first = EffectLog::from_records(vec![record(1, "tool")]);
+    let mut writer = writer_at(&path);
+    writer.append_log(&first).expect("append");
+    let text = std::fs::read_to_string(&path).expect("log text");
+    // The append fails, and leaves a torn line, after which a reader knows
+    // no header.
+    std::fs::remove_file(&path).expect("file removed");
+    std::fs::create_dir(&path).expect("directory in the way");
+    writer
+        .append(&first.header, &[record(2, "tool")])
+        .expect_err("the write fails");
+    std::fs::remove_dir(&path).expect("directory removed");
+    std::fs::write(&path, format!("{text}{{\"id\":2,")).expect("torn line");
+
+    writer
+        .append(&first.header, &[record(3, "tool")])
+        .expect("append");
+    let text = std::fs::read_to_string(&path).expect("log text");
+    let after: Vec<&str> = text
+        .lines()
+        .skip_while(|line| !line.ends_with(','))
+        .collect();
+    assert!(
+        after
+            .get(1)
+            .is_some_and(|line| line.starts_with("{\"header\"")),
+        "{text}"
+    );
+}
+
 /// The golden effect logs, each with every completion request's messages
 /// shared with the earlier requests that hold an equal message, as a
 /// conversation's requests share them.

@@ -613,115 +613,91 @@ impl Serve for EffectLogReplayer {
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
         let next = match &mut *crate::lock(&self.records) {
-            ReplayQueue::Ordered(records) => records.pop_front().ok_or(false),
-            ReplayQueue::ById(records) => records.remove(&dispatch.id()).ok_or(true),
+            ReplayQueue::Ordered(records) => {
+                (records.pop_front()).ok_or_else(|| "after its log ran out".to_owned())
+            }
+            ReplayQueue::ById(records) => records.remove(&dispatch.id()).ok_or_else(|| {
+                format!("as {}, and the log has no record of that id", dispatch.id())
+            }),
         };
-        let outcome = match next {
-            Err(true) => Err(self.refuse(ErrorReport::new(
-                ErrorKind::Divergence,
-                format!(
-                    "replay divergence: `{}` received a `{}` dispatch as {}, and the log has no record of that id",
-                    self.key(),
-                    kind.name(),
-                    dispatch.id()
-                ),
-            ))),
-            Err(false) => Err(self.refuse(ErrorReport::new(
-                ErrorKind::Divergence,
-                format!(
-                    "replay divergence: `{}` received a `{}` dispatch after its log ran out",
-                    self.key(),
-                    kind.name()
-                ),
-            ))),
-            Ok(record) => {
-                match Incoming::new(self.check, &kind).divergence(&record.kind) {
-                    Some(what) => Err(self.refuse(ErrorReport::new(
-                        ErrorKind::Divergence,
-                        format!(
-                            "replay divergence: `{}` recorded {} ({}) but received {}: {what}",
-                            self.key(),
-                            record.kind.name(),
-                            record.id,
-                            kind.name()
-                        ),
-                    ))),
-                    None => {
-                            if let Some(output) = record.published {
-                                let Some(published) =
-                                    dispatch.scope::<rig_core::tool::PublishedContext>()
-                                else {
-                                    return Reply::Outcome(Err(self.refuse(ErrorReport::new(
-                                        ErrorKind::Divergence,
-                                        "replay requires a tool-result publication slot",
-                                    ))));
-                                };
-                                let context = dispatch
-                                    .scope::<rig_core::tool::ToolContext>()
-                                    .map(|context| context.for_dispatch())
-                                    .unwrap_or_default();
-                                published.publish(context.with_result_context(output));
-                            }
-                            // Preserve original item positions; the stream then ends with
-                            // the recorded response, or with the recorded failure when no
-                            // kept item reproduced it.
-                            if let (Some(events), true) = (record.events, dispatch.is_stream()) {
-                                let errors = self
-                                    .stream_errors
-                                    .get(&record.id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                // A reply that ended well ended before any error it
-                                // went on to carry: an earlier error would have been
-                                // its outcome.
-                                let (mut done, ending) = match record.outcome {
-                                    Ok(rig_core::effect::Answered::Completion(response)) => {
-                                        (Some(response), None)
-                                    }
-                                    Err(error)
-                                        if errors.is_empty()
-                                            && error != rig_core::serve::stream_truncated() =>
-                                    {
-                                        (None, Some(Err(error)))
-                                    }
-                                    Ok(_) | Err(_) => (None, None),
-                                };
-                                let items = events.into_items();
-                                let events = items.len();
-                                let mut replayed = Vec::with_capacity(events + errors.len() + 2);
-                                replayed.extend(record.stream_origin.map(|origin| {
-                                    Ok(rig_core::streaming::Relayed::Origin(origin))
-                                }));
-                                let mut errors = errors.into_iter().peekable();
-                                let mut items = items.into_iter();
-                                for position in 0..events + errors.len() {
-                                    if errors.peek().is_some_and(|error| error.item == position) {
-                                        if position >= events
-                                            && let Some(response) = done.take()
-                                        {
-                                            replayed.push(Ok(rig_core::streaming::Relayed::Done(
-                                                response,
-                                            )));
-                                        }
-                                        replayed
-                                            .extend(errors.next().map(|error| Err(error.error)));
-                                    } else {
-                                        replayed.extend(items.next().map(|item| {
-                                            Ok(rig_core::streaming::Relayed::Item(item))
-                                        }));
-                                    }
-                                }
-                                replayed.extend(done.map(|response| {
-                                    Ok(rig_core::streaming::Relayed::Done(response))
-                                }));
-                                replayed.extend(ending);
-                                return Reply::Stream(Box::pin(futures::stream::iter(replayed)));
-                            }
-                            record.outcome
-                        }
-                    }
+        let diverged = |what: String| {
+            let report = ErrorReport::new(ErrorKind::Divergence, what);
+            Reply::Outcome(Err(self.refuse(report)))
+        };
+        let record = match next {
+            Ok(record) => record,
+            Err(missing) => {
+                let (key, kind) = (self.key(), kind.name());
+                return diverged(format!(
+                    "replay divergence: `{key}` received a `{kind}` dispatch {missing}"
+                ));
             }
         };
-        Reply::Outcome(outcome)
+        if let Some(what) = Incoming::new(self.check, &kind).divergence(&record.kind) {
+            return diverged(format!(
+                "replay divergence: `{}` recorded {} ({}) but received {}: {what}",
+                self.key(),
+                record.kind.name(),
+                record.id,
+                kind.name()
+            ));
+        }
+        if let Some(output) = record.published {
+            let Some(published) = dispatch.scope::<rig_core::tool::PublishedContext>() else {
+                return diverged("replay requires a tool-result publication slot".to_owned());
+            };
+            let context = dispatch
+                .scope::<rig_core::tool::ToolContext>()
+                .map(|context| context.for_dispatch())
+                .unwrap_or_default();
+            published.publish(context.with_result_context(output));
+        }
+        // Preserve original item positions; the stream then ends with the
+        // recorded response, or with the recorded failure when no kept item
+        // reproduced it.
+        let (Some(events), true) = (record.events, dispatch.is_stream()) else {
+            return Reply::Outcome(record.outcome);
+        };
+        let errors = self
+            .stream_errors
+            .get(&record.id)
+            .cloned()
+            .unwrap_or_default();
+        // A reply that ended well ended before any error it went on to carry:
+        // an earlier error would have been its outcome.
+        let (mut done, ending) = match record.outcome {
+            Ok(rig_core::effect::Answered::Completion(response)) => (Some(response), None),
+            Err(error) if errors.is_empty() && error != rig_core::serve::stream_truncated() => {
+                (None, Some(Err(error)))
+            }
+            Ok(_) | Err(_) => (None, None),
+        };
+        let items = events.into_items();
+        let events = items.len();
+        let mut replayed = Vec::with_capacity(events + errors.len() + 2);
+        replayed.extend(
+            (record.stream_origin).map(|origin| Ok(rig_core::streaming::Relayed::Origin(origin))),
+        );
+        let mut errors = errors.into_iter().peekable();
+        let mut items = items.into_iter();
+        for position in 0..events + errors.len() {
+            if errors.peek().is_some_and(|error| error.item == position) {
+                if position >= events
+                    && let Some(response) = done.take()
+                {
+                    replayed.push(Ok(rig_core::streaming::Relayed::Done(response)));
+                }
+                replayed.extend(errors.next().map(|error| Err(error.error)));
+            } else {
+                replayed.extend(
+                    items
+                        .next()
+                        .map(|item| Ok(rig_core::streaming::Relayed::Item(item))),
+                );
+            }
+        }
+        replayed.extend(done.map(|response| Ok(rig_core::streaming::Relayed::Done(response))));
+        replayed.extend(ending);
+        Reply::Stream(Box::pin(futures::stream::iter(replayed)))
     }
 }

@@ -337,7 +337,7 @@ fn gemini_interactions_policy_requires_api_key_header() {
         .headers
         .insert("x-goog-api-key", HeaderValue::from_static("[REDACTED]"));
 
-    assert!(required_headers_present(policy, &request.headers));
+    assert!(missing_required_headers(policy, &request.headers).is_empty());
 }
 
 /// A streamed reply through a direct session's client is kept whole, so a
@@ -1459,6 +1459,26 @@ fn fixture_normalization_withholds_binary_bytes_containing_credentials() {
         Some("[REDACTED]")
     );
     assert_eq!(scrub_cassette_contents(&scrubbed), scrubbed);
+}
+
+/// Each recorded value of a header is matched with a live value of its own,
+/// in order, and a live value is read as UTF-8, as recording reads it.
+#[test]
+fn recorded_header_values_each_match_their_own_live_utf8_value() {
+    let mut request = incoming_request("/", Bytes::new());
+    for value in ["a", "b"] {
+        let value = HeaderValue::from_static(value);
+        request.headers.append("anthropic-beta", value);
+    }
+    let beta = |value| query_pair("anthropic-beta", value);
+    assert!(headers_match(&request, &[beta("a"), beta("b")]));
+    assert!(!headers_match(&request, &[beta("a"), beta("a")]));
+    assert!(!headers_match(&request, &[beta("a"), beta("b"), beta("b")]));
+
+    let accented = "text/plain; note=caf\u{e9}";
+    let value = HeaderValue::from_bytes(accented.as_bytes()).expect("header");
+    request.headers.insert("accept", value);
+    assert!(headers_match(&request, &[query_pair("accept", accented)]));
 }
 
 #[test]

@@ -2716,6 +2716,19 @@ fn frame_boundaries_use_the_same_inspected_format_and_reject_partial_records() {
     }
 }
 
+/// An event stream whose event repeats a key ended whole all the same: the
+/// repeat withholds the body, and does not make the stream unfinished.
+#[test]
+fn a_repeated_key_withholds_an_event_stream_that_ended_whole() {
+    let body = b"data: {\"n\":1,\"n\":2}\n\n";
+    for content_type in [None, Some("text/plain"), Some("text/event-stream")] {
+        let headers = Vec::from_iter(content_type.map(|value| ("content-type", value)));
+        assert!(stopped_at_frame_boundary(headers.clone(), body));
+        let format = super::capture_format(body, &headers, false);
+        assert!(matches!(format, super::BodyFormat::Opaque));
+    }
+}
+
 #[test]
 fn unique_json_preserves_scalar_types_and_rejects_nested_duplicates() {
     let source = r#"{"array":[null,true,-17,18446744073709551615,1.25,1e200,"é"],"ordinary":3}"#;

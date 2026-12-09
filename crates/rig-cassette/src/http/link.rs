@@ -897,7 +897,8 @@ async fn replay(
         let body = String::from_utf8_lossy(body).into_owned();
         let reply = (reply.status, reply.headers.clone(), body);
         // An `end` is a tape's only where the wire's rules keep one.
-        let ended = |tape: &Vec<Entry>| tape.last().is_some_and(|last| last.kind() == "end");
+        let ended =
+            |tape: &[Entry]| matches!(tape.last().map(|it| &it.what), Some(What::End { .. }));
         let ends = matches!(&link.dial, Dial::Accepted { tape } if ended(tape));
         if ends && (links.0.rules.classify)(Dir::Down, &Message::End).is_none() {
             let ended = "the tape ends with an `end`, which this wire's rules do not keep";
