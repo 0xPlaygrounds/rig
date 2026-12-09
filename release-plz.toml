@@ -17,6 +17,8 @@ release_always = false
 [[package]]
 name = "rig"
 git_release_enable = true
+# .github/workflows/binaries.yaml marks the release latest after uploading release assets.
+git_release_latest = false
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
 git_release_type = "auto"

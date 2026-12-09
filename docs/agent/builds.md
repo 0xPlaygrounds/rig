@@ -1,17 +1,21 @@
 # Updating and building
 
-Part of the [agent guide](../agent.md). Rig compiles the agent on your
-machine from the plugins you have on. This page covers updating rig,
-rebuilding after a change, and what to do when a build fails.
+Part of the [agent guide](../agent.md). Rig uses a prebuilt binary when
+installed from a GitHub release with built-in plugins (other than
+`rig-inspect`), or compiles the agent on your machine from the plugins you
+have on. This page covers updating rig, rebuilding after a change, and
+what to do when a build fails.
 
 ## Update
 
-`rig update` reinstalls the launcher where it is installed, then builds the
-agent with the new one, which takes 2-3 minutes after a change. It prints
-the command before running it:
+`rig update` reinstalls the launcher where it is installed, then runs
+`rig build` with the new one (Cargo builds take 2-3 minutes after a change;
+prebuilt installs need no compile for built-in plugins). It prints the
+command before running it:
 
 | Installed from | Command it runs |
 | --- | --- |
+| GitHub release installer (`~/.local/bin/rig` with `libexec/rig/agent-<version>`) | Downloads and runs `install.sh --root <root> --no-modify-path` |
 | crates.io | `cd <root> && cargo install --force --locked rig --root <root>` |
 | A checkout | `cd <checkout> && cargo install --force --locked --path <checkout> --root <root>`, with the checkout's own Rust |
 
@@ -124,6 +128,7 @@ How often it runs cargo depends on where rig came from:
 
 | Rig from | What `rig --safe` does |
 | --- | --- |
+| GitHub release installer (prebuilt agent) | Writes and reuses the prebuilt safe script without running cargo, since safe mode runs built-in defaults alone. |
 | crates.io | The next `rig --safe` starts the safe build without running cargo, while the launcher is the same and the build still describes itself. |
 | A checkout (`RIG_SOURCE`, or a launcher installed from one) | Every `rig --safe` runs cargo, which rebuilds only what changed in the checkout. |
 

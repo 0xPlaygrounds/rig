@@ -240,3 +240,125 @@ fn an_update_passes_no_secret_on() {
     assert_eq!(cargo.as_deref(), Some("unset\n"), "cargo install");
     assert_eq!(build.as_deref(), Some("unset\n"), "rig build");
 }
+
+#[test]
+fn prebuilt_download_runs_after_full_download_and_refuses_partial_failure() {
+    let dir = scratch("download");
+    let canonical = fs::canonicalize(&dir).unwrap_or(dir);
+    let bin = canonical.join("bin");
+    let libexec = canonical.join("libexec/rig");
+    fs::create_dir_all(&bin).ok();
+    fs::create_dir_all(&libexec).ok();
+    let launcher = bin.join("rig");
+    let old = "echo old > \"$0.built\"";
+    script(&launcher, old);
+    script(
+        &libexec.join(format!(
+            "agent-{}{}",
+            crate::VERSION,
+            std::env::consts::EXE_SUFFIX
+        )),
+        "exit 0",
+    );
+
+    // A symlinked launcher in another directory resolves to `canonical`.
+    let linked_bin = canonical.join("links/bin");
+    fs::create_dir_all(&linked_bin).ok();
+    let linked = linked_bin.join("rig");
+    assert!(std::os::unix::fs::symlink(&launcher, &linked).is_ok());
+    assert_eq!(
+        install_root(&linked).ok().as_deref(),
+        Some(canonical.as_path())
+    );
+
+    let launch = at(&launcher);
+    assert!(launch.is_ok());
+    let Ok(launch) = launch else { return };
+
+    let with_tools = |mut command: Command, tools_dir: &Path| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(tools_dir.to_path_buf()).chain(std::env::split_paths(&path));
+        command.env("PATH", std::env::join_paths(paths).unwrap_or_default());
+        command
+    };
+
+    // Failed curl download that writes partial shell code must never run the partial code.
+    let fail_tools = canonical.join("fail-tools");
+    fs::create_dir_all(&fail_tools).ok();
+    let marker = canonical.join("partial-ran");
+    script(
+        &fail_tools.join("curl"),
+        &format!(
+            "for a; do out=\"$prev\"; prev=\"$a\"; done\n\
+             out=''\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\n\
+             done\n\
+             printf 'touch %s\\n' '{}' > \"$out\"\n\
+             exit 22",
+            marker.display()
+        ),
+    );
+    let failed_cmd = with_tools(
+        download_command(
+            &launch,
+            &canonical,
+            "http://127.0.0.1:9/latest/download/install.sh",
+        ),
+        &fail_tools,
+    );
+    let failed = run_install_and_build(
+        &launch,
+        Install::Release {
+            command: failed_cmd,
+            summary: "test failed download".to_owned(),
+        },
+    );
+    assert_eq!(failed, ExitCode::FAILURE);
+    assert!(!marker.exists(), "partial download executed");
+    assert_eq!(
+        fs::read_to_string(&launcher).ok(),
+        Some(format!("#!/bin/sh\n{old}\n"))
+    );
+
+    // Complete download passes `--root <root> --no-modify-path`, updates launcher, runs `rig build`.
+    let ok_tools = canonical.join("ok-tools");
+    fs::create_dir_all(&ok_tools).ok();
+    script(
+        &ok_tools.join("curl"),
+        "out=''\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\n\
+         done\n\
+         cat <<'SH' > \"$out\"\n\
+#!/bin/sh\n\
+printf '%s\\n' \"$*\" > \"${0}.args\"\n\
+root=''\n\
+while [ $# -gt 0 ]; do\n\
+  case \"$1\" in --root) root=\"$2\"; shift 2 ;; *) shift ;; esac\n\
+done\n\
+printf '#!/bin/sh\\necho new > \"$0.built\"\\n' > \"$root/bin/.rig\"\n\
+chmod +x \"$root/bin/.rig\"\n\
+mv \"$root/bin/.rig\" \"$root/bin/rig\"\n\
+SH",
+    );
+    let ok_cmd = with_tools(
+        download_command(
+            &launch,
+            &canonical,
+            "http://127.0.0.1:9/latest/download/install.sh",
+        ),
+        &ok_tools,
+    );
+    let updated = run_install_and_build(
+        &launch,
+        Install::Release {
+            command: ok_cmd,
+            summary: "test ok download".to_owned(),
+        },
+    );
+    let new_build = fs::read_to_string(bin.join("rig.built")).ok();
+    fs::remove_dir_all(&canonical).ok();
+    assert_eq!(updated, ExitCode::SUCCESS);
+    assert_eq!(new_build.as_deref(), Some("new\n"));
+}

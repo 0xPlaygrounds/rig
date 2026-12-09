@@ -1,6 +1,8 @@
-//! The `rig` launcher. It generates a Cargo project for the rig-harness agent
-//! with the plugins `$RIG_HOME/settings.toml` turns on, builds it, and runs
-//! it.
+//! The `rig` launcher. For built-in plugins other than `rig-inspect` on a
+//! release install, it writes a wrapper script for the prebuilt agent shipped
+//! beside the launcher. Otherwise it generates a Cargo project for the
+//! rig-harness agent with the plugins `$RIG_HOME/settings.toml` turns on,
+//! builds it, and runs it.
 //! When the agent ends asking to reload it starts the new build, and a
 //! build that crashes during startup is rolled back to the last one that
 //! worked. It uses std, and libc on unix (ctrlc elsewhere) to stop its build
@@ -25,6 +27,7 @@ mod build;
 mod legacy;
 mod locks;
 mod plugin;
+mod prebuilt;
 mod project;
 mod run;
 mod update;
@@ -71,16 +74,16 @@ stdin; `rig help-agents` says how.
 
   rig                    Build the agent if needed and run it in a new session.
   rig <command> [args…]  Build the agent if needed and run a plugin's command.
-  rig build              Regenerate the agent project, build it, and stage the
-                         new binary for the next start. The agent holds only
-                         the plugins [plugins] in RIG_HOME/settings.toml turns
-                         on, so turning one on or off rebuilds it: only the
-                         generated crate compiles again, and a plugin's own
-                         crate the first time it is on.
-  rig update             Reinstall rig with `cargo install --force`, from
-                         crates.io, or from the checkout it was installed
-                         from as it is now, then build the agent with it.
-                         It says the command first. In the agent, /update.
+  rig build              Prepare the agent for the next start, and stage it.
+                         With the prebuilt agent and built-in plugins (other
+                         than `rig-inspect`), writes a wrapper script with no
+                         Cargo build; with extras, `rig-inspect`, or a
+                         checkout, regenerates the Cargo project and compiles
+                         only what changed.
+  rig update             Reinstall rig (from GitHub releases for a prebuilt
+                         install, crates.io, or the checkout it was installed
+                         from), then run `rig build`. It prints the command
+                         first. In the agent, /update.
   rig help [command]     This text, or what a command does.
   rig help-agents        How a script or another agent drives rig headless,
                          over its stdin and stdout (-p, --json).

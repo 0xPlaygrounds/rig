@@ -16,12 +16,19 @@ Each comes from a plugin crate in [`plugins/`](../../plugins), most from
 or replaced. `rig plugin list` lists them, and the
 [`rig-basics` README](../../plugins/rig-basics/README.md) lists its modules.
 
-The agent is built with exactly the plugins that are on, which it adds as
-one Bevy `PluginGroup`. So turning a plugin on or off, or changing an
-`extra` crate, rebuilds the agent at the next start or `/reload`. Only the
-generated crate compiles again, and a plugin's own crate the first time it
-is on. Turning the terminal view on or off also rebuilds `rig-basics` and
-what depends on it.
+With a release install, built-in plugins other than `rig-inspect` run from
+the prebuilt agent shipped alongside the launcher, with no Rust required.
+Turning one of those plugins on or off takes effect at the next start or
+`/reload`.
+
+When you turn on `rig-inspect` or an `[[plugins.extra]]` crate, or when
+you installed from crates.io or a checkout, rig builds the agent with
+Cargo using exactly the plugins that are on, added as one Bevy
+`PluginGroup`. Turning a plugin on or off, or changing an `extra` crate,
+rebuilds the agent at the next start or `/reload`. Only the generated crate
+compiles again, and a plugin's own crate the first time it is on. Turning
+the terminal view on or off also rebuilds `rig-basics` and what depends on
+it.
 
 Only your `settings.toml` says which plugins run. A helper, `/reload` and
 anything else a session starts run the same home's build, as the settings
@@ -293,7 +300,10 @@ writes it again: an edited or deleted skill stays that way.
 ## Optional plugins
 
 These are off by default unless the table says otherwise. Each README has
-the details.
+the details. All of them except `rig-inspect` are included in the prebuilt
+agent; `rig-inspect` stays out because it pulls in `bevy_remote` and
+`alsa-sys`, so enabling `rig-inspect` or an `[[plugins.extra]]` crate
+requires Rust and Cargo to build the agent.
 
 | Plugin | Turn on with `rig plugin enable` | What it adds |
 | --- | --- | --- |

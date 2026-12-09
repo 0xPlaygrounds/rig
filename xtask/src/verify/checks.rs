@@ -40,6 +40,7 @@ pub(crate) const HARNESS_PACKAGES: &[&str] = &[
     "rig-harness",
     "rig-harness-protocol",
     "rig-cli",
+    "rig-prebuilt",
     "rig-harness-test-support",
     "rig-defaults-test-support",
     "rig-js",

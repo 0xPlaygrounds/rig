@@ -166,22 +166,37 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
             }
             start_safe(&launch, &session, run.dir(), reloaded, output)?
         } else if let Some(claimed) = &claimed {
-            let failure = rebuild(&launch, Some(&claimed.id), output, print)?;
+            let failure = match rebuild(&launch, Some(&claimed.id), output, print)? {
+                Rebuilt::Built(_) => None,
+                Rebuilt::Failed(failure) => Some(failure),
+            };
             (failure, select(&launch, &claimed.id, run.dir(), None)?)
         } else {
             // The build is staged, and the one staged for any launcher
             // replaced or taken, only once the session it starts is
             // claimed, so a resume refused here takes no build from the
             // next start.
-            let failure = rebuild(&launch, None, output, print)?;
-            let resume = candidate(&launch, failure.is_none())?.resume(args);
+            let (artifact, failure) = match rebuild(&launch, None, output, print)? {
+                Rebuilt::Built(artifact) => (Some(artifact), None),
+                Rebuilt::Failed(failure) => (None, Some(failure)),
+            };
+            let resume = candidate(&launch, artifact.as_deref())?.resume(args);
             let start = match start_of(home, resume.as_deref()) {
                 Ok(start) => start,
-                Err(why) => return Ok(refused(&why)),
+                Err(why) => {
+                    super::prebuilt::prune_agents(home);
+                    return Ok(refused(&why));
+                }
             };
-            let (next, notice) = claim(home, start, launch.here.as_deref())?;
-            if failure.is_none() {
-                stage_built(&launch, &next.id)?;
+            let (next, notice) = match claim(home, start, launch.here.as_deref()) {
+                Ok(claimed) => claimed,
+                Err(why) => {
+                    super::prebuilt::prune_agents(home);
+                    return Err(why);
+                }
+            };
+            if let Some(artifact) = &artifact {
+                stage_built(&launch, artifact, &next.id)?;
             }
             let running = select(&launch, &next.id, run.dir(), None)?;
             (claimed, claim_notice, asked) = (Some(next), notice, resume);
@@ -1283,12 +1298,20 @@ fn read_secret(input: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
 /// this build's answer. Settings that name no build
 /// ([`FailedAt::Settings`]) refuse the start too, since that binary was
 /// built from other settings.
+/// Outcome of [`rebuild`]: either the built artifact path (a compiled binary
+/// or a prebuilt wrapper script) or a non-fatal build failure when an older
+/// build can start.
+enum Rebuilt {
+    Built(PathBuf),
+    Failed(BuildFailure),
+}
+
 fn rebuild(
     launch: &Launch,
     session: Option<&SessionId>,
     output: BuildOutput,
     print: bool,
-) -> Result<Option<BuildFailure>> {
+) -> Result<Rebuilt> {
     let home = &launch.home();
     let first_run = first_run(home);
     let header = if first_run {
@@ -1301,18 +1324,18 @@ fn rebuild(
         None => (home.staged(), Staging::Never),
     };
     match build::compile(launch, &staged, staging, output, Some(header)) {
-        Ok(()) => {
+        Ok(artifact) => {
             if session.is_some() {
-                say_passed_over(home, &staged);
+                say_passed_over(home, &artifact, &staged);
             }
-            Ok(None)
+            Ok(Rebuilt::Built(artifact))
         }
         Err(failure) if failure.at == FailedAt::Settings => Err(failure.reason.into()),
         Err(failure) if first_run || print => Err(failure.told(output).into()),
         Err(failure) => {
             let told = failure.told(output);
             eprintln!("error: building the agent failed; starting the previous build: {told}");
-            Ok(Some(failure))
+            Ok(Rebuilt::Failed(failure))
         }
     }
 }
@@ -1334,8 +1357,8 @@ fn startup_staging(first_run: bool) -> Staging {
 
 /// Says that the last build is passed over ([`build::passed_over`]) for the
 /// previous one, when `staged` does not replace it.
-fn say_passed_over(home: &Home, staged: &Path) {
-    match build::passed_over(home, staged) {
+fn say_passed_over(home: &Home, artifact: &Path, staged: &Path) {
+    match build::passed_over(home, artifact, staged) {
         Ok(true) => eprintln!(
             "The new build stopped during startup before, so the previous build is \
              running; `rig build` tries it again."
@@ -1345,18 +1368,18 @@ fn say_passed_over(home: &Home, staged: &Path) {
     }
 }
 
-/// Stages the build a [`rebuild`] without a session made, for `session`,
+/// Stages `artifact` from a [`rebuild`] without a session made, for `session`,
 /// as that rebuild would have with it. Call it holding the same
 /// [`locks::hold_build_lock`] as the rebuild.
 ///
 /// # Errors
 ///
 /// When a build's stamp cannot be read or the build cannot be copied.
-fn stage_built(launch: &Launch, session: &SessionId) -> Result<()> {
+fn stage_built(launch: &Launch, artifact: &Path, session: &SessionId) -> Result<()> {
     let home = &launch.home();
     let staged = home.staged_for(session);
-    build::stage(launch, &staged, startup_staging(first_run(home)))?;
-    say_passed_over(home, &staged);
+    build::stage(launch, artifact, &staged, startup_staging(first_run(home)))?;
+    say_passed_over(home, artifact, &staged);
     Ok(())
 }
 
@@ -1449,7 +1472,7 @@ fn staged_build(staged: &Path) -> std::io::Result<Option<bool>> {
 
 /// What the build [`select`] starts for a launcher that has claimed no
 /// session adds to the command line, once it claims one. After a
-/// [`rebuild`] that `built`, that is the last build, which
+/// [`rebuild`] that produced `built`, that is the last build, which
 /// [`stage_built`] then stages or finds staged or good already, unless it
 /// was rejected for stopping at startup and is not the build staged for
 /// any launcher: the good build then. After one that failed, it is the
@@ -1461,16 +1484,15 @@ fn staged_build(staged: &Path) -> std::io::Result<Option<bool>> {
 /// # Errors
 ///
 /// When no such build exists, or a build cannot be looked at.
-fn candidate(launch: &Launch, built: bool) -> Result<AgentDescription> {
+fn candidate(launch: &Launch, built: Option<&Path>) -> Result<AgentDescription> {
     let home = &launch.home();
     let staged = home.staged();
     let good = home.good();
-    if built {
-        let artifact = build::artifact(home);
-        let last = Some(build::stamp(&artifact)?);
+    if let Some(artifact) = built {
+        let last = Some(build::stamp(artifact)?);
         let rejected = fs::read_to_string(home.rejected()).ok() == last;
         if first_run(home) || !rejected || build::stamp_if_any(&staged)? == last {
-            return Ok(description(launch, &artifact));
+            return Ok(description(launch, artifact));
         }
     } else if matches!(staged_build(&staged), Ok(Some(true))) {
         return Ok(description(launch, &staged));
@@ -1634,6 +1656,7 @@ fn promote(home: &Home, build: &mut BuildRef) -> Result<bool> {
         fs::optional(fs::remove_file(&temporary))?;
         build::hold(&build.executable, &temporary)?;
         fs::rename(&temporary, home.good())?;
+        super::prebuilt::prune_agents(home);
     }
     build.role = Role::Proven;
     Ok(true)

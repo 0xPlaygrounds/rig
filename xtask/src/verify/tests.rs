@@ -120,6 +120,7 @@ fn full_covers_workspace_and_example_targets() {
         "rig-harness",
         "rig-harness-protocol",
         "rig-cli",
+        "rig-prebuilt",
         "rig-harness-test-support",
         "rig-defaults-test-support",
         "rig-js",

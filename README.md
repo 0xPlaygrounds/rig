@@ -36,11 +36,15 @@ turned off, replaced or added to. Change one, and `/reload` rebuilds the
 agent around you while the session carries on.
 
 ```bash
-cargo install rig
+curl -fsSL https://github.com/0xPlaygrounds/rig/releases/latest/download/install.sh | sh
 rig
 ```
 
-It runs on Linux and macOS with Rust 1.97.1 or newer.
+Or install with Cargo: `cargo install rig`.
+
+It runs on Linux and macOS, and built-in plugins run without Rust. Rust
+1.97.1 or newer is only needed for third-party plugins, `rig-inspect`, or
+building from a checkout.
 
 - `/plugins` lists the plugins and turns each one on or off.
 - `/help` lists every command.
