@@ -82,7 +82,8 @@ with environment overrides taking precedence over `[linear]`):
 - `needs_input_state` (`RIG_LINEAR_NEEDS_INPUT_STATE`): workflow state name set
   when `report_outcome` ends with `needs_input`; replying in the session moves
   the issue back to `started_state` (or the lowest-position non-protected
-  `started` state).
+  `started` state other than `needs_input_state`). This also applies to
+  unanswered replies when the run attaches with claiming enabled.
 - `done_state` (`RIG_LINEAR_DONE_STATE`): workflow state name set when
   `report_outcome` ends with `done`.
 - `protected_states` (`RIG_LINEAR_PROTECTED_STATES`, comma-separated in env):

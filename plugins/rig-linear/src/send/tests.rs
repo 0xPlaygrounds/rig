@@ -1487,69 +1487,127 @@ fn transition_refreshes_issue_state_so_external_review_or_done_wins() {
     );
 }
 
-#[test]
-fn resume_from_waiting_falls_back_to_team_started_state_and_stays_noop_without_workflow_config() {
-    let waiting_session = || {
-        StandIn::scripted(|request, _| {
-            request.query().starts_with("query Session").then(|| {
-                stand_in::reply(json!({
-                    "viewer": { "id": APP_USER },
-                    "agentSession": {
-                        "id": SESSION_ID,
-                        "url": SESSION_URL,
-                        "creator": { "id": "user-1", "name": "Alice", "app": false },
-                        "issue": {
-                            "id": "issue-uuid",
-                            "identifier": "ENG-1",
-                            "url": "https://linear.example/acme/issue/ENG-1",
-                            "title": "Sample",
-                            "delegate": { "id": APP_USER },
-                            "state": { "id": "state-waiting", "name": "Waiting for Input", "type": "started" },
-                            "team": { "states": { "nodes": stand_in::team_states() } },
-                        },
-                        "activities": { "nodes": [
-                            stand_in::prompt("p1", "2026-01-01T00:05:00.000Z", Some("Alice"), "Proceed", false)
-                        ] },
-                        "answers": { "nodes": [{
-                            "createdAt": "2026-01-01T00:01:00.000Z",
-                            "content": { "__typename": "AgentActivityElicitationContent", "body": "Ready?" }
-                        }] },
-                    }
-                }))
-            })
+fn waiting_session(team_states: Value, current: Option<Value>) -> StandIn {
+    StandIn::scripted(move |request, _| {
+        let query = request.query();
+        if query.contains("IssueCurrentState") {
+            return current
+                .as_ref()
+                .map(|issue| stand_in::reply(json!({ "issue": issue })));
+        }
+        query.starts_with("query Session").then(|| {
+            stand_in::reply(json!({
+                "viewer": { "id": APP_USER },
+                "agentSession": {
+                    "id": SESSION_ID,
+                    "url": SESSION_URL,
+                    "creator": { "id": "user-1", "name": "Alice", "app": false },
+                    "issue": {
+                        "id": "issue-uuid",
+                        "identifier": "ENG-1",
+                        "url": "https://linear.example/acme/issue/ENG-1",
+                        "title": "Sample",
+                        "delegate": null,
+                        "state": { "id": "state-waiting", "name": "Waiting for Input", "type": "started" },
+                        "team": { "states": { "nodes": team_states } },
+                    },
+                    "activities": { "nodes": [
+                        stand_in::prompt("p1", "2026-01-01T00:05:00.000Z", Some("Alice"), "Proceed", false)
+                    ] },
+                    "answers": { "nodes": [{
+                        "createdAt": "2026-01-01T00:01:00.000Z",
+                        "content": { "__typename": "AgentActivityElicitationContent", "body": "Ready?" }
+                    }] },
+                }
+            }))
         })
-    };
+    })
+}
 
-    // With needs_input_state set and started_state = None, resume resolves "state-progress" from team metadata.
-    let fallback_server = waiting_session();
-    let mut fallback_cfg = config(
-        &fallback_server.url,
+#[test]
+fn cold_reply_resumes_to_a_different_started_state_even_when_claiming() {
+    let states = json!([
+        { "id": "state-waiting", "name": "Waiting for Input", "type": "started", "position": 0.0 },
+        { "id": "state-progress", "name": "In Progress", "type": "started", "position": 1.0 }
+    ]);
+    for claim in [false, true] {
+        let linear = waiting_session(states.clone(), None);
+        let mut cfg = config(
+            &linear.url,
+            Credentials::Token("lin_api_key".to_owned()),
+            Target::Session(SESSION_ID.to_owned()),
+        );
+        cfg.claim = claim;
+        cfg.started_state = None;
+        cfg.needs_input_state = Some("Waiting for Input".to_owned());
+        run_with(cfg, Vec::new());
+        let mut expected = Vec::new();
+        if claim {
+            expected.push(json!({ "id": "issue-uuid", "input": { "delegateId": APP_USER } }));
+        }
+        expected.push(json!({ "id": "issue-uuid", "input": { "stateId": "state-progress" } }));
+        assert_eq!(updates(&linear), expected, "claim={claim}");
+    }
+}
+
+#[test]
+fn cold_reply_without_needs_input_state_leaves_the_issue_untouched() {
+    let linear = waiting_session(stand_in::team_states(), None);
+    let mut cfg = config(
+        &linear.url,
         Credentials::Token("lin_api_key".to_owned()),
         Target::Session(SESSION_ID.to_owned()),
     );
-    fallback_cfg.started_state = None;
-    fallback_cfg.needs_input_state = Some("Waiting for Input".to_owned());
-    let _ = run_while(fallback_cfg, || ());
-    assert_eq!(
-        updates(&fallback_server)
-            .into_iter()
-            .filter_map(|v| v.get("input").cloned())
-            .collect::<Vec<_>>(),
-        vec![json!({ "stateId": "state-progress" })]
-    );
+    cfg.started_state = Some("In Progress".to_owned());
+    cfg.needs_input_state = None;
+    run_with(cfg, Vec::new());
+    assert!(updates(&linear).is_empty());
+}
 
-    // Even with claim=true and started_state set, needs_input_state = None leaves Waiting for Input untouched.
-    let noop_server = waiting_session();
-    let mut noop_cfg = config(
-        &noop_server.url,
-        Credentials::Token("lin_api_key".to_owned()),
-        Target::Session(SESSION_ID.to_owned()),
-    );
-    noop_cfg.claim = false;
-    noop_cfg.started_state = Some("In Progress".to_owned());
-    noop_cfg.needs_input_state = None;
-    let _ = run_while(noop_cfg, || ());
-    assert!(updates(&noop_server).is_empty());
+#[test]
+fn claim_and_cold_resume_respect_state_and_delegate_changes_after_attach() {
+    for issue in [
+        json!({
+            "id": "issue-uuid",
+            "delegate": { "id": APP_USER },
+            "state": { "id": "state-done", "name": "Done", "type": "completed" },
+        }),
+        json!({
+            "id": "issue-uuid",
+            "delegate": { "id": APP_USER },
+            "state": { "id": "state-review", "name": "In Review", "type": "started" },
+        }),
+        json!({
+            "id": "issue-uuid",
+            "delegate": { "id": "other-app" },
+            "state": { "id": "state-waiting", "name": "Waiting for Input", "type": "started" },
+        }),
+    ] {
+        for claim in [false, true] {
+            let linear = waiting_session(stand_in::team_states(), Some(issue.clone()));
+            let mut cfg = config(
+                &linear.url,
+                Credentials::Token("lin_api_key".to_owned()),
+                Target::Session(SESSION_ID.to_owned()),
+            );
+            cfg.claim = claim;
+            cfg.started_state = Some("In Progress".to_owned());
+            cfg.needs_input_state = Some("Waiting for Input".to_owned());
+            cfg.protected_states = vec!["In Review".to_owned()];
+            run_with(cfg, Vec::new());
+            assert!(
+                updates(&linear).is_empty(),
+                "claim={claim}, current={issue}"
+            );
+            assert!(
+                linear
+                    .requests()
+                    .iter()
+                    .any(|request| request.query().contains("IssueCurrentState")),
+                "claim={claim}, current={issue}"
+            );
+        }
+    }
 }
 
 #[test]

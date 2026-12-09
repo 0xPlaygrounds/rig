@@ -425,15 +425,16 @@ pub(crate) async fn run_with_wake(
     if let Some(plan_job) = send_initial_plan {
         sender.send(plan_job).await;
     }
-    if config.claim {
-        if let Err(why) = sender.claim().await {
-            warn!(
-                "Linear: the issue was not claimed: {}",
-                sender.redactor.text(&why.to_string())
-            );
-        }
-    } else if has_unanswered_prompt {
-        sender.resume_from_waiting(false).await;
+    if config.claim
+        && let Err(why) = sender.claim().await
+    {
+        warn!(
+            "Linear: the issue was not claimed: {}",
+            sender.redactor.text(&why.to_string())
+        );
+    }
+    if has_unanswered_prompt {
+        sender.resume_from_waiting().await;
     }
     sender
         .serve(jobs, config.heartbeat, &told, wake.as_ref())
@@ -646,7 +647,10 @@ async fn next(prompts: Option<&Receiver<Prompted>>) -> Option<Prompted> {
 /// Which workflow status a state transition targets.
 enum StateTarget<'a> {
     Named(&'a str),
-    Started(Option<&'a str>),
+    Resume {
+        waiting: &'a str,
+        started: Option<&'a str>,
+    },
 }
 
 /// The task once the session is there.
@@ -714,7 +718,7 @@ impl Connected {
                             let is_prompt = matches!(news, Told::Prompt { .. });
                             tell_app(told, wake, news).await;
                             if is_prompt {
-                                self.resume_from_waiting(true).await;
+                                self.resume_from_waiting().await;
                             }
                         }
                     }
@@ -751,7 +755,7 @@ impl Connected {
                 let is_prompt = matches!(news, Told::Prompt { .. });
                 tell_app(told, wake, news).await;
                 if is_prompt {
-                    self.resume_from_waiting(true).await;
+                    self.resume_from_waiting().await;
                 }
             }
         }
@@ -765,16 +769,7 @@ impl Connected {
         let Some(issue) = self.session.issue_id.clone() else {
             return Ok(());
         };
-        if self
-            .session
-            .issue_details
-            .as_ref()
-            .is_none_or(|d| d.viewer_id.is_none())
-        {
-            let api = &self.api;
-            let details = paced_retry(&mut self.pacer, None, || api.issue(&issue, false)).await?;
-            self.session.issue_details = Some(details);
-        }
+        self.refresh_issue_state(&issue).await?;
         let input = self.session.issue_details.as_ref().and_then(|details| {
             details.claim_input(self.started_state.as_deref(), &self.protected_states)
         });
@@ -805,96 +800,53 @@ impl Connected {
         Ok(())
     }
 
-    /// Loads missing issue/team metadata or refreshes only the issue's current
-    /// mutable workflow state from Linear before evaluating a state change.
-    async fn ensure_issue_state(&mut self, issue_id: &str, refresh: bool) -> bool {
+    /// Refreshes mutable state and delegation while keeping cached team metadata.
+    async fn refresh_issue_state(&mut self, issue_id: &str) -> Result<(), ApiError> {
         if self
             .session
             .issue_details
             .as_ref()
-            .is_none_or(|d| d.team_states.is_empty())
+            .is_none_or(|details| details.viewer_id.is_none() || details.team_states.is_empty())
         {
-            match paced_retry(&mut self.pacer, None, || self.api.issue(issue_id, false)).await {
-                Ok(details) => {
-                    self.session.issue_details = Some(details);
-                    return true;
-                }
-                Err(why) => {
-                    warn!(
-                        "Linear: could not fetch team states for state transition: {}",
-                        self.redactor.text(&why.to_string())
-                    );
-                    return false;
-                }
-            }
+            let details =
+                paced_retry(&mut self.pacer, None, || self.api.issue(issue_id, false)).await?;
+            self.session.issue_details = Some(details);
+        } else if let Some(details) = &mut self.session.issue_details {
+            let current = paced_retry(&mut self.pacer, None, || {
+                self.api.issue_current_state(issue_id)
+            })
+            .await?;
+            details.delegate_id = current.delegate_id;
+            details.state_id = current.id;
+            details.state_name = current.name;
+            details.state_type = current.state_type;
         }
-        if !refresh {
-            return true;
-        }
-        match paced_retry(&mut self.pacer, None, || {
-            self.api.issue_current_state(issue_id)
+        Ok(())
+    }
+
+    /// Moves the issue out of the configured `needs_input_state` when a person replies.
+    async fn resume_from_waiting(&mut self) {
+        let Some(waiting) = self.needs_input_state.clone() else {
+            return;
+        };
+        let started = self.started_state.clone();
+        self.transition_issue_state(StateTarget::Resume {
+            waiting: waiting.trim(),
+            started: started.as_deref(),
         })
-        .await
-        {
-            Ok(current) => {
-                if let Some(details) = &mut self.session.issue_details {
-                    details.delegate_id = current.delegate_id;
-                    details.state_id = current.id;
-                    details.state_name = current.name;
-                    details.state_type = current.state_type;
-                }
-                true
-            }
-            Err(why) => {
-                warn!(
-                    "Linear: could not refresh issue state before transition: {}",
-                    self.redactor.text(&why.to_string())
-                );
-                false
-            }
-        }
+        .await;
     }
 
-    /// Moves the issue out of the configured `needs_input_state` back to
-    /// `started_state` (or the team's first non-protected started state) when
-    /// a person replies. Stays a no-op when `needs_input_state` is unset.
-    async fn resume_from_waiting(&mut self, refresh: bool) {
-        let Some(waiting) = self
-            .needs_input_state
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return;
-        };
-        let waiting = waiting.to_owned();
+    /// Refreshes the issue and changes its state if the target and guards allow it.
+    async fn transition_issue_state(&mut self, target: StateTarget<'_>) {
         let Some(issue_id) = self.session.issue_id.clone() else {
             return;
         };
-        if !self.ensure_issue_state(&issue_id, refresh).await {
-            return;
-        }
-        let is_waiting = self.session.issue_details.as_ref().is_some_and(|details| {
-            details
-                .state_name
-                .as_deref()
-                .is_some_and(|name| name.trim().eq_ignore_ascii_case(&waiting))
-        });
-        if is_waiting {
-            let started = self.started_state.clone();
-            self.transition_issue_state(StateTarget::Started(started.as_deref()), false)
-                .await;
-        }
-    }
-
-    /// Transitions the issue to `target` unless it is already there, terminal,
-    /// or in one of [`Self::protected_states`]. Refreshes current mutable issue
-    /// state when `refresh` is set so concurrent human transitions win.
-    async fn transition_issue_state(&mut self, target: StateTarget<'_>, refresh: bool) {
-        let Some(issue_id) = self.session.issue_id.clone() else {
-            return;
-        };
-        if !self.ensure_issue_state(&issue_id, refresh).await {
+        if let Err(why) = self.refresh_issue_state(&issue_id).await {
+            warn!(
+                "Linear: could not refresh issue state before transition: {}",
+                self.redactor.text(&why.to_string())
+            );
             return;
         }
         let Some(details) = &self.session.issue_details else {
@@ -924,18 +876,23 @@ impl Connected {
                 }
                 matched
             }
-            StateTarget::Started(wanted) => crate::api::resolve_started_state_id(
-                &details.team_states,
-                wanted,
-                &self.protected_states,
-            )
-            .and_then(|id| {
-                details
-                    .team_states
-                    .iter()
-                    .find(|state| state.id == id)
-                    .cloned()
-            }),
+            StateTarget::Resume { waiting, started } => {
+                if !details
+                    .state_name
+                    .as_deref()
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(waiting))
+                {
+                    return;
+                }
+                crate::api::resolve_started_state_id(
+                    &details.team_states,
+                    started,
+                    &self.protected_states,
+                    Some(waiting),
+                )
+                .and_then(|id| details.team_states.iter().find(|state| state.id == id))
+                .cloned()
+            }
         };
         let Some(matched) = matched else {
             return;
@@ -982,7 +939,7 @@ impl Connected {
     /// when it fails.
     async fn send(&mut self, job: Job) {
         if let Job::TransitionState(target_name) = job {
-            self.transition_issue_state(StateTarget::Named(&target_name), true)
+            self.transition_issue_state(StateTarget::Named(&target_name))
                 .await;
             return;
         }
