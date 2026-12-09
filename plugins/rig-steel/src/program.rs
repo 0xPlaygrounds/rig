@@ -20,7 +20,7 @@ use steel::rerrs::{ErrorKind, SteelErr};
 use steel::steel_vm::builtin::BuiltInModule;
 use steel::steel_vm::engine::Engine;
 
-use crate::{Control, Harness, Limits, RUN_STEEL, capped, wait};
+use crate::{Control, Harness, HarnessError, Limits, RUN_STEEL, capped, wait};
 
 /// Steel's modules that reach the host. Steel's sandboxed engine still
 /// registers some of them for `require-builtin`; each is replaced by an
@@ -309,9 +309,12 @@ impl Host {
         self.limits.call(made)
     }
 
-    /// Waits for a [`Harness`] call on this thread.
-    fn wait<T>(&self, work: impl Future<Output = T>) -> Result<T, String> {
-        wait(&self.control, &self.cancelled, work).ok_or_else(|| CANCELLED.to_owned())
+    /// Waits for a [`Harness`] call on this thread; its error as text for
+    /// the program.
+    fn wait<T>(&self, work: impl Future<Output = Result<T, HarnessError>>) -> Result<T, String> {
+        wait(&self.control, &self.cancelled, work)
+            .ok_or_else(|| CANCELLED.to_owned())?
+            .map_err(|error| error.to_string())
     }
 
     fn spawn_agent(
@@ -346,7 +349,7 @@ impl Host {
                 }
             }
         }
-        let id = self.wait(self.harness.spawn_agent(spec, Some(self.me.clone())))??;
+        let id = self.wait(self.harness.spawn_agent(spec, Some(self.me.clone())))?;
         if let Ok(mut spawned) = self.spawned.lock() {
             spawned.push(id.clone());
         }
@@ -369,13 +372,13 @@ impl Host {
         let number = self.sent.fetch_add(1, Ordering::Relaxed);
         let request = RequestId(format!("{}.{number}", self.call));
         let author = Author::agent(self.me.clone(), Some(request));
-        let request = self.wait(self.harness.send(to, text, author))??;
+        let request = self.wait(self.harness.send(to, text, author))?;
         Ok(SteelVal::StringV(request.0.into()))
     }
 
     fn reply(&self, request: &SteelVal) -> Result<SteelVal, String> {
         let request = RequestId(string(request, "the request id")?);
-        match self.wait(self.harness.reply(request))?? {
+        match self.wait(self.harness.reply(request))? {
             TurnOutcome::Answered(message) => Ok(SteelVal::StringV(
                 message.final_answer().unwrap_or_default().into(),
             )),
@@ -397,7 +400,7 @@ impl Host {
             self.me.clone(),
             &name,
             Value::Object(args),
-        ))??;
+        ))?;
         let text = result
             .output()
             .as_content()

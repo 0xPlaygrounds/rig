@@ -14469,6 +14469,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "web-time",
 ]
 
 [[package]]
@@ -14546,6 +14547,26 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rig-js"
+version = "0.47.2"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "bevy_tasks",
+ "futures",
+ "js-sys",
+ "rig-core",
+ "rig-ecs",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -14852,7 +14873,6 @@ dependencies = [
  "bevy_app",
  "bevy_ecs",
  "bevy_tasks",
- "crossbeam-channel",
  "futures",
  "futures-timer",
  "rig-core",
@@ -14863,7 +14883,6 @@ dependencies = [
  "serde",
  "serde_json",
  "steel-core",
- "uuid",
 ]
 
 [[package]]

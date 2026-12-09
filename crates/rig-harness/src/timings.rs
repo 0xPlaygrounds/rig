@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bevy_ecs::observer::Observer;
 use bevy_ecs::prelude::*;
@@ -41,6 +41,7 @@ use bevy_log::tracing::field::{Field, Visit};
 use bevy_log::tracing::span::{Attributes, Id};
 use bevy_log::tracing_subscriber::layer::{Context, Layer};
 use bevy_log::tracing_subscriber::registry::LookupSpan;
+use web_time::Instant;
 
 use crate::{PluginSystems, ProvidedBy};
 
@@ -88,8 +89,10 @@ impl SystemTimings {
     }
 }
 
-/// Ends each frame of [`SystemTimings`], in `First`.
-pub(crate) fn next_frame(timings: Res<SystemTimings>) {
+/// Ends each frame of [`SystemTimings`], in `First`. The session adds it;
+/// an app without the `native` host that installs [`TimeSystems`] adds it
+/// itself.
+pub fn next_frame(timings: Res<SystemTimings>) {
     timings.next_frame();
 }
 
@@ -151,8 +154,10 @@ impl PluginTimings<'_, '_> {
 }
 
 /// The log layer that times each system span from entering it to leaving
-/// it into its [`SystemTimings`].
-pub(crate) struct TimeSystems(pub(crate) SystemTimings);
+/// it into its [`SystemTimings`]. The session's log installs it; an app
+/// without the `native` host installs it in its own log, with
+/// [`next_frame`] in `First`.
+pub struct TimeSystems(pub SystemTimings);
 
 /// A system span's name, and when it was entered while it runs.
 struct Running {

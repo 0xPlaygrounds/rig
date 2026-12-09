@@ -1,63 +1,102 @@
-//! Driving the agents from a program's thread. [`Harness`] is a cloneable
-//! resource: the `run_steel` task keeps a clone and spawns agents, sends
-//! them requests, awaits their replies and calls their tools. Each call is a
-//! job sent into the world, which runs it in the next frame (the call asks
-//! for one through [`Wake`]) and answers on a oneshot channel. Tool calls
-//! made through it are tool call effects ([`ToolRequest`]), like the
-//! model's own: gated, started and recorded the same way. Made for a call
-//! ([`Harness::within`]), they are that call's children (`ChildOf`): they
-//! end with it, so an interrupt that ends the call ends a tool call it held
-//! too, and whatever held it.
+//! Driving the agents from async code. [`Harness`] is a cloneable resource
+//! every [`AgentPlugin`](crate::AgentPlugin) app has from `PreStartup` on: a
+//! code mode keeps a clone and spawns agents, sends them requests, awaits
+//! their replies and calls their tools. Each call is a job sent into the
+//! world, which runs it in the next frame (the call asks for one through
+//! [`Wake`]) and answers on a oneshot channel, so awaiting one never blocks
+//! the app's loop, in a browser too. Tool calls made through it are tool
+//! call effects ([`ToolRequest`]), like the model's own: gated, started and
+//! recorded the same way. Made for a call ([`Harness::within`]), they are
+//! that call's children (`ChildOf`): they end with it, so an interrupt that
+//! ends the call ends a tool call it held too, and whatever held it.
 //!
-//! Each request it sends has a [`Receipt`], an entity that holds the reply
+//! Each request it sends has a receipt, an entity that holds the reply
 //! until it is read, [`RequestOf`] the call it was sent for and
 //! [`ForAgent`] the agent it went to, so it goes when either goes.
+//!
+//! ```no_run
+//! use rig_ecs::harness::Harness;
+//! use rig_ecs::prelude::*;
+//!
+//! fn start(harness: Res<Harness>, agents: Query<&AgentId>) {
+//!     let harness = harness.clone();
+//!     let Some(agent) = agents.iter().next().cloned() else {
+//!         return;
+//!     };
+//!     let _read = async move {
+//!         harness
+//!             .call_tool(agent, "read", serde_json::json!({ "path": "README.md" }))
+//!             .await
+//!     };
+//! }
+//! ```
 
+use async_channel::{Receiver, Sender};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
-use crossbeam_channel::{Receiver, Sender};
 use futures::channel::oneshot;
+use rig_core::conversation::{Author, RequestId};
 use rig_core::message::{ToolCall, ToolFunction, ToolName};
 use rig_core::tool::ToolResult;
-use rig_ecs::agent::{Agent, AgentId, TurnOutcome};
-use rig_ecs::inbox::{Deliver, DeliveryMode};
-use rig_ecs::prelude::{Author, RequestId};
-use rig_ecs::requests::RequestOf;
-use rig_ecs::spawn::{AgentSpec, Origin, spawn};
-use rig_ecs::stage::{
+
+use crate::agent::{Agent, AgentId, TurnOutcome};
+use crate::inbox::{Deliver, DeliveryMode};
+use crate::requests::RequestOf;
+use crate::spawn::{AgentSpec, Origin, SpawnRefused, spawn};
+use crate::stage::{
     AgentLoop, AgentWork, Effect, ForAgent, Outcome, Settled, despawn_open_children,
     follow_successor,
 };
-use rig_ecs::tasks::{PollTasks, Wake};
-use rig_ecs::tools::ToolRequest;
+use crate::tasks::{PollTasks, Wake};
+use crate::tools::ToolRequest;
 
-/// The [`Harness`] resource and the jobs, replies and tool calls behind it.
-pub(crate) struct HarnessPlugin;
+/// Adds the [`Harness`] resource and the jobs, replies and tool calls
+/// behind it. [`AgentPlugin`](crate::AgentPlugin) calls this.
+pub(crate) fn build(app: &mut App) {
+    app.init_resource::<Jobs>()
+        .add_systems(PreStartup, insert_harness)
+        .add_systems(Update, run_jobs.before(PollTasks).before(AgentLoop))
+        .add_observer(end_replies)
+        .add_observer(answer_call)
+        .add_observer(follow_successor::<HarnessCall>)
+        .add_observer(despawn_open_children::<HarnessCall>);
+}
 
-impl Plugin for HarnessPlugin {
-    fn build(&self, app: &mut App) {
-        app.init_resource::<Jobs>()
-            .add_systems(PreStartup, insert_harness)
-            .add_systems(Update, run_jobs.before(PollTasks).before(AgentLoop))
-            .add_observer(end_replies)
-            .add_observer(answer_call)
-            .add_observer(follow_successor::<HarnessCall>)
-            .add_observer(despawn_open_children::<HarnessCall>);
-    }
+/// Why a [`Harness`] call failed. A tool that refuses or fails is not an
+/// error here: it answers with an error [`ToolResult`], and an agent's
+/// failed or stopped turn is its [`TurnOutcome`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum HarnessError {
+    /// The app stopped, or dropped the job, before it answered.
+    #[error("the app stopped before it answered")]
+    Closed,
+    /// The call the handle works for ([`Harness::within`]) ended first.
+    #[error("the call it was made for ended")]
+    CallEnded,
+    /// No agent has this id.
+    #[error("no agent has the id `{}`", .0.0)]
+    AgentNotFound(AgentId),
+    /// The message to send is empty or only whitespace.
+    #[error("the message is empty")]
+    EmptyMessage,
+    /// No receipt holds this request: it was never sent, its reply was
+    /// already read, or the call it was sent for ended.
+    #[error("no request `{}` was sent", .0.0)]
+    RequestNotFound(RequestId),
+    /// The agent was not spawned.
+    #[error(transparent)]
+    Spawn(#[from] SpawnRefused),
+    /// The tool name cannot name a tool, the reason given.
+    #[error("invalid tool name: {0}")]
+    InvalidToolName(String),
 }
 
 /// A job the world runs for a [`Harness`] call.
 type Job = Box<dyn FnOnce(&mut World) + Send>;
 
 /// Where a call's answer goes: its value, or why it failed.
-type Answer<T> = oneshot::Sender<Result<T, String>>;
-
-/// Why a call failed when the app stopped, or dropped the call, before it
-/// answered.
-const CLOSED: &str = "the app stopped before it answered";
-
-/// Why a tool call was not made for a call that ended.
-const ENDED: &str = "the call it was made for ended";
+type Answer<T> = oneshot::Sender<Result<T, HarnessError>>;
 
 /// A handle that drives the agents from async code. Clone it out of the
 /// world; every call is answered in a later frame, so awaiting one never
@@ -73,7 +112,8 @@ impl Harness {
     /// This handle doing the work of `call`, such as an open tool call:
     /// tool calls through it are its children, recorded under it and ended
     /// with it, and the model calls of agents it spawns are recorded under
-    /// it. Once `call` ended, every call through it fails and does nothing.
+    /// it. Once `call` ended, every call through it fails with
+    /// [`HarnessError::CallEnded`] and does nothing.
     pub fn within(&self, call: Entity) -> Self {
         Self {
             call: Some(call),
@@ -82,14 +122,14 @@ impl Harness {
     }
 
     /// Spawns an agent from `spec`, a child of the agent `parent` when
-    /// given, as a [`Spawner`](rig_ecs::spawn::Spawner) does, and returns
-    /// its id. It is idle until a message is sent to it. Refused for a tool
-    /// in `spec.tools` the parent may not call.
+    /// given, as a [`Spawner`](crate::spawn::Spawner) does, and returns its
+    /// id. It is idle until a message is sent to it. Refused for a tool in
+    /// `spec.tools` the parent may not call.
     pub async fn spawn_agent(
         &self,
         spec: AgentSpec,
         parent: Option<AgentId>,
-    ) -> Result<AgentId, String> {
+    ) -> Result<AgentId, HarnessError> {
         let call = self.call;
         self.ask(move |world, answer: Answer<AgentId>| {
             answer.send(spawn_agent(world, spec, parent, call)).ok();
@@ -107,7 +147,7 @@ impl Harness {
         to: AgentId,
         text: String,
         author: Author,
-    ) -> Result<RequestId, String> {
+    ) -> Result<RequestId, HarnessError> {
         let call = self.call;
         self.ask(move |world, answer: Answer<RequestId>| {
             answer.send(send(world, &to, text, author, call)).ok();
@@ -119,7 +159,7 @@ impl Harness {
     /// agent to end once the request was sent, which reads it before it
     /// ends. Resolves at once when that turn already ended. The outcome is
     /// kept for one `reply`; another for the same request fails.
-    pub async fn reply(&self, request: RequestId) -> Result<TurnOutcome, String> {
+    pub async fn reply(&self, request: RequestId) -> Result<TurnOutcome, HarnessError> {
         self.ask(move |world, answer: Answer<TurnOutcome>| {
             await_reply(world, request, answer);
         })
@@ -135,7 +175,7 @@ impl Harness {
         agent: AgentId,
         name: &str,
         args: serde_json::Value,
-    ) -> Result<ToolResult, String> {
+    ) -> Result<ToolResult, HarnessError> {
         let call = self.call;
         let name = name.to_owned();
         self.ask(move |world, answer: Answer<ToolResult>| {
@@ -150,21 +190,21 @@ impl Harness {
     async fn ask<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut World, Answer<T>) + Send + 'static,
-    ) -> Result<T, String> {
+    ) -> Result<T, HarnessError> {
         let (answer, answered) = oneshot::channel();
         let call = self.call;
         let job = move |world: &mut World| match call {
             Some(call) if !open(world, call) => {
-                answer.send(Err(ENDED.to_owned())).ok();
+                answer.send(Err(HarnessError::CallEnded)).ok();
             }
             _ => job(world, answer),
         };
-        let sent = self.jobs.send(Box::new(job)).is_ok();
+        let sent = self.jobs.try_send(Box::new(job)).is_ok();
         self.wake.wake();
         if !sent {
-            return Err(CLOSED.to_owned());
+            return Err(HarnessError::Closed);
         }
-        answered.await.unwrap_or_else(|_| Err(CLOSED.to_owned()))
+        answered.await.unwrap_or(Err(HarnessError::Closed))
     }
 }
 
@@ -177,7 +217,7 @@ struct Jobs {
 
 impl Default for Jobs {
     fn default() -> Self {
-        let (sender, receiver) = crossbeam_channel::unbounded();
+        let (sender, receiver) = async_channel::unbounded();
         Self { sender, receiver }
     }
 }
@@ -212,10 +252,10 @@ fn open(world: &World, call: Entity) -> bool {
 }
 
 /// The agent with the id `id`.
-fn find(world: &mut World, id: &AgentId) -> Result<Entity, String> {
+fn find(world: &mut World, id: &AgentId) -> Result<Entity, HarnessError> {
     let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
     id.find_in(agents.iter(world))
-        .ok_or_else(|| format!("no agent has the id `{}`", id.0))
+        .ok_or_else(|| HarnessError::AgentNotFound(id.clone()))
 }
 
 fn spawn_agent(
@@ -223,7 +263,7 @@ fn spawn_agent(
     spec: AgentSpec,
     parent: Option<AgentId>,
     call: Option<Entity>,
-) -> Result<AgentId, String> {
+) -> Result<AgentId, HarnessError> {
     let under = call
         .and_then(|call| world.get::<Effect>(call))
         .map(Effect::id);
@@ -237,7 +277,7 @@ fn spawn_agent(
         under: under.or(spec.under),
         ..spec
     };
-    spawn(world, origin, spec).map_err(|why| why.to_string())?;
+    spawn(world, origin, spec)?;
     Ok(id)
 }
 
@@ -261,10 +301,10 @@ fn send(
     text: String,
     author: Author,
     call: Option<Entity>,
-) -> Result<RequestId, String> {
+) -> Result<RequestId, HarnessError> {
     let agent = find(world, to)?;
     if text.trim().is_empty() {
-        return Err("the message is empty".to_owned());
+        return Err(HarnessError::EmptyMessage);
     }
     let request = author
         .request
@@ -300,7 +340,7 @@ fn await_reply(world: &mut World, request: RequestId, answer: Answer<TurnOutcome
         .find(|(_, receipt)| receipt.request == request);
     let Some((entity, mut receipt)) = found else {
         answer
-            .send(Err(format!("no request `{}` was sent", request.0)))
+            .send(Err(HarnessError::RequestNotFound(request)))
             .ok();
         return;
     };
@@ -363,8 +403,12 @@ fn call_tool(
     within: Option<Entity>,
     answer: Answer<ToolResult>,
 ) {
-    let name = ToolName::new(name).map_err(|error| error.to_string());
-    let (agent, name) = match find(world, agent).and_then(|agent| Ok((agent, name?))) {
+    let found = find(world, agent).and_then(|agent| {
+        let name = ToolName::new(name)
+            .map_err(|error| HarnessError::InvalidToolName(error.to_string()))?;
+        Ok((agent, name))
+    });
+    let (agent, name) = match found {
         Ok(found) => found,
         Err(error) => {
             answer.send(Err(error)).ok();
@@ -393,3 +437,6 @@ fn answer_call(settled: On<Add<Settled>>, mut calls: Query<(&Outcome, &mut Harne
         answer.send(Ok(outcome.tool_result())).ok();
     }
 }
+
+#[cfg(test)]
+mod tests;

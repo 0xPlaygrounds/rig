@@ -337,7 +337,7 @@ fn a_queued_job_whose_call_was_stopped_does_nothing() {
     let unbound = app.world().resource::<Harness>().clone();
     let reply = unbound.reply(before.unwrap_or(RequestId(String::new())));
     let reply = answered(&mut app, &wakes, reply);
-    let gone = matches!(&reply, Some(Err(why)) if why.starts_with("no request"));
+    let gone = matches!(&reply, Some(Err(HarnessError::RequestNotFound(_))));
     assert!(gone, "{reply:?}");
 }
 

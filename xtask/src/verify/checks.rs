@@ -116,6 +116,10 @@ pub(super) fn all() -> Vec<Check> {
                         "examples/candle_wasm_chat/www/worker-runtime.test.mjs",
                     ],
                 ),
+                Step::new(
+                    "node",
+                    &["--test", "crates/rig-js/tests/worker_runtime.test.mjs"],
+                ),
             ],
         ),
         check(
@@ -694,6 +698,33 @@ pub(super) fn all() -> Vec<Check> {
                 "test(/^kernel_only::/)",
             ]),
         ],
+    ));
+    // The harness's portable slice, without its native host, builds for the
+    // web; its default build is native-only.
+    checks.push(check(
+        "wasm-rig-harness",
+        vec![cargo(&[
+            "check",
+            "--locked",
+            "-p",
+            "rig-harness",
+            "--lib",
+            "--no-default-features",
+            "--target",
+            "wasm32-unknown-unknown",
+        ])],
+    ));
+    // JavaScript code mode, with its browser workers.
+    checks.push(check(
+        "wasm-rig-js",
+        vec![cargo(&[
+            "check",
+            "--locked",
+            "-p",
+            "rig-js",
+            "--target",
+            "wasm32-unknown-unknown",
+        ])],
     ));
     for (package, message) in [
         ("rig-rmcp", "the `rmcp` feature is native-only"),

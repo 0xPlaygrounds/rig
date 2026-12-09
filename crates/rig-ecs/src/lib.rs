@@ -24,6 +24,7 @@
 pub mod agent;
 pub mod effects;
 pub mod fork;
+pub mod harness;
 pub mod inbox;
 pub mod model;
 pub mod prompt;
@@ -165,8 +166,9 @@ pub struct Persist;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WriteLogs;
 
-/// The kernel: agents, their turn loop, effects and the tool registry, and
-/// the saving of every conversation change (announced as
+/// The kernel: agents, their turn loop, effects and the tool registry, the
+/// [`harness::Harness`] that drives them from async code, and the saving of
+/// every conversation change (announced as
 /// [`session_log::ConversationChanged`]).
 ///
 /// It spawns one agent at startup when the restored session has none, and
@@ -260,6 +262,7 @@ impl Plugin for AgentPlugin {
             .add_observer(model::check_effort)
             .add_observer(model::on_set_reasoning);
         stage::build(app);
+        harness::build(app);
     }
 }
 

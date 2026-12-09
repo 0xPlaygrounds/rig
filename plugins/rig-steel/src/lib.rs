@@ -34,7 +34,6 @@
 //! enable = ["rig_steel::SteelPlugin"]
 //! ```
 
-mod harness;
 mod program;
 
 use std::num::NonZeroU64;
@@ -58,8 +57,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use steel::steel_vm::ThreadStateController;
 
-pub use harness::Harness;
 use program::{Ended, Host};
+pub use rig_ecs::harness::{Harness, HarnessError};
 
 /// The tool that runs a program.
 pub const RUN_STEEL: &str = "run_steel";
@@ -175,7 +174,7 @@ pub struct SteelPlugin;
 impl Plugin for SteelPlugin {
     fn build(&self, app: &mut App) {
         app.add_setting::<Limits>("steel");
-        app.add_plugins(harness::HarnessPlugin).add_open_tool(
+        app.add_open_tool(
             RUN_STEEL,
             &description(false),
             ToolOptions {
@@ -211,7 +210,7 @@ struct SteelArgs {
 
 /// Starts a `run_steel` call's program as the call's [`Running`] task; its
 /// result becomes the call's `Outcome`, and Esc, which ends the call,
-/// cancels it, and the tool calls it has open. [`SteelPlugin`] inserts the
+/// cancels it, and the tool calls it has open. The kernel inserts the
 /// [`Harness`] before any turn runs.
 fn on_run_steel(
     called: On<ToolCalled<SteelArgs>>,
