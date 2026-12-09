@@ -630,15 +630,15 @@ impl Workspace for Remote {
             "p={}; [ -L \"$p\" ] && {{ readlink -- \"$p\" >&2; exit {A_LINK}; }}; \
              [ -f \"$p\" ] || {{ [ -e \"$p\" ] && exit {NOT_A_FILE}; exit {NOT_FOUND}; }}; \
              [ -w \"$p\" ] || exit {READ_ONLY}; \
-             if sha256sum </dev/null >/dev/null 2>&1; then hash() {{ sha256sum; }}; \
-             elif shasum -a 256 </dev/null >/dev/null 2>&1; then hash() {{ shasum -a 256; }}; \
+             if sha256sum </dev/null >/dev/null 2>&1; then sum256() {{ sha256sum; }}; \
+             elif shasum -a 256 </dev/null >/dev/null 2>&1; then sum256() {{ shasum -a 256; }}; \
              else exit {NO_HASH}; fi; \
-             held() {{ [ ! -L \"$p\" ] && h=$(hash < \"$p\" 2>/dev/null) && \
+             held() {{ [ ! -L \"$p\" ] && h=$(sum256 < \"$p\" 2>/dev/null) && \
              [ -n \"$h\" ] && [ \"${{h%% *}}\" = {} ]; }}; \
              back() {{ [ -f \"$p\" ] && [ ! -L \"$p\" ] || \
              {{ if [ -e \"$p\" ] || [ -L \"$p\" ]; then exit {NOT_A_FILE}; \
              else exit {NOT_FOUND}; fi; }}; \
-             wc -c < \"$p\" && head -c {MAX_FILE_BYTES} -- \"$p\"; }}; \
+             {{ wc -c < \"$p\" && head -c {MAX_FILE_BYTES} -- \"$p\"; }} || exit 1; }}; \
              held || {{ back; exit; }}; \
              t=$(mktemp \"$(dirname -- \"$p\")/.rig-write.XXXXXX\") || exit 1; \
              cp -p -- \"$p\" \"$t\" && cat > \"$t\" && [ $(wc -c < \"$t\") -eq {size} ] || \
