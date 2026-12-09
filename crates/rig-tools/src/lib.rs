@@ -233,6 +233,11 @@ impl<'l> Excerpt<'l> {
         format!("{}{mark}", self.kept)
     }
 
+    /// Byte length of [`shown`](Self::shown), without allocating.
+    pub(crate) fn shown_len(&self) -> usize {
+        self.kept.len() + if self.is_cut() { CUT_MARK.len() } else { 0 }
+    }
+
     /// The span, when the line was cut and the cut left it out, all of it
     /// or its end.
     pub(crate) fn hidden(&self) -> Option<&Range<usize>> {

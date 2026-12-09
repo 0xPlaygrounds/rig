@@ -866,13 +866,9 @@ impl Group {
     }
 
     fn signal(&self, signal: Signal) {
-        let leader = self.0.load(Ordering::SeqCst);
-        #[cfg(unix)]
-        if leader != 0 {
-            signal_group(leader, signal);
+        if let Some(key) = self.key() {
+            signal_listed(&[key], signal);
         }
-        #[cfg(not(unix))]
-        let _ = (leader, signal);
     }
 }
 
@@ -926,14 +922,24 @@ fn killed(ids: &[Key]) {
 /// Sends `signal` to each of the groups `ids` the ledger still lists: one
 /// it took off is empty or killed, and its id may name another group.
 fn signal_listed(ids: &[Key], signal: Signal) {
-    let mut ledger = ledger();
-    for &key in ids {
+    send_listed(&mut ledger(), ids, signal, |id, sig| {
         #[cfg(unix)]
-        if ledger.get(key).is_some() {
-            signal_group(key.0, signal);
-        }
+        signal_group(id, sig);
         #[cfg(not(unix))]
-        let _ = (ledger.get(key), signal);
+        let _ = (id, sig);
+    });
+}
+
+fn send_listed(
+    ledger: &mut Ledger,
+    ids: &[Key],
+    signal: Signal,
+    mut send: impl FnMut(u32, Signal),
+) {
+    for &key in ids {
+        if ledger.get(key).is_some() {
+            send(key.0, signal);
+        }
     }
 }
 
@@ -1118,6 +1124,10 @@ impl Ledger {
             return;
         };
         group.left = true;
+        self.start_sweeping();
+    }
+
+    fn start_sweeping(&mut self) {
         if !std::mem::replace(&mut self.sweeping, true) {
             let swept = thread::Builder::new()
                 .name("rig-process-sweep".to_owned())
@@ -1141,9 +1151,25 @@ impl Ledger {
 pub fn record_groups(path: impl Into<PathBuf>, adopted: impl IntoIterator<Item = u32>) {
     let mut ledger = ledger();
     ledger.path = Some(path.into());
+    let mut adopted_any = false;
     for id in adopted.into_iter().filter(|&id| has_members(id)) {
-        let key = ledger.list(id, STOP_GRACE);
-        ledger.keep_left(key);
+        if !ledger.groups.contains_key(&id) {
+            ledger.listed += 1;
+            let generation = ledger.listed;
+            ledger.groups.insert(
+                id,
+                Listed {
+                    grace: STOP_GRACE,
+                    left: true,
+                    stopping: false,
+                    generation,
+                },
+            );
+            adopted_any = true;
+        }
+    }
+    if adopted_any {
+        ledger.start_sweeping();
     }
     ledger.write();
 }

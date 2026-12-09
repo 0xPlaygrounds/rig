@@ -67,6 +67,8 @@ const A_DIRECTORY: i32 = 5;
 const ROOT_IS_A_FILE: i32 = 6;
 /// A write to a link, which says where it points.
 const A_LINK: i32 = 7;
+/// Neither `sha256sum` nor `shasum` is available to guard `write_if`.
+const NO_HASH: i32 = 8;
 
 /// A shell function for the scripts below: whether the path `$1`, which
 /// the shell does not see, is truly not there, since the nearest of its
@@ -392,6 +394,10 @@ fn known(ran: Ran) -> Result<io::Result<Vec<u8>>, Ran> {
                 ran.err.lines().last().unwrap_or_default()
             ),
         )),
+        Some(NO_HASH) => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "cannot guard the write there: neither sha256sum nor shasum was found",
+        )),
         _ => return Err(ran),
     })
 }
@@ -584,8 +590,8 @@ impl Workspace for Remote {
     /// hash is `held` is a copy made beside it (for its permissions),
     /// filled with `bytes` and, once it holds all of them and the file is
     /// hashed `held` again, moved over it; otherwise the file is sent back.
-    /// A machine with neither `sha256sum` nor `shasum` always sends it
-    /// back. With no `held`, a new file is filled beside the name and
+    /// A machine with neither `sha256sum` nor `shasum` refuses with
+    /// [`ErrorKind::Unsupported`] rather than writing unguarded. With no `held`, a new file is filled beside the name and
     /// linked to it (`ln`), which never replaces a file that appeared
     /// meanwhile, and a directory that took the name is refused, with the
     /// link `ln` made in it removed; where `ln` cannot link, the name is
@@ -625,7 +631,7 @@ impl Workspace for Remote {
              [ -f \"$p\" ] || {{ [ -e \"$p\" ] && exit {NOT_A_FILE}; exit {NOT_FOUND}; }}; \
              [ -w \"$p\" ] || exit {READ_ONLY}; \
              held() {{ h=$({{ sha256sum || shasum -a 256; }} < \"$p\" 2>/dev/null); \
-             [ \"${{h%% *}}\" = {} ]; }}; \
+             [ -n \"$h\" ] || exit {NO_HASH}; [ \"${{h%% *}}\" = {} ]; }}; \
              back() {{ wc -c < \"$p\" && head -c {MAX_FILE_BYTES} -- \"$p\"; }}; \
              held || {{ back; exit; }}; \
              t=$(mktemp \"$(dirname -- \"$p\")/.rig-write.XXXXXX\") || exit 1; \

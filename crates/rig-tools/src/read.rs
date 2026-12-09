@@ -474,7 +474,7 @@ fn width(asked: &[&str], max_bytes: usize) -> usize {
     let size = |width: usize| -> usize {
         asked
             .iter()
-            .map(|line| excerpt(line, None, width).shown().len() + 1)
+            .map(|line| excerpt(line, None, width).shown_len() + 1)
             .sum()
     };
     if size(MAX_LINE_CHARS) <= max_bytes {

@@ -33,6 +33,8 @@ const MAX_LISTED: usize = 8;
 /// characters of each.
 const MAX_CLOSEST: usize = 20;
 const MAX_CLOSEST_CHARS: usize = 300;
+/// Most guarded write rounds before reporting a concurrent-edit conflict.
+const MAX_WRITE_TRIES: usize = 4;
 
 /// Replaces text in a file. Publishes the file it changed
 /// ([`FilesChanged`]): its [resolved](Workspace) path, and the
@@ -156,7 +158,7 @@ fn edit(
     // holds the text it was made from, and made again from what it holds
     // instead.
     let mut held = seen.text(&resolved).map(|(_, text)| text.to_string());
-    loop {
+    for _ in 0..MAX_WRITE_TRIES {
         let read = held.is_none();
         let raw = match held.take() {
             Some(raw) => raw,
@@ -177,15 +179,13 @@ fn edit(
             .map_err(failed)?;
         match now.map(text_of).transpose().map_err(failed)? {
             None => return Ok(reply(seen, &resolved, &args, applied)),
-            // A workspace that cannot compare sends the same text back.
-            Some(now) if now == raw => {
-                let written = workspace.write(&resolved, applied.text.as_bytes());
-                written.map_err(failed)?;
-                return Ok(reply(seen, &resolved, &args, applied));
-            }
             Some(now) => held = Some(now),
         }
     }
+    seen.forget(&resolved);
+    Err(ToolExecutionError::other(format!(
+        "{path} kept changing while editing; read it again and try once more"
+    )))
 }
 
 /// What an edit that wrote `applied` to `resolved` answers and publishes,

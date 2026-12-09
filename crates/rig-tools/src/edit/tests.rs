@@ -455,3 +455,114 @@ fn an_edit_keeps_what_was_written_between_its_read_and_its_write() {
     assert!(edited.is_ok(), "{:?}", edited.err());
     assert_eq!(written.as_deref(), Some("1\ntwo\nthree\n"));
 }
+
+/// An edit stops after [`MAX_WRITE_TRIES`] guarded conflicts and never
+/// falls back to an unguarded [`Workspace::write`]: both when another
+/// writer changes an unrelated line on every attempt and when `write_if`
+/// returns equal text. An `Unsupported` error from a no-hash remote fails
+/// immediately on attempt 1 with zero unguarded writes.
+#[test]
+fn edit_caps_conflicts_and_never_falls_back_to_unguarded_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        AlwaysChange,
+        ReturnEqual,
+        Unsupported,
+    }
+    #[derive(Debug)]
+    struct Conflict {
+        mode: Mode,
+        write_ifs: AtomicUsize,
+        writes: AtomicUsize,
+    }
+    impl std::fmt::Debug for Mode {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Mode")
+        }
+    }
+    impl Workspace for Conflict {
+        fn stat(&self, path: &std::path::Path) -> std::io::Result<crate::workspace::Stat> {
+            Local.stat(path)
+        }
+        fn read(&self, path: &std::path::Path, limit: u64) -> std::io::Result<Contents> {
+            Local.read(path, limit)
+        }
+        fn write(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Local.write(path, bytes)
+        }
+        fn write_if(
+            &self,
+            path: &std::path::Path,
+            _bytes: &[u8],
+            _held: Option<&rig_core::tool::ContentHash>,
+        ) -> std::io::Result<Option<Contents>> {
+            let n = self.write_ifs.fetch_add(1, Ordering::SeqCst);
+            match self.mode {
+                Mode::AlwaysChange => {
+                    let body = format!("one\ntwo\nline-{n}\n");
+                    std::fs::write(path, &body)?;
+                    let bytes = body.into_bytes();
+                    let size = bytes.len() as u64;
+                    Ok(Some(Contents { bytes, size }))
+                }
+                Mode::ReturnEqual => Ok(Some(Local.read(path, crate::MAX_FILE_BYTES)?)),
+                Mode::Unsupported => Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "cannot guard write",
+                )),
+            }
+        }
+        fn remove(&self, path: &std::path::Path) -> std::io::Result<()> {
+            Local.remove(path)
+        }
+        fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+            Local.rename(from, to)
+        }
+        fn canonical(&self, path: &std::path::Path) -> std::path::PathBuf {
+            Local.canonical(path)
+        }
+        fn files(
+            &self,
+            root: &std::path::Path,
+            glob: Option<&str>,
+            listing: crate::workspace::Listing,
+        ) -> std::io::Result<crate::workspace::Listed> {
+            Local.files(root, glob, listing)
+        }
+        fn spawn(
+            &self,
+            launcher: &crate::process::Launcher,
+            dir: Option<&std::path::Path>,
+            program: &std::ffi::OsStr,
+            args: &[std::ffi::OsString],
+            how: crate::process::Spawn,
+        ) -> std::io::Result<crate::process::Process> {
+            Local.spawn(launcher, dir, program, args, how)
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("rig-tools-conflict-{}.txt", std::process::id()));
+    for (mode, expected_tries, expected_msg) in [
+        (Mode::AlwaysChange, super::MAX_WRITE_TRIES, "kept changing"),
+        (Mode::ReturnEqual, super::MAX_WRITE_TRIES, "kept changing"),
+        (Mode::Unsupported, 1, "cannot guard write"),
+    ] {
+        std::fs::write(&path, "one\ntwo\n").ok();
+        let ws = Conflict {
+            mode,
+            write_ifs: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        let args = EditArgs::new(path.to_string_lossy(), [Replacement::new("one", "1")]);
+        let res = super::edit(&ws, &crate::Seen::default(), path.clone(), args);
+        assert!(res.is_err(), "{res:?}");
+        let err = res.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(expected_msg), "{err}");
+        assert_eq!(ws.write_ifs.load(Ordering::SeqCst), expected_tries);
+        assert_eq!(ws.writes.load(Ordering::SeqCst), 0);
+    }
+    std::fs::remove_file(&path).ok();
+}

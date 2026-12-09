@@ -597,18 +597,30 @@ fn a_stopped_group_leaves_the_one_that_took_its_id_alone() {
     };
     let ready = printed_pid(&process) == Some(process.id());
     let old = process.key();
+    let old_group = process.group();
     stop_groups(vec![old]);
     let asked = stopping(old);
     // The group ends and its id names a new one, which the same process
     // stands in for: the kernel hands out no id on request.
     super::unlist(old);
     let new = ledger().list(old.0, super::STOP_GRACE);
-    // What the stop does once the grace passed, then every other late act.
+    // Synchronous generation check: `send_listed` never signals a stale key,
+    // and only signals the active generation.
+    let mut sent = Vec::new();
+    {
+        let mut l = ledger();
+        super::send_listed(&mut l, &[old], super::Signal::Kill, |id, _| sent.push(id));
+    }
+    let stale_signalled = !sent.is_empty();
+    // What the stop does once the grace passed, then every other late act,
+    // including the old public `Group` handle.
     super::killed(&[old]);
     stop_groups(vec![old]);
     super::signal_listed(&[old], super::Signal::Kill);
+    old_group.terminate();
+    old_group.kill();
     super::reaped(old, true);
-    let spared = !within(Duration::from_millis(200), || !alive(old.0));
+    let spared = alive(old.0);
     let kept = ledger().get(new).is_some() && !stopping(new);
     // The process still holds the old key, so its kill reaps it and no more.
     if let Ok(group) = i32::try_from(old.0) {
@@ -619,7 +631,36 @@ fn a_stopped_group_leaves_the_one_that_took_its_id_alone() {
     let listed = ledger().get(new).is_some();
     super::unlist(new);
     assert!(
-        ready && asked && spared && kept && reaped && listed,
-        "{ready} {asked} {spared} {kept} {reaped} {listed}"
+        ready && asked && !stale_signalled && spared && kept && reaped && listed,
+        "{ready} {asked} {stale_signalled} {spared} {kept} {reaped} {listed}"
+    );
+}
+
+/// Adopting an already-listed live group preserves its generation, grace,
+/// and stopping state while publishing absent adopted groups once.
+#[cfg(target_os = "linux")]
+#[test]
+fn record_groups_preserves_existing_live_entry() {
+    let dir = std::env::temp_dir().join(format!("rig-tools-adopt-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("groups");
+    let started =
+        Launcher::default().spawn("sh", ["-c", "echo $$; exec sleep 30"], Spawn::default());
+    let Ok(mut process) = started else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return assert!(started.is_ok());
+    };
+    let _ = printed_pid(&process);
+    let key = process.key();
+    ledger().mark_stopping(&[key], true);
+    super::record_groups(&file, [key.0]);
+    let preserved = ledger()
+        .get(key)
+        .is_some_and(|entry| entry.stopping && !entry.left);
+    let _ = process.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        preserved,
+        "record_groups must preserve an existing live entry"
     );
 }
