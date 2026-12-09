@@ -72,7 +72,7 @@ impl fmt::Display for CancelReason {
 }
 
 /// Called when the last [`CleanupGuard`] of a scope is dropped.
-type Released = Arc<dyn Fn() + Send + Sync>;
+type Released = Box<dyn Fn() + Send + Sync>;
 
 struct Inner {
     state: Mutex<State>,
@@ -89,11 +89,12 @@ struct State {
 }
 
 impl State {
-    fn free(&mut self, slot: usize) {
-        if let Some(waker) = self.wakers.get_mut(slot) {
-            *waker = None;
-            self.free.push(slot);
-        }
+    /// Frees `slot`; the waker it held, for the caller to drop once the
+    /// lock is released, as a waker's drop may read the scope.
+    fn free(&mut self, slot: usize) -> Option<Waker> {
+        let waker = self.wakers.get_mut(slot)?.take();
+        self.free.push(slot);
+        waker
     }
 }
 
@@ -111,7 +112,7 @@ impl CancelScope {
     /// A scope that calls `released` whenever its last [`CleanupGuard`] is
     /// dropped, such as to wake a loop that waits for the cleanup.
     pub fn notifying(released: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::with(Some(Arc::new(released)))
+        Self::with(Some(Box::new(released)))
     }
 
     fn with(released: Option<Released>) -> Self {
@@ -225,33 +226,33 @@ pub struct Cancelled {
 impl Future for Cancelled {
     type Output = CancelReason;
 
+    // No waker is cloned or dropped under the lock: a waker's own code may
+    // read the scope.
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<CancelReason> {
         let this = &mut *self;
+        let waker = cx.waker().clone();
         let mut state = crate::lock(&this.inner.state);
         if let Some(reason) = state.reason.clone() {
-            if let Some(slot) = this.slot.take() {
-                state.free(slot);
-            }
+            let freed = this.slot.take().and_then(|slot| state.free(slot));
+            drop(state);
+            drop(freed);
             return Poll::Ready(reason);
         }
-        let waker = cx.waker();
-        match this.slot.and_then(|slot| state.wakers.get_mut(slot)) {
-            Some(Some(stored)) if stored.will_wake(waker) => {}
-            Some(stored) => *stored = Some(waker.clone()),
+        let stored = this.slot.and_then(|slot| state.wakers.get_mut(slot));
+        let replaced = match stored {
+            Some(stored) => stored.replace(waker),
             None => {
-                let slot = match state.free.pop() {
-                    Some(slot) => slot,
-                    None => {
-                        state.wakers.push(None);
-                        state.wakers.len().saturating_sub(1)
-                    }
-                };
-                if let Some(stored) = state.wakers.get_mut(slot) {
-                    *stored = Some(waker.clone());
+                let slot = state.free.pop().unwrap_or(state.wakers.len());
+                match state.wakers.get_mut(slot) {
+                    Some(free) => *free = Some(waker),
+                    None => state.wakers.push(Some(waker)),
                 }
                 this.slot = Some(slot);
+                None
             }
-        }
+        };
+        drop(state);
+        drop(replaced);
         Poll::Pending
     }
 }
@@ -259,7 +260,8 @@ impl Future for Cancelled {
 impl Drop for Cancelled {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            crate::lock(&self.inner.state).free(slot);
+            let freed = crate::lock(&self.inner.state).free(slot);
+            drop(freed);
         }
     }
 }

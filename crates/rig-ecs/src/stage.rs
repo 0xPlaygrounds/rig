@@ -451,12 +451,15 @@ pub struct IfStopped(pub Outcome);
 /// handler, whose handler finds its [`CancelToken`] among its scopes, and
 /// on each open tool's call, whose work reads [`token`](Self::token). The
 /// kernel fires it before it drops the work: for the stop's
-/// [`CancelReason`] when a stop or a cancellation settles the effect, and
-/// for [`CancelReason::ParentEnded`] when the effect it is a `ChildOf`
-/// settles ([`despawn_open_children`]). Work that holds a
-/// [`CleanupGuard`](rig_core::tool::CleanupGuard) then runs on as
-/// [`Draining`](super::tasks::Draining); other work is dropped at once. An
-/// effect settled answered or superseded is dropped without a cancel.
+/// [`CancelReason`] when a stop or a cancellation settles the effect or
+/// its stopped turn answers it, for [`CancelReason::ParentEnded`] when the
+/// effect it is a `ChildOf` settles ([`despawn_open_children`]) or its
+/// failed turn answers it, and for the exit's reason on every effect at
+/// exit. Work that holds a [`CleanupGuard`](rig_core::tool::CleanupGuard)
+/// then runs on as [`Draining`](super::tasks::Draining); other work is
+/// dropped at once. The work of an effect that settles answered otherwise,
+/// or superseded, is dropped without a cancel, so its guard grants no
+/// cleanup.
 #[derive(Component, Debug)]
 pub struct CallCancel(pub(crate) CancelScope);
 
@@ -617,10 +620,18 @@ pub fn despawn_open_children<M: Component>(
 
 /// Cancels the work of `child` and of every open effect below it for
 /// [`CancelReason::ParentEnded`], then despawns `child`, and with it those
-/// below.
+/// below, unless `child` settled since its parent did. Each entity is
+/// visited once, so `ChildOf` edges that loop end.
 fn end_open(world: &mut World, child: Entity) {
+    if world.get::<Settled>(child).is_some() {
+        return;
+    }
+    let mut seen = HashSet::new();
     let mut below = vec![child];
     while let Some(entity) = below.pop() {
+        if !seen.insert(entity) {
+            continue;
+        }
         let Ok(effect) = world.get_entity(entity) else {
             continue;
         };
@@ -1543,7 +1554,7 @@ fn settle_now(
 /// running task: dropped at once, which cancels it, unless the cancel
 /// fired and the work holds a cleanup guard, when it drains instead
 /// ([`drain_or_drop`]).
-fn stop_running(world: &mut World, entity: Entity, reason: Option<CancelReason>) {
+pub(crate) fn stop_running(world: &mut World, entity: Entity, reason: Option<CancelReason>) {
     let Ok(mut effect) = world.get_entity_mut(entity) else {
         return;
     };
@@ -1729,3 +1740,6 @@ fn scope_of(world: &World, entity: Entity) -> Option<Arc<str>> {
         .get::<AgentId>(agent)
         .map(|id| Arc::from(id.0.as_str()))
 }
+
+#[cfg(test)]
+mod tests;

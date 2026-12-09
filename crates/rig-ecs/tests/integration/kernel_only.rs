@@ -1064,6 +1064,9 @@ enum Cleanup {
     Quick,
     /// It holds a cleanup guard and never finishes.
     Stuck,
+    /// It holds a cleanup guard, drops it on the cancel, and never
+    /// finishes.
+    Release,
 }
 
 /// What [`Hang`] saw.
@@ -1130,6 +1133,7 @@ impl Tool for Hang {
         if self.0 != Cleanup::Not {
             token.cancelled().await;
         }
+        let guard = guard.filter(|_| self.0 != Cleanup::Release);
         if self.0 != Cleanup::Quick {
             std::future::pending::<()>().await;
         }
@@ -1140,16 +1144,19 @@ impl Tool for Hang {
 }
 
 /// A kernel app on a still clock whose agent's turn runs one `hang` call
-/// cleaning up as `cleanup` says, run until the call started.
+/// cleaning up as `cleanup` says, run until the call started. Its model
+/// asks for one more such call when asked again ([`again`]).
 fn hanging(cleanup: Cleanup) -> Option<(App, Receiver<()>, Entity, Arc<Seen>)> {
     let (mut app, wakes) = kernel(&MemoryStore::default());
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
     let seen = Arc::new(Seen::default());
     app.add_tool(Hang(cleanup, seen.clone()));
-    let model = MockCompletionModel::from_stream_turns([vec![
-        MockStreamEvent::tool_call("call-1", "hang", serde_json::json!({})),
-        MockStreamEvent::final_response_with_default_usage(),
-    ]]);
+    let model = MockCompletionModel::from_stream_turns(["call-1", "call-2"].map(|id| {
+        vec![
+            MockStreamEvent::tool_call(id, "hang", serde_json::json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ]
+    }));
     let agent = connected(&mut app, &model)?;
     ask(&mut app, agent);
     run_until(&mut app, &wakes, |_| seen.started());
@@ -1166,6 +1173,34 @@ fn draining(app: &mut App) -> usize {
 fn stop(app: &mut App, agent: Entity) {
     app.world_mut().trigger(StopTurn::new(agent));
     app.world_mut().flush();
+}
+
+/// Stops the first `hang` call's turn, asks again and runs until the next
+/// turn's call started; the first call's token.
+fn again(app: &mut App, wakes: &Receiver<()>, agent: Entity, seen: &Seen) -> Option<CancelToken> {
+    let first = seen.token.lock().ok()?.take()?;
+    stop(app, agent);
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Again.", DeliveryMode::Steer));
+    run_until(app, wakes, |_| seen.started());
+    seen.started().then_some(first)
+}
+
+/// The entities of the tasks left draining.
+fn drains(app: &mut App) -> Vec<Entity> {
+    let world = app.world_mut();
+    let mut drains = world.query_filtered::<Entity, With<Draining>>();
+    drains.iter(world).collect()
+}
+
+/// Whether no two records are of one effect, and one is of a `hang` call.
+fn settled_once(app: &App) -> bool {
+    let records = &app.world().resource::<Settles>().0;
+    let mut ids: Vec<EffectId> = records.iter().map(|record| record.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let hang = tool_key("hang");
+    ids.len() == records.len() && records.iter().any(|record| record.key == hang)
 }
 
 #[test]
@@ -1249,25 +1284,33 @@ fn token_of(app: &mut App, wakes: &Receiver<()>, call: Entity) -> Option<CancelT
     app.world().get::<CallCancel>(call).map(CallCancel::token)
 }
 
-#[test]
-fn ending_a_call_cancels_its_open_children_and_theirs() {
-    let (mut app, wakes) = kernel(&MemoryStore::default());
+/// Registers `wait`, an open tool whose calls stay open until decided.
+fn add_wait(app: &mut App) {
     app.add_open_tool(
         "wait",
         "Waits until decided.",
         ToolOptions::default(),
         |_: On<ToolCalled<NoArgs>>| {},
-    )
-    .add_observer(despawn_open_children::<Nested>);
+    );
+}
+
+/// A call of `wait`.
+fn wait() -> Option<ToolRequest> {
+    let name = ToolName::new("wait").ok()?;
+    let function = ToolFunction::new(name, serde_json::json!({}));
+    Some(ToolRequest {
+        call: ToolCall::from_wire("", function),
+    })
+}
+
+#[test]
+fn ending_a_call_cancels_its_open_children_and_theirs() {
+    let (mut app, wakes) = kernel(&MemoryStore::default());
+    add_wait(&mut app);
+    app.add_observer(despawn_open_children::<Nested>);
     let agent = spawn_root(app.world_mut(), ()).id();
     app.update();
-    let wait = || {
-        let name = ToolName::new("wait").ok()?;
-        let function = ToolFunction::new(name, serde_json::json!({}));
-        Some(ToolRequest {
-            call: ToolCall::from_wire("", function),
-        })
-    };
+    assert!(wait().is_some(), "`wait` is a tool name");
     let (Some(first), Some(second), Some(third)) = (wait(), wait(), wait()) else {
         return;
     };
@@ -1293,4 +1336,94 @@ fn ending_a_call_cancels_its_open_children_and_theirs() {
     assert_eq!(reasons, [None, ended.clone(), ended]);
     let world = app.world();
     assert!(world.get_entity(child).is_err() && world.get_entity(grandchild).is_err());
+}
+
+#[test]
+fn a_stop_forces_what_an_earlier_stop_left_draining_and_lets_its_own_call_drain() {
+    let started = hanging(Cleanup::Stuck);
+    assert!(started.is_some(), "the tool started");
+    let Some((mut app, wakes, agent, seen)) = started else {
+        return;
+    };
+    let first = again(&mut app, &wakes, agent, &seen);
+    assert!(first.is_some(), "the second turn's call started");
+    let earlier = drains(&mut app);
+    assert_eq!(earlier.len(), 1, "the first call drains");
+    // The agent runs its second turn: this stop forces the first drain.
+    stop(&mut app, agent);
+    let now = drains(&mut app);
+    assert_eq!(now.len(), 1, "only the second call drains");
+    assert!(now.iter().all(|drain| !earlier.contains(drain)));
+    assert_eq!(seen.reason(), Some(CancelReason::UserStop));
+}
+
+#[test]
+fn a_failed_turn_cancels_its_guarded_call_which_settles_once() {
+    let started = hanging(Cleanup::Quick);
+    assert!(started.is_some(), "the tool started");
+    let Some((mut app, wakes, agent, seen)) = started else {
+        return;
+    };
+    let turn = app.world().get::<ActiveTurn>(agent).map(ActiveTurn::turn);
+    assert!(turn.is_some(), "the turn runs");
+    let Some(turn) = turn else {
+        return;
+    };
+    let failed = TurnOutcome::Failed("the test failed it".to_owned());
+    app.world_mut().entity_mut(turn).insert(failed);
+    run_until(&mut app, &wakes, |world| {
+        world.query::<&Draining>().iter(world).count() == 0 && a_turn_ended(world)
+    });
+    assert_eq!(seen.reason(), Some(CancelReason::ParentEnded));
+    assert!(seen.cleaned.load(Ordering::Acquire), "it cleaned up");
+    assert!(matches!(
+        app.world().resource::<Ended>().0.as_slice(),
+        [TurnOutcome::Failed(_)]
+    ));
+    assert!(settled_once(&app));
+}
+
+#[test]
+fn the_exit_cancels_every_open_call_and_keeps_the_first_reason_of_what_drains() {
+    let started = hanging(Cleanup::Stuck);
+    assert!(started.is_some(), "the tool started");
+    let Some((mut app, wakes, agent, seen)) = started else {
+        return;
+    };
+    add_wait(&mut app);
+    let first = again(&mut app, &wakes, agent, &seen);
+    assert!(first.is_some(), "the second turn's call started");
+    assert!(wait().is_some(), "`wait` is a tool name");
+    let Some(request) = wait() else {
+        return;
+    };
+    let open = app.world_mut().spawn((request, ForAgent(agent))).id();
+    let open = token_of(&mut app, &wakes, open);
+    assert_eq!(draining(&mut app), 1, "the first call drains");
+
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+    let exit = Some(CancelReason::Exit(Exiting::default().0));
+    let reasons = [&first, &open].map(|token| token.as_ref().and_then(CancelToken::reason));
+    assert_eq!(reasons, [Some(CancelReason::UserStop), exit.clone()]);
+    assert_eq!(seen.reason(), exit);
+    assert_eq!(draining(&mut app), 0);
+    assert!(settled_once(&app));
+}
+
+#[test]
+fn the_exit_drops_work_that_released_its_cleanup_guard_without_waiting_out_its_grace() {
+    let started = hanging(Cleanup::Release);
+    assert!(started.is_some(), "the tool started");
+    let Some((mut app, _, _, seen)) = started else {
+        return;
+    };
+    app.world_mut().write_message(AppExit::Success);
+    let exiting = Instant::now();
+    app.update();
+    // The exit's grace is a second; work that released its guard is
+    // cancelled as soon as it did.
+    assert!(exiting.elapsed() < Duration::from_millis(800));
+    assert!(seen.dropped.load(Ordering::Acquire));
+    assert!(!seen.cleaned.load(Ordering::Acquire));
 }

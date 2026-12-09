@@ -75,6 +75,87 @@ fn a_dropped_wait_frees_its_slot() {
 }
 
 #[test]
+fn a_second_waker_replaces_the_first() {
+    let scope = CancelScope::new();
+    let token = scope.token();
+    let (first, second) = (Arc::new(Counted::default()), Arc::new(Counted::default()));
+    let mut future = token.cancelled();
+    assert_eq!(
+        poll(&mut future, &Waker::from(first.clone())),
+        Poll::Pending
+    );
+    assert_eq!(
+        poll(&mut future, &Waker::from(second.clone())),
+        Poll::Pending
+    );
+    assert_eq!(waiting(&token), 1);
+
+    assert!(scope.cancel(CancelReason::UserStop));
+    assert_eq!(first.0.load(Ordering::Relaxed), 0);
+    assert_eq!(second.0.load(Ordering::Relaxed), 1);
+}
+
+/// A waker whose wake and drop read its token, as a waker that owns the
+/// task it wakes can.
+struct Reads(CancelToken);
+
+impl Wake for Reads {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.reason();
+    }
+}
+
+impl Drop for Reads {
+    fn drop(&mut self) {
+        let _ = self.0.reason();
+    }
+}
+
+/// Whether `run` returns within a few seconds rather than deadlocking.
+fn returns(run: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        run();
+        done.send(()).ok();
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .is_ok()
+}
+
+#[test]
+fn a_waker_dropped_by_the_wait_may_read_its_token() {
+    // Replaced by another waker, then dropped with the wait.
+    assert!(returns(|| {
+        let token = CancelScope::new().token();
+        let mut future = token.cancelled();
+        let reads = Waker::from(Arc::new(Reads(token.clone())));
+        assert_eq!(poll(&mut future, &reads), Poll::Pending);
+        drop(reads);
+        let other = Waker::from(Arc::new(Counted::default()));
+        assert_eq!(poll(&mut future, &other), Poll::Pending);
+        let reads = Waker::from(Arc::new(Reads(token.clone())));
+        assert_eq!(poll(&mut future, &reads), Poll::Pending);
+        drop(reads);
+        drop(future);
+    }));
+    // Taken and woken by the cancel.
+    assert!(returns(|| {
+        let scope = CancelScope::new();
+        let mut future = scope.token().cancelled();
+        let reads = Waker::from(Arc::new(Reads(scope.token())));
+        assert_eq!(poll(&mut future, &reads), Poll::Pending);
+        drop(reads);
+        scope.cancel(CancelReason::UserStop);
+        let other = Waker::from(Arc::new(Counted::default()));
+        assert_eq!(
+            poll(&mut future, &other),
+            Poll::Ready(CancelReason::UserStop)
+        );
+    }));
+}
+
+#[test]
 fn a_cleanup_guard_holds_the_grace_until_dropped_or_unwound() {
     let released = Arc::new(AtomicUsize::new(0));
     let counted = released.clone();
