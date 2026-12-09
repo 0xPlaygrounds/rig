@@ -42,6 +42,7 @@ use rig_harness::prelude::{
 };
 
 pub mod forks;
+pub mod replay;
 #[cfg(feature = "tui")]
 mod tui;
 
@@ -102,8 +103,13 @@ impl Plugin for SessionsPlugin {
                     .run_if(resource_exists::<SessionStore>)
                     .run_if(resource_changed::<SessionTitle>),
             );
+        replay::add(app);
         #[cfg(feature = "tui")]
         tui::add(app);
+    }
+
+    fn finish(&self, app: &mut App) {
+        replay::finish(app);
     }
 }
 

@@ -1327,3 +1327,31 @@ fn detached_deleting_trash_is_recovered_and_live_name_cannot_be_relocked() {
     drop(trash_lock);
     fs::remove_dir_all(home.root()).ok();
 }
+
+/// A session another storage keeps, as its `backend` marker says, is
+/// refused by the default store rather than opened empty.
+#[test]
+fn the_default_store_refuses_a_session_another_backend_keeps() {
+    let home = scratch_home("rig-session-backend-marker");
+    let dir = home.session(&SessionId::generate());
+    fs::create_dir_all(dir.path()).ok();
+    assert!(StoreOpener::default().open(&dir).is_ok());
+    let marker = dir.path().join(super::BACKEND_MARKER);
+    fs::write(&marker, "sqlite /srv/sessions.db\n").ok();
+    let refused = StoreOpener::default()
+        .open(&dir)
+        .err()
+        .map(|e| e.to_string());
+    assert_eq!(
+        refused.as_deref(),
+        Some("session uses 'sqlite' storage; enable rig-db-sessions with that backend to open it")
+    );
+    // A huge marker is read only so far; one that is no plain file is refused.
+    fs::write(&marker, "x".repeat(1 << 20)).ok();
+    let read = super::read_backend_marker(dir.path());
+    assert_eq!(read.ok().flatten().map(|text| text.len()), Some(4096));
+    fs::remove_file(&marker).ok();
+    fs::create_dir(&marker).ok();
+    assert!(StoreOpener::default().open(&dir).is_err());
+    fs::remove_dir_all(home.root()).ok();
+}

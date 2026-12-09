@@ -87,6 +87,43 @@ async fn session_store_keeps_the_contract() {
     assert!(first.session("a/b").is_err());
 }
 
+/// Destroying one session removes its logs and files only (not one its
+/// `_` or `%` would match as a pattern), again succeeds, leaves no chunk a
+/// recreated log would read, and an unscoped store refuses.
+#[tokio::test]
+async fn session_store_destroys_one_session() {
+    use rig_memory::AsyncStore;
+    let container = start_container().await;
+    let host = container.get_host().await.unwrap().to_string();
+    let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
+    let db = PostgresSessionStore::open(connect_to_postgres(host, port).await)
+        .await
+        .unwrap();
+    let [a, a1, ax, percent, b] =
+        ["a_1", "a_1x", "ax1", "a%1", "b"].map(|id| db.session(id).unwrap());
+    for store in [&a, &a1, &ax, &percent, &b, &db] {
+        store.append_log_async("main", 0, b"x\n").await.unwrap();
+        store.write_file_async("meta.json", b"{}").await.unwrap();
+    }
+    a.destroy_async().await.unwrap();
+    a.destroy_async().await.unwrap();
+    assert!(a.logs_async().await.unwrap().is_empty());
+    assert!(a.files_async().await.unwrap().is_empty());
+    a.append_log_async("main", 0, b"new\n").await.unwrap();
+    assert_eq!(a.read_log_async("main").await.unwrap(), b"new\n");
+    for kept in [&a1, &ax, &percent, &b, &db] {
+        assert_eq!(kept.read_log_async("main").await.unwrap(), b"x\n");
+        assert_eq!(kept.read_file_async("meta.json").await.unwrap(), b"{}");
+    }
+    percent.destroy_async().await.unwrap();
+    assert!(percent.logs_async().await.unwrap().is_empty());
+    assert_eq!(ax.read_log_async("main").await.unwrap(), b"x\n");
+    assert_eq!(
+        db.destroy_async().await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
 /// A store opened on a schema of its own makes its tables there, though
 /// `public`, later on the search path, already holds a store's.
 #[tokio::test]

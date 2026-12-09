@@ -26,7 +26,8 @@ rig-traffic = { path = "../../plugins/rig-traffic" }
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-ecs = { path = "../../crates/rig-ecs" }
 rig-harness-test-support = { path = "../rig-harness-test-support" }
-# The optional plugins added on top of the defaults in `tests/removal.rs`.
+# The optional plugins added on top of the defaults in `tests/removal.rs`;
+# rig-db-sessions builds the SQL stores, which this test run leaves out.
 rig-inspect = { path = "../../plugins/rig-inspect" }
 rig-fold = { path = "../../plugins/rig-fold" }
 rig-bridge = { path = "../../plugins/rig-bridge" }

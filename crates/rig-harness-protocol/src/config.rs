@@ -283,6 +283,11 @@ or memory, and rig's tools over MCP.";
                 "The watch tool and /watch: the agent says which files it waits on (one there, \
 gone, or holding a text) and is woken with a message when one changes, and every few minutes \
 while none does, until it says it is done.";
+            off rig_db_sessions::DbSessionsPlugin, "rig-db-sessions", "Database sessions",
+                [], None,
+                "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
+[db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
+Nothing changes until one is named.";
         }
     };
 }

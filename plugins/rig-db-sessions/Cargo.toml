@@ -1,0 +1,40 @@
+[package]
+name = "rig-db-sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "An optional rig-harness plugin: the agent's sessions kept in a SQLite file or a Postgres database."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs = { workspace = true }
+bevy_log = { workspace = true }
+# Decoding the user and password of a Postgres URL.
+percent-encoding = { workspace = true }
+# The plugin API of the agent it is loaded into.
+rig-harness = { path = "../../crates/rig-harness", version = "0.47.2" }
+rig-memory = { path = "../../crates/rig-memory", version = "0.47.2", default-features = false }
+# The session stores. `memory` adds them, but each crate also builds its
+# vector store: rig-sqlite with sqlite-vec, rig-postgres with pgvector.
+rig-postgres = { path = "../../crates/rig-postgres", version = "0.47.2", features = ["memory"] }
+rig-sqlite = { path = "../../crates/rig-sqlite", version = "0.47.2", features = ["memory"] }
+serde = { workspace = true, features = ["derive"] }
+# The Postgres connect options and pool; TLS (`sslmode`) on rustls with
+# aws-lc-rs, the crypto provider the rest of rig uses.
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "tls-rustls-aws-lc-rs"] }
+thiserror = { workspace = true }
+# The runtime of the plugin's database thread.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
+tokio-rusqlite = { workspace = true, features = ["bundled"] }
+url = { workspace = true }
+
+[dev-dependencies]
+# `rig replay`, run through a database store.
+rig-basics = { path = "../rig-basics" }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -119,3 +119,60 @@ async fn sqlite_scoped_sessions_keep_the_contract_and_isolation() -> Result<(), 
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
+
+/// Destroying one session removes its logs and files only (not a sibling
+/// whose id it prefixes, one its `_` or `%` would match as a pattern,
+/// another session or the unscoped keys), again succeeds, leaves no chunk
+/// a recreated log would read, and an unscoped store refuses.
+#[tokio::test]
+async fn sqlite_destroys_only_its_own_session() {
+    use rig_memory::AsyncStore;
+
+    let conn = Connection::open_in_memory().await;
+    let db = match conn {
+        Ok(conn) => SqliteSessionStore::open(conn).await,
+        Err(error) => Err(std::io::Error::other(error)),
+    };
+    assert!(db.is_ok(), "the database opens");
+    let Ok(db) = db else { return };
+    let scoped = ["a_1", "a_1x", "ax1", "a%1", "b"].map(|id| db.session(id));
+    assert!(scoped.iter().all(Result::is_ok), "valid session ids");
+    let [Ok(a), Ok(a1), Ok(ax), Ok(percent), Ok(b)] = scoped else {
+        return;
+    };
+    for store in [&a, &a1, &ax, &percent, &b, &db] {
+        assert!(store.append_log_async("main", 0, b"x\n").await.is_ok());
+        assert!(store.write_file_async("meta.json", b"{}").await.is_ok());
+    }
+    assert!(a.destroy_async().await.is_ok());
+    assert!(a.destroy_async().await.is_ok(), "destroying is idempotent");
+    assert_eq!(a.logs_async().await.ok(), Some(Vec::new()));
+    assert_eq!(a.files_async().await.ok(), Some(Vec::new()));
+    assert!(a.append_log_async("main", 0, b"new\n").await.is_ok());
+    assert_eq!(
+        a.read_log_async("main").await.ok(),
+        Some(b"new\n".to_vec()),
+        "no chunk of the destroyed log is left"
+    );
+    for kept in [&a1, &ax, &percent, &b, &db] {
+        assert_eq!(
+            kept.read_log_async("main").await.ok(),
+            Some(b"x\n".to_vec())
+        );
+        assert_eq!(
+            kept.read_file_async("meta.json").await.ok(),
+            Some(b"{}".to_vec())
+        );
+    }
+    assert!(percent.destroy_async().await.is_ok());
+    assert_eq!(percent.logs_async().await.ok(), Some(Vec::new()));
+    assert_eq!(
+        ax.read_log_async("main").await.ok(),
+        Some(b"x\n".to_vec()),
+        "`%` is no wildcard"
+    );
+    assert_eq!(
+        db.destroy_async().await.map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::InvalidInput)
+    );
+}

@@ -144,6 +144,9 @@ pub struct Front {
     /// Where a run it takes keeps its session, in place of
     /// [`StoreOpener`] ([`Self::session_store`]).
     pub session_store: Option<StoreOpener>,
+    /// Whether its runs change no session but their own: the harness does
+    /// not finish, at their start, the deletes a crash cut short.
+    pub read_only: bool,
     /// Whether it shows [`Picker`](crate::pick::Picker)s; the harness
     /// refuses each one a run whose front does not show them opens.
     pub pickers: bool,
@@ -160,6 +163,7 @@ impl Front {
             command: None,
             sessionless: false,
             session_store: None,
+            read_only: false,
             pickers: false,
         }
     }
@@ -185,6 +189,13 @@ impl Front {
     /// Its runs keep no session.
     pub fn sessionless(mut self) -> Self {
         self.sessionless = true;
+        self
+    }
+
+    /// Its runs change no session but their own, such as one that only
+    /// reads saved sessions.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
         self
     }
 

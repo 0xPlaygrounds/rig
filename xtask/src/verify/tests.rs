@@ -83,7 +83,7 @@ fn full_covers_workspace_and_example_targets() {
     // Cargo's default target selection, which a narrowing flag would drop.
     assert_eq!(
         plan::STORES.join(" "),
-        "rig-fastembed rig-helixdb rig-lancedb rig-milvus rig-mongodb rig-neo4j rig-postgres \
+        "rig-db-sessions rig-fastembed rig-helixdb rig-lancedb rig-milvus rig-mongodb rig-neo4j rig-postgres \
          rig-qdrant rig-s3vectors rig-scylladb rig-sqlite rig-surrealdb rig-vectorize"
     );
     let graph = graph::Graph::from_metadata(&metadata).unwrap();
