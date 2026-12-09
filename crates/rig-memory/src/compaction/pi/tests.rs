@@ -479,6 +479,13 @@ fn serialize_bounded_cuts_too_many_parts_as_one_text() {
     assert!(provider_tokens(chars(&text)) <= budget, "{text}");
     assert!(text.starts_with("[User]: message 000"), "{text}");
     assert!(text.ends_with("[User]: message 099"), "{text}");
+
+    // At a budget that equals the truncation note length (11 tokens = 38 UTF-16 units on a
+    // 10,000-char message), keep real transcript text rather than a marker-only string.
+    let giant = vec![Message::user("a".repeat(10_000))];
+    let tiny = serialize_bounded(&giant, 11);
+    assert!(provider_tokens(chars(&tiny)) <= 11, "{tiny}");
+    assert!(tiny.contains("aaaa"), "expected real content, got: {tiny}");
 }
 
 /// Messages with nothing to serialize before one over the budget join its chunk, so no chunk

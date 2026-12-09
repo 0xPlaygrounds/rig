@@ -177,7 +177,7 @@ struct Asked(u64);
 /// the first updating the summary so far; a turn the cut splits then takes one more call for the
 /// turn's earlier part. Nothing goes in until the last call's summary does. The kernel retries a
 /// failed one by `[retry]`, each call on a count of its own; one refused as too long is sent
-/// again with half the room, at most [`MAX_SHRINK`] times and only while that shortens it.
+/// again with half the room, at most `MAX_SHRINK` times and only while that shortens it.
 #[derive(Component, Clone, Debug)]
 pub struct Summarizing {
     /// Why.

@@ -531,7 +531,7 @@ pub fn fit_prefix(messages: &[impl Borrow<Message>], budget: u64) -> usize {
     messages.len()
 }
 
-/// [`serialize_conversation`] held to `budget` tokens, by [`provider_tokens`], always: the same
+/// [`serialize_conversation`] held to `budget` tokens (by `provider_tokens`), always: the same
 /// text when it fits, else each part longer than a common length, note included, is cut to its
 /// head and tail around a note of how much was left out, user and assistant text and tool
 /// arguments as well as tool results. A part no longer than its note is never cut. When even
@@ -575,7 +575,7 @@ pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> Stri
         .iter()
         .zip(&lengths)
         .map(|(part, &length)| match cuts(length, low) {
-            true => elide(part, to_usize(low.saturating_sub(marker_chars(length)))),
+            true => head_and_tail(part, low),
             false => part.clone(),
         })
         .collect();
@@ -588,13 +588,13 @@ fn cuts(length: u64, cap: u64) -> bool {
     length > cap && length > marker_chars(length)
 }
 
-/// `text` held to `allowed` UTF-16 code units: its head and tail around a note when the note
-/// fits, else its head alone.
+/// `text` held to `allowed` UTF-16 code units: its head and tail around a note when at least one
+/// character of `text` fits beside the note, else its head alone (never a marker-only string).
 fn head_and_tail(text: &str, allowed: u64) -> String {
     let note = marker_chars(chars(text));
     match allowed.checked_sub(note) {
-        Some(keep) => elide(text, to_usize(keep)),
-        None => text
+        Some(keep) if keep > 0 => elide(text, to_usize(keep)),
+        _ => text
             .get(..head_end(text, to_usize(allowed)))
             .unwrap_or_default()
             .to_owned(),
