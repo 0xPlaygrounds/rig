@@ -7,17 +7,21 @@
 //! such as a socket or a thread's channel, is a [`Running::stream`] whose
 //! every item becomes a [`Done`] on the entity, in order. Each finished
 //! task and each item also calls [`Wake`], so a loop that sleeps while
-//! nothing happens runs a frame for it.
+//! nothing happens runs a frame for it. A cancelled effect's task whose
+//! work asked to clean up runs on as [`Draining`] for a bounded time.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_channel::Receiver;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::QueryFilter;
 use bevy_tasks::futures::check_ready;
 use bevy_tasks::{ConditionalSend, ConditionalSendFuture, Task, TaskPool};
+use bevy_time::DelayedCommandsExt;
 use futures::{Stream, StreamExt};
+use rig_core::tool::CancelScope;
 
 use super::stage;
 
@@ -194,6 +198,22 @@ impl Running {
         matches!(self.0, Work::Stream { .. })
     }
 
+    /// Whether the task ended; its output, if any, is dropped.
+    fn ended(&mut self) -> bool {
+        match &mut self.0 {
+            Work::Task(task) => check_ready(task).is_some(),
+            Work::Stream { task, .. } => check_ready(task).is_some(),
+        }
+    }
+
+    /// Lets the task run to its end, once awaited, dropping its output.
+    pub(crate) async fn finished(self) {
+        match self.0 {
+            Work::Task(task) => drop(task.await),
+            Work::Stream { task, .. } => task.await,
+        }
+    }
+
     /// Cancels the task, once awaited.
     pub(crate) async fn cancel(self) {
         match self.0 {
@@ -217,6 +237,72 @@ pub struct Done<T: Send + Sync + 'static>(pub T);
 impl<T: Send + Sync + 'static> From<T> for Done<T> {
     fn from(output: T) -> Self {
         Self(output)
+    }
+}
+
+/// How long a cancelled task that holds a
+/// [`CleanupGuard`](rig_core::tool::CleanupGuard) may run on ([`Draining`]),
+/// on Bevy's clock.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// The task of an effect cancelled while its work held a
+/// [`CleanupGuard`](rig_core::tool::CleanupGuard), on an entity of its own:
+/// it is no effect and no agent's work, so its output is dropped and it
+/// holds no turn open. It is despawned, dropping the task, once the task
+/// ends, its work drops its last guard, [`DRAIN_GRACE`] passed, a
+/// [`StopTurn`](super::agent::StopTurn) reaches its agent idle, or the app
+/// exits, which waits for it within its own grace on native targets.
+#[derive(Component)]
+pub struct Draining {
+    agent: Option<Entity>,
+    task: Running,
+    scope: CancelScope,
+}
+
+impl Draining {
+    /// The agent the cancelled effect worked for.
+    pub fn agent(&self) -> Option<Entity> {
+        self.agent
+    }
+
+    /// Lets the task run to its end, once awaited.
+    pub(crate) async fn finished(self) {
+        self.task.finished().await;
+    }
+}
+
+/// Drops `task`, whose `scope` was just cancelled, unless its work holds a
+/// cleanup guard: then it drains on a new entity ([`Draining`]) until
+/// [`DRAIN_GRACE`] passed at most.
+pub(crate) fn drain_or_drop(
+    world: &mut World,
+    agent: Option<Entity>,
+    task: Running,
+    scope: CancelScope,
+) {
+    if !scope.has_active_grace() {
+        return;
+    }
+    let drain = world.spawn(Draining { agent, task, scope }).id();
+    world
+        .commands()
+        .delayed()
+        .duration(DRAIN_GRACE)
+        .queue(move |world: &mut World| {
+            if let Ok(drain) = world.get_entity_mut(drain) {
+                drain.despawn();
+            }
+        });
+}
+
+/// Despawns each [`Draining`] whose task ended or whose work dropped its
+/// last cleanup guard.
+pub(crate) fn poll_drains(mut drains: Query<(Entity, &mut Draining)>, mut commands: Commands) {
+    for (entity, mut drain) in &mut drains {
+        let drain = drain.bypass_change_detection();
+        if !drain.scope.has_active_grace() || drain.task.ended() {
+            commands.entity(entity).despawn();
+        }
     }
 }
 

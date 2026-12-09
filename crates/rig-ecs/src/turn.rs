@@ -50,7 +50,9 @@ use rig_core::message::{
 use rig_core::now_ms;
 use rig_core::serve::{Reply, stream_truncated};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
-use rig_core::tool::{ToolErrorKind, ToolExecutionError, ToolResult, Touches, feedback};
+use rig_core::tool::{
+    CancelReason, ToolErrorKind, ToolExecutionError, ToolResult, Touches, feedback,
+};
 use rig_memory::Anchor;
 use web_time::Instant;
 
@@ -71,10 +73,10 @@ use super::session_log::{ConversationChanged, SessionLog, save_conversation};
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
-    Admitted, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published, Settled,
-    Started, SupersededBy, Supersedes, Waiting, apply_decision, cancel, release,
+    Admitted, CallCancel, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published,
+    Settled, Started, SupersededBy, Supersedes, Waiting, apply_decision, cancel, release,
 };
-use super::tasks::{Running, Wake};
+use super::tasks::{Draining, Running, Wake};
 use super::tools::{Footprint, InReply, ResultFilter, ToolDef, ToolRequest, offered};
 
 #[cfg(test)]
@@ -555,10 +557,16 @@ fn is_output_notes(text: &str) -> bool {
 /// The conversations are written to the log at once, in one flush, so a
 /// log that ends mid-turn means a crash, a turn a plugin carries on
 /// ([`CarryOn`]) or a log that stopped (shown once, as every log failure
-/// is); a stop never waits on the log.
+/// is); a stop never waits on the log. A stop that reaches an agent idle
+/// drops the work its earlier stops left [`Draining`] at once, so a second
+/// stop forces what the first let clean up.
 pub(crate) fn on_stop_turn(
     interrupt: On<StopTurn>,
-    (spawned, requests): (Query<&Spawned>, Query<&Requests>),
+    (spawned, requests, drains): (
+        Query<&Spawned>,
+        Query<&Requests>,
+        Query<(Entity, &Draining)>,
+    ),
     (inboxes, connections): (Inboxes, Query<&Connection>),
     ending: Query<&TurnOutcome>,
     mut stopper: Stopper,
@@ -600,6 +608,10 @@ pub(crate) fn on_stop_turn(
     let mut stopped = false;
     for &(agent, _) in &reached {
         stopped |= stopper.stop(agent, cause.clone(), false);
+    }
+    let idle = |agent: Entity| reached.contains(&(agent, false));
+    for (drain, _) in drains.iter().filter(|(_, d)| d.agent().is_some_and(idle)) {
+        stopper.commands.entity(drain).try_despawn();
     }
     for &(agent, _) in reached.iter().filter(|&&(_, running)| !running) {
         stopper.commands.trigger(StopReached {
@@ -830,6 +842,7 @@ impl Stopper<'_, '_> {
             self.notices.write(Notice::info(agent, said));
         }
         let calls: Vec<Entity> = calls.into_iter().flat_map(Calls::iter).collect();
+        let reason = CancelReason::from(cause.clone());
         self.commands.queue(move |world: &mut World| {
             // The outcome goes on first, as `stop_calls` finds it, so what
             // observes a call settling sees that its turn stopped.
@@ -909,7 +922,7 @@ impl Stopper<'_, '_> {
                 }
             }
             for call in calls {
-                cancel(world, call, &why);
+                cancel(world, call, &why, reason.clone());
             }
             if let Ok(mut turn) = world.get_entity_mut(turn) {
                 turn.despawn_related::<Holds>();
@@ -1169,7 +1182,7 @@ impl Default for Exiting {
 pub(crate) fn stop_turns_on_exit(world: &mut World) {
     let why = world.get_resource_or_init::<Exiting>().0.clone();
     let mut cancelling = Cancelling::new();
-    take_running(world, &mut cancelling);
+    take_running(world, &why, &mut cancelling);
     if let Err(error) = world.run_system_cached_with(stop_for_exit, why) {
         warn!("could not stop the running turns at exit: {error}");
     }
@@ -1233,17 +1246,40 @@ fn log_answered_results(
 }
 
 /// Takes every [`Running`] task off its entity, a plugin's too, to be
-/// cancelled.
-fn take_running(world: &mut World, cancelling: &mut Cancelling) {
+/// cancelled, its [`CallCancel`] fired for the exit's `why` first: one
+/// whose work holds a cleanup guard is left to finish instead, as is every
+/// [`Draining`] one, until the exit's grace runs out.
+fn take_running(world: &mut World, why: &str, cancelling: &mut Cancelling) {
     let calls: Vec<Entity> = world
         .query_filtered::<Entity, With<Running>>()
         .iter(world)
         .collect();
     for call in calls {
-        if let Ok(mut call) = world.get_entity_mut(call)
-            && let Some(running) = call.take::<Running>()
+        let Ok(mut call) = world.get_entity_mut(call) else {
+            continue;
+        };
+        let Some(running) = call.take::<Running>() else {
+            continue;
+        };
+        let cleans = call.get::<CallCancel>().is_some_and(|cancel| {
+            cancel.0.cancel(CancelReason::Exit(why.to_owned()));
+            cancel.0.has_active_grace()
+        });
+        match cleans {
+            true => cancelling.push(Box::pin(running.finished())),
+            false => cancelling.push(Box::pin(running.cancel())),
+        }
+    }
+    let drains: Vec<Entity> = world
+        .query_filtered::<Entity, With<Draining>>()
+        .iter(world)
+        .collect();
+    for drain in drains {
+        if let Ok(mut drain) = world.get_entity_mut(drain)
+            && let Some(draining) = drain.take::<Draining>()
         {
-            cancelling.push(Box::pin(running.cancel()));
+            cancelling.push(Box::pin(draining.finished()));
+            drain.despawn();
         }
     }
 }

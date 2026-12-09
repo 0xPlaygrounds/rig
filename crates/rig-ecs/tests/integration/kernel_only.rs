@@ -4,11 +4,13 @@
 //! recorded as it settles, with ids after the ones given; a second app on the same store gets the
 //! conversation back; a failed call is sent again once its backoff passed
 //! on Bevy's clock; a reasoning setting the model does not take is reset;
-//! a plugin's saved component changed on the exit frame is saved.
+//! a plugin's saved component changed on the exit frame is saved; a
+//! stopped tool is dropped at once unless it holds a cleanup guard, and
+//! then drains until it finishes, a second stop, or its grace passed.
 //! Only rig-ecs's public API is used, as a third-party plugin would.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -18,7 +20,7 @@ use rig_core::ProviderResponseError;
 use rig_core::catalog::Catalog;
 use rig_core::completion::{Message, Reasoning, Section, ToolDefinition};
 use rig_core::effect::{EffectId, EffectRecord, HandlerKey, tool_key};
-use rig_core::message::{ToolName, UserContent};
+use rig_core::message::{ToolFunction, ToolName, UserContent};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ConnectOptions;
 use rig_core::serve::ErasedHandler;
@@ -1051,4 +1053,244 @@ fn a_budget_the_models_route_refuses_is_reset_with_a_warning() {
         matches!(warned.as_slice(), [text] if text.starts_with("Reasoning reset to default: `reasoning` is not supported by ollama model `qwen3`")),
         "{warned:?}"
     );
+}
+
+/// How [`Hang`] cleans up once its call is cancelled.
+#[derive(Clone, Copy, PartialEq)]
+enum Cleanup {
+    /// It never asks to, nor waits for the cancel: it is dropped at once.
+    Not,
+    /// It holds a cleanup guard and finishes at once after the cancel.
+    Quick,
+    /// It holds a cleanup guard and never finishes.
+    Stuck,
+}
+
+/// What [`Hang`] saw.
+#[derive(Default)]
+struct Seen {
+    token: std::sync::Mutex<Option<CancelToken>>,
+    cleaned: AtomicBool,
+    dropped: AtomicBool,
+}
+
+impl Seen {
+    fn reason(&self) -> Option<CancelReason> {
+        let token = self.token.lock().ok()?;
+        token.as_ref()?.reason()
+    }
+
+    fn started(&self) -> bool {
+        self.token.lock().is_ok_and(|token| token.is_some())
+    }
+}
+
+/// Marks its [`Seen`] dropped when the call's future is dropped.
+struct OnDrop(Arc<Seen>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        self.0.dropped.store(true, Ordering::Release);
+    }
+}
+
+/// Waits for its call's cancel, then cleans up, as its [`Cleanup`] says.
+struct Hang(Cleanup, Arc<Seen>);
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct NoArgs {}
+
+impl Tool for Hang {
+    const NAME: &'static str = "hang";
+    type Args = NoArgs;
+    type Output = String;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Waits.".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+
+    async fn call(
+        &self,
+        context: &mut ToolContext,
+        _: NoArgs,
+    ) -> Result<String, ToolExecutionError> {
+        let _dropped = OnDrop(self.1.clone());
+        let Some(token) = context.scope::<CancelToken>() else {
+            return Err(ToolExecutionError::other("no cancel token"));
+        };
+        let guard = (self.0 != Cleanup::Not).then(|| token.cleanup_guard());
+        if let Ok(mut seen) = self.1.token.lock() {
+            *seen = Some((*token).clone());
+        }
+        if self.0 != Cleanup::Not {
+            token.cancelled().await;
+        }
+        if self.0 != Cleanup::Quick {
+            std::future::pending::<()>().await;
+        }
+        self.1.cleaned.store(true, Ordering::Release);
+        drop(guard);
+        Ok("cleaned up".to_owned())
+    }
+}
+
+/// A kernel app on a still clock whose agent's turn runs one `hang` call
+/// cleaning up as `cleanup` says, run until the call started.
+fn hanging(cleanup: Cleanup) -> Option<(App, Receiver<()>, Entity, Arc<Seen>)> {
+    let (mut app, wakes) = kernel(&MemoryStore::default());
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    let seen = Arc::new(Seen::default());
+    app.add_tool(Hang(cleanup, seen.clone()));
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("call-1", "hang", serde_json::json!({})),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]]);
+    let agent = connected(&mut app, &model)?;
+    ask(&mut app, agent);
+    run_until(&mut app, &wakes, |_| seen.started());
+    seen.started().then_some((app, wakes, agent, seen))
+}
+
+/// The tasks left draining.
+fn draining(app: &mut App) -> usize {
+    let world = app.world_mut();
+    world.query::<&Draining>().iter(world).count()
+}
+
+/// Stops `agent`'s turn, as Esc does, and applies the stop.
+fn stop(app: &mut App, agent: Entity) {
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.world_mut().flush();
+}
+
+#[test]
+fn a_tool_that_does_not_ask_to_clean_up_is_dropped_at_once_on_a_stop() {
+    let started = hanging(Cleanup::Not);
+    assert!(started.is_some(), "the tool started");
+    let Some((mut app, wakes, agent, seen)) = started else {
+        return;
+    };
+    stop(&mut app, agent);
+    assert_eq!(seen.reason(), Some(CancelReason::UserStop));
+    assert_eq!(draining(&mut app), 0, "nothing drains");
+    run_until(&mut app, &wakes, |_| seen.dropped.load(Ordering::Acquire));
+    assert!(seen.dropped.load(Ordering::Acquire));
+    assert!(!seen.cleaned.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_tool_holding_a_cleanup_guard_cleans_up_and_a_second_stop_forces_one_that_hangs() {
+    let started = hanging(Cleanup::Quick);
+    assert!(started.is_some(), "the tool started");
+    let Some((mut app, wakes, agent, seen)) = started else {
+        return;
+    };
+    stop(&mut app, agent);
+    assert_eq!(seen.reason(), Some(CancelReason::UserStop));
+    // The turn ended at once; the cleanup finished on a still clock.
+    assert!(matches!(
+        app.world().resource::<Ended>().0.as_slice(),
+        [TurnOutcome::Stopped(_)]
+    ));
+    run_until(&mut app, &wakes, |world| {
+        world.query::<&Draining>().iter(world).count() == 0
+    });
+    assert!(seen.cleaned.load(Ordering::Acquire));
+    assert_eq!(draining(&mut app), 0);
+
+    let started = hanging(Cleanup::Stuck);
+    assert!(started.is_some(), "the tool started");
+    let Some((mut app, wakes, agent, seen)) = started else {
+        return;
+    };
+    stop(&mut app, agent);
+    assert_eq!(seen.reason(), Some(CancelReason::UserStop));
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(draining(&mut app), 1, "it drains past the stop");
+    assert!(!seen.dropped.load(Ordering::Acquire));
+    // The agent is idle now: a second stop drops what drains.
+    stop(&mut app, agent);
+    assert_eq!(draining(&mut app), 0);
+    run_until(&mut app, &wakes, |_| seen.dropped.load(Ordering::Acquire));
+    assert!(seen.dropped.load(Ordering::Acquire));
+    assert!(!seen.cleaned.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_draining_tool_is_dropped_once_its_grace_passed_on_the_clock() {
+    let started = hanging(Cleanup::Stuck);
+    assert!(started.is_some(), "the tool started");
+    let Some((mut app, wakes, agent, seen)) = started else {
+        return;
+    };
+    stop(&mut app, agent);
+    advance(&mut app, DRAIN_GRACE - Duration::from_secs(1));
+    assert_eq!(draining(&mut app), 1, "still within its grace");
+    advance(&mut app, Duration::from_secs(2));
+    assert_eq!(draining(&mut app), 0);
+    run_until(&mut app, &wakes, |_| seen.dropped.load(Ordering::Acquire));
+    assert!(seen.dropped.load(Ordering::Acquire));
+}
+
+/// On the effects [`despawn_open_children`] ends with their parent.
+#[derive(Component)]
+struct Nested;
+
+/// The cancel token of `call` once it started, running frames until then.
+fn token_of(app: &mut App, wakes: &Receiver<()>, call: Entity) -> Option<CancelToken> {
+    run_until(app, wakes, |world| world.get::<CallCancel>(call).is_some());
+    app.world().get::<CallCancel>(call).map(CallCancel::token)
+}
+
+#[test]
+fn ending_a_call_cancels_its_open_children_and_theirs() {
+    let (mut app, wakes) = kernel(&MemoryStore::default());
+    app.add_open_tool(
+        "wait",
+        "Waits until decided.",
+        ToolOptions::default(),
+        |_: On<ToolCalled<NoArgs>>| {},
+    )
+    .add_observer(despawn_open_children::<Nested>);
+    let agent = spawn_root(app.world_mut(), ()).id();
+    app.update();
+    let wait = || {
+        let name = ToolName::new("wait").ok()?;
+        let function = ToolFunction::new(name, serde_json::json!({}));
+        Some(ToolRequest {
+            call: ToolCall::from_wire("", function),
+        })
+    };
+    let (Some(first), Some(second), Some(third)) = (wait(), wait(), wait()) else {
+        return;
+    };
+    let parent = app.world_mut().spawn((first, ForAgent(agent))).id();
+    let parent_token = token_of(&mut app, &wakes, parent);
+    let child = app
+        .world_mut()
+        .spawn((second, ForAgent(agent), Nested, ChildOf(parent)))
+        .id();
+    let child_token = token_of(&mut app, &wakes, child);
+    let grandchild = app
+        .world_mut()
+        .spawn((third, ForAgent(agent), ChildOf(child)))
+        .id();
+    let grandchild_token = token_of(&mut app, &wakes, grandchild);
+
+    let done = Outcome::from(ToolResult::success("done".into()));
+    app.world_mut().entity_mut(parent).insert(done);
+    run_until(&mut app, &wakes, |world| world.get_entity(child).is_err());
+    let reasons = [&parent_token, &child_token, &grandchild_token]
+        .map(|token| token.as_ref().and_then(CancelToken::reason));
+    let ended = Some(CancelReason::ParentEnded);
+    assert_eq!(reasons, [None, ended.clone(), ended]);
+    let world = app.world();
+    assert!(world.get_entity(child).is_err() && world.get_entity(grandchild).is_err());
 }
