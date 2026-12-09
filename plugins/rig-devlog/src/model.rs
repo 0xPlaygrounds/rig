@@ -378,12 +378,20 @@ pub fn sort_secrets(secrets: &[String]) -> Vec<String> {
     sorted
 }
 
-/// Reports whether `input` contains a known token pattern or any pre-sorted secret literal.
-pub fn contains_secret(input: &str, sorted_secrets: &[String]) -> bool {
-    has_secret(input)
-        || sorted_secrets
-            .iter()
-            .any(|secret| secret.len() >= MIN_SECRET_LEN && input.contains(secret.as_str()))
+/// Detects known secret bytes in any file and structured token patterns in UTF-8 files.
+pub fn contains_secret(input: &[u8], sorted_secrets: &[String]) -> bool {
+    if let Ok(text) = std::str::from_utf8(input) {
+        return has_secret(text)
+            || sorted_secrets
+                .iter()
+                .any(|secret| secret.len() >= MIN_SECRET_LEN && text.contains(secret.as_str()));
+    }
+    sorted_secrets.iter().any(|secret| {
+        secret.len() >= MIN_SECRET_LEN
+            && input
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+    })
 }
 
 /// Replaces explicit pre-sorted secret values and structured token patterns with `[REDACTED]`.

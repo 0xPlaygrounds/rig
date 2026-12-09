@@ -100,6 +100,16 @@ fn on_devlog_call(
         return;
     }
 
+    if !runtime.active || runtime.store.is_none() {
+        call.decide(
+            Decider::plugin("devlog"),
+            ToolResult::failed(ToolExecutionError::refused(
+                "devlog persistence is unavailable for this run",
+            )),
+        );
+        return;
+    }
+
     match apply_tool_action(&mut runtime, called.args.clone()) {
         Ok((message, plan_changed)) => {
             if plan_changed {

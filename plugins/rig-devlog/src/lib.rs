@@ -47,7 +47,7 @@ mod tests;
 
 use git::{
     DEFAULT_REF_PREFIX, GitStore, RestoreStatus, discover_repo_root, inspect_worktree,
-    ref_for_issue, wip_ref_for,
+    ref_for_issue,
 };
 use model::{CommandRecord, DevlogState, RunEntry, RunOutcome, scrub_text, sort_secrets};
 use render::render_prompt_section;
@@ -434,7 +434,7 @@ fn load_store_and_attach(
     commands: &mut Commands,
 ) {
     let Some(repo_root) = resolve_repo_root(launcher, settings) else {
-        warn!("devlog: no git repository found for ref `{ref_name}`; devlog disabled for run");
+        handoff_failure(&format!("no git repository found for ref {ref_name}"));
         runtime.active = false;
         runtime.store = None;
         runtime.loaded = true;
@@ -442,45 +442,41 @@ fn load_store_and_attach(
     };
 
     let remote = effective_remote(settings);
-    let store = GitStore::new(repo_root.clone(), ref_name.to_owned(), remote);
+    let mut store = GitStore::new(repo_root.clone(), ref_name.to_owned(), remote);
 
-    match store.load_from_ref(launcher) {
-        Ok(Some(loaded)) => {
-            match store.restore_checkout_if_clean(launcher, loaded.state.branch.as_deref()) {
-                Ok(status) => {
-                    match &status {
-                        RestoreStatus::Restored { wip_commit } => {
-                            info!("devlog: restored uncommitted WIP commit `{wip_commit}`");
-                        }
-                        RestoreStatus::SkippedDirty { has_wip: true } => {
-                            warn!(
-                                "devlog: working tree had local uncommitted changes on startup; skipped WIP restore and preserved `{}`",
-                                wip_ref_for(ref_name)
-                            );
-                        }
-                        RestoreStatus::WipConflict { wip_commit, detail } => {
-                            warn!(
-                                "devlog: WIP commit `{wip_commit}` conflicted with HEAD ({detail}); kept working tree clean and preserved `{}`",
-                                wip_ref_for(ref_name)
-                            );
-                        }
-                        RestoreStatus::CleanNoWip
-                        | RestoreStatus::SkippedDirty { has_wip: false } => {}
-                    }
-                    runtime.restore_status = status;
-                }
-                Err(err) => {
-                    warn!(
-                        "devlog: failed to inspect or restore checkout for `{ref_name}` ({err}); devlog disabled for run"
-                    );
-                    runtime.active = false;
-                    runtime.store = None;
-                    runtime.repo_root = None;
-                    runtime.loaded = true;
-                    return;
-                }
-            }
-
+    let loaded = match store.load_from_ref(launcher) {
+        Ok(value) => value,
+        Err(err) => {
+            handoff_failure(&format!("unable to load {ref_name}: {err}"));
+            runtime.active = false;
+            runtime.loaded = true;
+            return;
+        }
+    };
+    let state = loaded.as_ref().map(|loaded| &loaded.state);
+    let resume_state = state.filter(|state| {
+        store.observed.wip.is_some()
+            || state
+                .runs
+                .last()
+                .is_none_or(|run| run.outcome.should_capture_wip())
+    });
+    runtime.restore_status = match store.restore_checkout_if_clean(
+        launcher,
+        resume_state.and_then(|s| s.branch.as_deref()),
+        resume_state.and_then(|s| s.head.as_deref()),
+        store.observed.wip.as_deref(),
+    ) {
+        Ok(status) => status,
+        Err(err) => {
+            handoff_failure(&format!("unable to restore {ref_name}: {err}"));
+            runtime.active = false;
+            runtime.loaded = true;
+            return;
+        }
+    };
+    match loaded {
+        Some(loaded) => {
             info!(
                 "devlog: loaded {} prior run(s) from {}",
                 loaded.state.runs.len(),
@@ -514,21 +510,10 @@ fn load_store_and_attach(
                 runtime.prompt_attached = true;
             }
         }
-        Ok(None) => {
-            if let Ok(status) = store.restore_checkout_if_clean(launcher, None) {
-                runtime.restore_status = status;
-            }
+        None => {
             if runtime.state.issue.is_none() {
                 runtime.state.issue = issue;
             }
-        }
-        Err(err) => {
-            warn!("devlog: unable to load `{ref_name}` ({err}); devlog disabled for run");
-            runtime.active = false;
-            runtime.store = None;
-            runtime.repo_root = None;
-            runtime.loaded = true;
-            return;
         }
     }
 
@@ -556,12 +541,14 @@ fn observe_effects(
     mut recorded: MessageReader<EffectRecorded>,
     agents: MainAgentQuery,
     ids: Query<&AgentId>,
+    secrets: Option<Res<Secrets>>,
     mut runtime: ResMut<DevlogRuntime>,
 ) {
     let main_id = main_agent(&agents)
         .and_then(|agent| ids.get(agent).ok())
         .map(|id| id.0.as_str());
     let repo_root = runtime.repo_root.clone();
+    let mut sorted_secrets = None;
     for EffectRecorded(record) in recorded.read() {
         if !runtime.active {
             continue;
@@ -570,7 +557,14 @@ fn observe_effects(
             (Some(main), Some(scope)) => scope == main,
             (None, _) | (_, None) => true,
         };
-        ingest_effect(record, is_main, repo_root.as_deref(), &mut runtime);
+        ingest_effect(
+            record,
+            is_main,
+            repo_root.as_deref(),
+            &mut runtime,
+            secrets.as_deref(),
+            &mut sorted_secrets,
+        );
     }
 }
 
@@ -579,6 +573,8 @@ fn ingest_effect(
     is_main: bool,
     repo_root: Option<&Path>,
     runtime: &mut DevlogRuntime,
+    secrets: Option<&Secrets>,
+    sorted_secrets: &mut Option<Vec<String>>,
 ) {
     if let Ok(Answered::Completion(response)) = &record.outcome
         && record.purpose.as_deref() != Some("compaction")
@@ -655,10 +651,12 @@ fn ingest_effect(
                     Some(_) => (None, false),
                     None => (None, tool_succeeded),
                 };
+                let sorted = sorted_secrets.get_or_insert_with(|| collect_secrets(secrets));
+                let scrubbed = scrub_text(command, sorted);
                 record_command(
                     &mut runtime.commands,
                     CommandRecord {
-                        command: cap_command(&single_line_command(trimmed), MAX_COMMAND_LEN),
+                        command: cap_command(&single_line_command(&scrubbed), MAX_COMMAND_LEN),
                         exit_code,
                         succeeded: cmd_succeeded,
                     },
@@ -706,54 +704,50 @@ fn save_on_exit(
         resolve_run_outcome(reported.as_deref(), &exit_reason, &runtime);
     let snapshot = inspect_worktree(&launcher, &store.repo, store.remote.as_deref());
 
-    let mut wip_commit = None;
+    let preserve_checkout = matches!(
+        runtime.restore_status,
+        RestoreStatus::SkippedDirty { .. }
+            | RestoreStatus::SkippedCheckout { .. }
+            | RestoreStatus::WipConflict { .. }
+    );
     let mut wip_skipped_files = Vec::new();
-    if outcome.should_capture_wip() {
-        if matches!(
-            runtime.restore_status,
-            RestoreStatus::SkippedDirty { has_wip: true }
-        ) {
-            warn!(
-                "devlog: preserving existing WIP ref `{}` because startup skipped restore on a dirty checkout",
-                wip_ref_for(&store.ref_name)
-            );
-        } else {
-            match store.save_wip_commit(&launcher, &sorted_secrets) {
-                Ok(Some(saved_wip)) => {
-                    wip_commit = Some(saved_wip.commit);
-                    wip_skipped_files = saved_wip.skipped_files;
-                }
-                Ok(None) => {
-                    if !matches!(runtime.restore_status, RestoreStatus::WipConflict { .. })
-                        && let Err(err) = store.clear_wip_ref(&launcher)
-                    {
-                        warn!(
-                            "devlog: failed to clear stale WIP ref `{}`: {err}",
-                            wip_ref_for(&store.ref_name)
-                        );
-                    }
-                }
-                Err(err) => {
-                    warn!("devlog: failed to capture WIP commit: {err}");
-                }
+    let mut run_wip = None;
+    let wip = if preserve_checkout {
+        if outcome.should_capture_wip() && store.checkout_is_dirty(&launcher).unwrap_or(true) {
+            handoff_failure(&format!(
+                "prior checkout and WIP preserved for {}; unsaved edits remain in {}",
+                store.ref_name,
+                store.repo.display()
+            ));
+        }
+        store.observed.wip.clone()
+    } else if outcome.should_capture_wip() {
+        match store.save_wip_commit(&launcher, &sorted_secrets) {
+            Ok(Some(saved)) => {
+                wip_skipped_files = saved.skipped_files;
+                run_wip = Some(saved.commit.clone());
+                Some(saved.commit)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                handoff_failure(&format!(
+                    "unable to capture WIP for {}: {err}",
+                    store.ref_name
+                ));
+                return;
             }
         }
-    } else if !matches!(
-        runtime.restore_status,
-        RestoreStatus::SkippedDirty { has_wip: true } | RestoreStatus::WipConflict { .. }
-    ) && let Err(err) = store.clear_wip_ref(&launcher)
-    {
-        warn!(
-            "devlog: failed to clear WIP ref `{}`: {err}",
-            wip_ref_for(&store.ref_name)
-        );
-    }
+    } else {
+        None
+    };
 
     if runtime.state.issue.is_none() {
         runtime.state.issue = external.as_ref().and_then(|ext| ext.issue.clone());
     }
-    runtime.state.branch = snapshot.branch;
-    runtime.state.head = snapshot.head;
+    if !preserve_checkout {
+        runtime.state.branch = snapshot.branch;
+        runtime.state.head = snapshot.head;
+    }
 
     let run_number = runtime.state.runs.last().map_or(1, |r| r.run + 1);
     let entry = RunEntry {
@@ -767,13 +761,13 @@ fn save_on_exit(
         files_read: std::mem::take(&mut runtime.files_read),
         files_modified: std::mem::take(&mut runtime.files_modified),
         commands: std::mem::take(&mut runtime.commands),
-        wip_commit,
+        wip_commit: run_wip,
         wip_skipped_files,
     };
     runtime.state.runs.push(entry);
     runtime.state.scrub_secrets(&sorted_secrets);
 
-    match store.save_to_ref(&launcher, &runtime.state) {
+    match store.save_to_ref(&launcher, &runtime.state, wip.as_deref()) {
         Ok(saved) => {
             if let Some(url) = saved.url {
                 let redacted_url = scrub_text(&url, &sorted_secrets);
@@ -784,11 +778,22 @@ fn save_on_exit(
             }
         }
         Err(err) => {
-            warn!(
-                "devlog: failed to persist devlog to `{}`: {err}",
-                store.ref_name
-            );
+            handoff_failure(&scrub_text(
+                &format!("could not publish {}: {err}", store.ref_name),
+                &sorted_secrets,
+            ));
         }
+    }
+}
+
+fn handoff_failure(message: &str) {
+    let message = rig_core::redact::text(message);
+    warn!("devlog: {message}");
+    if let Some(marker) =
+        std::env::var_os("RIG_DEVLOG_FAILURE_MARKER").filter(|path| !path.is_empty())
+        && let Err(err) = std::fs::write(marker, format!("{message}\n"))
+    {
+        warn!("devlog: could not write handoff failure marker: {err}");
     }
 }
 

@@ -377,7 +377,7 @@ fn settings_toml_populates_devlog_settings_and_custom_ref_prefix() {
     app.world_mut().write_message(AppExit::Success);
     app.update();
 
-    let store = GitStore::new(bare, "refs/custom/devlog/ENG-77".to_owned(), None);
+    let mut store = GitStore::new(bare, "refs/custom/devlog/ENG-77".to_owned(), None);
     let loaded = store.load_from_ref(&Launcher::default());
     assert!(
         matches!(&loaded, Ok(Some(_))),
@@ -512,7 +512,7 @@ fn corrupt_state_json_fails_closed_without_overwriting_ref_on_exit() {
         .to_owned();
     git(&bare, &["update-ref", &ref_name, &bad_commit]);
 
-    let (mut app, _) = build_app(
+    let (mut app, agent) = build_app(
         DevlogSettings {
             enabled: Some(true),
             repo: Some(clone),
@@ -529,6 +529,21 @@ fn corrupt_state_json_fails_closed_without_overwriting_ref_on_exit() {
         "corrupt remote ref must fail closed and deactivate devlog"
     );
     assert!(app.world().resource::<DevlogRuntime>().store.is_none());
+
+    let result = call_devlog_tool(
+        &mut app,
+        agent,
+        "inactive-devlog",
+        json!({"action": "add_decision", "decision": "Keep the existing plan."}),
+    );
+    assert!(result.refusal().is_some());
+    assert!(
+        app.world()
+            .resource::<DevlogRuntime>()
+            .state
+            .decisions
+            .is_empty()
+    );
 
     app.world_mut().write_message(AppExit::Success);
     app.update();
@@ -781,7 +796,7 @@ fn multi_run_pause_and_resume_restores_branch_wip_commit_plan_and_devlog_link() 
         "Done outcome must remove local WIP ref"
     );
 
-    let store_check = GitStore::new(bare, ref_name, None);
+    let mut store_check = GitStore::new(bare, ref_name, None);
     let final_loaded = store_check.load_from_ref(&Launcher::default());
     let Ok(Some(final_loaded)) = final_loaded else {
         assert!(
@@ -962,9 +977,10 @@ fn wip_conflict_leaves_clean_tree_aborts_cherry_pick_adds_note_and_preserves_wip
         "<devlog> must include manual WIP recovery instructions"
     );
 
+    write_file(&clone2.join("new-after-conflict.rs"), "pub fn extra() {}\n");
     app2.insert_resource(ReportedOutcome {
-        status: OutcomeKind::Done,
-        summary: "Finished without resolving older WIP ref.".into(),
+        status: OutcomeKind::NeedsInput,
+        summary: "Paused with new edits before resolving earlier WIP.".into(),
         options: Vec::new(),
     });
     app2.world_mut().write_message(AppExit::Success);
@@ -974,6 +990,34 @@ fn wip_conflict_leaves_clean_tree_aborts_cherry_pick_adds_note_and_preserves_wip
         git(&bare, &["rev-parse", &wip_ref]).trim(),
         saved_wip_sha,
         "conflicting WIP ref must be preserved on exit"
+    );
+}
+
+#[test]
+fn recorded_command_redacts_loaded_values_before_shortening() {
+    let root = TempRepoDir::new("command-redaction");
+    let (_, clone, _) = setup_origin_and_clone(root.path(), "work");
+    let placeholder = "sample-value".repeat(crate::MAX_COMMAND_LEN);
+    let (mut app, _) = build_app(
+        DevlogSettings {
+            repo: Some(clone),
+            issue: Some("ENG-5001".to_owned()),
+            remote: Some(String::new()),
+            ..Default::default()
+        },
+        Some(Secrets::from_iter([("sample", placeholder.as_str())])),
+    );
+    app.world_mut().write_message(EffectRecorded(shell_effect(
+        1,
+        &format!("printf {placeholder}"),
+        0,
+    )));
+    app.update();
+
+    let commands = &app.world().resource::<DevlogRuntime>().commands;
+    assert_eq!(
+        commands.first().map(|entry| entry.command.as_str()),
+        Some("printf [REDACTED]")
     );
 }
 
@@ -996,6 +1040,10 @@ fn wip_commit_skips_sensitive_and_secret_files_and_keeps_binary_files() {
     write_file(&clone.join("tls/creds.p12"), "P12DATA\n");
     write_file(&clone.join("tls/bundle.pfx"), "PFXDATA\n");
     write_file(&clone.join("blob.bin"), b"\x00\xff\x02binary-payload");
+
+    let mut binary_with_secret = vec![0xff, 0x02];
+    binary_with_secret.extend_from_slice(custom_secret.as_bytes());
+    write_file(&clone.join("secret.bin"), binary_with_secret);
 
     let settings = DevlogSettings {
         enabled: Some(true),
@@ -1036,6 +1084,7 @@ fn wip_commit_skips_sensitive_and_secret_files_and_keeps_binary_files() {
         ".env",
         ".env.local",
         "leak.txt",
+        "secret.bin",
         "tls/cert.pem",
         "tls/priv.key",
         "tls/creds.p12",
@@ -1054,6 +1103,7 @@ fn wip_commit_skips_sensitive_and_secret_files_and_keeps_binary_files() {
         ".env",
         ".env.local",
         "leak.txt",
+        "secret.bin",
         "tls/cert.pem",
         "tls/priv.key",
         "tls/creds.p12",
@@ -1150,13 +1200,91 @@ fn dirty_checkout_skips_restore_and_preserves_existing_wip_ref_on_exit() {
 }
 
 #[test]
+fn unreachable_remote_at_startup_preserves_local_history_and_prevents_blind_push() {
+    let root = TempRepoDir::new("remote-unreachable");
+    let (bare, clone, _) = setup_origin_and_clone(root.path(), "work");
+    let launcher = Launcher::default();
+    let ref_name = ref_for_issue(None, "ENG-OFFLINE");
+    let mut store = GitStore::new(clone.clone(), ref_name.clone(), Some("origin".into()));
+    let mut state = DevlogState::new(Some("ENG-OFFLINE".into()));
+    state.decisions.push("Remote checkpoint".into());
+    assert!(store.load_from_ref(&launcher).is_ok());
+    assert!(store.save_to_ref(&launcher, &state, None).is_ok());
+    let remote_checkpoint = git(&bare, &["rev-parse", &ref_name]);
+
+    let mut local_store = GitStore::new(clone.clone(), ref_name.clone(), None);
+    assert!(local_store.load_from_ref(&launcher).is_ok());
+    state.decisions.push("Newer local checkpoint".into());
+    assert!(local_store.save_to_ref(&launcher, &state, None).is_ok());
+    let local_checkpoint = git(&clone, &["rev-parse", &ref_name]);
+
+    let missing = root.path().join("unavailable.git");
+    git(
+        &clone,
+        &["remote", "set-url", "origin", &missing.to_string_lossy()],
+    );
+    let mut resumed = GitStore::new(clone.clone(), ref_name.clone(), Some("origin".into()));
+    let loaded = resumed.load_from_ref(&launcher);
+    let Ok(Some(mut loaded)) = loaded else {
+        assert!(matches!(loaded, Ok(Some(_))), "{loaded:?}");
+        return;
+    };
+    assert_eq!(loaded.commit, local_checkpoint.trim());
+    assert_eq!(loaded.state.decisions, state.decisions);
+
+    git(
+        &clone,
+        &["remote", "set-url", "origin", &bare.to_string_lossy()],
+    );
+    loaded.state.decisions.push("Saved after resuming".into());
+    assert!(resumed.save_to_ref(&launcher, &loaded.state, None).is_err());
+    assert_eq!(git(&bare, &["rev-parse", &ref_name]), remote_checkpoint);
+    assert_eq!(
+        git(&clone, &["rev-parse", &format!("{ref_name}^")]),
+        local_checkpoint
+    );
+
+    let local = local_store.load_from_ref(&launcher);
+    assert!(matches!(local, Ok(Some(saved)) if saved.state.decisions == loaded.state.decisions));
+}
+
+#[test]
+fn remote_devlog_missing_state_cannot_replace_healthy_local_ref() {
+    let root = TempRepoDir::new("remote-missing-state");
+    let (bare, clone, _) = setup_origin_and_clone(root.path(), "work");
+    let launcher = Launcher::default();
+    let ref_name = ref_for_issue(None, "ENG-UNREADABLE");
+    let mut store = GitStore::new(clone.clone(), ref_name.clone(), Some("origin".into()));
+    assert!(store.load_from_ref(&launcher).is_ok());
+    let state = DevlogState::new(Some("ENG-UNREADABLE".into()));
+    assert!(store.save_to_ref(&launcher, &state, None).is_ok());
+    let good = git(&bare, &["rev-parse", &ref_name]);
+    let unrelated_tree = git(&bare, &["rev-parse", "HEAD^{tree}"]);
+    let bad = git(
+        &bare,
+        &[
+            "commit-tree",
+            unrelated_tree.trim(),
+            "-p",
+            good.trim(),
+            "-m",
+            "Missing state",
+        ],
+    );
+    git(&bare, &["update-ref", &ref_name, bad.trim()]);
+    assert!(store.load_from_ref(&launcher).is_err());
+    assert_eq!(git(&clone, &["rev-parse", &ref_name]), good);
+    assert_eq!(git(&bare, &["rev-parse", &ref_name]), bad);
+}
+
+#[test]
 fn load_from_ref_ancestry_reconciliation_preserves_unpushed_local_commit() {
     let root = TempRepoDir::new("ancestry");
     let (bare, clone, _) = setup_origin_and_clone(root.path(), "work");
     let ref_name = ref_for_issue(None, "ENG-ANCESTRY");
 
     // 1. Push Run 1 to origin.
-    let pushed_store = GitStore::new(clone.clone(), ref_name.clone(), Some("origin".into()));
+    let mut pushed_store = GitStore::new(clone.clone(), ref_name.clone(), Some("origin".into()));
     let mut state = DevlogState::new(Some("ENG-ANCESTRY".into()));
     state.runs.push(crate::model::RunEntry {
         run: 1,
@@ -1172,11 +1300,12 @@ fn load_from_ref_ancestry_reconciliation_preserves_unpushed_local_commit() {
         wip_commit: None,
         wip_skipped_files: Vec::new(),
     });
-    let save1 = pushed_store.save_to_ref(&Launcher::default(), &state);
+    assert!(pushed_store.load_from_ref(&Launcher::default()).is_ok());
+    let save1 = pushed_store.save_to_ref(&Launcher::default(), &state, None);
     assert!(matches!(&save1, Ok(s) if s.pushed), "{save1:?}");
 
     // 2. Commit Run 2 locally WITHOUT pushing to origin (`remote: None`).
-    let local_only_store = GitStore::new(clone.clone(), ref_name.clone(), None);
+    let mut local_only_store = GitStore::new(clone.clone(), ref_name.clone(), None);
     state.runs.push(crate::model::RunEntry {
         run: 2,
         timestamp: "2026-12-08T01:00:00Z".into(),
@@ -1191,7 +1320,8 @@ fn load_from_ref_ancestry_reconciliation_preserves_unpushed_local_commit() {
         wip_commit: None,
         wip_skipped_files: Vec::new(),
     });
-    let save2 = local_only_store.save_to_ref(&Launcher::default(), &state);
+    assert!(local_only_store.load_from_ref(&Launcher::default()).is_ok());
+    let save2 = local_only_store.save_to_ref(&Launcher::default(), &state, None);
     let Ok(save2) = save2 else {
         assert!(save2.is_ok(), "local save2: {save2:?}");
         return;
@@ -1208,14 +1338,14 @@ fn load_from_ref_ancestry_reconciliation_preserves_unpushed_local_commit() {
 
     // 4. Advance remote from another clone ahead of a stale clone and confirm fast-forward.
     let (_, second, _) = setup_origin_and_clone(root.path(), "second");
-    let second_store = GitStore::new(second, ref_name.clone(), Some("origin".into()));
+    let mut second_store = GitStore::new(second, ref_name.clone(), Some("origin".into()));
     let ff_check = second_store.load_from_ref(&Launcher::default());
     assert!(matches!(&ff_check, Ok(Some(l)) if l.state.runs.len() == 1));
     let Ok(Some(mut remote_state)) = ff_check.map(|opt| opt.map(|l| l.state)) else {
         return;
     };
     remote_state.decisions.push("Remote fast-forward".into());
-    let pushed_ahead = second_store.save_to_ref(&Launcher::default(), &remote_state);
+    let pushed_ahead = second_store.save_to_ref(&Launcher::default(), &remote_state, None);
     assert!(pushed_ahead.is_ok(), "{pushed_ahead:?}");
 
     let (_, stale, _) = setup_origin_and_clone(root.path(), "stale");
@@ -1231,7 +1361,7 @@ fn load_from_ref_ancestry_reconciliation_preserves_unpushed_local_commit() {
     // Reset stale clone back to Run 1 commit, then load_from_ref to verify fast-forward.
     let run1_sha = save1.map(|s| s.commit).unwrap_or_default();
     git(&stale, &["update-ref", &ref_name, &run1_sha]);
-    let stale_store = GitStore::new(stale, ref_name, Some("origin".into()));
+    let mut stale_store = GitStore::new(stale, ref_name, Some("origin".into()));
     let reloaded = stale_store.load_from_ref(&Launcher::default());
     let Ok(Some(reloaded)) = reloaded else {
         assert!(matches!(reloaded, Ok(Some(_))), "{reloaded:?}");
@@ -1250,7 +1380,7 @@ fn deferred_session_issue_loads_once_external_session_populates_issue() {
     let (_, clone1, _) = setup_origin_and_clone(root.path(), "seed");
     let ref_name = ref_for_issue(None, "ENG-4000");
 
-    let seed_store = GitStore::new(clone1, ref_name, Some("origin".into()));
+    let mut seed_store = GitStore::new(clone1, ref_name, Some("origin".into()));
     let mut seed_state = DevlogState::new(Some("ENG-4000".into()));
     let planned = seed_state.set_plan(vec![TaskSpec {
         id: "T1".into(),
@@ -1259,7 +1389,8 @@ fn deferred_session_issue_loads_once_external_session_populates_issue() {
         notes: None,
     }]);
     assert!(planned.is_ok(), "valid plan: {planned:?}");
-    let saved = seed_store.save_to_ref(&Launcher::default(), &seed_state);
+    assert!(seed_store.load_from_ref(&Launcher::default()).is_ok());
+    let saved = seed_store.save_to_ref(&Launcher::default(), &seed_state, None);
     assert!(saved.is_ok(), "save seed: {saved:?}");
 
     let (_, clone2, _) = setup_origin_and_clone(root.path(), "attach");
@@ -1573,6 +1704,354 @@ fn hide_devlog_from_subagents_strips_tool_from_subagent_requests_and_refuses_dir
         run.map(|r| r.files_modified.as_slice()),
         Some(["sub_edited.rs".to_owned()].as_slice())
     );
+}
+
+#[test]
+fn restore_uses_saved_commit_ahead_of_tracking_from_detached_checkout() {
+    let root = TempRepoDir::new("saved-ahead-of-tracking");
+    let (_, work, _) = setup_origin_and_clone(root.path(), "work");
+    git(&work, &["switch", "-c", "issue"]);
+    git(&work, &["push", "-u", "origin", "issue"]);
+    git(&work, &["commit", "--allow-empty", "-m", "unpushed"]);
+    let saved = git(&work, &["rev-parse", "HEAD"]);
+
+    let (_, resume, _) = setup_origin_and_clone(root.path(), "resume");
+    git(
+        &resume,
+        &["fetch", work.to_string_lossy().as_ref(), "issue"],
+    );
+    git(&resume, &["switch", "--detach"]);
+    let store = GitStore::new(
+        resume.clone(),
+        ref_for_issue(None, "ENG-AHEAD"),
+        Some("origin".into()),
+    );
+    let status = store.restore_checkout_if_clean(
+        &Launcher::default(),
+        Some("issue"),
+        Some(saved.trim()),
+        None,
+    );
+
+    assert!(
+        matches!(status, Ok(RestoreStatus::CleanNoWip)),
+        "{status:?}"
+    );
+    assert_eq!(git(&resume, &["rev-parse", "HEAD"]).trim(), saved.trim());
+    assert_eq!(git(&resume, &["branch", "--show-current"]).trim(), "issue");
+}
+
+#[test]
+fn restore_skips_a_named_branch_other_than_the_saved_or_dynamic_default_branch() {
+    let root = TempRepoDir::new("unrelated-named-branch");
+    let (_, work, trunk) = setup_remote_and_clone(root.path(), "origin", "trunk", "work");
+    git(&work, &["switch", "-c", "main"]);
+    let store = GitStore::new(
+        work.clone(),
+        ref_for_issue(None, "ENG-UNRELATED"),
+        Some("origin".into()),
+    );
+    let status = store.restore_checkout_if_clean(
+        &Launcher::default(),
+        Some("issue"),
+        Some(trunk.trim()),
+        Some(trunk.trim()),
+    );
+
+    assert!(
+        matches!(&status, Ok(RestoreStatus::SkippedCheckout { wip_commit: Some(oid), .. }) if oid == trunk.trim()),
+        "{status:?}"
+    );
+    assert_eq!(git(&work, &["branch", "--show-current"]).trim(), "main");
+    assert!(git(&work, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn restore_fetches_a_legacy_saved_head_from_the_issue_branch() {
+    let root = TempRepoDir::new("legacy-head-fetch");
+    let (_, work, _) = setup_origin_and_clone(root.path(), "work");
+    let (_, resume, _) = setup_origin_and_clone(root.path(), "resume");
+    git(&work, &["switch", "-c", "newly-pushed-issue"]);
+    git(
+        &work,
+        &["commit", "--allow-empty", "-m", "Legacy workspace"],
+    );
+    git(&work, &["push", "origin", "newly-pushed-issue"]);
+    let saved_head = git(&work, &["rev-parse", "HEAD"]);
+    assert!(
+        run_git_raw(&resume, &["cat-file", "-e", saved_head.trim()])
+            .is_ok_and(|out| !out.status.success())
+    );
+
+    let store = GitStore::new(
+        resume.clone(),
+        ref_for_issue(None, "ENG-LEGACY-FETCH"),
+        Some("origin".into()),
+    );
+    let status = store.restore_checkout_if_clean(
+        &Launcher::default(),
+        Some("newly-pushed-issue"),
+        Some(saved_head.trim()),
+        None,
+    );
+    assert!(
+        matches!(status, Ok(RestoreStatus::CleanNoWip)),
+        "{status:?}"
+    );
+    assert_eq!(git(&resume, &["rev-parse", "HEAD"]), saved_head);
+}
+
+#[test]
+fn restore_preserves_a_divergent_local_issue_branch_from_a_detached_checkout() {
+    let root = TempRepoDir::new("divergent-local-issue");
+    let (_, work, original_head) = setup_origin_and_clone(root.path(), "work");
+    git(&work, &["switch", "-c", "issue"]);
+    git(&work, &["commit", "--allow-empty", "-m", "Saved workspace"]);
+    git(&work, &["push", "origin", "issue"]);
+    let saved_head = git(&work, &["rev-parse", "HEAD"]);
+
+    let (_, resume, _) = setup_origin_and_clone(root.path(), "resume");
+    git(&resume, &["switch", "-c", "issue"]);
+    git(
+        &resume,
+        &["commit", "--allow-empty", "-m", "Divergent local work"],
+    );
+    let local_head = git(&resume, &["rev-parse", "HEAD"]);
+    git(&resume, &["switch", "--detach", original_head.trim()]);
+
+    let store = GitStore::new(
+        resume.clone(),
+        ref_for_issue(None, "ENG-DIVERGENT"),
+        Some("origin".into()),
+    );
+    let status = store.restore_checkout_if_clean(
+        &Launcher::default(),
+        Some("issue"),
+        Some(saved_head.trim()),
+        None,
+    );
+
+    assert!(
+        matches!(&status, Ok(RestoreStatus::SkippedCheckout { detail, .. })
+            if detail.contains("diverges")),
+        "{status:?}"
+    );
+    assert_eq!(
+        git(&resume, &["rev-parse", "HEAD"]).trim(),
+        original_head.trim()
+    );
+    assert_eq!(git(&resume, &["rev-parse", "refs/heads/issue"]), local_head);
+}
+
+#[test]
+fn a_clean_unpushed_issue_branch_survives_a_fresh_clone() {
+    let root = TempRepoDir::new("clean-unpushed-branch");
+    let (bare, work, _) = setup_origin_and_clone(root.path(), "work");
+    let ref_name = ref_for_issue(None, "ENG-UNPUSHED");
+    let settings = |repo| DevlogSettings {
+        enabled: Some(true),
+        repo: Some(repo),
+        ref_name: Some(ref_name.clone()),
+        ..Default::default()
+    };
+    let (mut run, _) = build_app(settings(work.clone()), None);
+    git(&work, &["switch", "-c", "issue-unpushed"]);
+    write_file(&work.join("committed.rs"), "pub fn saved() {}\n");
+    git(&work, &["add", "committed.rs"]);
+    git(&work, &["commit", "-m", "Save committed work"]);
+    let saved_head = git(&work, &["rev-parse", "HEAD"]);
+    assert!(git(&work, &["status", "--porcelain"]).is_empty());
+    pause_run(&mut run, "Committed locally before stopping");
+
+    for absent_ref in ["refs/heads/issue-unpushed", &wip_ref_for(&ref_name)] {
+        assert!(
+            run_git_raw(&bare, &["show-ref", "--verify", "--quiet", absent_ref])
+                .is_ok_and(|out| !out.status.success()),
+            "expected {absent_ref} to be absent from origin"
+        );
+    }
+    let (_, fresh, _) = setup_origin_and_clone(root.path(), "fresh");
+    git(&fresh, &["switch", "--detach"]);
+    let (resumed, _) = build_app(settings(fresh.clone()), None);
+    assert_eq!(
+        resumed.world().resource::<DevlogRuntime>().restore_status,
+        RestoreStatus::CleanNoWip
+    );
+    assert_eq!(
+        git(&fresh, &["branch", "--show-current"]).trim(),
+        "issue-unpushed"
+    );
+    assert_eq!(git(&fresh, &["rev-parse", "HEAD"]), saved_head);
+    assert_eq!(
+        read_file(&fresh.join("committed.rs")),
+        "pub fn saved() {}\n"
+    );
+}
+
+#[test]
+fn stale_runs_preserve_the_winning_pair_in_separate_and_shared_ref_databases() {
+    for share_refs in [false, true] {
+        let root = TempRepoDir::new("stale-pair");
+        let (bare, winner, _) = setup_origin_and_clone(root.path(), "winner");
+        let loser = if share_refs {
+            let linked = root.path().join("linked");
+            git(
+                &winner,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    linked.to_string_lossy().as_ref(),
+                ],
+            );
+            linked
+        } else {
+            setup_origin_and_clone(root.path(), "loser").1
+        };
+        let ref_name = ref_for_issue(None, "ENG-PAIRED");
+        let wip_ref = wip_ref_for(&ref_name);
+        let settings = |repo| DevlogSettings {
+            enabled: Some(true),
+            repo: Some(repo),
+            ref_name: Some(ref_name.clone()),
+            ..Default::default()
+        };
+        let (mut winning_run, _) = build_app(settings(winner.clone()), None);
+        let (mut losing_run, _) = build_app(settings(loser.clone()), None);
+        write_file(&winner.join("edits.rs"), "winner\n");
+        write_file(&loser.join("edits.rs"), "loser\n");
+
+        pause_run(&mut winning_run, "Winning pause");
+        let winning_devlog = git(&bare, &["rev-parse", &ref_name]);
+        let winning_wip = git(&bare, &["rev-parse", &wip_ref]);
+        pause_run(&mut losing_run, "Stale pause");
+
+        for (name, expected) in [(&ref_name, &winning_devlog), (&wip_ref, &winning_wip)] {
+            assert_eq!(&git(&bare, &["rev-parse", name]), expected);
+            if share_refs {
+                assert_eq!(&git(&winner, &["rev-parse", name]), expected);
+            }
+        }
+
+        let recovery = git(
+            &bare,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/rig/devlog-recovery/",
+            ],
+        );
+        assert_eq!(recovery.lines().count(), 2);
+        let recovery_devlog = recovery.lines().find(|name| {
+            git(&bare, &["ls-tree", "--name-only", name])
+                .lines()
+                .any(|path| path == "state.json")
+        });
+        let Some(recovery_devlog) = recovery_devlog else {
+            assert!(recovery_devlog.is_some(), "missing retained devlog ref");
+            return;
+        };
+        let state = git(&bare, &["show", &format!("{recovery_devlog}:state.json")]);
+        let state = serde_json::from_str::<DevlogState>(&state);
+        let Ok(state) = state else {
+            assert!(state.is_ok(), "invalid retained devlog state");
+            return;
+        };
+        let Some(run) = state.runs.last() else {
+            assert!(
+                !state.runs.is_empty(),
+                "missing stale run in retained state"
+            );
+            return;
+        };
+        assert_eq!(run.summary, "Stale pause");
+        let Some(wip) = run.wip_commit.as_deref() else {
+            assert!(run.wip_commit.is_some(), "missing retained WIP object ID");
+            return;
+        };
+        let recovery_wip = format!("refs/rig/devlog-recovery/{wip}");
+        assert!(recovery.lines().any(|name| name == recovery_wip));
+        assert_eq!(
+            git(&bare, &["show", &format!("{recovery_wip}:edits.rs")]),
+            "loser\n"
+        );
+
+        let (_, resumed, _) = setup_origin_and_clone(root.path(), "resumed");
+        let (resumed_run, _) = build_app(settings(resumed.clone()), None);
+        assert_eq!(read_file(&resumed.join("edits.rs")), "winner\n");
+        let state = &resumed_run.world().resource::<DevlogRuntime>().state;
+        assert_eq!(
+            state.runs.last().map(|r| r.summary.as_str()),
+            Some("Winning pause")
+        );
+    }
+}
+
+#[test]
+fn a_local_pair_survives_rejected_push_and_reload_against_stale_remote() {
+    let root = TempRepoDir::new("rejected-pair");
+    let (bare, work, _) = setup_origin_and_clone(root.path(), "work");
+    let ref_name = ref_for_issue(None, "ENG-LOCAL-PAIR");
+    let wip_ref = wip_ref_for(&ref_name);
+    let settings = || DevlogSettings {
+        enabled: Some(true),
+        repo: Some(work.clone()),
+        ref_name: Some(ref_name.clone()),
+        ..Default::default()
+    };
+
+    let (mut first, _) = build_app(settings(), None);
+    write_file(&work.join("edits.rs"), "remote edits\n");
+    pause_run(&mut first, "Published pause");
+    let remote_devlog = git(&bare, &["rev-parse", &ref_name]);
+    let remote_wip = git(&bare, &["rev-parse", &wip_ref]);
+    git(&work, &["clean", "-fd"]);
+
+    let (mut second, _) = build_app(settings(), None);
+    assert_eq!(read_file(&work.join("edits.rs")), "remote edits\n");
+    write_file(&work.join("edits.rs"), "newer local edits\n");
+    git(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            root.path()
+                .join("missing-remote")
+                .to_string_lossy()
+                .as_ref(),
+        ],
+    );
+    pause_run(&mut second, "Pause with rejected push");
+
+    assert_eq!(git(&bare, &["rev-parse", &ref_name]), remote_devlog);
+    assert_eq!(git(&bare, &["rev-parse", &wip_ref]), remote_wip);
+    let local_devlog = git(&work, &["rev-parse", &ref_name]);
+    let local_wip = git(&work, &["rev-parse", &wip_ref]);
+    assert_ne!(local_devlog, remote_devlog);
+    assert_ne!(local_wip, remote_wip);
+    git(&work, &["clean", "-fd"]);
+
+    let (reloaded, _) = build_app(settings(), None);
+    assert_eq!(read_file(&work.join("edits.rs")), "newer local edits\n");
+    assert_eq!(git(&work, &["rev-parse", &ref_name]), local_devlog);
+    assert_eq!(git(&work, &["rev-parse", &wip_ref]), local_wip);
+    let state = &reloaded.world().resource::<DevlogRuntime>().state;
+    assert_eq!(
+        state.runs.last().map(|r| r.summary.as_str()),
+        Some("Pause with rejected push")
+    );
+}
+
+fn pause_run(app: &mut App, summary: &str) {
+    app.insert_resource(ReportedOutcome {
+        status: OutcomeKind::NeedsInput,
+        summary: summary.into(),
+        options: Vec::new(),
+    });
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
 }
 
 #[test]

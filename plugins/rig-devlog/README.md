@@ -26,14 +26,15 @@ no Git I/O) unless an issue, ref, or `ExternalSession` target is present, and
 - `refs/rig/devlog-wip/<ISSUE>`: real Git WIP commit snapshots created from a
   temporary index without modifying the caller's staged index, capturing
   modified, untracked, binary, and deleted files while skipping sensitive path
-  patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`) and UTF-8 files
-  containing detected secrets.
+  patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`), files containing
+  known harness secret values, UTF-8 files containing recognized secret patterns,
+  and regular files that cannot be read.
 
 WIP snapshots are captured when a run pauses (`needs_input`) or stops/fails
 (`stopped`, `failed`) and automatically cleared after a clean `done` or
 `gave_up` exit.
 
-On cold-start resume onto a clean detached or default checkout, `DevlogPlugin`
+On a paused or interrupted run’s cold resume onto a clean detached or default checkout, `DevlogPlugin`
 switches back to the saved branch, cherry-picks the saved WIP commit unstaged
 onto `HEAD`, injects a bounded `<devlog>` prompt section, and seeds
 `SessionPlan`. If the WIP commit conflicts with `HEAD`, `DevlogPlugin` aborts the
@@ -41,6 +42,14 @@ cherry-pick cleanly so the working copy stays intact, preserves the WIP ref, and
 adds recovery instructions (`git show` / `git cherry-pick --no-commit`) to `<devlog>`.
 If `state.json` exists but cannot be parsed, startup fails closed and leaves
 the existing devlog ref untouched on exit.
+
+The devlog and WIP refs advance together. If another run has already saved the
+same issue, its handoff stays in place. The losing run records recovery refs under
+`refs/rig/devlog-recovery/<commit>` and tries to publish them to the configured
+remote. A saved resumable code revision stays reachable even when the issue
+branch was never pushed. Starting on an unrelated branch skips automatic restore
+and gives the agent recovery instructions. A completed run with no pending WIP
+restores its devlog context and leaves the checkout selected by the caller.
 
 ## Configuration
 
@@ -62,6 +71,10 @@ remote = "origin"
 | `RIG_DEVLOG_REF_PREFIX` | Ref prefix for `<ref_prefix>/<ISSUE>` (default: `refs/rig/devlog`) |
 | `RIG_DEVLOG_REPO` | Repository directory override (default: current working directory) |
 | `RIG_DEVLOG_REMOTE` | Git remote to fetch/push (default: `origin`; empty disables remote I/O) |
+
+Disposable checkout launchers can set `RIG_DEVLOG_FAILURE_MARKER` to an unused file
+path. On a load, capture, or publication failure the plugin writes a recovery
+message there before exit so the launcher can report it and retain the checkout.
 
 ## External session seams
 

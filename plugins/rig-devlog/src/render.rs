@@ -182,10 +182,22 @@ fn write_restore_status(out: &mut String, restore_status: &RestoreStatus) {
             );
         }
         RestoreStatus::SkippedDirty { has_wip: false } => {}
+        RestoreStatus::SkippedCheckout { wip_commit, detail } => {
+            let _ = writeln!(
+                out,
+                "WARNING: Automatic checkout recovery was skipped ({}). The saved workspace \
+                 was preserved. Resume from a clean checkout of the saved issue branch or \
+                 the repository default branch.",
+                truncate_chars(detail, 240)
+            );
+            if let Some(wip_commit) = wip_commit {
+                let _ = writeln!(out, "Inspect the saved edits with `git show {wip_commit}`.");
+            }
+        }
         RestoreStatus::WipConflict { wip_commit, detail } => {
             let _ = writeln!(
                 out,
-                "WARNING: Saved WIP commit `{}` (`{wip_commit}`) conflicted with HEAD during resume ({}). \
+                "WARNING: Saved WIP commit `{}` (`{wip_commit}`) could not be applied during resume ({}). \
                  The working tree was left clean and the WIP ref was preserved. Inspect or recover manually with:\n  \
                  git show {wip_commit}\n  \
                  git cherry-pick --no-commit {wip_commit}",

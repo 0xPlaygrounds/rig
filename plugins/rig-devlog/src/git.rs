@@ -41,6 +41,9 @@ pub enum GitError {
         /// Trimmed standard error output.
         stderr: String,
     },
+    /// The canonical handoff could not be advanced. The new snapshot remains recoverable.
+    #[error("handoff retained at {recovery}: {detail}")]
+    Handoff { recovery: String, detail: String },
     /// A devlog Git ref lacked `state.json`.
     #[error("ref `{0}` exists without state.json")]
     MissingState(String),
@@ -63,6 +66,15 @@ pub struct GitStore {
     pub ref_name: String,
     /// Remote name to fetch and push when configured on the repo (usually `origin`).
     pub remote: Option<String>,
+    pub(crate) observed: RefPair,
+    remote_at_load: Option<RefPair>,
+}
+
+/// Devlog and WIP revisions observed together for one issue.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RefPair {
+    devlog: Option<String>,
+    pub(crate) wip: Option<String>,
 }
 
 /// Devlog data loaded from Git ref storage.
@@ -72,8 +84,6 @@ pub struct LoadedDevlog {
     pub state: DevlogState,
     /// Commit SHA at `ref_name`.
     pub commit: String,
-    /// Resolvable GitHub blob URL for `devlog.md`, when a matching GitHub remote exists.
-    pub url: Option<String>,
 }
 
 /// Result of committing and optionally pushing a devlog snapshot.
@@ -87,13 +97,11 @@ pub struct SavedDevlog {
     pub pushed: bool,
 }
 
-/// Result of creating and optionally pushing an out-of-band Git WIP commit.
+/// A WIP commit prepared for publishing with its devlog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedWip {
-    /// WIP commit SHA written to [`wip_ref_for`].
+    /// Captured WIP commit SHA.
     pub commit: String,
-    /// Whether the WIP ref was pushed to the configured remote.
-    pub pushed: bool,
     /// Workspace-relative paths omitted because they matched sensitive file patterns or contained
     /// detected secrets.
     pub skipped_files: Vec<String>,
@@ -115,12 +123,19 @@ pub enum RestoreStatus {
         /// Whether an unapplied WIP commit still exists on the WIP ref.
         has_wip: bool,
     },
-    /// Saved WIP commit conflicted with current `HEAD`; cherry-pick was aborted so the working
-    /// tree remains clean and the WIP ref is preserved for manual recovery.
+    /// The saved checkout could not be restored safely.
+    SkippedCheckout {
+        /// Unapplied WIP commit preserved for recovery, if present.
+        wip_commit: Option<String>,
+        /// Reason automatic restore was skipped.
+        detail: String,
+    },
+    /// Saved WIP could not be applied. The working tree was cleaned up and the WIP ref
+    /// was preserved for manual recovery.
     WipConflict {
-        /// Conflicting WIP commit SHA preserved on the out-of-band WIP ref.
+        /// Unapplied WIP commit preserved on the out-of-band WIP ref.
         wip_commit: String,
-        /// Short git conflict summary.
+        /// Short Git failure summary.
         detail: String,
     },
 }
@@ -245,6 +260,8 @@ impl GitStore {
             repo,
             ref_name,
             remote,
+            observed: RefPair::default(),
+            remote_at_load: None,
         }
     }
 
@@ -253,46 +270,68 @@ impl GitStore {
     ///
     /// Returns `Ok(None)` when neither remote nor local ref exists yet, and returns `Err` when
     /// the ref exists with missing or corrupt `state.json`.
-    pub fn load_from_ref(&self, launcher: &Launcher) -> Result<Option<LoadedDevlog>, GitError> {
+    pub fn load_from_ref(&mut self, launcher: &Launcher) -> Result<Option<LoadedDevlog>, GitError> {
+        // update-ref's line protocol requires ordinary, fully qualified refnames.
+        git_checked(launcher, &self.repo, &["check-ref-format", &self.ref_name])?;
+        let local = self.local_refs(launcher)?;
+        self.observed = local.clone();
+        self.remote_at_load = None;
         if let Some(remote) = self.active_remote(launcher) {
-            reconcile_remote_ref(launcher, &self.repo, &remote, &self.ref_name)?;
+            match self.fetch_refs(launcher, &remote) {
+                Ok(fetched) => {
+                    self.observed = self.reconcile(launcher, &remote, &local, &fetched)?;
+                    self.remote_at_load = Some(fetched);
+                }
+                Err(err) if local.devlog.is_some() || local.wip.is_some() => {
+                    warn!("devlog: using local handoff after remote fetch failed: {err}");
+                }
+                Err(err) => return Err(err),
+            }
         }
 
-        let Some(commit) = local_ref_commit(launcher, &self.repo, &self.ref_name)? else {
-            return Ok(None);
-        };
-
-        let state_bytes = read_tree_blob(launcher, &self.repo, &self.ref_name, "state.json")?
-            .ok_or_else(|| GitError::MissingState(self.ref_name.clone()))?;
-        let state: DevlogState =
-            serde_json::from_slice(&state_bytes).map_err(|source| GitError::Json {
-                context: format!("parse {}:state.json", self.ref_name),
-                source,
-            })?;
-        let url = self.blob_url(launcher, &commit);
-
-        Ok(Some(LoadedDevlog { state, commit, url }))
+        let loaded = self
+            .observed
+            .devlog
+            .as_ref()
+            .map(|commit| {
+                let state_bytes = read_tree_blob(launcher, &self.repo, commit, "state.json")?
+                    .ok_or_else(|| GitError::MissingState(self.ref_name.clone()))?;
+                let state =
+                    serde_json::from_slice(&state_bytes).map_err(|source| GitError::Json {
+                        context: format!("parse {}:state.json", self.ref_name),
+                        source,
+                    })?;
+                Ok::<_, GitError>(LoadedDevlog {
+                    state,
+                    commit: commit.clone(),
+                })
+            })
+            .transpose()?;
+        // Keep the last usable local pair if the advertised devlog cannot be read.
+        self.update_local(launcher, &local, &self.observed)?;
+        Ok(loaded)
     }
 
-    /// Reconciles the out-of-band WIP ref and, if the working tree is clean, restores `saved_branch`
-    /// and cherry-picks any saved WIP commit as unstaged working-tree edits.
+    pub(crate) fn checkout_is_dirty(&self, launcher: &Launcher) -> Result<bool, GitError> {
+        Ok(
+            !git_stdout(launcher, &self.repo, &["status", "--porcelain=v1"])?
+                .trim()
+                .is_empty(),
+        )
+    }
+
+    /// Restores the saved checkout when the working tree is clean, then applies the reconciled
+    /// WIP commit as unstaged edits.
     pub fn restore_checkout_if_clean(
         &self,
         launcher: &Launcher,
         saved_branch: Option<&str>,
+        saved_head: Option<&str>,
+        wip_oid: Option<&str>,
     ) -> Result<RestoreStatus, GitError> {
         let active_remote = self.active_remote(launcher);
-        let wip_ref = wip_ref_for(&self.ref_name);
-        if let Some(remote) = active_remote.as_deref() {
-            reconcile_remote_ref(launcher, &self.repo, remote, &wip_ref)?;
-        }
-        let wip_oid = local_ref_commit(launcher, &self.repo, &wip_ref)?;
-
-        let dirty = git_stdout(launcher, &self.repo, &["status", "--porcelain=v1"])?;
-        if !dirty.trim().is_empty() {
-            return Ok(RestoreStatus::SkippedDirty {
-                has_wip: wip_oid.is_some(),
-            });
+        if saved_branch.is_none() && saved_head.is_none() && wip_oid.is_none() {
+            return Ok(RestoreStatus::CleanNoWip);
         }
 
         let default_branch = detect_default_branch(launcher, &self.repo, active_remote.as_deref());
@@ -302,28 +341,54 @@ impl GitStore {
             &["symbolic-ref", "--quiet", "--short", "HEAD"],
         )
         .ok();
-        let on_default_or_detached = current
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(|b| b.is_empty() || is_default_branch(b, default_branch.as_deref()));
-
-        if on_default_or_detached
-            && let Some(branch) = saved_branch
-                .map(str::trim)
-                .filter(|b| !b.is_empty() && !is_default_branch(b, default_branch.as_deref()))
+        let current = current.as_deref().map(str::trim).filter(|b| !b.is_empty());
+        let saved_branch = saved_branch.map(str::trim).filter(|b| !b.is_empty());
+        if let Some(branch) = current
+            && Some(branch) != saved_branch
+            && !is_default_branch(branch, default_branch.as_deref())
         {
-            switch_to_saved_branch(launcher, &self.repo, active_remote.as_deref(), branch)?;
+            return Ok(RestoreStatus::SkippedCheckout {
+                wip_commit: wip_oid.map(str::to_owned),
+                detail: format!("checkout is on unrelated branch `{branch}`"),
+            });
+        }
+
+        if checkout_in_progress(launcher, &self.repo)? {
+            return Ok(RestoreStatus::SkippedCheckout {
+                wip_commit: wip_oid.map(str::to_owned),
+                detail: "checkout already has a Git operation in progress".to_owned(),
+            });
+        }
+
+        if self.checkout_is_dirty(launcher)? {
+            return Ok(RestoreStatus::SkippedDirty {
+                has_wip: wip_oid.is_some(),
+            });
+        }
+
+        if let Err(err) = switch_to_saved_checkout(
+            launcher,
+            &self.repo,
+            active_remote.as_deref(),
+            saved_branch.filter(|branch| !is_default_branch(branch, default_branch.as_deref())),
+            saved_head,
+            current,
+        ) {
+            return Ok(RestoreStatus::SkippedCheckout {
+                wip_commit: wip_oid.map(str::to_owned),
+                detail: err.to_string(),
+            });
         }
 
         let Some(oid) = wip_oid else {
             return Ok(RestoreStatus::CleanNoWip);
         };
 
-        cherry_pick_wip_unstaged(launcher, &self.repo, &oid)
+        cherry_pick_wip_unstaged(launcher, &self.repo, oid)
     }
 
     /// Captures dirty tracked, untracked, binary, and deleted workspace changes (excluding
-    /// sensitive paths and UTF-8 files containing secrets) as an out-of-band Git WIP commit.
+    /// sensitive paths and files containing detected secrets) as an out-of-band Git WIP commit.
     pub fn save_wip_commit(
         &self,
         launcher: &Launcher,
@@ -427,59 +492,10 @@ impl GitStore {
             head_oid.as_deref(),
             "rig-devlog: wip snapshot",
         )?;
-        let wip_ref = wip_ref_for(&self.ref_name);
-        git_checked(launcher, &self.repo, &["update-ref", &wip_ref, &commit])?;
-
-        let pushed = match self.active_remote(launcher) {
-            Some(remote) => {
-                let refspec = format!("{wip_ref}:{wip_ref}");
-                let out = git_run(
-                    launcher,
-                    &self.repo,
-                    &["push", "--force", "--quiet", &remote, &refspec],
-                    &[],
-                    None,
-                    REMOTE_TIMEOUT,
-                )?;
-                if out.status.success() {
-                    true
-                } else {
-                    warn!(
-                        "devlog: failed to push WIP ref `{wip_ref}` to {remote}: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                    false
-                }
-            }
-            None => false,
-        };
-
         Ok(Some(SavedWip {
             commit,
-            pushed,
             skipped_files: partitioned.skipped_files,
         }))
-    }
-
-    /// Removes the local WIP ref and, if a remote is configured, best-effort deletes the remote
-    /// WIP ref as well.
-    pub fn clear_wip_ref(&self, launcher: &Launcher) -> Result<(), GitError> {
-        let wip_ref = wip_ref_for(&self.ref_name);
-        if git_ref_exists(launcher, &self.repo, &wip_ref) {
-            git_checked(launcher, &self.repo, &["update-ref", "-d", &wip_ref])?;
-        }
-        if let Some(remote) = self.active_remote(launcher) {
-            let delete_refspec = format!(":{wip_ref}");
-            let _ = git_run(
-                launcher,
-                &self.repo,
-                &["push", "--quiet", &remote, &delete_refspec],
-                &[],
-                None,
-                REMOTE_TIMEOUT,
-            );
-        }
-        Ok(())
     }
 
     /// Writes `devlog.md` and `state.json` to `self.ref_name` using pure Git plumbing and pushes
@@ -488,6 +504,7 @@ impl GitStore {
         &self,
         launcher: &Launcher,
         state: &DevlogState,
+        wip: Option<&str>,
     ) -> Result<SavedDevlog, GitError> {
         let state_json = serde_json::to_vec_pretty(state).map_err(|source| GitError::Json {
             context: "encode state.json".to_owned(),
@@ -502,51 +519,227 @@ impl GitStore {
             format!("100644 blob {devlog_blob}\tdevlog.md\n100644 blob {state_blob}\tstate.json\n");
         let tree = run_git_stdin(launcher, &self.repo, &["mktree"], tree_spec.as_bytes())?;
 
-        let parent = local_ref_commit(launcher, &self.repo, &self.ref_name)?;
-        let message = commit_message(state);
-        let commit = create_commit(launcher, &self.repo, &tree, parent.as_deref(), &message)?;
-        git_checked(
-            launcher,
-            &self.repo,
-            &["update-ref", &self.ref_name, &commit],
-        )?;
-
-        let active_remote = self.active_remote(launcher);
-        let pushed = match &active_remote {
-            Some(remote) => {
-                let refspec = format!("{commit}:{}", self.ref_name);
-                let out = git_run(
-                    launcher,
-                    &self.repo,
-                    &["push", "--quiet", remote, &refspec],
-                    &[],
-                    None,
-                    REMOTE_TIMEOUT,
-                )?;
-                if out.status.success() {
-                    true
-                } else {
-                    warn!(
-                        "devlog: failed to push {} to {remote}: {}",
-                        self.ref_name,
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                    false
-                }
+        let mut parents = Vec::new();
+        parents.extend(self.observed.devlog.as_deref());
+        // The saved code must remain fetchable even if the issue branch was never pushed.
+        if state
+            .runs
+            .last()
+            .is_some_and(|run| run.outcome.should_capture_wip())
+            && let Some(head) = state.head.as_deref()
+        {
+            parents.push(head);
+        }
+        let commit = create_commit(launcher, &self.repo, &tree, parents, &commit_message(state))?;
+        let next = RefPair {
+            devlog: Some(commit.clone()),
+            wip: wip.map(str::to_owned),
+        };
+        let remote = self.active_remote(launcher);
+        if let Err(err) = self.update_local(launcher, &self.observed, &next) {
+            return Err(self.retain_failed(launcher, &next, remote.as_deref(), err)?);
+        }
+        let pushed = if self.remote.is_some() {
+            let delivery = match (remote.as_deref(), self.remote_at_load.as_ref()) {
+                (Some(name), Some(expected)) => self.push_pair(launcher, name, expected, &next),
+                _ => Err(GitError::CommandFailed {
+                    args: "push".into(),
+                    stderr: "the configured remote or its startup ref versions are unavailable"
+                        .into(),
+                }),
+            };
+            if let Err(err) = delivery {
+                return Err(self.retain_failed(launcher, &next, remote.as_deref(), err)?);
             }
-            None => false,
-        };
-
-        let url = if pushed {
-            self.blob_url(launcher, &commit)
+            true
         } else {
-            None
+            false
         };
-
+        let url = pushed.then(|| self.blob_url(launcher, &commit)).flatten();
         Ok(SavedDevlog {
             commit,
             url,
             pushed,
+        })
+    }
+
+    fn local_refs(&self, launcher: &Launcher) -> Result<RefPair, GitError> {
+        let wip = wip_ref_for(&self.ref_name);
+        Ok(RefPair {
+            devlog: local_ref_commit(launcher, &self.repo, &self.ref_name)?,
+            wip: local_ref_commit(launcher, &self.repo, &wip)?,
+        })
+    }
+
+    fn fetch_refs(&self, launcher: &Launcher, remote: &str) -> Result<RefPair, GitError> {
+        let wip_ref = wip_ref_for(&self.ref_name);
+        let listed = git_remote(
+            launcher,
+            &self.repo,
+            &["ls-remote", "--refs", remote, &self.ref_name, &wip_ref],
+        )?;
+        let mut fetched = RefPair::default();
+        for (oid, name) in listed.lines().filter_map(|line| line.split_once('\t')) {
+            if name == self.ref_name {
+                fetched.devlog = Some(oid.to_owned());
+            } else if name == wip_ref {
+                fetched.wip = Some(oid.to_owned());
+            }
+        }
+        let mut args = vec![
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            remote,
+        ];
+        args.extend(fetched.devlog.as_deref());
+        args.extend(fetched.wip.as_deref());
+        if fetched != RefPair::default() {
+            git_remote(launcher, &self.repo, &args)?;
+        }
+        Ok(fetched)
+    }
+
+    fn reconcile(
+        &self,
+        launcher: &Launcher,
+        remote_name: &str,
+        local: &RefPair,
+        remote: &RefPair,
+    ) -> Result<RefPair, GitError> {
+        if local == remote || remote == &RefPair::default() {
+            return Ok(local.clone());
+        }
+        if let (Some(here), Some(there)) = (&local.devlog, &remote.devlog)
+            && here != there
+        {
+            if git_is_ancestor(launcher, &self.repo, there, here) {
+                return Ok(local.clone());
+            }
+            if !git_is_ancestor(launcher, &self.repo, here, there) {
+                let recovery = self.retain(launcher, local)?;
+                self.publish_recovery(launcher, remote_name, &recovery)?;
+                warn!(
+                    "devlog: divergent local handoff retained at {}",
+                    recovery.join(" ")
+                );
+            }
+        } else if local.devlog == remote.devlog && local.wip.is_some() && local.wip != remote.wip {
+            // Legacy WIP commits can be siblings even when created by consecutive local runs.
+            if remote.wip.is_some() {
+                let recovery = self.retain(launcher, remote)?;
+                self.publish_recovery(launcher, remote_name, &recovery)?;
+                warn!(
+                    "devlog: retained alternate remote WIP at {}",
+                    recovery.join(" ")
+                );
+            }
+            return Ok(local.clone());
+        }
+        if local.devlog.is_some() && remote.devlog.is_none() {
+            let recovery = self.retain(launcher, remote)?;
+            self.publish_recovery(launcher, remote_name, &recovery)?;
+            return Ok(local.clone());
+        }
+        Ok(remote.clone())
+    }
+
+    fn update_local(
+        &self,
+        launcher: &Launcher,
+        old: &RefPair,
+        new: &RefPair,
+    ) -> Result<(), GitError> {
+        let wip_ref = wip_ref_for(&self.ref_name);
+        let mut commands = String::new();
+        for (name, before, after) in [
+            (&self.ref_name, &old.devlog, &new.devlog),
+            (&wip_ref, &old.wip, &new.wip),
+        ] {
+            let line = match (before, after) {
+                (Some(old), Some(new)) if old == new => format!("verify {name} {old}"),
+                (Some(old), Some(new)) => format!("update {name} {new} {old}"),
+                (None, Some(new)) => format!("create {name} {new}"),
+                (Some(old), None) => format!("delete {name} {old}"),
+                (None, None) => format!("verify {name}"),
+            };
+            commands.push_str(&line);
+            commands.push('\n');
+        }
+        run_git_stdin(
+            launcher,
+            &self.repo,
+            &["update-ref", "--stdin"],
+            commands.as_bytes(),
+        )
+        .map(|_| ())
+    }
+
+    fn push_pair(
+        &self,
+        launcher: &Launcher,
+        remote: &str,
+        old: &RefPair,
+        new: &RefPair,
+    ) -> Result<(), GitError> {
+        let wip_ref = wip_ref_for(&self.ref_name);
+        let lease = format!(
+            "--force-with-lease={}:{}",
+            self.ref_name,
+            old.devlog.as_deref().unwrap_or("")
+        );
+        let wip_lease = format!(
+            "--force-with-lease={wip_ref}:{}",
+            old.wip.as_deref().unwrap_or("")
+        );
+        let devlog = format!("{}:{}", new.devlog.as_deref().unwrap_or(""), self.ref_name);
+        let wip = format!("{}:{wip_ref}", new.wip.as_deref().unwrap_or(""));
+        git_remote(
+            launcher,
+            &self.repo,
+            &[
+                "push", "--atomic", "--quiet", &lease, &wip_lease, remote, &devlog, &wip,
+            ],
+        )
+        .map(|_| ())
+    }
+
+    fn retain(&self, launcher: &Launcher, pair: &RefPair) -> Result<Vec<String>, GitError> {
+        let mut names = Vec::new();
+        for oid in [&pair.devlog, &pair.wip].into_iter().flatten() {
+            let name = format!("refs/rig/devlog-recovery/{oid}");
+            git_checked(launcher, &self.repo, &["update-ref", &name, oid])?;
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    fn publish_recovery(
+        &self,
+        launcher: &Launcher,
+        remote: &str,
+        refs: &[String],
+    ) -> Result<(), GitError> {
+        let mut args = vec!["push", "--quiet", "--atomic", remote];
+        args.extend(refs.iter().map(String::as_str));
+        git_remote(launcher, &self.repo, &args).map(|_| ())
+    }
+
+    fn retain_failed(
+        &self,
+        launcher: &Launcher,
+        pair: &RefPair,
+        remote: Option<&str>,
+        cause: GitError,
+    ) -> Result<GitError, GitError> {
+        let refs = self.retain(launcher, pair)?;
+        let location = remote
+            .filter(|name| self.publish_recovery(launcher, name, &refs).is_ok())
+            .map_or_else(|| self.repo.display().to_string(), str::to_owned);
+        Ok(GitError::Handoff {
+            recovery: format!("{location}: {}", refs.join(" ")),
+            detail: cause.to_string(),
         })
     }
 
@@ -607,113 +800,154 @@ pub fn parse_github_slug(raw: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-fn reconcile_remote_ref(
-    launcher: &Launcher,
-    repo: &Path,
-    remote: &str,
-    ref_name: &str,
-) -> Result<(), GitError> {
-    let output = git_run(
+fn checkout_in_progress(launcher: &Launcher, repo: &Path) -> Result<bool, GitError> {
+    let paths = git_stdout(
         launcher,
         repo,
-        &["fetch", "--no-tags", "--quiet", remote, ref_name],
-        &[],
-        None,
-        REMOTE_TIMEOUT,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "CHERRY_PICK_HEAD",
+            "--git-path",
+            "MERGE_HEAD",
+            "--git-path",
+            "REVERT_HEAD",
+            "--git-path",
+            "rebase-apply",
+            "--git-path",
+            "rebase-merge",
+            "--git-path",
+            "sequencer",
+        ],
     )?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.contains("couldn't find remote ref")
-            && !stderr.contains("fatal: Couldn't find remote ref")
-        {
-            warn!(
-                "devlog: failed to fetch {ref_name} from {remote}: {}",
-                stderr.trim()
-            );
-        }
-        return Ok(());
-    }
-
-    let Some(remote_oid) = local_ref_commit(launcher, repo, "FETCH_HEAD")? else {
-        return Ok(());
-    };
-    let local_oid = local_ref_commit(launcher, repo, ref_name)?;
-    match local_oid {
-        None => {
-            git_checked(launcher, repo, &["update-ref", ref_name, &remote_oid])?;
-        }
-        Some(local) if local == remote_oid => {}
-        Some(local) if git_is_ancestor(launcher, repo, &local, &remote_oid) => {
-            git_checked(launcher, repo, &["update-ref", ref_name, &remote_oid])?;
-        }
-        Some(local) if git_is_ancestor(launcher, repo, &remote_oid, &local) => {}
-        Some(_) => {
-            warn!(
-                "devlog: local ref `{ref_name}` diverged from `{remote}`; updating to fetched commit `{remote_oid}`"
-            );
-            git_checked(launcher, repo, &["update-ref", ref_name, &remote_oid])?;
-        }
-    }
-    Ok(())
+    Ok(paths.lines().any(|path| Path::new(path).exists()))
 }
 
-fn switch_to_saved_branch(
+fn switch_to_saved_checkout(
     launcher: &Launcher,
     repo: &Path,
     remote: Option<&str>,
-    branch: &str,
+    branch: Option<&str>,
+    saved_head: Option<&str>,
+    current_branch: Option<&str>,
 ) -> Result<(), GitError> {
-    let local_ref = format!("refs/heads/{branch}");
-    if let Some(remote) = remote {
-        let _ = git_run(
+    let local_ref = branch.map(|branch| format!("refs/heads/{branch}"));
+    if let Some(local_ref) = local_ref.as_deref() {
+        git_checked(launcher, repo, &["check-ref-format", local_ref])?;
+    }
+    let tracking = if let (Some(branch), Some(local_ref), Some(remote)) =
+        (branch, local_ref.as_deref(), remote)
+    {
+        let _ = git_remote(
             launcher,
             repo,
-            &["fetch", "--no-tags", "--quiet", remote, branch],
-            &[],
-            None,
-            REMOTE_TIMEOUT,
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                remote,
+                local_ref,
+            ],
         );
-        let remote_ref = format!("refs/remotes/{remote}/{branch}");
-        if git_ref_exists(launcher, repo, &remote_ref) {
-            let tracking = format!("{remote}/{branch}");
-            if !git_ref_exists(launcher, repo, &local_ref) {
-                return git_checked(
-                    launcher,
-                    repo,
-                    &["switch", "-c", branch, "--track", &tracking],
-                );
-            }
-            if git_is_ancestor(launcher, repo, &local_ref, &tracking)
-                && git_run(
-                    launcher,
-                    repo,
-                    &["switch", branch],
-                    &[],
-                    None,
-                    LOCAL_TIMEOUT,
-                )
-                .is_ok_and(|out| out.status.success())
+        local_ref_commit(launcher, repo, &format!("refs/remotes/{remote}/{branch}"))?
+    } else {
+        None
+    };
+
+    let saved = saved_head
+        .map(|oid| {
+            let valid_oid =
+                matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit());
+            let mut commit = if valid_oid {
+                local_ref_commit(launcher, repo, oid)?
+            } else {
+                None
+            };
+            if valid_oid
+                && commit.is_none()
+                && let Some(remote) = remote
             {
-                return git_checked(launcher, repo, &["merge", "--ff-only", &tracking]);
+                let _ = git_remote(
+                    launcher,
+                    repo,
+                    &[
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--",
+                        remote,
+                        oid,
+                    ],
+                );
+                commit = local_ref_commit(launcher, repo, oid)?;
             }
-            if git_is_ancestor(launcher, repo, &tracking, &local_ref) {
-                return git_checked(launcher, repo, &["switch", branch]);
-            }
-            return git_checked(launcher, repo, &["switch", "--detach", &tracking]);
+            commit.ok_or_else(|| GitError::CommandFailed {
+                args: "restore workspace".to_owned(),
+                stderr: "saved workspace commit is unavailable".to_owned(),
+            })
+        })
+        .transpose()?;
+
+    let (Some(branch), Some(local_ref)) = (branch, local_ref) else {
+        if let Some(saved) = saved.as_deref()
+            && !git_is_ancestor(launcher, repo, saved, "HEAD")
+        {
+            return git_checked(launcher, repo, &["switch", "--detach", saved]);
+        }
+        return Ok(());
+    };
+
+    let local = local_ref_commit(launcher, repo, &local_ref)?;
+
+    let base = saved
+        .as_deref()
+        .or(local.as_deref())
+        .or(tracking.as_deref())
+        .ok_or_else(|| GitError::CommandFailed {
+            args: "restore workspace".to_owned(),
+            stderr: format!("saved branch `{branch}` is unavailable"),
+        })?;
+    let mut target = base;
+    for candidate in [tracking.as_deref(), local.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if git_is_ancestor(launcher, repo, target, candidate) {
+            target = candidate;
         }
     }
 
-    if git_ref_exists(launcher, repo, &local_ref) {
-        let _ = git_run(
+    if let Some(local) = local.as_deref() {
+        if !git_is_ancestor(launcher, repo, local, target) {
+            return Err(GitError::CommandFailed {
+                args: "restore workspace".to_owned(),
+                stderr: format!("local branch `{branch}` diverges from the saved workspace"),
+            });
+        }
+        if current_branch != Some(branch) {
+            git_checked(launcher, repo, &["switch", "--", branch])?;
+        }
+        if local != target {
+            git_checked(launcher, repo, &["merge", "--ff-only", target])?;
+        }
+        return Ok(());
+    }
+
+    if let Some(remote) = remote
+        && tracking.as_deref() == Some(target)
+    {
+        let upstream = format!("refs/remotes/{remote}/{branch}");
+        return git_checked(
             launcher,
             repo,
-            &["switch", branch],
-            &[],
-            None,
-            LOCAL_TIMEOUT,
+            &["switch", "-c", branch, "--track", &upstream],
         );
     }
-    Ok(())
+    git_checked(launcher, repo, &["switch", "-c", branch, target])
 }
 
 fn cherry_pick_wip_unstaged(
@@ -728,7 +962,7 @@ fn cherry_pick_wip_unstaged(
         });
     }
 
-    let out = git_run(
+    let result = git_run(
         launcher,
         repo,
         &[
@@ -746,7 +980,17 @@ fn cherry_pick_wip_unstaged(
         &[],
         None,
         LOCAL_TIMEOUT,
-    )?;
+    );
+    let out = match result {
+        Ok(out) => out,
+        Err(err) => {
+            abort_wip_cherry_pick(launcher, repo)?;
+            return Ok(RestoreStatus::WipConflict {
+                wip_commit: wip_oid.to_owned(),
+                detail: err.to_string(),
+            });
+        }
+    };
     if out.status.success() {
         git_checked(launcher, repo, &["reset", "--quiet", "HEAD"])?;
         return Ok(RestoreStatus::Restored {
@@ -764,18 +1008,7 @@ fn cherry_pick_wip_unstaged(
             || stdout.contains("nothing to commit")
             || stderr.contains("nothing to commit"));
 
-    let _ = git_run(
-        launcher,
-        repo,
-        &["cherry-pick", "--abort"],
-        &[],
-        None,
-        LOCAL_TIMEOUT,
-    );
-    // `cherry-pick --no-commit` skips writing `CHERRY_PICK_HEAD`, so `--abort` fails to clean up
-    // conflict markers or staged files; resetting to HEAD is safe here because the caller verified
-    // the checkout was clean before invoking `cherry-pick`.
-    git_checked(launcher, repo, &["reset", "--hard", "HEAD"])?;
+    abort_wip_cherry_pick(launcher, repo)?;
     if is_empty_pick {
         return Ok(RestoreStatus::CleanNoWip);
     }
@@ -791,6 +1024,21 @@ fn cherry_pick_wip_unstaged(
         wip_commit: wip_oid.to_owned(),
         detail,
     })
+}
+
+fn abort_wip_cherry_pick(launcher: &Launcher, repo: &Path) -> Result<(), GitError> {
+    let _ = git_run(
+        launcher,
+        repo,
+        &["cherry-pick", "--abort"],
+        &[],
+        None,
+        LOCAL_TIMEOUT,
+    );
+    // `cherry-pick --no-commit` skips writing `CHERRY_PICK_HEAD`, so `--abort` fails to clean up
+    // conflict markers or staged files; resetting to HEAD is safe here because the caller verified
+    // the checkout was clean before invoking `cherry-pick`.
+    git_checked(launcher, repo, &["reset", "--hard", "HEAD"])
 }
 
 fn detect_default_branch(launcher: &Launcher, repo: &Path, remote: Option<&str>) -> Option<String> {
@@ -831,9 +1079,9 @@ fn detect_default_branch(launcher: &Launcher, repo: &Path, remote: Option<&str>)
 }
 
 fn is_default_branch(branch: &str, default_branch: Option<&str>) -> bool {
-    default_branch.is_some_and(|default| branch == default)
-        || branch == "main"
-        || branch == "master"
+    default_branch.map_or(matches!(branch, "main" | "master"), |default| {
+        branch == default
+    })
 }
 
 struct WipPartition {
@@ -908,7 +1156,10 @@ fn classify_wip_path(
             push_unique_path(deleted, rel);
             return;
         }
-        Err(_) => return,
+        Err(_) => {
+            push_unique_path(skipped, rel);
+            return;
+        }
     };
 
     if meta.is_dir() {
@@ -918,13 +1169,14 @@ fn classify_wip_path(
         push_unique_path(skipped, rel);
         return;
     }
-    if meta.is_file()
-        && let Ok(bytes) = fs::read(&full)
-        && let Ok(text) = std::str::from_utf8(&bytes)
-        && contains_secret(text, sorted_secrets)
-    {
-        push_unique_path(skipped, rel);
-        return;
+    if meta.is_file() {
+        match fs::read(&full) {
+            Ok(bytes) if !contains_secret(&bytes, sorted_secrets) => {}
+            _ => {
+                push_unique_path(skipped, rel);
+                return;
+            }
+        }
     }
 
     push_unique_path(existing, rel);
@@ -944,14 +1196,20 @@ fn stage_wip_paths(
     deleted: &[String],
 ) -> Result<(), GitError> {
     for chunk in existing.chunks(PATH_CHUNK_SIZE) {
-        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
-        args.extend(["add", "-f", "--"]);
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
+        args.extend(["--literal-pathspecs", "add", "-f", "--"]);
         args.extend(chunk.iter().map(String::as_str));
         git_checked_env(launcher, repo, &args, env)?;
     }
     for chunk in deleted.chunks(PATH_CHUNK_SIZE) {
-        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
-        args.extend(["rm", "--cached", "--ignore-unmatch", "--"]);
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 5);
+        args.extend([
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "--ignore-unmatch",
+            "--",
+        ]);
         args.extend(chunk.iter().map(String::as_str));
         git_checked_env(launcher, repo, &args, env)?;
     }
@@ -1002,15 +1260,15 @@ fn hash_blob(launcher: &Launcher, repo: &Path, content: &[u8]) -> Result<String,
     run_git_stdin(launcher, repo, &["hash-object", "-w", "--stdin"], content)
 }
 
-fn create_commit(
+fn create_commit<'a>(
     launcher: &Launcher,
     repo: &Path,
     tree: &str,
-    parent: Option<&str>,
+    parents: impl IntoIterator<Item = &'a str>,
     message: &str,
 ) -> Result<String, GitError> {
     let mut args = vec!["commit-tree", tree];
-    if let Some(parent) = parent {
+    for parent in parents {
         args.extend(["-p", parent]);
     }
     args.extend(["-m", message]);
@@ -1135,7 +1393,20 @@ fn run_git_stdin(
 }
 
 fn git_stdout(launcher: &Launcher, repo: &Path, args: &[&str]) -> Result<String, GitError> {
-    let output = git_run(launcher, repo, args, &[], None, LOCAL_TIMEOUT)?;
+    git_output(launcher, repo, args, LOCAL_TIMEOUT)
+}
+
+fn git_remote(launcher: &Launcher, repo: &Path, args: &[&str]) -> Result<String, GitError> {
+    git_output(launcher, repo, args, REMOTE_TIMEOUT)
+}
+
+fn git_output(
+    launcher: &Launcher,
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, GitError> {
+    let output = git_run(launcher, repo, args, &[], None, timeout)?;
     if !output.status.success() {
         return Err(GitError::CommandFailed {
             args: args.join(" "),
