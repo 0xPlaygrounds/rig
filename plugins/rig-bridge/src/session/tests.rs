@@ -65,6 +65,8 @@ struct Scripted {
     saves: bool,
     /// Whether a harness started on a saved session finds none.
     forgets: bool,
+    /// Optional single-prompt byte cap enforced before launch.
+    opening_prompt_bytes: Option<usize>,
 }
 
 /// Holds a notification stream open on the server at `url` and lists the
@@ -139,6 +141,10 @@ impl Harness for Scripted {
 
     fn retools_saved(&self) -> bool {
         !self.fixed_tools
+    }
+
+    fn opening_prompt_bytes(&self) -> Option<usize> {
+        self.opening_prompt_bytes
     }
 
     fn start(&self, launch: Launch<'_>) -> Result<Running, String> {
@@ -1156,6 +1162,55 @@ async fn a_cold_opening_counts_utf16_units() {
     let history = huge_tool_history("LATEST_USER_CANARY");
     assert!(refused_cold("", &history, 15_000).await);
     assert!(!refused_cold("", &history, 25_000).await);
+}
+
+/// A harness with a single-prompt byte cap refuses an oversized cold opening
+/// with `CONTEXT_OVERFLOW` before launching, even when the model's context
+/// window is much larger (as with Antigravity's ~191 KiB `USER_INPUT` cap).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_respects_harness_opening_prompt_bytes_cap() {
+    let antigravity = crate::acp::Acp(Arc::new(crate::antigravity::Antigravity));
+    assert_eq!(
+        antigravity.opening_prompt_bytes(),
+        Some(crate::antigravity::OPENING_PROMPT_BYTES)
+    );
+
+    let (base, seen, _) = on(
+        Scripted {
+            opening_prompt_bytes: Some(512),
+            ..Scripted::default()
+        },
+        4,
+    );
+    let model = Model {
+        vendor: Vendor::Antigravity,
+        model: "gemini-4-neon-high".to_owned(),
+        context_limit: Some(1_000_000),
+        ..base
+    };
+
+    // Over the harness byte cap -> refused with ContextOverflow before launch.
+    let big = [
+        Message::user("x".repeat(400)),
+        Message::assistant("y".repeat(400)),
+        Message::user("LATEST_PROMPT"),
+    ];
+    let outcome = reply(&model, asks("", &big)).await.into_outcome().await;
+    let report = outcome.err();
+    assert!(
+        report
+            .as_ref()
+            .is_some_and(|report| report.is_context_overflow()
+                && report.failure_class() == FailureClass::ContextOverflow
+                && !report.is_retryable()),
+        "{report:?}"
+    );
+    assert!(prompts(&seen).is_empty(), "no harness started over cap");
+
+    // Under the harness byte cap -> starts and answers normally.
+    let small = [Message::user("hello")];
+    assert!(answer(&model, asks("", &small)).await.is_some());
+    assert_eq!(prompts(&seen).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

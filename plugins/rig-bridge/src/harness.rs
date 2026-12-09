@@ -492,6 +492,15 @@ pub(crate) trait Harness: Send + Sync + 'static {
     fn changes_effort(&self) -> bool {
         false
     }
+
+    /// Maximum byte size of the first prompt sent to open a new session, when
+    /// the underlying CLI silently truncates single prompts past a smaller
+    /// ceiling than the model's context window. An opening over this limit is
+    /// refused with `CONTEXT_OVERFLOW` before launch so compaction can shrink
+    /// the conversation instead of losing the tail and latest user message.
+    fn opening_prompt_bytes(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The note on a program that shows the tool Rig calls `read` as `shown`

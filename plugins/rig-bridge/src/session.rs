@@ -700,10 +700,17 @@ impl Model {
     }
 
     /// A new session, sent the whole of `history` as its first prompt. One
-    /// that would not fit the model ([`replay_budget`]) is refused as an
-    /// overflow before any harness starts: none of it is left out.
+    /// that would not fit the model ([`replay_budget`]) or the harness's
+    /// single-prompt byte limit ([`Harness::opening_prompt_bytes`]) is refused
+    /// as an overflow before any harness starts: none of it is left out.
     async fn start(&self, setup: Setup, history: &[Arc<Message>]) -> Result<Session, ErrorReport> {
         let prompt = opening(history);
+        if let Some(max_bytes) = self.harness.opening_prompt_bytes() {
+            let bytes = opening_bytes(&prompt);
+            if bytes > max_bytes {
+                return Err(too_long_bytes(bytes, max_bytes));
+            }
+        }
         let tokens = opening_tokens((&self.system(&setup), &setup.tools), &prompt);
         let budget = replay_budget(self.context_limit);
         if tokens > budget {
@@ -1712,6 +1719,28 @@ pub(crate) fn replay_budget(context_limit: Option<u32>) -> u64 {
     context_limit
         .filter(|&limit| limit > 0)
         .map_or(FALLBACK_CONTEXT_TOKENS, u64::from)
+}
+
+/// Total UTF-8 text bytes carried by an opening prompt.
+fn opening_bytes(prompt: &[Part]) -> usize {
+    prompt
+        .iter()
+        .map(|part| match part {
+            Part::Text(text) => text.len(),
+            Part::Image { .. } => 0,
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+/// The refusal of an opening whose text exceeds a harness's single-prompt byte
+/// ceiling: an overflow, which compaction answers by shortening the
+/// conversation before the call is sent again.
+fn too_long_bytes(bytes: usize, max_bytes: usize) -> ErrorReport {
+    failure(format!(
+        "the conversation is too long to open a new session with: {bytes} bytes, over \
+         the harness's single-prompt limit of {max_bytes}"
+    ))
+    .with_code(CONTEXT_OVERFLOW)
 }
 
 /// The refusal of an opening of about `tokens` over the `budget`: an
