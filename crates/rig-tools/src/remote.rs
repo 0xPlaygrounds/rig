@@ -591,13 +591,13 @@ impl Workspace for Remote {
     /// filled with `bytes` and, once it holds all of them and the file is
     /// hashed `held` again, moved over it; otherwise the file is sent back.
     /// A machine with neither `sha256sum` nor `shasum` refuses with
-    /// [`ErrorKind::Unsupported`] rather than writing unguarded. With no `held`, a new file is filled beside the name and
-    /// linked to it (`ln`), which never replaces a file that appeared
-    /// meanwhile, and a directory that took the name is refused, with the
-    /// link `ln` made in it removed; where `ln` cannot link, the name is
-    /// claimed with `set -C`, which refuses an existing file, and the text
-    /// copied in, the file it claimed removed when the copy fails. A file
-    /// there is sent back.
+    /// [`ErrorKind::Unsupported`] rather than writing unguarded. With no
+    /// `held`, a new file is filled beside the name and linked to it (`ln`),
+    /// which never replaces a file that appeared meanwhile, and a directory
+    /// that took the name is refused, with the link `ln` made in it removed;
+    /// where `ln` cannot link, the name is claimed with `set -C`, which
+    /// refuses an existing file, and the text copied in, the file it claimed
+    /// removed when the copy fails. A file there is sent back.
     fn write_if(
         &self,
         path: &Path,
@@ -630,9 +630,15 @@ impl Workspace for Remote {
             "p={}; [ -L \"$p\" ] && {{ readlink -- \"$p\" >&2; exit {A_LINK}; }}; \
              [ -f \"$p\" ] || {{ [ -e \"$p\" ] && exit {NOT_A_FILE}; exit {NOT_FOUND}; }}; \
              [ -w \"$p\" ] || exit {READ_ONLY}; \
-             held() {{ h=$({{ sha256sum || shasum -a 256; }} < \"$p\" 2>/dev/null); \
-             [ -n \"$h\" ] || exit {NO_HASH}; [ \"${{h%% *}}\" = {} ]; }}; \
-             back() {{ wc -c < \"$p\" && head -c {MAX_FILE_BYTES} -- \"$p\"; }}; \
+             if sha256sum </dev/null >/dev/null 2>&1; then hash() {{ sha256sum; }}; \
+             elif shasum -a 256 </dev/null >/dev/null 2>&1; then hash() {{ shasum -a 256; }}; \
+             else exit {NO_HASH}; fi; \
+             held() {{ [ ! -L \"$p\" ] && h=$(hash < \"$p\" 2>/dev/null) && \
+             [ -n \"$h\" ] && [ \"${{h%% *}}\" = {} ]; }}; \
+             back() {{ [ -f \"$p\" ] && [ ! -L \"$p\" ] || \
+             {{ if [ -e \"$p\" ] || [ -L \"$p\" ]; then exit {NOT_A_FILE}; \
+             else exit {NOT_FOUND}; fi; }}; \
+             wc -c < \"$p\" && head -c {MAX_FILE_BYTES} -- \"$p\"; }}; \
              held || {{ back; exit; }}; \
              t=$(mktemp \"$(dirname -- \"$p\")/.rig-write.XXXXXX\") || exit 1; \
              cp -p -- \"$p\" \"$t\" && cat > \"$t\" && [ $(wc -c < \"$t\") -eq {size} ] || \
