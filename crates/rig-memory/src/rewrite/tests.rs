@@ -323,7 +323,9 @@ fn a_rewrite_sets_aside_every_torn_tail_once_every_log_reads() {
 
 /// A 200-byte log name fits `<log>.jsonl` on a 255-byte filesystem component
 /// limit, while `<log>-<sha256>.part` would exceed it. Setting aside its
-/// torn first header on `DirStore` uses a subdirectory so rewrite succeeds.
+/// torn first header on `DirStore` uses `recovered/long/<log>/<sha256>.part`,
+/// which also avoids colliding with a flat recovery file whose name matches
+/// a second log's name.
 #[cfg(feature = "fs")]
 #[test]
 fn a_long_log_name_sets_aside_a_torn_first_header_on_dirstore() {
@@ -331,14 +333,22 @@ fn a_long_log_name_sets_aside_a_torn_first_header_on_dirstore() {
     let _ = std::fs::remove_dir_all(&dir);
     let outcome = (|| {
         let store = crate::DirStore::open(&dir)?;
-        let long = "a".repeat(200);
+        let short = "a".repeat(120);
         let first = b"{\"seq\":0,\"sk-1";
-        store.append_log(&long, 0, first)?;
+        let hash = content_hash(first).0;
+        let colliding = format!("{short}-{hash}.part");
+        store.append_log(&short, 0, first)?;
+        store.append_log(&colliding, 0, first)?;
         let rewritten = rewrite(&store, Author::plugin("redact"), &redact())?;
-        let expected = format!("recovered/{long}/{}.part", content_hash(first).0);
-        assert_eq!(rewritten.files, vec![expected.clone()]);
-        assert_eq!(store.read_file(&expected)?, b"{\"seq\":0,\"[R]");
-        assert_eq!(store.read_log(&long)?, b"");
+        let flat = format!("recovered/{short}-{hash}.part");
+        let nested = format!("recovered/long/{colliding}/{hash}.part");
+        let mut expected = vec![flat.clone(), nested.clone()];
+        expected.sort();
+        assert_eq!(rewritten.files, expected);
+        assert_eq!(store.read_file(&flat)?, b"{\"seq\":0,\"[R]");
+        assert_eq!(store.read_file(&nested)?, b"{\"seq\":0,\"[R]");
+        assert_eq!(store.read_log(&short)?, b"");
+        assert_eq!(store.read_log(&colliding)?, b"");
         assert_eq!(Session::read(&store)?.repairs, []);
         Ok::<_, Box<dyn std::error::Error>>(())
     })();
