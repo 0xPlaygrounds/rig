@@ -42,14 +42,8 @@ fn the_main_agent_has_one_unsaved_welcome_kept_current() {
         says.as_ref().map(|says| says.version.as_str()),
         Some(env!("CARGO_PKG_VERSION"))
     );
-    assert_eq!(says.and_then(|says| says.model), None);
 
-    let Some(agent_entity) = agent else {
-        return;
-    };
-    app.world_mut()
-        .entity_mut(agent_entity)
-        .insert(ModelChoice("acme/fast".to_owned()));
+    app.insert_resource(ProjectRoot("/work/parser".into()));
     app.update();
     app.update();
     let shown = welcomes(&app, agent);
@@ -61,18 +55,16 @@ fn the_main_agent_has_one_unsaved_welcome_kept_current() {
     assert_eq!(again, id);
     let says: Option<Welcome> = serde_json::from_value(aside.value.clone()).ok();
     assert_eq!(
-        says.and_then(|says| says.model).as_deref(),
-        Some("acme/fast")
+        says.map(|says| says.directory).as_deref(),
+        Some("/work/parser")
     );
 }
 
 #[cfg(feature = "tui")]
 #[test]
-fn the_welcome_is_the_mark_beside_the_version_model_and_directory() {
+fn the_welcome_is_the_mark_beside_the_version_and_directory() {
     let says = Welcome {
         version: "1.2.3".to_owned(),
-        model: Some("acme/fast".to_owned()),
-        reasoning: "high".to_owned(),
         directory: "~/code/rig".to_owned(),
     };
     let aside = Aside::new(
@@ -81,46 +73,64 @@ fn the_welcome_is_the_mark_beside_the_version_model_and_directory() {
         serde_json::to_value(&says).unwrap_or_default(),
     );
     let (mut app, agent) = start();
-    let Some(agent) = agent else {
-        return;
-    };
-    let id = app
-        .world_mut()
-        .get_mut::<Conversation>(agent)
+    let id = agent
+        .and_then(|agent| app.world_mut().get_mut::<Conversation>(agent))
         .map(|mut conversation| conversation.add_aside(aside.clone()));
     let Some(id) = id else {
         return;
     };
     let theme = rig_tui::Theme::on((0x1c, 0x1c, 0x1c), true);
-    let lines = tui::lines(&rig_tui::AsideRender { id, aside, theme }, true);
-    let rows: Vec<String> = lines.iter().map(ToString::to_string).collect();
-    let row = |at: usize| rows.get(at).map(String::as_str).unwrap_or_default();
-    assert!(
-        row(0).starts_with(" █▙ █▙ █▙  ▟█ ▟█ ▟█") && row(0).ends_with("rig v1.2.3"),
-        "{rows:?}"
+    let rows = |theme| -> Vec<String> {
+        let aside = aside.clone();
+        let lines = tui::lines(&rig_tui::AsideRender { id, aside, theme });
+        lines.iter().map(ToString::to_string).collect()
+    };
+    assert_eq!(
+        rows(theme),
+        [
+            " ▌▖ ▌▖ ▌▖  ▗▐ ▗▐ ▗▐",
+            " ▌█ ▌█ ▌█  █▐ █▐ █▐   rig v1.2.3",
+            " ▌█ ▌█ ▌█  █▐ █▐ █▐   ~/code/rig",
+            " ▌█ ▌█ ▌█  █▐ █▐ █▐",
+            " ▌▘ ▌▘ ▌▘  ▝▐ ▝▐ ▝▐",
+            "",
+        ]
     );
-    assert!(row(1).ends_with("acme/fast · reasoning high"), "{rows:?}");
-    assert!(row(2).ends_with("~/code/rig"), "{rows:?}");
-    // Gray, and a little stronger from the outer panels in.
-    let shades: Vec<_> = tui::mark(1, &theme, None)
-        .iter()
-        .filter_map(|span| span.style.fg)
-        .collect();
-    let gray = |color: &Color| match color {
-        Color::Rgb(r, g, b) if r == g && g == b => Some(*r),
-        _ => None,
+    // With no colors a half cell would leave a hole in the blade.
+    let plain = rows(theme.without_color());
+    assert_eq!(
+        plain.first().map(String::as_str),
+        Some(" █▖ █▖ █▖  ▗█ ▗█ ▗█")
+    );
+}
+
+/// The blades' bodies are the logo's greens, darker outward, the same on
+/// both sides, and other ones on a light terminal.
+#[cfg(feature = "tui")]
+#[test]
+fn the_mark_has_the_logos_colors() {
+    let bodies = |background, truecolor| -> Vec<Color> {
+        let theme = rig_tui::Theme::on(background, truecolor);
+        let spans = tui::mark(1, &theme, None);
+        let bodies = spans.iter().filter(|span| span.content == "█");
+        bodies.filter_map(|span| span.style.fg).collect()
     };
-    let levels: Vec<_> = shades.iter().filter_map(gray).collect();
-    assert_eq!(levels.len(), 6, "{shades:?}");
-    let ([outer, middle, inner, ..], [.., inner_r, middle_r, outer_r]) =
-        (levels.as_slice(), levels.as_slice())
-    else {
-        return;
-    };
-    assert!(outer < middle && middle < inner, "{levels:?}");
-    assert!(
-        (outer, middle, inner) == (outer_r, middle_r, inner_r),
-        "{levels:?}"
+    let (outer, middle, inner) = (
+        Color::Rgb(42, 107, 56),
+        Color::Rgb(28, 138, 28),
+        Color::Rgb(0, 181, 18),
+    );
+    assert_eq!(
+        bodies((0x1c, 0x1c, 0x1c), true),
+        [outer, middle, inner, inner, middle, outer]
+    );
+    assert_eq!(
+        bodies((0xfa, 0xfa, 0xfa), true).first(),
+        Some(&Color::Rgb(24, 67, 31))
+    );
+    assert_eq!(
+        bodies((0x1c, 0x1c, 0x1c), false).first(),
+        Some(&Color::Indexed(22))
     );
 }
 
@@ -132,12 +142,13 @@ fn on_screen(width: u16, animated: bool) -> (App, Option<Entity>) {
     let (mut app, _) = app_on(&MemoryStore::default());
     app.insert_resource(rig_tui::TuiTestScreen::new(width, 30));
     rig_harness_test_support::tui_view(&mut app);
-    app.add_plugins((
-        AgentPlugin,
-        SessionLogPlugin,
-        WelcomePlugin,
-        crate::activity::ActivityPlugin,
-    ));
+    app.insert_resource(ProjectRoot("/work/a project/with a long/path to it".into()))
+        .add_plugins((
+            AgentPlugin,
+            SessionLogPlugin,
+            WelcomePlugin,
+            crate::activity::ActivityPlugin,
+        ));
     if animated {
         app.add_plugins(crate::activity::animation::WorkingAnimationPlugin);
         crate::activity::animation::animate(&mut app);
@@ -152,9 +163,9 @@ fn on_screen(width: u16, animated: bool) -> (App, Option<Entity>) {
 }
 
 /// Steps Bevy's real clock by `after`, runs a frame, and returns the
-/// color of the first cell of each of the mark's three rows on screen.
+/// colors of the blades in each of the mark's rows on screen.
 #[cfg(feature = "tui")]
-fn mark_colors(app: &mut App, after: std::time::Duration) -> Vec<Option<Color>> {
+fn mark_colors(app: &mut App, after: std::time::Duration) -> Vec<Option<Vec<Color>>> {
     app.world_mut()
         .resource_mut::<Time<Real>>()
         .update_with_duration(after);
@@ -167,17 +178,19 @@ fn mark_colors(app: &mut App, after: std::time::Duration) -> Vec<Option<Color>> 
             cells.collect()
         })
         .collect();
-    ["█▙ █▙ █▙", "██ ██ ██", "█▛ █▛ █▛"]
-        .into_iter()
-        .map(|panels| {
-            let row = rows.iter().find(|row| {
-                let text: String = row.iter().map(|cell| cell.symbol()).collect();
-                text.contains(panels)
-            })?;
-            let first = row.iter().find(|cell| cell.symbol() == "█")?;
-            Some(first.fg)
-        })
-        .collect()
+    let first = rows.iter().position(|row| {
+        let text: String = row.iter().map(|cell| cell.symbol()).collect();
+        text.starts_with(" ▌▖ ▌▖ ▌▖")
+    });
+    // The mark's rows, whatever a wrapped line beside them puts between.
+    let blades = rows.iter().skip(first.unwrap_or(rows.len()));
+    let blades = blades.filter(|row| row.get(1).is_some_and(|cell| cell.symbol() == "▌"));
+    let mark = |row: &Vec<&rig_tui::ratatui::buffer::Cell>| -> Option<Vec<Color>> {
+        Some(row.get(1..19)?.iter().map(|cell| cell.fg).collect())
+    };
+    let mut colors: Vec<_> = blades.map(mark).collect();
+    colors.resize(tui::ROWS, None);
+    colors
 }
 
 #[cfg(feature = "tui")]
@@ -189,7 +202,7 @@ fn the_mark_pulses_while_the_agent_works_and_rests_when_idle() {
 #[cfg(feature = "tui")]
 #[test]
 fn the_whole_mark_pulses_when_the_line_beside_it_wraps() {
-    // Too narrow for the line that says there is no model, beside the mark.
+    // Too narrow for the directory beside the mark.
     pulses_while_working(40);
 }
 
@@ -223,7 +236,7 @@ fn pulses_while_working(width: u16) {
     };
     let still = mark_colors(&mut app, crate::activity::animation::STEP);
     assert!(
-        still.len() == 3 && still.iter().all(Option::is_some),
+        still.iter().all(Option::is_some),
         "the whole mark is on screen: {still:?}"
     );
     assert_eq!(
@@ -247,16 +260,14 @@ fn pulses_while_working(width: u16) {
         .map(|_| mark_colors(&mut app, crate::activity::animation::STEP))
         .collect();
     // Every row of the mark pulses, so the mark never looks split.
-    for row in 0..3 {
+    for row in 0..tui::ROWS {
         let shown: Vec<_> = colors
             .iter()
-            .map(|colors| colors.get(row).copied())
+            .map(|colors| colors.get(row).cloned().flatten())
             .collect();
         assert!(
-            shown
-                .iter()
-                .all(|color| color.is_some_and(|color| color.is_some()))
-                && shown.iter().any(|color| *color != still.get(row).copied()),
+            shown.iter().all(Option::is_some)
+                && shown.iter().any(|color| Some(color) != still.get(row)),
             "row {row} of the mark stays on screen and pulses: {shown:?}"
         );
     }

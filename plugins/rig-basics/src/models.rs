@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use bevy_ecs::name::Name;
 use rig_harness::commands::SlashCommand;
 use rig_harness::prelude::*;
-use rig_harness::rig_core::catalog::{Connector, ReasoningSupport};
+use rig_harness::rig_core::catalog::Connector;
 use rig_harness::rig_core::providers::{chatgpt::PROVIDER_NAME, registry::ConnectError};
 use rig_harness::run::{RunStart, RunStartSystems};
 
@@ -41,8 +41,8 @@ pub(crate) struct CanSignIn;
 #[cfg(feature = "tui")]
 pub(crate) fn no_model(sign_in: bool) -> &'static str {
     match sign_in {
-        true => "no model: /login signs in, /model picks one",
-        false => "no model: /model picks one",
+        true => "no model · /login or /model",
+        false => "no model · /model",
     }
 }
 #[cfg(feature = "tui")]
@@ -456,8 +456,9 @@ fn effort(
 /// The text of the agent's reasoning setting as its connected model reads
 /// it back, such as `high` for a budget the model calls that; without a
 /// connection, as any model reads it.
+#[cfg(feature = "tui")]
 pub(crate) fn effort_name(connection: Option<&Connection>, effort: ReasoningSetting) -> String {
-    let any = ReasoningSupport::default();
+    let any = rig_harness::rig_core::catalog::ReasoningSupport::default();
     let reasoning = connection.map_or(&any, |connection| &connection.spec.reasoning);
     reasoning.name_of(effort.0)
 }

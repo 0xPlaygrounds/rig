@@ -255,7 +255,7 @@ struct StatusClock {
 #[cfg(feature = "tui")]
 const CLOCK_AFTER: u64 = 5;
 
-/// Each agent's status, in its status line: green when idle, yellow at
+/// Each agent's status, in its status line: nothing when idle, yellow at
 /// work, after the [`animation`]'s bars when it runs, red waiting to retry. Work that has lasted
 /// [`CLOCK_AFTER`] seconds shows how long, such as `thinking… 1m12s`, so a
 /// silent model does not look frozen.
@@ -292,7 +292,8 @@ fn show_status(
         let wave = wave.unwrap_or_default();
         let elapsed = shown.map_or_else(String::new, |s| format!(" {}", lasted(s)));
         let shown = match &activity.status {
-            ActivityStatus::Idle => STATUS.says("idle", Tone::Green),
+            // An empty item hides it.
+            ActivityStatus::Idle => STATUS.says("", Tone::Plain),
             ActivityStatus::Asking(title) => STATUS.says(format!("asking: {title}"), Tone::Cyan),
             ActivityStatus::Retrying { attempt, seconds } => STATUS.says(
                 format!("retry {attempt}/{} in {seconds}s…", policy.max_retries),

@@ -406,7 +406,7 @@ fn enter_ticks_and_the_list_marks_and_counts_changes_against_the_settings() {
     assert!(detail(&shown, "Welcome").contains("- off"), "{shown:#?}");
     assert!(detail(&shown, "Budget").contains("+ on"), "{shown:#?}");
     assert!(shown.body.contains("2 changes"), "{}", shown.body);
-    assert!(shown.body.contains("Enter ticks"), "{}", shown.body);
+    assert!(shown.body.contains("apply at once"), "{}", shown.body);
     assert_eq!(settings(&home), "", "ticking writes nothing");
 
     // Back as it was: no change is counted.

@@ -13,11 +13,12 @@
 //! ([`AppStatusPartsExt`]) so `/plugins` can show and hide them.
 //!
 //! The default plugins' items, as name (order, keep), place a new item
-//! among them. On the left: `session` (10, 2), `title` (20, 14), `model`
-//! (30, always), `reasoning` (40, 12), `status` (50, always), `subagents`
-//! (60, 15), `others` (70, 13), `turn` (80, 11), `reload` (90, 16) and the
-//! view's own `copied` (95, 20). On the right: `tokens` (10, 4), `cache`
-//! (20, 1), `cost` (30, 3), `budget` (35, 6) and `context` (40, 5).
+//! among them. On the left: `session` (10, 2), `title` (20, 14), `status`
+//! (50, always), `hint` (55, 10), `subagents` (60, 15), `others` (70, 13),
+//! `turn` (80, 11), `reload` (90, 16) and the view's own `copied` (95, 20).
+//! On the right: `tokens` (10, 4), `cache` (20, 1), `cost` (30, 3),
+//! `budget` (35, 6), `context` (40, 5), `model` (50, always) and
+//! `reasoning` (60, 12).
 //!
 //! ```no_run
 //! use rig_harness::prelude::*;
@@ -43,7 +44,7 @@ use bevy_ecs::system::SystemParam;
 use bevy_reflect::prelude::*;
 
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::Style;
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use rig_ecs::agent::{ActiveTurn, Agent, TurnOf};
@@ -194,11 +195,11 @@ pub enum Tone {
     /// As the text around it.
     #[default]
     Plain,
-    /// Bold, such as the model.
+    /// Bold, such as when no model is connected.
     Bold,
     /// Dimmed, such as the right side's items.
     Dim,
-    /// Green, such as `idle`.
+    /// Green, such as what a drag copied.
     Green,
     /// Yellow, a warning or work in progress.
     Yellow,
@@ -365,7 +366,7 @@ fn note_drawn(
 
 /// A status line: `agent`'s items (the shown agent's, with `None`),
 /// those of its running turn and the app's, by place, fit to its panel's
-/// width; with no agent, `no agent` where its model would be. It draws in
+/// width; with no agent, `no agent` on the left. It draws in
 /// one row of its [`TuiPanel`]. On an [`Editor`] it is
 /// drawn by the editor instead, in its bottom row,
 /// as the [`StatusLinePlugin`] puts the shown agent's on the main editor.
@@ -480,7 +481,7 @@ impl Piece {
 /// The gap between the pieces on the left, and between the two sides.
 const LEFT_GAP: &str = "  ";
 /// The gap between the pieces on the right.
-const RIGHT_GAP: &str = " ";
+const RIGHT_GAP: &str = " · ";
 
 /// Cuts, then drops, the pieces on the `left` and on the `right`
 /// with the lowest `keep` until both fit `width` with a gap between them:
@@ -489,10 +490,15 @@ const RIGHT_GAP: &str = " ";
 /// edge.
 fn fit(left: &mut Vec<Piece>, right: &mut Vec<Piece>, width: usize) {
     let span = |pieces: &[Piece], gap: &str| {
-        pieces.iter().map(Piece::width).sum::<usize>() + pieces.len().saturating_sub(1) * gap.len()
+        pieces.iter().map(Piece::width).sum::<usize>()
+            + pieces.len().saturating_sub(1) * gap.width()
     };
     loop {
-        let separator = if right.is_empty() { 0 } else { LEFT_GAP.len() };
+        let separator = if left.is_empty() || right.is_empty() {
+            0
+        } else {
+            LEFT_GAP.len()
+        };
         let used = span(left, LEFT_GAP) + separator + span(right, RIGHT_GAP);
         let Some(over) = used.checked_sub(width).filter(|over| *over > 0) else {
             return;
@@ -528,7 +534,7 @@ fn join(pieces: Vec<Piece>, gap: &'static str) -> Line<'static> {
     let mut spans = Vec::with_capacity(pieces.len() * 2);
     for (index, piece) in pieces.into_iter().enumerate() {
         if index > 0 {
-            spans.push(Span::from(gap));
+            spans.push(Span::from(gap).dim());
         }
         spans.extend(piece.line.spans);
     }

@@ -201,7 +201,7 @@ asks whether to rebuild the agent now or at the next start.";
             on rig_basics::BasicCommandsPlugin, "rig-basics", "Help and quit", [], None,
                 "/help and /quit.";
             on rig_basics::welcome::WelcomePlugin, "rig-basics", "Welcome", [], None,
-                "The welcome at the top of the transcript: rig's mark, its version, the model and \
+                "The welcome at the top of the transcript: rig's mark, its version and \
 the project's directory. Never sent to the model.";
             off rig_inspect::InspectPlugin, "rig-inspect", "Inspect tool", [], None,
                 "The inspect tool, with which the agent reads its own running world through Bevy \
@@ -219,9 +219,9 @@ agent answers -p or what is piped in, and says so when started on a terminal.";
 session spends. Off, that row stays empty. [status] hide in settings.toml names the \
 parts it leaves out, such as [\"cost\", \"cache\"].";
             on rig_tui::hints::KeyHintsPlugin, "rig-tui", "Key hints", [], None,
-                "The keys an empty input lists over its text: Enter sends, / commands, @ files \
-and the rest, or while a turn runs, Enter steers and Esc stops. Off, that row is empty; \
-the keys out of a question, a panel or an earlier prompt still show.";
+                "The key hint in the status line (? for shortcuts, or esc to interrupt while a \
+turn runs), and the shortcuts panel ? opens under an empty input. Off, neither shows and ? is \
+typed; the keys out of a question, a panel or an earlier prompt still show.";
             on rig_tui::title::TerminalTitlePlugin, "rig-tui", "Terminal title", [], None,
                 "The terminal's title (rig · working, needs you, error or idle) and the prompt \
 marks around each turn that let a terminal jump between prompts; [title] \

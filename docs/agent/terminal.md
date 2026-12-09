@@ -19,8 +19,10 @@ The input takes several lines.
 | Alt+Up | Selects an earlier message or tool call |
 | PageUp, PageDown, Shift+Up/Down | Scroll the transcript |
 | Esc | Stops the running turn |
+| `?` on an empty input | Shows the main shortcuts under the input. Any key hides them |
 
-`/help` lists the commands.
+`/help` lists the commands. To send a message that starts with `?`, type a
+space first or paste it.
 
 ## Prompt history
 
@@ -36,8 +38,8 @@ shown conversation's first. They are kept in
   or press Tab. While a turn runs, Tab queues it.
 - Text you drop without sending goes into the history, so Up brings it
   back. That covers Ctrl+C and sending an earlier prompt in its place.
-- While an earlier prompt is shown, the input's top row says "An earlier
-  prompt · Down back to your draft" (or "to an empty input").
+- While an earlier prompt is shown, the input's top row says "earlier
+  prompt · ↓ to return to your draft" (or "↓ to go back" with no draft).
 
 While [redaction](sessions.md#redaction) is on, every prompt Up brings back,
 sent or not, shows its secrets and placeholders as `[REDACTED]`, and sending
@@ -67,18 +69,23 @@ picked from a list or run by a key only shows the reason.
 
 ## The status line
 
-While nothing is typed, the input's top row shows the keys and its bottom
-row shows the status line:
+The input's bottom row shows the status line. On the left:
 
-- the model and the reasoning setting,
 - what the agent is doing, and for how long
-  ([If rig seems stuck](context.md#if-rig-seems-stuck)),
+  ([If rig seems stuck](context.md#if-rig-seems-stuck)); nothing while it is
+  idle,
+- `? for shortcuts` while nothing is typed, or `esc to interrupt` while a
+  turn runs.
+
+On the right:
+
 - the shown agent's tokens, its helpers' included: uncached input, output
   and cache reads (`/usage` shows cache writes and reasoning),
 - its cost: the provider's figure, else the catalog's list price, with `+`
   when some calls had no price,
 - the context in use against the model's window. After a compaction it shows
-  `?` until the next reply measures it (`ctx ?/1.0M`).
+  `?` until the next reply measures it (`ctx ?/1.0M`),
+- the model, and the reasoning setting unless it is the model's default.
 
 `/usage` breaks them down.
 
@@ -96,10 +103,11 @@ what the agent is doing.
 hide = ["cost", "cache"]
 ```
 
-The parts rig draws are `session`, `title` (a subagent's name), `model`,
-`reasoning`, `status` (what the agent is doing), `subagents`, `others`
+The parts rig draws are `session`, `title` (a subagent's name), `status`
+(what the agent is doing), `hint` (the key hint), `subagents`, `others`
 (other agents at work), `turn` (what the running turn spent), `reload`,
-`copied`, `tokens`, `cache`, `cost`, `budget` and `context`.
+`copied`, `tokens`, `cache`, `cost`, `budget`, `context`, `model` and
+`reasoning`.
 
 - Another plugin's parts are hidden by their names in the same way. A name
   nothing draws does nothing.
@@ -126,7 +134,7 @@ drawn.
 
 | Plugin | What it does |
 | --- | --- |
-| Key hints, `rig_tui::hints::KeyHintsPlugin` | Lists the keys in the top row. Disabled, that row is empty, but a question's keys and a panel's "Esc gives them back" still show. |
+| Key hints, `rig_tui::hints::KeyHintsPlugin` | Shows the key hint in the status line, and the shortcuts on `?`. Disabled, neither shows and `?` is typed. A question's keys and a panel's "esc to return to the input" still show. |
 | Sticky prompt, `rig_tui::sticky::StickyPromptPlugin`, on by default | Pins your most recent message over the top row of the transcript whenever it has scrolled off screen, and hides it again once that message is visible. |
 | Working animation, `rig_basics::activity::animation::WorkingAnimationPlugin` | While the agent works, a small wave of six bars moves before what it is doing, and rig's mark in the welcome at the top of the transcript pulses with it. |
 

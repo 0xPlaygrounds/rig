@@ -232,8 +232,8 @@ The line under the input is a plugin of its own,
   `PINNED` being the part's `StatusItem`.
 - A part drawn without one shows in `/plugins` by its name once it is drawn.
 
-Two more parts of the view are plugins of their own: the key list over an
-empty input, `rig_tui::hints::KeyHintsPlugin`, and the sticky prompt bar that
+Two more parts of the view are plugins of their own: the key hint and
+`?` shortcuts panel, `rig_tui::hints::KeyHintsPlugin`, and the sticky prompt bar that
 pins the most recent off-screen user message over the top row of a transcript
 pane, `rig_tui::sticky::StickyPromptPlugin`. Code that adds
 `rig_tui::TuiPlugin` itself gets the view without them; `rig_tui::TuiPlugins`

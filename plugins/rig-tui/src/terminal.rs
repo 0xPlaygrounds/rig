@@ -343,6 +343,15 @@ pub(crate) fn has_screen(tui: Option<Res<Tui>>, test: Option<Res<TuiTestScreen>>
     tui.is_some() || test.is_some()
 }
 
+/// Keeps [`TerminalSize`] matching the test screen when one is inserted or
+/// resized.
+pub(crate) fn sync_test_size(test: Option<Res<TuiTestScreen>>, mut screen: ResMut<TerminalSize>) {
+    if let Some(test) = test.filter(|test| test.is_changed()) {
+        let size = test.size();
+        screen.set_if_neq(TerminalSize(Rect::new(0, 0, size.width, size.height)));
+    }
+}
+
 impl Drop for Tui {
     fn drop(&mut self) {
         self.leave(self.keep_screen).ok();

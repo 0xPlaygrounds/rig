@@ -374,7 +374,7 @@ fn a_refused_command_typed_again_after_ctrl_c_is_refused_again() {
 fn a_refused_command_names_the_model_only_when_one_is_connected() {
     let why = "Unknown command /zzzfoo.";
     assert_eq!(view::refused_notice(why, false), why);
-    let said = "Unknown command /zzzfoo. Enter sends it to the model as it is.";
+    let said = "Unknown command /zzzfoo. Press Enter again to send it as a message.";
     assert_eq!(view::refused_notice(why, true), said);
 }
 

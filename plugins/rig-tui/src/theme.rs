@@ -160,6 +160,19 @@ impl Theme {
         Color::Indexed(232 + step)
     }
 
+    /// `on_dark` or `on_light`, by the terminal's background, or color
+    /// `indexed` of the 256 without 24-bit color.
+    pub fn hue(&self, on_dark: Rgb, on_light: Rgb, indexed: u8) -> Color {
+        if !self.truecolor {
+            return Color::Indexed(indexed);
+        }
+        let (r, g, b) = match lightness(self.background) < 0.5 {
+            true => on_dark,
+            false => on_light,
+        };
+        Color::Rgb(r, g, b)
+    }
+
     /// The same theme with no colors, as with `NO_COLOR`.
     pub fn without_color(self) -> Self {
         Self {

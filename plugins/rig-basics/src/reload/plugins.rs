@@ -554,10 +554,9 @@ fn list(commands: &mut Commands, tree: Tree, on: &[bool], agent: Entity, at: usi
     list.observe(leave);
 }
 
-/// The list's body: its keys and how many rows `on` changes.
+/// The list's body: when its changes apply, and how many rows `on` changes.
 fn body(tree: &Tree, on: &[bool]) -> String {
-    let keys = "Enter ticks or unticks a plugin or a branch, → and ← open and close branches, \
-                Esc leaves, type to find. Status line parts apply at once.";
+    let keys = "Changes to status line parts apply at once.";
     match tree.changed(on) {
         0 => format!("{keys} Nothing is written until you leave."),
         1 => format!("{keys} 1 change: leaving asks whether to reload now or later."),
@@ -1376,7 +1375,7 @@ fn ask(
             }
         }
     };
-    lines.push("Esc goes back to the list.".to_owned());
+    lines.push("Press Esc to go back to the list.".to_owned());
     let title = match tree.changed(&on) {
         1 => "1 plugin change".to_owned(),
         count => format!("{count} plugin changes"),

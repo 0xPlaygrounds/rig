@@ -76,7 +76,7 @@ fn left() -> Vec<Piece> {
         piece(2, "my session", 0),
         piece(ALWAYS, "deepseek/deepseek-flash", 0),
         piece(12, "reasoning default", 0),
-        piece(ALWAYS, "thinking… (Esc stops)", 0),
+        piece(ALWAYS, "thinking… 12s", 0),
         piece(15, "2 subagents working", 0),
     ]
 }
@@ -94,12 +94,12 @@ fn meter() -> Vec<Piece> {
 #[test]
 fn the_meter_shrinks_before_the_status() {
     let (mut left, mut right) = (left(), meter());
-    fit(&mut left, &mut right, 86);
-    let (status, usage) = (text(&left, "  "), text(&right, " "));
+    fit(&mut left, &mut right, 78);
+    let (status, usage) = (text(&left, "  "), text(&right, " · "));
     // The meter goes, and the session's name with it.
     assert_eq!(
         status,
-        "deepseek/deepseek-flash  reasoning default  thinking… (Esc stops)  2 subagents working"
+        "deepseek/deepseek-flash  reasoning default  thinking… 12s  2 subagents working"
     );
     assert!(usage.is_empty(), "{usage}");
 }
@@ -113,14 +113,17 @@ fn cache_and_a_long_session_name_go_before_what_the_session_spends() {
         piece(ALWAYS, "idle", 0),
     ];
     let mut right = meter();
-    // "model  idle" is 11 wide; the gap 2; tokens, cost and context 34.
-    fit(&mut left, &mut right, 47);
+    // "model  idle" is 11 wide; the gap 2; tokens, cost and context 38.
+    fit(&mut left, &mut right, 51);
     assert_eq!(left.len(), 2);
-    assert_eq!(text(&right, " "), "↑5.4k ↓1.2k $0.012 ctx 30k/1M (3%)");
+    assert_eq!(
+        text(&right, " · "),
+        "↑5.4k ↓1.2k · $0.012 · ctx 30k/1M (3%)"
+    );
     // Then the cost.
-    fit(&mut left, &mut right, 40);
+    fit(&mut left, &mut right, 42);
     assert_eq!(text(&left, "  "), "model  idle");
-    assert_eq!(text(&right, " "), "↑5.4k ↓1.2k ctx 30k/1M (3%)");
+    assert_eq!(text(&right, " · "), "↑5.4k ↓1.2k · ctx 30k/1M (3%)");
 }
 
 #[test]
@@ -152,10 +155,16 @@ fn the_model_and_status_always_stay() {
     let (mut left, mut right) = (left(), meter());
     fit(&mut left, &mut right, 10);
     assert!(right.is_empty());
-    assert_eq!(
-        text(&left, "  "),
-        "deepseek/deepseek-flash  thinking… (Esc stops)"
-    );
+    assert_eq!(text(&left, "  "), "deepseek/deepseek-flash  thinking… 12s");
+}
+
+#[test]
+fn when_the_left_is_empty_the_right_uses_the_whole_width() {
+    let mut left = Vec::new();
+    let mut right = vec![piece(4, "↑5k ↓1k", 0), piece(3, "$0.01", 0)];
+    let exact = "↑5k ↓1k · $0.01".len();
+    fit(&mut left, &mut right, exact);
+    assert_eq!(text(&right, " · "), "↑5k ↓1k · $0.01");
 }
 
 #[test]

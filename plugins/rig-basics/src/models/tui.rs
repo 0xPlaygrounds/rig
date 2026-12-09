@@ -1,6 +1,7 @@
 //! The terminal view's part: `/model`'s completions, and each agent's model
 //! and reasoning setting in its status line.
 
+use rig_core::completion::Reasoning;
 use rig_harness::prelude::*;
 use rig_tui::{
     AppStatusPartsExt, CompletionSource, Editor, MainEditor, Side, StatusItem, StatusItems,
@@ -11,9 +12,9 @@ use super::pick::catalog;
 use super::{ModelItem, ModelLabel, effort_name};
 
 /// Where the model is: always shown.
-const MODEL: StatusItem = StatusItem::new("model", Side::Left, 30, u8::MAX);
-/// Where the reasoning setting is.
-const REASONING: StatusItem = StatusItem::new("reasoning", Side::Left, 40, 12);
+const MODEL: StatusItem = StatusItem::new("model", Side::Right, 50, u8::MAX);
+/// Where the reasoning setting is, after the model.
+const REASONING: StatusItem = StatusItem::new("reasoning", Side::Right, 60, 12);
 
 pub(super) fn add(app: &mut App) {
     app.add_systems(PostUpdate, show.in_set(StatusSystems::Show))
@@ -76,7 +77,8 @@ fn complete_models(
 }
 
 /// Each agent's model, its [`ModelLabel`] or else its choice, and its
-/// reasoning setting, when one of them changed.
+/// reasoning setting unless it is the model's default, when one of them
+/// changed. Without a model, how to get one.
 fn show(
     mut agents: Query<(
         Option<&ModelChoice>,
@@ -101,13 +103,20 @@ fn show(
         let Ok((model, label, &effort, connection, mut items)) = agents.get_mut(agent) else {
             continue;
         };
-        let model = match (label, model) {
-            (Some(label), _) => &label.0,
-            (None, Some(model)) => &model.0,
-            (None, None) => super::no_model(sign_in.is_some()),
+        let Some(model) = label.map(|label| &label.0).or(model.map(|model| &model.0)) else {
+            items.show(MODEL.says(super::no_model(sign_in.is_some()), Tone::Bold));
+            items.hide(REASONING.name);
+            continue;
         };
-        items.show(MODEL.says(model, Tone::Bold));
-        let effort = effort_name(connection, effort);
-        items.show(REASONING.says(format!("reasoning {effort}"), Tone::Dim));
+        items.show(MODEL.says(model, Tone::Plain));
+        let name = effort_name(connection, effort);
+        let says = match effort.0 {
+            // An empty item hides it.
+            None => String::new(),
+            Some(Reasoning::Effort(_)) => name,
+            // `off` or a number of tokens alone would not say of what.
+            Some(_) => format!("reasoning {name}"),
+        };
+        items.show(REASONING.says(says, Tone::Dim));
     }
 }

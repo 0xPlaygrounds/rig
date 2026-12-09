@@ -69,9 +69,8 @@ key may be there for other tools.
 
 The pick lands once the start is over, after MCP servers start and ChatGPT
 says which models your account may use. A model you pick meanwhile stays.
-With no model to reach, the terminal view shows
-"no model: /login signs in, /model picks one", or only the `/model` half
-with the sign-in plugin off.
+With no model to reach, the status line shows `no model · /login or /model`,
+or `no model · /model` with the sign-in plugin off.
 
 ## API keys
 
