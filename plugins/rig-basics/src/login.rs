@@ -453,11 +453,20 @@ fn on_logout(
     if named.is_empty() {
         let signed_in = session.file.is_file().then_some((TITLE, PROVIDER));
         match keys::logout_picker(agent, signed_in, &keys) {
-            Some(picker) => {
+            Ok(Some(picker)) => {
                 commands.spawn(picker);
             }
-            None => {
+            Ok(None) => {
                 notices.write(Notice::info(agent, keys::NOTHING_STORED));
+            }
+            Err(why) => {
+                notices.write(Notice::error(
+                    agent,
+                    format!(
+                        "Could not list the saved keys in {}: {why}",
+                        keys.dir().display()
+                    ),
+                ));
             }
         }
         return;

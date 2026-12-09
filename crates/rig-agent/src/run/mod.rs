@@ -68,7 +68,7 @@ pub use streamed::{
 
 enum ValidatedInvalidToolCallAction {
     Retry { feedback: String },
-    Repair { tool_name: String },
+    Repair { tool_name: ToolName },
     Skip { reason: String },
 }
 
@@ -1209,13 +1209,12 @@ impl AgentRun {
                     Ok(ValidatedInvalidToolCallAction::Retry { feedback })
                 }
             }
-            InvalidToolCallAction::Repair { tool_name } => {
-                if policy.allows(&tool_name) {
-                    Ok(ValidatedInvalidToolCallAction::Repair { tool_name })
-                } else {
-                    Err(unknown(tool_name))
+            InvalidToolCallAction::Repair { tool_name } => match ToolName::new(tool_name.clone()) {
+                Ok(name) if policy.allows(&tool_name) => {
+                    Ok(ValidatedInvalidToolCallAction::Repair { tool_name: name })
                 }
-            }
+                _ => Err(unknown(tool_name)),
+            },
             InvalidToolCallAction::Stop { reason } => Err(self.cancel_error(reason)),
             InvalidToolCallAction::Skip { reason } => {
                 if policy.forbids_calls() {
@@ -1287,7 +1286,6 @@ impl AgentRun {
             ValidatedInvalidToolCallAction::Repair { tool_name } => {
                 if let Some(AssistantContent::ToolCall(tool_call)) =
                     resolving.turn.items.get_mut(resolving.next_index)
-                    && let Ok(tool_name) = ToolName::new(tool_name)
                 {
                     tool_call.function.name = tool_name;
                 }
@@ -1584,7 +1582,9 @@ impl AgentRun {
                 self.abandon_streamed_turn(partial, invalid, feedback, !recorded)
             }
             ValidatedInvalidToolCallAction::Repair { tool_name } => {
-                Ok(StreamedResolution::Repaired { tool_name })
+                Ok(StreamedResolution::Repaired {
+                    tool_name: tool_name.into(),
+                })
             }
             ValidatedInvalidToolCallAction::Skip { reason } => {
                 self.abandon_streamed_turn(partial, invalid, reason, !recorded)
