@@ -154,6 +154,9 @@ jobs:
           # The repository-repair tests format proposed patches.
           components: rustfmt
           alsa: "true"
+          target: wasm32-unknown-unknown
+      - name: Install the Rust code-mode compiler sandbox
+        run: sudo apt-get install -y bubblewrap
       # The all-features dependency graph, saved by this job on push to
       # main and shared with the doctests.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1

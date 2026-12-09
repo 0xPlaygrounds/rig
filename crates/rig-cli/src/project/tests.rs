@@ -100,6 +100,10 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     assert!(manifest.contains("\nrig-tui = "), "{manifest}");
     assert!(!manifest.contains("\nrig-steel = "), "off: {manifest}");
     assert!(
+        !manifest.contains("\nrig-rust-codemode = "),
+        "off: {manifest}"
+    );
+    assert!(
         manifest.contains("default-features = false, features = [\"tui\"] }\n"),
         "{manifest}"
     );
@@ -108,6 +112,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
         assert!(used.contains(name), "{name} is used");
     }
     assert!(!used.contains("rig-steel") && !used.contains("rig-agent"));
+    assert!(!used.contains("rig-rust-codemode"));
     let patch = rig_patch(&checkout, &used);
     assert_eq!(patch.lines().count(), used.len() + 1);
     let tui = quoted_path(&checkout.join("plugins/rig-tui"));
