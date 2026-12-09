@@ -46,7 +46,7 @@ impl ErrorReport {
 
     /// Whether this report says the request does not fit the model's
     /// context window: agrees with [`Self::failure_class`] being
-    /// [`FailureClass::ContextOverflow`].
+    /// [`crate::error::FailureClass::ContextOverflow`].
     pub fn is_context_overflow(&self) -> bool {
         self.failure_class() == crate::error::FailureClass::ContextOverflow
     }
