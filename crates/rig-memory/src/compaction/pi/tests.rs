@@ -402,7 +402,9 @@ fn sized(window: u32, output: Option<u32>) -> Option<ModelSpec> {
 fn the_summary_input_budget_leaves_room_for_the_summary() {
     for window in [5_000, 17_000, 40_000, 200_000, 1_000_000, u32::MAX] {
         for output in [None, Some(2_000), Some(32_000), Some(u32::MAX)] {
-            let Some(spec) = sized(window, output) else {
+            let spec = sized(window, output);
+            assert!(spec.is_some(), "the catalog lists the vendor");
+            let Some(spec) = spec else {
                 return;
             };
             let mut last = u64::MAX;
@@ -428,6 +430,95 @@ fn the_summary_input_budget_leaves_room_for_the_summary() {
     let vendor = rig_core::providers::registry::ProviderId::catalog("anthropic");
     let unknown = vendor.map(|vendor| ModelSpec::new(vendor, "test"));
     assert!(unknown.is_some_and(|spec| summary_input_budget(&spec, 0).is_none()));
+    // With no window but a known input limit, the limit bounds the input.
+    let limited = unknown_window_with_input_limit(50_000);
+    assert_eq!(
+        limited.and_then(|spec| summary_input_budget(&spec, 700)),
+        Some(49_300)
+    );
+}
+
+/// A spec whose window is not known but whose input limit is `limit`.
+fn unknown_window_with_input_limit(limit: u32) -> Option<ModelSpec> {
+    let vendor = rig_core::providers::registry::ProviderId::catalog("anthropic")?;
+    Some(ModelSpec::new(vendor, "test").with_max_input_tokens(limit))
+}
+
+/// A long part is cut while short ones stay whole: the cut leaves every part within a common
+/// length, never a short part replaced by a note longer than it.
+#[test]
+fn serialize_bounded_cuts_long_parts_and_keeps_short_ones_whole() {
+    // Ten parts of 40 characters and one of 1000.
+    let short = |at: usize| Message::user(format!("short {at:02} {}", "s".repeat(23)));
+    let mut messages: Vec<Message> = (0..10).map(short).collect();
+    let long = format!("LONG-HEAD {} LONG-TAIL", "l".repeat(972));
+    messages.push(Message::user(long));
+    let budget = 143;
+    let text = serialize_bounded(&messages, budget);
+    assert!(provider_tokens(chars(&text)) <= budget, "{text}");
+    for at in 0..10 {
+        let whole = serialize_conversation(&[short(at)]);
+        assert!(text.contains(&whole), "{at}: {text}");
+    }
+    assert!(
+        text.contains("LONG-HEAD") && text.contains("LONG-TAIL"),
+        "{text}"
+    );
+    assert!(text.contains("characters truncated"), "{text}");
+}
+
+/// Parts too many for even their notes are cut as one text, keeping the real head and tail of
+/// the conversation rather than notes.
+#[test]
+fn serialize_bounded_cuts_too_many_parts_as_one_text() {
+    let messages: Vec<Message> = (0..100)
+        .map(|at| Message::user(format!("message {at:03}")))
+        .collect();
+    let budget = 100;
+    let text = serialize_bounded(&messages, budget);
+    assert!(provider_tokens(chars(&text)) <= budget, "{text}");
+    assert!(text.starts_with("[User]: message 000"), "{text}");
+    assert!(text.ends_with("[User]: message 099"), "{text}");
+}
+
+/// Messages with nothing to serialize before one over the budget join its chunk, so no chunk
+/// serializes to nothing.
+#[test]
+fn fit_prefix_keeps_leading_empty_messages_with_the_next() {
+    let image = Message::User {
+        content: vec![UserContent::image_base64(
+            "cG5n",
+            Some(rig_core::message::ImageMediaType::PNG),
+            None,
+        )],
+    };
+    let messages = [
+        Message::system(""),
+        image,
+        Message::user("x".repeat(10_000)),
+        Message::user("after"),
+    ];
+    assert_eq!(fit_prefix(&messages, 100), 3);
+    let chunk = messages.get(..3).unwrap_or_default();
+    assert!(!serialize_bounded(chunk, 100).is_empty());
+}
+
+/// After an overflow, a trailing tool exchange over the budget is summarized whole, as the turn's
+/// earlier part, rather than kept and sent again.
+#[test]
+fn an_oversized_trailing_tool_exchange_is_summarized_after_an_overflow() {
+    let messages = [
+        Message::user("first"),
+        Message::assistant("done"),
+        Message::user("read it"),
+        call("1", "read", "big.rs"),
+        result("1", &"x".repeat(40_000)),
+    ]
+    .map(Arc::new);
+    let range = (0, messages.len());
+    assert_eq!(find_cut_point(&messages, range, 100, false), 3);
+    assert_eq!(find_cut_point(&messages, range, 100, true), 5);
+    assert_eq!(split_turn_start(&messages, 0, 5), Some(2));
 }
 
 /// Chunks taken by [`fit_prefix`] from a history over the budget each serialize within it and
@@ -471,13 +562,14 @@ fn a_giant_message_is_cut_to_head_and_tail_and_keeps_its_files() {
         Message::user("small"),
     ];
     assert_eq!(fit_prefix(messages.get(2..).unwrap_or_default(), 500), 1);
-    for budget in [0, 10, 500, 5_000] {
+    for budget in (0..=11).chain([500, 5_000]) {
         let text = serialize_bounded(&messages, budget);
         assert!(
-            provider_tokens(chars(&text)) <= budget.max(20),
+            provider_tokens(chars(&text)) <= budget,
             "{budget}: {}",
             chars(&text)
         );
+        assert_eq!(text.is_empty(), budget == 0, "{budget}");
         if budget >= 500 {
             assert!(
                 text.starts_with("[Assistant tool calls]: read("),
@@ -489,7 +581,9 @@ fn a_giant_message_is_cut_to_head_and_tail_and_keeps_its_files() {
         }
     }
 
-    let Some(spec) = sized(40_000, Some(32_000)) else {
+    let spec = sized(40_000, Some(32_000));
+    assert!(spec.is_some(), "the catalog lists the vendor");
+    let Some(spec) = spec else {
         return;
     };
     let request = summary_request(&messages, (None, ""), &spec, None, None);

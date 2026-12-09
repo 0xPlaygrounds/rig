@@ -236,8 +236,9 @@ pub(crate) fn may_keep_from(messages: &[Arc<Message>], at: usize) -> bool {
 /// cuts at the nearest message at or after that point that is no tool result and lies outside
 /// every tool exchange. Cut at a reply, its results stay after it, and the turn it is part of is
 /// split. With nothing to cut at, it keeps from `start`. After an overflow (`overflowed`), a last
-/// message over the budget alone is summarized too, as the turn's earlier part, since sending it
-/// again would overflow again.
+/// message over the budget alone, or a trailing tool exchange over it with no cut point after its
+/// call, is summarized too, as the turn's earlier part, since sending it again would overflow
+/// again.
 pub fn find_cut_point(
     messages: &[Arc<Message>],
     (start, end): (usize, usize),
@@ -264,13 +265,12 @@ pub fn find_cut_point(
         accumulated = accumulated.saturating_add(tokens);
         if accumulated >= keep_recent_tokens {
             // Trailing tool results over the budget keep the reply that called them.
-            cut = cut_points
+            let after = cut_points
                 .iter()
                 .copied()
-                .find(|&candidate| candidate >= at)
-                .or(cut_points.last().copied())
-                .unwrap_or(first);
-            if overflowed && cut.saturating_add(1) == end {
+                .find(|&candidate| candidate >= at);
+            cut = after.or(cut_points.last().copied()).unwrap_or(first);
+            if overflowed && (after.is_none() || cut.saturating_add(1) == end) {
                 cut = end;
             }
             break;
@@ -481,18 +481,9 @@ fn truncate_for_summary(text: &str, max_chars: usize) -> String {
     if total <= max_chars {
         return text.to_owned();
     }
-    let mut units = 0;
-    let mut end = 0;
-    for (at, character) in text.char_indices() {
-        units += character.len_utf16();
-        if units > max_chars {
-            break;
-        }
-        end = at + character.len_utf8();
-    }
     format!(
         "{}\n\n[... {} more characters truncated]",
-        text.get(..end).unwrap_or_default(),
+        text.get(..head_end(text, max_chars)).unwrap_or_default(),
         total - max_chars
     )
 }
@@ -523,6 +514,8 @@ pub fn fit_prefix(messages: &[impl Borrow<Message>], budget: u64) -> usize {
     let allowed = budget_chars(budget);
     let mut used = None::<u64>;
     for (at, message) in messages.iter().enumerate() {
+        // Messages with nothing serialized before this one stay in its chunk.
+        let had_before = used.is_some();
         for part in message_parts(message.borrow()) {
             let separator = used.map_or(0, |_| PART_SEPARATOR_CHARS);
             let total = used
@@ -530,7 +523,7 @@ pub fn fit_prefix(messages: &[impl Borrow<Message>], budget: u64) -> usize {
                 .saturating_add(separator)
                 .saturating_add(chars(&part));
             if total > allowed {
-                return at.max(1);
+                return if had_before { at } else { at + 1 };
             }
             used = Some(total);
         }
@@ -538,10 +531,12 @@ pub fn fit_prefix(messages: &[impl Borrow<Message>], budget: u64) -> usize {
     messages.len()
 }
 
-/// [`serialize_conversation`] held to `budget` tokens: the same text when it fits, else each part
-/// over a common length is cut to its head and tail around a note of how much was left out, the
-/// longest parts first, user and assistant text and tool arguments as well as tool results.
-/// Characters are never split.
+/// [`serialize_conversation`] held to `budget` tokens, by [`provider_tokens`], always: the same
+/// text when it fits, else each part longer than a common length, note included, is cut to its
+/// head and tail around a note of how much was left out, user and assistant text and tool
+/// arguments as well as tool results. A part no longer than its note is never cut. When even
+/// that does not fit, the whole text is cut to its head and tail, and below the length of that
+/// note it is cut to its head alone. Characters are never split.
 pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> String {
     let parts: Vec<String> = messages
         .iter()
@@ -550,11 +545,12 @@ pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> Stri
     let lengths: Vec<u64> = parts.iter().map(|part| chars(part)).collect();
     let separators = PART_SEPARATOR_CHARS.saturating_mul(lengths.len().saturating_sub(1) as u64);
     let allowed = budget_chars(budget);
+    // At most what a part becomes held to `cap`, which never shrinks as `cap` grows.
     let cost = |cap: u64| {
         lengths
             .iter()
-            .map(|&length| match length > cap {
-                true => cap.saturating_add(marker_chars(length)),
+            .map(|&length| match cuts(length, cap) {
+                true => cap.max(marker_chars(length)),
                 false => length,
             })
             .fold(separators, u64::saturating_add)
@@ -563,7 +559,10 @@ pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> Stri
     if cost(longest) <= allowed {
         return parts.join("\n\n");
     }
-    // The largest common length every part fits within; `cost` grows with it.
+    if cost(0) > allowed {
+        return head_and_tail(&parts.join("\n\n"), allowed);
+    }
+    // The largest common length every part is held to.
     let (mut low, mut high) = (0, longest);
     while low < high {
         let middle = low + (high - low).div_ceil(2);
@@ -572,16 +571,54 @@ pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> Stri
             false => high = middle - 1,
         }
     }
-    let cap = usize::try_from(low).unwrap_or(usize::MAX);
-    let cut: Vec<String> = parts.iter().map(|part| elide(part, cap)).collect();
-    let text = cut.join("\n\n");
-    let total = chars(&text);
-    if total <= allowed {
-        return text;
+    let cut: Vec<String> = parts
+        .iter()
+        .zip(&lengths)
+        .map(|(part, &length)| match cuts(length, low) {
+            true => elide(part, to_usize(low.saturating_sub(marker_chars(length)))),
+            false => part.clone(),
+        })
+        .collect();
+    cut.join("\n\n")
+}
+
+/// Whether a part `length` characters long is cut when parts are held to `cap`: when it is
+/// longer than both `cap` and its note.
+fn cuts(length: u64, cap: u64) -> bool {
+    length > cap && length > marker_chars(length)
+}
+
+/// `text` held to `allowed` UTF-16 code units: its head and tail around a note when the note
+/// fits, else its head alone.
+fn head_and_tail(text: &str, allowed: u64) -> String {
+    let note = marker_chars(chars(text));
+    match allowed.checked_sub(note) {
+        Some(keep) => elide(text, to_usize(keep)),
+        None => text
+            .get(..head_end(text, to_usize(allowed)))
+            .unwrap_or_default()
+            .to_owned(),
     }
-    // Too many parts for even their notes: the whole is cut instead.
-    let keep = allowed.saturating_sub(marker_chars(total));
-    elide(&text, usize::try_from(keep).unwrap_or(usize::MAX))
+}
+
+/// `value` as a `usize`, saturating.
+fn to_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// The byte index where the longest head of `text` of at most `units` UTF-16 code units ends,
+/// never splitting a character.
+fn head_end(text: &str, units: usize) -> usize {
+    let mut counted = 0;
+    let mut end = 0;
+    for (at, character) in text.char_indices() {
+        counted += character.len_utf16();
+        if counted > units {
+            break;
+        }
+        end = at + character.len_utf8();
+    }
+    end
 }
 
 /// The note in place of `left_out` characters an elided part leaves out.
@@ -603,25 +640,17 @@ fn elide(text: &str, keep: usize) -> String {
     }
     let head_units = keep / 2;
     let tail_units = keep - head_units;
-    let mut units = 0;
-    let mut head_end = 0;
-    for (at, character) in text.char_indices() {
-        units += character.len_utf16();
-        if units > head_units {
-            break;
-        }
-        head_end = at + character.len_utf8();
-    }
+    let head_bytes = head_end(text, head_units);
     let mut units = 0;
     let mut tail_start = text.len();
     for (at, character) in text.char_indices().rev() {
         units += character.len_utf16();
-        if units > tail_units || at < head_end {
+        if units > tail_units || at < head_bytes {
             break;
         }
         tail_start = at;
     }
-    let head = text.get(..head_end).unwrap_or_default();
+    let head = text.get(..head_bytes).unwrap_or_default();
     let tail = text.get(tail_start..).unwrap_or_default();
     let left_out = total.saturating_sub(chars(head) as usize + chars(tail) as usize);
     format!("{head}{}{tail}", marker(left_out as u64))
@@ -819,26 +848,26 @@ pub const MIN_SUMMARY_OUTPUT: u64 = 4_096;
 /// The most input tokens of a summary request to `spec`, by [`request_tokens`], beyond the
 /// `overhead` of its system prompt and instructions, so that [`clamp_max_tokens`] still leaves it
 /// [`MIN_SUMMARY_OUTPUT`]: the largest input `X` within the input limit for which
-/// `X + max(4096, ceil(15% of X)) + output` fits the window. `Some(0)` when the overhead alone
-/// leaves no room; `None` when the window is not known.
+/// `X + max(4096, ceil(15% of X)) + output` fits the window. With no window known, the input
+/// limit less the overhead. `Some(0)` when the overhead alone leaves no room; `None` when neither
+/// is known.
 pub fn summary_input_budget(spec: &ModelSpec, overhead: u64) -> Option<u64> {
-    let window = spec
+    let limit = spec.input_limit().map(u64::from);
+    let Some(window) = spec
         .context_window
         .map(u64::from)
-        .filter(|&window| window > 0)?;
+        .filter(|&window| window > 0)
+    else {
+        return limit.map(|limit| limit.saturating_sub(overhead));
+    };
     let output = spec.output_limit().map_or(MIN_SUMMARY_OUTPUT, |most| {
         MIN_SUMMARY_OUTPUT.min(u64::from(most))
     });
     let room = window.saturating_sub(output);
     let fixed = room.saturating_sub(CONTEXT_SAFETY_TOKENS);
-    let percent = CONTEXT_SAFETY_PERCENT;
-    let with_ratio = |input: u64| input.saturating_add(input.saturating_mul(percent).div_ceil(100));
-    let mut ratio = room.saturating_mul(100) / percent.saturating_add(100);
-    // Rounding the ratio up may cost a token or two over the exact inverse.
-    while ratio > 0 && with_ratio(ratio) > room {
-        ratio -= 1;
-    }
-    let limit = spec.input_limit().map_or(u64::MAX, u64::from);
+    // `X + ceil(15X / 100) <= room` exactly when `115X <= 100 room`.
+    let ratio = room.saturating_mul(100) / CONTEXT_SAFETY_PERCENT.saturating_add(100);
+    let limit = limit.unwrap_or(u64::MAX);
     Some(fixed.min(ratio).min(limit).saturating_sub(overhead))
 }
 
@@ -944,7 +973,7 @@ fn turn_prefix_prompt(conversation: &str, instructions: &str) -> String {
 
 /// The most tokens of serialized conversation a history summary request to `spec` carries
 /// ([`summary_request`]), updating `previous` and focused on `instructions`, by
-/// [`summary_input_budget`]; `None` when `spec`'s window is not known.
+/// [`summary_input_budget`]; `None` when neither `spec`'s window nor its input limit is known.
 pub fn summary_budget(
     (previous, instructions): (Option<&SummaryState>, &str),
     spec: &ModelSpec,
@@ -955,7 +984,8 @@ pub fn summary_budget(
 }
 
 /// The most tokens of serialized conversation a split turn's summary request to `spec` carries
-/// ([`turn_prefix_request`]), focused on `instructions`; `None` when `spec`'s window is not known.
+/// ([`turn_prefix_request`]), focused on `instructions`; `None` when neither `spec`'s window nor
+/// its input limit is known.
 pub fn turn_prefix_budget(instructions: &str, spec: &ModelSpec) -> Option<u64> {
     let empty = turn_prefix_prompt("", instructions);
     summary_input_budget(spec, prompt_overhead(&empty))

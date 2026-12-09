@@ -142,10 +142,11 @@ or system prompt, a process that ended in the middle of a turn (a tool call
 open, or a message of yours not yet given to it), a saved session the program
 does not open, and on Antigravity another set of tools: its saved session keeps
 the tools it was made with. In that text a tool's output is under a heading of
-its own, apart from what you said. When the text would not fit the model's
-input limit (at about four characters a token; 200k tokens when the limit is
-not known), the call fails as too long before any process starts, with nothing
-left out, so compaction can shorten the conversation and send the call again.
+its own, apart from what you said. When the text, with the system prompt and
+the tool definitions, would not fit the model's input limit (at about four
+UTF-16 code units a token; 200k tokens when the limit is not known), the call
+fails as too long before any process starts, with nothing left out, so
+compaction can shorten the conversation and send the call again.
 
 ### What is kept on disk
 

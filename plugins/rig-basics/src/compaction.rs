@@ -13,8 +13,9 @@
 //! splits gets a second summary of its earlier part. rig-memory's
 //! [`prepare_compaction`] holds the cut, the prompts and the requests. A summary that failed, was
 //! cut short or is blank, or whose messages changed while it was written, replaces nothing and
-//! says why. A summary call's text is in [`Summarizing::summary`] in [`ReviewSystems::Act`],
-//! where a reviewer may edit it or set it to `None` to cancel.
+//! says why, and a model whose window leaves no room for any messages beside a summary's prompt
+//! and reply is not asked at all. A summary call's text is in [`Summarizing::summary`] in
+//! [`ReviewSystems::Act`], where a reviewer may edit it or set it to `None` to cancel.
 
 use std::sync::Arc;
 
@@ -212,6 +213,27 @@ pub struct Summarizing {
 /// The most times one compaction's requests are halved after a refusal as too long.
 const MAX_SHRINK: u8 = 3;
 
+/// Why a summary call cannot go ([`Summarizing::ready`]).
+#[derive(Debug)]
+enum Unsendable {
+    /// The model's window leaves no room for any of the messages beside the prompt and a summary.
+    NoRoom,
+    /// The model does not take the request's options.
+    Unsupported(UnsupportedOption),
+}
+
+impl std::fmt::Display for Unsendable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRoom => f.write_str(
+                "the model's window leaves no room for the conversation beside the summary \
+                 prompt and its reply",
+            ),
+            Self::Unsupported(why) => why.fmt(f),
+        }
+    }
+}
+
 impl Summarizing {
     /// The first summary call of a compaction of `conversation` for `reason`, keeping about
     /// `keep_recent_tokens`; `None` when nothing would be summarized.
@@ -337,6 +359,23 @@ impl Summarizing {
         }
     }
 
+    /// This call fitted to `spec` ([`fit`](Self::fit)) and its request with the `reasoning`
+    /// effort, or why it cannot go: the model takes none of the request's options, or its window
+    /// leaves no room for any of the messages beside the prompt and a summary.
+    fn ready(
+        self,
+        spec: &ModelSpec,
+        reasoning: Option<Reasoning>,
+    ) -> Result<(Self, CompletionRequest), Unsendable> {
+        let summarizing = self.fit(spec);
+        if summarizing.budget(spec) == Some(0) {
+            return Err(Unsendable::NoRoom);
+        }
+        let request = summarizing.request(spec, reasoning);
+        let request = request.map_err(Unsendable::Unsupported)?;
+        Ok((summarizing, request))
+    }
+
     /// This call cut to the history that fits one request to `spec`, the rest of it left for the
     /// next calls. A call for a split turn's earlier part is never cut: its request is shortened.
     fn fit(mut self, spec: &ModelSpec) -> Self {
@@ -390,12 +429,13 @@ impl Summarizing {
     }
 
     /// This call again after its request to `spec` was refused as too long, carrying half the
-    /// tokens of messages it carried; `None` after [`MAX_SHRINK`] times.
+    /// tokens of messages it carried, which [`serialize_bounded`] always holds it to; `None` after
+    /// [`MAX_SHRINK`] times, or when half is nothing.
     fn overflowed(&self, spec: &ModelSpec) -> Option<Self> {
-        if self.shrink >= MAX_SHRINK {
+        let ceiling = self.sent(spec) / 2;
+        if self.shrink >= MAX_SHRINK || ceiling == 0 {
             return None;
         }
-        let sent = self.sent(spec);
         Some(Self {
             messages: self
                 .messages
@@ -405,7 +445,7 @@ impl Summarizing {
                 .collect(),
             rest: Arc::new([]),
             shrink: self.shrink.saturating_add(1),
-            ceiling: Some(sent / 2),
+            ceiling: Some(ceiling),
             summary: None,
             ..self.clone()
         })
@@ -430,9 +470,8 @@ fn start(
     (route, spec, reasoning): (Option<Connection>, &ModelSpec, Option<Reasoning>),
     summarizing: Summarizing,
 ) -> Option<Entity> {
-    let summarizing = summarizing.fit(spec);
-    let request = match summarizing.request(spec, reasoning) {
-        Ok(request) => request,
+    let (summarizing, request) = match summarizing.ready(spec, reasoning) {
+        Ok(ready) => ready,
         Err(why) => {
             notices.write(Notice::error(agent, format!("Cannot compact: {why}.")));
             return None;
@@ -681,17 +720,15 @@ fn on_compact(
         focus: compact.focus.clone(),
     };
     let keep = default.0.keep_recent_tokens;
-    let summarizing = Summarizing::plan(conversation, keep, reason.clone());
-    let summarizing = summarizing.map_or_else(
-        || Summarizing::nothing(reason),
-        |summarizing| summarizing.fit(&connection.spec),
-    );
-    let request = match summarizing.messages.is_empty() {
-        true => Ok(CompletionRequest::new(completion::Message::user(NOTHING))),
-        false => summarizing.request(&connection.spec, reasoning.and_then(|it| it.0)),
+    let ready = match Summarizing::plan(conversation, keep, reason.clone()) {
+        Some(summarizing) => summarizing.ready(&connection.spec, reasoning.and_then(|it| it.0)),
+        None => {
+            let request = CompletionRequest::new(completion::Message::user(NOTHING));
+            Ok((Summarizing::nothing(reason), request))
+        }
     };
-    match request {
-        Ok(request) => {
+    match ready {
+        Ok((summarizing, request)) => {
             let turn = commands.spawn(TurnOf(agent)).id();
             commands.spawn((
                 Name::new(SUMMARIZING),
@@ -988,10 +1025,12 @@ fn take_summary(
         }
         return;
     }
-    let text = match ended {
+    let mut text = match ended {
         true => Err(NotTaken::Cancelled),
         false => taken((outcome, verdict), summarizing),
     };
+    let changed = || NotTaken::Failed("the messages it summarized changed meanwhile".to_owned());
+    let unchanged = still_reads(&conversation, &summarizing.replaces);
     let hold = hold.map(|&HoldOf(call)| call);
     let route = model.connection.clone();
     let spec = route.as_ref().or(own).map(|it| it.spec.clone());
@@ -999,26 +1038,22 @@ fn take_summary(
     let of = (agent, turn, hold);
     let refused = verdict.is_some_and(|RetryVerdict(it)| *it == Verdict::Overflow)
         || matches!(&outcome.0, Err(report) if report.is_context_overflow());
-    if refused
+    if refused && !ended && !unchanged {
+        text = Err(changed());
+    } else if refused
         && !ended
         && let Some(spec) = &spec
+        && let Some(retry) = summarizing.overflowed(spec)
     {
-        // Sent again only when that sends less, so an identical request never goes twice.
-        let shorter = summarizing.overflowed(spec).map(|retry| retry.fit(spec));
-        let shorter = shorter.filter(|retry| retry.sent(spec) < summarizing.sent(spec));
-        if let Some(retry) = shorter {
-            let why = "The summary request outgrew the model's context window: sending less of it";
-            notices.write(Notice::warn(agent, format!("{why}; {CANCEL}.")));
-            let route = (route.clone(), &**spec, reasoning);
-            if start(&mut commands, &mut notices, of, route, retry).is_some() {
-                return;
-            }
+        let why = "The summary request outgrew the model's context window: sending less of it";
+        notices.write(Notice::warn(agent, format!("{why}; {CANCEL}.")));
+        let route = (route.clone(), &**spec, reasoning);
+        if start(&mut commands, &mut notices, of, route, retry).is_some() {
+            return;
         }
     }
     let text = match text.map(|text| (summarizing.next(text.clone()), text)) {
-        Ok((Some(_), _)) if !still_reads(&conversation, &summarizing.replaces) => Err(
-            NotTaken::Failed("the messages it summarized changed meanwhile".to_owned()),
-        ),
+        Ok((Some(_), _)) if !unchanged => Err(changed()),
         Ok((Some(next), _)) => {
             let started = spec.and_then(|spec| {
                 let route = (route, &*spec, reasoning);
@@ -1051,9 +1086,7 @@ fn take_summary(
         #[cfg(feature = "tui")]
         let taken = (0..end).filter_map(|at| conversation.entry(at)).collect();
         let spliced = apply_summary(&mut conversation, &summarizing.replaces, &state);
-        let spliced = spliced.ok_or_else(|| {
-            NotTaken::Failed("the messages it summarized changed meanwhile".to_owned())
-        })?;
+        let spliced = spliced.ok_or_else(changed)?;
         #[cfg(feature = "tui")]
         tui::keep(&mut commands, agent, &spliced, taken);
         let _ = spliced;

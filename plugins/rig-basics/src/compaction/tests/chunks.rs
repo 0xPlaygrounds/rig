@@ -84,6 +84,7 @@ fn a_chunk_refused_as_too_long_goes_again_shorter() {
     let model = MockCompletionModel::from_stream_turns(script);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &model, 17_000, turns(0, 60));
+    assert!(agent.is_some(), "the catalog lists the model");
     let Some(agent) = agent else {
         return;
     };
@@ -111,13 +112,14 @@ fn a_chunk_refused_as_too_long_goes_again_shorter() {
     );
 }
 
-/// A summary always refused as too long is sent shorter at most three more times, and a refused
-/// request that could not be shortened is not sent again; neither replaces anything.
+/// A summary always refused as too long is sent shorter at most three more times, and one whose
+/// half is nothing is not sent again; neither replaces anything.
 #[test]
 fn a_summary_refused_as_too_long_stops_shrinking() {
     let always = MockCompletionModel::from_stream_turns((0..6).map(|_| too_long()));
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
     let agent = agent(&mut app, &always, 200_000, turns(0, 6));
+    assert!(agent.is_some(), "the catalog lists the model");
     let Some(agent) = agent else {
         return;
     };
@@ -139,19 +141,20 @@ fn a_summary_refused_as_too_long_stops_shrinking() {
 
     let tiny = MockCompletionModel::from_stream_turns((0..6).map(|_| too_long()));
     let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
-    // Only "hi" is summarized: half its few tokens cannot hold even the note of a cut.
+    // Only "hi" is summarized, three tokens: halved once to one, then to nothing.
     let messages = vec![
         Message::user("hi"),
         Message::user("x ".repeat(1_000)),
         Message::assistant("done"),
     ];
     let agent = self::agent(&mut app, &tiny, 200_000, messages);
+    assert!(agent.is_some(), "the catalog lists the model");
     let Some(agent) = agent else {
         return;
     };
     let before = entries(app.world(), agent);
     compact(&mut app, &wakes, agent, "", 1);
-    assert_eq!(tiny.request_count(), 1, "{:?}", notices(&app));
+    assert_eq!(tiny.request_count(), 2, "{:?}", notices(&app));
     assert_eq!(entries(app.world(), agent), before);
     assert!(
         notices(&app)
@@ -185,6 +188,7 @@ fn a_compaction_interrupted_at_its_second_chunk_splices_nothing() {
             app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
         });
         let agent = agent(&mut app, &model, 17_000, turns(0, 60));
+        assert!(agent.is_some(), "the catalog lists the model");
         let Some(agent) = agent else {
             return;
         };
@@ -249,6 +253,7 @@ fn an_overflow_over_one_summary_request_recovers_in_chunks() {
     ]);
     let (mut app, wakes) = start_with(&MemoryStore::default(), 10, |_| {});
     let agent = agent(&mut app, &model, 200_000, turns(0, 600));
+    assert!(agent.is_some(), "the catalog lists the model");
     let Some(agent) = agent else {
         return;
     };
@@ -270,4 +275,121 @@ fn an_overflow_over_one_summary_request_recovers_in_chunks() {
         "{:?}",
         notices(&app)
     );
+}
+
+/// A model whose window leaves a summary request no room for any of the conversation beside its
+/// prompt is not asked at all: `/compact` sends nothing, replaces nothing, and says why.
+#[test]
+fn a_window_with_no_room_for_the_conversation_sends_no_summary() {
+    let model = MockCompletionModel::from_stream_turns((0..200).map(|_| summary("S")));
+    let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |_| {});
+    let agent = agent(&mut app, &model, 8_192, turns(0, 60));
+    assert!(agent.is_some(), "the catalog lists the model");
+    let Some(agent) = agent else {
+        return;
+    };
+    let before = entries(app.world(), agent);
+    app.world_mut().trigger(Compact {
+        entity: agent,
+        focus: String::new(),
+    });
+    let refused = |world: &World| {
+        let notices = world.resource::<Collected<Notice>>();
+        notices
+            .0
+            .iter()
+            .any(|it| it.text.contains("Cannot compact"))
+    };
+    run_until(&mut app, &wakes, |world| {
+        model.request_count() > 0 || refused(world)
+    });
+    for _ in 0..5 {
+        app.update();
+    }
+    assert_eq!(model.request_count(), 0, "{:?}", notices(&app));
+    assert_eq!(entries(app.world(), agent), before);
+}
+
+/// A chunk refused as too long after the messages it summarizes were edited is not sent again:
+/// the compaction ends there, replacing nothing.
+#[test]
+fn a_chunk_refused_after_an_edit_is_not_sent_again() {
+    let mut script = vec![summary("S-ONE"), too_long()];
+    script.extend(["S-TWO", "S-THREE", "S-FOUR"].map(summary));
+    let model = MockCompletionModel::from_stream_turns(script);
+    let (mut app, wakes) = start_with(&MemoryStore::default(), 100, |app| {
+        app.add_systems(AgentPass, hold_for_review.in_set(ReviewSystems::Act));
+    });
+    let agent = agent(&mut app, &model, 17_000, turns(0, 60));
+    assert!(agent.is_some(), "the catalog lists the model");
+    let Some(agent) = agent else {
+        return;
+    };
+    app.world_mut().trigger(Compact {
+        entity: agent,
+        focus: String::new(),
+    });
+    decide(&mut app, &wakes, Some("## Goal\nS-ONE reviewed"));
+    assert!(held(&mut app, &wakes).is_some());
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
+        let edited = Entry::new(Message::user("edited"));
+        conversation.splice(..1, [edited], Author::user());
+    }
+    decide(&mut app, &wakes, None);
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+
+    assert_eq!(model.request_count(), 2, "{:?}", notices(&app));
+    let after = entries(app.world(), agent);
+    assert!(!after.iter().any(holds_summary));
+    assert!(
+        notices(&app)
+            .iter()
+            .any(|it| it.contains("changed meanwhile")),
+        "{:?}",
+        notices(&app)
+    );
+}
+
+/// A request refused as too long after a tool result over the kept budget is recovered by
+/// summarizing that whole tool exchange: the request sent again carries the summary, not the
+/// result, and the turn is answered.
+#[test]
+fn an_overflow_on_a_trailing_giant_tool_result_summarizes_it_and_goes_again() {
+    let files = Arc::new(Files::default());
+    let line = |n: usize| format!("// line {n:04}: {}\n", "x".repeat(40));
+    let mut text: String = (0..300).map(line).collect();
+    text.push_str("TAIL-CANARY\n");
+    files.put("big.rs", &text);
+    let arguments = serde_json::json!({ "path": "big.rs" });
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("call-0", "read", arguments),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        too_long(),
+        reply("## Original Request\nRead big.rs."),
+        reply("done"),
+    ]);
+    let (mut app, wakes) = start_with(&MemoryStore::default(), 10, |app| {
+        app.insert_resource(ProjectWorkspace(files.clone()))
+            .insert_resource(ProjectRoot(PROJECT.into()))
+            .add_plugins(crate::coding_tools::ReadTool);
+    });
+    let agent = agent(&mut app, &model, 200_000, Vec::new());
+    assert!(agent.is_some(), "the catalog lists the model");
+    let Some(agent) = agent else {
+        return;
+    };
+    ask(&mut app, &wakes, agent, "Read big.rs.", 1);
+
+    assert_eq!(answer(&app).as_deref(), Some("done"), "{:?}", notices(&app));
+    let requests = sent(&model);
+    assert_eq!(requests.len(), 4, "{:?}", notices(&app));
+    assert!(requests.get(1).is_some_and(|it| it.contains("TAIL-CANARY")));
+    let resent = requests.get(3).map(String::as_str).unwrap_or_default();
+    assert!(!resent.contains("TAIL-CANARY"), "{resent}");
+    assert!(resent.contains("Turn Context (split turn)"), "{resent}");
+    assert_eq!(summaries(&app, agent).len(), 1);
 }

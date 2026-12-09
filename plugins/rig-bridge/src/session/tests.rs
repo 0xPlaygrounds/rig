@@ -1120,6 +1120,42 @@ async fn a_cold_opening_goes_whole_within_the_limit_and_is_refused_as_an_overflo
     );
     assert!(prompts(&seen).is_empty(), "no harness started");
     assert_eq!(replay_budget(None), replay_budget(Some(200_000)));
+    assert_eq!(replay_budget(Some(0)), replay_budget(None));
+}
+
+/// Whether a cold opening of `history` under `system` to a model whose
+/// input limit is `limit` is refused as an overflow before any harness starts.
+async fn refused_cold(system: &str, history: &[Message], limit: u32) -> bool {
+    let (model, seen, _) = model(4);
+    let model = Model {
+        context_limit: Some(limit),
+        ..model
+    };
+    let outcome = reply(&model, asks(system, history))
+        .await
+        .into_outcome()
+        .await;
+    let overflow = outcome.err().is_some_and(|it| it.is_context_overflow());
+    overflow && prompts(&seen).is_empty()
+}
+
+/// A cold opening counts the system prompt and the tools it starts with,
+/// not only the conversation: a short conversation under a system prompt
+/// over the limit is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_counts_its_system_prompt() {
+    let history = [Message::user("hello")];
+    assert!(!refused_cold("short", &history, 20_000).await);
+    assert!(refused_cold(&"s".repeat(100_000), &history, 20_000).await);
+}
+
+/// A cold opening counts text in UTF-16 code units, as Rig's estimator
+/// does: 40 000 rockets are 80 000 units, about 20 000 tokens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_counts_utf16_units() {
+    let history = huge_tool_history("LATEST_USER_CANARY");
+    assert!(refused_cold("", &history, 15_000).await);
+    assert!(!refused_cold("", &history, 25_000).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

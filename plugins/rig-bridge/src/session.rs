@@ -704,7 +704,8 @@ impl Model {
     /// overflow before any harness starts: none of it is left out.
     async fn start(&self, setup: Setup, history: &[Arc<Message>]) -> Result<Session, ErrorReport> {
         let prompt = opening(history);
-        let (tokens, budget) = (opening_tokens(&prompt), replay_budget(self.context_limit));
+        let tokens = opening_tokens((&self.system(&setup), &setup.tools), &prompt);
+        let budget = replay_budget(self.context_limit);
         if tokens > budget {
             return Err(too_long(tokens, budget));
         }
@@ -722,12 +723,7 @@ impl Model {
         resumed: Option<Resumed>,
         prompt: Vec<Part>,
     ) -> Result<Session, String> {
-        let note = self.harness.note(self.bridge.project.as_deref());
-        let system = match (setup.system.as_str(), note.as_str()) {
-            (system, "") => system.to_owned(),
-            ("", note) => note.to_owned(),
-            (system, note) => format!("{system}\n\n{note}"),
-        };
+        let system = self.system(&setup);
         let (saved, seen, last_reply) = match resumed {
             Some(resumed) => (Some(resumed.name), resumed.seen, resumed.last_reply),
             None => (None, Vec::new(), LastReply::Whole(Said::default())),
@@ -763,6 +759,17 @@ impl Model {
         };
         session.send(Next::Prompt(prompt)).await?;
         Ok(session)
+    }
+
+    /// The system prompt a session of `setup` starts with: Rig's, then the
+    /// harness's note.
+    fn system(&self, setup: &Setup) -> String {
+        let note = self.harness.note(self.bridge.project.as_deref());
+        match (setup.system.as_str(), note.as_str()) {
+            (system, "") => system.to_owned(),
+            ("", note) => note.to_owned(),
+            (system, note) => format!("{system}\n\n{note}"),
+        }
     }
 }
 
@@ -1678,23 +1685,33 @@ pub(crate) fn opening(history: &[Arc<Message>]) -> Vec<Part> {
     prompt
 }
 
-/// The tokens `prompt` costs as Rig estimates them: four characters of text
-/// a token, rounded up, and [`IMAGE_TOKENS`] an image.
-fn opening_tokens(prompt: &[Part]) -> u64 {
+/// The tokens a new session's first input costs as Rig estimates them: its
+/// `system` prompt, its `tools` (their definitions as JSON) and its
+/// `prompt`, four UTF-16 code units of text a token, each rounded up, and
+/// [`IMAGE_TOKENS`] an image.
+fn opening_tokens((system, tools): (&str, &[Arc<ToolDefinition>]), prompt: &[Part]) -> u64 {
+    let text = |text: &str| (text.encode_utf16().count() as u64).div_ceil(CHARS_PER_TOKEN);
+    let tools: Vec<&ToolDefinition> = tools.iter().map(|tool| &**tool).collect();
+    let tools = serde_json::to_string(&tools).unwrap_or_default();
     prompt
         .iter()
         .map(|part| match part {
-            Part::Text(text) => (text.chars().count() as u64).div_ceil(CHARS_PER_TOKEN),
+            Part::Text(prompt) => text(prompt),
             Part::Image { .. } => IMAGE_TOKENS,
         })
-        .fold(0, u64::saturating_add)
+        .fold(
+            text(system).saturating_add(text(&tools)),
+            u64::saturating_add,
+        )
 }
 
 /// The most tokens a new session's opening replays for a model whose input
 /// limit is `context_limit`, or [`FALLBACK_CONTEXT_TOKENS`] when that is
-/// not known.
+/// not known or zero.
 pub(crate) fn replay_budget(context_limit: Option<u32>) -> u64 {
-    context_limit.map_or(FALLBACK_CONTEXT_TOKENS, u64::from)
+    context_limit
+        .filter(|&limit| limit > 0)
+        .map_or(FALLBACK_CONTEXT_TOKENS, u64::from)
 }
 
 /// The refusal of an opening of about `tokens` over the `budget`: an
