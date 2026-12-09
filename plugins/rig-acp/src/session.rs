@@ -882,8 +882,8 @@ fn open(mut opened: Opened) {
 /// The commands the client is not offered: they start another session,
 /// reload rig or end it, which an ACP session does not do, or show another
 /// agent, while ACP shows the main one.
-const LEFT_OUT: [&str; 7] = [
-    "new", "resume", "reload", "plugins", "quit", "fork", "agents",
+const LEFT_OUT: [&str; 8] = [
+    "new", "resume", "reload", "plugins", "quit", "fork", "tree", "agents",
 ];
 
 /// Stops a cancelled prompt's work: its message, declined if no turn took

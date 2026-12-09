@@ -55,7 +55,7 @@ mod compaction;
 pub mod conformance;
 #[cfg(feature = "fs")]
 mod dir;
-mod fork;
+pub mod fork;
 mod format;
 mod listing;
 mod meta;

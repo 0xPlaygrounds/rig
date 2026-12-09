@@ -255,6 +255,7 @@ fn agent() {
         rig_basics::redact::RedactPlugin,
     ))
     .add_command("ask", "Ask a question", ask)
+    .add_command("branch", "Fork an in-session branch", branch)
     .add_command("early", "Start a call early", early)
     .add_command("hold", "Wait until stopped", hold)
     .add_observer(asked)
@@ -308,6 +309,26 @@ struct Asked;
 fn ask(In(args): In<CommandArgs>, mut commands: Commands) {
     let question = Ask::new("Which one?").choice("a", "A").choice("b", "B");
     commands.spawn((question, Asked, ForAgent(args.agent)));
+}
+
+/// `/branch`: forks an in-session branch agent and shows it.
+fn branch(In(args): In<CommandArgs>, mut commands: Commands) {
+    commands
+        .spawn(rig_harness::rig_ecs::fork::ForkAgent::new(args.agent, None))
+        .observe(
+            |made: On<Add<rig_harness::rig_ecs::fork::ForkResult>>,
+             results: Query<&rig_harness::rig_ecs::fork::ForkResult>,
+             mut commands: Commands| {
+                let Ok(rig_harness::rig_ecs::fork::ForkResult(Ok(target))) =
+                    results.get(made.entity)
+                else {
+                    return;
+                };
+                let target = *target;
+                commands.insert_resource(ShownAgent(Some(target)));
+                commands.write_message(Notice::info(target, "Branched into a new agent."));
+            },
+        );
 }
 
 /// Carries on a turn the session restored, as a plugin may.

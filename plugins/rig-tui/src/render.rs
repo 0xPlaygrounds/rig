@@ -1128,8 +1128,10 @@ pub(crate) fn render(
                 let area = draw_choice(frame, &theme, choosing, &shown, preview);
                 over.push(area);
                 surfaces.0.push((SurfaceId::Overlay(1), area));
-                for panel in &over_picker {
-                    copy(frame, panel, &mut surfaces);
+                if side_by_side(&shown, preview) {
+                    for panel in &over_picker {
+                        copy(frame, panel, &mut surfaces);
+                    }
                 }
             }
             (None, Some(completion), Some(at)) if focus.0.is_none() => {
@@ -1336,6 +1338,10 @@ fn draw_completion(
 /// rest of its box.
 const LEAST_LIST: usize = 3;
 
+fn side_by_side(shown: &Listing<'_>, preview: Option<(&PickPreview, Rect)>) -> bool {
+    preview.is_some_and(|(_, at)| !shown.open_all || at.width >= 96)
+}
+
 /// The picker or question on a raised surface centred over the
 /// transcript, titled, its keys on its last row: its body,
 /// scrolled to `choosing.scroll` (kept within it), what is typed, then the
@@ -1353,13 +1359,15 @@ fn draw_choice(
     let area = frame.area();
     // With a preview, the list takes the left of its area, the preview the
     // right: text drawn here, a conversation by its pane.
-    let boxed = preview.map(|(preview, at)| {
-        let [columns, keys] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(at);
-        let [list, beside] =
-            Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(columns);
-        (at, list, preview, beside, keys)
-    });
+    let boxed = preview
+        .filter(|_| side_by_side(shown, preview))
+        .map(|(preview, at)| {
+            let [columns, keys] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(at);
+            let [list, beside] =
+                Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(columns);
+            (at, list, preview, beside, keys)
+        });
     let width = boxed.map_or(area.width.saturating_mul(4) / 5, |(_, list, ..)| list.width);
     let more = shown.more(choosing);
     let body = wrap_all(

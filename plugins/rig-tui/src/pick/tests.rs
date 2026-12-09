@@ -1608,3 +1608,26 @@ fn a_question_closed_elsewhere_leaves_no_editor_answering_it() {
     app.update();
     assert_eq!(held(&app), Some((None, "my search".to_owned())));
 }
+
+#[test]
+fn r1_a_narrow_branch_picker_is_not_painted_over_by_its_conversation_preview() {
+    use rig_core::completion::Message;
+    use rig_harness::pick::PickPreview;
+
+    let (mut app, _) = view_app();
+    app.insert_resource(crate::TuiTestScreen::new(80, 30));
+    let mut picker = Picker::new("Session branches").item("the current branch tip", "");
+    picker.open_all = true;
+    let preview = PickPreview::Conversation {
+        conversation: rig_core::conversation::Conversation::from_messages([Message::user(
+            "preview-only transcript",
+        )]),
+        at: None,
+    };
+    app.world_mut().spawn((picker, preview));
+    app.update();
+    app.update();
+    let screen = screen_rows(&app).join("\n");
+    assert!(screen.contains("the current branch tip"), "{screen}");
+    assert!(!screen.contains("preview-only transcript"), "{screen}");
+}

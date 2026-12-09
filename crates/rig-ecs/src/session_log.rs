@@ -203,6 +203,17 @@ impl SessionLog {
         self.0.flush()
     }
 
+    /// Saves one live conversation and flushes it before reading its history.
+    pub fn checkpoint(
+        &self,
+        id: &AgentId,
+        conversation: &mut Conversation,
+    ) -> Result<Vec<ChangeRecord>, SessionError> {
+        let changes = self.0.save(&id.0, conversation);
+        self.0.flush()?;
+        Ok(changes)
+    }
+
     /// Whether a write stored a record ([`Writer::has_written`]), such as
     /// for a host that marks its session saved only once something is.
     pub fn has_written(&self) -> bool {

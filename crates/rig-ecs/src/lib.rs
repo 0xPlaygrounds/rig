@@ -231,7 +231,8 @@ impl Plugin for AgentPlugin {
             order.labels.push(SaveFrame.intern());
             order.labels.push(Persist.intern());
         }
-        app.init_resource::<effects::Effects>()
+        app.register_type::<fork::ForkBase>()
+            .init_resource::<effects::Effects>()
             .init_resource::<SessionLog>()
             .init_resource::<spawn::PendingIds>()
             .edit_schedule(SaveConversations, single_threaded)
