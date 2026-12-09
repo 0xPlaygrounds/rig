@@ -1417,7 +1417,9 @@ fn a_failed_turn_cancels_its_guarded_call_which_settles_once() {
     let Some(turn) = turn else {
         return;
     };
-    let failed = TurnOutcome::Failed("the test failed it".to_owned());
+    let failed = TurnOutcome::Failed(rig_ecs::agent::TurnFailure::final_failure(
+        "the test failed it",
+    ));
     app.world_mut().entity_mut(turn).insert(failed);
     run_until(&mut app, &wakes, |world| {
         world.query::<&Draining>().iter(world).count() == 0 && a_turn_ended(world)
