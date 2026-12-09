@@ -88,7 +88,15 @@ impl Approvals {
     /// The answers about `project` kept in `data`, if any, each change
     /// holding `lock`; a file that does not read, or is about another
     /// project, is no answers.
+    #[cfg(test)]
     fn read(data: Option<&PluginData>, project: &Path, lock: PathBuf) -> Self {
+        Self::load(data, project, lock).0
+    }
+
+    /// Reads the answers about `project` kept in `data`, returning any read
+    /// or parse error alongside empty in-memory answers so unapproved servers
+    /// stay held.
+    fn load(data: Option<&PluginData>, project: &Path, lock: PathBuf) -> (Self, Option<String>) {
         let files = data.filter(|_| project.to_str().is_some());
         let mut approvals = Self {
             files: files.map(|data| data.project.clone()),
@@ -96,19 +104,34 @@ impl Approvals {
             lock,
             answers: BTreeMap::new(),
         };
-        approvals.answers = approvals.kept();
-        approvals
+        match approvals.kept() {
+            Ok(Some(answers)) => {
+                approvals.answers = answers;
+                (approvals, None)
+            }
+            Ok(None) => (approvals, None),
+            Err(error) => (approvals, Some(error)),
+        }
     }
 
-    /// The answers the file holds now.
-    fn kept(&self) -> BTreeMap<String, Answer> {
-        let kept = self
-            .files
-            .as_ref()
-            .and_then(|files| files.read_file(FILE).ok())
-            .and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok())
-            .filter(|kept| kept.project == self.project);
-        kept.map(|kept| kept.servers).unwrap_or_default()
+    /// The answers the file holds now: `Ok(None)` when the file does not
+    /// exist, `Ok(Some(empty))` for a readable file kept for another project,
+    /// and `Err` when reading or parsing an existing file fails.
+    fn kept(&self) -> Result<Option<BTreeMap<String, Answer>>, String> {
+        let Some(files) = self.files.as_ref() else {
+            return Ok(None);
+        };
+        let bytes = match files.read_file(FILE) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("could not read {FILE}: {error}")),
+        };
+        let kept: Kept = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("could not read {FILE}: {error}"))?;
+        if kept.project != self.project {
+            return Ok(Some(BTreeMap::new()));
+        }
+        Ok(Some(kept.servers))
     }
 
     /// Whether the server `name`, written as `server`, was approved
@@ -124,7 +147,8 @@ impl Approvals {
     ///
     /// # Errors
     ///
-    /// When the answers cannot be written.
+    /// When the existing file cannot be read or parsed, or when the answers
+    /// cannot be written.
     fn set(&mut self, name: &str, server: Value, approved: bool) -> Result<(), String> {
         let answer = Answer { approved, server };
         let Some(files) = self.files.clone() else {
@@ -132,16 +156,18 @@ impl Approvals {
             return Ok(());
         };
         let _lock = crate::config::lock(&self.lock)?;
-        self.answers = self.kept();
-        self.answers.insert(name.to_owned(), answer);
+        let mut next = self.kept()?.unwrap_or_default();
+        next.insert(name.to_owned(), answer);
         let kept = Kept {
             project: self.project.clone(),
-            servers: self.answers.clone(),
+            servers: next.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&kept).map_err(|error| error.to_string())?;
         files
             .write_file(FILE, &bytes)
-            .map_err(|error| format!("could not keep the approval: {error}"))
+            .map_err(|error| format!("could not keep the approval: {error}"))?;
+        self.answers = next;
+        Ok(())
     }
 }
 
@@ -149,7 +175,10 @@ impl Approvals {
 fn read_approvals(world: &mut World) {
     let project = world.get_resource_or_init::<Project>().root.clone();
     let lock = RigHome::of(world).root().join("mcp-approvals.lock");
-    let approvals = Approvals::read(world.get_resource::<PluginData>(), &project, lock);
+    let (approvals, error) = Approvals::load(world.get_resource::<PluginData>(), &project, lock);
+    if let Some(why) = error {
+        world.write_message(Notice::warn(None, why));
+    }
     world.insert_resource(approvals);
 }
 

@@ -50,3 +50,33 @@ fn without_mcp_servers_it_adds_nothing() {
         "/mcp-approve is a command"
     );
 }
+
+#[test]
+fn corrupt_approvals_file_is_not_overwritten_on_set() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.with_file_name(format!("rig-mcp-approvals-corrupt-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let project_files = Arc::new(DirFiles::new(dir.join("project")));
+    let corrupt = b"{ not valid json";
+    assert!(project_files.write_file(FILE, corrupt).is_ok());
+    let data = PluginData {
+        session: Arc::new(MemoryStore::default()),
+        project: project_files.clone(),
+        user: Arc::new(DirFiles::new(dir.join("user"))),
+    };
+    let server = json!({ "command": "a" });
+    let mut approvals = Approvals::read(Some(&data), Path::new("/repo"), dir.join("mcp.lock"));
+    let result = approvals.set("a", server.clone(), true);
+    assert!(result.is_err(), "corrupt approvals file must fail set()");
+    assert_eq!(
+        project_files.read_file(FILE).ok().as_deref(),
+        Some(corrupt.as_slice()),
+        "corrupt approvals file must stay byte-for-byte intact"
+    );
+    assert_eq!(
+        approvals.answer("a", &server),
+        None,
+        "in-memory approvals must not be mutated after failed set()"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}

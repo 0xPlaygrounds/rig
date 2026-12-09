@@ -110,13 +110,13 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
         BuildOutput::Live
     };
     let asked = last.resume(args);
-    let start = match start_of(home, asked.as_deref()) {
-        Ok(start) => start,
-        Err(why) => return Ok(refused(&why)),
+    let (start, mut asked) = match start_of(home, asked.as_deref()) {
+        Ok(start) => (start, asked),
+        Err(_) => (Start::New, None),
     };
     // What the launcher this one replaced handed on, for the first start.
     let carried = std::mem::take(&mut launch.carry);
-    let (run, mut claimed, mut claim_notice, build_notice, build_failure, running) = {
+    let (run, claimed, mut claim_notice, build_notice, build_failure, running) = {
         let _typing = (terminal && !print)
             .then(|| TypeAhead::hold(&launch))
             .flatten();
@@ -125,14 +125,67 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
         // dead launcher are removed too.
         locks::sweep(home);
         let run = locks::hold_run(home)?;
-        let (claimed, claim_notice) = claim(home, start, launch.here.as_deref())?;
+        let resumes = matches!(start, Start::Resume(_));
+        let (mut claimed, mut claim_notice) = match claim(home, start, launch.here.as_deref()) {
+            Ok((claimed, notice)) => (Some(claimed), notice),
+            // The last build's reading of the command line named that
+            // session, and only the build that starts says whether it is
+            // resumed (below). Until then no session is claimed or made.
+            Err(_) if resumes => (None, None),
+            Err(failure) => return Err(failure),
+        };
         let (failure, running) = if safe {
-            build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
             let reloaded = carried.reason == Some(StartReason::Reloaded);
-            start_safe(&launch, &claimed.id, run.dir(), reloaded, output)?
-        } else {
-            let failure = rebuild(&launch, &claimed.id, output, print)?;
+            let mut compiled_safe = false;
+            let session = match &claimed {
+                Some(claimed) => claimed.id.clone(),
+                None => {
+                    let resume = if reloaded {
+                        // A reload re-exec puts `--resume <id>` first, before
+                        // any plugin options, so no safe build is needed to
+                        // read it.
+                        AgentDescription::default().resume(args)
+                    } else {
+                        build::compile_safe(&launch, output)
+                            .map_err(|failure| failure.told(output))?;
+                        compiled_safe = true;
+                        description(&launch, &build::safe(home)).resume(args)
+                    };
+                    let start = match start_of(home, resume.as_deref()) {
+                        Ok(start) => start,
+                        Err(why) => return Ok(refused(&why)),
+                    };
+                    let (next, notice) = claim(home, start, launch.here.as_deref())?;
+                    let id = next.id.clone();
+                    (claimed, claim_notice, asked) = (Some(next), notice, resume);
+                    id
+                }
+            };
+            if !compiled_safe {
+                build::compile_safe(&launch, output).map_err(|failure| failure.told(output))?;
+            }
+            start_safe(&launch, &session, run.dir(), reloaded, output)?
+        } else if let Some(claimed) = &claimed {
+            let failure = rebuild(&launch, Some(&claimed.id), output, print)?;
             (failure, select(&launch, &claimed.id, run.dir(), None)?)
+        } else {
+            // The build is staged, and the one staged for any launcher
+            // replaced or taken, only once the session it starts is
+            // claimed, so a resume refused here takes no build from the
+            // next start.
+            let failure = rebuild(&launch, None, output, print)?;
+            let resume = candidate(&launch, failure.is_none())?.resume(args);
+            let start = match start_of(home, resume.as_deref()) {
+                Ok(start) => start,
+                Err(why) => return Ok(refused(&why)),
+            };
+            let (next, notice) = claim(home, start, launch.here.as_deref())?;
+            if failure.is_none() {
+                stage_built(&launch, &next.id)?;
+            }
+            let running = select(&launch, &next.id, run.dir(), None)?;
+            (claimed, claim_notice, asked) = (Some(next), notice, resume);
+            (failure, running)
         };
         let failed = failure.as_ref().map(|failure| {
             format!("Building the agent failed, so the previous build is running: {failure}")
@@ -153,21 +206,24 @@ pub fn run(mut launch: Launch, args: &[String], safe: bool) -> Result<ExitCode> 
     };
     let report = &running.current.description;
     let resume = report.resume(args);
-    if resume != asked {
+    let mut claimed = match claimed {
+        Some(claimed) if resume == asked => claimed,
         // Only the build says which of its options take a value, and so
-        // whether a word after one was `-r`.
-        let start = match start_of(home, resume.as_deref()) {
-            Ok(start) => start,
-            Err(why) => {
-                claimed.discard_if_unsaved(home);
-                return Ok(refused(&why));
-            }
-        };
-        let _lock = locks::hold_build_lock(home, output)?;
-        let (next, notice) = claim(home, start, launch.here.as_deref())?;
-        claimed.discard_if_unsaved(home);
-        (claimed, claim_notice) = (next, notice);
-    }
+        // whether a word after one was `-r`. A resume it confirms that
+        // could not be claimed before is refused by this claim, which
+        // makes no session.
+        earlier => {
+            let start = match start_of(home, resume.as_deref()) {
+                Ok(start) => start,
+                Err(why) => return Ok(refused(&why)),
+            };
+            let _lock = locks::hold_build_lock(home, output)?;
+            let (next, notice) = claim(home, start, launch.here.as_deref())?;
+            drop(earlier);
+            claim_notice = notice;
+            next
+        }
+    };
     let claim_notice = carry_on(&mut launch, carried, &mut claimed, claim_notice);
     let notice: Vec<String> = claim_notice.into_iter().chain(build_notice).collect();
     launch.carry.notice = (!notice.is_empty()).then(|| notice.join("\n"));
@@ -419,6 +475,16 @@ fn run_agent(
             replaced: Stamp::of(&launch.launcher).is_ok_and(|now| installed.replaced(&now)),
             saved: directory.is_saved(),
         };
+        // Persist a deferred working directory only once the agent actually
+        // started or completed without refusing the run.
+        let accepted = match &left.end {
+            AgentEnd::Refused(_) => false,
+            AgentEnd::Quit | AgentEnd::Reload | AgentEnd::Switch(_) => true,
+            AgentEnd::Signal | AgentEnd::Failed(_) => left.ready,
+        };
+        if accepted {
+            claimed.commit_working_directory(home)?;
+        }
         let runs = Runs {
             headless,
             answers_prompt,
@@ -924,7 +990,7 @@ fn is_format(c: char) -> bool {
 /// the session named, else a new one. A build `/reload` staged for it goes
 /// with the switch. When the target cannot be run, the current session
 /// carries on, told why.
-fn switch(home: &Home, current: Claimed, target: Start) -> Result<(Claimed, Option<String>)> {
+fn switch(home: &Home, mut current: Claimed, target: Start) -> Result<(Claimed, Option<String>)> {
     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
     let here = current.directory.clone();
     match claim(home, target, here.as_deref()) {
@@ -945,30 +1011,45 @@ fn switch(home: &Home, current: Claimed, target: Start) -> Result<(Claimed, Opti
 
 /// The session this launcher runs, held locked while it lives.
 struct Claimed {
+    home: Home,
     id: SessionId,
     /// Why its first start starts it: `New` or `Resumed`.
     reason: StartReason,
     /// The directory the session runs in, when known and still there.
     directory: Option<PathBuf>,
+    /// Working directory update deferred until the agent genuinely starts
+    /// while the session lock is held.
+    pending_directory: Option<PathBuf>,
     /// Why it runs elsewhere than the directory it saved, which is gone.
     moved: Option<String>,
     /// The session the agent switched away from to start this one, which
     /// its first start, when refused, goes back to.
     left: Option<SessionId>,
-    _lock: File,
+    lock: Option<File>,
 }
 
 impl Claimed {
+    /// Persists any deferred working directory update while this launcher
+    /// holds the session lock. A session its agent removed meanwhile, as a
+    /// plugin's command that keeps none does, is left removed.
+    fn commit_working_directory(&mut self, home: &Home) -> Result<()> {
+        if let (Some(directory), Some(lock)) = (self.pending_directory.as_deref(), &self.lock) {
+            home.session(&self.id)
+                .set_working_directory_locked(lock, directory)?;
+        }
+        self.pending_directory = None;
+        Ok(())
+    }
+
     /// Removes the session's directory when it is not saved and its agent
     /// logs hold nothing ([`SessionDir::holds_logs`]), such as a `/new`
     /// session left at once: a session with nothing to resume leaves
     /// nothing behind. Call it once the agent exited for good or switched
     /// away. Best effort: a directory left behind is not marked saved, so
     /// `/resume` does not list it.
-    fn discard_if_unsaved(&self, home: &Home) {
-        let session = home.session(&self.id);
-        if !session.is_saved() && !session.holds_logs() {
-            fs::remove_dir_all(session.path()).ok();
+    fn discard_if_unsaved(&mut self, home: &Home) {
+        if let Some(lock) = self.lock.take() {
+            home.session(&self.id).discard_unsaved_locked(lock).ok();
         }
     }
 
@@ -977,7 +1058,7 @@ impl Claimed {
     /// a run that failed into `run`, which keeps it, and returns where the
     /// text log is. A sessionless run that failed, and a refused run, moved
     /// it there themselves.
-    fn leave(&self, home: &Home, run: &RunDir, end: &AgentEnd) -> PathBuf {
+    fn leave(mut self, home: &Home, run: &RunDir, end: &AgentEnd) -> PathBuf {
         let session = home.session(&self.id);
         if session.is_saved() {
             return if matches!(end, AgentEnd::Refused(_)) {
@@ -994,19 +1075,39 @@ impl Claimed {
     }
 }
 
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            self.home
+                .session(&self.id)
+                .discard_unsaved_locked(lock)
+                .ok();
+        }
+    }
+}
+
 /// The session to run for `start` from the working directory `here`, held
 /// locked, and the line the agent shows about it. Call it holding
 /// [`locks::hold_build_lock`].
 fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Option<String>)> {
     let (id, lock, notice, reason) = match start {
         Start::Resume(id) => {
-            if !home.session(&id).is_saved() {
+            let session = home.session(&id);
+            if !session.is_saved() {
                 return Err(format!("session {id} has no saved conversation").into());
             }
-            let lock = home
-                .session(&id)
-                .hold()?
-                .ok_or_else(|| format!("session {id} is open in another rig"))?;
+            let lock = match session.hold_existing() {
+                Ok(Some(lock)) => lock,
+                Ok(None) => return Err(format!("session {id} is open in another rig").into()),
+                Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("session {id} has no saved conversation").into());
+                }
+                Err(failure) => return Err(failure.into()),
+            };
+            if !session.is_saved() || session.is_deleting() {
+                drop(lock);
+                return Err(format!("session {id} has no saved conversation").into());
+            }
             (
                 id,
                 lock,
@@ -1015,43 +1116,49 @@ fn claim(home: &Home, start: Start, here: Option<&Path>) -> Result<(Claimed, Opt
             )
         }
         Start::New => {
-            let (id, _) = home.new_session()?;
-            let lock = home
-                .session(&id)
-                .hold()?
-                .ok_or_else(|| format!("session {id} is already running"))?;
+            let (id, _, lock) = home.claim_new_session()?;
+            let lock = lock.ok_or_else(|| format!("session {id} is already running"))?;
             (id, lock, None, StartReason::New)
         }
     };
-    let session = home.session(&id);
+    let mut claimed = Claimed {
+        home: home.clone(),
+        id,
+        reason,
+        directory: None,
+        pending_directory: None,
+        moved: None,
+        left: None,
+        lock: Some(lock),
+    };
+    let session = home.session(&claimed.id);
     let mut moved = None;
-    let directory = match session.working_directory()? {
-        Some(directory) => Some(directory),
-        None => {
-            if let Some(here) = here {
-                moved = session.saved_directory()?.map(|gone| {
-                    format!(
-                        "The session's directory {} is gone, so it runs in {}.",
-                        gone.display(),
-                        here.display()
-                    )
-                });
-                session.set_working_directory(here)?;
-            }
-            here.map(Path::to_path_buf)
+    let (directory, pending_directory) = match (session.working_directory()?, here) {
+        (Some(directory), _) => (Some(directory), None),
+        (None, None) => (None, None),
+        // A new session's directory is this launcher's alone, so it says
+        // where it runs at once, for whatever reads it while it runs.
+        (None, Some(here)) if claimed.reason == StartReason::New => {
+            session.set_working_directory(here)?;
+            (Some(here.to_path_buf()), None)
+        }
+        // A resumed one keeps what it saved until its agent has started.
+        (None, Some(here)) => {
+            moved = session.saved_directory()?.map(|gone| {
+                format!(
+                    "The session's directory {} is gone, so it runs in {}.",
+                    gone.display(),
+                    here.display()
+                )
+            });
+            let here = here.to_path_buf();
+            (Some(here.clone()), Some(here))
         }
     };
-    Ok((
-        Claimed {
-            id,
-            reason,
-            directory,
-            moved,
-            left: None,
-            _lock: lock,
-        },
-        notice,
-    ))
+    claimed.directory = directory;
+    claimed.pending_directory = pending_directory;
+    claimed.moved = moved;
+    Ok((claimed, notice))
 }
 
 /// Puts the terminal back after an agent that could not restore it: leaves
@@ -1165,42 +1272,38 @@ fn read_secret(input: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Builds before every start, staging for this launcher, its output as
-/// `output` says; cargo does no work when nothing changed. With no good
-/// build yet, the build is staged even if it was rejected before, so each
-/// start retries it. A build that failed with an older binary at hand is
-/// returned, for that binary to start with, unless the run is `print`'s
-/// (`-p`), whose caller asked for this build's answer. Settings that name no
-/// build ([`FailedAt::Settings`]) refuse the start too, since that binary
-/// was built from other settings.
+/// Builds before every start, staging for the launcher's `session`, its
+/// output as `output` says; cargo does no work when nothing changed. A
+/// launcher that has claimed no session stages nothing and leaves the
+/// build staged for any launcher as it is: [`stage_built`] stages its
+/// build once it has one. With no good build yet, the build is staged even
+/// if it was rejected before, so each start retries it. A build that
+/// failed with an older binary at hand is returned, for that binary to
+/// start with, unless the run is `print`'s (`-p`), whose caller asked for
+/// this build's answer. Settings that name no build
+/// ([`FailedAt::Settings`]) refuse the start too, since that binary was
+/// built from other settings.
 fn rebuild(
     launch: &Launch,
-    session: &SessionId,
+    session: Option<&SessionId>,
     output: BuildOutput,
     print: bool,
 ) -> Result<Option<BuildFailure>> {
     let home = &launch.home();
-    let first_run = !home.staged().exists() && !home.good().exists();
+    let first_run = first_run(home);
     let header = if first_run {
         "Building the rig agent (first run)…"
     } else {
         "Building the rig agent…"
     };
-    let staging = if first_run {
-        Staging::Always
-    } else {
-        Staging::OnlyNew
+    let (staged, staging) = match session {
+        Some(session) => (home.staged_for(session), startup_staging(first_run)),
+        None => (home.staged(), Staging::Never),
     };
-    let staged = home.staged_for(session);
     match build::compile(launch, &staged, staging, output, Some(header)) {
         Ok(()) => {
-            match build::passed_over(home, &staged) {
-                Ok(true) => eprintln!(
-                    "The new build stopped during startup before, so the previous build is \
-                     running; `rig build` tries it again."
-                ),
-                Ok(false) => {}
-                Err(why) => eprintln!("warning: which build runs is not known: {why}"),
+            if session.is_some() {
+                say_passed_over(home, &staged);
             }
             Ok(None)
         }
@@ -1212,6 +1315,49 @@ fn rebuild(
             Ok(Some(failure))
         }
     }
+}
+
+/// Whether `home` has no build to start yet.
+fn first_run(home: &Home) -> bool {
+    !home.staged().exists() && !home.good().exists()
+}
+
+/// How a start stages its build: only one not known already, unless no
+/// build can start yet (`first_run`).
+fn startup_staging(first_run: bool) -> Staging {
+    if first_run {
+        Staging::Always
+    } else {
+        Staging::OnlyNew
+    }
+}
+
+/// Says that the last build is passed over ([`build::passed_over`]) for the
+/// previous one, when `staged` does not replace it.
+fn say_passed_over(home: &Home, staged: &Path) {
+    match build::passed_over(home, staged) {
+        Ok(true) => eprintln!(
+            "The new build stopped during startup before, so the previous build is \
+             running; `rig build` tries it again."
+        ),
+        Ok(false) => {}
+        Err(why) => eprintln!("warning: which build runs is not known: {why}"),
+    }
+}
+
+/// Stages the build a [`rebuild`] without a session made, for `session`,
+/// as that rebuild would have with it. Call it holding the same
+/// [`locks::hold_build_lock`] as the rebuild.
+///
+/// # Errors
+///
+/// When a build's stamp cannot be read or the build cannot be copied.
+fn stage_built(launch: &Launch, session: &SessionId) -> Result<()> {
+    let home = &launch.home();
+    let staged = home.staged_for(session);
+    build::stage(launch, &staged, startup_staging(first_run(home)))?;
+    say_passed_over(home, &staged);
+    Ok(())
 }
 
 /// The builds a launcher holds for its session: the one it starts, and
@@ -1254,10 +1400,7 @@ impl BuildRef {
     /// reading its description ([`build::described`]); a build that cannot
     /// say adds nothing.
     fn new(launch: &Launch, executable: PathBuf, role: Role) -> Self {
-        let description = build::described(launch, &executable).unwrap_or_else(|failure| {
-            eprintln!("warning: the agent build does not say what its plugins add: {failure}");
-            AgentDescription::default()
-        });
+        let description = description(launch, &executable);
         Self {
             executable,
             description,
@@ -1280,14 +1423,71 @@ impl Drop for BuildRef {
     }
 }
 
+/// What the plugins of the build at `executable` add to the command line
+/// ([`build::described`]); a build that cannot say is warned of on stderr
+/// and adds nothing.
+fn description(launch: &Launch, executable: &Path) -> AgentDescription {
+    build::described(launch, executable).unwrap_or_else(|failure| {
+        eprintln!("warning: the agent build does not say what its plugins add: {failure}");
+        AgentDescription::default()
+    })
+}
+
+/// Whether the staged path `staged` is a build to start: a file that
+/// starts a program ([`starts_a_program`]). `None` when nothing is there.
+///
+/// # Errors
+///
+/// When the path cannot be looked at or read, naming it.
+fn staged_build(staged: &Path) -> std::io::Result<Option<bool>> {
+    match fs::optional(fs::metadata(staged))? {
+        None => Ok(None),
+        Some(metadata) if metadata.is_file() => starts_a_program(staged).map(Some),
+        Some(_) => Ok(Some(false)),
+    }
+}
+
+/// What the build [`select`] starts for a launcher that has claimed no
+/// session adds to the command line, once it claims one. After a
+/// [`rebuild`] that `built`, that is the last build, which
+/// [`stage_built`] then stages or finds staged or good already, unless it
+/// was rejected for stopping at startup and is not the build staged for
+/// any launcher: the good build then. After one that failed, it is the
+/// build staged for any launcher, else the good build. Each is read where
+/// it is and nothing is staged or claimed, so the staged build stays for
+/// the launcher that claims a session. Call it holding
+/// [`locks::hold_build_lock`], so [`select`] then finds that build.
+///
+/// # Errors
+///
+/// When no such build exists, or a build cannot be looked at.
+fn candidate(launch: &Launch, built: bool) -> Result<AgentDescription> {
+    let home = &launch.home();
+    let staged = home.staged();
+    let good = home.good();
+    if built {
+        let artifact = build::artifact(home);
+        let last = Some(build::stamp(&artifact)?);
+        let rejected = fs::read_to_string(home.rejected()).ok() == last;
+        if first_run(home) || !rejected || build::stamp_if_any(&staged)? == last {
+            return Ok(description(launch, &artifact));
+        }
+    } else if matches!(staged_build(&staged), Ok(Some(true))) {
+        return Ok(description(launch, &staged));
+    }
+    if fs::optional(fs::metadata(&good))?.is_none() {
+        return Err("no agent build exists yet; run `rig build`".into());
+    }
+    Ok(description(launch, &good))
+}
+
 /// The builds the launcher of `session` holds in `run` for its next start:
 /// a build staged for it or, unless `current` is the safe build, for any
 /// launcher, claimed as a trial, rolling back to `current` or else the good
 /// build; without one, `current`, else the good build. A staged path that
 /// is no program ([`starts_a_program`]), or cannot be looked at or read, is
-/// warned of and passed over. Call it
-/// holding [`locks::hold_build_lock`], so the claims and the good build it
-/// reads are the ones it holds.
+/// warned of and passed over. Call it holding [`locks::hold_build_lock`],
+/// so the claims and the good build it reads are the ones it holds.
 fn select(
     launch: &Launch,
     session: &SessionId,
@@ -1303,15 +1503,10 @@ fn select(
     let shared = !held_before.as_ref().is_some_and(BuildRef::is_safe);
     let shared = shared.then(|| home.staged());
     for staged in std::iter::once(home.staged_for(session)).chain(shared) {
-        let program = match fs::optional(fs::metadata(&staged)) {
+        match staged_build(&staged) {
             Ok(None) => continue,
-            Ok(Some(metadata)) if metadata.is_file() => starts_a_program(&staged),
-            Ok(Some(_)) => Ok(false),
-            Err(why) => Err(why),
-        };
-        match program {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
                 eprintln!(
                     "warning: {} is not a build, so it is not started",
                     staged.display()

@@ -91,3 +91,50 @@ fn relisting_takes_a_value_from_the_current_agent_then_by_id() {
     assert_eq!(relisted("b"), Some(json!("from b")));
     assert_eq!(relisted("d"), Some(json!("from a")));
 }
+
+/// `try_read` distinguishes a missing listing (`Ok(None)`) from corrupt
+/// JSON (`Err(InvalidData)`) and I/O read failures (`Err`).
+#[test]
+fn try_read_distinguishes_missing_from_corrupt_and_unreadable() {
+    let store = MemoryStore::default();
+    assert!(matches!(SessionMeta::try_read(&store), Ok(None)));
+
+    assert!(store.write_file(crate::META, b"{ corrupt").is_ok());
+    let corrupt = SessionMeta::try_read(&store);
+    assert!(
+        corrupt
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::InvalidData),
+        "{corrupt:?}"
+    );
+    assert_eq!(SessionMeta::read(&store), None);
+
+    struct BrokenFiles;
+    impl Files for BrokenFiles {
+        fn read_file(&self, _name: &str) -> std::io::Result<Vec<u8>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))
+        }
+        fn write_file(&self, _name: &str, _bytes: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn append_file(&self, _name: &str, _bytes: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&self, _name: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn files(&self) -> std::io::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+    let denied = SessionMeta::try_read(&BrokenFiles);
+    assert!(
+        denied
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied),
+        "{denied:?}"
+    );
+}

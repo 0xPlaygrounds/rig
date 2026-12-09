@@ -453,3 +453,80 @@ fn a_late_answer_for_a_killed_session_leaves_the_others_working() {
     });
     assert!(router.is_some());
 }
+
+#[test]
+fn startup_signal_exits_with_signal_code() {
+    let place = Place::new("startup-signal");
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut args = libtest("agent");
+    args.push("--".into());
+    args.push(crate::session::FRONT.into());
+    let session = rig_harness::harness_protocol::SessionId::generate();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    assert!(runtime.is_ok(), "tokio runtime");
+    let Ok(runtime) = runtime else { return };
+    let code = runtime.block_on(async {
+        let mut child = tokio::process::Command::new(exe)
+            .args(args)
+            .env(AGENT, "1")
+            .env(rig_harness::harness_protocol::env::HOME, &place.home)
+            .env(
+                rig_harness::harness_protocol::env::SESSION,
+                session.as_str(),
+            )
+            .current_dir(&place.project)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let pid = child.id()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let (transport, _input) = lines(
+            stdin,
+            stdout,
+            Writer::inline(std::io::sink(), std::io::sink()),
+            crate::LINE_LIMIT,
+        );
+        let status = Arc::new(Mutex::new(None));
+        let recorded = status.clone();
+        let mut child = Some(child);
+        let _ = Client
+            .builder()
+            .name("rig-acp-startup-signal-test")
+            .connect_with(transport, async move |cx| {
+                // Send `initialize` and wait for its response to prove `install`
+                // installed signal handlers and entered `wait_for_open`.
+                let init = acp::InitializeRequest::new(ProtocolVersion::V1);
+                let answered = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    cx.send_request(init).block_task(),
+                )
+                .await;
+                if matches!(answered, Ok(Ok(_))) {
+                    let killed = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                    if killed.is_ok_and(|s| s.success())
+                        && let Some(mut process) = child.take()
+                        && let Ok(Ok(exited)) =
+                            tokio::time::timeout(Duration::from_secs(10), process.wait()).await
+                        && let Ok(mut slot) = recorded.lock()
+                    {
+                        *slot = exited.code();
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        status.lock().ok().and_then(|slot| *slot)
+    });
+    assert_eq!(
+        code,
+        Some(i32::from(rig_harness::harness_protocol::SIGNAL_EXIT_CODE)),
+        "startup wait interrupted by SIGTERM after initialize must exit with SIGNAL_EXIT_CODE"
+    );
+}
