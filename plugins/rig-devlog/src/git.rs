@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bevy_log::warn;
+use rig_harness::prelude::Secrets;
 use rig_tools::process::{Launcher, Process, Spawn};
 use thiserror::Error;
 
@@ -392,7 +393,7 @@ impl GitStore {
     pub fn save_wip_commit(
         &self,
         launcher: &Launcher,
-        sorted_secrets: &[String],
+        secrets: Option<&Secrets>,
     ) -> Result<Option<SavedWip>, GitError> {
         let status_out = git_run(
             launcher,
@@ -414,7 +415,7 @@ impl GitStore {
             return Ok(None);
         }
 
-        let partitioned = partition_wip_paths(&self.repo, &status_out.stdout, sorted_secrets);
+        let partitioned = partition_wip_paths(&self.repo, &status_out.stdout, secrets);
         if partitioned.included_existing.is_empty() && partitioned.included_deleted.is_empty() {
             if !partitioned.skipped_files.is_empty() {
                 warn!(
@@ -1090,7 +1091,7 @@ struct WipPartition {
     skipped_files: Vec<String>,
 }
 
-fn partition_wip_paths(repo: &Path, porcelain_z: &[u8], sorted_secrets: &[String]) -> WipPartition {
+fn partition_wip_paths(repo: &Path, porcelain_z: &[u8], secrets: Option<&Secrets>) -> WipPartition {
     let mut existing = Vec::new();
     let mut deleted = Vec::new();
     let mut skipped = Vec::new();
@@ -1107,7 +1108,7 @@ fn partition_wip_paths(repo: &Path, porcelain_z: &[u8], sorted_secrets: &[String
         classify_wip_path(
             repo,
             first_path,
-            sorted_secrets,
+            secrets,
             &mut existing,
             &mut deleted,
             &mut skipped,
@@ -1119,7 +1120,7 @@ fn partition_wip_paths(repo: &Path, porcelain_z: &[u8], sorted_secrets: &[String
             classify_wip_path(
                 repo,
                 old_path,
-                sorted_secrets,
+                secrets,
                 &mut existing,
                 &mut deleted,
                 &mut skipped,
@@ -1143,7 +1144,7 @@ fn parse_porcelain_entry(entry: &str) -> Option<(&str, &str)> {
 fn classify_wip_path(
     repo: &Path,
     rel: &str,
-    sorted_secrets: &[String],
+    secrets: Option<&Secrets>,
     existing: &mut Vec<String>,
     deleted: &mut Vec<String>,
     skipped: &mut Vec<String>,
@@ -1171,7 +1172,7 @@ fn classify_wip_path(
     }
     if meta.is_file() {
         match fs::read(&full) {
-            Ok(bytes) if !contains_secret(&bytes, sorted_secrets) => {}
+            Ok(bytes) if !contains_secret(&bytes, secrets) => {}
             _ => {
                 push_unique_path(skipped, rel);
                 return;

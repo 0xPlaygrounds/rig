@@ -6,6 +6,7 @@ use std::fmt;
 
 use rig_basics::external_session::{OutcomeKind, PlanItem, PlanStatus};
 use rig_core::redact::{REDACTED, has_secret, text as redact_text};
+use rig_harness::prelude::Secrets;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -342,66 +343,38 @@ impl DevlogState {
     }
 
     /// Replaces any secret values across persisted prose fields with `[REDACTED]`.
-    pub fn scrub_secrets(&mut self, sorted_secrets: &[String]) {
+    pub fn scrub_secrets(&mut self, secrets: Option<&Secrets>) {
         for task in &mut self.tasks {
-            task.title = scrub_text(&task.title, sorted_secrets);
-            task.notes = task.notes.as_deref().map(|s| scrub_text(s, sorted_secrets));
+            task.title = scrub_text(&task.title, secrets);
+            task.notes = task.notes.as_deref().map(|s| scrub_text(s, secrets));
         }
         for decision in &mut self.decisions {
-            *decision = scrub_text(decision, sorted_secrets);
+            *decision = scrub_text(decision, secrets);
         }
         for run in &mut self.runs {
-            run.summary = scrub_text(&run.summary, sorted_secrets);
-            run.session_url = run
-                .session_url
-                .as_deref()
-                .map(|s| scrub_text(s, sorted_secrets));
+            run.summary = scrub_text(&run.summary, secrets);
+            run.session_url = run.session_url.as_deref().map(|s| scrub_text(s, secrets));
             for option in &mut run.options {
-                *option = scrub_text(option, sorted_secrets);
+                *option = scrub_text(option, secrets);
             }
             for cmd in &mut run.commands {
-                cmd.command = scrub_text(&cmd.command, sorted_secrets);
+                cmd.command = scrub_text(&cmd.command, secrets);
             }
         }
     }
-}
-
-/// Filters `secrets` to values of at least 8 bytes, sorted longest-first and deduplicated.
-pub fn sort_secrets(secrets: &[String]) -> Vec<String> {
-    let mut sorted: Vec<String> = secrets
-        .iter()
-        .filter(|secret| secret.len() >= MIN_SECRET_LEN)
-        .cloned()
-        .collect();
-    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    sorted.dedup();
-    sorted
 }
 
 /// Detects known secret bytes in any file and structured token patterns in UTF-8 files.
-pub fn contains_secret(input: &[u8], sorted_secrets: &[String]) -> bool {
-    if let Ok(text) = std::str::from_utf8(input) {
-        return has_secret(text)
-            || sorted_secrets
-                .iter()
-                .any(|secret| secret.len() >= MIN_SECRET_LEN && text.contains(secret.as_str()));
-    }
-    sorted_secrets.iter().any(|secret| {
-        secret.len() >= MIN_SECRET_LEN
-            && input
-                .windows(secret.len())
-                .any(|window| window == secret.as_bytes())
-    })
+pub fn contains_secret(input: &[u8], secrets: Option<&Secrets>) -> bool {
+    std::str::from_utf8(input).is_ok_and(has_secret)
+        || secrets.is_some_and(|secrets| secrets.contains_value(input, MIN_SECRET_LEN))
 }
 
-/// Replaces explicit pre-sorted secret values and structured token patterns with `[REDACTED]`.
-pub fn scrub_text(input: &str, sorted_secrets: &[String]) -> String {
-    let mut cleaned = Cow::Borrowed(input);
-    for secret in sorted_secrets {
-        if secret.len() >= MIN_SECRET_LEN && cleaned.contains(secret.as_str()) {
-            cleaned = Cow::Owned(cleaned.replace(secret.as_str(), REDACTED));
-        }
-    }
+/// Replaces loaded secret values and structured token patterns with `[REDACTED]`.
+pub fn scrub_text(input: &str, secrets: Option<&Secrets>) -> String {
+    let cleaned = secrets.map_or(Cow::Borrowed(input), |secrets| {
+        secrets.redact_values(input, MIN_SECRET_LEN, REDACTED)
+    });
     redact_text(&cleaned).into_owned()
 }
 

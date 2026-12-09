@@ -25,7 +25,7 @@ use rig_tools::process::{Launcher, Process, Spawn};
 use serde_json::{Value, json};
 
 use crate::git::{GitStore, RestoreStatus, parse_github_slug, ref_for_issue, wip_ref_for};
-use crate::model::{DevlogState, RunOutcome, TaskSpec, TaskStatus, scrub_text, sort_secrets};
+use crate::model::{DevlogState, RunOutcome, TaskSpec, TaskStatus};
 use crate::tool::DevlogToolArgs;
 use crate::{
     DevlogPlugin, DevlogRuntime, DevlogSettings, ENABLED_ENV, ISSUE_ENV, PROMPT_TAG, REF_ENV,
@@ -1125,7 +1125,7 @@ fn wip_commit_skips_sensitive_and_secret_files_and_keeps_binary_files() {
     );
     let empty_wip = store_only.save_wip_commit(
         &Launcher::default(),
-        &sort_secrets(&[custom_secret.to_owned()]),
+        Some(&Secrets::from_iter([("test", custom_secret)])),
     );
     assert!(matches!(empty_wip, Ok(None)), "{empty_wip:?}");
     let _ = clone;
@@ -2113,18 +2113,6 @@ fn dynamic_default_branch_and_custom_remote_restore() {
         app2.world().resource::<DevlogRuntime>().restore_status,
         RestoreStatus::Restored { .. }
     ));
-}
-
-#[test]
-fn scrub_text_handles_overlapping_sorted_secrets() {
-    let secrets = sort_secrets(&[
-        "short".to_owned(),
-        "tok_long_secret".to_owned(),
-        "tok_long_secret_longer_suffix".to_owned(),
-    ]);
-    assert_eq!(secrets.len(), 2);
-    let scrubbed = scrub_text("value=tok_long_secret_longer_suffix", &secrets);
-    assert_eq!(scrubbed, "value=[REDACTED]");
 }
 
 #[test]

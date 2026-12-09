@@ -43,6 +43,7 @@
 //! }
 //! ```
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -91,9 +92,42 @@ impl Secrets {
         self.0.get(&secret_variable(name)).map(String::as_str)
     }
 
-    /// Every loaded secret value.
-    pub fn values(&self) -> impl Iterator<Item = &str> {
-        self.0.values().map(String::as_str)
+    /// Whether `input` contains any nonempty loaded value at least `min_len` bytes long.
+    pub fn contains_value(&self, input: &[u8], min_len: usize) -> bool {
+        let text = std::str::from_utf8(input).ok();
+        self.0
+            .values()
+            .filter(|value| value.len() >= min_len.max(1))
+            .any(|value| match text {
+                Some(text) => text.contains(value.as_str()),
+                None => input
+                    .windows(value.len())
+                    .any(|window| window == value.as_bytes()),
+            })
+    }
+
+    /// Replaces nonempty loaded values at least `min_len` bytes long, longest first.
+    pub fn redact_values<'a>(
+        &self,
+        input: &'a str,
+        min_len: usize,
+        replacement: &str,
+    ) -> Cow<'a, str> {
+        let mut values: Vec<&str> = self
+            .0
+            .values()
+            .map(String::as_str)
+            .filter(|value| value.len() >= min_len.max(1))
+            .collect();
+        values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        values.dedup();
+        let mut redacted = Cow::Borrowed(input);
+        for value in values {
+            if redacted.contains(value) {
+                redacted = Cow::Owned(redacted.replace(value, replacement));
+            }
+        }
+        redacted
     }
 }
 

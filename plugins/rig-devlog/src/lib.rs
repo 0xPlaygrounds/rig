@@ -49,7 +49,7 @@ use git::{
     DEFAULT_REF_PREFIX, GitStore, RestoreStatus, discover_repo_root, inspect_worktree,
     ref_for_issue,
 };
-use model::{CommandRecord, DevlogState, RunEntry, RunOutcome, scrub_text, sort_secrets};
+use model::{CommandRecord, DevlogState, RunEntry, RunOutcome, scrub_text};
 use render::render_prompt_section;
 
 const MAX_FILES_PER_RUN: usize = 64;
@@ -434,7 +434,7 @@ fn load_store_and_attach(
     commands: &mut Commands,
 ) {
     let Some(repo_root) = resolve_repo_root(launcher, settings) else {
-        handoff_failure(&format!("no git repository found for ref {ref_name}"), &[]);
+        handoff_failure(&format!("no git repository found for ref {ref_name}"), None);
         runtime.active = false;
         runtime.store = None;
         runtime.loaded = true;
@@ -447,7 +447,7 @@ fn load_store_and_attach(
     let loaded = match store.load_from_ref(launcher) {
         Ok(value) => value,
         Err(err) => {
-            handoff_failure(&format!("unable to load {ref_name}: {err}"), &[]);
+            handoff_failure(&format!("unable to load {ref_name}: {err}"), None);
             runtime.active = false;
             runtime.loaded = true;
             return;
@@ -469,7 +469,7 @@ fn load_store_and_attach(
     ) {
         Ok(status) => status,
         Err(err) => {
-            handoff_failure(&format!("unable to restore {ref_name}: {err}"), &[]);
+            handoff_failure(&format!("unable to restore {ref_name}: {err}"), None);
             runtime.active = false;
             runtime.loaded = true;
             return;
@@ -548,7 +548,6 @@ fn observe_effects(
         .and_then(|agent| ids.get(agent).ok())
         .map(|id| id.0.as_str());
     let repo_root = runtime.repo_root.clone();
-    let mut sorted_secrets = None;
     for EffectRecorded(record) in recorded.read() {
         if !runtime.active {
             continue;
@@ -563,7 +562,6 @@ fn observe_effects(
             repo_root.as_deref(),
             &mut runtime,
             secrets.as_deref(),
-            &mut sorted_secrets,
         );
     }
 }
@@ -574,7 +572,6 @@ fn ingest_effect(
     repo_root: Option<&Path>,
     runtime: &mut DevlogRuntime,
     secrets: Option<&Secrets>,
-    sorted_secrets: &mut Option<Vec<String>>,
 ) {
     if let Ok(Answered::Completion(response)) = &record.outcome
         && record.purpose.as_deref() != Some("compaction")
@@ -651,8 +648,7 @@ fn ingest_effect(
                     Some(_) => (None, false),
                     None => (None, tool_succeeded),
                 };
-                let sorted = sorted_secrets.get_or_insert_with(|| collect_secrets(secrets));
-                let scrubbed = scrub_text(command, sorted);
+                let scrubbed = scrub_text(command, secrets);
                 record_command(
                     &mut runtime.commands,
                     CommandRecord {
@@ -698,7 +694,7 @@ fn save_on_exit(
         .as_deref()
         .cloned()
         .unwrap_or_else(|| ExitReason::of(&last_exit));
-    let sorted_secrets = collect_secrets(secrets.as_deref());
+    let secrets = secrets.as_deref();
 
     let (outcome, summary, options) =
         resolve_run_outcome(reported.as_deref(), &exit_reason, &runtime);
@@ -720,12 +716,12 @@ fn save_on_exit(
                     store.ref_name,
                     store.repo.display()
                 ),
-                &sorted_secrets,
+                secrets,
             );
         }
         store.observed.wip.clone()
     } else if outcome.should_capture_wip() {
-        match store.save_wip_commit(&launcher, &sorted_secrets) {
+        match store.save_wip_commit(&launcher, secrets) {
             Ok(Some(saved)) => {
                 wip_skipped_files = saved.skipped_files;
                 run_wip = Some(saved.commit.clone());
@@ -735,7 +731,7 @@ fn save_on_exit(
             Err(err) => {
                 handoff_failure(
                     &format!("unable to capture WIP for {}: {err}", store.ref_name),
-                    &sorted_secrets,
+                    secrets,
                 );
                 return;
             }
@@ -768,12 +764,12 @@ fn save_on_exit(
         wip_skipped_files,
     };
     runtime.state.runs.push(entry);
-    runtime.state.scrub_secrets(&sorted_secrets);
+    runtime.state.scrub_secrets(secrets);
 
     match store.save_to_ref(&launcher, &runtime.state, wip.as_deref()) {
         Ok(saved) => {
             if let Some(url) = saved.url {
-                let redacted_url = scrub_text(&url, &sorted_secrets);
+                let redacted_url = scrub_text(&url, secrets);
                 commands.spawn((
                     Name::new("session-link:devlog"),
                     SessionLink::new("Dev log", redacted_url),
@@ -783,14 +779,14 @@ fn save_on_exit(
         Err(err) => {
             handoff_failure(
                 &format!("could not publish {}: {err}", store.ref_name),
-                &sorted_secrets,
+                secrets,
             );
         }
     }
 }
 
-fn handoff_failure(message: &str, sorted_secrets: &[String]) {
-    let message = scrub_text(message, sorted_secrets);
+fn handoff_failure(message: &str, secrets: Option<&Secrets>) {
+    let message = scrub_text(message, secrets);
     warn!("devlog: {message}");
     if let Some(marker) =
         std::env::var_os("RIG_DEVLOG_FAILURE_MARKER").filter(|path| !path.is_empty())
@@ -885,14 +881,6 @@ fn effective_remote(settings: &DevlogSettings) -> Option<String> {
         Some(raw) => non_empty_trim(raw),
         None => Some(DEFAULT_REMOTE.to_owned()),
     }
-}
-
-fn collect_secrets(secrets: Option<&Secrets>) -> Vec<String> {
-    let Some(secrets) = secrets else {
-        return Vec::new();
-    };
-    let raw: Vec<String> = secrets.values().map(str::to_owned).collect();
-    sort_secrets(&raw)
 }
 
 fn normalize_repo_path(path: &str, repo_root: Option<&Path>) -> String {
