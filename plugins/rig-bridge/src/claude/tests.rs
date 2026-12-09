@@ -2,8 +2,10 @@ use rig_harness::rig_core::completion::{FinishReason, Usage};
 use serde_json::json;
 use tokio::sync::oneshot;
 
+use rig_harness::rig_core::error::FailureClass;
+
 use super::{Reader, user_message};
-use crate::harness::{Event, Part};
+use crate::harness::{Event, Part, failure, refusal};
 
 fn read(reader: &mut Reader, line: serde_json::Value) -> Vec<Event> {
     reader.read(&line.to_string())
@@ -116,28 +118,29 @@ fn a_result_ends_the_prompt_and_an_error_result_says_why() {
         &mut reader,
         json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok" }),
     );
+    // Claude Code's own notice is not the model's text: the result carries it.
+    let notice = read(
+        &mut reader,
+        json!({ "type": "assistant", "message": { "id": "n", "model": "<synthetic>",
+        "content": [{ "type": "text", "text": "You've hit your weekly limit." }] } }),
+    );
     let limited = read(
         &mut reader,
-        json!({ "type": "result", "subtype": "success", "is_error": true, "result": "You are out of usage." }),
+        json!({ "type": "result", "subtype": "success", "is_error": true, "result": "You've hit your weekly limit." }),
     );
     let failed = read(
         &mut reader,
         json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["a", "b"] }),
     );
-    // Claude Code's own notice is not the model's text: the result carries it.
-    let notice = read(
-        &mut reader,
-        json!({ "type": "assistant", "message": { "id": "n", "model": "<synthetic>",
-        "content": [{ "type": "text", "text": "You are out of usage." }] } }),
-    );
 
     assert_eq!(answered, vec![Event::Done(Ok(FinishReason::Stop))]);
-    assert_eq!(
-        limited,
-        vec![Event::Done(Err("You are out of usage.".to_owned()))]
-    );
-    assert_eq!(failed, vec![Event::Done(Err("a; b".to_owned()))]);
     assert_eq!(notice, Vec::new());
+    let quota = failure("You've hit your weekly limit.").with_code("quota_exceeded");
+    assert_eq!(limited, vec![Event::Done(Err(quota.clone()))]);
+    assert_eq!(quota.failure_class(), FailureClass::Final);
+    assert!(!quota.is_retryable());
+    // The notice marks only the result that follows it.
+    assert_eq!(failed, vec![Event::Done(Err(failure("a; b")))]);
 
     let truncated = read(
         &mut reader,
@@ -148,10 +151,54 @@ fn a_result_ends_the_prompt_and_an_error_result_says_why() {
         json!({ "type": "result", "subtype": "success", "is_error": false, "stop_reason": "refusal" }),
     );
     assert_eq!(truncated, vec![Event::Done(Ok(FinishReason::Length))]);
-    assert_eq!(
-        refused,
-        vec![Event::Done(Err("the model refused to answer".to_owned()))]
-    );
+    assert_eq!(refused, vec![Event::Done(Err(refusal()))]);
+}
+
+/// A provider's error reply Claude Code reports as `API Error: <status>
+/// <body>` is classified as that reply: an overload is retried, rejected
+/// credentials are not, and text that only looks like one stays words.
+#[test]
+fn an_api_error_result_is_classified_by_its_status_and_body() {
+    let overloaded = r#"API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+    let cases = [
+        (overloaded, FailureClass::Overloaded, Some(529)),
+        (
+            "API Error: 529 Overloaded",
+            FailureClass::Overloaded,
+            Some(529),
+        ),
+        (
+            "API Error: 429 Too many requests",
+            FailureClass::RateLimited,
+            Some(429),
+        ),
+        (
+            "API Error: 401 Invalid bearer token",
+            FailureClass::Auth,
+            Some(401),
+        ),
+        ("API Error: Connection error.", FailureClass::Final, None),
+        ("API Error: 5290 nonsense", FailureClass::Final, None),
+    ];
+    for (why, class, status) in cases {
+        let mut reader = Reader::default();
+        let ended = read(
+            &mut reader,
+            json!({ "type": "result", "subtype": "success", "is_error": true, "result": why }),
+        );
+        let report = match ended.as_slice() {
+            [Event::Done(Err(report))] => Some(report),
+            _ => None,
+        };
+        assert!(report.is_some(), "{why}: {ended:?}");
+        let Some(report) = report else {
+            continue;
+        };
+        assert_eq!(report.failure_class(), class, "{why}");
+        assert_eq!(report.is_retryable(), class.is_transient(), "{why}");
+        assert_eq!(report.http_status, status, "{why}");
+        assert_eq!(report.message, why);
+    }
 }
 
 #[test]

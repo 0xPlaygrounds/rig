@@ -9,9 +9,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::{
     Codec, Codex, Opening, Wire, build_dynamic_tools, converse, dynamic_tool_result,
-    image_extension,
+    image_extension, turn_failure,
 };
-use crate::harness::{ContextSnapshot, Event, Harness, Listed, Outcome, Part, Prompt, Steer};
+use crate::harness::{
+    ContextSnapshot, Event, Harness, Listed, Outcome, Part, Prompt, Steer, failure,
+};
 use crate::rpc::RpcCodec;
 
 #[test]
@@ -216,7 +218,7 @@ async fn conversation(prompts: &[&str], signed_in: bool) -> (Vec<Event>, Vec<Val
         events.push(event);
     }
     if let Err(why) = ended {
-        events.push(Event::Done(Err(why)));
+        events.push(Event::Done(Err(failure(why))));
     }
     let received = received
         .lock()
@@ -251,7 +253,7 @@ async fn a_turn_is_answered_with_what_the_model_says_and_each_call_s_count() {
             &Event::Reasoning("\n\n".to_owned()),
             &Event::Text("Hello".to_owned()),
             &Event::Done(Ok(FinishReason::Stop)),
-            &Event::Done(Err("The model is not supported.".to_owned())),
+            &Event::Done(Err(failure("The model is not supported."))),
         ],
     );
 }
@@ -324,9 +326,9 @@ async fn a_program_that_is_not_signed_in_says_how_to_sign_in() {
 
     assert_eq!(
         events,
-        [Event::Done(Err(
-            "it is not signed in: run `codex login`".to_owned()
-        ))]
+        [Event::Done(Err(failure(
+            "it is not signed in: run `codex login`"
+        )))]
     );
     assert_eq!(received.len(), 3);
 }
@@ -564,8 +566,8 @@ async fn a_turn_the_program_refuses_to_start_fails_alone() {
         events,
         [
             Event::Saved("t1".to_owned()),
-            Event::Refused("busy (-32000)".to_owned()),
-            Event::Done(Err("The model is not supported.".to_owned())),
+            Event::Refused(failure("busy (-32000)")),
+            Event::Done(Err(failure("The model is not supported."))),
         ]
     );
 }
@@ -578,7 +580,7 @@ async fn a_program_that_exits_as_a_turn_starts_fails_the_session_once() {
         events,
         [
             Event::Saved("t1".to_owned()),
-            Event::Done(Err("the program exited".to_owned())),
+            Event::Done(Err(failure("the program exited"))),
         ]
     );
 }
@@ -818,4 +820,48 @@ async fn dynamic_tool_calls_run_in_parallel_and_reject_unknown_or_cancelled_call
         reply_for(12).pointer("/result/success"),
         Some(&json!(false))
     );
+}
+
+/// A failed turn's structured error is classified by its `codexErrorInfo`
+/// and the status it carries, in either casing Codex has written them.
+#[test]
+fn a_failed_turn_is_classified_by_its_error_info() {
+    use rig_harness::rig_core::error::FailureClass;
+    let cases = [
+        (
+            json!("usageLimitExceeded"),
+            FailureClass::Final,
+            Some("quota_exceeded"),
+        ),
+        (
+            json!("ContextWindowExceeded"),
+            FailureClass::ContextOverflow,
+            Some("context_length_exceeded"),
+        ),
+        (json!("unauthorized"), FailureClass::Auth, None),
+        (
+            json!({ "httpConnectionFailed": { "httpStatusCode": null } }),
+            FailureClass::Transport,
+            None,
+        ),
+        (
+            json!({ "HttpConnectionFailed": { "httpStatusCode": 503 } }),
+            FailureClass::Overloaded,
+            None,
+        ),
+        (
+            json!({ "responseTooManyFailedAttempts": { "httpStatusCode": 429 } }),
+            FailureClass::RateLimited,
+            None,
+        ),
+        (json!("other"), FailureClass::Final, None),
+    ];
+    for (info, class, code) in cases {
+        let turn = json!({ "error": { "message": "it failed", "codexErrorInfo": info } });
+        let report = turn_failure(&turn);
+        assert_eq!(report.failure_class(), class, "{info}");
+        assert_eq!(report.is_retryable(), class.is_transient(), "{info}");
+        assert_eq!(report.code.as_deref(), code, "{info}");
+        assert_eq!(report.message, "it failed");
+    }
 }

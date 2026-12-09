@@ -57,7 +57,7 @@ use web_time::Instant;
 use super::agent::{
     ActiveTurn, Agent, AgentId, CacheKey, CallOf, Calls, ContextStale, Conversation, EffectParent,
     LastUsage, Notice, Partial, Spawned, Stop, StopReached, StopScope, StopTurn, SystemPrompt,
-    ToolAccess, Turn, TurnOf, TurnOutcome,
+    ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
 use super::inbox::{
     DeliveryMode, Inboxes, Incoming, Unanswered, carry_on, deliver, keep_on_the_way,
@@ -401,7 +401,12 @@ fn turn_end(outcome: &TurnOutcome, conversation: &Conversation) -> TurnEnd {
                 answer: answer.map(|entry| entry.id),
             }
         }
-        TurnOutcome::Failed(why) => TurnEnd::Failed { why: why.clone() },
+        TurnOutcome::Failed(failure) => TurnEnd::Failed {
+            why: failure.why().to_owned(),
+            class: Some(failure.class()),
+            code: failure.code().map(str::to_owned),
+            http_status: failure.http_status(),
+        },
         TurnOutcome::Stopped(stop) => TurnEnd::Stopped {
             by: Some(stop.cause().clone()),
             at: None,
@@ -410,14 +415,14 @@ fn turn_end(outcome: &TurnOutcome, conversation: &Conversation) -> TurnEnd {
     }
 }
 
-/// Fails `turn` for `why`, unless the turn already ends some other way,
-/// also by a command queued before this one, such as a stop.
-pub(crate) fn fail(commands: &mut Commands, turn: Entity, why: String) {
+/// Fails `turn` with `failure`, unless the turn already ends some other
+/// way, also by a command queued before this one, such as a stop.
+pub(crate) fn fail(commands: &mut Commands, turn: Entity, failure: TurnFailure) {
     commands
         .entity(turn)
         .queue_silenced(move |mut turn: EntityWorldMut| {
             if !turn.contains::<TurnOutcome>() {
-                turn.insert(TurnOutcome::Failed(why));
+                turn.insert(TurnOutcome::Failed(failure));
             }
         });
 }
@@ -1933,7 +1938,9 @@ pub(crate) fn commit_turn_calls(
                             commands.entity(turn).try_insert(answer);
                         }
                     }
-                    (Next::Failed(why), _) => fail(&mut commands, turn, why),
+                    (Next::Failed(why), _) => {
+                        fail(&mut commands, turn, TurnFailure::final_failure(why));
+                    }
                     (Next::Call, None) => {
                         continued.insert(turn);
                         spawn_turn_call(&mut commands, turn, agent);
@@ -1968,7 +1975,7 @@ pub(crate) fn commit_turn_calls(
             }
             Some(Verdict::Retry(_) | Verdict::Final) => format!("The model call failed: {report}"),
         };
-        fail(&mut commands, turn, why);
+        fail(&mut commands, turn, TurnFailure::from_report(why, &report));
     }
 }
 
@@ -2357,15 +2364,17 @@ pub(crate) fn end_turns(
         if calls.is_some_and(|calls| calls.iter().any(waiting)) {
             continue;
         }
-        if let TurnOutcome::Failed(why) = outcome {
-            let taken = take_unanswered(&mut conversation);
-            notices.write(Notice::error(agent, failure_notice(why)));
-            match taken {
-                Some(texts) if !texts.is_empty() => {
-                    commands.entity(agent).try_insert(Unanswered(texts));
-                }
-                taken => {
-                    notices.write(Notice::info(agent, way_on(taken.is_some())));
+        if let TurnOutcome::Failed(failure) = outcome {
+            if !failure.keeps_prompt() {
+                let taken = take_unanswered(&mut conversation);
+                notices.write(Notice::error(agent, failure_notice(failure.why())));
+                match taken {
+                    Some(texts) if !texts.is_empty() => {
+                        commands.entity(agent).try_insert(Unanswered(texts));
+                    }
+                    taken => {
+                        notices.write(Notice::info(agent, way_on(taken.is_some())));
+                    }
                 }
             }
             conversation.halt(Halt::Kept);

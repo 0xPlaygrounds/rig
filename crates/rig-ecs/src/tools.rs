@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use super::agent::{AgentId, CallOf, Notice, RunTools, SpawnedBy, ToolAccess};
+use super::agent::{AgentId, CallOf, Notice, RunTools, SpawnedBy, ToolAccess, TurnFailure};
 use super::effects::Handler;
 use super::stage::{Admitted, Decision, Effect, ForAgent, Outcome, Settled, Started, SupersededBy};
 use super::turn::fail;
@@ -712,7 +712,7 @@ pub(crate) fn refuse_calls(
                          (`[tools] max_unavailable_calls` is {})",
                         most.0
                     );
-                    fail(&mut commands, turn, why);
+                    fail(&mut commands, turn, TurnFailure::final_failure(why));
                 }
             }
             commands

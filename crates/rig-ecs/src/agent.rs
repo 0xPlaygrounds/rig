@@ -1,6 +1,7 @@
 //! The agent entity: its components, the calls it owns, and the requests a
 //! view sends it.
 
+use std::fmt;
 use std::ops::{Deref, DerefMut};
 
 use bevy_ecs::prelude::*;
@@ -8,6 +9,7 @@ use bevy_reflect::prelude::*;
 use rig_core::completion::{AssistantContent, Message, Usage};
 use rig_core::conversation::{self, MessageId, StopCause, short_id};
 use rig_core::effect::EffectId;
+use rig_core::error::{ErrorReport, FailureClass};
 use rig_core::message::{CallId, LocalCallId, ToolCall, ToolFunction, ToolName};
 use rig_core::streaming::{Part, PartKind, StreamEvent, parse_partial_arguments};
 use rig_memory::Anchor;
@@ -909,9 +911,105 @@ pub enum TurnOutcome {
     /// The model answered: its last message, which ended the turn.
     Answered(Message),
     /// The turn failed, for the reason given.
-    Failed(String),
+    Failed(TurnFailure),
     /// The turn was stopped before an answer.
     Stopped(Stop),
+}
+
+/// Why a turn failed, and what that failure means.
+///
+/// ```
+/// use rig_core::error::{ErrorKind, ErrorReport, FailureClass};
+/// use rig_ecs::agent::TurnFailure;
+///
+/// let report = ErrorReport::new(ErrorKind::ProviderResponse, "slow down")
+///     .with_retryable(true)
+///     .with_http_status(429);
+/// let failure = TurnFailure::from_report("The model call failed.", &report);
+/// assert_eq!(failure.class(), FailureClass::RateLimited);
+/// assert_eq!(failure.http_status(), Some(429));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnFailure {
+    why: String,
+    class: FailureClass,
+    code: Option<String>,
+    http_status: Option<u16>,
+    keeps_prompt: bool,
+}
+
+impl TurnFailure {
+    /// A failure of `class`, for `why`.
+    pub fn new(class: FailureClass, why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            class,
+            code: None,
+            http_status: None,
+            keeps_prompt: false,
+        }
+    }
+
+    /// A failure the same request meets again, for `why`.
+    pub fn final_failure(why: impl Into<String>) -> Self {
+        Self::new(FailureClass::Final, why)
+    }
+
+    /// A failure for `why`, classed, coded and with the status of `report`.
+    pub fn from_report(why: impl Into<String>, report: &ErrorReport) -> Self {
+        Self {
+            code: report.code.clone(),
+            http_status: report.http_status,
+            ..Self::new(report.failure_class(), why)
+        }
+    }
+
+    /// The same failure, of `class`.
+    pub fn with_class(self, class: FailureClass) -> Self {
+        Self { class, ..self }
+    }
+
+    /// The same failure, which leaves the user's messages in the
+    /// conversation and shows no notice of the kernel's: the plugin that
+    /// failed the turn kept them there and said why itself.
+    pub fn keeping_prompt(self) -> Self {
+        Self {
+            keeps_prompt: true,
+            ..self
+        }
+    }
+
+    /// Why the turn failed.
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+
+    /// What the failure means.
+    pub fn class(&self) -> FailureClass {
+        self.class
+    }
+
+    /// The provider's machine code for the failure, when it gave one.
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    /// The HTTP status of the failure, when it had one.
+    pub fn http_status(&self) -> Option<u16> {
+        self.http_status
+    }
+
+    /// Whether the user's messages stay in the conversation
+    /// ([`keeping_prompt`](Self::keeping_prompt)).
+    pub fn keeps_prompt(&self) -> bool {
+        self.keeps_prompt
+    }
+}
+
+impl fmt::Display for TurnFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 /// How a turn was stopped. Only the kernel makes one, as it stops the

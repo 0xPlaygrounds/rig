@@ -418,7 +418,7 @@ fn turn_ended(
     // The answer streamed already; a large one is not sent twice.
     let (how, why) = match outcome {
         TurnOutcome::Answered(_) => ("answered", None),
-        TurnOutcome::Failed(why) => ("failed", Some(why.clone())),
+        TurnOutcome::Failed(why) => ("failed", Some(why.to_string())),
         TurnOutcome::Stopped(stop) => match stop.cause() {
             StopCause::User => ("stopped", None),
             cause => ("stopped", Some(cause.to_string())),

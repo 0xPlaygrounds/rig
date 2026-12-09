@@ -955,7 +955,7 @@ fn unknown_tools_get_filtered_feedback_and_fail_the_turn_on_the_third_call() {
         match failed.map(reason) {
             Some(reason) => {
                 assert!(
-                    matches!(&ended, Some(TurnOutcome::Failed(why)) if *why == reason),
+                    matches!(&ended, Some(TurnOutcome::Failed(why)) if why.why() == reason),
                     "{ended:?}"
                 );
                 let notices = app

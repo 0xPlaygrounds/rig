@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rig_harness::prelude::Processes;
+use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::catalog::ReasoningSupport;
 use rig_harness::rig_core::completion::{Effort, FinishReason, ToolDefinition, Usage};
+use rig_harness::rig_core::error::{ErrorKind, ErrorReport, ProviderError};
 use rig_harness::rig_tools::process::{Process, Spawn};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -406,11 +408,12 @@ pub(crate) enum Event {
     /// The program's own name for the session it saves, with which a
     /// later process [goes on](Launch::resume) from it.
     Saved(String),
-    /// The prompt is answered with its finish reason, or failed.
-    Done(Result<FinishReason, String>),
+    /// The prompt is answered with its finish reason, or failed, as the
+    /// harness's own words, code and status classify it.
+    Done(Result<FinishReason, ErrorReport>),
     /// The program did not take the prompt, and why: it is as it was
     /// before the prompt, and takes the next.
-    Refused(String),
+    Refused(ErrorReport),
     /// The turn was stopped: the program has the prompt and what it had
     /// answered of it, and takes the next.
     Stopped,
@@ -559,9 +562,33 @@ pub(crate) fn spawn_driver(
     tokio::spawn(async move {
         if let Err(why) = run.await {
             let why = stderr.explain(&format!("{name}: {why}")).await;
-            let _ = events.send(Event::Done(Err(why)));
+            let _ = events.send(Event::Done(Err(failure(why))));
         }
     });
+}
+
+/// A failure the harness reported in words alone, which no code or status
+/// classifies.
+pub(crate) fn failure(why: impl Into<String>) -> ErrorReport {
+    ErrorReport::new(ErrorKind::Provider, why)
+}
+
+/// A failure the harness reported, `why`, with the provider's reply it
+/// carried: classified as a provider's reply is
+/// ([`ProviderResponseError::failure_class`]), with `why` as its message.
+pub(crate) fn provider_failure(
+    why: impl Into<String>,
+    reply: ProviderResponseError,
+) -> ErrorReport {
+    ErrorReport {
+        message: why.into(),
+        ..ProviderError::ProviderResponse(reply).report()
+    }
+}
+
+/// The model's refusal to answer the prompt.
+pub(crate) fn refusal() -> ErrorReport {
+    failure("the model refused to answer").refused()
 }
 
 /// The pipes of a process started with all three piped.

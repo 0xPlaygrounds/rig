@@ -633,7 +633,7 @@ impl Run {
         match ended {
             TurnEnd::Answered(answer) => self.pending = Some(Pending::Answered(answer)),
             TurnEnd::Unanswered => self.pending = Some(Pending::Unanswered),
-            TurnEnd::Failed(why) => {
+            TurnEnd::Failed(why, _) => {
                 self.fail(1, why, true);
                 self.pending = None;
             }
@@ -697,8 +697,8 @@ enum TurnEnd {
     /// Answered with no final text, such as a reply of reasoning alone: a
     /// failed turn, [`NO_ANSWER`].
     Unanswered,
-    /// For this reason.
-    Failed(String),
+    /// For this reason, and what the failure means.
+    Failed(String, FailureClass),
     /// Stopped, and why when it was not the user.
     Stopped(Option<String>),
 }
@@ -709,7 +709,7 @@ impl TurnEnd {
             TurnOutcome::Answered(message) => message
                 .final_answer()
                 .map_or(Self::Unanswered, Self::Answered),
-            TurnOutcome::Failed(why) => Self::Failed(why.clone()),
+            TurnOutcome::Failed(failure) => Self::Failed(failure.why().to_owned(), failure.class()),
             TurnOutcome::Stopped(stop) => Self::Stopped(match stop.cause() {
                 StopCause::User => None,
                 cause => Some(cause.to_string()),
@@ -1723,19 +1723,23 @@ fn turn_end_fields(
     used: Option<&TurnUsage>,
     first: Option<&FirstStreamed>,
 ) -> Value {
-    let (outcome, answer, error) = match ended {
-        TurnEnd::Answered(answer) => ("answered", Some(answer), None),
-        TurnEnd::Unanswered => ("failed", None, Some(NO_ANSWER.to_owned())),
-        TurnEnd::Failed(why) => ("failed", None, Some(why)),
-        TurnEnd::Stopped(why) => ("stopped", None, why),
+    let (outcome, answer, error, class) = match ended {
+        TurnEnd::Answered(answer) => ("answered", Some(answer), None, None),
+        TurnEnd::Unanswered => ("failed", None, Some(NO_ANSWER.to_owned()), None),
+        TurnEnd::Failed(why, class) => ("failed", None, Some(why), Some(class)),
+        TurnEnd::Stopped(why) => ("stopped", None, why, None),
     };
-    json!({
+    let mut fields = json!({
         "outcome": outcome,
         "answer": answer,
         "error": error,
         "usage": used.map(|used| used.0),
         "first_token_ms": first.map(|first| rig_harness::rig_core::millis(first.0)),
-    })
+    });
+    if let (Some(class), Some(fields)) = (class, fields.as_object_mut()) {
+        fields.insert("failure_class".to_owned(), json!(class));
+    }
+    fields
 }
 
 /// Writes the text that streamed and the notices written this frame.

@@ -11,13 +11,14 @@ use std::process::Command;
 use std::sync::Arc;
 
 use rig_harness::rig_core::completion::{Effort, FinishReason, Usage};
+use rig_harness::rig_core::error::ErrorReport;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::harness::{
     ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Part, Prompt, Running, Steer,
-    ToolChannel, arm, parse_effort, parse_usage, spawn, spawn_driver, sum_io,
+    ToolChannel, arm, parse_effort, parse_usage, refusal, spawn, spawn_driver, sum_io,
 };
 use crate::rpc::{
     Incoming, RpcError, Transport, incoming, method_not_found, parse_response, positive_u32,
@@ -631,7 +632,7 @@ where
                 Ok(_) => current_effort = prompt.effort,
                 Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
                 Err(refused) => {
-                    let _ = peer.events.send(Event::Done(Err(refused.to_string())));
+                    let _ = peer.events.send(Event::Done(Err(rpc_failure(refused))));
                     continue;
                 }
             }
@@ -665,7 +666,7 @@ where
                 peer.count(&result);
                 match result.get("stopReason").and_then(Value::as_str) {
                     Some("max_tokens") => Event::Done(Ok(FinishReason::Length)),
-                    Some("refusal") => Event::Done(Err("the model refused to answer".to_owned())),
+                    Some("refusal") => Event::Done(Err(refusal())),
                     Some("cancelled") => Event::Stopped,
                     _ => Event::Done(Ok(FinishReason::Stop)),
                 }
@@ -673,10 +674,28 @@ where
             Err(RpcError::Closed) => return Err(RpcError::Closed.into()),
             Err(refused) => {
                 peer.counted = false;
-                Event::Done(Err(refused.to_string()))
+                Event::Done(Err(rpc_failure(refused)))
             }
         };
         let _ = peer.events.send(done);
+    }
+}
+
+/// The failure an agent's error response reports: rejected credentials
+/// when it asks for a sign-in ([`AUTH_REQUIRED`]), else its message and
+/// code, which classify nothing.
+fn rpc_failure(why: RpcError) -> ErrorReport {
+    let auth = matches!(
+        why,
+        RpcError::Refused {
+            code: AUTH_REQUIRED,
+            ..
+        }
+    );
+    let report = ErrorReport::from(why);
+    match auth {
+        true => report.with_http_status(401),
+        false => report,
     }
 }
 

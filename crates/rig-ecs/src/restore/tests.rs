@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::AgentPlugin;
 use crate::agent::{
     Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, StopTurn,
-    SystemPrompt, ToolAccess, Turn, TurnOf, TurnOutcome,
+    SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
 use crate::effects::Handler;
 use crate::inbox::{Deliver, DeliveryMode, Incoming, Recalled, Unsent};
@@ -1191,7 +1191,7 @@ fn hold_and_fail(
         commands.spawn(HoldOf(call));
         commands
             .entity(turn)
-            .insert(TurnOutcome::Failed("boom".into()));
+            .insert(TurnOutcome::Failed(TurnFailure::final_failure("boom")));
     }
 }
 
@@ -1201,7 +1201,7 @@ fn a_failed_restored_turn_keeps_what_finished_and_cuts_short_what_ran() {
         app.add_systems(AgentPass, hold_and_fail.in_set(Stage::Gate));
     });
     let failed = matches!(app.world().resource::<Ended>().0.as_slice(),
-        [TurnOutcome::Failed(why)] if why == "boom");
+        [TurnOutcome::Failed(why)] if why.why() == "boom");
     assert!(failed, "{:?}", app.world().resource::<Ended>().0);
     // `touch` settled before the crash: its result stands, once. `wait`
     // was running: it may have partly run.

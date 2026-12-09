@@ -4,7 +4,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use super::{Codec, Opening, Wire, converse, models, token_usage, uuidv7};
-use crate::harness::{Event, Part, Prompt};
+use crate::harness::{Event, Part, Prompt, failure};
 use crate::rpc::RpcCodec;
 
 #[test]
@@ -136,15 +136,15 @@ fn a_turn_ends_as_the_program_says_and_forgets_its_items() {
     );
     assert_eq!(
         ends(json!({ "terminal": "failed", "error": { "message": "no quota" } })),
-        ended(Event::Done(Err("no quota".to_owned())))
+        ended(Event::Done(Err(failure("no quota"))))
     );
     assert_eq!(
         ends(json!({ "terminal": "failed", "reason": "overloaded" })),
-        ended(Event::Done(Err("overloaded".to_owned())))
+        ended(Event::Done(Err(failure("overloaded"))))
     );
     assert_eq!(
         ends(json!({})),
-        ended(Event::Done(Err("the turn failed".to_owned())))
+        ended(Event::Done(Err(failure("the turn failed"))))
     );
 }
 
@@ -253,7 +253,7 @@ async fn a_turn_the_program_refuses_to_start_fails_alone() {
         reported,
         [
             Event::Saved("s1".to_owned()),
-            Event::Refused(refused),
+            Event::Refused(failure(refused)),
             Event::Done(Ok(FinishReason::Stop)),
         ]
     );

@@ -508,7 +508,7 @@ fn finish(
             let answer = message.final_answer().unwrap_or_default();
             (TaskState::Done, answer)
         }
-        TurnOutcome::Failed(why) => (TaskState::Failed, why.clone()),
+        TurnOutcome::Failed(why) => (TaskState::Failed, why.to_string()),
         TurnOutcome::Stopped(stop) => {
             let why = match stop.cause() {
                 StopCause::User => "stopped".to_owned(),

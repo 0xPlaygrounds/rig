@@ -328,7 +328,9 @@ fn turn_ended(
         TurnOutcome::Answered(message) => {
             json!({ "agent": agent, "outcome": "answered", "answer": message.final_answer() })
         }
-        TurnOutcome::Failed(why) => json!({ "agent": agent, "outcome": "failed", "error": why }),
+        TurnOutcome::Failed(why) => {
+            json!({ "agent": agent, "outcome": "failed", "error": why.why() })
+        }
         TurnOutcome::Stopped(stop) => {
             let why = (*stop.cause() != StopCause::User).then(|| stop.cause().to_string());
             json!({ "agent": agent, "outcome": "stopped", "reason": why })

@@ -11,15 +11,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine;
+use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, ToolDefinition};
+use rig_harness::rig_core::error::ErrorReport;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::harness::{
     Call, ContextSnapshot, Event, HANDSHAKE_TIMEOUT, Harness, Launch, Listed, Outcome, Part,
-    Prompt, Running, Steer, ToolChannel, arm, effort_wire, env_path, link_auth, parse_effort,
-    parse_reasoning_levels, parse_usage, spawn, spawn_driver,
+    Prompt, Running, Steer, ToolChannel, arm, effort_wire, env_path, failure, link_auth,
+    parse_effort, parse_reasoning_levels, parse_usage, provider_failure, spawn, spawn_driver,
 };
 use crate::rpc::{RpcCodec, RpcError, method_not_found, positive_u32};
 
@@ -452,11 +454,7 @@ impl RpcCodec for Codec {
                 self.ended = Some(match turn.get("status").and_then(Value::as_str) {
                     Some("completed") => Event::Done(Ok(FinishReason::Stop)),
                     Some("interrupted") => Event::Stopped,
-                    _ => Event::Done(Err(turn
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("the turn failed")
-                        .to_owned())),
+                    _ => Event::Done(Err(turn_failure(turn))),
                 });
                 None
             }
@@ -464,6 +462,52 @@ impl RpcCodec for Codec {
         };
         event.into_iter().collect()
     }
+}
+
+/// The failure of a turn that ended neither completed nor interrupted: its
+/// `error.message`, classified by what Codex's `codexErrorInfo` names (a
+/// unit variant is its name, one with fields an object of one key) and the
+/// HTTP status it carries. Its `additionalDetails` are the provider's reply,
+/// whose own envelope classifies it when the variant does not.
+fn turn_failure(turn: &Value) -> ErrorReport {
+    let error = turn.get("error").unwrap_or(&Value::Null);
+    let why = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("the turn failed");
+    let (name, fields) = match error.get("codexErrorInfo") {
+        Some(Value::String(name)) => (name.to_ascii_lowercase(), None),
+        Some(Value::Object(info)) => match info.iter().next() {
+            Some((name, fields)) => (name.to_ascii_lowercase(), Some(fields)),
+            None => (String::new(), None),
+        },
+        _ => (String::new(), None),
+    };
+    let status = fields
+        .and_then(|fields| fields.get("httpStatusCode"))
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok())
+        .and_then(|status| http::StatusCode::from_u16(status).ok());
+    let (code, transient, status) = match name.as_str() {
+        "usagelimitexceeded" => (Some("quota_exceeded"), None, status),
+        "contextwindowexceeded" => (Some("context_length_exceeded"), None, status),
+        "serveroverloaded" => (Some("server_is_overloaded"), None, status),
+        "internalservererror" => (Some("server_error"), None, status),
+        "unauthorized" => (None, None, status.or(Some(http::StatusCode::UNAUTHORIZED))),
+        "httpconnectionfailed"
+        | "responsestreamconnectionfailed"
+        | "responsestreamdisconnected" => (None, Some(true), status),
+        _ => (None, None, status),
+    };
+    let details = error.get("additionalDetails").and_then(Value::as_str);
+    if code.is_none() && transient.is_none() && status.is_none() && details.is_none() {
+        return failure(why);
+    }
+    let reply = ProviderResponseError::without_status(details.unwrap_or(why))
+        .with_status(status)
+        .with_code(code.map(str::to_owned))
+        .with_transient(transient);
+    provider_failure(why, reply)
 }
 
 /// Maps a MIME type to a safe filename extension for `localImage`.

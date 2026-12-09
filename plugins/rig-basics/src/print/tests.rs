@@ -2596,7 +2596,9 @@ fn a_recovered_error_does_not_fail_a_later_settlement() {
 fn a_failed_turn_fails_the_run_whatever_turn_settles_with_it() {
     let (answered, failed, stopped) = (
         TurnEnd::of(&TurnOutcome::Answered(Message::assistant("done"))),
-        TurnEnd::of(&TurnOutcome::Failed("out of credit".to_owned())),
+        TurnEnd::of(&TurnOutcome::Failed(TurnFailure::final_failure(
+            "out of credit",
+        ))),
         TurnEnd::Stopped(None),
     );
     let failure = Some(Failure {
@@ -2616,6 +2618,19 @@ fn a_failed_turn_fails_the_run_whatever_turn_settles_with_it() {
         assert_eq!(run.settled().as_deref(), answer);
         assert_eq!(run.failed, fails);
     }
+}
+
+/// A failed turn's `turn_end` line says what its failure means; any other
+/// line has no such field.
+#[test]
+fn a_failed_turn_end_line_names_its_failure_class() {
+    let quota = TurnFailure::new(FailureClass::Final, "out of credit");
+    let failed = turn_end_fields(TurnEnd::of(&TurnOutcome::Failed(quota)), None, None);
+    assert_eq!(failed.get("failure_class"), Some(&json!("final")));
+    assert_eq!(failed.get("error"), Some(&json!("out of credit")));
+    let answered = TurnEnd::of(&TurnOutcome::Answered(Message::assistant("done")));
+    let answered = turn_end_fields(answered, None, None);
+    assert_eq!(answered.get("failure_class"), None);
 }
 
 #[test]

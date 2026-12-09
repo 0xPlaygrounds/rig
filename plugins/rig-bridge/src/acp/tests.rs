@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Agent, Opening, Peer, Steering, converse, step_cumulative};
-use crate::harness::{ContextSnapshot, Event, Part, Prompt, Steer, parse_usage};
+use crate::harness::{ContextSnapshot, Event, Part, Prompt, Steer, failure, parse_usage};
 
 /// An agent with no system prompt channel, one sign-in and a model request.
 struct Plain {
@@ -185,7 +185,7 @@ async fn run_acp_on(
         events.push(event);
     }
     if let Err(why) = ended {
-        events.push(Event::Done(Err(why)));
+        events.push(Event::Done(Err(failure(why))));
     }
     let received = received
         .lock()
@@ -920,4 +920,26 @@ fn a_cumulative_total_is_counted_once_past_a_result_that_leaves_counters_out() {
         json!({ "totalTokens": 70 }),
     ]);
     assert_eq!(reset, Some(vec![Some(120), Some(50), Some(20)]));
+}
+
+/// An agent's error response classifies nothing but a sign-in it asks for,
+/// which is rejected credentials; a refusal is the model's.
+#[test]
+fn an_error_response_is_rejected_credentials_only_when_it_asks_for_a_sign_in() {
+    use rig_harness::rig_core::error::FailureClass;
+    let auth = super::rpc_failure(crate::rpc::RpcError::Refused {
+        code: super::AUTH_REQUIRED,
+        message: "sign in".to_owned(),
+    });
+    assert_eq!(auth.failure_class(), FailureClass::Auth);
+    let other = super::rpc_failure(crate::rpc::RpcError::Refused {
+        code: -32603,
+        message: "corrupted thinking signature".to_owned(),
+    });
+    assert_eq!(other, failure("corrupted thinking signature (-32603)"));
+    assert_eq!(other.failure_class(), FailureClass::Final);
+    assert_eq!(
+        crate::harness::refusal().failure_class(),
+        FailureClass::Refusal
+    );
 }

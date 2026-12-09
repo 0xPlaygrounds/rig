@@ -658,3 +658,76 @@ fn a_url_parse_failure_converts_to_a_url_error() {
     assert!(matches!(error, ProviderError::Url(_)));
     assert_eq!(error.kind(), ErrorKind::Url);
 }
+
+/// A report's class agrees with its `retryable` by construction: a
+/// retryable report is never final, and past a refusal, a cancellation and
+/// an overflow only a retryable one is transient. A provider error and its
+/// report get the same class.
+#[test]
+fn a_report_class_agrees_with_its_retry_verdict() {
+    let kinds = [ErrorKind::Provider, ErrorKind::Timeout, ErrorKind::Http];
+    let codes = [
+        None,
+        Some("insufficient_quota"),
+        Some("overloaded_error"),
+        Some("invalid_api_key"),
+    ];
+    let statuses = [None, Some(401), Some(408), Some(429), Some(500), Some(400)];
+    for kind in kinds {
+        for code in codes {
+            for status in statuses {
+                for retryable in [false, true] {
+                    let mut report = ErrorReport::new(kind, "x").with_retryable(retryable);
+                    report.code = code.map(str::to_owned);
+                    report.http_status = status;
+                    let class = report.failure_class();
+                    let case = format!("{kind:?} {code:?} {status:?} {retryable}");
+                    assert_eq!(class.is_transient(), retryable, "{case}: {class}");
+                    let auth =
+                        (code.is_none() && status == Some(401)) || code == Some("invalid_api_key");
+                    if !retryable && auth {
+                        assert_eq!(class, FailureClass::Auth, "{case}");
+                    }
+                }
+            }
+        }
+    }
+    let refused = ErrorReport::new(ErrorKind::Provider, "no").refused();
+    assert_eq!(refused.failure_class(), FailureClass::Refusal);
+    let cancelled = ErrorReport::new(ErrorKind::Cancelled, "stopped");
+    assert_eq!(cancelled.failure_class(), FailureClass::Cancelled);
+    let overflow = ErrorReport::new(ErrorKind::Provider, "prompt is too long");
+    assert_eq!(overflow.failure_class(), FailureClass::ContextOverflow);
+
+    let quota = r#"{"error":{"type":"insufficient_quota"}}"#;
+    for (status, body) in [
+        (429, quota),
+        (429, "slow"),
+        (503, "busy"),
+        (401, "key"),
+        (400, "bad"),
+    ] {
+        let Ok(status) = StatusCode::from_u16(status) else {
+            continue;
+        };
+        let error = ProviderError::from_http_response(status, body);
+        assert_eq!(
+            error.report().failure_class(),
+            error.failure_class(),
+            "{status} {body}"
+        );
+        assert_eq!(error.is_retryable(), error.failure_class().is_transient());
+    }
+    let auth = ProviderError::InvalidAuthentication(ProviderResponseError::new(
+        StatusCode::FORBIDDEN,
+        "no",
+    ));
+    assert_eq!(auth.failure_class(), FailureClass::Auth);
+    assert_eq!(auth.report().failure_class(), FailureClass::Auth);
+    assert_eq!(
+        ProviderError::Truncated.failure_class(),
+        FailureClass::Transport
+    );
+    let stalled = ProviderError::Stalled(std::time::Duration::from_secs(1));
+    assert_eq!(stalled.failure_class(), FailureClass::Timeout);
+}

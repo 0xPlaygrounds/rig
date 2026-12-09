@@ -354,7 +354,7 @@ fn end_turn(
     }
     let (how, status) = match outcome {
         TurnOutcome::Answered(_) => ("answered", Status::Ok),
-        TurnOutcome::Failed(why) => ("failed", Status::error(why.clone())),
+        TurnOutcome::Failed(why) => ("failed", Status::error(why.to_string())),
         TurnOutcome::Stopped(stop) => (
             "interrupted",
             Status::error(match stop.cause() {

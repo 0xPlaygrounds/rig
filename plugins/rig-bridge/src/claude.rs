@@ -16,15 +16,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, Usage};
+use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
 
 use crate::harness::{
-    Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, arm, effort_wire, note, spawn,
-    sum_io,
+    Event, Harness, Launch, LossyLines, Part, Running, ToolChannel, arm, effort_wire, failure,
+    note, provider_failure, refusal, spawn, sum_io,
 };
 
 #[cfg(test)]
@@ -198,7 +200,8 @@ impl Harness for Claude {
                         // goes on written out, the message in it.
                         if !reader.held.is_empty() || !reader.offered.is_empty() {
                             let unread = "it was stopped with a message of the user's unread";
-                            let _ = ends.events.send(Event::Done(Err(unread.to_owned())));
+                            let unread = ErrorReport::new(ErrorKind::Cancelled, unread);
+                            let _ = ends.events.send(Event::Done(Err(unread)));
                             continue;
                         }
                         let line = interrupts(&mut reader);
@@ -221,7 +224,7 @@ impl Harness for Claude {
             }
             // The program is gone: a prompt it left open failed.
             let why = ends.stderr.explain("claude exited").await;
-            let _ = ends.events.send(Event::Done(Err(why)));
+            let _ = ends.events.send(Event::Done(Err(failure(why))));
         });
         Ok(running)
     }
@@ -278,7 +281,10 @@ struct Reader {
     held: HashSet<String>,
     /// How the turn ended while the program held a line: the reply's end,
     /// unless the program starts on that line.
-    ended: Option<Result<FinishReason, String>>,
+    ended: Option<Result<FinishReason, ErrorReport>>,
+    /// Whether the program wrote a message of its own ([`SYNTHETIC`]) since
+    /// the last result.
+    synthetic: bool,
     /// The id the program last said it saves the session under.
     session: Option<String>,
     /// Interrupt handshake state for the active turn.
@@ -439,6 +445,26 @@ impl Counted {
 /// notice. Its text is in the result that follows.
 const SYNTHETIC: &str = "<synthetic>";
 
+/// The failure an error result reported, `why`. Claude Code writes a
+/// provider's error reply as `API Error: <status> <body>`, read as that
+/// reply. Else, after a message it wrote itself (`synthetic`), the result
+/// tells of a spent quota (`quota_exceeded`), which waiting does not
+/// refill within a turn. Anything else classifies nothing.
+pub(crate) fn result_failure(why: String, synthetic: bool) -> ErrorReport {
+    let reply = why.strip_prefix("API Error: ").and_then(|rest| {
+        let status = rest.get(..3)?.parse::<u16>().ok()?;
+        let status = http::StatusCode::from_u16(status).ok()?;
+        let body = rest.get(3..)?;
+        let body = (body.is_empty() || body.starts_with(' ')).then(|| body.trim())?;
+        Some(ProviderResponseError::new(status, body))
+    });
+    match reply {
+        Some(reply) => provider_failure(why, reply),
+        None if synthetic => failure(why).with_code("quota_exceeded"),
+        None => failure(why),
+    }
+}
+
 impl Reader {
     /// The events one line of output stands for. A line that is not a
     /// known message says nothing.
@@ -483,6 +509,10 @@ impl Reader {
                     .collect();
                 events.push(Event::Usage(message.usage.usage()));
                 events
+            }
+            Line::Assistant { message } if message.model == SYNTHETIC => {
+                self.synthetic = true;
+                Vec::new()
             }
             Line::Assistant { .. } | Line::Other => Vec::new(),
             Line::ControlResponse { response } => {
@@ -539,6 +569,7 @@ impl Reader {
             } => {
                 self.streamed.clear();
                 self.input = Counted::default();
+                let synthetic = std::mem::take(&mut self.synthetic);
                 if is_error {
                     // The program goes on with nothing of a turn that failed
                     // or was stopped: a line it held then is not waited for.
@@ -554,15 +585,14 @@ impl Reader {
                 }
                 let done = if is_error {
                     let why = result.unwrap_or_else(|| errors.join("; "));
-                    Err(if why.is_empty() {
-                        "Claude Code reported an error".to_owned()
-                    } else {
-                        why
+                    Err(match why.is_empty() {
+                        true => failure("Claude Code reported an error"),
+                        false => result_failure(why, synthetic),
                     })
                 } else {
                     match stop_reason.as_deref() {
                         Some("max_tokens") => Ok(FinishReason::Length),
-                        Some("refusal") => Err("the model refused to answer".to_owned()),
+                        Some("refusal") => Err(refusal()),
                         _ => Ok(FinishReason::Stop),
                     }
                 };
