@@ -16,7 +16,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::mem;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -28,7 +27,6 @@ use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_log::{info, warn};
 use bevy_reflect::prelude::*;
-use bevy_tasks::futures::check_ready;
 use bevy_tasks::{IoTaskPool, TaskPool};
 use bevy_time::DelayedCommandsExt;
 use futures::StreamExt;
@@ -50,7 +48,9 @@ use rig_core::message::{
 use rig_core::now_ms;
 use rig_core::serve::{Reply, stream_truncated};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
-use rig_core::tool::{ToolErrorKind, ToolExecutionError, ToolResult, Touches, feedback};
+use rig_core::tool::{
+    CancelReason, ToolErrorKind, ToolExecutionError, ToolResult, Touches, feedback,
+};
 use rig_memory::Anchor;
 use web_time::Instant;
 
@@ -71,10 +71,11 @@ use super::session_log::{ConversationChanged, SessionLog, save_conversation};
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
-    Admitted, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published, Settled,
-    Started, SupersededBy, Supersedes, Waiting, apply_decision, cancel, release,
+    Admitted, CallCancel, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published,
+    Settled, Started, SupersededBy, Supersedes, Waiting, apply_decision, cancel, release,
+    stop_running,
 };
-use super::tasks::{Running, Wake};
+use super::tasks::{Draining, Leaving, Running, Wake};
 use super::tools::{Footprint, InReply, ResultFilter, ToolDef, ToolRequest, offered};
 
 #[cfg(test)]
@@ -560,10 +561,17 @@ fn is_output_notes(text: &str) -> bool {
 /// The conversations are written to the log at once, in one flush, so a
 /// log that ends mid-turn means a crash, a turn a plugin carries on
 /// ([`CarryOn`]) or a log that stopped (shown once, as every log failure
-/// is); a stop never waits on the log.
+/// is); a stop never waits on the log. Unless it is a plugin's of its turn
+/// alone, it drops at once the work earlier stops left [`Draining`] for
+/// the agents it reaches, so a second stop forces what the first let clean
+/// up, while what this stop cancels may drain.
 pub(crate) fn on_stop_turn(
     interrupt: On<StopTurn>,
-    (spawned, requests): (Query<&Spawned>, Query<&Requests>),
+    (spawned, requests, drains): (
+        Query<&Spawned>,
+        Query<&Requests>,
+        Query<(Entity, &Draining)>,
+    ),
     (inboxes, connections): (Inboxes, Query<&Connection>),
     ending: Query<&TurnOutcome>,
     mut stopper: Stopper,
@@ -595,6 +603,15 @@ pub(crate) fn on_stop_turn(
         .chain(below)
         .map(|agent| (agent, stopper.agents.contains(agent)))
         .collect();
+    // Only drains already there: those this stop makes are spawned as its
+    // commands apply.
+    let of_reached = |agent: Entity| reached.iter().any(|&(reached, _)| reached == agent);
+    for (drain, _) in drains
+        .iter()
+        .filter(|(_, d)| d.agent().is_some_and(of_reached))
+    {
+        stopper.commands.entity(drain).try_despawn();
+    }
     // Each running agent's cause is queued before anything a `StopReached`
     // observer stops can queue its own; a turn another stop is still
     // settling keeps that stop's cause if it reached below.
@@ -835,6 +852,7 @@ impl Stopper<'_, '_> {
             self.notices.write(Notice::info(agent, said));
         }
         let calls: Vec<Entity> = calls.into_iter().flat_map(Calls::iter).collect();
+        let reason = CancelReason::from(cause.clone());
         self.commands.queue(move |world: &mut World| {
             // The outcome goes on first, as `stop_calls` finds it, so what
             // observes a call settling sees that its turn stopped.
@@ -914,7 +932,7 @@ impl Stopper<'_, '_> {
                 }
             }
             for call in calls {
-                cancel(world, call, &why);
+                cancel(world, call, &why, reason.clone());
             }
             if let Ok(mut turn) = world.get_entity_mut(turn) {
                 turn.despawn_related::<Holds>();
@@ -1148,8 +1166,6 @@ fn reply_results(
 /// not stall the exit, so whatever misses this is dropped.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
 
-type Cancelling = Vec<Pin<Box<dyn Future<Output = ()>>>>;
-
 /// Inserted when the app exits, before its turns stop: why they stop, as
 /// their records and their calls' results say it, such as "the run was
 /// interrupted". The harness inserts it from its exit reason; without it,
@@ -1173,8 +1189,7 @@ impl Default for Exiting {
 /// on its way to an agent is kept in its inbox.
 pub(crate) fn stop_turns_on_exit(world: &mut World) {
     let why = world.get_resource_or_init::<Exiting>().0.clone();
-    let mut cancelling = Cancelling::new();
-    take_running(world, &mut cancelling);
+    let mut leaving = take_running(world, &why);
     if let Err(error) = world.run_system_cached_with(stop_for_exit, why) {
         warn!("could not stop the running turns at exit: {error}");
     }
@@ -1184,9 +1199,9 @@ pub(crate) fn stop_turns_on_exit(world: &mut World) {
     }
     let deadline = Instant::now() + EXIT_GRACE;
     loop {
-        cancelling.retain_mut(|cancel| check_ready(cancel).is_none());
+        leaving = leaving.into_iter().filter_map(Leaving::poll).collect();
         // On the web the calls run on this thread: waiting cannot help them.
-        if cancelling.is_empty() || cfg!(target_family = "wasm") || Instant::now() >= deadline {
+        if leaving.is_empty() || cfg!(target_family = "wasm") || Instant::now() >= deadline {
             break;
         }
         #[cfg(not(target_family = "wasm"))]
@@ -1237,20 +1252,36 @@ fn log_answered_results(
     }
 }
 
-/// Takes every [`Running`] task off its entity, a plugin's too, to be
-/// cancelled.
-fn take_running(world: &mut World, cancelling: &mut Cancelling) {
-    let calls: Vec<Entity> = world
-        .query_filtered::<Entity, With<Running>>()
+/// Fires every [`CallCancel`] for the exit's `why`, an open tool call's
+/// too, keeping the first reason of what was cancelled before, then takes
+/// every [`Running`] task off its entity, a plugin's too, and every
+/// [`Draining`] one, for the exit to wait on: each is cancelled, unless its
+/// work holds a cleanup guard, when it may finish until it drops its last
+/// guard or the exit's grace runs out.
+fn take_running(world: &mut World, why: &str) -> Vec<Leaving> {
+    let reason = CancelReason::Exit(why.to_owned());
+    for cancel in world.query::<&CallCancel>().iter(world) {
+        cancel.0.cancel(reason.clone());
+    }
+    let tasks: Vec<Entity> = world
+        .query_filtered::<Entity, Or<(With<Running>, With<Draining>)>>()
         .iter(world)
         .collect();
-    for call in calls {
-        if let Ok(mut call) = world.get_entity_mut(call)
-            && let Some(running) = call.take::<Running>()
-        {
-            cancelling.push(Box::pin(running.cancel()));
+    let mut leaving = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let Ok(mut task) = world.get_entity_mut(task) else {
+            continue;
+        };
+        if let Some(running) = task.take::<Running>() {
+            let scope = task.get::<CallCancel>().map(|cancel| cancel.0.clone());
+            leaving.push(Leaving::new(running, scope));
+        }
+        if let Some(draining) = task.take::<Draining>() {
+            leaving.push(Leaving::from(draining));
+            task.despawn();
         }
     }
+    leaving
 }
 
 /// An agent as the kernel builds a model request from it.
@@ -1851,12 +1882,15 @@ pub(crate) fn back_off(
 /// Answers every admitted call of a failed or stopped turn that has not
 /// settled, in [`Stage::Commit`] before the kernel settles, with its
 /// [`stop_fallback`] ([`answer_stopped`]): its pending decision, what it
-/// says if stopped, the result a restore carried over, or as cancelled,
-/// which cancels it if it runs. It applies no [`ResultFilter`], and a
-/// failed turn's conversation keeps these answers unfiltered too
-/// ([`commit_replies`]). Whatever holds them is despawned, so they settle
-/// in this pass and the turn can end. A call spawned since the last pass
-/// is left for Admit, where a new [`TurnCall`] carries the turn on.
+/// says if stopped, the result a restore carried over, or as cancelled.
+/// The work of a call it answers is stopped ([`stop_running`]) for the
+/// stop's [`CancelReason`], or [`CancelReason::ParentEnded`] if the turn
+/// failed, so work holding a cleanup guard drains. It applies no
+/// [`ResultFilter`], and a failed turn's conversation keeps these answers
+/// unfiltered too ([`commit_replies`]). Whatever holds them is despawned,
+/// so they settle in this pass and the turn can end. A call spawned since
+/// the last pass is left for Admit, where a new [`TurnCall`] carries the
+/// turn on.
 pub(crate) fn stop_calls(
     turns: Query<(&TurnOutcome, &Calls), With<TurnOf>>,
     calls: Query<Option<&Holds>, (With<Admitted>, Without<Settled>)>,
@@ -1866,11 +1900,21 @@ pub(crate) fn stop_calls(
         let Some(why) = ending.stops() else {
             continue;
         };
+        let reason = match ending {
+            TurnOutcome::Stopped(stop) => CancelReason::from(stop.cause().clone()),
+            _ => CancelReason::ParentEnded,
+        };
         for call in of.iter() {
             if let Ok(holds) = calls.get(call) {
                 release(&mut commands, holds);
-                let why = why.clone();
-                commands.queue(move |world: &mut World| answer_stopped(world, call, &why));
+                let (why, reason) = (why.clone(), reason.clone());
+                commands.queue(move |world: &mut World| {
+                    let answered = world.get::<Outcome>(call).is_some();
+                    answer_stopped(world, call, &why);
+                    if !answered && world.get::<Settled>(call).is_none() {
+                        stop_running(world, call, Some(reason));
+                    }
+                });
             }
         }
     }

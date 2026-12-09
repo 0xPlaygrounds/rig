@@ -297,10 +297,13 @@ impl ToolContext {
         self
     }
 
-    /// Returns the first attached scope of type `T`, or `None` if absent.
+    /// Returns the innermost attached scope of type `T`, the one attached
+    /// last, or `None` if absent: a dispatch nested in a tool's call sees
+    /// its own scope over the call's.
     pub fn scope<T: Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
         self.scopes
             .iter()
+            .rev()
             .find_map(|scope| std::sync::Arc::downcast::<T>(scope.clone()).ok())
     }
 

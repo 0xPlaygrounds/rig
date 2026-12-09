@@ -14382,6 +14382,7 @@ dependencies = [
  "bevy_time",
  "fastrand",
  "futures",
+ "log",
  "rig-core",
  "rig-memory",
  "schemars 1.2.1",

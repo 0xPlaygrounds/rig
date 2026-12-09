@@ -197,3 +197,30 @@ fn kept_facts_under_the_empty_map_floor_are_empty() {
         .collect();
     assert_eq!(sizes, [(true, 2); 3]);
 }
+
+/// A dispatch nested in a call inherits the call's scopes and appends its
+/// own: lookups see the innermost one of a type, so a nested call reads its
+/// own cancel token rather than its parent's.
+#[test]
+fn the_innermost_scope_of_a_type_wins() {
+    use crate::tool::CancelScope;
+    let (outer, inner) = (CancelScope::new(), CancelScope::new());
+    let parent = ToolContext::new().with_scope(std::sync::Arc::new(outer.token()));
+    let nested = parent
+        .for_dispatch()
+        .with_scopes(vec![std::sync::Arc::new(inner.token())]);
+    inner.cancel(crate::tool::CancelReason::ParentEnded);
+    let seen = nested.scope::<crate::tool::CancelToken>();
+    assert_eq!(
+        seen.and_then(|token| token.reason()),
+        Some(crate::tool::CancelReason::ParentEnded)
+    );
+    let outer_seen = parent.scope::<crate::tool::CancelToken>();
+    assert_eq!(outer_seen.map(|token| token.is_cancelled()), Some(false));
+
+    let dispatch = crate::serve::Dispatch::new(crate::effect::EffectId::from_raw(1), false)
+        .with_scope(std::sync::Arc::new(outer.token()))
+        .with_scope(std::sync::Arc::new(inner.token()));
+    let seen = dispatch.scope::<crate::tool::CancelToken>();
+    assert_eq!(seen.map(|token| token.is_cancelled()), Some(true));
+}

@@ -78,13 +78,13 @@ pub mod prelude {
     };
     pub use crate::spawn::{AgentSpec, Origin, SpawnRefused, Spawner, spawn_root};
     pub use crate::stage::{
-        Admitted, AgentLoop, AgentPass, AgentWork, BetweenStages, Decision, Effect, EffectRecorded,
-        EffectRequest, ForAgent, GateSystems, HoldOf, Holds, IfStopped, IncomingMessages,
-        ModelCalls, Outcome, PluginEffects, PrepareSystems, Published, ReadyToSettle, ReadyToStart,
-        ReviewSystems, Settled, Stage, Started, SupersededBy, Supersedes, ToolCalls, Waiting,
-        despawn_open_children, follow_successor,
+        Admitted, AgentLoop, AgentPass, AgentWork, BetweenStages, CallCancel, Decision, Effect,
+        EffectRecorded, EffectRequest, ForAgent, GateSystems, HoldOf, Holds, IfStopped,
+        IncomingMessages, ModelCalls, Outcome, PluginEffects, PrepareSystems, Published,
+        ReadyToSettle, ReadyToStart, ReviewSystems, Settled, Stage, Started, SupersededBy,
+        Supersedes, ToolCalls, Waiting, despawn_open_children, follow_successor,
     };
-    pub use crate::tasks::{Done, PollTasks, Running, Wake};
+    pub use crate::tasks::{DRAIN_GRACE, Done, Draining, PollTasks, Running, Wake};
     pub use crate::tools::{
         AppToolsExt, CallHandler, DeclaredFootprint, Footprint, InReply, ToolCalled, ToolDef,
         ToolOptions, ToolRequest, WorldToolsExt,
@@ -104,7 +104,8 @@ pub mod prelude {
     pub use rig_core::now_ms;
     pub use rig_core::streaming::{Part, PartKind, StreamEvent};
     pub use rig_core::tool::{
-        Scope, Tool, ToolContext, ToolExecutionError, ToolResult, Touches, args_schema,
+        CancelReason, CancelToken, CleanupGuard, Scope, Tool, ToolContext, ToolExecutionError,
+        ToolResult, Touches, args_schema,
     };
     pub use rig_memory::{
         Files, LogWriteError, Repair, Rewrite, Rewritten, SavedAgent, Session, Stamp, Store,
@@ -121,7 +122,7 @@ use bevy_time::TimePlugin;
 
 use agent::{Agent, Notice};
 use session_log::{SaveConversations, SaveFrame, SessionLog, save_now};
-use tasks::{PollTasks, Wake, finish, run_settle_frames};
+use tasks::{PollTasks, Wake, finish, poll_drains, run_settle_frames};
 
 /// Idempotent plugin registration on [`App`].
 pub trait AppPluginExt {
@@ -257,7 +258,10 @@ impl Plugin for AgentPlugin {
             )
             // A reply that came in this frame has its calls started in it.
             .configure_sets(Update, PollTasks.before(stage::AgentLoop))
-            .add_systems(Update, finish::<Without<stage::Effect>>.in_set(PollTasks))
+            .add_systems(
+                Update,
+                (finish::<Without<stage::Effect>>, poll_drains).in_set(PollTasks),
+            )
             .add_systems(
                 PreUpdate,
                 model::reconnect.run_if(resource_changed::<model::Models>),

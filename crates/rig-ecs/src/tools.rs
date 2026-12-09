@@ -29,7 +29,10 @@ use std::sync::Arc;
 
 use super::agent::{AgentId, CallOf, Notice, RunTools, SpawnedBy, ToolAccess, TurnFailure};
 use super::effects::Handler;
-use super::stage::{Admitted, Decision, Effect, ForAgent, Outcome, Settled, Started, SupersededBy};
+use super::stage::{
+    Admitted, CallCancel, Decision, Effect, ForAgent, Outcome, Settled, Started, SupersededBy,
+};
+use super::tasks::Wake;
 use super::turn::fail;
 
 /// What the model is told about a tool. A call naming an argument its
@@ -98,7 +101,8 @@ fn open<A: DeserializeOwned + Send + Sync + 'static>(
         tool_call: tool_call.clone(),
         args,
     };
-    world.entity_mut(call).insert(started);
+    let cancel = CallCancel::new(world.get_resource::<Wake>());
+    world.entity_mut(call).insert((started, cancel));
     world.trigger(called);
     Ok(())
 }
@@ -174,7 +178,8 @@ pub struct CallHandler(pub Handler);
 /// registered handles it. The call stays open until its
 /// [`Decision`] is decided, such as with
 /// `Outcome::from(ToolResult::success("Done.".into()))`; despawning it, as
-/// a [`StopTurn`](super::agent::StopTurn) does, cancels it.
+/// a [`StopTurn`](super::agent::StopTurn) does, cancels it. The call
+/// carries its [`CallCancel`] by then, for the work to observe.
 #[derive(EntityEvent, Clone)]
 pub struct ToolCalled<A: Send + Sync + 'static> {
     /// The tool.

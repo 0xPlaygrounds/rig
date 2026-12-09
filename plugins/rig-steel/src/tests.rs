@@ -243,6 +243,42 @@ fn an_interrupt_ends_a_held_tool_call_of_a_program_and_its_hold() {
     );
 }
 
+/// The cancel token of each `wait` call, kept as it starts; the call stays
+/// open.
+#[derive(Resource, Default)]
+struct Waits(Vec<CancelToken>);
+
+fn wait(called: On<ToolCalled<NoArgs>>, cancels: Query<&CallCancel>, mut waits: ResMut<Waits>) {
+    waits
+        .0
+        .extend(cancels.get(called.call).map(CallCancel::token));
+}
+
+#[test]
+fn stopping_a_program_cancels_its_open_tool_call_as_its_parent_ended() {
+    let code = r#"(call-tool "wait")"#;
+    let model =
+        MockCompletionModel::from_stream_turns([calls("s1", RUN_STEEL, json!({ "code": code }))]);
+    let (mut app, wakes, agent) = app(&model);
+    let reads = ToolOptions {
+        footprint: Some(Touches::Reads(Scope::Anything)),
+    };
+    app.init_resource::<Waits>()
+        .add_open_tool("wait", "Wait.", reads, wait);
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Wait.", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Waits>().0.is_empty()
+    });
+    let token = app.world().resource::<Waits>().0.first().cloned();
+    assert_eq!(token.as_ref().map(CancelToken::is_cancelled), Some(false));
+
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.world_mut().flush();
+    let reason = token.as_ref().and_then(CancelToken::reason);
+    assert_eq!(reason, Some(CancelReason::ParentEnded));
+}
+
 #[test]
 fn a_program_never_gives_an_agent_a_tool_its_parent_lacks() {
     let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
