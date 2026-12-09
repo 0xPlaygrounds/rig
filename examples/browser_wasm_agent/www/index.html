@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rig browser notes agent</title>
+<style>
+  body { font: 1rem system-ui, sans-serif; margin: 2rem auto; padding: 0 1rem; max-width: 65rem; }
+  main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 1.5rem; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #transcript { min-height: 10rem; max-height: 36vh; overflow: auto; border: 1px solid; padding: .75rem; }
+  textarea { display: block; width: 100%; box-sizing: border-box; margin: .5rem 0; }
+  @media (max-width: 44rem) { main { display: block; } }
+</style>
+<h1>Rig browser notes agent</h1>
+<p>Give the demo a prompt. It reads two virtual notes and writes a summary, entirely in this tab.</p>
+<main>
+  <section aria-label="Conversation">
+    <p id="status" role="status">Loading WebAssembly…</p>
+    <pre id="transcript" role="log" aria-label="Transcript" tabindex="0"></pre>
+    <form id="form">
+      <label for="prompt">Prompt or slash command</label>
+      <textarea id="prompt" rows="2" maxlength="1000" placeholder="What should I put in the summary?"></textarea>
+      <button id="send" disabled>Send</button>
+      <button id="stop" type="button" disabled>Stop</button>
+      <button id="clear" type="button" disabled>Clear</button>
+      <button id="help" type="button" disabled>Help</button>
+    </form>
+  </section>
+  <aside aria-labelledby="notes-heading">
+    <h2 id="notes-heading">Notes</h2>
+    <div id="notes"></div>
+  </aside>
+</main>
+<script type="module" src="./app.js"></script>
+</html>
