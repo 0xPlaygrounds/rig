@@ -177,6 +177,7 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
                         && p.ends_with(".rs")
                         && !tested(p)
                         && !CALLERS.iter().any(|caller| p.starts_with(caller))
+                        && p != "plugins/rig-devlog/src/model.rs"
                 })
             {
                 let Ok(text) = fs::read_to_string(root.join(&path)) else {

@@ -434,7 +434,7 @@ fn load_store_and_attach(
     commands: &mut Commands,
 ) {
     let Some(repo_root) = resolve_repo_root(launcher, settings) else {
-        handoff_failure(&format!("no git repository found for ref {ref_name}"));
+        handoff_failure(&format!("no git repository found for ref {ref_name}"), &[]);
         runtime.active = false;
         runtime.store = None;
         runtime.loaded = true;
@@ -447,7 +447,7 @@ fn load_store_and_attach(
     let loaded = match store.load_from_ref(launcher) {
         Ok(value) => value,
         Err(err) => {
-            handoff_failure(&format!("unable to load {ref_name}: {err}"));
+            handoff_failure(&format!("unable to load {ref_name}: {err}"), &[]);
             runtime.active = false;
             runtime.loaded = true;
             return;
@@ -469,7 +469,7 @@ fn load_store_and_attach(
     ) {
         Ok(status) => status,
         Err(err) => {
-            handoff_failure(&format!("unable to restore {ref_name}: {err}"));
+            handoff_failure(&format!("unable to restore {ref_name}: {err}"), &[]);
             runtime.active = false;
             runtime.loaded = true;
             return;
@@ -714,11 +714,14 @@ fn save_on_exit(
     let mut run_wip = None;
     let wip = if preserve_checkout {
         if outcome.should_capture_wip() && store.checkout_is_dirty(&launcher).unwrap_or(true) {
-            handoff_failure(&format!(
-                "prior checkout and WIP preserved for {}; unsaved edits remain in {}",
-                store.ref_name,
-                store.repo.display()
-            ));
+            handoff_failure(
+                &format!(
+                    "prior checkout and WIP preserved for {}; unsaved edits remain in {}",
+                    store.ref_name,
+                    store.repo.display()
+                ),
+                &sorted_secrets,
+            );
         }
         store.observed.wip.clone()
     } else if outcome.should_capture_wip() {
@@ -730,10 +733,10 @@ fn save_on_exit(
             }
             Ok(None) => None,
             Err(err) => {
-                handoff_failure(&format!(
-                    "unable to capture WIP for {}: {err}",
-                    store.ref_name
-                ));
+                handoff_failure(
+                    &format!("unable to capture WIP for {}: {err}", store.ref_name),
+                    &sorted_secrets,
+                );
                 return;
             }
         }
@@ -778,16 +781,16 @@ fn save_on_exit(
             }
         }
         Err(err) => {
-            handoff_failure(&scrub_text(
+            handoff_failure(
                 &format!("could not publish {}: {err}", store.ref_name),
                 &sorted_secrets,
-            ));
+            );
         }
     }
 }
 
-fn handoff_failure(message: &str) {
-    let message = rig_core::redact::text(message);
+fn handoff_failure(message: &str, sorted_secrets: &[String]) {
+    let message = scrub_text(message, sorted_secrets);
     warn!("devlog: {message}");
     if let Some(marker) =
         std::env::var_os("RIG_DEVLOG_FAILURE_MARKER").filter(|path| !path.is_empty())
