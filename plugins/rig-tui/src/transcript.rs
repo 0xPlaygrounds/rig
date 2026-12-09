@@ -665,8 +665,8 @@ impl<'a> Look<'a> {
         hasher.finish()
     }
 
-    /// A hash of all of it but the render systems, whose changes
-    /// [`Transcript::clear`] handles.
+    /// A hash of all of it but the render systems and the theme, whose
+    /// changes [`Transcript::clear`] handles.
     fn digest(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         let mut indices: Vec<&usize> = self.inside.keys().collect();
@@ -679,7 +679,6 @@ impl<'a> Look<'a> {
         self.outputs.hash(&mut hasher);
         self.marks.hash(&mut hasher);
         self.stops.hash(&mut hasher);
-        self.theme.hash(&mut hasher);
         // The settled calls' running times and children change only with it.
         self.facts.changes.hash(&mut hasher);
         for (call, children) in &self.children.live {
@@ -906,11 +905,11 @@ impl Wrapped {
     }
 }
 
-/// The wrapped rows of the shown agent's messages.
+/// The wrapped rows of the shown agent's messages, for one agent, width,
+/// theme and set of render systems: its owner [clears](Self::clear) it when
+/// any of them changes.
 #[derive(Default)]
 pub(crate) struct Transcript {
-    agent: Option<Entity>,
-    width: u16,
     /// The [`Look::digest`] the rows were made with.
     look: u64,
     messages: Vec<Cached>,
@@ -950,14 +949,12 @@ pub(crate) struct Visible {
 }
 
 impl Transcript {
-    /// Brings the rows up to date with `entries`, those `agent`'s
+    /// Brings the rows up to date with `entries`, those its agent's
     /// transcript draws, and `look` at `width`.
     /// `changed` says whether the entries may have changed since the last
-    /// call; when neither they nor the look did, only a new agent or width
-    /// costs anything.
+    /// call; when neither they nor the look did, it costs nothing.
     pub(crate) fn update(
         &mut self,
-        agent: Entity,
         entries: &ShownEntries<'_>,
         changed: bool,
         look: &Look<'_>,
@@ -967,11 +964,6 @@ impl Transcript {
         if look.renderers.pass == Pass::Finish {
             self.finish(entries, look, usable);
             return;
-        }
-        if self.agent != Some(agent) || self.width != width {
-            self.agent = Some(agent);
-            self.width = width;
-            self.messages.clear();
         }
         let digest = look.digest();
         let looks_alike = std::mem::replace(&mut self.look, digest) == digest;
@@ -1025,7 +1017,8 @@ impl Transcript {
         }
     }
 
-    /// Drops every cached row, after the renderers changed.
+    /// Drops every cached row, after the agent, the width, the theme or the
+    /// renderers changed.
     pub(crate) fn clear(&mut self) {
         self.messages.clear();
     }
@@ -1092,7 +1085,24 @@ impl Transcript {
             }),
             Some((_, ItemRow::Reveal | ItemRow::Lit(_))) | None => None,
         };
-        let (mut top, mut below) = scroll.place(&counts, height, width, top_at);
+        // A view held at a row of an item stays on it when rows above it
+        // come or go, at its place in the item once a resize wrapped it
+        // again; a row of no item, or of one left with no rows, is held
+        // where it is.
+        let held_at = scroll.held.as_ref().and_then(|held| {
+            let (item, row, of) = held.item.as_ref()?;
+            let rows = self.rows_of(parts, item).filter(|rows| !rows.is_empty())?;
+            let row = match held.width == width {
+                true => *row,
+                false => row.saturating_mul(rows.len()) / (*of).max(1),
+            };
+            Some(
+                rows.start
+                    .saturating_add(row)
+                    .min(rows.end.saturating_sub(1)),
+            )
+        });
+        let (mut top, mut below) = scroll.place(&counts, height, width, (top_at, held_at));
         if let Some((item, to @ (ItemRow::Reveal | ItemRow::Lit(_)))) = jump {
             let row = self.rows_of(parts, &item).map(|rows| match to {
                 ItemRow::Lit(n) => self.lit_row(parts, &rows, &lights, n).unwrap_or(rows.start),
@@ -1100,7 +1110,7 @@ impl Transcript {
             });
             let shown = top..top + below.text_rows(height);
             if let Some(row) = row.filter(|row| !shown.contains(row)) {
-                (top, below) = scroll.place(&counts, height, width, Some(row));
+                (top, below) = scroll.place(&counts, height, width, (Some(row), None));
             }
         }
         let rows = below.text_rows(height);
@@ -1122,13 +1132,18 @@ impl Transcript {
             // The innermost item there: the one that starts last.
             let holding = self.marks_in(parts).filter(|(_, rows)| rows.contains(&top));
             let item = holding.max_by_key(|(_, rows)| rows.start);
-            item.map(|(item, rows)| (item.clone(), top - rows.start))
+            item.map(|(item, rows)| (item.clone(), top - rows.start, rows.len()))
         });
+        let at_top = at_top.flatten();
+        if let Some(held) = &mut scroll.held {
+            held.item = at_top.clone();
+        }
+        let at_top = at_top.map(|(item, row, _)| (item, row));
         Visible {
             rows: shown,
             below,
             first: top,
-            top: at_top.flatten(),
+            top: at_top,
         }
     }
 
@@ -1332,6 +1347,10 @@ struct Held {
     total: usize,
     /// Whether rows arrived below since the view was held.
     grew: bool,
+    /// The innermost item it is in, its row there and that item's rows, to
+    /// find it again when rows above it come or go; `None` in rows of no
+    /// item.
+    item: Option<(TranscriptItem, usize, usize)>,
 }
 
 /// What is below a view scrolled up.
@@ -1385,24 +1404,33 @@ impl Scroll {
 
     /// The top row of a view `height` rows high over parts of `counts`
     /// rows at `width`, after the keys' moves or a jump to `at`; holds it
-    /// while it is above the bottom.
+    /// while it is above the bottom. `held_at` is where the row held is
+    /// now, when it is a row of an item still there; else it is held at its
+    /// index, or after a resize at its place in its part.
     fn place(
         &mut self,
         counts: &[usize],
         height: usize,
         width: u16,
-        at: Option<usize>,
+        (at, held_at): (Option<usize>, Option<usize>),
     ) -> (usize, Below) {
         let total: usize = counts.iter().sum();
         let bottom = total.saturating_sub(height);
         let moved = std::mem::take(&mut self.moved);
-        let (top, grew) = match (at, &self.held) {
-            (Some(at), _) => (at, false),
-            (None, None) => (bottom, false),
-            (None, Some(held)) if held.width == width => {
-                (held.top, held.grew || total > held.total)
+        let (top, grew) = match (at, &self.held, held_at) {
+            (Some(at), ..) => (at, false),
+            (None, None, _) => (bottom, false),
+            (None, Some(held), _) if held.width == width => {
+                let top = held_at.unwrap_or(held.top);
+                // Rows that came above it are not new output below it.
+                let below = |total: usize, top: usize| total.saturating_sub(top);
+                (
+                    top,
+                    held.grew || below(total, top) > below(held.total, held.top),
+                )
             }
-            (None, Some(held)) => {
+            (None, Some(held), Some(top)) => (top, held.grew),
+            (None, Some(held), None) => {
                 let start: usize = counts.iter().take(held.part).sum();
                 let rows = counts.get(held.part).copied().unwrap_or(0);
                 let row = (held.row * rows / held.rows.max(1)).min(rows.saturating_sub(1));
@@ -1430,6 +1458,7 @@ impl Scroll {
             width,
             total,
             grew,
+            item: None,
         });
         (top, if grew { Below::New } else { Below::More })
     }

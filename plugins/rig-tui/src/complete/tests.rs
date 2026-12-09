@@ -525,3 +525,107 @@ fn at_completion_shows_walked_paths_even_when_file_changes_trigger_rewalk() {
     assert!(std::fs::remove_dir_all(&root).is_ok());
     assert!(found.iter().any(|p| p == "b.rs"), "{found:?}");
 }
+
+/// A walk that failed is not started again by each key typed: only a
+/// change its watch sees walks again.
+#[test]
+fn a_failed_walk_is_not_walked_again_for_each_key() {
+    use super::{FileIndex, WalkedPaths};
+    use rig_harness::watch::{FileChanges, WatchEvent};
+
+    let (mut app, _) = view_app();
+    let (root, watch, walk) = seed_walk(&mut app, "complete-failed-walk-once", &["a.rs"], &[]);
+    type_text(&mut app, "@");
+    app.world_mut().entity_mut(walk).insert(WalkedPaths(None));
+    app.update();
+    let walking = |app: &App| {
+        let index = &app.world().resource::<FileIndex>().0;
+        index.as_ref().is_some_and(|state| state.walk.is_some())
+    };
+    assert!(!walking(&app));
+    type_text(&mut app, "a.");
+    assert!(!walking(&app), "a key walked again after a failed walk");
+    let event = WatchEvent::Changed(vec![root.join("a.rs")]);
+    app.world_mut().write_message(FileChanges { watch, event });
+    app.update();
+    assert!(walking(&app), "a change did not walk again");
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+}
+
+/// A list is for the input it was listed for: the same word after another
+/// command lists that command's arguments, and a quote opened before a
+/// path typed whole makes Enter close it rather than send.
+#[test]
+fn a_list_is_listed_again_when_the_text_around_its_word_changes() {
+    use crate::PromptHistory;
+    use crate::tests::edit;
+
+    let (mut app, _) = view_app();
+    app.add_command("foo", "One", |_: In<CommandArgs>| {});
+    app.add_command("bar", "Another", |_: In<CommandArgs>| {});
+    let world = app.world_mut();
+    world.spawn(CompletionSource::arg("foo").candidate("xa", ""));
+    world.spawn(CompletionSource::arg("bar").candidate("xb", ""));
+    type_text(&mut app, "/foo x");
+    assert_eq!(items(&app), ["xa"]);
+    edit(&mut app, |input| input.set("/bar x"));
+    app.update();
+    assert_eq!(items(&app), ["xb"]);
+
+    edit(&mut app, |input| input.clear());
+    app.update();
+    let (root, ..) = seed_walk(&mut app, "complete-quote-opened", &["file"], &["file"]);
+    type_text(&mut app, "@file");
+    assert_eq!(items(&app), ["file"]);
+    edit(&mut app, |input| input.set("@\"file"));
+    app.update();
+    press(&mut app, "enter");
+    assert_eq!(typed_text(&app), "@file ");
+    let sent = &app.world().resource::<PromptHistory>().entries;
+    assert!(!sent.iter().any(|sent| sent.contains("file")), "{sent:?}");
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+}
+
+/// After a walk failed, which leaves no list open, an `@` path still typed
+/// walks another root as soon as the root changes, with no key typed.
+#[test]
+fn another_root_is_walked_after_a_failed_walk_left_no_list() {
+    use super::{FileIndex, WalkedPaths};
+
+    let (mut app, agent) = view_app();
+    let (root, _, walk) = seed_walk(&mut app, "complete-failed-root-a", &["a.rs"], &[]);
+    type_text(&mut app, "@");
+    app.world_mut().entity_mut(walk).insert(WalkedPaths(None));
+    app.update();
+    assert!(!open(&app));
+    let other = scratch("complete-failed-root-b");
+    let moved = WorkDir(other.clone());
+    app.world_mut().entity_mut(agent).insert(moved);
+    app.update();
+    let index = &app.world().resource::<FileIndex>().0;
+    let walking = index.as_ref().filter(|state| state.walk.is_some());
+    assert_eq!(walking.map(|state| state.root.clone()), Some(other.clone()));
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+    assert!(std::fs::remove_dir_all(&other).is_ok());
+}
+
+/// A walk that fails after its watch saw a change is walked again at once,
+/// not at the next key.
+#[test]
+fn a_failed_walk_a_change_overtook_is_walked_again() {
+    use super::{FileIndex, WalkedPaths};
+    use rig_harness::watch::{FileChanges, WatchEvent};
+
+    let (mut app, _) = view_app();
+    let (root, watch, walk) = seed_walk(&mut app, "complete-failed-stale", &["a.rs"], &[]);
+    type_text(&mut app, "@");
+    let event = WatchEvent::Changed(vec![root.join("a.rs")]);
+    app.world_mut().write_message(FileChanges { watch, event });
+    app.update();
+    app.world_mut().entity_mut(walk).insert(WalkedPaths(None));
+    app.update();
+    let index = &app.world().resource::<FileIndex>().0;
+    let again = index.as_ref().and_then(|state| state.walk);
+    assert!(again.is_some_and(|again| again != walk), "{again:?}");
+    assert!(std::fs::remove_dir_all(&root).is_ok());
+}

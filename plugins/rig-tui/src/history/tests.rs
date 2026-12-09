@@ -1,3 +1,6 @@
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use bevy_app::prelude::*;
 use bevy_ecs::system::RunSystemOnce;
 use rig_core::completion::Message;
@@ -286,7 +289,7 @@ fn a_resumed_conversations_prompts_come_first_filtered_and_are_not_saved_again()
         entries: vec!["older".into(), "fix the build".into()],
         file: Some(files.clone()),
         unsaved: Vec::new(),
-        append_failed: false,
+        failed: None,
     };
     app.add_systems(
         TuiKeys,
@@ -371,7 +374,7 @@ fn rewriting_history_deduplicates_entries_by_last_occurrence() {
         entries: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
         file: Some(files.clone()),
         unsaved: vec!["use sk-1".into(), "middle".into(), "use sk-2".into()],
-        append_failed: false,
+        failed: None,
     };
     history.rewrite(|prompt| prompt.contains("sk-").then(|| "use ‹SECRET›".to_owned()));
     assert_eq!(history.entries, ["middle", "use ‹SECRET›"]);
@@ -390,44 +393,46 @@ fn rewriting_history_deduplicates_entries_by_last_occurrence() {
     );
 }
 
+/// Files whose appends fail while `fail_append` is set, leaving the first
+/// `left` bytes of what was to be appended behind, and count themselves.
+struct FlakyFiles {
+    inner: MemoryStore,
+    fail_append: AtomicBool,
+    append_calls: AtomicUsize,
+    left: usize,
+}
+
+impl Files for FlakyFiles {
+    fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_file(name, bytes)
+    }
+    fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.append_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_append.load(Ordering::SeqCst) {
+            let left = bytes.get(..self.left).unwrap_or(bytes);
+            let _ = self.inner.append_file(name, left);
+            return Err(io::Error::other("disk unavailable"));
+        }
+        self.inner.append_file(name, bytes)
+    }
+    fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
+        self.inner.read_file(name)
+    }
+    fn remove_file(&self, name: &str) -> io::Result<()> {
+        self.inner.remove_file(name)
+    }
+    fn files(&self) -> io::Result<Vec<String>> {
+        self.inner.files()
+    }
+}
+
 #[test]
 fn a_failed_save_retains_pending_entries_for_retry() {
-    use std::io;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    struct FlakyFiles {
-        inner: MemoryStore,
-        fail_append: AtomicBool,
-        append_calls: AtomicUsize,
-    }
-
-    impl Files for FlakyFiles {
-        fn write_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-            self.inner.write_file(name, bytes)
-        }
-        fn append_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-            self.append_calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail_append.load(Ordering::SeqCst) {
-                let _ = self.inner.append_file(name, b"\"keep");
-                return Err(io::Error::other("disk unavailable"));
-            }
-            self.inner.append_file(name, bytes)
-        }
-        fn read_file(&self, name: &str) -> io::Result<Vec<u8>> {
-            self.inner.read_file(name)
-        }
-        fn remove_file(&self, name: &str) -> io::Result<()> {
-            self.inner.remove_file(name)
-        }
-        fn files(&self) -> io::Result<Vec<String>> {
-            self.inner.files()
-        }
-    }
-
     let flaky = Arc::new(FlakyFiles {
         inner: MemoryStore::default(),
-        fail_append: AtomicBool::new(true),
-        append_calls: AtomicUsize::new(0),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: "\"keep".len(),
     });
     let files: Arc<dyn Files> = flaky.clone();
     let mut world = World::new();
@@ -435,7 +440,7 @@ fn a_failed_save_retains_pending_entries_for_retry() {
         entries: vec!["keep me".into()],
         file: Some(files.clone()),
         unsaved: vec!["keep me".into()],
-        append_failed: false,
+        failed: None,
     });
 
     let mut schedule = Schedule::default();
@@ -463,4 +468,302 @@ fn a_failed_save_retains_pending_entries_for_retry() {
         PromptHistory::load(files).entries,
         ["keep me", "second prompt"]
     );
+}
+
+/// Prompts a failed save left are tried once more as the app exits, and
+/// only once when that fails too.
+#[test]
+fn a_failed_save_is_tried_once_more_as_the_app_exits() {
+    for works_on_exit in [true, false] {
+        let flaky = Arc::new(FlakyFiles {
+            inner: MemoryStore::default(),
+            fail_append: true.into(),
+            append_calls: 0.into(),
+            // Too few for a retry to finish the line while it fails.
+            left: 2,
+        });
+        let files: Arc<dyn Files> = flaky.clone();
+        let (mut app, _) = view_app();
+        app.insert_resource(PromptHistory {
+            entries: vec!["keep me".into()],
+            file: Some(files.clone()),
+            unsaved: vec!["keep me".into()],
+            failed: None,
+        });
+        app.update();
+        app.update();
+        assert_eq!(flaky.append_calls.load(Ordering::SeqCst), 1);
+        flaky.fail_append.store(!works_on_exit, Ordering::SeqCst);
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        app.update();
+        assert_eq!(flaky.append_calls.load(Ordering::SeqCst), 2);
+        let saved = PromptHistory::load(files).entries;
+        assert_eq!(saved == ["keep me"], works_on_exit, "{saved:?}");
+    }
+}
+
+/// An append that failed after a whole entry and part of the next is
+/// finished by the retry: the file holds each entry once, on a line of its
+/// own.
+#[test]
+fn a_retry_adds_only_what_a_failed_save_left_out() {
+    let whole = "\"one\"\n\"t".len();
+    for left in [0, "\"on".len(), whole, "\"one\"\n".len()] {
+        let flaky = Arc::new(FlakyFiles {
+            inner: MemoryStore::default(),
+            fail_append: true.into(),
+            append_calls: 0.into(),
+            left,
+        });
+        let files: Arc<dyn Files> = flaky.clone();
+        assert!(files.write_file(HISTORY_FILE, b"\"zero\"\n").is_ok());
+        let (mut app, _) = view_app();
+        app.insert_resource(PromptHistory {
+            entries: vec!["zero".into(), "one".into(), "two".into()],
+            file: Some(files.clone()),
+            unsaved: vec!["one".into(), "two".into()],
+            failed: None,
+        });
+        app.update();
+        flaky.fail_append.store(false, Ordering::SeqCst);
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        let raw = files.read_file(HISTORY_FILE).unwrap_or_default();
+        let raw = String::from_utf8_lossy(&raw);
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines, ["\"zero\"", "\"one\"", "\"two\""], "left {left}");
+        assert_eq!(PromptHistory::load(files).entries, ["zero", "one", "two"]);
+    }
+}
+
+/// Saves `unsaved` to a file holding `saved`, the append failing after
+/// `left` bytes, then again, working, once `filter` has had the history.
+/// Returns the file and the prompts it loads.
+fn retried(
+    saved: &str,
+    unsaved: &[&str],
+    left: usize,
+    filter: impl FnOnce(&mut PromptHistory),
+) -> (String, Vec<String>) {
+    let flaky = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left,
+    });
+    let files: Arc<dyn Files> = flaky.clone();
+    if !saved.is_empty() {
+        let _ = files.write_file(HISTORY_FILE, saved.as_bytes());
+    }
+    let unsaved: Vec<String> = unsaved.iter().map(|prompt| (*prompt).to_owned()).collect();
+    let mut history = PromptHistory::load(files.clone());
+    history.entries.extend(unsaved.iter().cloned());
+    history.unsaved = unsaved;
+    let mut world = World::new();
+    world.insert_resource(history);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(save_system());
+    schedule.run(&mut world);
+    flaky.fail_append.store(false, Ordering::SeqCst);
+    filter(&mut world.resource_mut::<PromptHistory>());
+    schedule.run(&mut world);
+    let raw = files.read_file(HISTORY_FILE).unwrap_or_default();
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    (raw, PromptHistory::load(files).entries)
+}
+
+/// A prompt whose line is how an earlier line ends is not taken for
+/// written by an append that wrote none of it: the retry adds it.
+#[test]
+fn a_retry_adds_a_prompt_an_earlier_line_ends_in() {
+    let (raw, loaded) = retried("\"say \\\"one\"\n", &["one"], 0, |_| {});
+    assert_eq!(raw, "\"say \\\"one\"\n\"one\"\n");
+    assert_eq!(loaded, ["say \"one", "one"]);
+}
+
+/// What a failed append left of prompts a filter has rewritten or dropped
+/// since is replaced by what is kept now: the file holds no part of the
+/// old line, alone or run into a new one.
+#[test]
+fn a_retry_replaces_what_a_failed_save_left_of_prompts_changed_since() {
+    let rewrite = |from: &'static str, to: &'static str| {
+        move |history: &mut PromptHistory| {
+            history.rewrite(|prompt| (prompt == from).then(|| to.to_owned()));
+        }
+    };
+    let leave_out = |gone: &'static str| {
+        move |history: &mut PromptHistory| history.entries.retain(|prompt| prompt != gone)
+    };
+    let zero = "\"zero\"\n";
+
+    let redact = rewrite("secret", "redacted");
+    let (raw, loaded) = retried(zero, &["secret"], "\"sec".len(), redact);
+    assert_eq!(raw, "\"zero\"\n\"redacted\"\n");
+    assert_eq!(loaded, ["zero", "redacted"]);
+
+    let (raw, loaded) = retried("", &["hello"], "\"hel".len(), rewrite("hello", "hi"));
+    assert_eq!(raw, "\"hi\"\n");
+    assert_eq!(loaded, ["hi"]);
+
+    let (raw, loaded) = retried(zero, &["secret"], "\"sec".len(), leave_out("secret"));
+    assert_eq!(raw, zero);
+    assert_eq!(loaded, ["zero"]);
+
+    // A whole line but its end, which every other line starts as.
+    let left = "\"secret\"".len();
+    let (raw, loaded) = retried(zero, &["secret", "ok"], left, leave_out("secret"));
+    assert_eq!(raw, "\"zero\"\n\"ok\"\n");
+    assert_eq!(loaded, ["zero", "ok"]);
+
+    // One that started in a line broken off before it starts a new line.
+    let (raw, loaded) = retried("\"zer", &["one"], "\"on".len(), |_| {});
+    assert_eq!(raw, "\"zer\n\"one\"\n");
+    assert_eq!(loaded, ["one"]);
+}
+
+/// Another session appending between a failed save and its retry keeps its
+/// saved prompts, whether the failed save wrote zero bytes or a partial
+/// prefix; an externally rewritten file whose recorded range no longer
+/// matches is left untouched.
+#[test]
+fn a_retry_preserves_prompts_another_session_saved_meanwhile() {
+    // 1. Session A fails with 0 bytes written; Session B appends; A retries.
+    let flaky = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: 0,
+    });
+    let files: Arc<dyn Files> = flaky.clone();
+    assert!(files.write_file(HISTORY_FILE, b"\"zero\"\n").is_ok());
+    let mut history = PromptHistory::load(files.clone());
+    history.entries.push("from A".into());
+    history.unsaved.push("from A".into());
+    let mut world = World::new();
+    world.insert_resource(history);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(save_system());
+    schedule.run(&mut world);
+
+    // Session B appends directly to the shared history file.
+    flaky.fail_append.store(false, Ordering::SeqCst);
+    assert!(files.append_file(HISTORY_FILE, b"\"from B\"\n").is_ok());
+
+    // Session A retries.
+    world.resource_mut::<PromptHistory>().set_changed();
+    schedule.run(&mut world);
+    let raw =
+        String::from_utf8_lossy(&files.read_file(HISTORY_FILE).unwrap_or_default()).into_owned();
+    assert_eq!(raw, "\"zero\"\n\"from B\"\n\"from A\"\n");
+    assert_eq!(
+        PromptHistory::load(files).entries,
+        ["zero", "from B", "from A"]
+    );
+
+    // 2. Session A fails after writing partial `"sec`, Session B appends, A retries rewritten.
+    let flaky2 = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: "\"sec".len(),
+    });
+    let files2: Arc<dyn Files> = flaky2.clone();
+    assert!(files2.write_file(HISTORY_FILE, b"\"zero\"\n").is_ok());
+    let mut h2 = PromptHistory::load(files2.clone());
+    h2.entries.push("secret".into());
+    h2.unsaved.push("secret".into());
+    let mut w2 = World::new();
+    w2.insert_resource(h2);
+    let mut s2 = Schedule::default();
+    s2.add_systems(save_system());
+    s2.run(&mut w2);
+
+    flaky2.fail_append.store(false, Ordering::SeqCst);
+    assert!(files2.append_file(HISTORY_FILE, b"\"from B\"\n").is_ok());
+    w2.resource_mut::<PromptHistory>()
+        .rewrite(|p| (p == "secret").then(|| "redacted".to_owned()));
+    s2.run(&mut w2);
+    let raw2 =
+        String::from_utf8_lossy(&files2.read_file(HISTORY_FILE).unwrap_or_default()).into_owned();
+    assert_eq!(raw2, "\"zero\"\n\"from B\"\n\"redacted\"\n");
+    assert_eq!(
+        PromptHistory::load(files2).entries,
+        ["zero", "from B", "redacted"]
+    );
+
+    // 3. Unverifiable range (file externally replaced) preserves the replacement
+    // bytes verbatim AND appends our still-kept prompts (including newly queued ones).
+    let flaky3 = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: "\"sec".len(),
+    });
+    let files3: Arc<dyn Files> = flaky3.clone();
+    assert!(files3.write_file(HISTORY_FILE, b"\"zero\"\n").is_ok());
+    let mut h3 = PromptHistory::load(files3.clone());
+    h3.entries.push("old".into());
+    h3.unsaved.push("old".into());
+    let mut w3 = World::new();
+    w3.insert_resource(h3);
+    let mut s3 = Schedule::default();
+    s3.add_systems(save_system());
+    s3.run(&mut w3);
+
+    flaky3.fail_append.store(false, Ordering::SeqCst);
+    assert!(files3.write_file(HISTORY_FILE, b"\"rewritten\"\n").is_ok());
+    {
+        let mut h = w3.resource_mut::<PromptHistory>();
+        h.entries.push("new".into());
+        h.unsaved.push("new".into());
+    }
+    s3.run(&mut w3);
+    let raw3 =
+        String::from_utf8_lossy(&files3.read_file(HISTORY_FILE).unwrap_or_default()).into_owned();
+    assert_eq!(raw3, "\"rewritten\"\n\"old\"\n\"new\"\n");
+    assert_eq!(
+        PromptHistory::load(files3).entries,
+        ["rewritten", "old", "new"]
+    );
+
+    // 4. Repeated failure after a 0-byte failure on a non-newline-terminated file
+    // tracks the prepended newline separately so the second retry neither duplicates
+    // completed entries nor leaves a stale prefix after redaction.
+    let flaky4 = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: 0,
+    });
+    let files4: Arc<dyn Files> = flaky4.clone();
+    assert!(files4.write_file(HISTORY_FILE, b"\"zer").is_ok());
+    let mut h4 = PromptHistory::load(files4.clone());
+    h4.entries.extend(["one".into(), "two".into()]);
+    h4.unsaved.extend(["one".into(), "two".into()]);
+    let mut w4 = World::new();
+    w4.insert_resource(h4);
+    let mut s4 = Schedule::default();
+    s4.add_systems(save_system());
+    // First failure writes 0 bytes.
+    s4.run(&mut w4);
+    // Second failure writes `\n"one"\n` (newline + first complete line).
+    let flaky4_step2 = Arc::new(FlakyFiles {
+        inner: MemoryStore::default(),
+        fail_append: true.into(),
+        append_calls: 0.into(),
+        left: "\n\"one\"\n".len(),
+    });
+    let files4b: Arc<dyn Files> = flaky4_step2.clone();
+    assert!(files4b.write_file(HISTORY_FILE, b"\"zer").is_ok());
+    w4.resource_mut::<PromptHistory>().file = Some(files4b.clone());
+    s4.run(&mut w4);
+    // Third try succeeds and finishes only `"two"\n` without duplicating `"one"`.
+    flaky4_step2.fail_append.store(false, Ordering::SeqCst);
+    w4.resource_mut::<PromptHistory>().set_changed();
+    s4.run(&mut w4);
+    let raw4 =
+        String::from_utf8_lossy(&files4b.read_file(HISTORY_FILE).unwrap_or_default()).into_owned();
+    assert_eq!(raw4, "\"zer\n\"one\"\n\"two\"\n");
+    assert_eq!(PromptHistory::load(files4b).entries, ["one", "two"]);
 }

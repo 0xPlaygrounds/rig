@@ -791,3 +791,264 @@ fn up_recalls_waiting_messages_newest_first_and_preserves_drafts_and_other_messa
     press(&mut app, "up");
     assert_eq!(typed(&app), "steer one");
 }
+
+/// What a filter saw before each key: the input's text, and what the open
+/// completion list completes.
+#[derive(Resource, Default)]
+struct SeenLists(Vec<(String, Option<String>)>);
+
+/// A key acts on the completion list for the text the keys before it in
+/// its frame left, and a filter sees that list: Enter after another
+/// character sends what is typed, not the item listed before it.
+#[test]
+fn a_key_acts_on_the_list_for_what_the_keys_before_it_typed() {
+    use crate::{InputContext, InputSystems, PromptHistory, TuiKeys};
+
+    let (mut app, _) = view_app();
+    let see = |input: crate::MainInput, state: Res<InputContext>, mut seen: ResMut<SeenLists>| {
+        let query = state.completion().map(|open| open.query.clone());
+        seen.0.push((input.text().to_owned(), query));
+    };
+    app.add_command("help", "Shows help", |_: In<CommandArgs>| {})
+        .init_resource::<SeenLists>()
+        .add_systems(TuiKeys, see.in_set(InputSystems::Filter));
+    type_text(&mut app, "/he");
+    let open = app.world().resource::<TuiView>().completion.open();
+    let selected = open.and_then(|open| open.items.get(open.selected));
+    assert_eq!(selected.map(|item| item.text.as_str()), Some("help"));
+    press(&mut app, "x enter");
+    let history = &app.world().resource::<PromptHistory>().entries;
+    assert_eq!(history, &["/hex"]);
+    let seen = &app.world().resource::<SeenLists>().0;
+    assert_eq!(seen.last(), Some(&("/hex".to_owned(), None)), "{seen:?}");
+    // A list still for the text is acted on in the frame it was typed in.
+    press(&mut app, "ctrl+c");
+    press(&mut app, "/ h e tab");
+    assert_eq!(typed(&app), "/help ");
+}
+
+/// A question answered in the main input is answered there only: Enter in
+/// another editor that has the keys sends that editor's text to the shown
+/// agent and leaves the question, here another agent's, open.
+#[test]
+fn enter_in_another_editor_does_not_answer_the_question_in_the_main_input() {
+    use ratatui::layout::Constraint;
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+    use rig_harness::rig_ecs::spawn::spawn_root;
+
+    use crate::{InputAction, KeyFocus, Placement, TuiPanel};
+
+    let (mut app, _) = view_app();
+    let placement = Placement::Over {
+        width: Constraint::Length(30),
+        height: Constraint::Length(3),
+    };
+    let search = (Editor::default(), TuiPanel::new(placement));
+    let search = app.world_mut().spawn(search).id();
+    let helper = spawn_root(app.world_mut(), Conversation::default()).id();
+    let title = Ask::new("PR title").initial("Fix the parser");
+    let ask = app.world_mut().spawn((title, ForAgent(helper))).id();
+    app.update();
+    assert_eq!(typed(&app), "Fix the parser");
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    type_text(&mut app, "flaky");
+    push(&mut app, KeyInput::Action(InputAction::Send));
+    app.update();
+    let answered = |app: &App| app.world().get::<Outcome>(ask).is_some();
+    assert!(!answered(&app));
+    assert_eq!(typed(&app), "Fix the parser");
+    assert_eq!(app.world().resource::<Accepted>().0, ["flaky"]);
+    // With the keys back, Enter answers it from the editor that holds it.
+    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    press(&mut app, "enter");
+    assert!(answered(&app));
+}
+
+/// A panel over the screen with an editor of its own.
+fn search_panel(app: &mut App) -> Entity {
+    use crate::{Placement, TuiPanel};
+    use ratatui::layout::Constraint;
+
+    let placement = Placement::Over {
+        width: Constraint::Length(30),
+        height: Constraint::Length(3),
+    };
+    let search = (Editor::default(), TuiPanel::new(placement));
+    app.world_mut().spawn(search).id()
+}
+
+/// The keys a filter puts in place of one act as if typed one by one: each
+/// on the list for what those before it typed.
+#[test]
+fn the_keys_a_filter_makes_of_one_complete_what_they_typed() {
+    use crate::{InputSystems, PendingInput, TuiKeys};
+
+    let (mut app, _) = view_app();
+    let expand = |mut events: ResMut<PendingInput>| {
+        let expands = |item: &KeyInput| matches!(item, KeyInput::Event(Event::Key(key)) if key.code == KeyCode::F(5));
+        if events.0.first().is_some_and(expands) {
+            let keys = "/he".chars().map(KeyCode::Char).chain([KeyCode::Tab]);
+            let keys = keys.map(|code| KeyInput::Event(Event::Key(code.into())));
+            events.0 = keys.collect();
+        }
+    };
+    app.add_command("help", "Shows help", |_: In<CommandArgs>| {})
+        .add_systems(TuiKeys, expand.in_set(InputSystems::Filter));
+    push(&mut app, KeyInput::Event(Event::Key(KeyCode::F(5).into())));
+    app.update();
+    assert_eq!(typed(&app), "/help ");
+}
+
+/// The completion list is the main input's: a panel's editor that has the
+/// keys and holds the same text neither completes from it nor closes it,
+/// and a filter sees no list.
+#[test]
+fn a_panels_editor_does_not_act_on_the_main_inputs_list() {
+    use crate::{InputAction, InputContext, KeyFocus};
+
+    let (mut app, _) = view_app();
+    app.add_command("help", "Shows help", |_: In<CommandArgs>| {});
+    let search = search_panel(&mut app);
+    type_text(&mut app, "/he");
+    assert!(completing(&app));
+    if let Some(mut editor) = app.world_mut().get_mut::<Editor>(search) {
+        editor.set("/he");
+    }
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    for action in [InputAction::Tab, InputAction::Stop] {
+        push(&mut app, KeyInput::Action(action));
+        app.update();
+        let text = app.world().get::<Editor>(search).map(Editor::text);
+        assert_eq!(text, Some("/he"), "{action:?}");
+        assert!(completing(&app), "{action:?}");
+        let state = app.world().resource::<InputContext>();
+        assert!(state.completion().is_none(), "{action:?}");
+    }
+    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    press(&mut app, "tab");
+    assert_eq!(typed(&app), "/help ");
+}
+
+/// A question next in line when a picker is closed from a panel's editor
+/// goes to the main input, where Enter answers it once the keys are back.
+#[test]
+fn a_question_after_a_picker_closed_from_a_panel_goes_to_the_main_input() {
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+    use rig_harness::rig_ecs::spawn::spawn_root;
+
+    use crate::KeyFocus;
+
+    let (mut app, _) = view_app();
+    let search = search_panel(&mut app);
+    let helper = spawn_root(app.world_mut(), Conversation::default()).id();
+    app.world_mut().spawn(Picker::new("Size").item("small", ""));
+    app.update();
+    let title = Ask::new("PR title").initial("Fix the parser");
+    let ask = app.world_mut().spawn((title, ForAgent(helper))).id();
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    app.update();
+    press(&mut app, "enter");
+    let held = app.world().get::<Editor>(search);
+    assert_eq!(held.and_then(Editor::answering), None);
+    assert_eq!(input(&app).answering(), Some(ask));
+    assert_eq!(typed(&app), "Fix the parser");
+    press(&mut app, "esc");
+    press(&mut app, "enter");
+    assert!(app.world().get::<Outcome>(ask).is_some());
+}
+
+/// What the view told the user.
+#[derive(Resource, Default)]
+struct Told(Vec<String>);
+
+/// Notes in [`Told`] what the view tells the user.
+fn note_told(app: &mut App) {
+    use rig_ecs::agent::Notice;
+
+    let tell = |mut notices: MessageReader<Notice>, mut told: ResMut<Told>| {
+        told.0
+            .extend(notices.read().map(|notice| notice.text.clone()));
+    };
+    app.init_resource::<Told>().add_systems(Last, tell);
+}
+
+/// Types `text` in the panel editor `search`, which has the keys, then
+/// sends it and, the agent busy, queues it: each time the editor keeps the
+/// text as typed, the question `ask` stays open, nothing reaches the
+/// agent and the user is told where to answer.
+fn refused_from_the_panel(app: &mut App, search: Entity, ask: Entity, text: &str) {
+    use rig_ecs::stage::Outcome;
+
+    use crate::{InputAction, InputContext};
+
+    type_text(app, text);
+    assert_eq!(app.world().resource::<InputContext>().answering(), None);
+    for (action, times) in [(InputAction::Send, 1), (InputAction::Tab, 2)] {
+        push(app, KeyInput::Action(action));
+        app.update();
+        app.update();
+        assert!(app.world().get::<Outcome>(ask).is_none(), "{action:?}");
+        let held = app.world().get::<Editor>(search).map(Editor::text);
+        assert_eq!(held, Some(text), "{action:?}");
+        let told = &app.world().resource::<Told>().0;
+        let told_where = told.iter().filter(|told| told.contains("main input"));
+        assert_eq!(told_where.count(), times, "{action:?}: {told:?}");
+    }
+    assert!(app.world().resource::<Accepted>().0.is_empty());
+}
+
+/// The shown agent takes its next line as the answer to its question in
+/// the main input, so a panel's editor neither sends nor, the agent busy,
+/// queues while that question waits: it keeps its text and says where to
+/// answer. The question is the keys' only while the main input has them.
+#[test]
+fn a_panels_send_waits_for_the_shown_agents_question_in_the_main_input() {
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+
+    use crate::{InputContext, KeyFocus};
+
+    let (mut app, agent) = view_app();
+    note_told(&mut app);
+    app.world_mut().spawn(TurnOf(agent));
+    let search = search_panel(&mut app);
+    let title = Ask::new("PR title").initial("Fix the parser");
+    let ask = app.world_mut().spawn((title, ForAgent(agent))).id();
+    app.update();
+    let answering = app.world().resource::<InputContext>().answering();
+    assert_eq!(answering, Some(ask));
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    refused_from_the_panel(&mut app, search, ask, "flaky");
+    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    press(&mut app, "enter");
+    assert!(app.world().get::<Outcome>(ask).is_some());
+}
+
+/// A question shown beside the work that the user chose to answer in the
+/// main input holds a panel's send too, and one that ends in `\` is
+/// refused as typed, not given a new line.
+#[test]
+fn a_panels_send_waits_for_a_question_beside_the_work_taken_to_the_main_input() {
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+
+    use crate::KeyFocus;
+
+    let (mut app, agent) = view_app();
+    note_told(&mut app);
+    app.world_mut().spawn(TurnOf(agent));
+    let search = search_panel(&mut app);
+    let offer = Ask::yes_no("Save the rule?").free_text().inline();
+    let ask = app.world_mut().spawn((offer, ForAgent(agent))).id();
+    app.update();
+    press(&mut app, "alt+3");
+    assert_eq!(input(&app).answering(), Some(ask));
+    app.world_mut().resource_mut::<KeyFocus>().0 = Some(search);
+    refused_from_the_panel(&mut app, search, ask, "flaky\\");
+    app.world_mut().resource_mut::<KeyFocus>().0 = None;
+    type_text(&mut app, "only in Go");
+    press(&mut app, "enter");
+    assert!(app.world().get::<Outcome>(ask).is_some());
+}
