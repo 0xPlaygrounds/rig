@@ -1074,6 +1074,7 @@ enum Cleanup {
 struct Seen {
     token: std::sync::Mutex<Option<CancelToken>>,
     cleaned: AtomicBool,
+    released: AtomicBool,
     dropped: AtomicBool,
 }
 
@@ -1133,7 +1134,13 @@ impl Tool for Hang {
         if self.0 != Cleanup::Not {
             token.cancelled().await;
         }
-        let guard = guard.filter(|_| self.0 != Cleanup::Release);
+        let guard = if self.0 == Cleanup::Release {
+            drop(guard);
+            self.1.released.store(true, Ordering::Release);
+            None
+        } else {
+            guard
+        };
         if self.0 != Cleanup::Quick {
             std::future::pending::<()>().await;
         }
@@ -1357,11 +1364,52 @@ fn a_stop_forces_what_an_earlier_stop_left_draining_and_lets_its_own_call_drain(
     assert_eq!(seen.reason(), Some(CancelReason::UserStop));
 }
 
+/// Counts `Outcome` and `Settled` additions per call entity so tests verify
+/// a call is never answered or settled twice directly on ECS components.
+#[derive(Resource, Default)]
+struct CallLifecycle {
+    outcomes: std::collections::HashMap<Entity, usize>,
+    settled: std::collections::HashMap<Entity, usize>,
+}
+
+fn watch_call_lifecycle(app: &mut App) {
+    app.init_resource::<CallLifecycle>();
+    app.add_observer(
+        |added: On<bevy_ecs::lifecycle::Add<Outcome>>,
+         calls: Query<(), With<ToolRequest>>,
+         mut counts: ResMut<CallLifecycle>| {
+            if calls.contains(added.entity) {
+                *counts.outcomes.entry(added.entity).or_default() += 1;
+            }
+        },
+    );
+    app.add_observer(
+        |added: On<bevy_ecs::lifecycle::Add<Settled>>,
+         calls: Query<(), With<ToolRequest>>,
+         mut counts: ResMut<CallLifecycle>| {
+            if calls.contains(added.entity) {
+                *counts.settled.entry(added.entity).or_default() += 1;
+            }
+        },
+    );
+}
+
 #[test]
 fn a_failed_turn_cancels_its_guarded_call_which_settles_once() {
     let started = hanging(Cleanup::Quick);
     assert!(started.is_some(), "the tool started");
     let Some((mut app, wakes, agent, seen)) = started else {
+        return;
+    };
+    watch_call_lifecycle(&mut app);
+    let call = {
+        let mut calls = app
+            .world_mut()
+            .query_filtered::<Entity, With<ToolRequest>>();
+        calls.iter(app.world()).next()
+    };
+    assert!(call.is_some(), "the call exists");
+    let Some(call) = call else {
         return;
     };
     let turn = app.world().get::<ActiveTurn>(agent).map(ActiveTurn::turn);
@@ -1380,6 +1428,9 @@ fn a_failed_turn_cancels_its_guarded_call_which_settles_once() {
         app.world().resource::<Ended>().0.as_slice(),
         [TurnOutcome::Failed(_)]
     ));
+    let counts = app.world().resource::<CallLifecycle>();
+    assert_eq!(counts.outcomes.get(&call).copied(), Some(1));
+    assert_eq!(counts.settled.get(&call).copied(), Some(1));
     assert!(settled_once(&app));
 }
 
@@ -1393,12 +1444,20 @@ fn the_exit_cancels_every_open_call_and_keeps_the_first_reason_of_what_drains() 
     add_wait(&mut app);
     let first = again(&mut app, &wakes, agent, &seen);
     assert!(first.is_some(), "the second turn's call started");
+    watch_call_lifecycle(&mut app);
+    let second_call = {
+        let mut calls = app
+            .world_mut()
+            .query_filtered::<Entity, (With<ToolRequest>, Without<Settled>)>();
+        calls.iter(app.world()).next()
+    };
+    assert!(second_call.is_some(), "the second call is open");
     assert!(wait().is_some(), "`wait` is a tool name");
     let Some(request) = wait() else {
         return;
     };
-    let open = app.world_mut().spawn((request, ForAgent(agent))).id();
-    let open = token_of(&mut app, &wakes, open);
+    let open_entity = app.world_mut().spawn((request, ForAgent(agent))).id();
+    let open = token_of(&mut app, &wakes, open_entity);
     assert_eq!(draining(&mut app), 1, "the first call drains");
 
     app.world_mut().write_message(AppExit::Success);
@@ -1408,7 +1467,32 @@ fn the_exit_cancels_every_open_call_and_keeps_the_first_reason_of_what_drains() 
     assert_eq!(reasons, [Some(CancelReason::UserStop), exit.clone()]);
     assert_eq!(seen.reason(), exit);
     assert_eq!(draining(&mut app), 0);
+    let counts = app.world().resource::<CallLifecycle>();
+    assert!(counts.outcomes.values().all(|&n| n <= 1));
+    assert!(counts.settled.values().all(|&n| n <= 1));
     assert!(settled_once(&app));
+
+    // A guarded task that finishes cleanup on Exit completes its cleanup
+    // during shutdown rather than being immediately dropped.
+    let quick = hanging(Cleanup::Quick);
+    assert!(quick.is_some(), "the guarded exit tool started");
+    let Some((mut app, _, _, quick_seen)) = quick else {
+        return;
+    };
+    watch_call_lifecycle(&mut app);
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+    assert_eq!(
+        quick_seen.reason(),
+        Some(CancelReason::Exit(Exiting::default().0))
+    );
+    assert!(
+        quick_seen.cleaned.load(Ordering::Acquire),
+        "exit honored the cleanup guard and let cleanup finish"
+    );
+    let counts = app.world().resource::<CallLifecycle>();
+    assert!(counts.outcomes.values().all(|&n| n <= 1));
+    assert!(counts.settled.values().all(|&n| n <= 1));
 }
 
 #[test]
@@ -1422,8 +1506,12 @@ fn the_exit_drops_work_that_released_its_cleanup_guard_without_waiting_out_its_g
     let exiting = Instant::now();
     app.update();
     // The exit's grace is a second; work that released its guard is
-    // cancelled as soon as it did.
+    // cancelled as soon as it did, after actually reaching its release step.
     assert!(exiting.elapsed() < Duration::from_millis(800));
+    assert!(
+        seen.released.load(Ordering::Acquire),
+        "work ran past cancel and released its cleanup guard"
+    );
     assert!(seen.dropped.load(Ordering::Acquire));
     assert!(!seen.cleaned.load(Ordering::Acquire));
 }
