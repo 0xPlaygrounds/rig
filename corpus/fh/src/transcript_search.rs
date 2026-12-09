@@ -24,10 +24,10 @@ use rig_tui::ratatui::layout::Constraint;
 use rig_tui::ratatui::style::{Style, Stylize};
 use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::{
-    AppKeyBindingsExt, DrawnLine, DrawnTranscript, Highlight, InputSystems, ItemRow, KeyBinding,
-    KeyFocus, KeyInput, KeyPress, KeyPressed, KeyScope, LineSpan, MainPane, PanelCanvas,
-    PendingInput, Placement, RequestRedraw, ScrollTo, ShowAgent, TranscriptItem, TranscriptLayout,
-    TranscriptView, TuiPanel, TuiPlugin, TuiSystems,
+    AppKeyBindingsExt, AppKeyHintsExt, DrawnLine, DrawnTranscript, Highlight, InputSystems,
+    ItemRow, KeyBinding, KeyFocus, KeyHint, KeyInput, KeyPress, KeyPressed, KeyScope, LineSpan,
+    MainPane, PanelCanvas, PendingInput, Placement, RequestRedraw, ScrollTo, ShowAgent,
+    TranscriptItem, TranscriptLayout, TranscriptView, TuiPanel, TuiPlugin, TuiSystems,
 };
 
 /// Whose transcript is searched.
@@ -347,16 +347,21 @@ impl Plugin for TranscriptSearchPlugin {
     fn build(&self, app: &mut App) {
         rig_harness::load::<TuiPlugin>(app, "rig-tui", "");
         // Shadows the input's Ctrl+F (a character forward, as Right does).
-        app.add_key_binding(
-            KeyBinding::new(KeyPress::ctrl('f'), "Search the transcript"),
-            open,
-        );
+        let bound_ctrl_f = app
+            .add_key_binding(
+                KeyBinding::new(KeyPress::ctrl('f'), "Search the transcript"),
+                open,
+            )
+            .is_some();
         // Shadows the input's `/` only while an item is selected.
         app.add_key_binding(
             KeyBinding::new(KeyPress::key(KeyCode::Char('/')), "Search the transcript")
                 .in_scope(KeyScope::Transcript),
             open,
         );
+        if bound_ctrl_f {
+            app.add_key_hint(KeyHint::new("Ctrl+F search", 3));
+        }
         app.add_systems(rig_tui::TuiKeys, type_in_bar.in_set(InputSystems::Filter))
             .add_systems(Update, follow)
             .add_systems(
