@@ -16,7 +16,7 @@ use serde::Deserialize;
 use crate::attach::{self, NoImage, is_image_path};
 use crate::workspace::{Endings, Root, text_error};
 use crate::{
-    CHUNK_BYTES, CUT_MARK, MAX_BYTES, MAX_FILE_BYTES, MAX_LINE_CHARS, MAX_LINES, blocking, excerpt,
+    CHUNK_BYTES, MAX_BYTES, MAX_FILE_BYTES, MAX_LINE_CHARS, MAX_LINES, blocking, excerpt,
     line_bytes, shell_path,
 };
 
@@ -354,18 +354,16 @@ fn show(
     // The first line cut, its number, and the bytes shown of it.
     let mut first_cut = None;
     for (at, line) in asked.iter().enumerate() {
-        let kept = excerpt(line, None, width).kept();
-        let clipped = kept.len() < line.len();
-        let mark = if clipped { CUT_MARK.len() } else { 0 };
+        let part = excerpt(line, None, width);
+        let text = part.shown();
         // The first line always shows, so a read always makes progress.
-        if shown > 0 && out.len() + kept.len() + mark + 1 > max_bytes {
+        if shown > 0 && out.len() + text.len() + 1 > max_bytes {
             break;
         }
-        out.push_str(kept);
-        if clipped {
-            out.push_str(CUT_MARK);
+        out.push_str(&text);
+        if part.is_cut() {
             cut += 1;
-            first_cut = first_cut.or(Some((first + at, kept.len(), line.len())));
+            first_cut = first_cut.or(Some((first + at, part.kept().len(), line.len())));
         }
         out.push('\n');
         shown += 1;
@@ -476,15 +474,7 @@ fn width(asked: &[&str], max_bytes: usize) -> usize {
     let size = |width: usize| -> usize {
         asked
             .iter()
-            .map(|line| {
-                let kept = excerpt(line, None, width).kept();
-                let mark = if kept.len() < line.len() {
-                    CUT_MARK.len()
-                } else {
-                    0
-                };
-                kept.len() + mark + 1
-            })
+            .map(|line| excerpt(line, None, width).shown_len() + 1)
             .sum()
     };
     if size(MAX_LINE_CHARS) <= max_bytes {

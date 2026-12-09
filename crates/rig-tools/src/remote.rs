@@ -67,6 +67,8 @@ const A_DIRECTORY: i32 = 5;
 const ROOT_IS_A_FILE: i32 = 6;
 /// A write to a link, which says where it points.
 const A_LINK: i32 = 7;
+/// Neither `sha256sum` nor `shasum` is available to guard `write_if`.
+const NO_HASH: i32 = 8;
 
 /// A shell function for the scripts below: whether the path `$1`, which
 /// the shell does not see, is truly not there, since the nearest of its
@@ -260,12 +262,6 @@ impl Remote {
     /// error, another an error with its stderr.
     fn checked(&self, script: &str, stdin: Option<&[u8]>, again: Again) -> io::Result<Vec<u8>> {
         let ran = self.run(script, stdin, again)?;
-        self.outcome(ran, again)
-    }
-
-    /// What `ran` comes to: what [`known`] says, else
-    /// [`failed`](Self::failed).
-    fn outcome(&self, ran: Ran, again: Again) -> io::Result<Vec<u8>> {
         known(ran).unwrap_or_else(|ran| Err(self.failed(&ran, again)))
     }
 
@@ -398,6 +394,10 @@ fn known(ran: Ran) -> Result<io::Result<Vec<u8>>, Ran> {
                 ran.err.lines().last().unwrap_or_default()
             ),
         )),
+        Some(NO_HASH) => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "cannot guard the write there: neither sha256sum nor shasum was found",
+        )),
         _ => return Err(ran),
     })
 }
@@ -438,14 +438,7 @@ impl Workspace for Remote {
              wc -c < \"$p\" && head -c {limit} -- \"$p\"",
             quote_path(path)
         );
-        let out = self.checked(&script, None, Again::Once)?;
-        let Some((size, bytes)) = split_line(&out) else {
-            return Err(io::Error::other("the remote read said nothing"));
-        };
-        Ok(Contents {
-            bytes: bytes.to_vec(),
-            size: size.trim().parse().map_err(io::Error::other)?,
-        })
+        sized(&self.checked(&script, None, Again::Once)?)
     }
 
     /// One script that sends the file's size, its line count, its hash and
@@ -522,13 +515,13 @@ impl Workspace for Remote {
             );
             // The script names no exit status, so any but 0 is a failure
             // with what it said ([`failed`](Self::failed)).
-            let out = match self.run(&script, None, Again::Once) {
-                Ok(ran) if ran.code == Some(0) => ran.out,
-                Ok(ran) => {
-                    let error = self.failed(&ran, Again::Once);
-                    read.extend(chunk.iter().map(|_| failed_like(&error)));
-                    continue;
-                }
+            let ran = self.run(&script, None, Again::Once);
+            let out = ran.and_then(|ran| match ran.code {
+                Some(0) => Ok(ran.out),
+                _ => Err(self.failed(&ran, Again::Once)),
+            });
+            let out = match out {
+                Ok(out) => out,
                 Err(error) => {
                     read.extend(chunk.iter().map(|_| failed_like(&error)));
                     continue;
@@ -557,11 +550,11 @@ impl Workspace for Remote {
                             .parse::<usize>()
                             .ok()
                             .and_then(|size| after.split_at_checked(size));
+                        // After a file that came short, what follows may
+                        // be its bytes, not the next file's line.
+                        rest = file.map_or(&[], |(_, after)| after);
                         match file {
-                            Some((bytes, after)) => {
-                                rest = after;
-                                Observation::Found(bytes.to_vec())
-                            }
+                            Some((bytes, _)) => Observation::Found(bytes.to_vec()),
                             None => Observation::Failed(io::Error::other(
                                 "the remote read said no size",
                             )),
@@ -597,14 +590,14 @@ impl Workspace for Remote {
     /// hash is `held` is a copy made beside it (for its permissions),
     /// filled with `bytes` and, once it holds all of them and the file is
     /// hashed `held` again, moved over it; otherwise the file is sent back.
-    /// A machine with neither `sha256sum` nor `shasum` always sends it
-    /// back. With no `held`, a new file is filled beside the name and
-    /// linked to it (`ln`), which never replaces a file that appeared
-    /// meanwhile, and a directory that took the name is refused, with the
-    /// link `ln` made in it removed; where `ln` cannot link, the name is
-    /// claimed with `set -C`, which refuses an existing file, and the text
-    /// copied in, the file it claimed removed when the copy fails. A file
-    /// there is sent back.
+    /// A machine with neither `sha256sum` nor `shasum` refuses with
+    /// [`ErrorKind::Unsupported`] rather than writing unguarded. With no
+    /// `held`, a new file is filled beside the name and linked to it (`ln`),
+    /// which never replaces a file that appeared meanwhile, and a directory
+    /// that took the name is refused, with the link `ln` made in it removed;
+    /// where `ln` cannot link, the name is claimed with `set -C`, which
+    /// refuses an existing file, and the text copied in, the file it claimed
+    /// removed when the copy fails. A file there is sent back.
     fn write_if(
         &self,
         path: &Path,
@@ -637,9 +630,15 @@ impl Workspace for Remote {
             "p={}; [ -L \"$p\" ] && {{ readlink -- \"$p\" >&2; exit {A_LINK}; }}; \
              [ -f \"$p\" ] || {{ [ -e \"$p\" ] && exit {NOT_A_FILE}; exit {NOT_FOUND}; }}; \
              [ -w \"$p\" ] || exit {READ_ONLY}; \
-             held() {{ h=$({{ sha256sum || shasum -a 256; }} < \"$p\" 2>/dev/null); \
-             [ \"${{h%% *}}\" = {} ]; }}; \
-             back() {{ wc -c < \"$p\" && head -c {MAX_FILE_BYTES} -- \"$p\"; }}; \
+             if sha256sum </dev/null >/dev/null 2>&1; then sum256() {{ sha256sum; }}; \
+             elif shasum -a 256 </dev/null >/dev/null 2>&1; then sum256() {{ shasum -a 256; }}; \
+             else exit {NO_HASH}; fi; \
+             held() {{ [ ! -L \"$p\" ] && h=$(sum256 < \"$p\" 2>/dev/null) && \
+             [ -n \"$h\" ] && [ \"${{h%% *}}\" = {} ]; }}; \
+             back() {{ [ -f \"$p\" ] && [ ! -L \"$p\" ] || \
+             {{ if [ -e \"$p\" ] || [ -L \"$p\" ]; then exit {NOT_A_FILE}; \
+             else exit {NOT_FOUND}; fi; }}; \
+             {{ wc -c < \"$p\" && head -c {MAX_FILE_BYTES} -- \"$p\"; }} || exit 1; }}; \
              held || {{ back; exit; }}; \
              t=$(mktemp \"$(dirname -- \"$p\")/.rig-write.XXXXXX\") || exit 1; \
              cp -p -- \"$p\" \"$t\" && cat > \"$t\" && [ $(wc -c < \"$t\") -eq {size} ] || \
@@ -1005,16 +1004,20 @@ impl Workspace for Hosts {
 /// What a [`write_if`](Workspace::write_if) script answered, `out`: `=`
 /// when it wrote, else the file's size on a line and its bytes.
 fn compared(out: &[u8]) -> io::Result<Option<Contents>> {
-    let Some((first, rest)) = split_line(out) else {
-        return Err(io::Error::other("the remote write said nothing"));
-    };
-    if first == "=" {
-        return Ok(None);
+    match out.starts_with(b"=\n") {
+        true => Ok(None),
+        false => sized(out).map(Some),
     }
-    Ok(Some(Contents {
-        bytes: rest.to_vec(),
-        size: first.trim().parse().map_err(io::Error::other)?,
-    }))
+}
+
+/// The file a script sent as `out`: its size on a line, then its bytes.
+fn sized(out: &[u8]) -> io::Result<Contents> {
+    let (size, bytes) =
+        split_line(out).ok_or_else(|| io::Error::other("the remote file came with no size"))?;
+    Ok(Contents {
+        bytes: bytes.to_vec(),
+        size: size.trim().parse().map_err(io::Error::other)?,
+    })
 }
 
 /// `bytes` split at its first `\n`: the line before it, as text, and

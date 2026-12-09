@@ -231,9 +231,8 @@ impl Scopes {
 
     /// The paths at or below `path`, which sort right after it.
     fn below<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
-        let from: (Bound<&Path>, Bound<&Path>) = (Bound::Included(path), Bound::Unbounded);
         self.0
-            .range::<Path, _>(from)
+            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
             .take_while(move |inner| inner.starts_with(path))
     }
 }
@@ -262,9 +261,9 @@ impl Baseline {
 
     /// Whether a file it holds is below `dir`.
     fn holds_below(&self, dir: &Path) -> bool {
-        let from: (Bound<&Path>, Bound<&Path>) = (Bound::Excluded(dir), Bound::Unbounded);
+        let after = (Bound::Excluded(dir), Bound::Unbounded);
         (self.files.iter())
-            .flat_map(|files| files.range::<Path, _>(from).next())
+            .flat_map(|files| files.range::<Path, _>(after).next())
             .any(|(path, _)| path.starts_with(dir))
     }
 
@@ -298,9 +297,8 @@ impl Baseline {
         let unknown = |path: &Path| look.failed.iter().any(|failed| path.starts_with(failed));
         let mut changed = BTreeSet::new();
         for scope in &scopes.0 {
-            let from: (Bound<&Path>, Bound<&Path>) = (Bound::Included(scope), Bound::Unbounded);
             let gone: Vec<PathBuf> = files
-                .range::<Path, _>(from)
+                .range::<Path, _>((Bound::Included(scope.as_path()), Bound::Unbounded))
                 .map(|(path, _)| path)
                 .take_while(|path| path.starts_with(scope))
                 .filter(|path| !look.files.contains_key(*path) && !unknown(path))
