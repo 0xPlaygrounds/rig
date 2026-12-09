@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::blobs::{BLOBS, blob_names, named_blobs, put_blob, read_blob, store_change};
 use crate::format::{Body, Header, LogLines, LogRewrite, Meta, Out, parse, write};
-use crate::session::{Fold, Folded, fold_lines, read_header, read_logs};
+use crate::session::{Fold, fold_lines, read_header, read_logs, torn};
 use crate::writer::{refused, set_aside_tail};
 use crate::{Files, MemoryStore, SessionError, Stamp, Store};
 use rig_core::now_ms;
@@ -628,13 +628,11 @@ pub fn rewrite(
     by: Author,
     with: &dyn Rewrite,
 ) -> Result<Rewritten, SessionError> {
-    let mut logs: Vec<(String, LogLines, Folded)> = Vec::new();
-    for (name, lines) in read_logs(store)? {
-        if let Some(folded) = fold_lines(&name, &lines, Fold::default(), &|_| {
+    let mut logs = read_logs(store)?;
+    for (name, lines) in &logs {
+        fold_lines(name, lines, Fold::default(), &|_| {
             Err(io::ErrorKind::NotFound.into())
-        })? {
-            logs.push((name, lines, folded));
-        }
+        })?;
     }
     logs.sort_by(|a, b| a.0.cmp(&b.0));
     let t = now_ms();
@@ -642,7 +640,7 @@ pub fn rewrite(
     let blob = |name: &str| read_blob(&blobs, name).or_else(|_| read_blob(store, name));
     let mut rewritten = Rewritten::default();
     let mut replaced: Vec<(u64, Vec<u8>)> = Vec::new();
-    for (name, lines, _) in &logs {
+    for (name, lines) in &logs {
         let Some(mapped) = map_log(name, lines, with, &blobs)? else {
             continue;
         };
@@ -669,10 +667,8 @@ pub fn rewrite(
     }
 
     // Nothing was written so far.
-    for (name, _, old) in &logs {
-        if let Some((kept, cut)) = old.torn {
-            set_aside_tail(store, name, kept, cut)?;
-        }
+    for mut repair in logs.iter().filter_map(|(name, lines)| torn(name, lines)) {
+        set_aside_tail(store, &mut repair)?;
     }
     for name in blob_names(&blobs)? {
         put_blob(store, &name, &read_blob(&blobs, &name)?)?;
@@ -687,7 +683,7 @@ pub fn rewrite(
     }
     rewritten.files.sort();
     let mut named = BTreeSet::new();
-    for (name, lines, _) in &logs {
+    for (name, lines) in &logs {
         let log = rewritten.logs.iter().position(|log| &log.log == name);
         let bytes = match log.and_then(|at| replaced.get(at)) {
             Some((_, bytes)) => bytes.as_slice(),

@@ -135,8 +135,9 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
         Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries?,
     };
-    let names = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
-    Ok(names.collect())
+    let name = |entry: fs::DirEntry| entry.file_name().into_string().ok();
+    let names = entries.filter_map(|entry| entry.map(name).transpose());
+    names.collect()
 }
 
 /// Removing what is not there succeeds.

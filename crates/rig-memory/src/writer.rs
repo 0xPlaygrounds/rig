@@ -12,8 +12,7 @@ use crate::blobs::{PutBlob, put_blob, read_blob, store_change};
 use crate::fork::turn_cut;
 use crate::format::{Header, LogLines, Meta, Out, SESSION, write};
 use crate::session::{
-    End, Fold, Folded, ends, fold_all, fold_lines, log_lines, read_header, read_logs, repairs,
-    retired, session_of,
+    End, Fold, Folded, ends, fold_lines, log_lines, read_all, read_header, retired, session_of,
 };
 use crate::store::now;
 use crate::{LogWriteError, Repair, SavedAgent, Session, SessionError, Stamp, Store};
@@ -103,10 +102,14 @@ impl Book {
         written.map(|(name, log)| (name.clone(), (log.lineage, log.next_seq)))
     }
 
-    /// Sets aside the torn line each log of `torn` ends in, given with its
-    /// bytes, as [`set_aside_tail`] does, before that log is next written.
-    pub fn set_aside(&mut self, torn: impl IntoIterator<Item = (String, u64)>) {
-        self.torn.extend(torn);
+    /// Sets aside each torn tail of `torn`, as [`set_aside_tail`] does,
+    /// before its log is next written.
+    pub fn set_aside(&mut self, torn: impl IntoIterator<Item = Repair>) {
+        for repair in torn {
+            if let Repair::TornTail { log, cut, .. } = repair {
+                self.torn.insert(log, cut);
+            }
+        }
     }
 
     pub fn start(&mut self) {
@@ -433,18 +436,9 @@ impl Writer {
     ///
     /// As [`Session::read`], or when setting a torn tail aside fails.
     pub fn open(store: Arc<dyn Store>) -> Result<(Self, Session), SessionError> {
-        let mut folded = fold_all(&*store, &read_logs(&*store)?)?;
-        let mut repairs = repairs(&*store, &folded)?;
+        let (mut folded, mut repairs) = read_all(&*store, None)?;
         for repair in &mut repairs {
-            if let Repair::TornTail {
-                log,
-                kept,
-                cut,
-                set_aside,
-            } = repair
-            {
-                *set_aside = Some(set_aside_tail(&*store, log, *kept, *cut)?);
-            }
+            set_aside_tail(&*store, repair)?;
         }
         let book = Book::after(&folded);
         let ends = ends(&folded);
@@ -581,26 +575,32 @@ impl Writer {
     }
 }
 
-/// Copies the last `cut` bytes of the log `log`, `kept + cut` bytes long,
-/// to the file `recovered/<log>-<sha256 of them>.part`, then replaces the
-/// log with the bytes before them. Returns the name of the file the tail
-/// went to. A crash between the two leaves the tail in the log, set aside
-/// again by the next open.
+/// Sets aside the torn tail `repair` reports, if it is one, noting in it
+/// the file the tail went to: copies the last `cut` bytes of the log `log`,
+/// `kept + cut` bytes long, to the file `recovered/<log>-<sha256 of
+/// them>.part`, then replaces the log with the bytes before them. A crash
+/// between the two leaves the tail in the log, set aside again by the next
+/// open.
 ///
 /// # Errors
 ///
 /// [`SessionError::Changed`], writing nothing, when the log is not
 /// `kept + cut` bytes long; or when the store fails.
-pub(crate) fn set_aside_tail(
-    store: &dyn Store,
-    log: &str,
-    kept: u64,
-    cut: u64,
-) -> Result<String, SessionError> {
-    now(set_aside_tail_async(store, log, kept, cut))
+pub(crate) fn set_aside_tail(store: &dyn Store, repair: &mut Repair) -> Result<(), SessionError> {
+    if let Repair::TornTail {
+        log,
+        kept,
+        cut,
+        set_aside,
+    } = repair
+    {
+        *set_aside = Some(now(set_aside_tail_async(store, log, *kept, *cut))?);
+    }
+    Ok(())
 }
 
-/// [`set_aside_tail`] in an [`AsyncStore`](crate::AsyncStore).
+/// [`set_aside_tail`] of the last `cut` bytes of the log `log` in an
+/// [`AsyncStore`](crate::AsyncStore); the file they went to.
 async fn set_aside_tail_async<S: crate::AsyncStore + ?Sized>(
     store: &S,
     log: &str,

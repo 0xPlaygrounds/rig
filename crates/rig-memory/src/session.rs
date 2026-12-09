@@ -94,8 +94,6 @@ pub(crate) struct Folded {
     pub next_n: u64,
     /// The bytes of its complete lines.
     pub len: u64,
-    /// The bytes read and the bytes of a torn tail after them.
-    pub torn: Option<(u64, u64)>,
     /// Why images of it are lost.
     pub lost: Vec<io::Error>,
 }
@@ -279,7 +277,6 @@ fn fold_lines_with(
     };
     let changes = conversation.revision();
     conversation.continue_log(read.header.lineage, changes);
-    let tail = lines.tail().len() as u64;
     Ok(Some(Folded {
         name: name.to_owned(),
         started_ms: read.started.t,
@@ -290,7 +287,6 @@ fn fold_lines_with(
         next_seq: read.last.seq.saturating_add(1),
         next_n: read.last.n.saturating_add(1),
         len: lines.len(),
-        torn: (tail > 0).then(|| (lines.len(), tail)),
         lost,
     }))
 }
@@ -336,7 +332,6 @@ fn tally(name: &str, lines: &LogLines) -> Result<Option<Folded>, SessionError> {
     }
     let mut conversation = Conversation::new();
     conversation.continue_log(header.lineage, changes);
-    let tail = lines.tail().len() as u64;
     Ok(Some(Folded {
         name: name.to_owned(),
         started_ms: started.t,
@@ -347,73 +342,57 @@ fn tally(name: &str, lines: &LogLines) -> Result<Option<Folded>, SessionError> {
         next_seq: last.seq.saturating_add(1),
         next_n: last.n.saturating_add(1),
         len: lines.len(),
-        torn: (tail > 0).then(|| (lines.len(), tail)),
         ..Folded::default()
     }))
 }
 
-/// Every log of `logs`, the session of `store`, folded, with images put
-/// back from its blobs.
-pub(crate) fn fold_all(
-    store: &dyn Store,
-    logs: &[(String, LogLines)],
-) -> Result<Vec<Folded>, SessionError> {
-    let mut folded = Vec::new();
-    for (name, lines) in logs {
-        folded.extend(fold_lines(name, lines, Fold::WHOLE, &|blob| {
-            read_blob(store, blob)
-        })?);
-    }
-    Ok(folded)
+/// The torn tail `lines`, the log `name` as read, ends in, not yet set
+/// aside; also when it holds no complete line, as when its first write was
+/// cut short.
+pub(crate) fn torn(name: &str, lines: &LogLines) -> Option<Repair> {
+    let cut = lines.tail().len() as u64;
+    (cut > 0).then(|| Repair::TornTail {
+        log: name.to_owned(),
+        kept: lines.len(),
+        cut,
+        set_aside: None,
+    })
 }
 
-/// What reading `folded`, the logs of `store` that hold a record, repaired,
-/// torn tails not set aside.
-pub(crate) fn repairs(store: &dyn Store, folded: &[Folded]) -> Result<Vec<Repair>, SessionError> {
-    let torn = torn_tails(store, folded)?.into_iter();
-    let mut repairs: Vec<Repair> = torn
-        .map(|(log, kept, cut)| Repair::TornTail {
-            log,
-            kept,
-            cut,
-            set_aside: None,
-        })
-        .collect();
-    for log in folded {
+/// Every log of `store` read once and folded, with images put back from
+/// its blobs, and what reading them repaired, torn tails not set aside.
+/// With `unreadable`, a log that does not read is put there rather than
+/// refusing the session.
+pub(crate) fn read_all(
+    store: &dyn Store,
+    mut unreadable: Option<&mut Vec<Unreadable>>,
+) -> Result<(Vec<Folded>, Vec<Repair>), SessionError> {
+    let (mut folded, mut repairs) = (Vec::new(), Vec::new());
+    for log in store.logs()? {
+        let read = log_lines(store, &log).and_then(|lines| {
+            let lines = lines.unwrap_or_default();
+            let blob = |blob: &str| read_blob(store, blob);
+            Ok((
+                fold_lines(&log, &lines, Fold::WHOLE, &blob)?,
+                torn(&log, &lines),
+            ))
+        });
+        match (read, unreadable.as_deref_mut()) {
+            (Ok((read, torn)), _) => {
+                folded.extend(read);
+                repairs.extend(torn);
+            }
+            (Err(error), Some(unreadable)) => unreadable.push(Unreadable { log, error }),
+            (Err(error), None) => return Err(error),
+        }
+    }
+    for log in &folded {
         repairs.extend(log.lost.iter().map(|why| Repair::LostImage {
             log: log.name.clone(),
             why: why.to_string(),
         }));
     }
-    Ok(repairs)
-}
-
-/// Each log of `store` that ends in a torn line, with the bytes before the
-/// line and its bytes: each of `folded`, the logs that hold a record, that
-/// does, and each log that holds no complete line but a torn one, such as
-/// one whose first write was cut short.
-pub(crate) fn torn_tails(
-    store: &dyn Store,
-    folded: &[Folded],
-) -> Result<Vec<(String, u64, u64)>, SessionError> {
-    let mut torn = Vec::new();
-    for log in store.logs()? {
-        match folded.iter().find(|folded| folded.name == log) {
-            Some(folded) => torn.extend(folded.torn.map(|(kept, cut)| (log, kept, cut))),
-            None => torn.extend(torn_whole(store, &log).map(|cut| (log, 0, cut))),
-        }
-    }
-    Ok(torn)
-}
-
-/// The bytes of the torn line the log `log` of `store` holds, when it holds
-/// no complete line but a torn one.
-fn torn_whole(store: &dyn Store, log: &str) -> Option<u64> {
-    // A log that cannot be read is refused or set aside by its fold.
-    let lines = log_lines(store, log).ok().flatten();
-    let lines = lines.filter(|lines| lines.len() == 0)?;
-    let cut = lines.tail().len() as u64;
-    (cut > 0).then_some(cut)
+    Ok((folded, repairs))
 }
 
 /// The names of the logs a restore skips: those retired, and the agents
@@ -480,8 +459,7 @@ impl Session {
     /// record that cannot be read or does not apply: the whole session is
     /// refused.
     pub fn read(store: &dyn Store) -> Result<Self, SessionError> {
-        let folded = fold_all(store, &read_logs(store)?)?;
-        let repairs = repairs(store, &folded)?;
+        let (folded, repairs) = read_all(store, None)?;
         Ok(session_of(folded, repairs))
     }
 
@@ -495,15 +473,8 @@ impl Session {
     ///
     /// When the store cannot list its logs.
     pub fn read_lenient(store: &dyn Store) -> Result<(Self, Vec<Unreadable>), SessionError> {
-        let mut folded = Vec::new();
         let mut unreadable = Vec::new();
-        for log in store.logs()? {
-            match fold(store, &log, Fold::WHOLE) {
-                Ok(read) => folded.extend(read),
-                Err(error) => unreadable.push(Unreadable { log, error }),
-            }
-        }
-        let repairs = repairs(store, &folded)?;
+        let (folded, repairs) = read_all(store, Some(&mut unreadable))?;
         Ok((session_of(folded, repairs), unreadable))
     }
 
@@ -539,9 +510,10 @@ impl Session {
     /// changes, not the changes, so a change that does not apply is refused
     /// by [`Self::read`], not here.
     pub fn save(&mut self, store: &dyn Store) -> Result<(), SessionError> {
-        let mut folded = Vec::new();
+        let (mut folded, mut tails) = (Vec::new(), Vec::new());
         for (name, lines) in &read_logs(store)? {
             folded.extend(tally(name, lines)?);
+            tails.extend(torn(name, lines));
         }
         let now = ends(&folded);
         if !now.is_empty() && now != self.ends {
@@ -559,8 +531,7 @@ impl Session {
             check_continues(had(&agent.id), &agent.id, &agent.conversation)?;
         }
         let mut book = Book::after(&folded);
-        let torn = torn_tails(store, &folded)?.into_iter();
-        book.set_aside(torn.map(|(log, _, cut)| (log, cut)));
+        book.set_aside(tails);
         book.start();
         let mut staged: Vec<_> = self.agents.iter().map(|a| a.conversation.clone()).collect();
         for (agent, conversation) in self.agents.iter().zip(&mut staged) {
@@ -753,10 +724,7 @@ pub async fn save_async<S: crate::AsyncStore + ?Sized>(
     let folded = tally(log, &lines)?;
     check_continues(folded.as_ref(), log, conversation)?;
     let mut book = Book::after(folded.as_slice());
-    // This also covers a log of no complete line but a torn one, such as one whose first write
-    // was cut.
-    let cut = lines.tail().len() as u64;
-    book.set_aside((cut > 0).then(|| (log.to_owned(), cut)));
+    book.set_aside(torn(log, &lines));
     let mut staged = conversation.clone();
     book.start();
     let _ = book.opened(log, None);
