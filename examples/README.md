@@ -37,6 +37,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `agent_with_tools_otel` | Agent multi-turn with tools, but with a tracing subscriber that sends all logs/traces to an OTel collector; `-- --stream` streams the answer. |
 | `agent_with_tools` | Demonstrates registering runtime-defined tools on an agent. |
 | `agent` | Demonstrates the smallest useful agent setup with OpenAI. |
+| [`browser_wasm_agent`](browser_wasm_agent/README.md) | Runs a scripted ECS agent and its sandboxed JavaScript notes tools in the browser, with no API key. |
 | `calculator_chatbot` | See source. |
 | `candle_local` | Streams a local GGUF model's reply and prints its token counts and generation timings. |
 | `candle_pose` | Streams pose estimates for image frames using a local YOLOv8 model. |

@@ -214,6 +214,25 @@ fn full_covers_workspace_and_example_targets() {
     }
     assert!(features.contains("rig/bedrock"));
     assert!(tested.contains("candle_wasm_chat") && tested.contains("rig"));
+    assert!(tested.contains("browser_wasm_agent"));
+    let demo_wasm = all
+        .iter()
+        .find(|c| c.id == "wasm-browser_wasm_agent")
+        .unwrap();
+    assert_eq!(
+        demo_wasm.steps,
+        vec![Step::new(
+            "cargo",
+            &[
+                "check",
+                "--locked",
+                "--package",
+                "browser_wasm_agent",
+                "--target",
+                "wasm32-unknown-unknown",
+            ]
+        )]
+    );
     assert!(!all.iter().any(|c| c.id == "workspace-check"));
     // Bench targets are outside cargo test's default selection. Each needs
     // an explicit locked compilation owner that does not execute it.

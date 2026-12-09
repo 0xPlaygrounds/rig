@@ -121,6 +121,13 @@ pub(super) fn all() -> Vec<Check> {
                     "node",
                     &["--test", "crates/rig-js/tests/worker_runtime.test.mjs"],
                 ),
+                Step::new(
+                    "node",
+                    &[
+                        "--test",
+                        "examples/browser_wasm_agent/tests/notes_js.test.mjs",
+                    ],
+                ),
             ],
         ),
         check(
@@ -608,6 +615,7 @@ pub(super) fn all() -> Vec<Check> {
         "rig",
         "rig-candle",
         "candle_wasm_chat",
+        "browser_wasm_agent",
     ] {
         let mut steps = vec![cargo(&[
             "check",

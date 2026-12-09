@@ -3547,6 +3547,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser_wasm_agent"
+version = "0.47.2"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "rig-core",
+ "rig-ecs",
+ "rig-harness",
+ "rig-js",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
