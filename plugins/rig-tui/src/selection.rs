@@ -12,8 +12,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::pane::PaneState;
 use super::view::{DrawnLine, join_rows, unwrapped_row};
 
+/// The maximum time between consecutive presses in a click streak.
 pub(crate) const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(450);
 
+/// The unit selected at each end of a mouse gesture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SelectUnit {
     #[default]
@@ -23,29 +25,39 @@ pub(crate) enum SelectUnit {
     Block,
 }
 
+/// Consecutive presses near the first press on the same painted surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClickStreak {
     at: Position,
+    surface: Option<(SurfaceId, Rect)>,
     when: Instant,
     count: u8,
 }
 
 impl ClickStreak {
-    pub(crate) fn press(prev: Option<Self>, at: Position, now: Instant) -> Self {
-        let count = prev
-            .filter(|prev| {
-                at.y == prev.at.y
-                    && at.x.abs_diff(prev.at.x) <= 1
-                    && now.saturating_duration_since(prev.when) <= MULTI_CLICK_WINDOW
-            })
-            .map_or(1, |prev| prev.count.saturating_add(1).min(4));
+    /// Starts or extends a streak. Jitter is measured from its first press.
+    pub(crate) fn press(
+        prev: Option<Self>,
+        at: Position,
+        surface: Option<(SurfaceId, Rect)>,
+        now: Instant,
+    ) -> Self {
+        let continued = prev.filter(|prev| {
+            surface.is_some()
+                && surface == prev.surface
+                && at.y == prev.at.y
+                && at.x.abs_diff(prev.at.x) <= 1
+                && now.saturating_duration_since(prev.when) <= MULTI_CLICK_WINDOW
+        });
         Self {
-            at,
+            at: continued.map_or(at, |prev| prev.at),
+            surface,
             when: now,
-            count,
+            count: continued.map_or(1, |prev| (prev.count + 1).min(4)),
         }
     }
 
+    /// The selection unit earned by this press.
     pub(crate) fn unit(self) -> SelectUnit {
         match self.count {
             1 => SelectUnit::Char,
@@ -56,21 +68,24 @@ impl ClickStreak {
     }
 }
 
-#[derive(Resource, Clone, Copy)]
-pub(crate) struct ClickClock(pub(crate) fn() -> Instant);
+/// The input clock, fixed to one instant in mouse tests.
+#[derive(Resource, Default)]
+pub(crate) struct ClickClock(pub(crate) Option<Instant>);
 
-impl Default for ClickClock {
-    fn default() -> Self {
-        Self(Instant::now)
+impl ClickClock {
+    pub(crate) fn now(&self) -> Instant {
+        self.0.unwrap_or_else(Instant::now)
     }
 }
 
+/// A live gesture, a release to copy on the next draw, or a frozen copy.
 pub(crate) enum Selection {
     Dragging(Gesture),
     CopyPending(Gesture),
     Done(Resolved),
 }
 
+/// A mouse gesture whose anchor and unit stay fixed while its head moves.
 #[derive(Clone, Copy)]
 pub(crate) struct Gesture {
     pub(crate) from: Position,
@@ -78,16 +93,25 @@ pub(crate) struct Gesture {
     pub(crate) unit: SelectUnit,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The screen, a panel, or one of the view's built-in overlay slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SurfaceId {
     Screen,
     Panel(Entity),
-    Body,
-    Picker(Entity),
-    Completion,
+    Overlay(u8),
+}
+
+impl SurfaceId {
+    fn panel(self) -> Option<Entity> {
+        match self {
+            Self::Panel(entity) => Some(entity),
+            _ => None,
+        }
+    }
 }
 
 /// Paint order, bottom to top. Index zero is the bare screen.
+#[derive(Default)]
 pub(crate) struct Surfaces(pub(crate) Vec<(SurfaceId, Rect)>);
 
 impl Surfaces {
@@ -95,11 +119,13 @@ impl Surfaces {
         self.0.iter().rposition(|(_, area)| area.contains(at))
     }
 
+    /// The topmost painted surface at this cell.
+    pub(crate) fn surface_at(&self, at: Position) -> Option<(SurfaceId, Rect)> {
+        self.0.get(self.owner(at)?).copied()
+    }
+
     pub(crate) fn panel_at(&self, at: Position) -> Option<Entity> {
-        match self.0.get(self.owner(at)?)?.0 {
-            SurfaceId::Panel(entity) => Some(entity),
-            _ => None,
-        }
+        self.surface_at(at)?.0.panel()
     }
 
     fn covered(&self, owner: usize, rect: Rect) -> bool {
@@ -110,17 +136,12 @@ impl Surfaces {
     }
 }
 
-struct CellRun {
-    rect: Rect,
-    symbol: String,
-}
-
 /// A release retains text and screen runs, never a query against future rows.
 pub(crate) struct Resolved {
     pub(crate) text: String,
     surface: (SurfaceId, Rect),
     viewport: Option<(Rect, usize)>,
-    runs: Vec<CellRun>,
+    runs: Vec<(Rect, String)>,
 }
 
 fn viewport(pane: Option<&PaneState>) -> Option<(Rect, usize)> {
@@ -129,10 +150,7 @@ fn viewport(pane: Option<&PaneState>) -> Option<(Rect, usize)> {
 
 impl Resolved {
     pub(crate) fn panel(&self) -> Option<Entity> {
-        match self.surface.0 {
-            SurfaceId::Panel(entity) => Some(entity),
-            _ => None,
-        }
+        self.surface.0.panel()
     }
 
     pub(crate) fn mark(&self, buffer: &mut Buffer, surfaces: &Surfaces, pane: Option<&PaneState>) {
@@ -149,24 +167,17 @@ impl Resolved {
         let visible = || {
             self.runs
                 .iter()
-                .filter(|run| !surfaces.covered(owner, run.rect))
+                .filter(|(rect, _)| !surfaces.covered(owner, *rect))
         };
-        if visible().all(|run| matches_cells(buffer, run.rect, &run.symbol)) {
-            for run in visible() {
-                buffer.set_style(run.rect, Modifier::REVERSED);
+        if visible().all(|(rect, symbol)| matches_cells(buffer, *rect, symbol)) {
+            for (rect, _) in visible() {
+                buffer.set_style(*rect, Modifier::REVERSED);
             }
         }
     }
-
-    fn push(&mut self, rect: Rect, symbol: &str) {
-        self.runs.push(CellRun {
-            rect,
-            symbol: symbol.to_owned(),
-        });
-    }
 }
 
-/// A half-open range in reading order, by logical line start and byte.
+/// A position in reading order, by logical line start row and byte offset.
 type Point = (usize, usize);
 
 fn hull<T: Ord>(anchor: Range<T>, head: Range<T>) -> Range<T> {
@@ -210,7 +221,7 @@ impl Gesture {
         });
         if let Some((transcript, anchor)) = transcript
             .as_ref()
-            .and_then(|transcript| Some((transcript, transcript.hit(self.from)?)))
+            .and_then(|transcript| Some((transcript, transcript.hit(self.from, false)?)))
         {
             let anchor = transcript.unit(anchor, self.unit)?;
             let area = transcript.text_area();
@@ -223,7 +234,7 @@ impl Gesture {
                 }
             }
             let range = match transcript
-                .hit(to)
+                .hit(to, self.unit == SelectUnit::Char)
                 .and_then(|hit| transcript.unit(hit, self.unit))
             {
                 Some(head) => hull(anchor, head),
@@ -250,25 +261,28 @@ impl Surface<'_> {
         self.surfaces.covered(self.owner, rect)
     }
 
-    fn row(&self, y: u16) -> PaintedRow {
-        let mut row = PaintedRow::default();
+    fn row(&self, y: u16) -> (String, Vec<(Range<usize>, Rect, bool)>) {
+        let mut text = String::new();
+        let mut glyphs = Vec::new();
         let mut x = self.area.left();
         while x < self.area.right() {
             let cell = self.buffer.cell((x, y));
             let width = cell.map_or(1, |cell| cell.cell_width().max(1));
             let rect = Rect::new(x, y, width, 1);
-            let start = row.text.len();
-            // Keep byte positions separate across obscured cells without borrowing their text.
+            let start = text.len();
             let visible = rect.right() <= self.area.right() && !self.covered(rect);
-            row.text.push_str(if visible {
-                cell.map_or(" ", Cell::symbol)
+            if visible {
+                text.push_str(cell.map_or(" ", Cell::symbol));
             } else {
-                " "
-            });
-            row.glyphs.push((start..row.text.len(), rect, visible));
+                text.extend(std::iter::repeat_n(
+                    ' ',
+                    rect.intersection(self.area).width.into(),
+                ));
+            }
+            glyphs.push((start..text.len(), rect, visible));
             x = rect.right();
         }
-        row
+        (text, glyphs)
     }
 
     fn collect(
@@ -278,49 +292,43 @@ impl Surface<'_> {
         unit: SelectUnit,
         out: &mut Resolved,
     ) -> Option<()> {
-        let at = |at: Position| {
-            let row = self.row(at.y);
-            let (bytes, _, _) = row
-                .glyphs
+        let at = |at: Position, allow_covered: bool| {
+            let (text, glyphs) = self.row(at.y);
+            let (bytes, _, _) = glyphs
                 .iter()
-                .find(|(_, rect, visible)| *visible && rect.contains(at))?;
-            let bytes = unit_bytes(&row.text, bytes.clone(), unit)?;
+                .find(|(_, rect, visible)| (*visible || allow_covered) && rect.contains(at))?;
+            let bytes = unit_bytes(&text, bytes.clone(), unit)?;
             Some((at.y, bytes.start)..(at.y, bytes.end))
         };
-        let anchor = at(from)?;
-        let span = at(to).map_or_else(|| anchor.clone(), |head| hull(anchor.clone(), head));
+        let anchor = at(from, false)?;
+        let span = at(to, unit == SelectUnit::Char)
+            .map_or_else(|| anchor.clone(), |head| hull(anchor.clone(), head));
         for y in span.start.0..=span.end.0 {
-            let row = self.row(y);
+            let (text, glyphs) = self.row(y);
             let start = if y == span.start.0 { span.start.1 } else { 0 };
             let end = if y == span.end.0 {
                 span.end.1
             } else {
-                row.text.len()
+                text.len()
             };
-            if let Some(text) = row.text.get(start..end) {
+            if let Some(selected) = text.get(start..end) {
                 if y != span.start.0 {
                     out.text.push('\n');
                 }
-                out.text.push_str(text.trim_end());
+                out.text.push_str(selected.trim_end());
             }
-            for (bytes, rect, visible) in row.glyphs {
+            for (bytes, rect, visible) in glyphs {
                 if visible
                     && bytes.start < end
                     && start < bytes.end
-                    && let Some(symbol) = row.text.get(bytes)
+                    && let Some(symbol) = text.get(bytes)
                 {
-                    out.push(rect, symbol);
+                    out.runs.push((rect, symbol.to_owned()));
                 }
             }
         }
         Some(())
     }
-}
-
-#[derive(Default)]
-struct PaintedRow {
-    text: String,
-    glyphs: Vec<(Range<usize>, Rect, bool)>,
 }
 
 fn matches_cells(buffer: &Buffer, rect: Rect, symbol: &str) -> bool {
@@ -359,15 +367,6 @@ impl Transcript<'_> {
         area.intersection(self.frame.area)
     }
 
-    fn y(&self, row: usize) -> Option<u16> {
-        self.pane.on_screen.contains(&row).then(|| {
-            self.pane
-                .area
-                .y
-                .saturating_add(u16::try_from(row - self.pane.on_screen.start).unwrap_or(u16::MAX))
-        })
-    }
-
     /// Compare the entire visible row, including padding. An overlay can
     /// account for differences only in cells it owns.
     fn matches_row(&self, text: &str, y: u16) -> bool {
@@ -393,9 +392,10 @@ impl Transcript<'_> {
         })
     }
 
-    fn hit(&self, at: Position) -> Option<(usize, Range<usize>)> {
-        let area = self.text_area();
-        if !area.contains(at) || self.frame.covered(Rect::new(area.x, at.y, area.width, 1)) {
+    fn hit(&self, at: Position, allow_covered: bool) -> Option<(usize, Range<usize>)> {
+        if !self.text_area().contains(at)
+            || (!allow_covered && self.frame.covered(Rect::new(at.x, at.y, 1, 1)))
+        {
             return None;
         }
         let row = self.pane.on_screen.start + usize::from(at.y - self.pane.area.y);
@@ -468,31 +468,36 @@ impl Transcript<'_> {
                 usize::MAX
             };
             let (gap, content) = unwrapped_row(&raw, joint);
-            push_bytes(&mut out.text, gap, byte, start..end);
-            byte += gap.len();
-            let indent = raw.len() - content.len();
-            match self.y(row) {
-                None => push_bytes(&mut out.text, content, byte, start..end),
-                Some(y) if self.matches_row(&raw, y) => {
-                    let x = state
-                        .area
-                        .x
-                        .saturating_add(u16::try_from(indent).unwrap_or(u16::MAX));
+            let content_start = byte + gap.len();
+            if state.on_screen.contains(&row) {
+                let y = state
+                    .area
+                    .y
+                    .saturating_add(u16::try_from(row - state.on_screen.start).unwrap_or(u16::MAX));
+                if self.matches_row(&raw, y) {
+                    push_bytes(&mut out.text, gap, byte, start..end);
+                    let indent = u16::try_from(raw.len() - content.len()).unwrap_or(u16::MAX);
+                    let x = state.area.x.saturating_add(indent);
                     for (bytes, rect) in glyphs(content, x, y) {
-                        if byte + bytes.start < end
-                            && start < byte + bytes.end
+                        if content_start + bytes.start < end
+                            && start < content_start + bytes.end
                             && rect.right() <= state.area.right()
-                            && !self.frame.covered(rect)
                             && let Some(symbol) = content.get(bytes)
                         {
-                            out.text.push_str(symbol);
-                            out.push(rect, symbol);
+                            if self.frame.covered(rect) {
+                                out.text.extend(std::iter::repeat_n(' ', rect.width.into()));
+                            } else {
+                                out.text.push_str(symbol);
+                                out.runs.push((rect, symbol.to_owned()));
+                            }
                         }
                     }
                 }
-                _ => {}
+            } else {
+                push_bytes(&mut out.text, gap, byte, start..end);
+                push_bytes(&mut out.text, content, content_start, start..end);
             }
-            byte += content.len();
+            byte = content_start + content.len();
         }
         trim_line(&mut out.text, line_start);
     }
@@ -530,12 +535,7 @@ fn token_at(text: &str, at: usize) -> Option<Range<usize>> {
     }
     let before = text.get(..hit)?;
     let after = text.get(hit..)?;
-    let left = before.rfind(char::is_whitespace).map_or(0, |i| {
-        i + before
-            .get(i..)
-            .and_then(|s| s.chars().next())
-            .map_or(0, char::len_utf8)
-    });
+    let left = before.trim_end_matches(|c: char| !c.is_whitespace()).len();
     let right = hit + after.find(char::is_whitespace).unwrap_or(after.len());
     let token = text.get(left..right)?;
     for (start, _) in token.char_indices() {
@@ -553,7 +553,7 @@ fn token_at(text: &str, at: usize) -> Option<Range<usize>> {
     }
     let trim_left = token.trim_start_matches(path_delimiter);
     let path = trim_left
-        .trim_end_matches(|c| path_delimiter(c) || matches!(c, '.' | ',' | ';' | '!' | '?'));
+        .trim_end_matches(|c| path_delimiter(c) || matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
     let start = right - trim_left.len();
     let path_range = start..start + path.len();
     if path.contains('/')

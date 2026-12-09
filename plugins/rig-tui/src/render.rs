@@ -1087,11 +1087,12 @@ pub(crate) fn render(
     let pending = matches!(view.selection, Some(Selection::CopyPending(_)));
     let mut released = None;
     let mut areas = TuiFrame::default();
+    let mut surfaces = Surfaces::default();
     let draw_frame = |frame: &mut Frame| {
         let screen = frame.area();
         let mut overlays = Vec::new();
         let mut drawn = Vec::new();
-        let mut surfaces = Surfaces(vec![(SurfaceId::Screen, screen)]);
+        surfaces.0.push((SurfaceId::Screen, screen));
         let mut copy = |frame: &mut Frame,
                         (entity, panel, canvas): &(Entity, &TuiPanel, &PanelCanvas),
                         surfaces: &mut Surfaces| {
@@ -1114,24 +1115,26 @@ pub(crate) fn render(
         // own bookkeeping, not a change to redraw for.
         let shown = picker.and_then(|picker| {
             let (_, choosing, preview) = showing.get_mut(picker).ok()?;
-            Some((picker, choices.shown(picker)?, choosing, preview))
+            Some((choices.shown(picker)?, choosing, preview))
         });
         let mut over = body.into_iter().collect::<Vec<_>>();
-        surfaces.0.extend(body.map(|area| (SurfaceId::Body, area)));
+        surfaces
+            .0
+            .extend(body.map(|area| (SurfaceId::Overlay(0), area)));
         match (shown, view.completion.open(), keyed) {
-            (Some((picker, shown, mut choosing, preview)), ..) => {
+            (Some((shown, mut choosing, preview)), ..) => {
                 let preview = preview.zip(frame_layout.picker);
                 let choosing = choosing.bypass_change_detection();
                 let area = draw_choice(frame, &theme, choosing, &shown, preview);
                 over.push(area);
-                surfaces.0.push((SurfaceId::Picker(picker), area));
+                surfaces.0.push((SurfaceId::Overlay(1), area));
                 for panel in &over_picker {
                     copy(frame, panel, &mut surfaces);
                 }
             }
             (None, Some(completion), Some(at)) if focus.0.is_none() => {
                 if let Some(area) = draw_completion(frame, &theme, completion, at) {
-                    surfaces.0.push((SurfaceId::Completion, area));
+                    surfaces.0.push((SurfaceId::Overlay(2), area));
                     over.push(area);
                 }
             }
@@ -1194,6 +1197,7 @@ pub(crate) fn render(
     };
     drew.set_if_neq(areas);
     drawn?;
+    view.bypass_change_detection().surfaces = surfaces;
     if pending {
         if let Some(resolved) = released {
             copies.write(CopyToClipboard(resolved.text.clone()));

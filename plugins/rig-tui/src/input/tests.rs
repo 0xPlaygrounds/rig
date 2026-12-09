@@ -20,14 +20,12 @@ use rig_harness::pick::Picker;
 use rig_harness::prelude::Conversation;
 
 use crate::selection::{ClickClock, MULTI_CLICK_WINDOW};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-fn clock<const STEP: u32>(app: &mut App) {
-    static START: OnceLock<Instant> = OnceLock::new();
-    app.insert_resource(ClickClock(|| {
-        *START.get_or_init(Instant::now) + (MULTI_CLICK_WINDOW + Duration::from_millis(1)) * STEP
-    }));
+fn advance_clock(app: &mut App) {
+    let mut clock = app.world_mut().resource_mut::<ClickClock>();
+    clock.0 =
+        Some(clock.0.unwrap_or_else(Instant::now) + MULTI_CLICK_WINDOW + Duration::from_millis(1));
 }
 
 fn click(app: &mut App, column: u16, row: u16) {
@@ -36,9 +34,13 @@ fn click(app: &mut App, column: u16, row: u16) {
     app.update();
 }
 
-fn copied(app: &App, text: &str) -> bool {
-    let sequence = format!("\x1b]52;c;{}\x07", STANDARD.encode(text));
-    String::from_utf8_lossy(app.world().resource::<TuiTestScreen>().written()).contains(&sequence)
+fn last_copied(app: &App) -> Option<String> {
+    let written = app.world().resource::<TuiTestScreen>().written();
+    let (_, tail) = std::str::from_utf8(written)
+        .ok()?
+        .rsplit_once("\x1b]52;c;")?;
+    let (payload, _) = tail.split_once('\x07')?;
+    String::from_utf8(STANDARD.decode(payload).ok()?).ok()
 }
 
 /// A mouse event of `kind` at `column` and `row`, among the frame's input.
@@ -58,7 +60,7 @@ fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
 fn transcript_app(questions: usize) -> App {
     let (mut app, agent) = view_app();
     app.insert_resource(TuiTestScreen::new(60, 20));
-    clock::<0>(&mut app);
+    advance_clock(&mut app);
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
         for index in 0..questions {
             conversation.push(Message::user(format!("question {index}")));
@@ -149,27 +151,26 @@ fn a_drag_copies_the_text_under_it_and_a_click_copies_nothing() {
     });
     assert!(found.is_some(), "{rows:?}");
     let (column, row) = found.unwrap_or_default();
-    let written = |app: &App| {
-        let written = app.world().resource::<TuiTestScreen>().written();
-        String::from_utf8_lossy(written).into_owned()
-    };
     let left = MouseButton::Left;
 
     mouse(&mut app, MouseEventKind::Down(left), column, row);
     mouse(&mut app, MouseEventKind::Up(left), column, row);
     app.update();
-    assert!(!written(&app).contains("\x1b]52;"));
-    clock::<1>(&mut app);
+    assert_eq!(copy_count(&app), 0);
+    advance_clock(&mut app);
 
     mouse(&mut app, MouseEventKind::Down(left), column, row);
     mouse(&mut app, MouseEventKind::Up(left), column + 2, row);
     app.update();
-    let copies = |app: &App| written(app).matches("\x1b]52;").count();
-    assert_eq!(copies(&app), 1);
-    assert!(copied(&app, "que"));
+    assert_eq!(copy_count(&app), 1);
+    assert_eq!(last_copied(&app).as_deref(), Some("que"));
     mouse(&mut app, MouseEventKind::Up(left), column + 4, row);
     app.update();
-    assert_eq!(copies(&app), 1, "a release with no press copies nothing");
+    assert_eq!(
+        copy_count(&app),
+        1,
+        "a release with no press copies nothing"
+    );
 
     mouse(&mut app, MouseEventKind::Down(left), column, row);
     mouse(&mut app, MouseEventKind::Drag(left), column + 4, row);
@@ -179,8 +180,7 @@ fn a_drag_copies_the_text_under_it_and_a_click_copies_nothing() {
         KeyInput::Event(Event::Key(KeyCode::Char('x').into())),
     );
     app.update();
-    let copied = format!("\x1b]52;c;{}\x07", STANDARD.encode("question 1"));
-    assert!(written(&app).contains(&copied), "{:?}", written(&app));
+    assert_eq!(last_copied(&app).as_deref(), Some("question 1"));
     app.update();
     assert_eq!(input(&app).text(), "x");
 
@@ -197,8 +197,7 @@ fn a_drag_copies_the_text_under_it_and_a_click_copies_nothing() {
         mouse(&mut app, MouseEventKind::Down(left), wide.x + from, wide.y);
         mouse(&mut app, MouseEventKind::Up(left), wide.x + to, wide.y);
         app.update();
-        let copied = format!("\x1b]52;c;{}\x07", STANDARD.encode(text));
-        assert!(written(&app).contains(&copied), "{:?}", written(&app));
+        assert_eq!(last_copied(&app), Some(text));
     }
 }
 
@@ -219,7 +218,7 @@ fn a_drag_says_how_many_lines_it_copied_until_the_next_click_or_key() {
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     release(&mut app, 2, 1);
     assert!(!says(&app, "Copied"));
-    clock::<1>(&mut app);
+    advance_clock(&mut app);
 
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     mouse(&mut app, MouseEventKind::Drag(left), 4, 2);
@@ -228,7 +227,7 @@ fn a_drag_says_how_many_lines_it_copied_until_the_next_click_or_key() {
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     app.update();
     assert!(!says(&app, "Copied"));
-    clock::<2>(&mut app);
+    advance_clock(&mut app);
 
     mouse(&mut app, MouseEventKind::Down(left), 2, 1);
     release(&mut app, 6, 1);
@@ -1102,7 +1101,7 @@ fn clicks_in_a_titled_scrolled_pane_use_logical_rows_but_not_the_badge_or_popup(
     const URL: &str = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
     let (mut app, agent) = view_app();
     app.insert_resource(TuiTestScreen::new(32, 12));
-    clock::<0>(&mut app);
+    advance_clock(&mut app);
     app.add_command("model", "Choose model", |_: In<CommandArgs>| {});
     app.update();
     let world = app.world_mut();
@@ -1122,35 +1121,33 @@ fn clicks_in_a_titled_scrolled_pane_use_logical_rows_but_not_the_badge_or_popup(
     app.update();
     mouse(&mut app, MouseEventKind::ScrollUp, 0, 2);
     app.update();
-    for (cell, clock) in [(0, clock::<1> as fn(&mut App)), (1, clock::<2>)] {
+    for cell in [0, 1] {
         let wide = screen_position(&app, "界");
         assert!(wide.is_some());
         let wide = wide.unwrap_or_default();
-        clock(&mut app);
+        advance_clock(&mut app);
         let before = copy_count(&app);
         click(&mut app, wide.x + cell, wide.y);
         click(&mut app, wide.x + cell, wide.y);
         assert_eq!(copy_count(&app), before + 1);
-        assert!(copied(&app, "界"));
+        assert_eq!(last_copied(&app).as_deref(), Some("界"));
     }
-    for (piece, set_clock) in [
-        ("https://", clock::<3> as fn(&mut App)),
-        ("Rust_(", clock::<4>),
-    ] {
+    for piece in ["https://", "Rust_("] {
         let link = screen_position(&app, piece);
         assert!(link.is_some());
         let link = link.unwrap_or_default();
-        set_clock(&mut app);
+        advance_clock(&mut app);
         let before = copy_count(&app);
         click(&mut app, link.x, link.y);
         click(&mut app, link.x, link.y);
         assert_eq!(copy_count(&app), before + 1);
-        assert!(copied(&app, URL));
+        assert_eq!(last_copied(&app).as_deref(), Some(URL));
         click(&mut app, link.x, link.y);
-        assert!(copied(&app, &format!("• 界 label ({URL}).")));
+        assert_eq!(copy_count(&app), before + 2);
+        assert_eq!(last_copied(&app), Some(format!("• 界 label ({URL}).")));
         if piece == "Rust_(" {
             let blank = copy_count(&app);
-            clock::<5>(&mut app);
+            advance_clock(&mut app);
             click(&mut app, 0, link.y);
             click(&mut app, 0, link.y);
             assert_eq!(
@@ -1166,7 +1163,7 @@ fn clicks_in_a_titled_scrolled_pane_use_logical_rows_but_not_the_badge_or_popup(
         let at = at.unwrap_or_default();
         click(&mut app, at.x, at.y);
         click(&mut app, at.x, at.y);
-        assert!(copied(&app, word));
+        assert_eq!(last_copied(&app).as_deref(), Some(word));
     }
     let under = screen_position(&app, "after 0");
     type_text(&mut app, "/");
@@ -1176,8 +1173,23 @@ fn clicks_in_a_titled_scrolled_pane_use_logical_rows_but_not_the_badge_or_popup(
     let model = model.unwrap_or_default();
     click(&mut app, model.x, model.y);
     click(&mut app, model.x, model.y);
-    assert!(copied(&app, "/model"));
-    assert!(!copied(&app, "after"));
+    assert_eq!(last_copied(&app).as_deref(), Some("/model"));
+    let link = screen_position(&app, "https://").unwrap_or_default();
+    advance_clock(&mut app);
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        link.x,
+        link.y,
+    );
+    mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        model.x,
+        model.y,
+    );
+    app.update();
+    assert_eq!(last_copied(&app), Some(format!("{URL}).")));
 }
 
 fn copy_count(app: &App) -> usize {
@@ -1190,7 +1202,7 @@ fn copy_count(app: &App) -> usize {
 fn a_backward_word_drag_keeps_the_whole_anchor_and_a_block_stops_at_blank_lines() {
     let (mut app, agent) = view_app();
     app.insert_resource(TuiTestScreen::new(48, 14));
-    clock::<0>(&mut app);
+    advance_clock(&mut app);
     if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
         conv.push(Message::assistant(
             "first paragraph\n\nalpha foo_bar omega  \nnext hard line\n\nlast paragraph",
@@ -1215,16 +1227,19 @@ fn a_backward_word_drag_keeps_the_whole_anchor_and_a_block_stops_at_blank_lines(
         head.y,
     );
     app.update();
-    assert!(copied(&app, "alpha foo_bar omega"));
+    assert_eq!(last_copied(&app).as_deref(), Some("alpha foo_bar omega"));
 
     let before = copy_count(&app);
     click(&mut app, anchor.x + 1, anchor.y);
     assert_eq!(copy_count(&app), before, "the drag reset the streak");
     click(&mut app, anchor.x + 1, anchor.y);
-    assert!(copied(&app, "omega"));
+    assert_eq!(last_copied(&app).as_deref(), Some("omega"));
     click(&mut app, anchor.x + 1, anchor.y);
     click(&mut app, anchor.x + 1, anchor.y);
-    assert!(copied(&app, "alpha foo_bar omega\nnext hard line"));
+    assert_eq!(
+        last_copied(&app).as_deref(),
+        Some("alpha foo_bar omega\nnext hard line")
+    );
 }
 
 #[test]
@@ -1233,7 +1248,7 @@ fn released_highlight_does_not_move_when_streaming_scrolls_the_view() {
     use rig_ecs::agent::{CallOf, Partial, TurnOf};
     let (mut app, agent) = view_app();
     app.insert_resource(TuiTestScreen::new(40, 10));
-    clock::<0>(&mut app);
+    advance_clock(&mut app);
     if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
         for n in 0..10 {
             conv.push(Message::user(format!("question {n}")));
@@ -1252,7 +1267,8 @@ fn released_highlight_does_not_move_when_streaming_scrolls_the_view() {
     };
     click(&mut app, at.x, at.y);
     click(&mut app, at.x, at.y);
-    assert!(reversed(&app) && copied(&app, "question"));
+    assert!(reversed(&app));
+    assert_eq!(last_copied(&app).as_deref(), Some("question"));
     let before = copy_count(&app);
     let turn = app.world_mut().spawn(TurnOf(agent)).id();
     let partial = Partial {
@@ -1272,7 +1288,7 @@ fn the_pickers_list_and_its_transcript_preview_each_own_their_text() {
     use rig_harness::pick::PickPreview;
     let (mut app, agent) = view_app();
     app.insert_resource(TuiTestScreen::new(70, 16));
-    clock::<0>(&mut app);
+    advance_clock(&mut app);
     if let Some(mut conv) = app.world_mut().get_mut::<Conversation>(agent) {
         for _ in 0..10 {
             conv.push(Message::user("hidden transcript ".repeat(3)));
@@ -1297,23 +1313,23 @@ fn the_pickers_list_and_its_transcript_preview_each_own_their_text() {
     let choice = choice.unwrap_or_default();
     click(&mut app, choice.x, choice.y);
     click(&mut app, choice.x, choice.y);
-    assert!(copied(&app, "choiceword"));
-    assert!(!copied(&app, "hidden"));
+    assert_eq!(last_copied(&app).as_deref(), Some("choiceword"));
 
     let preview = screen_position(&app, "preview paragraph");
     assert!(preview.is_some());
     let preview = preview.unwrap_or_default();
-    for _ in 0..3 {
-        click(&mut app, preview.x, preview.y);
-    }
-    assert!(copied(
-        &app,
-        "preview paragraph that wraps inside the picker column and stays one logical line"
-    ));
+    click(&mut app, preview.x, preview.y);
+    click(&mut app, preview.x, preview.y);
+    assert_eq!(last_copied(&app).as_deref(), Some("preview"));
+    click(&mut app, preview.x, preview.y);
+    assert_eq!(
+        last_copied(&app).as_deref(),
+        Some("preview paragraph that wraps inside the picker column and stays one logical line")
+    );
 }
 
 #[test]
-fn keys_wheel_and_resize_break_a_click_streak() {
+fn keys_wheel_resize_paste_and_other_buttons_break_a_click_streak() {
     let mut app = transcript_app(3);
     let text = screen_position(&app, "question 1");
     assert!(text.is_some());
@@ -1328,6 +1344,19 @@ fn keys_wheel_and_resize_break_a_click_streak() {
             modifiers: KeyModifiers::NONE,
         }),
         Event::Resize(60, 20),
+        Event::Paste("pasted".to_owned()),
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: at.x,
+            row: at.y,
+            modifiers: KeyModifiers::NONE,
+        }),
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Middle),
+            column: at.x,
+            row: at.y,
+            modifiers: KeyModifiers::NONE,
+        }),
     ] {
         push(&mut app, KeyInput::Event(event));
         app.update();
@@ -1335,5 +1364,48 @@ fn keys_wheel_and_resize_break_a_click_streak() {
         assert_eq!(copy_count(&app), 0);
     }
     click(&mut app, at.x, at.y);
-    assert!(copied(&app, "question"));
+    assert_eq!(last_copied(&app).as_deref(), Some("question"));
+}
+
+#[test]
+fn adjacent_click_jitter_cannot_walk_the_streak_anchor() {
+    let mut app = transcript_app(3);
+    let at = screen_position(&app, "question 1").unwrap_or_default();
+    click(&mut app, at.x, at.y);
+    click(&mut app, at.x + 1, at.y);
+    assert_eq!(copy_count(&app), 1, "one column of jitter is allowed");
+    click(&mut app, at.x + 2, at.y);
+    assert_eq!(
+        copy_count(&app),
+        1,
+        "two columns from the first press starts over"
+    );
+}
+
+#[test]
+fn an_overlay_opening_under_the_mouse_breaks_a_click_streak() {
+    use crate::selection::{SelectUnit, Selection};
+    use crate::{Placement, TuiPanel};
+    use ratatui::layout::Constraint;
+
+    let mut app = transcript_app(3);
+    let at = screen_position(&app, "question 1").unwrap_or_default();
+    click(&mut app, at.x, at.y);
+    app.world_mut().spawn(TuiPanel::new(Placement::Over {
+        width: Constraint::Length(60),
+        height: Constraint::Length(20),
+    }));
+    app.update();
+    assert!(screen_position(&app, "question 1").is_none());
+    mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        at.x,
+        at.y,
+    );
+    app.update();
+    assert!(matches!(
+        app.world().resource::<TuiView>().selection,
+        Some(Selection::Dragging(drag)) if drag.unit == SelectUnit::Char
+    ));
 }

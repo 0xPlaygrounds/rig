@@ -621,6 +621,7 @@ pub(crate) fn read_input(
                     // A paste arrives whole, newlines included, so it is not sent
                     // line by line. A panel with the keys reads it from the event.
                     Event::Paste(text) => {
+                        clear_mouse(&mut view);
                         match showing.iter_mut().find(|(_, c)| !c.in_input()) {
                             Some((entity, mut choosing)) => {
                                 // As its key does, it ends a binding of
@@ -725,9 +726,16 @@ fn moused(
                 _ => pane.scroll.down(3),
             }
         }
-        MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => clear_mouse(view),
+        MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight
+        | MouseEventKind::Down(MouseButton::Right | MouseButton::Middle) => clear_mouse(view),
         MouseEventKind::Down(MouseButton::Left) => {
-            let streak = ClickStreak::press(view.click_streak, at, (clock.0)());
+            let streak = ClickStreak::press(
+                view.click_streak,
+                at,
+                view.surfaces.surface_at(at),
+                clock.now(),
+            );
             view.click_streak = Some(streak);
             view.selection = Some(Selection::Dragging(Gesture {
                 from: at,

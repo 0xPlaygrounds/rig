@@ -1325,32 +1325,13 @@ impl Transcript {
         Some(start + block.start..start + block.end)
     }
 
-    /// Borrows only the requested rows, skipping whole parts outside them.
+    /// Borrows the requested range of wrapped rows.
     pub(crate) fn rows_in<'a>(
         &'a self,
         parts: &'a [Part],
         range: Range<usize>,
     ) -> impl Iterator<Item = (&'a Line<'static>, Option<&'a RowWrap>)> + 'a {
-        parts
-            .iter()
-            .filter_map(|part| self.wrapped(part))
-            .scan(0, move |start, part| {
-                if *start >= range.end {
-                    return None;
-                }
-                let from = range.start.saturating_sub(*start);
-                let to = range.end.saturating_sub(*start).min(part.rows.len());
-                *start += part.rows.len();
-                Some(
-                    part.rows
-                        .get(from..to)
-                        .into_iter()
-                        .flatten()
-                        .zip(part.continues.get(from..to).into_iter().flatten())
-                        .map(|(row, joint)| (row, joint.as_ref())),
-                )
-            })
-            .flatten()
+        self.joined(parts).skip(range.start).take(range.len())
     }
 
     /// Every row of `parts`, with how it continues the row before it.

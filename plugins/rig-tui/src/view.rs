@@ -23,7 +23,7 @@ use super::editor::{Editor, MainEditor};
 use super::jsonl::{self, Kept};
 use super::keys::KeyPress;
 use super::pane::{PaneState, TranscriptPane, TranscriptSource};
-use super::selection::{ClickStreak, Selection};
+use super::selection::{ClickStreak, Selection, Surfaces};
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, NoticeLevel};
 use rig_ecs::inbox::Recalled;
 use rig_ecs::model::Connection;
@@ -73,6 +73,8 @@ pub(crate) struct TuiView {
     /// What the mouse dragged over, until the next click, key or scroll.
     pub(crate) selection: Option<Selection>,
     pub(crate) click_streak: Option<ClickStreak>,
+    /// The last painted surfaces, used to identify where a press landed.
+    pub(crate) surfaces: Surfaces,
 }
 
 /// An item of a transcript, as plugins name it.
