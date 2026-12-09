@@ -8,6 +8,7 @@ use rig_harness::rig_core::completion::{
     Reasoning, ToolDefinition, Usage,
 };
 use rig_harness::rig_core::effect::{Answered, EffectId, EffectKind};
+use rig_harness::rig_core::error::FailureClass;
 use rig_harness::rig_core::message::{
     AssistantMessage, ToolCall, ToolFunction, ToolName, ToolResultContent, UserContent,
 };
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
 use super::{
-    Bridge, CacheHealth, Model, STOPPED, SettleState, TurnUsage, budgeted_opening, digested,
+    Bridge, CacheHealth, Model, STOPPED, SettleState, TurnUsage, digested, opening, replay_budget,
 };
 use crate::harness::{
     Event, Harness, Launch, Part, Prompt, Running, Steer, ToolChannel, Vendor, failure, refusal,
@@ -1035,11 +1036,12 @@ async fn a_harness_that_cannot_be_told_or_fixes_its_tools_is_replaced() {
     assert_eq!((unchanged, listed), (2, Vec::new()));
 }
 
-#[test]
-fn budgeted_opening_always_preserves_latest_user_turn_under_huge_tool_history() {
-    let huge_output = "🚀".repeat(40_000); // 160 KB of 4-byte UTF-8
+/// A history whose one tool output is about 160 KB of four-byte characters,
+/// then the user's `latest` message.
+fn huge_tool_history(latest: &str) -> Vec<Message> {
+    let huge_output = format!("HEAD {} TAIL", "🚀".repeat(40_000));
     let Ok(shell_name) = ToolName::new("shell") else {
-        return;
+        return Vec::new();
     };
     let call = ToolCall::new(
         rig_harness::rig_core::message::CallId::from_wire("call-1"),
@@ -1052,27 +1054,72 @@ fn budgeted_opening_always_preserves_latest_user_turn_under_huge_tool_history() 
         Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
             call,
         )]));
-    let latest_canary = "LATEST_USER_CANARY_998877";
-    let history = vec![
-        Arc::new(Message::user("first turn")),
-        Arc::new(assistant_call),
-        Arc::new(tool_result),
-        Arc::new(Message::user(latest_canary)),
-    ];
+    vec![
+        Message::user("first turn"),
+        assistant_call,
+        tool_result,
+        Message::user(latest),
+    ]
+}
 
-    let (parts, trimmed) = budgeted_opening(&history, 16 * 1024);
-    assert!(trimmed.is_some());
-    let joined: String = parts
+/// A new session's opening replays the whole history, however large, the
+/// user's latest message last: nothing is elided or omitted.
+#[test]
+fn a_cold_opening_replays_the_whole_history() {
+    let history: Vec<Arc<Message>> = huge_tool_history("LATEST_USER_CANARY")
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let parts = opening(&history);
+    let texts: Vec<&str> = parts
         .iter()
         .filter_map(|part| match part {
             Part::Text(text) => Some(text.as_str()),
             Part::Image { .. } => None,
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(joined.contains(latest_canary));
-    assert!(joined.contains("tool output elided"));
-    assert!(joined.len() < 20 * 1024);
+        .collect();
+    let joined = texts.join("\n");
+    assert!(joined.contains(&"🚀".repeat(40_000)), "{}", joined.len());
+    assert!(joined.contains("HEAD") && joined.contains("TAIL"));
+    assert!(
+        texts
+            .last()
+            .is_some_and(|last| *last == "LATEST_USER_CANARY")
+    );
+    assert!(!joined.contains("elided") && !joined.contains("omitted"));
+}
+
+/// A cold opening within the model's input limit goes to the harness whole,
+/// past the 160 KB the bridge once cut it to; one over the limit is refused
+/// as an overflow before any harness starts, so compaction can shorten the
+/// conversation and the call can go again, and none of it is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_opening_goes_whole_within_the_limit_and_is_refused_as_an_overflow_over_it() {
+    let history = huge_tool_history("LATEST_USER_CANARY");
+    let (model, seen, _) = model(4);
+    let answered = answer(&model, asks("", &history)).await;
+    assert!(answered.is_some());
+    let sent = prompts(&seen).concat().concat();
+    assert!(sent.contains(&"🚀".repeat(40_000)), "{}", sent.len());
+    assert!(sent.contains("LATEST_USER_CANARY"));
+
+    let (small, seen, _) = self::model(4);
+    let model = Model {
+        context_limit: Some(5_000),
+        ..small
+    };
+    let refused = reply(&model, asks("", &history)).await.into_outcome().await;
+    let report = refused.err();
+    assert!(
+        report
+            .as_ref()
+            .is_some_and(|report| report.is_context_overflow()
+                && report.failure_class() == FailureClass::ContextOverflow
+                && !report.is_retryable()),
+        "{report:?}"
+    );
+    assert!(prompts(&seen).is_empty(), "no harness started");
+    assert_eq!(replay_budget(None), replay_budget(Some(200_000)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1386,40 +1433,6 @@ async fn a_reply_that_counts_nothing_leaves_the_context_last_counted() {
     let stats = snapshot.vendors.get(&Vendor::ClaudeCode);
     assert_eq!(warm, Some(Some(12)));
     assert_eq!(stats.and_then(|stats| stats.last_context_tokens), Some(12));
-}
-
-#[test]
-fn budgeted_opening_pins_leading_compaction_summary_before_dropping_middle_turns() {
-    let summary = "The conversation history before this point was compacted into the following summary:\n<summary>\nPINNED_SUMMARY_CANARY\n</summary>";
-    let filler = "x".repeat(4_000);
-    let ack = || {
-        Arc::new(Message::Assistant(AssistantMessage::new(vec![
-            AssistantContent::text("ok"),
-        ])))
-    };
-    let history = vec![
-        Arc::new(Message::user(summary)),
-        ack(),
-        Arc::new(Message::user(format!("middle-1 {filler}"))),
-        ack(),
-        Arc::new(Message::user(format!("middle-2 {filler}"))),
-        ack(),
-        Arc::new(Message::user("LATEST_USER_TURN")),
-    ];
-
-    let (parts, trimmed) = budgeted_opening(&history, 5_000);
-    assert!(trimmed.is_some());
-    let joined: String = parts
-        .iter()
-        .filter_map(|part| match part {
-            Part::Text(text) => Some(text.as_str()),
-            Part::Image { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(joined.contains("PINNED_SUMMARY_CANARY"));
-    assert!(joined.contains("LATEST_USER_TURN"));
-    assert!(!joined.contains("middle-1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

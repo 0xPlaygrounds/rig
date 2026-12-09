@@ -61,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let (Some(prepared), Some(vendor)) = (prepared, vendor) {
         let spec = ModelSpec::new(vendor, "example");
         let previous = (prepared.previous.as_ref(), "");
-        let request = summary_request(&prepared.to_summarize, previous, &spec, None)?;
+        let request = summary_request(&prepared.to_summarize, previous, &spec, None, None)?;
         println!(
             "a compaction would summarize {} messages, and {} of the turn it splits apart, keep {} \
              and list {:?} as read",

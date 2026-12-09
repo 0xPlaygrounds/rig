@@ -500,62 +500,189 @@ fn truncate_for_summary(text: &str, max_chars: usize) -> String {
 /// `messages` as labeled text, so the model reads them rather than continues them. Thinking is
 /// left out, and tool results are cut to 2000 characters.
 pub fn serialize_conversation(messages: &[impl Borrow<Message>]) -> String {
+    let parts: Vec<String> = messages
+        .iter()
+        .flat_map(|message| message_parts(message.borrow()))
+        .collect();
+    parts.join("\n\n")
+}
+
+/// What separates two parts of a serialized conversation.
+const PART_SEPARATOR_CHARS: u64 = 2;
+
+/// The most UTF-16 code units of text that `budget` tokens hold at 3.5 characters a token, the
+/// inverse of [`provider_tokens`].
+fn budget_chars(budget: u64) -> u64 {
+    budget.saturating_mul(7) / 2
+}
+
+/// The number of messages in the longest prefix of `messages` whose serialization
+/// ([`serialize_conversation`]) fits `budget` tokens; at least one when there are any, so a
+/// message over the budget alone is a prefix of its own, which [`serialize_bounded`] shortens.
+pub fn fit_prefix(messages: &[impl Borrow<Message>], budget: u64) -> usize {
+    let allowed = budget_chars(budget);
+    let mut used = None::<u64>;
+    for (at, message) in messages.iter().enumerate() {
+        for part in message_parts(message.borrow()) {
+            let separator = used.map_or(0, |_| PART_SEPARATOR_CHARS);
+            let total = used
+                .unwrap_or(0)
+                .saturating_add(separator)
+                .saturating_add(chars(&part));
+            if total > allowed {
+                return at.max(1);
+            }
+            used = Some(total);
+        }
+    }
+    messages.len()
+}
+
+/// [`serialize_conversation`] held to `budget` tokens: the same text when it fits, else each part
+/// over a common length is cut to its head and tail around a note of how much was left out, the
+/// longest parts first, user and assistant text and tool arguments as well as tool results.
+/// Characters are never split.
+pub fn serialize_bounded(messages: &[impl Borrow<Message>], budget: u64) -> String {
+    let parts: Vec<String> = messages
+        .iter()
+        .flat_map(|message| message_parts(message.borrow()))
+        .collect();
+    let lengths: Vec<u64> = parts.iter().map(|part| chars(part)).collect();
+    let separators = PART_SEPARATOR_CHARS.saturating_mul(lengths.len().saturating_sub(1) as u64);
+    let allowed = budget_chars(budget);
+    let cost = |cap: u64| {
+        lengths
+            .iter()
+            .map(|&length| match length > cap {
+                true => cap.saturating_add(marker_chars(length)),
+                false => length,
+            })
+            .fold(separators, u64::saturating_add)
+    };
+    let longest = lengths.iter().copied().max().unwrap_or(0);
+    if cost(longest) <= allowed {
+        return parts.join("\n\n");
+    }
+    // The largest common length every part fits within; `cost` grows with it.
+    let (mut low, mut high) = (0, longest);
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        match cost(middle) <= allowed {
+            true => low = middle,
+            false => high = middle - 1,
+        }
+    }
+    let cap = usize::try_from(low).unwrap_or(usize::MAX);
+    let cut: Vec<String> = parts.iter().map(|part| elide(part, cap)).collect();
+    let text = cut.join("\n\n");
+    let total = chars(&text);
+    if total <= allowed {
+        return text;
+    }
+    // Too many parts for even their notes: the whole is cut instead.
+    let keep = allowed.saturating_sub(marker_chars(total));
+    elide(&text, usize::try_from(keep).unwrap_or(usize::MAX))
+}
+
+/// The note in place of `left_out` characters an elided part leaves out.
+fn marker(left_out: u64) -> String {
+    format!("\n[... {left_out} characters truncated ...]\n")
+}
+
+/// The most characters the note of a part `length` characters long takes.
+fn marker_chars(length: u64) -> u64 {
+    chars(&marker(length))
+}
+
+/// `text` cut to about `keep` UTF-16 code units, half from its head and half from its tail around
+/// a note of what was left out; `text` itself when it fits.
+fn elide(text: &str, keep: usize) -> String {
+    let total = text.encode_utf16().count();
+    if total <= keep {
+        return text.to_owned();
+    }
+    let head_units = keep / 2;
+    let tail_units = keep - head_units;
+    let mut units = 0;
+    let mut head_end = 0;
+    for (at, character) in text.char_indices() {
+        units += character.len_utf16();
+        if units > head_units {
+            break;
+        }
+        head_end = at + character.len_utf8();
+    }
+    let mut units = 0;
+    let mut tail_start = text.len();
+    for (at, character) in text.char_indices().rev() {
+        units += character.len_utf16();
+        if units > tail_units || at < head_end {
+            break;
+        }
+        tail_start = at;
+    }
+    let head = text.get(..head_end).unwrap_or_default();
+    let tail = text.get(tail_start..).unwrap_or_default();
+    let left_out = total.saturating_sub(chars(head) as usize + chars(tail) as usize);
+    format!("{head}{}{tail}", marker(left_out as u64))
+}
+
+/// The labeled parts of `message` in a serialized conversation.
+fn message_parts(message: &Message) -> Vec<String> {
     let mut parts = Vec::new();
-    for message in messages {
-        match message.borrow() {
-            Message::System { content } if !content.is_empty() => {
-                parts.push(format!("[User]: {content}"));
-            }
-            Message::System { .. } => {}
-            Message::User { content } => {
-                for result in content.iter().filter_map(UserContent::as_tool_result) {
-                    let text: String = result.content.iter().map(|part| part.to_text("")).collect();
-                    if !text.is_empty() {
-                        parts.push(format!(
-                            "[Tool result]: {}",
-                            truncate_for_summary(&text, TOOL_RESULT_MAX_CHARS)
-                        ));
-                    }
-                }
-                let text: String = content
-                    .iter()
-                    .filter_map(|item| match item {
-                        UserContent::Text(text) => Some(text.text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
+    match message {
+        Message::System { content } if !content.is_empty() => {
+            parts.push(format!("[User]: {content}"));
+        }
+        Message::System { .. } => {}
+        Message::User { content } => {
+            for result in content.iter().filter_map(UserContent::as_tool_result) {
+                let text: String = result.content.iter().map(|part| part.to_text("")).collect();
                 if !text.is_empty() {
-                    parts.push(format!("[User]: {text}"));
+                    parts.push(format!(
+                        "[Tool result]: {}",
+                        truncate_for_summary(&text, TOOL_RESULT_MAX_CHARS)
+                    ));
                 }
             }
-            Message::Assistant(reply) => {
-                let calls: Vec<String> = reply
-                    .tool_calls()
-                    .map(|call| {
-                        let arguments: Vec<String> = call
-                            .function
-                            .arguments
-                            .iter()
-                            .map(|(key, value)| format!("{key}={value}"))
-                            .collect();
-                        format!("{}({})", call.function.name.as_str(), arguments.join(", "))
-                    })
-                    .collect();
-                let texts: Vec<&str> = reply
-                    .content
-                    .iter()
-                    .filter_map(AssistantContent::as_text)
-                    .collect();
-                if !texts.is_empty() {
-                    parts.push(format!("[Assistant]: {}", texts.join("\n")));
-                }
-                if !calls.is_empty() {
-                    parts.push(format!("[Assistant tool calls]: {}", calls.join("; ")));
-                }
+            let text: String = content
+                .iter()
+                .filter_map(|item| match item {
+                    UserContent::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if !text.is_empty() {
+                parts.push(format!("[User]: {text}"));
+            }
+        }
+        Message::Assistant(reply) => {
+            let calls: Vec<String> = reply
+                .tool_calls()
+                .map(|call| {
+                    let arguments: Vec<String> = call
+                        .function
+                        .arguments
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect();
+                    format!("{}({})", call.function.name.as_str(), arguments.join(", "))
+                })
+                .collect();
+            let texts: Vec<&str> = reply
+                .content
+                .iter()
+                .filter_map(AssistantContent::as_text)
+                .collect();
+            if !texts.is_empty() {
+                parts.push(format!("[Assistant]: {}", texts.join("\n")));
+            }
+            if !calls.is_empty() {
+                parts.push(format!("[Assistant tool calls]: {}", calls.join("; ")));
             }
         }
     }
-    parts.join("\n\n")
+    parts
 }
 
 /// The system prompt of every summary request.
@@ -685,6 +812,60 @@ pub fn clamp_max_tokens(spec: &ModelSpec, input_tokens: u64, max_tokens: u64) ->
     max_tokens.min(room.max(1))
 }
 
+/// The least output a summary request leaves room for, or the model's output limit when that is
+/// lower ([`summary_input_budget`]).
+pub const MIN_SUMMARY_OUTPUT: u64 = 4_096;
+
+/// The most input tokens of a summary request to `spec`, by [`request_tokens`], beyond the
+/// `overhead` of its system prompt and instructions, so that [`clamp_max_tokens`] still leaves it
+/// [`MIN_SUMMARY_OUTPUT`]: the largest input `X` within the input limit for which
+/// `X + max(4096, ceil(15% of X)) + output` fits the window. `Some(0)` when the overhead alone
+/// leaves no room; `None` when the window is not known.
+pub fn summary_input_budget(spec: &ModelSpec, overhead: u64) -> Option<u64> {
+    let window = spec
+        .context_window
+        .map(u64::from)
+        .filter(|&window| window > 0)?;
+    let output = spec.output_limit().map_or(MIN_SUMMARY_OUTPUT, |most| {
+        MIN_SUMMARY_OUTPUT.min(u64::from(most))
+    });
+    let room = window.saturating_sub(output);
+    let fixed = room.saturating_sub(CONTEXT_SAFETY_TOKENS);
+    let percent = CONTEXT_SAFETY_PERCENT;
+    let with_ratio = |input: u64| input.saturating_add(input.saturating_mul(percent).div_ceil(100));
+    let mut ratio = room.saturating_mul(100) / percent.saturating_add(100);
+    // Rounding the ratio up may cost a token or two over the exact inverse.
+    while ratio > 0 && with_ratio(ratio) > room {
+        ratio -= 1;
+    }
+    let limit = spec.input_limit().map_or(u64::MAX, u64::from);
+    Some(fixed.min(ratio).min(limit).saturating_sub(overhead))
+}
+
+/// The tokens a summary request with the user message `prompt` costs before its conversation: the
+/// system prompt and `prompt` by [`request_tokens`], and one for rounding the two apart.
+fn prompt_overhead(prompt: &str) -> u64 {
+    let system = Some(SUMMARIZATION_SYSTEM_PROMPT);
+    let tokens = request_tokens((system, None), &[Message::user(prompt)], None);
+    tokens.saturating_add(1)
+}
+
+/// The serialized `messages`, held to `budget` tokens when given ([`serialize_bounded`]).
+fn conversation_text(messages: &[impl Borrow<Message>], budget: Option<u64>) -> String {
+    match budget {
+        Some(budget) => serialize_bounded(messages, budget),
+        None => serialize_conversation(messages),
+    }
+}
+
+/// The smaller of two budgets, either of which may be unbounded.
+fn tighter(spec: Option<u64>, asked: Option<u64>) -> Option<u64> {
+    match (spec, asked) {
+        (Some(spec), Some(asked)) => Some(spec.min(asked)),
+        (spec, asked) => spec.or(asked),
+    }
+}
+
 /// A one-off summary request to `spec`: `system`, then `prompt` as the user's message, with the
 /// `reasoning` effort when the model takes it and no prompt-cache writes. Its output limit is
 /// `max_output` exactly when given, as a caller that fitted its own sets it, else the model's
@@ -737,9 +918,54 @@ fn with_focus(prompt: &str, instructions: &str) -> String {
     }
 }
 
+/// The history summary prompt around `conversation`, updating `previous` when there is one.
+fn history_prompt(conversation: &str, previous: Option<&str>, instructions: &str) -> String {
+    let base = match previous {
+        Some(_) => UPDATE_SUMMARIZATION_PROMPT,
+        None => SUMMARIZATION_PROMPT,
+    };
+    let mut prompt = format!("<conversation>\n{conversation}\n</conversation>\n\n");
+    if let Some(previous) = previous {
+        prompt.push_str(&format!(
+            "<previous-summary>\n{previous}\n</previous-summary>\n\n"
+        ));
+    }
+    prompt.push_str(&with_focus(base, instructions));
+    prompt
+}
+
+/// The split turn prompt around `conversation`.
+fn turn_prefix_prompt(conversation: &str, instructions: &str) -> String {
+    let prompt = format!(
+        "# Conversation\n{conversation}\n\n# Instructions\n{TURN_PREFIX_SUMMARIZATION_PROMPT}"
+    );
+    with_focus(&prompt, instructions)
+}
+
+/// The most tokens of serialized conversation a history summary request to `spec` carries
+/// ([`summary_request`]), updating `previous` and focused on `instructions`, by
+/// [`summary_input_budget`]; `None` when `spec`'s window is not known.
+pub fn summary_budget(
+    (previous, instructions): (Option<&SummaryState>, &str),
+    spec: &ModelSpec,
+) -> Option<u64> {
+    let previous = previous.and_then(SummaryState::previous_summary);
+    let empty = history_prompt("", previous.as_deref(), instructions);
+    summary_input_budget(spec, prompt_overhead(&empty))
+}
+
+/// The most tokens of serialized conversation a split turn's summary request to `spec` carries
+/// ([`turn_prefix_request`]), focused on `instructions`; `None` when `spec`'s window is not known.
+pub fn turn_prefix_budget(instructions: &str, spec: &ModelSpec) -> Option<u64> {
+    let empty = turn_prefix_prompt("", instructions);
+    summary_input_budget(spec, prompt_overhead(&empty))
+}
+
 /// The request for the history summary of `messages` to `spec` with the `reasoning` effort,
 /// updating `previous` (the newest summary, sent with its file lists) when it holds anything,
-/// focused on `instructions`.
+/// focused on `instructions`. The messages are serialized within `budget` tokens and within
+/// [`summary_budget`], so the reply keeps room ([`serialize_bounded`]); unbounded only when
+/// neither is known.
 ///
 /// # Errors
 ///
@@ -749,28 +975,19 @@ pub fn summary_request(
     (previous, instructions): (Option<&SummaryState>, &str),
     spec: &ModelSpec,
     reasoning: Option<Reasoning>,
+    budget: Option<u64>,
 ) -> Result<CompletionRequest, UnsupportedOption> {
+    let budget = tighter(summary_budget((previous, instructions), spec), budget);
     // An empty previous summary reads as none, as pi's `if (previousSummary)` reads it.
     let previous = previous.and_then(SummaryState::previous_summary);
-    let base = match previous {
-        Some(_) => UPDATE_SUMMARIZATION_PROMPT,
-        None => SUMMARIZATION_PROMPT,
-    };
-    let mut prompt = format!(
-        "<conversation>\n{}\n</conversation>\n\n",
-        serialize_conversation(messages)
-    );
-    if let Some(previous) = previous {
-        prompt.push_str(&format!(
-            "<previous-summary>\n{previous}\n</previous-summary>\n\n"
-        ));
-    }
-    prompt.push_str(&with_focus(base, instructions));
+    let conversation = conversation_text(messages, budget);
+    let prompt = history_prompt(&conversation, previous.as_deref(), instructions);
     summarization_request((SUMMARIZATION_SYSTEM_PROMPT, prompt), spec, reasoning, None)
 }
 
 /// The request for the summary of a split turn's earlier part, `messages`, to `spec` with the
-/// `reasoning` effort, focused on `instructions`.
+/// `reasoning` effort, focused on `instructions`, the messages held to `budget` tokens and
+/// [`turn_prefix_budget`] as [`summary_request`] holds them.
 ///
 /// # Errors
 ///
@@ -780,12 +997,11 @@ pub fn turn_prefix_request(
     instructions: &str,
     spec: &ModelSpec,
     reasoning: Option<Reasoning>,
+    budget: Option<u64>,
 ) -> Result<CompletionRequest, UnsupportedOption> {
-    let prompt = format!(
-        "# Conversation\n{}\n\n# Instructions\n{TURN_PREFIX_SUMMARIZATION_PROMPT}",
-        serialize_conversation(messages)
-    );
-    let prompt = with_focus(&prompt, instructions);
+    let budget = tighter(turn_prefix_budget(instructions, spec), budget);
+    let conversation = conversation_text(messages, budget);
+    let prompt = turn_prefix_prompt(&conversation, instructions);
     summarization_request((SUMMARIZATION_SYSTEM_PROMPT, prompt), spec, reasoning, None)
 }
 

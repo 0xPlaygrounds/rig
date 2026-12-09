@@ -262,7 +262,8 @@ fn a_summary_request_fits_its_output_and_writes_no_cache() {
         .with_reasoning(rig_core::catalog::ReasoningSupport::Unknown { default: None });
     let effort = Reasoning::Effort(rig_core::completion::Effort::Low);
     let messages = [Message::user("x".repeat(80_000))];
-    let request = summary_request(&messages, (None, ""), &spec, Some(effort)).expect("a request");
+    let request =
+        summary_request(&messages, (None, ""), &spec, Some(effort), None).expect("a request");
     // The test spec lists no prompt cache, so no cache option is sent at all.
     assert_eq!(request.options.cache, None);
     assert_eq!(request.options.reasoning, Some(effort));
@@ -310,6 +311,7 @@ fn a_blank_checkpoint_is_still_the_previous_one() {
         &[Message::user("more")],
         (Some(&with_files), ""),
         &spec,
+        None,
         None,
     )
     .expect("a request");
@@ -381,4 +383,129 @@ fn the_output_clamp_counts_the_request_as_pi_ai_does() {
         request_tokens((None, None), &messages, Some((5_000, 1))),
         5_010
     );
+}
+
+/// A spec of `window` tokens writing at most `output`, when known.
+fn sized(window: u32, output: Option<u32>) -> Option<ModelSpec> {
+    let vendor = rig_core::providers::registry::ProviderId::catalog("anthropic")?;
+    let spec = ModelSpec::new(vendor, "test").with_context_window(window);
+    Some(match output {
+        Some(output) => spec.with_max_output_tokens(output),
+        None => spec,
+    })
+}
+
+/// The summary input budget leaves pi's clamp at least [`MIN_SUMMARY_OUTPUT`] (or the whole
+/// output limit, when lower) and never its floor of one token, shrinks as the overhead grows,
+/// never overflows, and is unknown only with the window.
+#[test]
+fn the_summary_input_budget_leaves_room_for_the_summary() {
+    for window in [5_000, 17_000, 40_000, 200_000, 1_000_000, u32::MAX] {
+        for output in [None, Some(2_000), Some(32_000), Some(u32::MAX)] {
+            let Some(spec) = sized(window, output) else {
+                return;
+            };
+            let mut last = u64::MAX;
+            for overhead in [0, 700, 20_000, u64::MAX] {
+                let budget = summary_input_budget(&spec, overhead);
+                assert!(budget.is_some(), "{window} {output:?}");
+                let budget = budget.unwrap_or(0);
+                assert!(budget <= last, "{window} {output:?} {overhead}");
+                last = budget;
+                if budget == 0 {
+                    continue;
+                }
+                let input = budget.saturating_add(overhead);
+                let most = spec.output_limit().map_or(MIN_SUMMARY_OUTPUT, u64::from);
+                let fitted = clamp_max_tokens(&spec, input, most);
+                assert!(
+                    fitted >= MIN_SUMMARY_OUTPUT.min(most) && fitted > 1,
+                    "{window} {output:?} {overhead}: {fitted}"
+                );
+            }
+        }
+    }
+    let vendor = rig_core::providers::registry::ProviderId::catalog("anthropic");
+    let unknown = vendor.map(|vendor| ModelSpec::new(vendor, "test"));
+    assert!(unknown.is_some_and(|spec| summary_input_budget(&spec, 0).is_none()));
+}
+
+/// Chunks taken by [`fit_prefix`] from a history over the budget each serialize within it and
+/// together hold every message once; a history that fits serializes as it is.
+#[test]
+fn fit_prefix_chunks_a_history_within_the_budget() {
+    let messages: Vec<Message> = (0..40)
+        .map(|turn| Message::user(format!("turn {turn}: {}", "word ".repeat(200))))
+        .collect();
+    let budget = 1_000;
+    let mut rest = messages.as_slice();
+    let mut chunks = 0;
+    let mut seen = 0;
+    while !rest.is_empty() {
+        let take = fit_prefix(rest, budget);
+        assert!(take >= 1);
+        let (chunk, after) = rest.split_at_checked(take).unwrap_or((rest, &[]));
+        let text = serialize_conversation(chunk);
+        assert!(provider_tokens(chars(&text)) <= budget, "{chunks}");
+        assert_eq!(serialize_bounded(chunk, budget), text);
+        seen += chunk.len();
+        chunks += 1;
+        rest = after;
+    }
+    assert_eq!(seen, messages.len());
+    assert!(chunks >= 3, "{chunks}");
+    assert_eq!(fit_prefix(&[] as &[Message], budget), 0);
+}
+
+/// One message over the budget is a chunk of its own, cut to its head and tail at character
+/// boundaries (multi-byte and two-unit characters included) so the whole fits the budget; its
+/// summary request still leaves the reply its room, and the compaction lists the files of every
+/// message it replaces, the cut one's too.
+#[test]
+fn a_giant_message_is_cut_to_head_and_tail_and_keeps_its_files() {
+    let giant = format!("HEAD-CANARY {} TAIL-CANARY", "é🚀ab".repeat(200_000));
+    let messages = [
+        call("1", "read", "src/lib.rs"),
+        result("1", "pub fn parse() {}"),
+        Message::assistant(giant.clone()),
+        Message::user("small"),
+    ];
+    assert_eq!(fit_prefix(messages.get(2..).unwrap_or_default(), 500), 1);
+    for budget in [0, 10, 500, 5_000] {
+        let text = serialize_bounded(&messages, budget);
+        assert!(
+            provider_tokens(chars(&text)) <= budget.max(20),
+            "{budget}: {}",
+            chars(&text)
+        );
+        if budget >= 500 {
+            assert!(
+                text.starts_with("[Assistant tool calls]: read("),
+                "{budget}"
+            );
+            assert!(text.contains("HEAD-CANARY") && text.contains("TAIL-CANARY"));
+            assert!(text.contains("characters truncated"), "{budget}");
+            assert!(text.ends_with("[User]: small"), "{budget}");
+        }
+    }
+
+    let Some(spec) = sized(40_000, Some(32_000)) else {
+        return;
+    };
+    let request = summary_request(&messages, (None, ""), &spec, None, None);
+    let asked = request.ok().and_then(|request| request.max_tokens);
+    assert!(
+        asked.is_some_and(|asked| asked >= MIN_SUMMARY_OUTPUT),
+        "{asked:?}"
+    );
+    let prefix = turn_prefix_request(&messages, "", &spec, None, Some(100));
+    let sent =
+        prefix.map(|request| serde_json::to_string(&request.chat_history).unwrap_or_default());
+    assert!(sent.is_ok_and(|sent| sent.len() < 20_000));
+
+    let mut conversation = Conversation::from_messages(messages);
+    conversation.extend([Message::assistant("done")]);
+    let prepared = prepare_compaction_at(&conversation, 4);
+    let files = prepared.map(|prepared| prepared.files.read_files);
+    assert_eq!(files, Some(vec!["src/lib.rs".to_owned()]));
 }

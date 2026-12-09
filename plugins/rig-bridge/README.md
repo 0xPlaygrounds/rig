@@ -136,14 +136,16 @@ said since:
 This is done only where rig's history is what the program had when it last
 ended a turn or was stopped, under the same model and system prompt. A saved
 session is found by that history, whichever conversation left it. In every
-other case the new process is given the conversation so far written out as
-text, in at most 160 KB: old tool output is cut first, then the oldest turns
-are left out. Those cases are `/compact`, a history that was edited, another
-model or system prompt, a process that ended in the middle of a turn (a tool
-call open, or a message of yours not yet given to it), a saved session the
-program does not open, and on Antigravity another set of tools: its saved
-session keeps the tools it was made with. In that text a tool's output is
-under a heading of its own, apart from what you said.
+other case the new process is given the whole conversation so far written out
+as text. Those cases are `/compact`, a history that was edited, another model
+or system prompt, a process that ended in the middle of a turn (a tool call
+open, or a message of yours not yet given to it), a saved session the program
+does not open, and on Antigravity another set of tools: its saved session keeps
+the tools it was made with. In that text a tool's output is under a heading of
+its own, apart from what you said. When the text would not fit the model's
+input limit (at about four characters a token; 200k tokens when the limit is
+not known), the call fails as too long before any process starts, with nothing
+left out, so compaction can shorten the conversation and send the call again.
 
 ### What is kept on disk
 
@@ -247,6 +249,3 @@ sessions = 8           # how many idle processes are kept; the oldest ends first
 - No cost is reported: the programs bill your subscription.
 - Starting rig discovers models across installed harnesses in parallel
   (bounded by one 5-second timeout).
-- When a new process cannot be started on a saved session, rig budgets the
-  history it writes out so large prior tool outputs are elided before old
-  turns are dropped and the latest user turn is always preserved intact.
