@@ -50,3 +50,18 @@ fn allows_body_and_main_with_safe_tokens_and_literal_text() {
     assert!(matches!(check(body), Ok(source) if !source.has_main));
     assert!(matches!(check("fn main() {}"), Ok(source) if source.has_main));
 }
+
+#[test]
+fn checks_inline_module_names_and_debugger_attributes() {
+    let missed = [
+        ("mod include_str {}", "include_str"),
+        ("mod r#unsafe {}", "r#unsafe"),
+        (r#"#[debugger_visualizer(natvis_file = "x")]"#, "debugger_visualizer"),
+    ]
+    .into_iter()
+    .filter(|(source, blocked)| {
+        !matches!(check(source), Err(CompileGuardError::Blocked(name)) if name == *blocked)
+    })
+    .collect::<Vec<_>>();
+    assert!(missed.is_empty(), "not rejected by the guard: {missed:?}");
+}

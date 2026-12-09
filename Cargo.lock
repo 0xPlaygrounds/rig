@@ -14811,7 +14811,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "wasmi",
- "wasmparser 0.228.0",
 ]
 
 [[package]]

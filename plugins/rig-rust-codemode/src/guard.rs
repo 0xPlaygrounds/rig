@@ -44,49 +44,22 @@ fn check_tokens(tokens: TokenStream) -> Result<bool, CompileGuardError> {
         match tokens.next() {
             Some(TokenTree::Ident(ident)) => {
                 let name = ident.to_string();
-                let bare = name.strip_prefix("r#").unwrap_or(&name);
+                let bare = check_ident(&name)?;
                 if bare == "mod"
                     && let Some(TokenTree::Ident(module)) =
                         tokens.next_if(|token| matches!(token, TokenTree::Ident(_)))
-                    && matches!(tokens.peek(), Some(TokenTree::Punct(semi)) if semi.as_char() == ';')
                 {
-                    return Err(CompileGuardError::Blocked(format!("mod {module};")));
+                    check_ident(&module.to_string())?;
+                    if matches!(tokens.peek(), Some(TokenTree::Punct(semi)) if semi.as_char() == ';')
+                    {
+                        return Err(CompileGuardError::Blocked(format!("mod {module};")));
+                    }
                 }
                 if top_level
                     && bare == "fn"
                     && matches!(tokens.peek(), Some(TokenTree::Ident(next)) if next == "main" || next == "r#main")
                 {
                     has_main = true;
-                }
-
-                if matches!(
-                    bare,
-                    "include_str"
-                        | "include_bytes"
-                        | "include"
-                        | "env"
-                        | "option_env"
-                        | "path"
-                        | "link"
-                        | "link_name"
-                        | "link_section"
-                        | "export_name"
-                        | "no_mangle"
-                        | "unsafe"
-                        | "extern"
-                        | "asm"
-                        | "global_asm"
-                        | "naked_asm"
-                        | "macro_rules"
-                        | "cfg_attr"
-                        | "global_allocator"
-                        | "panic_handler"
-                        | "feature"
-                        | "rustc_builtin_macro"
-                        | "register_tool"
-                ) || bare.starts_with("rustc_")
-                {
-                    return Err(CompileGuardError::Blocked(name));
                 }
             }
             Some(TokenTree::Punct(punct))
@@ -109,6 +82,41 @@ fn check_tokens(tokens: TokenStream) -> Result<bool, CompileGuardError> {
         }
     }
     Ok(has_main)
+}
+
+fn check_ident(name: &str) -> Result<&str, CompileGuardError> {
+    let bare = name.strip_prefix("r#").unwrap_or(name);
+    if matches!(
+        bare,
+        "include_str"
+            | "include_bytes"
+            | "include"
+            | "env"
+            | "option_env"
+            | "path"
+            | "debugger_visualizer"
+            | "link"
+            | "link_name"
+            | "link_section"
+            | "export_name"
+            | "no_mangle"
+            | "unsafe"
+            | "extern"
+            | "asm"
+            | "global_asm"
+            | "naked_asm"
+            | "macro_rules"
+            | "cfg_attr"
+            | "global_allocator"
+            | "panic_handler"
+            | "feature"
+            | "rustc_builtin_macro"
+            | "register_tool"
+    ) || bare.starts_with("rustc_")
+    {
+        return Err(CompileGuardError::Blocked(name.into()));
+    }
+    Ok(bare)
 }
 
 #[cfg(test)]

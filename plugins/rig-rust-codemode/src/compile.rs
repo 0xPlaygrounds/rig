@@ -48,7 +48,13 @@ pub(crate) fn compile(
         return Err(RunError::MissingTarget);
     }
     let (text, has_main) = source.into_parts();
-    let entry = if has_main { "let _ = main();" } else { "" };
+    let entry = if has_main {
+        r#"if ::std::process::Termination::report(main()) != ::std::process::ExitCode::SUCCESS {
+            ::core::panic!("main returned an error");
+        }"#
+    } else {
+        ""
+    };
     fs::write(
         scratch.0.join("snippet.rs"),
         format!(
@@ -65,10 +71,33 @@ pub(crate) fn compile(
             "    prelude::install_panic_hook();\n    guest::run();\n}\n"
         ),
     )?;
+    let mut command = compiler_command(&sysroot, &scratch.0);
+    let path = scratch.0.join("diagnostic");
+    let diagnostic = File::create(&path)?;
+    command.stdout(diagnostic.try_clone()?).stderr(diagnostic);
+    let success = run(command, control, deadline).map_err(|error| match error {
+        RunError::Io(ref io) if io.kind() == io::ErrorKind::NotFound => RunError::MissingSandbox,
+        other => other,
+    })?;
+    if !success {
+        let diagnostic = read_diagnostic(&path, &scratch.0)?;
+        if diagnostic.starts_with("bwrap:") {
+            return Err(RunError::MissingSandbox);
+        }
+        return Err(RunError::Compiler(diagnostic));
+    }
+    let bytes = read_limited(&scratch.0.join("snippet.wasm"), MAX_ARTIFACT)?;
+    if bytes.len() as u64 > MAX_ARTIFACT {
+        return Err(RunError::ArtifactSize);
+    }
+    Ok(bytes)
+}
+
+fn compiler_command(sysroot: &Path, scratch: &Path) -> Command {
     let mut command = Command::new("/usr/bin/bwrap");
     command
         .env_clear()
-        .current_dir(&scratch.0)
+        .current_dir(scratch)
         .args([
             "--clearenv",
             "--unshare-all",
@@ -86,14 +115,14 @@ pub(crate) fn compile(
             "--ro-bind-try",
             "/lib64",
             "/lib64",
-            "--ro-bind",
+            "--dev-bind",
             "/dev/null",
             "/dev/null",
             "--ro-bind",
         ])
-        .arg(&sysroot)
+        .arg(sysroot)
         .args(["/toolchain", "--bind"])
-        .arg(&scratch.0)
+        .arg(scratch)
         .args([
             "/work",
             "--chdir",
@@ -106,6 +135,8 @@ pub(crate) fn compile(
             "/toolchain/lib",
             "--",
             "/toolchain/bin/rustc",
+            "--sysroot",
+            "/toolchain",
             "--edition=2024",
             "--crate-type=cdylib",
             "--target",
@@ -123,27 +154,7 @@ pub(crate) fn compile(
             "snippet.wasm",
             "wrapper.rs",
         ]);
-    let (success, diagnostic) =
-        run(command, &scratch.0, control, deadline).map_err(|error| match error {
-            RunError::Io(ref io) if io.kind() == io::ErrorKind::NotFound => {
-                RunError::MissingSandbox
-            }
-            other => other,
-        })?;
-    if !success {
-        if diagnostic.starts_with("bwrap:") {
-            return Err(RunError::MissingSandbox);
-        }
-        return Err(RunError::Compiler(diagnostic));
-    }
-    let mut bytes = Vec::new();
-    File::open(scratch.0.join("snippet.wasm"))?
-        .take(MAX_ARTIFACT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_ARTIFACT {
-        return Err(RunError::ArtifactSize);
-    }
-    Ok(bytes)
+    command
 }
 
 fn sysroot(scratch: &Path, control: &Control, deadline: Instant) -> Result<PathBuf, RunError> {
@@ -167,9 +178,18 @@ fn sysroot(scratch: &Path, control: &Control, deadline: Instant) -> Result<PathB
     }
     // Do not let rustup install a toolchain on demand.
     probe.env("RUSTUP_AUTO_INSTALL", "0");
-    let (success, output) = run(probe, scratch, control, deadline)?;
-    let path = Path::new(output.trim());
-    if !success || !path.is_absolute() || !path.join("bin/rustc").is_file() {
+    let stdout = scratch.join("sysroot");
+    probe.stdout(File::create(&stdout)?).stderr(Stdio::null());
+    if !run(probe, control, deadline)? {
+        return Err(RunError::MissingCompiler);
+    }
+    let output = String::from_utf8(read_limited(&stdout, MAX_DIAGNOSTIC)?)
+        .map_err(|_| RunError::MissingCompiler)?;
+    let path = Path::new(output.trim_end_matches('\n'));
+    if output.len() as u64 > MAX_DIAGNOSTIC
+        || !path.is_absolute()
+        || !path.join("bin/rustc").is_file()
+    {
         return Err(RunError::MissingCompiler);
     }
     Ok(path.to_owned())
@@ -183,42 +203,38 @@ fn check(control: &Control, deadline: Instant) -> Result<(), RunError> {
     Ok(())
 }
 
-fn run(
-    mut command: Command,
-    scratch: &Path,
-    control: &Control,
-    deadline: Instant,
-) -> Result<(bool, String), RunError> {
-    let path = scratch.join("diagnostic");
-    let diagnostic = File::create(&path)?;
-    command
-        .stdin(Stdio::null())
-        .stdout(diagnostic.try_clone()?)
-        .stderr(diagnostic);
+fn run(mut command: Command, control: &Control, deadline: Instant) -> Result<bool, RunError> {
+    command.stdin(Stdio::null());
     // SAFETY: before exec the closure only calls async-signal-safe syscalls.
     unsafe {
         command.pre_exec(compiler_limits);
     }
     check(control, deadline)?;
     let mut child = Process::start_with_stdio(command)?;
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait()? {
-            break status;
+            return Ok(status.success());
         }
         check(control, deadline)?;
         thread::sleep(TICK);
-    };
+    }
+}
+
+fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_DIAGNOSTIC + 1)
-        .read_to_end(&mut bytes)?;
+    File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_diagnostic(path: &Path, scratch: &Path) -> io::Result<String> {
+    let mut bytes = read_limited(path, MAX_DIAGNOSTIC)?;
     let truncated = bytes.len() as u64 > MAX_DIAGNOSTIC;
     bytes.truncate(MAX_DIAGNOSTIC as usize);
     let mut text = String::from_utf8_lossy(&bytes).replace(scratch.to_string_lossy().as_ref(), ".");
     if truncated {
         text.push_str("\n[compiler diagnostic truncated]");
     }
-    Ok((status.success(), text))
+    Ok(text)
 }
 
 fn compiler_limits() -> io::Result<()> {
@@ -228,10 +244,15 @@ fn compiler_limits() -> io::Result<()> {
         (libc::RLIMIT_CPU, 16),
         (libc::RLIMIT_CORE, 0),
     ] {
-        let limit = libc::rlimit {
-            rlim_cur: cap,
-            rlim_max: cap,
+        let mut current = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
         };
+        // SAFETY: the pointer is valid for writes and the resource is a libc constant.
+        if unsafe { libc::getrlimit(resource, &mut current) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let limit = clamp_rlimit(current, cap);
         // SAFETY: the pointer is valid and only this child is affected.
         if unsafe { libc::setrlimit(resource, &limit) } == -1 {
             return Err(io::Error::last_os_error());
@@ -240,30 +261,20 @@ fn compiler_limits() -> io::Result<()> {
     Ok(())
 }
 
+fn clamp_rlimit(current: libc::rlimit, cap: libc::rlim_t) -> libc::rlimit {
+    let rlim_max = current.rlim_max.min(cap);
+    libc::rlimit {
+        rlim_cur: current.rlim_cur.min(rlim_max),
+        rlim_max,
+    }
+}
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(runs: &Path) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(runs)?;
-        for entry in fs::read_dir(runs)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some((pid, seq)) = name.to_str().and_then(|name| name.split_once('-')) else {
-                continue;
-            };
-            let Ok(pid) = pid.parse::<i32>() else {
-                continue;
-            };
-            if pid <= 0 || seq.parse::<u64>().is_err() || !entry.file_type()?.is_dir() {
-                continue;
-            }
-            // SAFETY: signal 0 checks whether the positive PID exists without signalling it.
-            if unsafe { libc::kill(pid, 0) } == -1
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+        reap_stale(fs::read_dir(runs)?);
         loop {
             let path = runs.join(format!(
                 "{}-{}",
@@ -279,8 +290,36 @@ impl TempDirGuard {
     }
 }
 
+fn reap_stale(entries: impl Iterator<Item = io::Result<fs::DirEntry>>) {
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some((pid, seq)) = name.to_str().and_then(|name| name.split_once('-')) else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 || seq.parse::<u64>().is_err() {
+            continue;
+        }
+        // SAFETY: signal 0 checks whether the positive PID exists without signalling it.
+        if unsafe { libc::kill(pid, 0) } == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[cfg(test)]
+mod tests;

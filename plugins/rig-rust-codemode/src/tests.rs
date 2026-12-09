@@ -66,6 +66,9 @@ fn real_rustc_and_wasmi_run_through_the_open_tool() {
             Vec::<Vec<rig_core::test_utils::MockStreamEvent>>::new(),
         ),
     );
+    // Refusal must not depend on these tools being absent from the harness.
+    app.add_open_tool("run_js", "Test stand-in.", ToolOptions::default(), echo)
+        .add_open_tool("run_steel", "Test stand-in.", ToolOptions::default(), echo);
     app.finish();
     app.update();
     for (code, success, message) in [
@@ -83,6 +86,16 @@ fn real_rustc_and_wasmi_run_through_the_open_tool() {
         }"##,
             true,
             "echo via Harness: hello \"Rig\" 🌱",
+        ),
+        (
+            r#"fn main() -> Result<(), &'static str> { Err("main failure") }"#,
+            false,
+            "main returned an error",
+        ),
+        (
+            r#"fn main() -> Result<(), &'static str> { println!("main success"); Ok(()) }"#,
+            true,
+            "main success",
         ),
         (
             r#"let x: usize = "not a number";"#,
@@ -110,6 +123,14 @@ fn real_rustc_and_wasmi_run_through_the_open_tool() {
         } eprintln!("recursion refused");"#,
             true,
             "recursion refused",
+        ),
+        (
+            r#"print!("output reaches the cap:");
+            print!("{}🌱", "x".repeat(64 * 1024 - "output reaches the cap:".len() - 1));
+            let large = "tail".repeat(256 * 1024);
+            for _ in 0..4 { print!("{large}"); }"#,
+            true,
+            "output reaches the cap:",
         ),
         (
             r#"panic!("panic from snippet");"#,
@@ -141,6 +162,9 @@ fn real_rustc_and_wasmi_run_through_the_open_tool() {
         assert!(!text.contains(root.to_string_lossy().as_ref()), "{text}");
         if message == "mismatched types" {
             assert!(text.contains("snippet.rs:"), "{text}");
+        } else if message == "output reaches the cap:" {
+            assert_eq!(text.len(), 64 * 1024 - 1);
+            assert!(!text.contains("tail"));
         }
         assert!(no_scratch(&root));
     }

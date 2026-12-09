@@ -10,7 +10,7 @@ use wasmi::{
     TypedResumableCall,
 };
 
-use crate::{Control, Limits, RUN_RUST, RunError, failure};
+use crate::{CODE_MODE_TOOLS, Control, Limits, RunError, failure};
 
 const FUEL_SLICE: u64 = 250_000;
 const MAX_OUTPUT: usize = 64 * 1024;
@@ -25,6 +25,7 @@ struct Host {
     deadline: Instant,
     calls_left: u32,
     pending: Option<String>,
+    output_left: usize,
     printed: String,
 }
 
@@ -35,17 +36,12 @@ pub(crate) fn execute(
     limits: Limits,
     control: Control,
 ) -> ToolResult {
-    let mut config = Config::default();
-    config
-        .consume_fuel(true)
-        .set_max_recursion_depth(256)
-        .set_max_stack_height(512 * 1024);
-    let engine = Engine::new(&config);
+    let engine = engine();
     let mut store = Store::new(
         &engine,
         Host {
             limits: StoreLimitsBuilder::new()
-                .memory_size(usize::from(limits.max_memory_mb.get()) * 1024 * 1024)
+                .memory_size(usize::from(limits.max_memory_mb.get()).saturating_mul(1024 * 1024))
                 .table_elements(10_000)
                 .instances(1)
                 .memories(1)
@@ -58,6 +54,7 @@ pub(crate) fn execute(
             deadline: Instant::now() + Duration::from_secs(limits.max_seconds.get().into()),
             calls_left: limits.max_calls.get(),
             pending: None,
+            output_left: MAX_OUTPUT,
             printed: String::new(),
         },
     );
@@ -71,6 +68,16 @@ pub(crate) fn execute(
     }
 }
 
+fn engine() -> Engine {
+    let mut config = Config::default();
+    config
+        .allow_start_fn(false)
+        .consume_fuel(true)
+        .set_max_recursion_depth(256)
+        .set_max_stack_height(512 * 1024);
+    Engine::new(&config)
+}
+
 fn run(
     wasm: &[u8],
     engine: &Engine,
@@ -78,15 +85,6 @@ fn run(
     mut remaining: u64,
 ) -> Result<(), Error> {
     store.data().check()?;
-    // Instantiation must not execute any guest code before the sliced entry point.
-    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
-        if matches!(
-            payload.map_err(|error| Error::new(error.to_string()))?,
-            wasmparser::Payload::StartSection { .. }
-        ) {
-            return Err(Error::new("Unexpected WebAssembly start function"));
-        }
-    }
     let module = Module::new(engine, wasm)?;
     for export in module.exports() {
         if !matches!(export.name(), "rig_main" | "memory") {
@@ -166,20 +164,23 @@ fn memory(caller: &Caller<'_, Host>) -> Result<Memory, Error> {
 }
 
 fn read<'a>(caller: &'a Caller<'_, Host>, ptr: u32, len: u32) -> Result<&'a str, Error> {
+    std::str::from_utf8(read_bytes(caller, ptr, len)?)
+        .map_err(|_| Error::new("Guest string is not UTF-8"))
+}
+
+fn read_bytes<'a>(caller: &'a Caller<'_, Host>, ptr: u32, len: u32) -> Result<&'a [u8], Error> {
     let start = ptr as usize;
     let end = start
         .checked_add(len as usize)
         .ok_or_else(|| Error::new("Guest pointer overflow"))?;
-    let bytes = memory(caller)?
+    memory(caller)?
         .data(caller)
         .get(start..end)
-        .ok_or_else(|| Error::new("Guest pointer out of bounds"))?;
-    std::str::from_utf8(bytes).map_err(|_| Error::new("Guest string is not UTF-8"))
+        .ok_or_else(|| Error::new("Guest pointer out of bounds"))
 }
 
 fn call(
     mut caller: Caller<'_, Host>,
-    op: i32,
     a: u32,
     a_len: u32,
     b: u32,
@@ -187,8 +188,8 @@ fn call(
 ) -> Result<i32, Error> {
     caller.data().check()?;
     let host = caller.data_mut();
-    if op != 0 || host.pending.is_some() {
-        return Err(Error::new("Invalid guest call sequence or opcode"));
+    if host.pending.is_some() {
+        return Err(Error::new("Invalid guest call sequence"));
     }
     host.calls_left = host
         .calls_left
@@ -200,7 +201,7 @@ fn call(
     let name = read(&caller, a, a_len)?.to_owned();
     let json = read(&caller, b, b_len)?.to_owned();
     let host = caller.data_mut();
-    if matches!(name.as_str(), RUN_RUST | "run_steel" | "run_js") {
+    if CODE_MODE_TOOLS.contains(&name.as_str()) {
         return host.stage(false, "Recursive code-mode calls are not allowed");
     }
     let args = match serde_json::from_str::<serde_json::Value>(&json) {
@@ -246,12 +247,35 @@ fn take(mut caller: Caller<'_, Host>, dst: u32, len: u32) -> Result<i32, Error> 
 
 fn print(mut caller: Caller<'_, Host>, ptr: u32, len: u32) -> Result<(), Error> {
     caller.data().check()?;
-    let left = MAX_OUTPUT - caller.data().printed.len();
-    let text = read(&caller, ptr, len)?;
-    let text = text
-        .get(..text.floor_char_boundary(left))
-        .ok_or_else(|| Error::new("Invalid print boundary"))?
-        .to_owned();
-    caller.data_mut().printed.push_str(&text);
+    let left = caller.data().output_left;
+    let text = print_prefix(left, len, |len| read_bytes(&caller, ptr, len))?.to_owned();
+    let host = caller.data_mut();
+    // A split scalar consumes the rest of the byte budget, even if not appended.
+    host.output_left = left.saturating_sub(len as usize);
+    host.printed.push_str(&text);
     Ok(())
 }
+
+fn print_prefix<'a>(
+    left: usize,
+    len: u32,
+    read: impl FnOnce(u32) -> Result<&'a [u8], Error>,
+) -> Result<&'a str, Error> {
+    if left == 0 {
+        return Ok("");
+    }
+    let prefix = read(len.min(left as u32))?;
+    match std::str::from_utf8(prefix) {
+        Ok(text) => Ok(text),
+        Err(err) if len as usize > left && err.error_len().is_none() => {
+            let valid = prefix
+                .get(..err.valid_up_to())
+                .ok_or_else(|| Error::new("Invalid print boundary"))?;
+            std::str::from_utf8(valid).map_err(|_| Error::new("Guest string is not UTF-8"))
+        }
+        Err(_) => Err(Error::new("Guest string is not UTF-8")),
+    }
+}
+
+#[cfg(test)]
+mod tests;

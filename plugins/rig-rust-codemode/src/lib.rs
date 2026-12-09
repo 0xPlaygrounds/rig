@@ -1,7 +1,7 @@
 //! Rust code mode for Rig agents on Linux. [`RustCodeModePlugin`] registers
 //! `run_rust`, which compiles a Rust body or `fn main()` to WebAssembly and
 //! returns its printed output. Nested tool calls use the caller's Rig tools
-//! and go through the usual gates.
+//! and go through the usual gates. A `fn main()` returning `Err` fails the tool call.
 //!
 //! Enable the plugin in `settings.toml`:
 //!
@@ -30,7 +30,7 @@ use futures::channel::oneshot;
 use futures::future::Shared;
 use rig_core::tool::{Scope, ToolExecutionError, ToolResult, Touches};
 use rig_ecs::agent::AgentId;
-use rig_ecs::harness::Harness;
+use rig_ecs::harness::{CODE_MODE_TOOLS, Harness};
 use rig_ecs::tasks::{Running, Wake};
 use rig_ecs::tools::{AppToolsExt, ToolCalled, ToolOptions};
 use rig_harness::services::RigHome;

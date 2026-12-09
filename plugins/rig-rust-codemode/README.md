@@ -10,7 +10,8 @@ rustup target add wasm32-unknown-unknown
 rig plugin enable rig_rust_codemode::RustCodeModePlugin
 ```
 
-A snippet can use the Rust standard library but cannot load additional crates.
+A `fn main()` returning `Err` fails the tool call. A snippet can use the Rust
+standard library but cannot load additional crates.
 The guest has no filesystem, network, process, or clock access. Use
 `call_tool(name, args_json)` to call a tool the agent already has permission to
 use. The call goes through the same gates as a direct tool call; cancellation

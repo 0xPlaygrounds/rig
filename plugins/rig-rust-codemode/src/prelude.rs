@@ -19,7 +19,7 @@ mod prelude {
     #[link(wasm_import_module = "rig")]
     unsafe extern "C" {
         #[link_name = "call"]
-        fn host_call(op: i32, a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> i32;
+        fn host_call(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> i32;
         #[link_name = "take"]
         fn host_take(dst: *mut u8, len: usize) -> i32;
         #[link_name = "print"]
@@ -29,7 +29,7 @@ mod prelude {
     pub(crate) fn call_tool(name: &str, args_json: &str) -> Result<String, String> {
         // Both slices live through the call. The host copies them before waiting.
         let size = unsafe {
-            host_call(0, name.as_ptr(), name.len(), args_json.as_ptr(), args_json.len())
+            host_call(name.as_ptr(), name.len(), args_json.as_ptr(), args_json.len())
         };
         let len = if size < 0 { !size } else { size } as usize;
         let mut bytes = vec![0; len];

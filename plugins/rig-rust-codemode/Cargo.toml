@@ -28,7 +28,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 wasmi = { workspace = true }
-wasmparser = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }
