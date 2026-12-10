@@ -14211,6 +14211,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
+ "divan",
  "futures",
  "image",
  "rig-agent",

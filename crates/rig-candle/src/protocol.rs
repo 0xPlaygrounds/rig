@@ -8,7 +8,7 @@ use rig_core::message::{
     CallId, Message, Reasoning, ToolCall, ToolChoice, ToolFunction, ToolName, ToolResultContent,
     UserContent,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     BEGIN_OF_TEXT, CandleError, ConversationProtocol, END_HEADER, END_OF_TURN, IM_END, IM_START,
@@ -191,16 +191,17 @@ fn validate_protocol_inputs(
 }
 
 pub(crate) fn parse_assistant(
-    raw: &str,
+    raw: impl Into<String>,
     request: &CompletionRequest,
     protocol: ConversationProtocol,
 ) -> Result<ParsedAssistant, CandleError> {
+    let raw = raw.into();
     match protocol {
         ConversationProtocol::Llama3 | ConversationProtocol::SmolLm2 => Ok(ParsedAssistant {
-            items: vec![AssistantContent::text(raw)],
-            visible_text: raw.to_string(),
+            items: vec![AssistantContent::text(raw.clone())],
+            visible_text: raw,
         }),
-        ConversationProtocol::Qwen3 => parse_qwen3_assistant(raw, request),
+        ConversationProtocol::Qwen3 => parse_qwen3_assistant(&raw, request),
     }
 }
 
@@ -295,12 +296,6 @@ fn validate_tool_definition(tool: &ToolDefinition) -> Result<(), CandleError> {
             reason: "the root parameter schema type must be `object` when present".to_string(),
         });
     }
-    serde_json::to_string(&tool.parameters).map_err(|error| {
-        CandleError::InvalidToolDefinition {
-            tool: tool.name.to_string(),
-            reason: format!("parameters cannot be serialized: {error}"),
-        }
-    })?;
     Ok(())
 }
 
@@ -319,39 +314,50 @@ fn render_plain_chat(
         ));
     }
     let messages = &request.chat_history;
-    type Pieces = &'static [&'static str];
-    let (turn_start, role_suffix, turn_end, mut rendered): (&str, Pieces, Pieces, String) =
-        match family {
-            ConversationProtocol::Llama3 => (
-                START_HEADER,
-                &[END_HEADER, "\n\n"],
-                &[END_OF_TURN],
-                String::from(BEGIN_OF_TEXT),
-            ),
-            ConversationProtocol::SmolLm2 => (
-                IM_START,
-                &["\n"],
-                &[IM_END, "\n"],
-                if matches!(messages.first().map(|m| &**m), Some(Message::System { .. })) {
-                    String::new()
-                } else {
-                    format!("{IM_START}system\n{SMOLLM2_DEFAULT_SYSTEM_PROMPT}{IM_END}\n")
-                },
-            ),
-            ConversationProtocol::Qwen3 => {
-                return Err(CandleError::UnsupportedModelFamily(
-                    "Qwen3 requires its dedicated conversation renderer".to_string(),
-                ));
-            }
-        };
-    for message in messages {
-        let (role, content) = render_plain_message(message)?;
-        for piece in [&[turn_start, role][..], role_suffix, &[&content], turn_end].concat() {
-            rendered.push_str(piece);
+    let (turn_start, role_suffix, turn_end, mut rendered): (&str, &str, &str, String) = match family
+    {
+        ConversationProtocol::Llama3 => (
+            START_HEADER,
+            const_concat_llama3_role_suffix(),
+            END_OF_TURN,
+            String::from(BEGIN_OF_TEXT),
+        ),
+        ConversationProtocol::SmolLm2 => (
+            IM_START,
+            "\n",
+            const_concat_smollm2_turn_end(),
+            if matches!(messages.first().map(|m| &**m), Some(Message::System { .. })) {
+                String::new()
+            } else {
+                format!("{IM_START}system\n{SMOLLM2_DEFAULT_SYSTEM_PROMPT}{IM_END}\n")
+            },
+        ),
+        ConversationProtocol::Qwen3 => {
+            return Err(CandleError::UnsupportedModelFamily(
+                "Qwen3 requires its dedicated conversation renderer".to_string(),
+            ));
         }
+    };
+    for message in messages {
+        let role = plain_message_role(message)?;
+        rendered.push_str(turn_start);
+        rendered.push_str(role);
+        rendered.push_str(role_suffix);
+        write_plain_message_content(message, &mut rendered)?;
+        rendered.push_str(turn_end);
     }
-    rendered.extend([&[turn_start, "assistant"][..], role_suffix].concat());
+    rendered.push_str(turn_start);
+    rendered.push_str("assistant");
+    rendered.push_str(role_suffix);
     Ok(rendered)
+}
+
+const fn const_concat_llama3_role_suffix() -> &'static str {
+    "<|end_header_id|>\n\n"
+}
+
+const fn const_concat_smollm2_turn_end() -> &'static str {
+    "<|im_end|>\n"
 }
 
 fn unsupported_user_content(item: &UserContent) -> CandleError {
@@ -365,24 +371,43 @@ fn unsupported_user_content(item: &UserContent) -> CandleError {
     })
 }
 
-fn render_plain_message(message: &Message) -> Result<(&'static str, String), CandleError> {
+fn plain_message_role(message: &Message) -> Result<&'static str, CandleError> {
     match message {
-        Message::System { content } => Ok(("system", content.clone())),
+        Message::System { .. } => Ok("system"),
+        Message::User { .. } => Ok("user"),
+        Message::Assistant(_) => Ok("assistant"),
+    }
+}
+
+fn write_plain_message_content(message: &Message, out: &mut String) -> Result<(), CandleError> {
+    match message {
+        Message::System { content } => {
+            out.push_str(content);
+            Ok(())
+        }
         Message::User { content } => {
-            let mut parts = Vec::new();
-            for item in content.iter() {
+            for (index, item) in content.iter().enumerate() {
                 match item {
-                    UserContent::Text(text) => parts.push(text.text.clone()),
+                    UserContent::Text(text) => {
+                        if index > 0 {
+                            out.push('\n');
+                        }
+                        out.push_str(&text.text);
+                    }
                     unsupported => return Err(unsupported_user_content(unsupported)),
                 }
             }
-            Ok(("user", parts.join("\n")))
+            Ok(())
         }
         Message::Assistant(turn) => {
-            let mut parts = Vec::new();
-            for item in turn.content.iter() {
+            for (index, item) in turn.content.iter().enumerate() {
                 match item {
-                    AssistantContent::Text(text) => parts.push(text.text.clone()),
+                    AssistantContent::Text(text) => {
+                        if index > 0 {
+                            out.push('\n');
+                        }
+                        out.push_str(&text.text);
+                    }
                     AssistantContent::ToolCall(_) => {
                         return Err(CandleError::UnsupportedPromptContent("tool calls"));
                     }
@@ -402,9 +427,29 @@ fn render_plain_message(message: &Message) -> Result<(&'static str, String), Can
                     }
                 }
             }
-            Ok(("assistant", parts.join("\n")))
+            Ok(())
         }
     }
+}
+
+#[derive(Serialize)]
+struct QwenToolWrapper<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: QwenFunctionDef<'a>,
+}
+
+#[derive(Serialize)]
+struct QwenFunctionDef<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct QwenToolCallWire<'a> {
+    name: &'a str,
+    arguments: &'a serde_json::Map<String, serde_json::Value>,
 }
 
 fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
@@ -424,14 +469,14 @@ fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
         rendered.push_str(QWEN_TOOLS_PREAMBLE);
         for tool in &tools {
             rendered.push('\n');
-            let definition = serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                }
-            });
+            let definition = QwenToolWrapper {
+                kind: "function",
+                function: QwenFunctionDef {
+                    name: &tool.name,
+                    description: &tool.description,
+                    parameters: &tool.parameters,
+                },
+            };
             rendered.push_str(&serde_json::to_string(&definition).map_err(|error| {
                 CandleError::InvalidToolDefinition {
                     tool: tool.name.to_string(),
@@ -559,10 +604,10 @@ fn render_qwen_message(
                         if call_count > 0 || !rendered.is_empty() {
                             rendered.push('\n');
                         }
-                        let envelope = serde_json::json!({
-                            "name": call.function.name,
-                            "arguments": call.function.arguments,
-                        });
+                        let envelope = QwenToolCallWire {
+                            name: &call.function.name,
+                            arguments: &call.function.arguments,
+                        };
                         rendered.push_str(TOOL_CALL_START);
                         rendered.push('\n');
                         rendered.push_str(&serde_json::to_string(&envelope).map_err(|error| {

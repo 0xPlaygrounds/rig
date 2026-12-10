@@ -3,11 +3,12 @@
 use std::collections::HashSet;
 #[cfg(all(test, not(target_family = "wasm")))]
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use candle_core::Device;
 use candle_core::quantized::gguf_file;
 use candle_nn::VarBuilder;
-use candle_transformers::models::llama::{Config, Llama, LlamaConfig};
+use candle_transformers::models::llama::{Cache, Config, Llama, LlamaConfig};
 use candle_transformers::models::quantized_llama::ModelWeights as QuantizedLlama;
 use candle_transformers::models::quantized_qwen3::ModelWeights as QuantizedQwen3;
 use tokenizers::Tokenizer;
@@ -47,9 +48,20 @@ pub(crate) struct LoadedModel {
 }
 
 pub(crate) enum LoadedWeights {
-    Safetensors { model: Llama, config: Config },
-    QuantizedLlama(QuantizedLlama),
-    QuantizedQwen3(QuantizedQwen3),
+    Safetensors {
+        model: Llama,
+        /// Precomputed empty KV cache carrying RoPE tables; cloned per request
+        /// so trigonometry is computed once at load time.
+        base_cache: Cache,
+    },
+    QuantizedLlama {
+        template: QuantizedLlama,
+        pool: Mutex<Vec<QuantizedLlama>>,
+    },
+    QuantizedQwen3 {
+        template: QuantizedQwen3,
+        pool: Mutex<Vec<QuantizedQwen3>>,
+    },
 }
 
 struct PreparedModel {
@@ -113,16 +125,20 @@ pub(crate) fn load_model_with_family(
             runtime.device(),
         )
         .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
-        Llama::load(builder, &config).map_err(|error| CandleError::ModelLoading(error.to_string()))
+        let model = Llama::load(builder, &config)
+            .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
+        let base_cache = Cache::new(true, runtime.cache_dtype(), &config, runtime.device())
+            .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
+        Ok((model, base_cache))
     };
     #[cfg(not(target_family = "wasm"))]
-    let model = runtime.device().with_context(load)?;
+    let (model, base_cache) = runtime.device().with_context(load)?;
     #[cfg(target_family = "wasm")]
-    let model = load()?;
+    let (model, base_cache) = load()?;
 
     Ok(LoadedModel {
         model_id: prepared.model_id,
-        model: LoadedWeights::Safetensors { model, config },
+        model: LoadedWeights::Safetensors { model, base_cache },
         runtime,
         tokenizer: prepared.tokenizer,
         profile: prepared.profile,
@@ -363,14 +379,20 @@ fn load_gguf(
             validate_gguf_metadata(&content, config, &prepared.tokenizer, definition)?;
             validate_gguf_tensors(&content, config, definition)?;
             QuantizedLlama::from_gguf(content, &mut reader, device)
-                .map(LoadedWeights::QuantizedLlama)
+                .map(|template| LoadedWeights::QuantizedLlama {
+                    template,
+                    pool: Mutex::new(Vec::new()),
+                })
                 .map_err(|error| CandleError::ModelLoading(error.to_string()))
         }
         PreparedBackend::Qwen3Gguf(config) => {
             validate_qwen3_gguf_metadata(&content, config, &prepared.tokenizer, definition)?;
             validate_qwen3_gguf_tensors(&content, config, definition)?;
             QuantizedQwen3::from_gguf(content, &mut reader, device)
-                .map(LoadedWeights::QuantizedQwen3)
+                .map(|template| LoadedWeights::QuantizedQwen3 {
+                    template,
+                    pool: Mutex::new(Vec::new()),
+                })
                 .map_err(|error| CandleError::ModelLoading(error.to_string()))
         }
         PreparedBackend::LlamaSafetensors(_) => Err(CandleError::UnsupportedModelFamily(

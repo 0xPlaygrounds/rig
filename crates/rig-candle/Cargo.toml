@@ -33,8 +33,13 @@ tokenizers = { workspace = true, features = ["onig"] }
 tokenizers = { workspace = true, default-features = false, features = ["unstable_wasm"] }
 
 [dev-dependencies]
+divan = { workspace = true }
 rig-history-conformance = { path = "../../test-support/rig-history-conformance" }
 image = { workspace = true, features = ["jpeg"] }
 rig-agent = { workspace = true, features = ["test-utils"] }
 rig-core = { path = "../rig-core", version = "0.47.2", default-features = false, features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[[bench]]
+name = "inference_overhead"
+harness = false
