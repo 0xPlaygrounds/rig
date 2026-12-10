@@ -1646,3 +1646,72 @@ fn gpt_5_6_refuses_top_p_while_it_reasons_by_default() {
     let body = on_prepared_responses("gpt-5.4-nano", request(top_p)).expect("default none");
     assert_eq!(body["top_p"], 0.9);
 }
+
+/// Unlisted GPT-6.2 and GPT-5.0 ids refuse `Reasoning::Off` on both Chat
+/// and Responses, and unlisted non-reasoning deployments ending in `-pro`
+/// are not misclassified as non-disableable reasoning models on Responses.
+#[test]
+fn unlisted_disable_rules_agree_across_chat_and_responses() {
+    let off = GenerationOptions::default().reasoning(Reasoning::Off);
+    let request = |options| CompletionRequest::new("hi").max_tokens(16).options(options);
+
+    for always_on in ["gpt-6.2-sol-codex", "gpt-5.0"] {
+        assert!(openai_spec(crate::catalog::ModelFacts::builtin(), always_on).is_none());
+        assert_eq!(
+            refused(sent(&chat(&OPENAI, always_on), off.clone())),
+            Some("reasoning"),
+            "Chat should refuse Off for {always_on}"
+        );
+        assert_eq!(
+            refused(on_prepared_responses(always_on, request(off.clone()))),
+            Some("reasoning"),
+            "Responses should refuse Off for {always_on}"
+        );
+    }
+
+    // An unlisted custom deployment name ending in `-pro` is not a reasoning
+    // model and must not be refused `Off` on Responses.
+    let custom = "my-deployment-pro";
+    assert!(openai_spec(crate::catalog::ModelFacts::builtin(), custom).is_none());
+    let chat_body = sent(&chat(&OPENAI, custom), off.clone());
+    assert!(chat_body.is_ok(), "Chat: {chat_body:?}");
+    let resp_body = on_prepared_responses(custom, request(off));
+    assert!(resp_body.is_ok(), "Responses: {resp_body:?}");
+}
+
+/// An empty per-request `model` override falls back to the wire's own model
+/// in option mapping, matching `merge::model_of`.
+#[test]
+fn empty_model_override_falls_back_to_wire_model() {
+    use crate::completion::ReplayTarget;
+    use crate::completion::options::Mapping;
+
+    let mut request = CompletionRequest::new("hi")
+        .max_tokens(16)
+        .options(GenerationOptions::default().stop(["END"]));
+    request.model = Some(String::new());
+    // `o3-custom` is unlisted and reasons by name, so Chat refuses `stop`;
+    // an empty request model override must still evaluate against `o3-custom`.
+    let wire = chat(&OPENAI, "o3-custom");
+    let map = wire.map_options(&request, request.options.fields());
+    assert!(
+        matches!(map.stop, Mapping::Unsupported(_)),
+        "expected Chat map_options to refuse stop for o3-custom, got {:?}",
+        map.stop
+    );
+
+    let mut resp_req = CompletionRequest::new("hi")
+        .max_tokens(16)
+        .options(GenerationOptions::default().reasoning(Reasoning::Off));
+    resp_req.model = Some(String::new());
+    let resp = super::super::responses_api::wire::Responses::new(
+        OpenAIConfig::with_key(&OPENAI, "sk-test"),
+        "o3-custom",
+    );
+    let resp_map = resp.map_options(&resp_req, resp_req.options.fields());
+    assert!(
+        matches!(resp_map.reasoning, Mapping::Unsupported(_)),
+        "expected Responses map_options to refuse Off for o3-custom, got {:?}",
+        resp_map.reasoning
+    );
+}
