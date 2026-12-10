@@ -168,7 +168,7 @@ impl Serialize for CanonicalRef<'_> {
                         *slot = (key.as_str(), value);
                     }
                     let used = entries.get_mut(..len).unwrap_or(&mut []);
-                    used.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                    used.sort_unstable_by_key(|(left, _)| *left);
                     let mut out = serializer.serialize_map(Some(len))?;
                     for (key, value) in used.iter() {
                         out.serialize_entry(key, &Self(value))?;
@@ -179,7 +179,7 @@ impl Serialize for CanonicalRef<'_> {
                     .iter()
                     .map(|(key, value)| (key.as_str(), value))
                     .collect();
-                entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                entries.sort_unstable_by_key(|(left, _)| *left);
                 let mut out = serializer.serialize_map(Some(len))?;
                 for (key, value) in entries {
                     out.serialize_entry(key, &Self(value))?;
