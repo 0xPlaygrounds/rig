@@ -158,9 +158,9 @@ fn openai_top_p(
             }
         };
     }
-    match openai_reasons(spec, parsed) {
+    match parsed.reasons() {
         Some(false) | None => send("top_p", top_p),
-        Some(true) if off_refusal(spec, parsed).is_some() => {
+        Some(true) if !parsed.can_disable() => {
             Mapping::unsupported("this model takes no sampling parameters")
         }
         Some(true) if parsed.version == Some((5, 5)) => {

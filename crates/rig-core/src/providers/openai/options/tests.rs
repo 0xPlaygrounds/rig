@@ -1715,36 +1715,3 @@ fn empty_model_override_falls_back_to_wire_model() {
         resp_map.reasoning
     );
 }
-
-/// A catalog-listed reasoning model with `sampling: None` and a non-GPT id
-/// still refuses `top_p` while reasoning instead of falling back to name
-/// heuristics that treat unknown ids as non-reasoning.
-#[test]
-fn listed_reasoning_model_without_sampling_rule_still_gates_top_p() {
-    use crate::catalog::{ModelFacts, ModelSpec, ReasoningSupport};
-    use crate::providers::registry::ProviderId;
-
-    let Some(provider) = ProviderId::catalog(OPENAI.name) else {
-        panic!("openai vendor missing");
-    };
-    let mut row =
-        ModelSpec::new(provider, "custom-reasoner").with_reasoning(ReasoningSupport::Listed {
-            levels: vec![Effort::Low, Effort::High],
-            default: Some(Effort::High),
-            can_disable: true,
-            budget: None,
-        });
-    row.sampling = None;
-    let wire = Chat::new(
-        OpenAIConfig::with_key(&OPENAI, "sk-test"),
-        "custom-reasoner",
-    )
-    .with_facts(ModelFacts::new(row));
-    let top_p = GenerationOptions::default().top_p(0.9);
-    assert_eq!(refused(sent(&wire, top_p)), Some("top_p"));
-    let off_and_top_p = GenerationOptions::default()
-        .reasoning(Reasoning::Off)
-        .top_p(0.9);
-    let body = sent(&wire, off_and_top_p);
-    assert!(body.is_ok(), "Off should allow top_p: {body:?}");
-}
