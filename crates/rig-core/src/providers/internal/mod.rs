@@ -10,6 +10,7 @@
 //! assert!(matches!(event, WireEvent::Known(_)));
 //! ```
 
+pub(crate) mod json_stream;
 pub(crate) mod schema;
 /// The frame classifiers every JSON wire's decoder delegates to.
 pub mod wire;

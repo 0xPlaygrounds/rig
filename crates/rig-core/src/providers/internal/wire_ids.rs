@@ -142,6 +142,12 @@ impl<'h> WireIds<'h> {
         self.of(call)
             .map_or_else(|| call.wire().into_owned(), str::to_owned)
     }
+
+    /// Borrowed wire spelling of `call`, allocating only when a local id is
+    /// absent from the history map.
+    pub(crate) fn spell_cow<'a>(&'a self, call: &'a CallId) -> Cow<'a, str> {
+        self.of(call).map_or_else(|| call.wire(), Cow::Borrowed)
+    }
 }
 
 /// `id` in the alphabet most wires take for call ids, `[A-Za-z0-9_-]`,

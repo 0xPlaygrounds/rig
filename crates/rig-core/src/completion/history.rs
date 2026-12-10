@@ -436,8 +436,16 @@ impl AssistantContent {
         if let Some(item) = self.native_item() {
             return match (self, target.call_id_slot()) {
                 (AssistantContent::ToolCall(call), Some(slot)) => {
+                    let id = ids.of(&call.id);
+                    if id.is_none_or(|id| {
+                        crate::json_utils::Lenient::at(item, slot)
+                            .and_then(serde_json::Value::as_str)
+                            == Some(id)
+                    }) {
+                        return Replay::Item(std::borrow::Cow::Borrowed(item));
+                    }
                     let mut item = item.clone();
-                    if let Some(id) = ids.of(&call.id) {
+                    if let Some(id) = id {
                         set_pointer(&mut item, slot, serde_json::Value::String(id.to_owned()));
                     }
                     Replay::Item(std::borrow::Cow::Owned(item))
@@ -453,6 +461,32 @@ impl AssistantContent {
             Replay::Rebuild
         } else {
             Replay::Identity(identity)
+        }
+    }
+
+    /// What `target`'s encoder sends for this block when the model carries no
+    /// tool-call ids, avoiding cloning a provider item only to drop its id.
+    pub(crate) fn replay_without_ids(&self, target: &dyn ReplayTarget) -> Replay<'_> {
+        if let Some(item) = self.native_item() {
+            return Replay::Item(std::borrow::Cow::Borrowed(item));
+        }
+        let identity = self
+            .stale_item()
+            .map(|item| target.identity(item))
+            .unwrap_or_default();
+        if identity.is_empty() {
+            Replay::Rebuild
+        } else {
+            Replay::Identity(identity)
+        }
+    }
+
+    /// Approximate extra JSON bytes for a block's provider item, when present.
+    pub(crate) fn estimated_native_bytes(&self) -> usize {
+        if self.native_item().is_some() {
+            1536
+        } else {
+            0
         }
     }
 }
