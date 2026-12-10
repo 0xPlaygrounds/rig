@@ -108,33 +108,38 @@ impl Activity {
     }
 }
 
-/// Scrubs the plugin's own credentials, such as the Linear token, from what
-/// is sent. Other secrets are `rig_basics::redact::RedactPlugin`'s, which
-/// the plugin loads: they reach the records as placeholders already.
+/// Scrubs the plugin's own credentials, such as the Linear token, as well as
+/// known secret patterns, from what is sent to Linear.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Redactor {
     secrets: Vec<String>,
 }
 
 impl Redactor {
-    /// Scrubs these values; empty ones are left out.
+    /// Scrubs these values longest-first; empty and duplicate values are left out.
     pub(crate) fn new(secrets: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            secrets: secrets
-                .into_iter()
-                .filter(|secret| !secret.is_empty())
-                .collect(),
-        }
+        let mut secrets: Vec<String> = secrets
+            .into_iter()
+            .filter(|secret| !secret.is_empty())
+            .collect();
+        Self::sort_secrets(&mut secrets);
+        Self { secrets }
     }
 
     /// Scrubs `secret` too.
     pub(crate) fn add(&mut self, secret: String) {
-        if !secret.is_empty() {
+        if !secret.is_empty() && !self.secrets.contains(&secret) {
             self.secrets.push(secret);
+            Self::sort_secrets(&mut self.secrets);
         }
     }
 
-    /// `text` scrubbed.
+    fn sort_secrets(secrets: &mut Vec<String>) {
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
+    }
+
+    /// `text` scrubbed of known literal credentials and secret patterns.
     pub(crate) fn text(&self, text: &str) -> String {
         let mut text = text.to_owned();
         for secret in &self.secrets {
@@ -142,7 +147,7 @@ impl Redactor {
                 text = text.replace(secret.as_str(), REDACTED);
             }
         }
-        text
+        rig_core::redact::text(&text).into_owned()
     }
 
     /// Every string in `value` redacted.

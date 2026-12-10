@@ -56,19 +56,40 @@ so enabling it never prompts runs that do not use Linear.
 
 An option wins over a variable, and a session over an issue.
 
-## Claiming the issue
+## Claiming the issue and workflow states
 
 `--linear-claim` (or `RIG_LINEAR_CLAIM` set to `1` or `true`), off by
 default, has the run claim its issue, on a new session or on an existing
 one that has an issue. Once the session is there the plugin reads the app
-(`viewer`), the issue's delegate and state, and its team's `started` states.
+(`viewer`), the issue's delegate, state, and team states.
 In one `issueUpdate` it then sets the app as the issue's delegate, unless
-the issue has one, and moves the issue to the `started` state with the
-lowest position, unless it is started, completed or canceled already. A
-failure is a warning and the run goes on. Leave it off for runs an
-automation started: Linear asks agents to keep those issues in triage and
-leave their assignment to a person. Claiming suits an app token, whose
-viewer is the app.
+the issue has one, and transitions the issue to a started state:
+when `[linear] started_state` (`RIG_LINEAR_STARTED_STATE`) is set, any
+non-terminal, non-protected state moves to that named state; otherwise it falls
+back to the `started` state with the lowest position, leaving issues already in
+a `started` state type untouched. When another app or user already owns
+`delegate` on the issue, `rig-linear` leaves both `delegate` and workflow
+state untouched on claim and transitions. A failure is a warning and the run goes on.
+Leave claiming off for runs an automation started on un-triaged issues:
+Linear asks agents to keep those issues in triage and leave their
+assignment to a person. Claiming suits an app token, whose viewer is the app.
+
+Optional workflow state settings (all unset by default, case-insensitive,
+with environment overrides taking precedence over `[linear]`):
+
+- `started_state` (`RIG_LINEAR_STARTED_STATE`): target workflow state name on
+  claim or when a person replies while the issue is in `needs_input_state`.
+- `needs_input_state` (`RIG_LINEAR_NEEDS_INPUT_STATE`): workflow state name set
+  when `report_outcome` ends with `needs_input`; replying in the session moves
+  the issue back to `started_state` (or the lowest-position non-protected
+  `started` state other than `needs_input_state`). This also applies to
+  unanswered replies when the run attaches with claiming enabled.
+- `done_state` (`RIG_LINEAR_DONE_STATE`): workflow state name set when
+  `report_outcome` ends with `done`.
+- `protected_states` (`RIG_LINEAR_PROTECTED_STATES`, comma-separated in env):
+  workflow state names (in addition to `completed`, `canceled`, and `duplicate`
+  state types) that automated claim, resume, and outcome transitions must not
+  overwrite.
 
 ## Settings
 
@@ -78,6 +99,12 @@ api_url = "https://api.linear.app/graphql" # the OAuth token endpoint is /oauth/
 heartbeat_minutes = 10
 listen = "0.0.0.0:8787"              # the webhook port; none by default
 scope = "read,write,app:assignable,app:mentionable"
+prefetch_issue = true                # pre-fetch <issue> context before Turn 1 (RIG_LINEAR_PREFETCH)
+require_outcome = false              # emit error if run exits without report_outcome (RIG_LINEAR_REQUIRE_OUTCOME)
+started_state = "In Progress"        # optional; RIG_LINEAR_STARTED_STATE
+needs_input_state = "Needs Input"    # optional; RIG_LINEAR_NEEDS_INPUT_STATE
+done_state = "Triaged"               # optional; RIG_LINEAR_DONE_STATE
+protected_states = ["In Review"]     # optional; RIG_LINEAR_PROTECTED_STATES (comma-separated)
 
 [[linear.plan]]
 content = "Reproduce the bug"
@@ -116,12 +143,15 @@ elicitation, with the summary as the body. With `needs_input`, `options`
 (strings) makes the elicitation a `select`: each option, trimmed, without
 blanks or repeats, at most 100 of 256 characters, goes in
 `signalMetadata.options` as its own label and value. People may still answer
-otherwise, and a pick comes back as a prompt. Other statuses ignore it. Without it, the run's end is the
-main agent's last reply as a response, its failed last turn as an error, or
-"The run was stopped before it finished." when a signal or an exit stopped a
-turn. On reload the Linear session id is saved with the rig session so the
-next process reattaches to it instead of opening a second session; a
-session switch ends the outgoing session.
+otherwise, and a pick comes back as a prompt. `done` and `gave_up` ignore
+`options`. Only the main agent sees and may call `report_outcome` (subagents
+have it removed from their model requests and are refused at runtime). Without
+`report_outcome`, the run's end is the main agent's last reply as a response, its
+failed last turn as an error (or missing required outcome error when
+`require_outcome = true`), or "The run was stopped before it finished." when a
+signal or an exit stopped a turn. On reload the Linear session id is saved with
+the rig session so the next process reattaches to it instead of opening a
+second session; a session switch ends the outgoing session.
 
 From the main agent's effect records (a subagent's own are skipped):
 
