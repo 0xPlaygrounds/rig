@@ -666,3 +666,55 @@ fn a_call_moved_into_a_deleted_calls_place_keeps_its_own_item() {
     let both = [(place(0), &first), (place(1), &second)];
     assert_eq!(placed(&both, &items), [Some("first's"), Some("second's")]);
 }
+
+#[test]
+fn validate_matches_repair_first_error_across_shapes() {
+    let origin_a = Origin::new("messages", "anthropic", "a");
+    let origin_b = Origin::new("messages", "anthropic", "b");
+    let failed_call = Message::Assistant(
+        AssistantMessage::new(vec![call("c1")]).with_stop(StopReason::Error("boom".into())),
+    );
+    let mut with_origin_a = AssistantMessage::new(vec![AssistantContent::text("a")]);
+    with_origin_a.origin = Some(origin_a);
+    let mut with_origin_b = AssistantMessage::new(vec![AssistantContent::text("b")]);
+    with_origin_b.origin = Some(origin_b);
+    let alphabet = [
+        Message::user("u"),
+        Message::User {
+            content: Vec::new(),
+        },
+        results(&["c1"]),
+        results(&["c2"]),
+        Message::User {
+            content: vec![UserContent::text("pre"), result("c1")],
+        },
+        Message::system("sys"),
+        assistant(Vec::new()),
+        assistant(vec![call("c1")]),
+        assistant(vec![call("c1"), call("c2")]),
+        failed_call,
+        Message::Assistant(with_origin_a),
+        Message::Assistant(with_origin_b),
+    ];
+    // Deterministic PRNG over 600 mixed histories of length 1..=7.
+    let mut seed = 0x517c_c1b7_2722_0a95_u64;
+    for case in 0..600 {
+        let len = (case % 7) + 1;
+        let mut history = Vec::with_capacity(len);
+        for _ in 0..len {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let pick = (seed >> 33) as usize % alphabet.len();
+            if let Some(msg) = alphabet.get(pick) {
+                history.push(msg.clone());
+            }
+        }
+        let expected = repair(history.clone())
+            .repairs
+            .into_iter()
+            .next()
+            .map_or(Ok(()), Err);
+        assert_eq!(validate(&history), expected, "case {case}: {history:?}");
+    }
+}

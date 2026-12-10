@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Author, Entry, MessageId, ResultFacts};
 use crate::message::{
-    AssistantMessage, CallId, Message, Origin, StopReason, ToolCall, ToolName, UserContent,
+    AssistantContent, AssistantMessage, CallId, Message, Origin, StopReason, ToolCall, ToolName,
+    UserContent,
 };
 use crate::tool::feedback::tool_result_message;
 
@@ -168,136 +169,129 @@ pub fn placed<T: Copy>(
 /// adjacent user messages or around system messages, which reset the
 /// consecutive-assistant check but keep calls waiting.
 pub fn validate(messages: &[impl Borrow<Message>]) -> Result<(), PairingError> {
-    if is_canonical_borrowed(messages) {
-        return Ok(());
-    }
-    repair(
-        messages
-            .iter()
-            .map(|message| message.borrow().clone())
-            .collect(),
-    )
-    .repairs
-    .into_iter()
-    .next()
-    .map_or(Ok(()), Err)
-}
-
-/// Borrowed read-only fast check that returns `true` only when `repair`
-/// would report zero [`PairingError`]s. Avoids cloning every message (and any
-/// embedded images/tool results) in valid conversations.
-fn is_canonical_borrowed(messages: &[impl Borrow<Message>]) -> bool {
-    // Reject empty assistant turns followed by a tool result (`parting_turns`).
-    let mut saw_result = false;
-    for message in messages.iter().rev() {
-        match message.borrow() {
-            Message::System { .. } => {}
-            Message::User { content } => {
-                if content.iter().any(is_result) {
-                    saw_result = true;
-                }
-            }
-            Message::Assistant(turn) if turn.content.is_empty() => {
-                if saw_result {
-                    return false;
-                }
-            }
-            Message::Assistant(_) => saw_result = false,
-        }
+    if let Some(error) = first_parting_error(messages) {
+        return Err(error);
     }
 
-    let mut after_turn: Option<TurnKindRef<'_>> = None;
+    let mut after_turn: Option<&AssistantMessage> = None;
     let mut waiting: Vec<&CallId> = Vec::new();
-    let mut idx = 0usize;
-    while let Some(message) = messages.get(idx).map(Borrow::borrow) {
-        match message {
+    let mut waiting_at: usize = 0;
+    let mut i = 0;
+
+    while let Some(msg) = messages.get(i).map(Borrow::borrow) {
+        let index = i;
+        i += 1;
+        match msg {
             Message::Assistant(turn) => {
-                let kind = TurnKindRef::of(turn);
-                if let Some(before) = &after_turn
-                    && before.merges(&kind)
+                if let Some(before) = after_turn
+                    && turns_merge(before, turn)
                 {
-                    return false;
+                    return Err(PairingError::ConsecutiveAssistant { index });
                 }
-                if !waiting.is_empty() {
-                    return false;
+                if let Some(call_id) = waiting.first() {
+                    return Err(PairingError::UnansweredToolCall {
+                        index: waiting_at,
+                        call_id: (*call_id).clone(),
+                    });
                 }
-                after_turn = if turn.content.is_empty() && after_turn.is_some() {
-                    after_turn
-                } else {
-                    Some(kind)
-                };
+                if !(turn.content.is_empty() && after_turn.is_some()) {
+                    after_turn = Some(turn);
+                }
                 if !turn.stop.as_ref().is_some_and(|stop| stop.is_failure()) {
+                    waiting.clear();
                     waiting.extend(turn.tool_calls().map(|call| &call.id));
+                    waiting_at = index;
                 }
-                idx += 1;
             }
             Message::System { .. } => {
                 after_turn = None;
-                idx += 1;
             }
             Message::User { content } => {
                 after_turn = None;
                 if content.is_empty() {
-                    if !waiting.is_empty() {
-                        return false;
+                    if let Some(call_id) = waiting.first() {
+                        return Err(PairingError::UnansweredToolCall {
+                            index: waiting_at,
+                            call_id: (*call_id).clone(),
+                        });
                     }
-                    idx += 1;
                     continue;
                 }
-                // Group adjacent non-empty user messages into one step, matching `steps`.
-                let mut only_results = true;
-                while let Some(Message::User { content }) = messages.get(idx).map(Borrow::borrow) {
-                    if content.is_empty() {
-                        break;
-                    }
-                    for part in content {
-                        if let UserContent::ToolResult(result) = part {
-                            let Some(pos) = waiting.iter().position(|id| *id == &result.call)
-                            else {
-                                return false;
-                            };
+                // Group adjacent non-empty user messages into one step, matching `steps()`.
+                let mut saw_non_result = false;
+                let mut cur_index = index;
+                let mut cur_content = content;
+                loop {
+                    for part in cur_content {
+                        let UserContent::ToolResult(result) = part else {
+                            saw_non_result = true;
+                            continue;
+                        };
+                        if let Some(pos) = waiting.iter().position(|id| *id == &result.call) {
                             waiting.remove(pos);
                         } else {
-                            only_results = false;
+                            return Err(PairingError::OrphanToolResult {
+                                index: cur_index,
+                                call_id: result.call.clone(),
+                            });
                         }
                     }
-                    idx += 1;
+                    let Some(Message::User { content: next }) = messages.get(i).map(Borrow::borrow)
+                    else {
+                        break;
+                    };
+                    if next.is_empty() {
+                        break;
+                    }
+                    cur_index = i;
+                    cur_content = next;
+                    i += 1;
                 }
-                if !only_results && !waiting.is_empty() {
-                    return false;
+                if saw_non_result && let Some(call_id) = waiting.first() {
+                    return Err(PairingError::UnansweredToolCall {
+                        index: waiting_at,
+                        call_id: (*call_id).clone(),
+                    });
                 }
             }
         }
     }
-    waiting.is_empty()
+
+    if let Some(call_id) = waiting.first() {
+        return Err(PairingError::UnansweredToolCall {
+            index: waiting_at,
+            call_id: (*call_id).clone(),
+        });
+    }
+    Ok(())
 }
 
-/// Borrowed counterpart of [`TurnKind`] used by [`is_canonical_borrowed`].
-#[derive(Clone, Copy)]
-struct TurnKindRef<'a> {
-    empty: bool,
-    failed: bool,
-    aborted: bool,
-    origin: Option<&'a Origin>,
-}
-
-impl<'a> TurnKindRef<'a> {
-    fn of(turn: &'a AssistantMessage) -> Self {
-        Self {
-            empty: turn.content.is_empty(),
-            failed: matches!(turn.stop, Some(StopReason::Error(_))),
-            aborted: matches!(turn.stop, Some(StopReason::Aborted(_))),
-            origin: turn.origin.as_ref(),
+/// The first error `parting_turns` would report on `messages`: an empty
+/// assistant turn followed (across systems/users) by a tool result.
+fn first_parting_error(messages: &[impl Borrow<Message>]) -> Option<PairingError> {
+    let mut result: Option<(usize, &CallId)> = None;
+    for (index, message) in messages.iter().enumerate().rev() {
+        match message.borrow() {
+            Message::System { .. } => {}
+            Message::User { content } => {
+                let found = content
+                    .iter()
+                    .find_map(UserContent::as_tool_result)
+                    .map(|found| (index, &found.call));
+                result = found.or(result);
+            }
+            Message::Assistant(turn) if turn.content.is_empty() => {
+                if let Some((at, call_id)) = result {
+                    return Some(PairingError::OrphanToolResult {
+                        index: at,
+                        call_id: call_id.clone(),
+                    });
+                }
+            }
+            _ => result = None,
         }
     }
-
-    fn merges(&self, later: &Self) -> bool {
-        self.empty
-            || later.empty
-            || (self.failed == later.failed
-                && self.aborted == later.aborted
-                && share_origin(self.origin, later.origin))
-    }
+    None
 }
 
 /// The text of the result rig sends for a tool call nothing answered.
@@ -482,39 +476,22 @@ fn share_origin(first: Option<&Origin>, later: Option<&Origin>) -> bool {
     }
 }
 
-/// What decides whether two assistant turns in a row merge.
-struct TurnKind {
-    empty: bool,
-    failed: bool,
-    aborted: bool,
-    origin: Option<Origin>,
-}
-
-impl TurnKind {
-    fn of(turn: &AssistantMessage) -> Self {
-        Self {
-            empty: turn.content.is_empty(),
-            failed: matches!(turn.stop, Some(StopReason::Error(_))),
-            aborted: matches!(turn.stop, Some(StopReason::Aborted(_))),
-            origin: turn.origin.clone(),
-        }
-    }
-
-    /// Whether `later`, directly after this turn, merges into it. An empty
-    /// turn has nothing to protect, so it always does. Turns with different
-    /// outcomes stay apart: one stop stands for a merged turn, and it decides
-    /// what the whole turn sends.
-    fn merges(&self, later: &Self) -> bool {
-        self.empty
-            || later.empty
-            || (self.failed == later.failed
-                && self.aborted == later.aborted
-                && share_origin(self.origin.as_ref(), later.origin.as_ref()))
-    }
+/// Whether `later`, directly after `first`, merges into it. An empty turn has
+/// nothing to protect, so it always does. Turns with different outcomes stay
+/// apart: one stop stands for a merged turn, and it decides what the whole
+/// turn sends.
+fn turns_merge(first: &AssistantMessage, later: &AssistantMessage) -> bool {
+    first.content.is_empty()
+        || later.content.is_empty()
+        || (matches!(first.stop, Some(StopReason::Error(_)))
+            == matches!(later.stop, Some(StopReason::Error(_)))
+            && matches!(first.stop, Some(StopReason::Aborted(_)))
+                == matches!(later.stop, Some(StopReason::Aborted(_)))
+            && share_origin(first.origin.as_ref(), later.origin.as_ref()))
 }
 
 /// Merge every assistant turn directly after another that
-/// [merges](TurnKind::merges) into it, the later turn's stop standing;
+/// [`turns_merge`] says can merge into it, the later turn's stop standing;
 /// whether any was merged. An empty turn changes nothing about the turn it
 /// merges with: an empty first turn gives way to the later's origin, and an
 /// empty later turn's stop is dropped.
@@ -526,7 +503,7 @@ fn merge_turns(shaped: &mut Shaped) -> bool {
     for (mut message, mut from) in all {
         if let Message::Assistant(turn) = &mut message
             && let Some(Message::Assistant(previous)) = messages.last_mut()
-            && TurnKind::of(previous).merges(&TurnKind::of(turn))
+            && turns_merge(previous, turn)
         {
             let first_empty = previous.content.is_empty();
             if first_empty {
@@ -579,12 +556,19 @@ fn walk(
     merge_users: bool,
     sourced: bool,
 ) -> Shaped {
+    let capacity = history.len();
     // The ids results before the first turn took, when calls are stored.
     let mut stored = pairing.stored.then(Vec::new);
     let mut walk = Walk {
         answers: pairing.answers,
         merge_users,
         sourced,
+        shaped: Vec::with_capacity(capacity),
+        sources: if sourced {
+            Vec::with_capacity(capacity)
+        } else {
+            Vec::new()
+        },
         ..Walk::default()
     };
     let parting = if sourced {
@@ -594,34 +578,56 @@ fn walk(
     };
     walk.repairs
         .extend(parting.iter().map(|(_, why)| why.clone()));
-    for step in steps(history, &parting) {
-        match step {
-            Step::Turn(index, turn) => {
-                if let (Some(before), Some(turn)) = (&walk.after_turn, &turn)
-                    && before.merges(&TurnKind::of(turn))
+
+    let mut iter = history
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !parting.iter().any(|(at, _)| *at == *index))
+        .peekable();
+
+    while let Some((index, message)) = iter.next() {
+        match message {
+            None => {
+                walk.close();
+                stored = None;
+                walk.gap = true;
+                walk.after_turn = None;
+            }
+            Some(Message::Assistant(turn)) => {
+                let prev_after = walk.after_turn;
+                if let Some(prev_idx) = prev_after
+                    && let Some(Message::Assistant(before)) = walk.shaped.get(prev_idx)
+                    && turns_merge(before, &turn)
                 {
                     walk.repairs
                         .push(PairingError::ConsecutiveAssistant { index });
                 }
                 walk.close();
                 stored = None;
-                walk.gap = turn.is_none();
-                walk.after_turn = match &turn {
-                    Some(turn) if turn.content.is_empty() && walk.after_turn.is_some() => {
-                        walk.after_turn.take()
-                    }
-                    turn => turn.as_ref().map(TurnKind::of),
-                };
-                let Some(turn) = turn else { continue };
-                if !turn.stop.as_ref().is_some_and(|stop| stop.is_failure()) {
-                    let calls = turn.tool_calls();
-                    let calls = calls.map(|call| (call.id.clone(), call.function.name.clone()));
-                    walk.waiting = calls.collect();
-                    walk.waiting_at = index;
-                }
+                walk.gap = false;
+                let turn_empty = turn.content.is_empty();
+                let record_calls = !turn.stop.as_ref().is_some_and(|stop| stop.is_failure());
+                let shaped_idx = walk.shaped.len();
                 walk.put(Message::Assistant(turn), [index]);
+                walk.after_turn = if turn_empty && prev_after.is_some() {
+                    prev_after
+                } else {
+                    Some(shaped_idx)
+                };
+                if record_calls {
+                    walk.waiting.clear();
+                    if let Some(Message::Assistant(pushed)) = walk.shaped.get(shaped_idx) {
+                        for (pos, block) in pushed.content.iter().enumerate() {
+                            if matches!(block, AssistantContent::ToolCall(_)) {
+                                walk.waiting.push(pos);
+                            }
+                        }
+                    }
+                    walk.waiting_at = index;
+                    walk.waiting_shaped = shaped_idx;
+                }
             }
-            Step::System(index, system) => {
+            Some(system @ Message::System { .. }) => {
                 walk.after_turn = None;
                 if walk.waiting.is_empty() {
                     walk.gap = false;
@@ -630,21 +636,59 @@ fn walk(
                     walk.held.push((index, system));
                 }
             }
-            Step::User(first, parts) => {
+            Some(Message::User { content }) => {
                 walk.after_turn = None;
-                if parts.is_empty() {
+                if content.is_empty() {
                     walk.close();
-                    let empty = Message::User {
-                        content: Vec::new(),
-                    };
-                    walk.put(empty, [first]);
+                    walk.put(
+                        Message::User {
+                            content: Vec::new(),
+                        },
+                        [index],
+                    );
                     walk.gap = false;
                     continue;
                 }
-                let mut content = Vec::with_capacity(parts.len());
-                for (index, part) in parts {
+
+                // Fast path: isolated non-empty user message with no pending
+                // carry-over, held systems, gap merge, or stored pre-turn mode.
+                let next_is_non_empty_user = matches!(
+                    iter.peek(),
+                    Some((_, Some(Message::User { content: next }))) if !next.is_empty()
+                );
+                if !next_is_non_empty_user
+                    && walk.pending.is_empty()
+                    && walk.held.is_empty()
+                    && stored.is_none()
+                    && !walk.gap
+                {
+                    if walk.waiting.is_empty() && !content.iter().any(is_result) {
+                        walk.put(Message::User { content }, [index]);
+                        continue;
+                    }
+                    if walk.matches_all_waiting_cleanly(&content) {
+                        walk.waiting.clear();
+                        walk.put(Message::User { content }, [index]);
+                        continue;
+                    }
+                }
+
+                // General path: group any adjacent non-empty user messages.
+                let mut parts: Vec<(usize, UserContent)> =
+                    content.into_iter().map(|part| (index, part)).collect();
+                while matches!(
+                    iter.peek(),
+                    Some((_, Some(Message::User { content: next }))) if !next.is_empty()
+                ) {
+                    if let Some((next_idx, Some(Message::User { content: next }))) = iter.next() {
+                        parts.extend(next.into_iter().map(|part| (next_idx, part)));
+                    }
+                }
+
+                let mut resolved = Vec::with_capacity(parts.len());
+                for (part_index, part) in parts {
                     let UserContent::ToolResult(result) = part else {
-                        content.push((Some(index), part));
+                        resolved.push((Some(part_index), part));
                         continue;
                     };
                     let answers = match &mut stored {
@@ -653,27 +697,27 @@ fn walk(
                             true
                         }
                         Some(_) => false,
-                        None => take(&mut walk.waiting, &result.call, |(id, _)| id).is_some(),
+                        None => walk.take_waiting(&result.call),
                     };
                     if answers {
-                        content.push((Some(index), UserContent::ToolResult(result)));
+                        resolved.push((Some(part_index), UserContent::ToolResult(result)));
                     } else {
                         walk.repairs.push(PairingError::OrphanToolResult {
-                            index,
+                            index: part_index,
                             call_id: result.call,
                         });
                     }
                 }
-                if content.is_empty() && walk.waiting.is_empty() {
+                if resolved.is_empty() && walk.waiting.is_empty() {
                     // Only results nothing waits for: the gap stays open.
                     continue;
                 }
                 let only_results =
-                    !content.is_empty() && content.iter().all(|(_, part)| is_result(part));
+                    !resolved.is_empty() && resolved.iter().all(|(_, part)| is_result(part));
                 if walk.pending.is_empty() {
                     walk.pending_gap = walk.gap;
                 }
-                walk.pending.extend(content);
+                walk.pending.extend(resolved);
                 walk.gap = false;
                 // pi holds a system message while calls wait, so results
                 // split around one still answer the turn.
@@ -727,16 +771,6 @@ fn take<T>(waiting: &mut Vec<T>, id: &CallId, id_of: impl Fn(&T) -> &CallId) -> 
     Some(waiting.remove(at))
 }
 
-/// One step of [`pair`]'s walk, with indices into its input.
-enum Step {
-    /// An assistant turn, or `None` for one the caller emptied.
-    Turn(usize, Option<AssistantMessage>),
-    System(usize, Message),
-    /// A run of adjacent non-empty user messages, or one empty one: the
-    /// index of the first, and the index each part came from.
-    User(usize, Vec<(usize, UserContent)>),
-}
-
 /// The empty turns before a tool result, with no other turn between, and
 /// why each is left out of a repair. A result answers only a turn before
 /// it, so such a turn can only part it from its call; a result after it is
@@ -767,33 +801,6 @@ fn parting_turns(history: &[Option<Message>]) -> Vec<(usize, PairingError)> {
     parting
 }
 
-/// `history` as steps, each run of adjacent non-empty user messages made
-/// one, so results split over several messages answer the turn before them.
-fn steps(history: Vec<Option<Message>>, left_out: &[(usize, PairingError)]) -> Vec<Step> {
-    let mut steps: Vec<Step> = Vec::with_capacity(history.len());
-    for (index, message) in history.into_iter().enumerate() {
-        if left_out.iter().any(|(at, _)| *at == index) {
-            continue;
-        }
-        match message {
-            None => steps.push(Step::Turn(index, None)),
-            Some(Message::Assistant(turn)) => steps.push(Step::Turn(index, Some(turn))),
-            Some(system @ Message::System { .. }) => steps.push(Step::System(index, system)),
-            Some(Message::User { content }) => {
-                let joins = !content.is_empty();
-                let parts = content.into_iter().map(|part| (index, part));
-                match steps.last_mut() {
-                    Some(Step::User(_, previous)) if joins && !previous.is_empty() => {
-                        previous.extend(parts)
-                    }
-                    _ => steps.push(Step::User(index, parts.collect())),
-                }
-            }
-        }
-    }
-    steps
-}
-
 /// The state of [`pair`]'s walk.
 #[derive(Default)]
 struct Walk {
@@ -807,10 +814,13 @@ struct Walk {
     /// anything of.
     sources: Vec<Vec<usize>>,
     repairs: Vec<PairingError>,
-    /// Every occurrence of the last turn's calls still waiting, in call
-    /// order, and the turn's index.
-    waiting: Vec<(CallId, ToolName)>,
+    /// Indices into `shaped[waiting_shaped]`'s `AssistantMessage::content` for
+    /// each tool call still waiting, in call order.
+    waiting: Vec<usize>,
+    /// Input index of the waiting assistant turn (for `UnansweredToolCall`).
     waiting_at: usize,
+    /// Index in `shaped` of the waiting assistant turn.
+    waiting_shaped: usize,
     /// System messages that arrived while calls waited, with their indices.
     held: Vec<(usize, Message)>,
     /// Whether a turn was emptied since the last message pushed.
@@ -819,9 +829,9 @@ struct Walk {
     /// content after them, each with its index (none for one made up).
     pending: Vec<(Option<usize>, UserContent)>,
     pending_gap: bool,
-    /// The turn just walked, when the last step was a turn. An empty turn
-    /// after another leaves that one here.
-    after_turn: Option<TurnKind>,
+    /// Index in `shaped` of the turn just walked, when the last step was a
+    /// turn. An empty turn after another leaves that one here.
+    after_turn: Option<usize>,
 }
 
 impl Walk {
@@ -832,6 +842,63 @@ impl Walk {
         }
     }
 
+    /// Removes the first waiting call matching `call_id`, returning `true` if found.
+    fn take_waiting(&mut self, call_id: &CallId) -> bool {
+        let Some(Message::Assistant(turn)) = self.shaped.get(self.waiting_shaped) else {
+            return false;
+        };
+        let Some(pos) = self.waiting.iter().position(|&block_idx| {
+            matches!(
+                turn.content.get(block_idx),
+                Some(AssistantContent::ToolCall(call)) if &call.id == call_id
+            )
+        }) else {
+            return false;
+        };
+        self.waiting.remove(pos);
+        true
+    }
+
+    /// Returns `true` when `content` answers every waiting call with zero
+    /// orphan results and already has all tool results ordered before any
+    /// non-result parts.
+    fn matches_all_waiting_cleanly(&self, content: &[UserContent]) -> bool {
+        let count = self.waiting.len();
+        if count == 0 || count > 64 {
+            return false;
+        }
+        let Some(Message::Assistant(turn)) = self.shaped.get(self.waiting_shaped) else {
+            return false;
+        };
+        let mut matched_mask: u64 = 0;
+        let mut saw_non_result = false;
+        for part in content {
+            let UserContent::ToolResult(result) = part else {
+                saw_non_result = true;
+                continue;
+            };
+            if saw_non_result {
+                return false;
+            }
+            let Some(pos) = self
+                .waiting
+                .iter()
+                .enumerate()
+                .position(|(slot, &block_idx)| {
+                    (matched_mask & (1_u64 << slot)) == 0
+                        && matches!(
+                            turn.content.get(block_idx),
+                            Some(AssistantContent::ToolCall(call)) if call.id == result.call
+                        )
+                })
+            else {
+                return false;
+            };
+            matched_mask |= 1_u64 << pos;
+        }
+        matched_mask.count_ones() as usize == count
+    }
+
     /// Push the pending user content with a result added for each waiting
     /// call, then the held system messages. The results go before its first
     /// non-result part, in call order. Nothing is pushed for empty content,
@@ -840,25 +907,35 @@ impl Walk {
     /// own, the made-up results go into the first, and the held system
     /// messages follow them all.
     fn close(&mut self) {
+        if self.pending.is_empty() && self.waiting.is_empty() && self.held.is_empty() {
+            return;
+        }
         let mut content = std::mem::take(&mut self.pending);
         let merge = std::mem::take(&mut self.pending_gap);
-        let waiting = std::mem::take(&mut self.waiting);
-        let missing =
-            if self.answers {
-                let index = self.waiting_at;
-                self.repairs.extend(waiting.iter().map(|(id, _)| {
-                    PairingError::UnansweredToolCall {
-                        index,
-                        call_id: id.clone(),
+        let missing = if self.answers && !self.waiting.is_empty() {
+            let index = self.waiting_at;
+            let mut missing = Vec::with_capacity(self.waiting.len());
+            if let Some(Message::Assistant(turn)) = self.shaped.get(self.waiting_shaped) {
+                for &block_idx in &self.waiting {
+                    if let Some(AssistantContent::ToolCall(call)) = turn.content.get(block_idx) {
+                        self.repairs.push(PairingError::UnansweredToolCall {
+                            index,
+                            call_id: call.id.clone(),
+                        });
+                        missing.push(tool_result_message(
+                            call.id.clone(),
+                            call.function.name.clone(),
+                            NO_RESULT_PROVIDED.to_owned(),
+                        ));
                     }
-                }));
-                unanswered(
-                    waiting.iter().map(|(id, name)| (id, name)),
-                    NO_RESULT_PROVIDED,
-                )
-            } else {
-                Vec::new()
-            };
+                }
+            }
+            self.waiting.clear();
+            missing
+        } else {
+            self.waiting.clear();
+            Vec::new()
+        };
         if !self.merge_users {
             self.close_apart(content, missing);
             return;

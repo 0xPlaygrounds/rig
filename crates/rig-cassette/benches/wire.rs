@@ -426,6 +426,38 @@ fn fingerprint(bencher: divan::Bencher, block: &str) {
     bencher.bench_local(|| block.fingerprint());
 }
 
+#[divan::bench]
+fn pairing_validate_3000(bencher: divan::Bencher) {
+    let messages = history(750, &Native::of_none(), true);
+    or_exit(
+        rig_core::conversation::pairing::validate(&messages),
+        "valid history",
+    );
+    bencher.bench_local(|| {
+        or_exit(
+            rig_core::conversation::pairing::validate(divan::black_box(&messages)),
+            "validate",
+        )
+    });
+}
+#[divan::bench(sample_count = 30)]
+fn pairing_pair_3000(bencher: divan::Bencher) {
+    let messages: Vec<Option<rig_core::completion::Message>> =
+        history(750, &Native::of("anthropic"), true)
+            .into_iter()
+            .map(Some)
+            .collect();
+    bencher
+        .with_inputs(|| messages.clone())
+        .bench_local_values(|history| {
+            let paired = rig_core::conversation::pairing::pair(
+                history,
+                rig_core::conversation::pairing::Pairing::canonical(),
+            );
+            paired.messages.len()
+        });
+}
+
 // The effect log.
 
 /// The completion record of `id` with `request`, answered by a short reply.
