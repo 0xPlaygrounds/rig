@@ -315,3 +315,59 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
     assert_eq!(made.last(), Some(&None));
 }
+
+#[test]
+fn parse_object_and_encode_audio_frame_handle_edge_cases() {
+    #[derive(serde::Deserialize)]
+    struct Sample<'a> {
+        #[serde(default, borrow)]
+        s: OptStr<'a>,
+        #[serde(default)]
+        n: OptU64,
+        #[serde(default)]
+        b: OptBool,
+        #[serde(default, borrow)]
+        list: InlineList<OptStr<'a>>,
+    }
+
+    // Valid non-object JSON returns Ok(None); invalid JSON returns Err.
+    for non_obj in ["null", "[]", "123", "\"hello\"", "true"] {
+        assert!(
+            parse_object::<Sample<'_>>(non_obj)
+                .expect("valid json")
+                .is_none()
+        );
+    }
+    assert!(parse_object::<Sample<'_>>("{bad").is_err());
+    assert!(parse_object::<Sample<'_>>("not json").is_err());
+
+    // Borrowed zero-copy strings vs escaped strings, plus lenient type skipping.
+    let frame = r#"{"s":"plain","n":42,"b":true,"list":["one"]}"#;
+    let parsed = parse_object::<Sample<'_>>(frame).expect("ok").expect("obj");
+    assert!(matches!(parsed.s.0, Some(Cow::Borrowed("plain"))));
+    assert_eq!(parsed.n.0, Some(42));
+    assert!(parsed.b.0);
+    assert_eq!(parsed.list.as_slice().len(), 1);
+    assert!(matches!(parsed.list, InlineList::One(_)));
+
+    let escaped = r#"{"s":"line\nbreak","n":"wrong","b":[1,2],"list":{"not":"array"}}"#;
+    let parsed = parse_object::<Sample<'_>>(escaped)
+        .expect("ok")
+        .expect("obj");
+    assert_eq!(parsed.s.as_str(), "line\nbreak");
+    assert_eq!(parsed.n.0, None);
+    assert!(!parsed.b.0);
+    assert!(parsed.list.as_slice().is_empty());
+
+    // Single-allocation audio frame matches serde_json Value serialization.
+    let samples = [0_u8, 1, 2, 255, 128];
+    let built = encode_audio_frame(r#"{"audio":""#, &samples, r#"","type":"append"}"#);
+    let parsed: Value = serde_json::from_str(&built).expect("valid json");
+    assert_eq!(parsed["type"], "append");
+    assert_eq!(
+        decode(parsed["audio"].as_str().expect("str"))
+            .expect("b64")
+            .as_ref(),
+        &samples
+    );
+}

@@ -132,6 +132,10 @@ harness = false
 name = "stream_framing"
 harness = false
 
+[[bench]]
+name = "live_latency"
+harness = false
+
 # Its own process even under `cargo test`: it asserts the calling thread has
 # no tokio runtime, which another suite in a shared binary could break.
 [[test]]

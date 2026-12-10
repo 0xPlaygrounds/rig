@@ -35,6 +35,7 @@
 //! # drop(cut);
 //! ```
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::time::Duration;
@@ -42,6 +43,8 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use serde::Serialize;
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::completion::ToolDefinition;
@@ -674,13 +677,17 @@ impl Replies {
         let Some(reply) = self.reply(reply) else {
             return;
         };
-        let (item, bytes) = (item.to_owned(), 0);
         match reply.parts.last_mut() {
             Some(part) if part.item == item && part.index == index => {}
             Some(unnamed) if unnamed.item.is_empty() => {
-                (unnamed.item, unnamed.index) = (item, index)
+                unnamed.item = item.to_owned();
+                unnamed.index = index;
             }
-            _ => reply.parts.push(Part { item, index, bytes }),
+            _ => reply.parts.push(Part {
+                item: item.to_owned(),
+                index,
+                bytes: 0,
+            }),
         }
     }
 
@@ -854,11 +861,359 @@ pub(crate) fn merged(mut built: Value, extra: Option<Value>) -> Value {
     built
 }
 
-/// The event of a JSON frame, or the error of a frame that is not JSON.
-pub(crate) fn parse(frame: &str) -> Result<Value, ProviderError> {
-    let parsed = serde_json::from_str(frame);
-    parsed
-        .map_err(|error| ProviderError::Response(format!("a live event that is not JSON: {error}")))
+/// Parse a live JSON frame directly into a borrowed typed object `T` without
+/// building a `serde_json::Value` DOM tree. Valid non-object JSON (such as
+/// `null` or `[]`) returns `Ok(None)` without allocating; invalid JSON fails
+/// with the live JSON parse error.
+pub(crate) fn parse_object<'a, T: Deserialize<'a>>(
+    frame: &'a str,
+) -> Result<Option<T>, ProviderError> {
+    let err = |error| ProviderError::Response(format!("a live event that is not JSON: {error}"));
+    if frame.trim_start().as_bytes().first() == Some(&b'{') {
+        serde_json::from_str::<T>(frame).map(Some).map_err(err)
+    } else {
+        serde_json::from_str::<IgnoredAny>(frame)
+            .map(|_| None)
+            .map_err(err)
+    }
+}
+
+/// Zero-copy borrowed JSON string field that ignores non-string JSON values
+/// without allocating (matching `Value::as_str`).
+#[derive(Default)]
+pub(crate) struct OptStr<'a>(pub(crate) Option<Cow<'a, str>>);
+
+impl<'a> OptStr<'a> {
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn as_option(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+
+    pub(crate) fn into_owned(self) -> String {
+        self.0.map(Cow::into_owned).unwrap_or_default()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrOrIgnore;
+        impl<'de> Visitor<'de> for StrOrIgnore {
+            type Value = OptStr<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Borrowed(v))))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v.to_owned()))))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v))))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+        }
+        deserializer.deserialize_any(StrOrIgnore)
+    }
+}
+
+/// Optional `u64` JSON field that ignores non-unsigned-integer values without
+/// allocating (matching `Value::as_u64`).
+#[derive(Default)]
+pub(crate) struct OptU64(pub(crate) Option<u64>);
+
+impl<'de> Deserialize<'de> for OptU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct U64OrIgnore;
+        impl<'de> Visitor<'de> for U64OrIgnore {
+            type Value = OptU64;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptU64(Some(v)))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptU64(u64::try_from(v).ok()))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptU64(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptU64(None))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptU64(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptU64(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptU64(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptU64(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptU64(None))
+            }
+        }
+        deserializer.deserialize_any(U64OrIgnore)
+    }
+}
+
+/// Optional `bool` JSON field that ignores non-boolean values without
+/// allocating (matching `Value::as_bool`).
+#[derive(Default)]
+pub(crate) struct OptBool(pub(crate) bool);
+
+impl<'de> Deserialize<'de> for OptBool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoolOrIgnore;
+        impl<'de> Visitor<'de> for BoolOrIgnore {
+            type Value = OptBool;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OptBool(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptBool(false))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptBool(false))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptBool(false))
+            }
+        }
+        deserializer.deserialize_any(BoolOrIgnore)
+    }
+}
+
+/// Optional nested JSON object that ignores non-object values without
+/// allocating (matching `Value::pointer` through sub-objects).
+pub(crate) struct OptObj<T>(pub(crate) Option<T>);
+
+impl<T> Default for OptObj<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OptObj<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjOrIgnore<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjOrIgnore<T> {
+            type Value = OptObj<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(|v| OptObj(Some(v)))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptObj(None))
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptObj(None))
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptObj(None))
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptObj(None))
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptObj(None))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptObj(None))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptObj(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptObj(None))
+            }
+        }
+        deserializer.deserialize_any(ObjOrIgnore(std::marker::PhantomData))
+    }
+}
+
+/// Optional JSON array storing 0 or 1 element inline on the stack (zero heap
+/// allocation for single-element arrays such as Gemini `modelTurn.parts`),
+/// ignoring non-array JSON values.
+#[derive(Default)]
+pub(crate) enum InlineList<T> {
+    #[default]
+    Empty,
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> InlineList<T> {
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items.as_slice(),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for InlineList<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ListOrIgnore<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ListOrIgnore<T> {
+            type Value = InlineList<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let Some(first) = seq.next_element::<T>()? else {
+                    return Ok(InlineList::Empty);
+                };
+                let Some(second) = seq.next_element::<T>()? else {
+                    return Ok(InlineList::One(first));
+                };
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_add(2));
+                items.push(first);
+                items.push(second);
+                while let Some(item) = seq.next_element::<T>()? {
+                    items.push(item);
+                }
+                Ok(InlineList::Many(items))
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(InlineList::Empty)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(InlineList::Empty)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(InlineList::Empty)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(InlineList::Empty)
+            }
+
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(InlineList::Empty)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(InlineList::Empty)
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(InlineList::Empty)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(InlineList::Empty)
+            }
+        }
+        deserializer.deserialize_any(ListOrIgnore(std::marker::PhantomData))
+    }
 }
 
 /// Audio out of a base64 field.
@@ -870,8 +1225,26 @@ pub(crate) fn decode(field: &str) -> Result<Bytes, ProviderError> {
 }
 
 /// Audio as a base64 field.
+#[cfg(test)]
 pub(crate) fn encode(audio: &[u8]) -> String {
     STANDARD.encode(audio)
+}
+
+/// Builds a JSON frame wrapping base64-encoded `samples` between literal JSON
+/// `prefix` and `suffix` in a single exact-capacity allocation. Base64 uses
+/// only ASCII `[A-Za-z0-9+/=]`, which requires no JSON escaping.
+pub(crate) fn encode_audio_frame(prefix: &str, samples: &[u8], suffix: &str) -> String {
+    let b64_len = base64::encoded_len(samples.len(), true).unwrap_or(0);
+    let mut out = String::with_capacity(
+        prefix
+            .len()
+            .saturating_add(b64_len)
+            .saturating_add(suffix.len()),
+    );
+    out.push_str(prefix);
+    STANDARD.encode_string(samples, &mut out);
+    out.push_str(suffix);
+    out
 }
 
 /// The string at `pointer` of `event`, or `""`.
@@ -916,14 +1289,26 @@ pub(crate) fn send<W: LiveWire>(
     out.send(LiveLane::Control, event.to_string())
 }
 
-/// Queue `event`, which holds microphone audio, until [`MIC_STALE`] from `now`.
-pub(crate) fn send_mic<W: LiveWire>(
+/// Serialize `event` directly to JSON and queue it on the control lane without
+/// allocating an intermediate `serde_json::Value`.
+pub(crate) fn send_typed<W: LiveWire, T: Serialize>(
+    out: &mut Tx<W, LiveEvent>,
+    event: &T,
+) -> Result<(), ProviderError> {
+    let frame = serde_json::to_string(event).map_err(|error| {
+        ProviderError::Response(format!("live event serialization failed: {error}"))
+    })?;
+    out.send(LiveLane::Control, frame)
+}
+
+/// Queue a pre-serialized microphone audio frame until [`MIC_STALE`] from `now`.
+pub(crate) fn send_mic_frame<W: LiveWire>(
     out: &mut Tx<W, LiveEvent>,
     now: Duration,
-    event: Value,
+    frame: String,
 ) -> Result<(), ProviderError> {
     let stale = now.saturating_add(MIC_STALE);
-    out.send_until(LiveLane::Audio, event.to_string(), stale)
+    out.send_until(LiveLane::Audio, frame, stale)
 }
 
 /// The link's close as the end of the session: a status other than a normal

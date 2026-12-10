@@ -40,16 +40,19 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json, value::RawValue};
 
 use super::OpenAIConfig;
-use super::realtime::refused;
+use super::realtime::refused_raw;
 use crate::error::{EncodeError, LinkError, ProviderError};
 use crate::http_client::{NoBody, Request};
+#[cfg(test)]
+use crate::live::encode;
 use crate::live::{
-    Answer, AudioFormat, AudioRoute, LiveChannel, LiveEvent, LiveRequest, LiveSetup, LiveSocket,
-    LiveWire, Offer, Replies, ReplyStatus, Voice, admit, closed, decode, encode, merged, parse,
-    send, send_mic, text,
+    Answer, AudioFormat, AudioRoute, LiveChannel, LiveEvent, LiveLane, LiveRequest, LiveSetup,
+    LiveSocket, LiveWire, Offer, OptObj, OptStr, Replies, ReplyStatus, Voice, admit, closed,
+    decode, encode_audio_frame, merged, parse_object, send, send_mic_frame, send_typed, text,
 };
 use crate::session::{Input, Machine, Turn, Tx};
 
@@ -168,6 +171,68 @@ fn start<W: LiveWire>(setup: LiveSetup) -> Value {
     merged(merged(merged(session, audio), delegation), setup.extra)
 }
 
+#[derive(Deserialize)]
+struct GptLiveFrame<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: OptStr<'a>,
+    #[serde(default, borrow)]
+    delta: OptStr<'a>,
+    #[serde(default, borrow)]
+    reason: OptStr<'a>,
+    #[serde(default, borrow)]
+    session: OptObj<GptLiveSession<'a>>,
+    #[serde(default, borrow)]
+    delegation: OptObj<GptLiveDelegation<'a>>,
+    #[serde(default, borrow)]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct GptLiveSession<'a> {
+    #[serde(default, borrow)]
+    id: OptStr<'a>,
+    #[serde(default, borrow)]
+    model: OptStr<'a>,
+}
+
+#[derive(Deserialize)]
+struct GptLiveDelegation<'a> {
+    #[serde(default, borrow)]
+    id: OptStr<'a>,
+    #[serde(default, borrow)]
+    target: OptStr<'a>,
+}
+
+#[derive(Serialize)]
+struct TextItemCreate<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    item: TextItem<'a>,
+}
+
+#[derive(Serialize)]
+struct TextItem<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    role: &'static str,
+    content: [TextPart<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct TextPart<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct CommentaryAppend<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    delegation_id: &'a str,
+    content: &'a str,
+}
+
 impl Voice for GptLive {
     const INPUT: AudioFormat = FORMAT;
     const OUTPUT: AudioFormat = FORMAT;
@@ -205,33 +270,45 @@ impl<W: LiveWire> Machine for GptLive<W> {
                 return Ok(ControlFlow::Continue(()));
             }
         };
-        let event = parse(&frame)?;
-        match text(&event, "/type") {
+        let Some(event) = parse_object::<GptLiveFrame<'_>>(&frame)? else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        match event.kind.as_str() {
             "session.started" if !std::mem::replace(&mut self.ready, true) => {
-                let session =
-                    Some(text(&event, "/session/id").to_owned()).filter(|id| !id.is_empty());
-                let model = text(&event, "/session/model").to_owned();
+                let (session, model) = match event.session.0 {
+                    Some(info) => (
+                        Some(info.id.into_owned()).filter(|id| !id.is_empty()),
+                        info.model.into_owned(),
+                    ),
+                    None => (None, String::new()),
+                };
                 out.emit(LiveEvent::Ready { session, model })?;
             }
             "session.output_audio.delta" if W::AUDIO == AudioRoute::Events => {
-                self.hear(decode(text(&event, "/delta"))?, out)?;
+                self.hear(decode(event.delta.as_str())?, out)?;
             }
             "session.input_transcript.delta" => {
                 self.heard |= self
                     .replies
                     .open()
                     .is_some_and(|reply| self.replies.is_cut(reply));
-                out.emit(LiveEvent::Heard(text(&event, "/delta").to_owned()))?;
+                out.emit(LiveEvent::Heard(event.delta.into_owned()))?;
             }
             "session.output_transcript.delta" => {
                 let reply = self.speaking(self.heard, out)?;
                 out.emit(LiveEvent::Said {
                     reply,
-                    text: text(&event, "/delta").to_owned(),
+                    text: event.delta.into_owned(),
                 })?;
             }
-            "session.delegation.created" if text(&event, "/delegation/target") == "client" => {
-                let call = text(&event, "/delegation/id");
+            "session.delegation.created" => {
+                let Some(delegation) = event.delegation.0 else {
+                    return Ok(ControlFlow::Continue(()));
+                };
+                if delegation.target.as_str() != "client" {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let call = delegation.id.as_str();
                 // A delegation named again is no new one, and begins no reply.
                 if self.replies.made(call) {
                     return Ok(ControlFlow::Continue(()));
@@ -244,11 +321,11 @@ impl<W: LiveWire> Machine for GptLive<W> {
             }
             "session.closed" => {
                 // The provider sends no close frame: this side's close ends the link.
-                out.emit(LiveEvent::Ended(text(&event, "/reason").to_owned()))?;
+                out.emit(LiveEvent::Ended(event.reason.into_owned()))?;
                 self.closing = None;
                 out.close(None);
             }
-            "error" => out.emit(refused(event.get("error")))?,
+            "error" => out.emit(refused_raw(event.error))?,
             _ => {}
         }
         Ok(ControlFlow::Continue(()))
@@ -301,12 +378,13 @@ impl<W: LiveWire> GptLive<W> {
         } else {
             0
         };
-        let quiet = |pair: &[u8]| match pair {
-            [low, high] => i16::from_le_bytes([*low, *high]).unsigned_abs() <= hush,
-            [odd] => *odd == 0,
-            _ => true,
-        };
-        let silent = data.chunks(2).all(quiet);
+        let pairs = data.chunks_exact(2);
+        let tail_silent = pairs.remainder().first().is_none_or(|&odd| odd == 0);
+        let silent = tail_silent
+            && pairs.into_iter().all(|pair| match pair {
+                [low, high] => i16::from_le_bytes([*low, *high]).unsigned_abs() <= hush,
+                _ => true,
+            });
         // One second of silence ends a reply. A format of no rate is taken as one of one sample.
         let second = u64::from(self.replies.format.rate.max(1)).saturating_mul(2);
         let reply = match (self.replies.open(), silent) {
@@ -341,18 +419,32 @@ impl<W: LiveWire> GptLive<W> {
         match command {
             LiveRequest::Track(data) if self.ready => self.hear(data, out)?,
             LiveRequest::Audio(samples) => {
-                let audio = encode(&samples);
-                let append = json!({"type": "session.input_audio.append", "audio": audio});
-                send_mic(out, now, append)?;
+                let append = encode_audio_frame(
+                    r#"{"audio":""#,
+                    &samples,
+                    r#"","type":"session.input_audio.append"}"#,
+                );
+                send_mic_frame(out, now, append)?;
             }
             // A track sounds from the connection's start: what is read before the
             // session is ready is no reply's, and is not counted. The provider
             // decides when the person stopped.
             LiveRequest::Track(_) | LiveRequest::EndOfSpeech => {}
             LiveRequest::Text(said) => {
-                let content = json!([{"type": "input_text", "text": said}]);
-                let item = json!({"type": "message", "role": "user", "content": content});
-                send(out, json!({"type": "response.item.create", "item": item}))?;
+                send_typed(
+                    out,
+                    &TextItemCreate {
+                        kind: "response.item.create",
+                        item: TextItem {
+                            kind: "message",
+                            role: "user",
+                            content: [TextPart {
+                                kind: "input_text",
+                                text: &said,
+                            }],
+                        },
+                    },
+                )?;
             }
             // The provider takes no cut: the rest of the reply is held back here.
             LiveRequest::Cut { reply, played } => match self.replies.cut(reply, played) {
@@ -361,14 +453,18 @@ impl<W: LiveWire> GptLive<W> {
                 Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
             },
             LiveRequest::ToolResult { call, output } => match self.replies.take(&call) {
-                Ok(_) => send(
+                Ok(_) => send_typed(
                     out,
-                    json!({"type": "session.commentary.append", "delegation_id": call, "content": output}),
+                    &CommentaryAppend {
+                        kind: "session.commentary.append",
+                        delegation_id: &call,
+                        content: &output,
+                    },
                 )?,
                 Err(unknown) => out.emit(LiveEvent::Error(unknown))?,
             },
             LiveRequest::Close if self.ready => {
-                send(out, json!({"type": "session.close"}))?;
+                out.send(LiveLane::Control, r#"{"type":"session.close"}"#.to_owned())?;
                 self.closing.get_or_insert(now.saturating_add(CLOSE_WAIT));
             }
             // Before the session started there is none to close: the link is closed.
