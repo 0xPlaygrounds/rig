@@ -1041,3 +1041,86 @@ fn json_from_value_nested(bencher: divan::Bencher) {
             .sum::<usize>()
     });
 }
+
+fn cohere_cited_reply(unicode: bool, count: usize) -> serde_json::Value {
+    let unit = if unicode {
+        "Résumé 𝄞 Dock Seven holds twenty crates of tea and spice across pier nine. "
+    } else {
+        "Report: Dock Seven holds twenty crates of tea and spice across pier nine. "
+    };
+    let unit_chars = unit.chars().count();
+    let repeats = 320;
+    let mut text = String::with_capacity(unit.len() * repeats);
+    for _ in 0..repeats {
+        text.push_str(unit);
+    }
+    let needle = "Dock Seven";
+    let needle_char_offset = unit
+        .find(needle)
+        .and_then(|b| unit.get(..b))
+        .map_or(0, |prefix| prefix.chars().count());
+    let needle_chars = needle.chars().count();
+    let stride = (repeats / count).max(1);
+    let citations: Vec<serde_json::Value> = (0..count)
+        .map(|i| {
+            let start = (i * stride) * unit_chars + needle_char_offset;
+            let end = start + needle_chars;
+            json!({
+                "start": start,
+                "end": end,
+                "text": needle,
+                "content_index": 0,
+                "sources": [{ "type": "document", "id": format!("doc-{i}") }]
+            })
+        })
+        .collect();
+    json!({
+        "id": "cohere-cite-bench",
+        "finish_reason": "COMPLETE",
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": text }],
+            "citations": citations,
+        },
+        "usage": { "tokens": { "input_tokens": 500, "output_tokens": 4000 } }
+    })
+}
+#[divan::bench(args = ["ascii", "unicode"])]
+fn cohere_citations_120(bencher: divan::Bencher, kind: &str) {
+    type NativeFrame = <rig_core::providers::cohere::NativeChat as rig_core::wire::Wire>::Frame;
+    let wire = rig_core::providers::cohere::NativeChat::new(
+        rig_core::providers::cohere::CohereConfig::new("bench"),
+        "command-a-03-2025",
+    );
+    let raw = cohere_cited_reply(kind == "unicode", 120)
+        .to_string()
+        .into_bytes();
+    let expected = or_exit(
+        rig_core::test_utils::history::decode(
+            &wire,
+            rig_core::wire::Mode::Unary,
+            [NativeFrame::from_bytes(raw.clone())],
+        ),
+        "decode cited cohere reply",
+    );
+    let cited = expected
+        .choice
+        .iter()
+        .find_map(|block| match block {
+            rig_core::message::AssistantContent::Text(text) => Some(text.citations().len()),
+            _ => None,
+        })
+        .unwrap_or(0);
+    ensure(cited == 120, || {
+        format!("{kind}: expected 120 citations, got {cited}")
+    });
+    bencher
+        .with_inputs(|| NativeFrame::from_bytes(raw.clone()))
+        .bench_local_values(|frame| {
+            let reply = or_exit(
+                rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame]),
+                "decode",
+            );
+            reply.choice.len()
+        });
+}
