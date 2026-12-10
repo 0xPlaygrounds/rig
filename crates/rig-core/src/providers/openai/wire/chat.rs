@@ -24,7 +24,7 @@ use crate::message::{
 };
 use crate::operation::{Block, CallFragment, Completion, Finish};
 use crate::providers::internal::object;
-use crate::providers::internal::wire::classify_chat_completions_frame;
+use crate::providers::internal::wire::classify_chat_completions_value;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::wire::reply::Note;
 use crate::wire::{
@@ -1843,7 +1843,7 @@ impl Decoder<Completion> for ChatDecoder {
         // The in-band error envelope arrives with a 200 status and is this
         // wire's own terminal failure, whatever else the frame is.
         let envelope = |value: &Value| provider_error_envelope(value, &data);
-        match classify_chat_completions_frame::<Value>(&data) {
+        match classify_chat_completions_value(&data) {
             WireEvent::Known(frame) => WireEvent::Known(match envelope(&frame) {
                 Some(error) => ChatEvent::Failure(error),
                 None => Self::chunk_or_whole(frame),
@@ -1918,16 +1918,22 @@ impl Decoder<Completion> for ChatDecoder {
 /// unreported; and the reasoning count is left out where the dialect's
 /// cannot be trusted ([`Quirks::reliable_reasoning_count`]).
 fn normalized_usage(usage: &Value, quirks: &Quirks) -> crate::completion::Usage {
-    let count = |pointer: &str| usage.at(pointer).and_then(Value::as_u64);
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
     let detail = |object: &str, key: &str| {
-        count(&format!("/{object}/{key}")).or(usage.obj(object).map(|_| 0))
+        usage
+            .obj(object)
+            .map(|details| details.get(key).and_then(Value::as_u64).unwrap_or(0))
     };
     let (prompt, completion, total) = (
-        count("/prompt_tokens"),
-        count("/completion_tokens"),
-        count("/total_tokens"),
+        count("prompt_tokens"),
+        count("completion_tokens"),
+        count("total_tokens"),
     );
-    let audio = count("/prompt_tokens_details/audio_tokens").unwrap_or(0);
+    let audio = usage
+        .obj("prompt_tokens_details")
+        .and_then(|details| details.get("audio_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let input = prompt.map(|prompt| {
         let beside = prompt.saturating_add(audio);
         let accounted = beside.saturating_add(completion.unwrap_or(0));
@@ -1943,9 +1949,12 @@ fn normalized_usage(usage: &Value, quirks: &Quirks) -> crate::completion::Usage 
             .or_else(|| total.map(|total| total.saturating_sub(input.unwrap_or(0)))),
         total_tokens: total,
         cached_input_tokens: detail("prompt_tokens_details", "cached_tokens")
-            .or(count("/num_cached_tokens"))
-            .or(count("/prompt_cache_hit_tokens")),
-        cache_creation_input_tokens: count("/prompt_tokens_details/cache_write_tokens"),
+            .or(count("num_cached_tokens"))
+            .or(count("prompt_cache_hit_tokens")),
+        cache_creation_input_tokens: usage
+            .obj("prompt_tokens_details")
+            .and_then(|details| details.get("cache_write_tokens"))
+            .and_then(Value::as_u64),
         reasoning_tokens: detail("completion_tokens_details", "reasoning_tokens")
             .filter(|_| quirks.reliable_reasoning_count),
         ..Default::default()

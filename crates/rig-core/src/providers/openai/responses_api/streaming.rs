@@ -112,51 +112,34 @@ pub enum ResponsesEvent {
 /// hold instead, always has one of.
 const WHOLE_BODY_MARKERS: &[&str] = &["object", "output", "status", "id", "error"];
 
-/// A payload that names its `type`, read as the JSON it is.
-struct Tagged(Value);
-
-impl<'de> serde::Deserialize<'de> for Tagged {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = Value::deserialize(deserializer)?;
-        if value.str("type").is_some() {
-            Ok(Self(value))
-        } else {
-            Err(serde::de::Error::custom("the payload names no `type`"))
-        }
-    }
-}
-
 /// Classify one payload by its `type`; a payload without one is the unary
 /// response object or an error envelope.
 pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
     if data.trim() == "[DONE]" {
         return WireEvent::Known(ResponsesEvent::Sentinel);
     }
-    wire::classify_or_untagged(
+    wire::classify_or_untagged_value(
         data,
         "type",
         is_known_responses_event_type,
-        |Tagged(frame)| match frame.str("type") {
-            Some("error") => ResponsesEvent::Failure(data.to_owned()),
-            kind => ResponsesEvent::Frame {
-                raw: (kind == Some("response.failed")).then(|| data.to_owned()),
-                kind: kind.unwrap_or_default().to_owned(),
+        WHOLE_BODY_MARKERS,
+        |kind, frame| match kind.as_str() {
+            "error" => ResponsesEvent::Failure(data.to_owned()),
+            _ => ResponsesEvent::Frame {
+                raw: (kind == "response.failed").then(|| data.to_owned()),
+                kind,
                 frame,
             },
         },
-        |data| {
-            wire::classify_marker_keyed_frame::<Value>(data, WHOLE_BODY_MARKERS).map(|body| {
-                let error = body.get("error").is_some_and(|error| !error.is_null());
-                if error && body.get("output").is_none() && body.get("status").is_none() {
-                    ResponsesEvent::Failure(data.to_owned())
-                } else {
-                    ResponsesEvent::Whole(body)
-                }
-            })
+        |body| {
+            let error = body.get("error").is_some_and(|error| !error.is_null());
+            if error && body.get("output").is_none() && body.get("status").is_none() {
+                ResponsesEvent::Failure(data.to_owned())
+            } else {
+                ResponsesEvent::Whole(body)
+            }
         },
+        "the payload names no `type`",
     )
 }
 
