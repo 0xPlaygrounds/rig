@@ -671,6 +671,113 @@ impl Transport<Local<rig_core::operation::Embedding>> for FixedEmbedding {
 /// The in-memory vector store's ten nearest of 10,000 documents of one
 /// 1,536-dimension embedding each: unfiltered, and filtered on a metadata
 /// field a quarter of the documents match.
+fn batch_edit_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "edits"],
+        "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "mode": {"type": "string", "enum": ["apply", "preview"]},
+            "edits": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"$ref": "#/$defs/Edit"}
+            }
+        },
+        "$defs": {
+            "Edit": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["old_text", "new_text"],
+                "properties": {
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                    "replace_all": {"type": "boolean"},
+                    "line": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
+                }
+            }
+        }
+    })
+}
+/// Validating a 50-item nested batch-edit payload against a JSON schema with
+/// `$ref`, `anyOf`, `enum`, and bounds.
+#[divan::bench(sample_count = 50)]
+fn validate_nested_valid(bencher: divan::Bencher) {
+    let schema = batch_edit_schema();
+    let edits: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "old_text": format!("let old_{i} = compute({i});"),
+                "new_text": format!("let new_{i} = compute_fast({i});"),
+                "replace_all": false,
+                "line": i + 1,
+            })
+        })
+        .collect();
+    let value = json!({"path": "crates/rig-core/src/lib.rs", "mode": "apply", "edits": edits});
+    ensure(
+        rig_core::tool::validate::validate(&schema, &value).is_ok(),
+        || "valid batch edit failed".to_owned(),
+    );
+    bencher.bench_local(|| rig_core::tool::validate::validate(&schema, &value).is_ok());
+}
+/// Checking `arguments_refusal` on a valid `write_file` call carrying a 64 KB
+/// file body (no refusal).
+#[divan::bench(sample_count = 50)]
+fn arguments_refusal_write_64k(bencher: divan::Bencher) {
+    use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName};
+    let schema = json!({
+        "type": "object",
+        "required": ["path", "content"],
+        "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"}
+        }
+    });
+    let content = "pub fn line() -> usize { 42 }\n".repeat(64 * 1024 / 30);
+    let call = ToolCall::new(
+        CallId::from_wire("call_1"),
+        ToolFunction::new(
+            or_exit(ToolName::new("write_file"), "tool name"),
+            json!({"path": "src/big.rs", "content": content}),
+        ),
+    );
+    ensure(
+        rig_core::tool::feedback::arguments_refusal(&schema, &call).is_none(),
+        || "valid write_file refused".to_owned(),
+    );
+    bencher.bench_local(|| rig_core::tool::feedback::arguments_refusal(&schema, &call).is_none());
+}
+/// Checking `arguments_refusal` on a valid 50-item nested batch-edit tool call.
+#[divan::bench(sample_count = 50)]
+fn arguments_refusal_batch_50(bencher: divan::Bencher) {
+    use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName};
+    let schema = batch_edit_schema();
+    let edits: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "old_text": format!("let old_{i} = compute({i});"),
+                "new_text": format!("let new_{i} = compute_fast({i});"),
+                "replace_all": false,
+                "line": i + 1,
+            })
+        })
+        .collect();
+    let call = ToolCall::new(
+        CallId::from_wire("call_2"),
+        ToolFunction::new(
+            or_exit(ToolName::new("edit"), "tool name"),
+            json!({"path": "crates/rig-core/src/lib.rs", "mode": "apply", "edits": edits}),
+        ),
+    );
+    ensure(
+        rig_core::tool::feedback::arguments_refusal(&schema, &call).is_none(),
+        || "valid batch edit refused".to_owned(),
+    );
+    bencher.bench_local(|| rig_core::tool::feedback::arguments_refusal(&schema, &call).is_none());
+}
+
 #[divan::bench(args = ["unfiltered", "filtered"], sample_count = 20)]
 fn vector_search(bencher: divan::Bencher, how: &str) {
     use rig_core::vector_store::request::{Filter, SearchFilter as _, VectorSearchRequest};
