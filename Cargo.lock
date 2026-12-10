@@ -14940,6 +14940,7 @@ dependencies = [
  "anyhow",
  "bevy_ecs",
  "bevy_reflect",
+ "divan",
  "futures",
  "httpmock",
  "rig-core",
