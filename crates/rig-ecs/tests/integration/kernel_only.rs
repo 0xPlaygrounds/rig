@@ -1218,7 +1218,7 @@ fn a_tool_that_does_not_ask_to_clean_up_is_dropped_at_once_on_a_stop() {
         return;
     };
     stop(&mut app, agent);
-    assert_eq!(seen.reason(), Some(CancelReason::UserStop));
+    assert_eq!(seen.reason(), Some(CancelReason::Stopped(StopCause::User)));
     assert_eq!(draining(&mut app), 0, "nothing drains");
     run_until(&mut app, &wakes, |_| seen.dropped.load(Ordering::Acquire));
     assert!(seen.dropped.load(Ordering::Acquire));
@@ -1233,7 +1233,7 @@ fn a_tool_holding_a_cleanup_guard_cleans_up_and_a_second_stop_forces_one_that_ha
         return;
     };
     stop(&mut app, agent);
-    assert_eq!(seen.reason(), Some(CancelReason::UserStop));
+    assert_eq!(seen.reason(), Some(CancelReason::Stopped(StopCause::User)));
     // The turn ended at once; the cleanup finished on a still clock.
     assert!(matches!(
         app.world().resource::<Ended>().0.as_slice(),
@@ -1251,7 +1251,7 @@ fn a_tool_holding_a_cleanup_guard_cleans_up_and_a_second_stop_forces_one_that_ha
         return;
     };
     stop(&mut app, agent);
-    assert_eq!(seen.reason(), Some(CancelReason::UserStop));
+    assert_eq!(seen.reason(), Some(CancelReason::Stopped(StopCause::User)));
     for _ in 0..3 {
         app.update();
     }
@@ -1361,7 +1361,7 @@ fn a_stop_forces_what_an_earlier_stop_left_draining_and_lets_its_own_call_drain(
     let now = drains(&mut app);
     assert_eq!(now.len(), 1, "only the second call drains");
     assert!(now.iter().all(|drain| !earlier.contains(drain)));
-    assert_eq!(seen.reason(), Some(CancelReason::UserStop));
+    assert_eq!(seen.reason(), Some(CancelReason::Stopped(StopCause::User)));
 }
 
 /// Counts `Outcome` and `Settled` additions per call entity so tests verify
@@ -1464,9 +1464,12 @@ fn the_exit_cancels_every_open_call_and_keeps_the_first_reason_of_what_drains() 
 
     app.world_mut().write_message(AppExit::Success);
     app.update();
-    let exit = Some(CancelReason::Exit(Exiting::default().0));
+    let exit = Some(CancelReason::Stopped(StopCause::Exit(Exiting::default().0)));
     let reasons = [&first, &open].map(|token| token.as_ref().and_then(CancelToken::reason));
-    assert_eq!(reasons, [Some(CancelReason::UserStop), exit.clone()]);
+    assert_eq!(
+        reasons,
+        [Some(CancelReason::Stopped(StopCause::User)), exit.clone()]
+    );
     assert_eq!(seen.reason(), exit);
     assert_eq!(draining(&mut app), 0);
     let counts = app.world().resource::<CallLifecycle>();
@@ -1486,7 +1489,7 @@ fn the_exit_cancels_every_open_call_and_keeps_the_first_reason_of_what_drains() 
     app.update();
     assert_eq!(
         quick_seen.reason(),
-        Some(CancelReason::Exit(Exiting::default().0))
+        Some(CancelReason::Stopped(StopCause::Exit(Exiting::default().0)))
     );
     assert!(
         quick_seen.cleaned.load(Ordering::Acquire),

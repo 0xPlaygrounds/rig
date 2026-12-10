@@ -1259,7 +1259,7 @@ fn log_answered_results(
 /// work holds a cleanup guard, when it may finish until it drops its last
 /// guard or the exit's grace runs out.
 fn take_running(world: &mut World, why: &str) -> Vec<Leaving> {
-    let reason = CancelReason::Exit(why.to_owned());
+    let reason = CancelReason::from(StopCause::Exit(why.to_owned()));
     for cancel in world.query::<&CallCancel>().iter(world) {
         cancel.0.cancel(reason.clone());
     }

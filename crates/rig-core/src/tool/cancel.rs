@@ -7,13 +7,14 @@
 //! running for a bounded time instead of dropping it at once.
 //!
 //! ```
+//! use rig_core::conversation::StopCause;
 //! use rig_core::tool::{CancelReason, CancelScope};
 //!
 //! let scope = CancelScope::new();
 //! let token = scope.token();
-//! assert!(scope.cancel(CancelReason::UserStop));
+//! assert!(scope.cancel(CancelReason::Stopped(StopCause::User)));
 //! assert!(!scope.cancel(CancelReason::ParentEnded));
-//! assert_eq!(token.reason(), Some(CancelReason::UserStop));
+//! assert_eq!(token.reason(), Some(CancelReason::Stopped(StopCause::User)));
 //! ```
 
 use std::fmt;
@@ -32,41 +33,23 @@ use crate::conversation::StopCause;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelReason {
-    /// The user stopped the turn.
-    UserStop,
+    /// A turn or app stop cancelled the work.
+    Stopped(StopCause),
     /// The effect the work was done for ended first.
     ParentEnded,
-    /// The app exited, for the reason given.
-    Exit(String),
-    /// A restart stopped the turn a crash left unfinished.
-    Restarted,
-    /// A plugin stopped it: `by` names the plugin, `why` says what for.
-    Plugin {
-        /// The plugin.
-        by: String,
-        /// What for.
-        why: String,
-    },
 }
 
 impl From<StopCause> for CancelReason {
     fn from(cause: StopCause) -> Self {
-        match cause {
-            StopCause::User => Self::UserStop,
-            StopCause::Exit(why) => Self::Exit(why),
-            StopCause::Restarted => Self::Restarted,
-            StopCause::Plugin { by, why } => Self::Plugin { by, why },
-        }
+        Self::Stopped(cause)
     }
 }
 
 impl fmt::Display for CancelReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UserStop => f.write_str("the user stopped the turn"),
+            Self::Stopped(cause) => fmt::Display::fmt(cause, f),
             Self::ParentEnded => f.write_str("the call it was made for ended"),
-            Self::Exit(why) | Self::Plugin { why, .. } => f.write_str(why),
-            Self::Restarted => f.write_str("the session restarted"),
         }
     }
 }

@@ -521,7 +521,7 @@ fn a_stopped_call_ends_its_wait_promptly() {
     let token = scope.token();
     let stopper = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
-        scope.cancel(CancelReason::UserStop)
+        scope.cancel(CancelReason::Stopped(StopCause::User))
     });
     let started = Instant::now();
     assert!(matches!(
