@@ -237,9 +237,80 @@ struct Head<'a> {
 /// The record types that are changes of the conversation.
 const CHANGES: [&str; 5] = ["push", "splice", "halt", "aside", "reset"];
 
+/// Parse an unsigned decimal integer at the start of `bytes`, returning the
+/// value and the remaining slice.
+fn parse_u64_prefix(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let mut value = 0u64;
+    let mut count = 0usize;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        count += 1;
+    }
+    if count == 0 || (count > 1 && bytes.first() == Some(&b'0')) {
+        return None;
+    }
+    Some((value, bytes.get(count..)?))
+}
+
+/// Skip an unescaped JSON string literal `"..."` and return the inner bytes
+/// plus the remainder after the closing quote.
+fn take_simple_str(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = bytes.strip_prefix(b"\"")?;
+    for (i, &b) in rest.iter().enumerate() {
+        if b == b'"' {
+            return Some((rest.get(..i)?, rest.get(i + 1..)?));
+        }
+        if b == b'\\' || b < 0x20 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Fast-path parser for the canonical prefix emitted by [`write`]:
+/// `{"seq":<u64>,"n":<u64>,"t":<u64>,["by":...,]"type":"<kind>"[,}]...}`
+/// Avoids scanning multi-kilobyte `entries` payloads during `tally`.
+fn fast_stamp_of(line: &[u8]) -> Option<(Stamp, bool)> {
+    let trimmed = line.trim_ascii_end();
+    if !trimmed.ends_with(b"}") {
+        return None;
+    }
+    let rest = trimmed.strip_prefix(br#"{"seq":"#)?;
+    let (seq, rest) = parse_u64_prefix(rest)?;
+    let rest = rest.strip_prefix(br#","n":"#)?;
+    let (n, rest) = parse_u64_prefix(rest)?;
+    let rest = rest.strip_prefix(br#","t":"#)?;
+    let (t, rest) = parse_u64_prefix(rest)?;
+    let rest = rest.strip_prefix(b",")?;
+    let rest = if let Some(after_by) = rest.strip_prefix(br#""by":"#) {
+        let after_val = if after_by.starts_with(b"\"") {
+            take_simple_str(after_by)?.1
+        } else {
+            let after_plugin = after_by.strip_prefix(br#"{"plugin":"#)?;
+            take_simple_str(after_plugin)?.1.strip_prefix(b"}")?
+        };
+        after_val.strip_prefix(b",")?
+    } else {
+        rest
+    };
+    let rest = rest.strip_prefix(br#""type":"#)?;
+    let (kind_bytes, after_kind) = take_simple_str(rest)?;
+    if !matches!(after_kind.first(), Some(b',' | b'}')) {
+        return None;
+    }
+    let kind = std::str::from_utf8(kind_bytes).ok()?;
+    Some((Stamp { n, seq, t }, CHANGES.contains(&kind)))
+}
+
 /// A line's stamp, and whether it is a change of the conversation, read
 /// without the rest of it.
 pub(crate) fn stamp_of(line: &[u8]) -> Result<(Stamp, bool), String> {
+    if let Some(parsed) = fast_stamp_of(line) {
+        return Ok(parsed);
+    }
     let head: Head<'_> = serde_json::from_slice(line).map_err(|error| error.to_string())?;
     Ok((head.stamp(), CHANGES.contains(&&*head.kind)))
 }
@@ -382,23 +453,45 @@ pub(crate) struct LogLines {
 
 impl LogLines {
     pub fn parse(bytes: Vec<u8>) -> Self {
-        let mut ends: Vec<usize> = memchr::memchr_iter(b'\n', &bytes)
+        let mut lines = Self::split(bytes);
+        lines.drop_torn_last();
+        lines
+    }
+
+    /// Splits `bytes` on `\n` without yet validating whether the final
+    /// terminated line is valid JSON. Callers that parse every line themselves
+    /// can call [`Self::drop_torn_last`] only if parsing the last line fails.
+    pub fn split(bytes: Vec<u8>) -> Self {
+        let ends: Vec<usize> = memchr::memchr_iter(b'\n', &bytes)
             .map(|at| at + 1)
             .collect();
-        let last_start = ends
+        Self { bytes, ends }
+    }
+
+    /// Pops the last terminated line if it is non-empty and not valid JSON.
+    pub fn drop_torn_last(&mut self) -> bool {
+        let last_start = self
+            .ends
             .len()
             .checked_sub(2)
-            .and_then(|at| ends.get(at))
+            .and_then(|at| self.ends.get(at))
             .copied();
-        let last = ends
-            .last()
-            .and_then(|end| bytes.get(last_start.unwrap_or(0)..end.saturating_sub(1)));
+        let last = self.ends.last().and_then(|end| {
+            self.bytes
+                .get(last_start.unwrap_or(0)..end.saturating_sub(1))
+        });
         if last.is_some_and(|line| {
             !line.is_empty() && serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err()
         }) {
-            ends.pop();
+            self.ends.pop();
+            return true;
         }
-        Self { bytes, ends }
+        false
+    }
+
+    /// The number of `\n`-terminated lines currently held.
+    pub fn line_count(&self) -> usize {
+        self.ends.len()
     }
 
     /// Each complete line that is not blank, without its newline, with its
@@ -429,6 +522,11 @@ impl LogLines {
     pub fn prefix(&self, len: u64) -> &[u8] {
         let len = usize::try_from(len.min(self.len())).unwrap_or(0);
         self.bytes.get(..len).unwrap_or_default()
+    }
+
+    /// Whether the log bytes contain any `blob:` reference at all.
+    pub fn has_blob_refs(&self) -> bool {
+        memchr::memmem::find(&self.bytes, b"blob:").is_some()
     }
 }
 
