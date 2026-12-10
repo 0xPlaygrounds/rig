@@ -17,7 +17,7 @@ use rig::link::socket::Sockets;
 use rig::live::{AudioFormat, LiveSetup};
 use rig::providers::openai::{OpenAIConfig, realtime::Realtime};
 use rig::rig_tungstenite::TungsteniteClient;
-use rig::session::Session;
+use rig::session::LinkSession;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
         let dial = config.realtime_sideband(call)?;
         let sideband = Realtime::sideband(live_voice::setup(&model)?);
         let sockets = Sockets::new(TungsteniteClient::new());
-        Ok(Some(Session::open(sideband, &sockets, dial)))
+        Ok(Some(LinkSession::open(sideband, &sockets, dial)))
     };
     call(
         machine,

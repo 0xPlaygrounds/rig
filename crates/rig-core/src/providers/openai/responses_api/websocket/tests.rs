@@ -235,23 +235,25 @@ fn terminal_failed_response_without_error_is_rig_diagnostic() {
 }
 
 /// A machine on a memory link that opened, with the link.
-fn turns(event_timeout: Option<Duration>) -> (Session<ResponsesTurns>, Memory<ResponsesSocket>) {
+fn turns(
+    event_timeout: Option<Duration>,
+) -> (LinkSession<ResponsesTurns>, Memory<ResponsesSocket>) {
     let link = Memory::default();
     let machine = ResponsesTurns::new(test_wire("wss://api.openai.com/v1"), event_timeout);
-    let mut session = Session::from_opened(machine, link.folded());
+    let mut session = LinkSession::from_opened(machine, link.folded());
     // The first input of a link is its opening.
     assert!(poll(&mut session, &Manual::default()).is_ready());
     (session, link)
 }
 
 /// One poll of a turn: it never waits.
-fn poll(session: &mut Session<ResponsesTurns>, clock: &Manual) -> Poll<Turn> {
+fn poll(session: &mut LinkSession<ResponsesTurns>, clock: &Manual) -> Poll<Turn> {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     session.poll_turn(&mut cx, clock)
 }
 
 /// Ask for a turn at `now`, as the session's owner does.
-fn ask(session: &mut Session<ResponsesTurns>, now: Duration, prompt: &str) -> Turn {
+fn ask(session: &mut LinkSession<ResponsesTurns>, now: Duration, prompt: &str) -> Turn {
     let request = crate::completion::CompletionRequest::new(prompt);
     let create = session.machine().create(request, Default::default())?;
     session.command(now, ResponsesAsk::Create(create))
@@ -259,7 +261,7 @@ fn ask(session: &mut Session<ResponsesTurns>, now: Duration, prompt: &str) -> Tu
 
 /// Deliver `events`, turning the session once for each, and check that each turn goes on.
 fn read(
-    session: &mut Session<ResponsesTurns>,
+    session: &mut LinkSession<ResponsesTurns>,
     link: &Memory<ResponsesSocket>,
     clock: &Manual,
     events: impl IntoIterator<Item = Value>,
@@ -1042,7 +1044,7 @@ fn a_turns_reply_carries_the_handshakes_request_id() {
         let capture = crate::test_utils::TraceCapture::default();
         let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
         let _default = tracing::subscriber::set_default(capture.subscriber());
-        let mut session = Session::from_opened(machine, opened);
+        let mut session = LinkSession::from_opened(machine, opened);
         let clock = Manual::default();
         assert!(poll(&mut session, &clock).is_ready());
         for id in ["resp_1", "resp_2"] {

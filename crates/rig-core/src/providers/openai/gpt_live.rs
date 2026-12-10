@@ -26,12 +26,12 @@
 //! use rig_core::link::socket::Sockets;
 //! use rig_core::live::LiveSetup;
 //! use rig_core::providers::openai::{OpenAIConfig, gpt_live::GptLive};
-//! use rig_core::session::Session;
+//! use rig_core::session::LinkSession;
 //!
 //! # fn open(backend: impl rig_core::ws_client::WebSocketClientExt) -> Result<(), Box<dyn std::error::Error>> {
 //! let config = OpenAIConfig::from_env()?;
 //! let setup = LiveSetup { model: "gpt-live-1".into(), instructions: "Be brief.".into(), ..LiveSetup::default() };
-//! let session = Session::open(GptLive::new(setup), &Sockets::new(backend), config.live_socket()?);
+//! let session = LinkSession::open(GptLive::new(setup), &Sockets::new(backend), config.live_socket()?);
 //! # drop(session); Ok(())
 //! # }
 //! ```

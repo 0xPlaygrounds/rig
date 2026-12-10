@@ -168,7 +168,7 @@ pub enum Went {
     Continue,
     /// `Ok(Break)`.
     Break,
-    /// `Session::close` returned the machine.
+    /// `LinkSession::close` returned the machine.
     Closed,
     /// [`LinkError::CloseTimedOut`].
     TimedOut,
@@ -421,7 +421,7 @@ impl Model {
         None
     }
 
-    /// One poll of `Session::close`. Dropping a close that is pending is [`Op::Abort`].
+    /// One poll of `LinkSession::close`. Dropping a close that is pending is [`Op::Abort`].
     pub fn close(&mut self) -> Went {
         self.close.get_or_insert(None);
         loop {

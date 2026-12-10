@@ -29,7 +29,7 @@ use crate::error::{ErrorReport, ProviderError};
 pub use crate::json_utils::parse_partial_arguments;
 use crate::operation::{Completion, ReplyFold};
 use crate::providers::internal::{LogTarget, trace_json};
-use crate::session::{Session, Turn};
+use crate::session::{LinkSession, Turn};
 use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend};
 use crate::wire::document::{Reassemble, Unreassembled};
 use crate::wire::reply::Items;
@@ -112,7 +112,7 @@ pub struct Streamed<Op: Operation> {
 /// The session of one reply's machine, whatever its wire: what a
 /// [`Streamed`] drives and reads.
 pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
-    /// [`Session::poll_turn`] on the wall clock.
+    /// [`LinkSession::poll_turn`] on the wall clock.
     fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Turn>;
     /// The reply's state and the items not taken yet.
     fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>);
@@ -122,7 +122,7 @@ pub(crate) trait Reading<Op: Operation>: WasmCompatSend {
     fn into_state(self: Box<Self>) -> State<Op>;
 }
 
-impl<Op, F, D, R, M> Reading<Op> for Session<Reply<Op, F, D, R, M>>
+impl<Op, F, D, R, M> Reading<Op> for LinkSession<Reply<Op, F, D, R, M>>
 where
     Op: Operation,
     F: WasmCompatSend + 'static,
@@ -131,7 +131,7 @@ where
     M: FnOnce(bool) -> (Option<R>, Option<D>) + WasmCompatSend,
 {
     fn poll_turn(&mut self, cx: &mut Context<'_>, clock: &Instant) -> Poll<Turn> {
-        Session::poll_turn(self, cx, clock)
+        LinkSession::poll_turn(self, cx, clock)
     }
 
     fn reply(&mut self) -> (&mut State<Op>, &mut Items<Op>) {
@@ -143,7 +143,7 @@ where
     }
 
     fn abort(&mut self) {
-        Session::abort(self);
+        LinkSession::abort(self);
         self.tx.events.clear();
         (self.machine.decoder, self.machine.reassembler) = (None, None);
     }
@@ -293,7 +293,7 @@ impl Streamed<Completion> {
         let label = label.into();
         let reply = Reply::new(ReplyFold::relayed(&*label), Relay, None::<Unreassembled>);
         let events = events.map(|event| event.map_err(|why| ProviderError::Relayed(Box::new(why))));
-        let reading = Session::new(reply, Opening::ready(Opened::new(events)));
+        let reading = LinkSession::new(reply, Opening::ready(Opened::new(events)));
         Self::new(Box::new(reading), tracing::Span::none(), label)
     }
 

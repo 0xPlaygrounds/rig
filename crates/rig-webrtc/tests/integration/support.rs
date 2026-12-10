@@ -25,7 +25,7 @@ use std::time::Duration;
 use rig_core::ProviderError;
 use rig_core::kit::Manual;
 use rig_core::link::{Close, Lane, LaneEvent, Ordered, Protocol, Sole};
-use rig_core::session::{Clock, Input, Machine, Session, Turn, Tx};
+use rig_core::session::{Clock, Input, LinkSession, Machine, Turn, Tx};
 use rig_webrtc::{
     Answer, Audio, Codec, Connection, Counters, Heard, Published, Sent, Socket, Subscribed, WebRtc,
 };
@@ -313,14 +313,14 @@ impl Clock for Time {
 /// A session, how it ended, and the waker it is polled with. It is polled
 /// when that waker was woken since its last poll, and not otherwise.
 pub struct Seat<M: Machine> {
-    pub session: Session<M>,
+    pub session: LinkSession<M>,
     pub end: Option<Result<(), ProviderError>>,
     pub woken: Arc<Woken>,
     seen: Option<usize>,
 }
 
 impl<M: Machine> Seat<M> {
-    pub fn new(session: Session<M>) -> Self {
+    pub fn new(session: LinkSession<M>) -> Self {
         let (woken, seen) = (Arc::default(), None);
         Self {
             session,
@@ -452,9 +452,9 @@ impl Side {
             ..
         } = connection;
         Self {
-            talk: Seat::new(Session::new(Talk::default(), channel.opening())),
-            mic: Seat::new(Session::new(Mic::default(), publish.opening())),
-            ear: Seat::new(Session::new(Ear::default(), subscribe.opening())),
+            talk: Seat::new(LinkSession::new(Talk::default(), channel.opening())),
+            mic: Seat::new(LinkSession::new(Mic::default(), publish.opening())),
+            ear: Seat::new(LinkSession::new(Ear::default(), subscribe.opening())),
             codecs,
             counters,
         }
@@ -560,7 +560,7 @@ impl World {
 /// close is polled again only once its waker was woken, and time moves only
 /// while it was not.
 pub fn close<M: Machine>(
-    session: Session<M>,
+    session: LinkSession<M>,
     clock: &Time,
     others: &mut [&mut dyn Turns],
 ) -> Result<M, ProviderError> {

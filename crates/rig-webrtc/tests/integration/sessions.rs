@@ -12,7 +12,7 @@ use std::time::Duration;
 use rig_core::ProviderError;
 use rig_core::error::LinkError;
 use rig_core::link::{Close, Sole};
-use rig_core::session::{Clock, Session};
+use rig_core::session::{Clock, LinkSession};
 use rig_webrtc::{Codec, Error, Heard, Microphone, Sent};
 
 use crate::support::{
@@ -319,8 +319,8 @@ fn pinned_a_microphone_frame_that_expired_before_the_offer_leaves_the_end_in_ord
     for early in [0, 1] {
         let (_net, clock, dialing, answering) = edges();
         let (a, b) = connect(dialing, answering).unwrap();
-        let mut talk = Seat::new(Session::new(Talk::default(), a.channel.opening()));
-        let mut mic = Seat::new(Session::new(Microphone, a.publish.opening()));
+        let mut talk = Seat::new(LinkSession::new(Talk::default(), a.channel.opening()));
+        let mut mic = Seat::new(LinkSession::new(Microphone, a.publish.opening()));
         let mut b = Side::of(b);
         let [x, y, z] = b.seats();
         run(&clock, &mut [&mut talk, x, y, z], Duration::from_secs(1));

@@ -10,7 +10,7 @@ use crate::driver::{Opened, Opening};
 use crate::error::ProviderError;
 use crate::kit::{Manual, Memory, located};
 use crate::link::{Close, Datagrams, Downlink, Lane, Link, Ordered, Protocol, Recv, Sole};
-use crate::session::{Clock, Limits, Session, Tx};
+use crate::session::{Clock, Limits, LinkSession, Tx};
 
 /// The clock reads one session may make: a poll that spins fails its test past them.
 const READS: u64 = 10_000;
@@ -155,7 +155,7 @@ struct Real<'c, P: Runs> {
     dial: Arc<Mutex<Option<bool>>>,
     opened: Arc<AtomicBool>,
     again: Arc<AtomicBool>,
-    session: Option<Session<Probe<P>>>,
+    session: Option<LinkSession<Probe<P>>>,
     closing: Option<Closing<'c, P>>,
     /// The machine a close gave back.
     back: Option<Probe<P>>,
@@ -204,7 +204,7 @@ where
             dial,
             opened,
             again,
-            session: Some(Session::new(probe, opening).with_limits(limits)),
+            session: Some(LinkSession::new(probe, opening).with_limits(limits)),
             closing: None,
             back: None,
             seen: Vec::new(),
@@ -267,7 +267,7 @@ where
             (Op::Advance(by), _) => self.clock.advance(by),
             _ => {}
         }
-        while let Some(saw) = self.session.as_mut().and_then(Session::event) {
+        while let Some(saw) = self.session.as_mut().and_then(LinkSession::event) {
             self.seen.push(saw);
         }
         went
@@ -308,7 +308,7 @@ where
         // A reply that is one frame holds no memory link to count.
         let (edge, alive) = (self.edge(), self.memory.links() > 0 || self.once);
         let want = (model.taken.clone(), model.ends, model.closed);
-        let stats = self.session.as_ref().map(Session::stats);
+        let stats = self.session.as_ref().map(LinkSession::stats);
         let queued = stats.map(|stats| (stats.pending_reliable, stats.pending_expirable));
         let held = queued.is_none_or(|queued| queued == (model.queued(false), model.queued(true)));
         let alive = alive == (model.alive() || self.once);

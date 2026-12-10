@@ -29,7 +29,7 @@ use crate::link::{
     Boxed, DatagramLink, Downlink, Folded, Lane, Link, LinkMode, Ordered, Outgoing, Protocol, Recv,
     Sole,
 };
-use crate::session::{Input, Machine, Session, Turn, Tx};
+use crate::session::{Input, LinkSession, Machine, Turn, Tx};
 use crate::streaming::{Item, Streamed};
 use crate::wasm_compat::{WasmBoxedFuture, WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use crate::wire::document::Reassemble;
@@ -267,7 +267,7 @@ pub struct Exchange {
 
 impl Exchange {
     /// The exchange of a dial that is not a model call: a socket, a stream
-    /// session. What [`Session::open`] hands an edge.
+    /// session. What [`LinkSession::open`] hands an edge.
     pub fn duplex() -> Self {
         let (mode, extensions) = (Mode::Streaming, http::Extensions::new());
         Self { mode, extensions }
@@ -654,7 +654,7 @@ where
             Mode::Streaming => reply.idle = self.idle_timeout.filter(|idle| *idle <= LONGEST_TIMER),
             Mode::Unary => reply.http = Some(Default::default()),
         }
-        let reading = Box::new(Session::new(reply, opening));
+        let reading = Box::new(LinkSession::new(reply, opening));
         Ok(Streamed::new(reading, span, provider))
     }
 }

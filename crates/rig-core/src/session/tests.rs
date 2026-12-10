@@ -113,14 +113,17 @@ mod lanes {
         kit::Manual::capped(1_000_000)
     }
 
-    fn session(deadline: Option<Duration>) -> (Session<Relay>, Memory<Two>) {
+    fn session(deadline: Option<Duration>) -> (LinkSession<Relay>, Memory<Two>) {
         let link = Memory::<Two>::default();
-        (Session::from_opened(Relay(deadline), link.opened()), link)
+        (
+            LinkSession::from_opened(Relay(deadline), link.opened()),
+            link,
+        )
     }
 
-    fn folded() -> (Session<Folds>, Memory<One>) {
+    fn folded() -> (LinkSession<Folds>, Memory<One>) {
         let link = Memory::<One>::default();
-        (Session::from_opened(Folds, link.folded()), link)
+        (LinkSession::from_opened(Folds, link.folded()), link)
     }
 
     /// How the last turn of a run went.
@@ -132,7 +135,7 @@ mod lanes {
     }
 
     /// Turn until the link is pending, and give the events and how the last turn went.
-    fn run<M: Machine>(session: &mut Session<M>, clock: &kit::Manual) -> (Vec<M::Event>, Last) {
+    fn run<M: Machine>(session: &mut LinkSession<M>, clock: &kit::Manual) -> (Vec<M::Event>, Last) {
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         let mut last = Last::More;
         for _ in 0..100_000 {
@@ -159,7 +162,7 @@ mod lanes {
         }
     }
 
-    fn ask(session: &mut Session<Relay>, clock: &kit::Manual, ask: Ask) -> Turn {
+    fn ask(session: &mut LinkSession<Relay>, clock: &kit::Manual, ask: Ask) -> Turn {
         session.command(clock.now(), ask)
     }
 
@@ -408,7 +411,7 @@ mod lanes {
                 ..Limits::default()
             };
             let opened = Opened::duplex(Memory::<One>::default(), flood);
-            let mut session = Session::from_opened(Folds, opened).with_limits(limits);
+            let mut session = LinkSession::from_opened(Folds, opened).with_limits(limits);
             let wakes = Arc::new(Wakes(AtomicU64::new(0)));
             let waker = std::task::Waker::from(wakes.clone());
             let cx = &mut Context::from_waker(&waker);
@@ -425,7 +428,7 @@ mod lanes {
     }
 
     /// Three polls that are each pending, and the count of the wakes they and anything later give.
-    fn asleep<M: Machine>(session: &mut Session<M>, now: &kit::Manual) -> Arc<Wakes> {
+    fn asleep<M: Machine>(session: &mut LinkSession<M>, now: &kit::Manual) -> Arc<Wakes> {
         let wakes = Arc::new(Wakes(AtomicU64::new(0)));
         let waker = std::task::Waker::from(wakes.clone());
         let cx = &mut Context::from_waker(&waker);
@@ -505,7 +508,7 @@ mod lanes {
     fn a_frame_that_expires_during_the_step_that_queued_it_is_not_handed_over() {
         let now = clock();
         let link = Memory::<Two>::default();
-        let mut session = Session::from_opened(Slow(now.clone()), link.opened());
+        let mut session = LinkSession::from_opened(Slow(now.clone()), link.opened());
         link.script().inbound.push_back(Recv::Frame(L::A, 0));
         assert!(matches!(run(&mut session, &now).1, Last::More));
         assert!(link.script().sent.is_empty());
@@ -852,7 +855,7 @@ mod lanes {
             }))
         };
         let (link, gate) = (Memory::<Two>::default(), Arc::new(AtomicBool::new(false)));
-        let mut session = Session::new(Relay(None), opening(&link, &gate));
+        let mut session = LinkSession::new(Relay(None), opening(&link, &gate));
         assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
         let mut closing = Box::pin(session.close(&now));
         assert!(closing.as_mut().poll(cx).is_pending());
@@ -863,7 +866,7 @@ mod lanes {
 
         // An opening that never completes is bounded like any close.
         let (link, gate) = (Memory::<Two>::default(), Arc::new(AtomicBool::new(false)));
-        let mut session = Session::new(Relay(None), opening(&link, &gate));
+        let mut session = LinkSession::new(Relay(None), opening(&link, &gate));
         assert!(ask(&mut session, &now, Ask::Send(L::B, 1)).is_ok());
         let mut closing = Box::pin(session.close(&now));
         assert!(closing.as_mut().poll(cx).is_pending());
@@ -889,7 +892,7 @@ mod lanes {
         // A folded close settles on the peer's close or the stream's end, not on a read error.
         let up = futures::sink::drain().sink_map_err(|never| match never {});
         let down = futures::stream::iter([Err(ProviderError::Truncated)]);
-        let session = Session::from_opened(Folds, Opened::duplex(up, down));
+        let session = LinkSession::from_opened(Folds, Opened::duplex(up, down));
         let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
         let mut closing = Box::pin(session.close(&now));
         assert!(matches!(
@@ -902,7 +905,7 @@ mod lanes {
     fn a_link_with_real_lanes_and_no_datagrams_keeps_its_lanes_apart_and_ends_each() {
         let now = clock();
         let link = Memory::<One>::default();
-        let mut session = Session::from_opened(Folds, link.ordered());
+        let mut session = LinkSession::from_opened(Folds, link.ordered());
         run(&mut session, &now);
         link.script().blocked.push(L::B);
         for command in [0, 1, 2] {
@@ -1064,7 +1067,7 @@ mod lanes {
         let leaves = |frame| {
             let link = Memory::<Two>::default();
             link.script().inbound.push_back(Recv::Frame(L::A, frame));
-            (Session::from_opened(Leaves, link.opened()), link)
+            (LinkSession::from_opened(Leaves, link.opened()), link)
         };
         // A ready edge takes the frame in the turn of the step that queued it.
         let (mut session, link) = leaves(0);
@@ -1111,7 +1114,7 @@ mod lanes {
         let link = Memory::<Two>::default();
         let opened = Recv::Lane(L::Peer, LaneEvent::Opened);
         link.script().inbound.push_back(opened);
-        let mut session = Session::from_opened(Declines, link.opened());
+        let mut session = LinkSession::from_opened(Declines, link.opened());
         // Nothing is queued and no lane is finishing: the stop is all that waits for the edge.
         assert!(matches!(run(&mut session, &now).1, Last::Done));
         assert_eq!(link.script().ends, [(L::Peer, End::Stop(9))]);
@@ -1157,7 +1160,7 @@ mod lanes {
             datagrams: 2,
             ..Limits::default()
         };
-        let mut session = Session::from_opened(Sprays, link.opened()).with_limits(limits);
+        let mut session = LinkSession::from_opened(Sprays, link.opened()).with_limits(limits);
         run(&mut session, &now);
         // One is evicted for room, the edge refuses the two that stayed, then four more are evicted.
         assert!(session.command(now.now(), ()).is_ok());
@@ -1189,7 +1192,7 @@ mod lanes {
                 Poll::Ready(end())
             });
             let up = futures::sink::drain().sink_map_err(|never| match never {});
-            let mut session = Session::from_opened(Folds, Opened::duplex(up, down));
+            let mut session = LinkSession::from_opened(Folds, Opened::duplex(up, down));
             assert!(matches!(run(&mut session, &now).1, Last::Done));
             let mut closing = Box::pin(session.close(&now));
             // The peer's end leaves a link to close; a read that failed dropped it unsettled.
@@ -1227,7 +1230,7 @@ mod lanes {
     fn a_step_given_the_links_end_has_nothing_it_queued_handed_over() {
         let now = clock();
         let link = Memory::<Two>::default();
-        let mut session = Session::from_opened(Parting, link.opened());
+        let mut session = LinkSession::from_opened(Parting, link.opened());
         run(&mut session, &now);
         link.script().inbound.push_back(Recv::Closed(None));
         assert!(matches!(run(&mut session, &now).1, Last::Done));
@@ -1441,7 +1444,7 @@ mod lanes {
                 Poll::Ready(Some(Ok(Recv::Frame(L::A, 0))))
             });
             let up = futures::sink::drain().sink_map_err(|never| match never {});
-            let mut session = Session::from_opened(Folds, Opened::duplex(up, down));
+            let mut session = LinkSession::from_opened(Folds, Opened::duplex(up, down));
             let wakes = Arc::new(Wakes(AtomicU64::new(0)));
             let waker = std::task::Waker::from(wakes.clone());
             let cx = &mut Context::from_waker(&waker);
@@ -1510,7 +1513,7 @@ mod lanes {
             by_control,
             audio: 0,
         };
-        let mut session = Session::from_opened(machine, link.opened());
+        let mut session = LinkSession::from_opened(machine, link.opened());
         let audio = (0..20).map(|frame| Recv::Frame(L::B, frame));
         let audio = [Recv::Lane(L::B, LaneEvent::Opened)]
             .into_iter()
@@ -1547,7 +1550,7 @@ mod lanes {
                 by_control: false,
                 audio: 0,
             };
-            let mut session = Session::from_opened(machine, link.opened());
+            let mut session = LinkSession::from_opened(machine, link.opened());
             link.script().shuffle = Some(seed | 1);
             for frame in 0..30 {
                 assert!(session.command(Duration::ZERO, frame).is_ok());

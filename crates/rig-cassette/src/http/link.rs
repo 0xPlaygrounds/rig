@@ -582,8 +582,8 @@ type Live =
 /// The links of one cassette session: its sockets, its clock and its driver.
 /// As a websocket backend, recording dials the real upstream origin, whatever
 /// host the request names, and copies each message to the tape through the
-/// rules, and replay returns taped sockets. As the clock of `Session::turn`,
-/// `Session::close` and the time given to `Session::command`, it is wall time
+/// rules, and replay returns taped sockets. As the clock of `LinkSession::turn`,
+/// `LinkSession::close` and the time given to `LinkSession::command`, it is wall time
 /// while recording and virtual time on replay, both from the start of the
 /// first [`Self::drive`].
 #[derive(Clone)]

@@ -38,7 +38,7 @@ async fn session(config: OpenAIConfig, links: Links, backend: impl WebSocketClie
     let call = crate::peer::dial(&backend, offer).await;
     let call = call.unwrap_or_else(|_| panic!("the call was not dialled"));
     let (machine, _) = Realtime::for_call(setup_for_a_call(MODEL), HEARD);
-    let alone = |_: Option<&str>| None::<rig::session::Session<Realtime>>;
+    let alone = |_: Option<&str>| None::<rig::session::LinkSession<Realtime>>;
     let held = |machine: &Realtime<rig::live::LiveChannel>| machine.held();
     two_turns_a_cut_and_a_tool_on_a_call(machine, call, &links, alone, false, held).await
 }

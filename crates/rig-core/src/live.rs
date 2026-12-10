@@ -4,7 +4,7 @@
 //! machine on a wire that carries audio in its events is a [`Voice`]: an app
 //! written against these types runs on any of them. This module names no provider.
 //!
-//! A machine is a pure [`Machine`]: a [`Session`](crate::session::Session)
+//! A machine is a pure [`Machine`]: a [`LinkSession`](crate::session::LinkSession)
 //! runs it on a link. A [`LiveWire`] says where the audio travels:
 //! [`LiveSocket`] is one WebSocket with audio inside the events,
 //! [`LiveChannel`] a channel of events beside media tracks, and

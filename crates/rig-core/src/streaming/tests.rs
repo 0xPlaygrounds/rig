@@ -85,7 +85,7 @@ async fn anthropic_partial_usage_reaches_the_relay_before_content() {
     let decoder = MessagesDecoder::new(Quirks::anthropic());
     let fold = ReplyFold::relayed("anthropic");
     let reply = Reply::new(fold, decoder, None::<Unreassembled>);
-    let reading = crate::session::Session::new(reply, Opening::ready(Opened::new(frames)));
+    let reading = crate::session::LinkSession::new(reply, Opening::ready(Opened::new(frames)));
     let stream = CompletionStream::new(Box::new(reading), tracing::Span::none(), "anthropic");
     let mut relay = stream.into_relay();
     assert!(matches!(relay.next().await, Some(Ok(Relayed::Origin(_)))));

@@ -39,12 +39,12 @@
 //! use rig_core::link::socket::Sockets;
 //! use rig_core::live::LiveSetup;
 //! use rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
-//! use rig_core::session::Session;
+//! use rig_core::session::LinkSession;
 //!
 //! # fn open(backend: impl rig_core::ws_client::WebSocketClientExt) -> Result<(), Box<dyn std::error::Error>> {
 //! let (config, model) = (OpenAIConfig::from_env()?, "gpt-realtime-mini");
 //! let setup = LiveSetup { model: model.into(), instructions: "Be brief.".into(), ..LiveSetup::default() };
-//! let session = Session::open(Realtime::new(setup), &Sockets::new(backend), config.realtime_socket(model)?);
+//! let session = LinkSession::open(Realtime::new(setup), &Sockets::new(backend), config.realtime_socket(model)?);
 //! # drop(session); Ok(())
 //! # }
 //! ```
