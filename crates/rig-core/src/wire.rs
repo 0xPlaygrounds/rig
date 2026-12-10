@@ -647,12 +647,6 @@ impl<'id, Op: Operation> Out<'id, Op> {
         Self { state, items }
     }
 
-    /// End the reply with the response its origin already folded.
-    pub(crate) fn respond(self, response: Op::Response) -> Flow {
-        self.state.response = Some(response);
-        Flow::Ended(Ended(()))
-    }
-
     /// End the reply with what the provider sent at its end. It consumes the
     /// writer: nothing is written after the end.
     pub fn end(self, end: Op::End) -> Flow {

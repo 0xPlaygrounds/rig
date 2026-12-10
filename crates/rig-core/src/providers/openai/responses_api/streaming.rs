@@ -112,51 +112,34 @@ pub enum ResponsesEvent {
 /// hold instead, always has one of.
 const WHOLE_BODY_MARKERS: &[&str] = &["object", "output", "status", "id", "error"];
 
-/// A payload that names its `type`, read as the JSON it is.
-struct Tagged(Value);
-
-impl<'de> serde::Deserialize<'de> for Tagged {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = Value::deserialize(deserializer)?;
-        if value.str("type").is_some() {
-            Ok(Self(value))
-        } else {
-            Err(serde::de::Error::custom("the payload names no `type`"))
-        }
-    }
-}
-
 /// Classify one payload by its `type`; a payload without one is the unary
 /// response object or an error envelope.
 pub fn classify_responses_payload(data: &str) -> WireEvent<ResponsesEvent> {
     if data.trim() == "[DONE]" {
         return WireEvent::Known(ResponsesEvent::Sentinel);
     }
-    wire::classify_or_untagged(
+    wire::classify_or_untagged_value(
         data,
         "type",
         is_known_responses_event_type,
-        |Tagged(frame)| match frame.str("type") {
-            Some("error") => ResponsesEvent::Failure(data.to_owned()),
-            kind => ResponsesEvent::Frame {
-                raw: (kind == Some("response.failed")).then(|| data.to_owned()),
-                kind: kind.unwrap_or_default().to_owned(),
+        WHOLE_BODY_MARKERS,
+        |kind, frame| match kind.as_str() {
+            "error" => ResponsesEvent::Failure(data.to_owned()),
+            _ => ResponsesEvent::Frame {
+                raw: (kind == "response.failed").then(|| data.to_owned()),
+                kind,
                 frame,
             },
         },
-        |data| {
-            wire::classify_marker_keyed_frame::<Value>(data, WHOLE_BODY_MARKERS).map(|body| {
-                let error = body.get("error").is_some_and(|error| !error.is_null());
-                if error && body.get("output").is_none() && body.get("status").is_none() {
-                    ResponsesEvent::Failure(data.to_owned())
-                } else {
-                    ResponsesEvent::Whole(body)
-                }
-            })
+        |body| {
+            let error = body.get("error").is_some_and(|error| !error.is_null());
+            if error && body.get("output").is_none() && body.get("status").is_none() {
+                ResponsesEvent::Failure(data.to_owned())
+            } else {
+                ResponsesEvent::Whole(body)
+            }
         },
+        "the payload names no `type`",
     )
 }
 
@@ -901,12 +884,27 @@ fn send(slot: &mut Slot, delta: &str, out: &mut Out<'_, Completion>) -> Result<(
         return Ok(());
     }
     let fragment = if slot.custom {
-        let quoted = serde_json::to_string(delta)?;
-        let open = quoted.strip_suffix('"').unwrap_or(&quoted);
-        Cow::Owned(match open.strip_prefix('"') {
-            Some(escaped) if !slot.arguments.is_empty() => escaped.to_owned(),
-            _ => format!("{{\"input\":{open}"),
-        })
+        let needs_escape = delta
+            .as_bytes()
+            .iter()
+            .any(|&b| b == b'"' || b == b'\\' || b < 0x20);
+        if !slot.arguments.is_empty() && !needs_escape {
+            Cow::Borrowed(delta)
+        } else {
+            let prefix = if slot.arguments.is_empty() {
+                "{\"input\":\""
+            } else {
+                ""
+            };
+            let mut buf = String::with_capacity(prefix.len() + delta.len() + 8);
+            buf.push_str(prefix);
+            if !needs_escape {
+                buf.push_str(delta);
+            } else {
+                append_json_escaped(&mut buf, delta);
+            }
+            Cow::Owned(buf)
+        }
     } else {
         Cow::Borrowed(delta)
     };
@@ -916,6 +914,40 @@ fn send(slot: &mut Slot, delta: &str, out: &mut Out<'_, Completion>) -> Result<(
         ..CallFragment::default()
     };
     out.fragment(Some(slot.at), fragment)
+}
+
+/// Append `text` escaped as JSON string content (without surrounding quotes),
+/// matching `serde_json::to_string` byte-for-byte.
+fn append_json_escaped(out: &mut String, text: &str) {
+    use std::fmt::Write as _;
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if let Some(chunk) = text.get(start..idx) {
+            out.push_str(chunk);
+        }
+        match esc {
+            Some(s) => out.push_str(s),
+            None => {
+                let _ = write!(out, "\\u{b:04x}");
+            }
+        }
+        start = idx + 1;
+    }
+    if let Some(tail) = text.get(start..) {
+        out.push_str(tail);
+    }
 }
 
 /// What of `arguments`, the whole JSON `slot`'s call states, the call has

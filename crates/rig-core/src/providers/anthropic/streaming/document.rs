@@ -49,7 +49,7 @@ impl Message {
     /// Append a new block to `content`, mapping its wire index to where it
     /// went for subsequent deltas. The wire index never sizes `content`.
     fn place(&mut self, index: usize, block: Map<String, Value>) {
-        if let Value::Array(content) = slot(self.message(), "content", Value::Array) {
+        if let Some(Value::Array(content)) = slot(self.message(), "content", Value::Array) {
             let position = content.len();
             content.push(Value::Object(block));
             self.positions.insert(index, position);
@@ -84,7 +84,7 @@ impl Message {
         };
         if kind == "citations_delta" {
             let citation = delta.get("citation").cloned().unwrap_or_default();
-            if let Value::Array(citations) = slot(block, "citations", Value::Array) {
+            if let Some(Value::Array(citations)) = slot(block, "citations", Value::Array) {
                 citations.push(citation);
             }
             return;

@@ -23,8 +23,11 @@ use crate::message::{
     UserContent,
 };
 use crate::operation::{Block, CallFragment, Completion, Finish};
+use crate::providers::internal::json_stream::{
+    DataUrl, JoinedCows, JoinedStrs, JsonArrayWriter, MediaUrl, estimate_history_json_bytes,
+};
 use crate::providers::internal::object;
-use crate::providers::internal::wire::classify_chat_completions_frame;
+use crate::providers::internal::wire::classify_chat_completions_value;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::wire::reply::Note;
 use crate::wire::{
@@ -33,7 +36,7 @@ use crate::wire::{
 };
 use finish::{envelope_message, finish_reason, native_finish_reason, provider_error_envelope};
 
-use super::dto::merge_fields;
+use super::dto::{merge_fields, merge_fields_excluding};
 use super::{BodyRewrite, OpenAIConfig, OutputCap, Quirks};
 
 /// The chat-completions wire: a provider configuration, a model, and the
@@ -166,6 +169,260 @@ fn user_message(messages: &mut Vec<Value>, parts: &mut Vec<Value>) {
     messages.push(object! {"role": "user", "content": content});
 }
 
+#[derive(Serialize)]
+struct ChatImageUrl<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<crate::message::ImageDetail>,
+    url: MediaUrl<'a>,
+}
+
+enum ChatFile<'a> {
+    Id {
+        file_id: &'a str,
+    },
+    Data {
+        file_data: DataUrl<'a>,
+        filename: &'static str,
+    },
+    Url {
+        file_data: &'a str,
+        filename: &'static str,
+    },
+}
+
+impl Serialize for ChatFile<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Id { file_id } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("file_id", file_id)?;
+                map.end()
+            }
+            Self::Data {
+                file_data,
+                filename,
+            } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("file_data", file_data)?;
+                map.serialize_entry("filename", filename)?;
+                map.end()
+            }
+            Self::Url {
+                file_data,
+                filename,
+            } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("file_data", file_data)?;
+                map.serialize_entry("filename", filename)?;
+                map.end()
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ChatAudio<'a> {
+    data: &'a str,
+    format: crate::message::AudioMediaType,
+}
+
+#[derive(Serialize)]
+struct ChatVideoUrl<'a> {
+    url: MediaUrl<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum ChatUserPart<'a> {
+    #[serde(rename = "text")]
+    Text { text: Cow<'a, str> },
+    #[serde(rename = "image_url")]
+    ImageUrl { image_url: ChatImageUrl<'a> },
+    #[serde(rename = "file")]
+    File { file: ChatFile<'a> },
+    #[serde(rename = "input_audio")]
+    InputAudio { input_audio: ChatAudio<'a> },
+    #[serde(rename = "video_url")]
+    VideoUrl { video_url: ChatVideoUrl<'a> },
+}
+
+fn borrowed_media_url<'a>(data: &'a Source, mime: Option<&'a str>) -> Option<MediaUrl<'a>> {
+    match (data, mime) {
+        (Source::Url(url), _) => Some(MediaUrl::Url(url.as_str())),
+        (Source::Base64(data), Some(mime)) => Some(MediaUrl::Data {
+            mime,
+            data: data.as_str(),
+        }),
+        _ => None,
+    }
+}
+
+fn chat_image_part<'a>(
+    image: &'a crate::message::Image,
+    user: bool,
+) -> Result<ChatUserPart<'a>, EncodeError> {
+    let mime = image.media_type.as_ref().map(MimeType::to_mime_type);
+    let url = borrowed_media_url(&image.data, mime).ok_or_else(|| unsendable("an image"))?;
+    let detail = match &image.detail {
+        Some(detail) => Some(detail.clone()),
+        None => user.then(Default::default),
+    };
+    Ok(ChatUserPart::ImageUrl {
+        image_url: ChatImageUrl { url, detail },
+    })
+}
+
+fn chat_user_part(part: &UserContent) -> Result<ChatUserPart<'_>, EncodeError> {
+    Ok(match part {
+        UserContent::Text(text) => ChatUserPart::Text {
+            text: Cow::Borrowed(text.text.as_str()),
+        },
+        UserContent::Image(image) => chat_image_part(image, true)?,
+        UserContent::Document(document) => {
+            let pdf = document.media_type == Some(DocumentMediaType::PDF);
+            match &document.data {
+                DocumentData::Text(text) => ChatUserPart::Text {
+                    text: Cow::Borrowed(text.as_str()),
+                },
+                DocumentData::File(Source::FileId(id)) => ChatUserPart::File {
+                    file: ChatFile::Id {
+                        file_id: id.as_str(),
+                    },
+                },
+                DocumentData::File(Source::Base64(data)) if pdf => ChatUserPart::File {
+                    file: ChatFile::Data {
+                        file_data: DataUrl {
+                            mime: "application/pdf",
+                            data: data.as_str(),
+                        },
+                        filename: "document.pdf",
+                    },
+                },
+                DocumentData::File(Source::Url(url)) if pdf => ChatUserPart::File {
+                    file: ChatFile::Url {
+                        file_data: url.as_str(),
+                        filename: "document.pdf",
+                    },
+                },
+                DocumentData::File(_) => return Err(unsendable("a document")),
+            }
+        }
+        UserContent::Audio(audio) => match &audio.data {
+            Source::Base64(data) => ChatUserPart::InputAudio {
+                input_audio: ChatAudio {
+                    data: data.as_str(),
+                    format: audio
+                        .media_type
+                        .clone()
+                        .unwrap_or(crate::message::AudioMediaType::MP3),
+                },
+            },
+            _ => return Err(unsendable("audio")),
+        },
+        UserContent::Video(video) => {
+            let mime = video.media_type.as_ref().map(MimeType::to_mime_type);
+            let url = borrowed_media_url(&video.data, mime).ok_or_else(|| unsendable("a video"))?;
+            ChatUserPart::VideoUrl {
+                video_url: ChatVideoUrl { url },
+            }
+        }
+        UserContent::ToolResult(_) => return Err(unsendable("a tool result as a content part")),
+    })
+}
+
+fn flush_chat_user(
+    out: &mut JsonArrayWriter,
+    parts: &mut Vec<ChatUserPart<'_>>,
+) -> Result<(), EncodeError> {
+    #[derive(Serialize)]
+    struct UserMsg<C: Serialize> {
+        content: C,
+        role: &'static str,
+    }
+
+    match parts.as_slice() {
+        [] => return Ok(()),
+        [ChatUserPart::Text { text }] => {
+            out.push(&UserMsg {
+                role: "user",
+                content: text.as_ref(),
+            })?;
+        }
+        slice => {
+            out.push(&UserMsg {
+                role: "user",
+                content: slice,
+            })?;
+        }
+    }
+    parts.clear();
+    Ok(())
+}
+
+fn write_chat_tool_message(
+    out: &mut JsonArrayWriter,
+    result: &ToolResult,
+    ids: &WireIds<'_>,
+    array: bool,
+) -> Result<(), EncodeError> {
+    #[derive(Serialize)]
+    struct ToolMsg<'a, C: Serialize> {
+        content: C,
+        role: &'static str,
+        tool_call_id: Cow<'a, str>,
+    }
+
+    let id = ids.spell_cow(&result.call);
+    let has_image = result
+        .content
+        .iter()
+        .any(|part| matches!(part, ToolResultContent::Image(_)));
+    if array || has_image {
+        let mut parts = Vec::with_capacity(result.content.len());
+        for part in &result.content {
+            parts.push(match part {
+                ToolResultContent::Image(image) => chat_image_part(image, false)?,
+                ToolResultContent::Text(text) => ChatUserPart::Text {
+                    text: Cow::Borrowed(text.text.as_str()),
+                },
+                ToolResultContent::Json { value } => ChatUserPart::Text {
+                    text: Cow::Owned(value.to_string()),
+                },
+            });
+        }
+        return out.push(&ToolMsg {
+            role: "tool",
+            tool_call_id: id,
+            content: parts.as_slice(),
+        });
+    }
+    if let [ToolResultContent::Text(text)] = result.content.as_slice() {
+        return out.push(&ToolMsg {
+            role: "tool",
+            tool_call_id: id,
+            content: text.text.as_str(),
+        });
+    }
+    let texts: Vec<Cow<'_, str>> = result
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ToolResultContent::Text(text) => Some(Cow::Borrowed(text.text.as_str())),
+            ToolResultContent::Json { value } => Some(Cow::Owned(value.to_string())),
+            ToolResultContent::Image(_) => None,
+        })
+        .collect();
+    out.push(&ToolMsg {
+        role: "tool",
+        tool_call_id: id,
+        content: JoinedCows {
+            parts: &texts,
+            sep: "\n",
+        },
+    })
+}
+
 impl Chat {
     /// The field every assistant message carries its reasoning under,
     /// empty when the turn has none: the dialect's own,
@@ -250,7 +507,25 @@ impl Chat {
             .filter_map(|tool| tool.at("/custom/name").and_then(Value::as_str))
             .map(str::to_owned)
             .collect();
-        let messages = self.messages(&request.chat_history, &model, &custom)?;
+        let rewrites_messages = matches!(
+            quirks.rewrite,
+            BodyRewrite::Moonshot
+                | BodyRewrite::Perplexity
+                | BodyRewrite::Mira
+                | BodyRewrite::Mistral
+        );
+        let (messages_value, answered) = if rewrites_messages {
+            let messages = self.messages(&request.chat_history, &model, &custom)?;
+            let answered = messages
+                .iter()
+                .any(|message| message.str("role") == Some("tool"));
+            (Some(Value::Array(messages)), answered)
+        } else {
+            let (messages_json, answered) =
+                self.messages_json(&request.chat_history, &model, &custom)?;
+            input.set_raw("messages", messages_json);
+            (None, answered)
+        };
 
         let mut tools: Vec<Value> = Vec::new();
         let mut tool_choice = None;
@@ -308,9 +583,6 @@ impl Chat {
             );
         }
         // Defer schemas until a tool result exists unless the dialect supports both at once.
-        let answered = messages
-            .iter()
-            .any(|message| message.str("role") == Some("tool"));
         let response_format = match request.output_schema.clone() {
             Some(schema)
                 if quirks.supports_response_format
@@ -325,13 +597,236 @@ impl Chat {
 
         Ok(crate::providers::internal::set_fields([
             ("model", Some(Value::String(model))),
-            ("messages", Some(Value::Array(messages))),
+            ("messages", messages_value),
             ("tools", (!tools.is_empty()).then_some(Value::Array(tools))),
             ("tool_choice", tool_choice),
             ("temperature", request.temperature.map(Value::from)),
             ("max_tokens", request.max_tokens.map(Value::from)),
             ("response_format", response_format),
         ]))
+    }
+
+    /// Stream the history directly as Chat Completions JSON messages without
+    /// building an intermediate `Vec<Value>`. Returns the array bytes and
+    /// whether any tool message was emitted.
+    fn messages_json(
+        &self,
+        history: &[Arc<Message>],
+        model: &str,
+        custom: &[String],
+    ) -> Result<(Vec<u8>, bool), EncodeError> {
+        #[derive(Serialize)]
+        struct SystemText<'a> {
+            text: &'a str,
+            #[serde(rename = "type")]
+            kind: &'static str,
+        }
+        #[derive(Serialize)]
+        struct SystemMsg<'a> {
+            content: [SystemText<'a>; 1],
+            role: &'static str,
+        }
+        #[derive(Serialize)]
+        struct UserTextMsg<'a> {
+            content: &'a str,
+            role: &'static str,
+        }
+
+        let ids = WireIds::for_target(history, self, model);
+        let reasoning_field = self.reasoning_field(model);
+        let mut out = JsonArrayWriter::with_capacity(estimate_history_json_bytes(history));
+        let mut answered = false;
+        let mut parts: Vec<ChatUserPart<'_>> = Vec::new();
+        for message in history {
+            match &**message {
+                Message::System { content } => {
+                    out.push(&SystemMsg {
+                        role: "system",
+                        content: [SystemText {
+                            kind: "text",
+                            text: content,
+                        }],
+                    })?;
+                }
+                Message::User { content } => {
+                    if let [UserContent::Text(text)] = content.as_slice() {
+                        out.push(&UserTextMsg {
+                            role: "user",
+                            content: text.text.as_str(),
+                        })?;
+                        continue;
+                    }
+                    parts.clear();
+                    for part in content {
+                        if let UserContent::ToolResult(result) = part {
+                            flush_chat_user(&mut out, &mut parts)?;
+                            answered = true;
+                            write_chat_tool_message(
+                                &mut out,
+                                result,
+                                &ids,
+                                self.tool_result_array_content,
+                            )?;
+                        } else {
+                            parts.push(chat_user_part(part)?);
+                        }
+                    }
+                    flush_chat_user(&mut out, &mut parts)?;
+                }
+                Message::Assistant(turn) => {
+                    self.write_assistant_json(&mut out, turn, &ids, custom, reasoning_field)?;
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(EncodeError::request(
+                "OpenAI Chat Completions request has no provider-compatible messages after \
+                 conversion",
+            ));
+        }
+        Ok((out.finish(), answered))
+    }
+
+    /// Stream one assistant turn directly to JSON when it uses no native
+    /// provider items, falling back to [`Self::assistant`] otherwise.
+    fn write_assistant_json(
+        &self,
+        out: &mut JsonArrayWriter,
+        turn: &AssistantMessage,
+        ids: &WireIds<'_>,
+        custom: &[String],
+        reasoning_field: Option<&str>,
+    ) -> Result<(), EncodeError> {
+        let simple = turn.content.iter().all(|block| match block {
+            AssistantContent::Text(_)
+            | AssistantContent::Reasoning(_)
+            | AssistantContent::ToolCall(_) => matches!(block.replay(self, ids), Replay::Rebuild),
+            AssistantContent::Opaque(opaque) => !opaque.replay,
+            AssistantContent::Image(_) => true,
+        });
+        if !simple {
+            if let Some(value) = self.assistant(turn, ids, custom, reasoning_field) {
+                out.push(&value)?;
+            }
+            return Ok(());
+        }
+
+        #[derive(Serialize)]
+        struct FunctionCall<'a> {
+            arguments: String,
+            name: &'a str,
+        }
+        #[derive(Serialize)]
+        struct CustomCall<'a> {
+            input: Cow<'a, str>,
+            name: &'a str,
+        }
+        enum SimpleCall<'a> {
+            Function {
+                function: FunctionCall<'a>,
+                id: Cow<'a, str>,
+                kind: &'static str,
+            },
+            Custom {
+                custom: CustomCall<'a>,
+                id: Cow<'a, str>,
+                kind: &'static str,
+            },
+        }
+        impl Serialize for SimpleCall<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(3))?;
+                match self {
+                    Self::Function { function, id, kind } => {
+                        map.serialize_entry("function", function)?;
+                        map.serialize_entry("id", id)?;
+                        map.serialize_entry("type", kind)?;
+                    }
+                    Self::Custom { custom, id, kind } => {
+                        map.serialize_entry("custom", custom)?;
+                        map.serialize_entry("id", id)?;
+                        map.serialize_entry("type", kind)?;
+                    }
+                }
+                map.end()
+            }
+        }
+        struct SimpleAssistant<'a> {
+            texts: &'a [&'a str],
+            reasoning: Option<(&'a str, &'a [&'a str])>,
+            calls: &'a [SimpleCall<'a>],
+        }
+        impl Serialize for SimpleAssistant<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(None)?;
+                map.serialize_entry("role", "assistant")?;
+                if !self.texts.is_empty() {
+                    map.serialize_entry(
+                        "content",
+                        &JoinedStrs {
+                            parts: self.texts,
+                            sep: "",
+                        },
+                    )?;
+                }
+                if let Some((field, parts)) = self.reasoning {
+                    map.serialize_entry(field, &JoinedStrs { parts, sep: "\n" })?;
+                }
+                if !self.calls.is_empty() {
+                    map.serialize_entry("tool_calls", self.calls)?;
+                }
+                map.end()
+            }
+        }
+
+        let mut texts: Vec<&str> = Vec::new();
+        let mut reasoning: Vec<&str> = Vec::new();
+        let mut calls: Vec<SimpleCall<'_>> = Vec::new();
+        for block in &turn.content {
+            match block {
+                AssistantContent::Text(block) if !block.text.is_empty() => {
+                    texts.push(block.text.as_str());
+                }
+                AssistantContent::Reasoning(block) if reasoning_field.is_some() => {
+                    reasoning.push(block.text.as_str());
+                }
+                AssistantContent::ToolCall(call) => {
+                    let name = call.function.name.as_str();
+                    let id = ids.spell_cow(&call.id);
+                    if custom.iter().any(|tool| tool == name) {
+                        let input = match call.function.arguments.get("input") {
+                            Some(Value::String(input)) => Cow::Borrowed(input.as_str()),
+                            Some(input) => Cow::Owned(input.to_string()),
+                            None => Cow::Borrowed(""),
+                        };
+                        calls.push(SimpleCall::Custom {
+                            kind: "custom",
+                            id,
+                            custom: CustomCall { name, input },
+                        });
+                    } else {
+                        let arguments =
+                            serde_json::to_string(&call.function.arguments).unwrap_or_default();
+                        calls.push(SimpleCall::Function {
+                            kind: "function",
+                            id,
+                            function: FunctionCall { name, arguments },
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if texts.is_empty() && calls.is_empty() {
+            return Ok(());
+        }
+        out.push(&SimpleAssistant {
+            texts: &texts,
+            reasoning: reasoning_field.map(|field| (field, reasoning.as_slice())),
+            calls: &calls,
+        })
     }
 
     /// The history as Chat messages, each call and result spelled by one
@@ -1193,12 +1688,13 @@ enum Writing {
 
 /// A tool call the reply has open: its writer index, the id it states,
 /// whether its kind is one rig cannot answer (an opaque item), and the
-/// function arguments streamed so far.
+/// function arguments streamed so far with an incremental completeness tracker.
 struct OpenCall {
     at: usize,
     id: Option<String>,
     opaque: bool,
     arguments: String,
+    completeness: crate::json_utils::ObjectCompleteness,
 }
 
 /// The chat-completions decoder: one state machine for a whole reply and a
@@ -1550,7 +2046,7 @@ impl ChatDecoder {
             .and_then(|index| usize::try_from(index).ok());
         let arguments = call
             .at("/function/arguments")
-            .map(crate::json_utils::value_to_json_string);
+            .map(crate::json_utils::value_to_json_cow);
         let name = call
             .at("/function/name")
             .or_else(|| call.at("/custom/name"))
@@ -1565,18 +2061,25 @@ impl ChatDecoder {
                     .iter()
                     .find(|open| open.id.as_deref() == Some(id)),
                 None => self.calls.last().filter(|open| {
-                    open.opaque || !crate::json_utils::is_whole_object(&open.arguments) || !starts
+                    open.opaque
+                        || !open.completeness.is_candidate()
+                        || !crate::json_utils::is_whole_object(&open.arguments)
+                        || !starts
                 }),
             }
             .map_or_else(|| out.fresh_index(), |open| open.at),
         };
         let opaque = match self.calls.iter_mut().find(|open| open.at == at) {
             Some(open) => {
-                if id.is_some() {
-                    open.id.clone_from(&id);
+                if let Some(new_id) = id.as_deref()
+                    && open.id.as_deref() != Some(new_id)
+                {
+                    open.id = Some(new_id.to_owned());
                 }
-                open.arguments
-                    .push_str(arguments.as_deref().unwrap_or_default());
+                if let Some(fragment) = arguments.as_deref() {
+                    open.arguments.push_str(fragment);
+                    open.completeness.push(fragment);
+                }
                 open.opaque
             }
             None => {
@@ -1584,11 +2087,15 @@ impl ChatDecoder {
                 if opaque {
                     out.open(at, Block::Opaque { replay: false }, Value::Null)?;
                 }
+                let args = arguments.as_deref().unwrap_or_default();
+                let mut completeness = crate::json_utils::ObjectCompleteness::default();
+                completeness.push(args);
                 self.calls.push(OpenCall {
                     at,
-                    id: id.clone(),
+                    id: id.as_deref().map(str::to_owned),
                     opaque,
-                    arguments: arguments.clone().unwrap_or_default(),
+                    arguments: args.to_owned(),
+                    completeness,
                 });
                 opaque
             }
@@ -1608,9 +2115,8 @@ impl ChatDecoder {
                 *item = Value::Object(Map::new());
             }
             if let (Value::Object(item), Some(fields)) = (item, call.as_object()) {
-                merge_fields(item, fields);
                 // The index orders the stream; the call it assembles has none.
-                remove_preserving_order(item, "index");
+                merge_fields_excluding(item, fields, "index");
             }
         })
     }
@@ -1843,7 +2349,7 @@ impl Decoder<Completion> for ChatDecoder {
         // The in-band error envelope arrives with a 200 status and is this
         // wire's own terminal failure, whatever else the frame is.
         let envelope = |value: &Value| provider_error_envelope(value, &data);
-        match classify_chat_completions_frame::<Value>(&data) {
+        match classify_chat_completions_value(&data) {
             WireEvent::Known(frame) => WireEvent::Known(match envelope(&frame) {
                 Some(error) => ChatEvent::Failure(error),
                 None => Self::chunk_or_whole(frame),
@@ -1918,16 +2424,22 @@ impl Decoder<Completion> for ChatDecoder {
 /// unreported; and the reasoning count is left out where the dialect's
 /// cannot be trusted ([`Quirks::reliable_reasoning_count`]).
 fn normalized_usage(usage: &Value, quirks: &Quirks) -> crate::completion::Usage {
-    let count = |pointer: &str| usage.at(pointer).and_then(Value::as_u64);
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
     let detail = |object: &str, key: &str| {
-        count(&format!("/{object}/{key}")).or(usage.obj(object).map(|_| 0))
+        usage
+            .obj(object)
+            .map(|details| details.get(key).and_then(Value::as_u64).unwrap_or(0))
     };
     let (prompt, completion, total) = (
-        count("/prompt_tokens"),
-        count("/completion_tokens"),
-        count("/total_tokens"),
+        count("prompt_tokens"),
+        count("completion_tokens"),
+        count("total_tokens"),
     );
-    let audio = count("/prompt_tokens_details/audio_tokens").unwrap_or(0);
+    let audio = usage
+        .obj("prompt_tokens_details")
+        .and_then(|details| details.get("audio_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let input = prompt.map(|prompt| {
         let beside = prompt.saturating_add(audio);
         let accounted = beside.saturating_add(completion.unwrap_or(0));
@@ -1943,9 +2455,12 @@ fn normalized_usage(usage: &Value, quirks: &Quirks) -> crate::completion::Usage 
             .or_else(|| total.map(|total| total.saturating_sub(input.unwrap_or(0)))),
         total_tokens: total,
         cached_input_tokens: detail("prompt_tokens_details", "cached_tokens")
-            .or(count("/num_cached_tokens"))
-            .or(count("/prompt_cache_hit_tokens")),
-        cache_creation_input_tokens: count("/prompt_tokens_details/cache_write_tokens"),
+            .or(count("num_cached_tokens"))
+            .or(count("prompt_cache_hit_tokens")),
+        cache_creation_input_tokens: usage
+            .obj("prompt_tokens_details")
+            .and_then(|details| details.get("cache_write_tokens"))
+            .and_then(Value::as_u64),
         reasoning_tokens: detail("completion_tokens_details", "reasoning_tokens")
             .filter(|_| quirks.reliable_reasoning_count),
         ..Default::default()

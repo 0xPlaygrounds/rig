@@ -358,21 +358,126 @@ pub fn file_change(path: &str, before: Option<&str>, after: Option<&str>) -> Fil
     change
 }
 
+/// Whether `bytes` contains any `\r` not immediately followed by `\n`.
+fn has_lone_cr(bytes: &[u8]) -> bool {
+    memchr::memchr_iter(b'\r', bytes).any(|at| bytes.get(at + 1) != Some(&b'\n'))
+}
+
+/// Byte length of the longest common prefix of `a` and `b`.
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let mut len = 0usize;
+    for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        if ca != cb {
+            break;
+        }
+        len += 8;
+    }
+    let ra = a.get(len..).unwrap_or_default();
+    let rb = b.get(len..).unwrap_or_default();
+    len + ra.iter().zip(rb).take_while(|(x, y)| x == y).count()
+}
+
+/// Byte length of the longest common suffix of `a` and `b`.
+fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
+    let mut len = 0usize;
+    for (ca, cb) in a.rchunks_exact(8).zip(b.rchunks_exact(8)) {
+        if ca != cb {
+            break;
+        }
+        len += 8;
+    }
+    let ra = a.get(..a.len().saturating_sub(len)).unwrap_or_default();
+    let rb = b.get(..b.len().saturating_sub(len)).unwrap_or_default();
+    len + ra
+        .iter()
+        .rev()
+        .zip(rb.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// Trim identical leading and trailing `\n`-terminated lines outside a 3-line
+/// context margin around the changed span, returning `(a_mid, b_mid, skipped_lines)`.
+fn trim_unchanged_lines<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str, usize) {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if has_lone_cr(ab) || has_lone_cr(bb) {
+        return (a, b, 0);
+    }
+    let p = common_prefix_len(ab, bb);
+    // Keep at least 3 full lines of context before the first differing line.
+    let prefix_cut = {
+        let mut cut = p;
+        let mut found = 0usize;
+        while found < 4 {
+            match ab.get(..cut).and_then(|head| memchr::memrchr(b'\n', head)) {
+                Some(nl) => {
+                    cut = nl;
+                    found += 1;
+                }
+                None => {
+                    cut = 0;
+                    break;
+                }
+            }
+        }
+        if found == 4 { cut + 1 } else { 0 }
+    };
+    let prefix_lines = if prefix_cut == 0 {
+        0
+    } else {
+        ab.get(..prefix_cut)
+            .map_or(0, |head| memchr::memchr_iter(b'\n', head).count())
+    };
+    let a_tail = a.get(prefix_cut..).unwrap_or_default();
+    let b_tail = b.get(prefix_cut..).unwrap_or_default();
+    let s = common_suffix_len(a_tail.as_bytes(), b_tail.as_bytes());
+    let suf = a_tail
+        .as_bytes()
+        .get(a_tail.len().saturating_sub(s)..)
+        .unwrap_or_default();
+    // Keep at least 3 full lines of context after the last differing line.
+    let drop_suffix = memchr::memchr_iter(b'\n', suf)
+        .nth(3)
+        .and_then(|nl| suf.len().checked_sub(nl + 1))
+        .unwrap_or(0);
+    let a_mid = a_tail
+        .get(..a_tail.len().saturating_sub(drop_suffix))
+        .unwrap_or_default();
+    let b_mid = b_tail
+        .get(..b_tail.len().saturating_sub(drop_suffix))
+        .unwrap_or_default();
+    (a_mid, b_mid, prefix_lines)
+}
+
 /// [`file_change`] without the text before and the states, for a caller
 /// that has them.
 pub(crate) fn diff(path: &str, before: Option<&str>, after: Option<&str>) -> FileChange {
+    let (a, b) = (before.unwrap_or_default(), after.unwrap_or_default());
+    if a == b {
+        return match (before, after) {
+            (_, None) => FileChange::deleted(path, 0),
+            (None, Some(_)) => FileChange::created(path, 0),
+            (Some(_), Some(_)) => FileChange::modified(path, 0, 0),
+        };
+    }
+    let (a_mid, b_mid, line_offset) = match (before, after) {
+        (Some(a), Some(b)) => trim_unchanged_lines(a, b),
+        _ => (a, b, 0),
+    };
     // Past the deadline the diff is still exact, only less minimal.
     let diff = similar::TextDiff::configure()
         .timeout(Duration::from_millis(100))
-        .diff_lines(before.unwrap_or_default(), after.unwrap_or_default());
-    let hunks: Vec<Hunk> = diff
-        .grouped_ops(3)
-        .iter()
-        .filter_map(|ops| hunk(&diff, ops))
-        .collect();
-    let lines = hunks.iter().flat_map(|hunk| &hunk.lines);
-    let counted = |sign| lines.clone().filter(|line| line.sign() == sign).count();
-    let (added, removed) = (counted('+'), counted('-'));
+        .diff_lines(a_mid, b_mid);
+    let groups = diff.grouped_ops(3);
+    let mut hunks = Vec::with_capacity(groups.len());
+    let (mut added, mut removed) = (0usize, 0usize);
+    for ops in &groups {
+        if let Some((built, hunk_added, hunk_removed)) = hunk(&diff, ops, line_offset) {
+            added += hunk_added;
+            removed += hunk_removed;
+            hunks.push(built);
+        }
+    }
     let mut change = match (before, after) {
         (_, None) => FileChange::deleted(path, removed),
         (None, Some(_)) => FileChange::created(path, added),
@@ -382,29 +487,56 @@ pub(crate) fn diff(path: &str, before: Option<&str>, after: Option<&str>) -> Fil
     change
 }
 
-/// The hunk `ops`, a group of [`similar::TextDiff::grouped_ops`], spans.
-fn hunk(diff: &similar::TextDiff<'_, '_, str>, ops: &[similar::DiffOp]) -> Option<Hunk> {
+/// The hunk `ops`, a group of [`similar::TextDiff::grouped_ops`], spans,
+/// together with its added and removed line counts.
+fn hunk(
+    diff: &similar::TextDiff<'_, '_, str>,
+    ops: &[similar::DiffOp],
+    line_offset: usize,
+) -> Option<(Hunk, usize, usize)> {
     let (first, last) = (ops.first()?, ops.last()?);
     let span = |start: usize, end: usize| Lines {
-        start: start + 1,
+        start: start + line_offset + 1,
         count: end.saturating_sub(start),
     };
-    let lines = ops
+    let capacity: usize = ops
         .iter()
-        .flat_map(|op| diff.iter_changes(op))
-        .map(|change| {
+        .map(|op| match *op {
+            similar::DiffOp::Equal { len, .. }
+            | similar::DiffOp::Delete { old_len: len, .. }
+            | similar::DiffOp::Insert { new_len: len, .. } => len,
+            similar::DiffOp::Replace {
+                old_len, new_len, ..
+            } => old_len.saturating_add(new_len),
+        })
+        .sum();
+    let mut lines = Vec::with_capacity(capacity);
+    let (mut added, mut removed) = (0usize, 0usize);
+    for op in ops {
+        for change in diff.iter_changes(op) {
             let text = change.value().to_owned();
-            match change.tag() {
+            lines.push(match change.tag() {
                 similar::ChangeTag::Equal => HunkLine::Same(text),
-                similar::ChangeTag::Delete => HunkLine::Removed(text),
-                similar::ChangeTag::Insert => HunkLine::Added(text),
-            }
-        });
-    Some(Hunk {
-        old: span(first.old_range().start, last.old_range().end),
-        new: span(first.new_range().start, last.new_range().end),
-        lines: lines.collect(),
-    })
+                similar::ChangeTag::Delete => {
+                    removed += 1;
+                    HunkLine::Removed(text)
+                }
+                similar::ChangeTag::Insert => {
+                    added += 1;
+                    HunkLine::Added(text)
+                }
+            });
+        }
+    }
+    Some((
+        Hunk {
+            old: span(first.old_range().start, last.old_range().end),
+            new: span(first.new_range().start, last.new_range().end),
+            lines,
+        },
+        added,
+        removed,
+    ))
 }
 
 /// What a file held before a tool changed it.

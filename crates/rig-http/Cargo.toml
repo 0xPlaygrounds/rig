@@ -20,6 +20,7 @@ bytes = { workspace = true }
 futures = { workspace = true }
 futures-timer = { workspace = true }
 http = { workspace = true }
+memchr = { workspace = true }
 mime = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }

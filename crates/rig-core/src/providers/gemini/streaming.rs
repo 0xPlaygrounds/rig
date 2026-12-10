@@ -81,7 +81,9 @@ impl Decoder<Completion> for GenerateContentDecoder {
     type Event = GenerateContentChunk;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<GenerateContentChunk> {
-        match wire::classify_marker_keyed_frame(&frame.as_str(), RECOGNIZABLE_CHUNK_KEYS) {
+        match wire::classify_marker_keyed_map(&frame.as_str(), RECOGNIZABLE_CHUNK_KEYS)
+            .map(GenerateContentChunk)
+        {
             chunk @ WireEvent::Known(_) => chunk,
             // ID-only metadata must not create an unknown-content truncation tail.
             _ if Self::is_analysis_only(&frame) => {
@@ -100,7 +102,10 @@ impl Decoder<Completion> for GenerateContentDecoder {
         // The parts move into their blocks; the rest of the chunk is read
         // in place.
         let parts = data
-            .pointer_mut("/candidates/0/content/parts")
+            .get_mut("candidates")
+            .and_then(|c| c.get_mut(0))
+            .and_then(|c| c.get_mut("content"))
+            .and_then(|c| c.get_mut("parts"))
             .map(Value::take);
         // Gemini repeats both on every chunk. Record a value when it changes:
         // every span record counts against the exporter's attribute limit.

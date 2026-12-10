@@ -48,3 +48,16 @@ fn an_image_costs_about_twelve_hundred_tokens() {
 fn a_large_byte_length_rounds_up() {
     assert_eq!(bytes_to_tokens((1 << 24) + 1), 4_194_305);
 }
+
+#[test]
+fn value_json_len_matches_serializer_bytes() {
+    let controls: String = (0u8..=0x1F).map(char::from).collect();
+    let value = serde_json::json!({
+        "null": null,
+        "bools": [true, false],
+        "nums": [0, -42, 12.5],
+        "text": format!("héllo 🚀 {controls} \"q\" \\s\n\t"),
+        "empty": [{}, []],
+    });
+    assert_eq!(value_json_len(&value), json_len(&value));
+}

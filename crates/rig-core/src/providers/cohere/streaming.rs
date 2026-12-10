@@ -173,10 +173,29 @@ impl ChatDecoder {
         let Some(text) = delta.get(key).and_then(Value::as_str) else {
             return Ok(());
         };
+        self.append_field(index, key, text, out)
+    }
+
+    /// Push `text` to the open block at `index` and append it to `item[key]`
+    /// in place without allocating an intermediate delta map.
+    fn append_field(
+        &self,
+        index: usize,
+        key: &str,
+        text: &str,
+        out: &mut Out<'_, Completion>,
+    ) -> Result<(), ProviderError> {
         out.push(index, text)?;
-        let delta = Map::from_iter([(key.to_owned(), Value::from(text))]);
         out.edit(index, |item| {
-            crate::operation::completion::merge(item, &delta)
+            let Some(map) = item.as_object_mut() else {
+                return;
+            };
+            match map.get_mut(key) {
+                Some(Value::String(existing)) => existing.push_str(text),
+                _ => {
+                    map.insert(key.to_owned(), Value::from(text));
+                }
+            }
         })
     }
 
@@ -188,8 +207,7 @@ impl ChatDecoder {
             let item = json!({"type": PLAN, PLAN: ""});
             out.open(PLAN_INDEX, Block::Reasoning { redacted: false }, item)?;
         }
-        let delta = Map::from_iter([(PLAN.to_owned(), Value::from(text))]);
-        self.grow(PLAN_INDEX, &delta, out)
+        self.append_field(PLAN_INDEX, PLAN, text, out)
     }
 
     /// Open the tool call at `index` from its stated id, name and the

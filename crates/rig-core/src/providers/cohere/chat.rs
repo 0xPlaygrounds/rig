@@ -236,7 +236,9 @@ impl NativeChat {
                     item.entry("type")
                         .or_insert_with(|| Value::from("function"));
                     item.insert("id".to_owned(), Value::String(ids.spell(&call.id)));
-                    if let Value::Object(function) = slot(&mut item, "function", Value::Object) {
+                    if let Some(Value::Object(function)) =
+                        slot(&mut item, "function", Value::Object)
+                    {
                         function
                             .insert("name".to_owned(), Value::from(call.function.name.as_str()));
                         function.insert(

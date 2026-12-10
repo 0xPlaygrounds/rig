@@ -129,6 +129,8 @@ impl StopReason {
     }
 }
 
+mod fnv_json;
+
 /// A 64-bit FNV-1a hash of a value's JSON serialization with every object's
 /// keys in sorted order and every whole number written as an integer, so a
 /// store that reorders keys (Postgres `jsonb`, sorted-key dumps) or writes
@@ -139,7 +141,15 @@ pub struct Fingerprint(u64);
 
 impl Serialize for Fingerprint {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format!("{:016x}", self.0))
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [b'0'; 16];
+        for (idx, slot) in buf.iter_mut().enumerate() {
+            let shift = (15 - idx) * 4;
+            let nibble = ((self.0 >> shift) & 0x0f) as usize;
+            *slot = HEX.get(nibble).copied().unwrap_or(b'0');
+        }
+        let text = std::str::from_utf8(&buf).unwrap_or("0000000000000000");
+        serializer.serialize_str(text)
     }
 }
 
@@ -152,41 +162,22 @@ impl<'de> Deserialize<'de> for Fingerprint {
     }
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
 impl Fingerprint {
     /// The fingerprint of `value`'s JSON bytes, keys sorted and whole
     /// numbers as integers.
     pub fn of(value: &impl Serialize) -> Self {
         // Message types always serialize; a failure would only leave a
         // fingerprint no native item matches, which replays canonically.
-        serde_json::to_value(value).map_or(Self(FNV_OFFSET), |v| Self::of_canonical(&Canonical(&v)))
+        serde_json::to_value(value).map_or(Self(fnv_json::FNV_OFFSET), |v| {
+            Self::of_canonical(&Canonical(&v))
+        })
     }
 
     /// The fingerprint of `value` hashed exactly as it serializes: every
     /// JSON object inside must already be canonical (wrapped in
     /// [`Canonical`], or with sorted keys and no floats).
     pub(crate) fn of_canonical(value: &impl Serialize) -> Self {
-        let mut hash = Fnv(FNV_OFFSET);
-        let _ = serde_json::to_writer(&mut hash, value);
-        Self(hash.0)
-    }
-}
-
-/// FNV-1a over the bytes written to it.
-struct Fnv(u64);
-
-impl std::io::Write for Fnv {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        Self(fnv_json::hash_json(value))
     }
 }
 
@@ -197,8 +188,41 @@ pub(crate) struct Canonical<'a, T: ?Sized>(pub(crate) &'a T);
 
 impl Serialize for Canonical<'_, serde_json::Map<String, serde_json::Value>> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = self.0.len();
+        if len <= 1
+            || self
+                .0
+                .keys()
+                .zip(self.0.keys().skip(1))
+                .all(|(left, right)| left <= right)
+        {
+            return serializer
+                .collect_map(self.0.iter().map(|(key, value)| (key, Canonical(value))));
+        }
+        if len <= 4 {
+            let mut stack = [("", &serde_json::Value::Null); 4];
+            for (slot, (key, value)) in stack.iter_mut().zip(self.0.iter()) {
+                *slot = (key.as_str(), value);
+            }
+            if let Some(fields) = stack.get_mut(..len) {
+                fields.sort_unstable_by_key(|(left, _)| *left);
+                return serializer
+                    .collect_map(fields.iter().map(|(key, value)| (*key, Canonical(*value))));
+            }
+        }
+        if len <= 16 {
+            let mut stack = [("", &serde_json::Value::Null); 16];
+            for (slot, (key, value)) in stack.iter_mut().zip(self.0.iter()) {
+                *slot = (key.as_str(), value);
+            }
+            if let Some(fields) = stack.get_mut(..len) {
+                fields.sort_unstable_by_key(|(left, _)| *left);
+                return serializer
+                    .collect_map(fields.iter().map(|(key, value)| (*key, Canonical(*value))));
+            }
+        }
         let mut fields: Vec<_> = self.0.iter().collect();
-        fields.sort_by_key(|(left, _)| *left);
+        fields.sort_unstable_by_key(|(left, _)| *left);
         serializer.collect_map(
             fields
                 .into_iter()
@@ -214,14 +238,25 @@ impl Serialize for Canonical<'_, serde_json::Value> {
             serde_json::Value::Array(values) => {
                 serializer.collect_seq(values.iter().map(Canonical))
             }
-            serde_json::Value::Number(number) => match number
-                .as_f64()
-                .filter(|float| number.is_f64() && float.fract() == 0.0)
-                .and_then(|float| format!("{float:.0}").parse::<serde_json::Number>().ok())
-            {
-                Some(whole) => whole.serialize(serializer),
-                None => number.serialize(serializer),
-            },
+            serde_json::Value::Number(number) => {
+                if number.is_f64()
+                    && let Some(float) = number.as_f64()
+                    && float.fract() == 0.0
+                {
+                    if float.is_sign_positive()
+                        && (0.0..18_446_744_073_709_551_616.0).contains(&float)
+                    {
+                        return serializer.serialize_u64(float as u64);
+                    }
+                    if (-9_223_372_036_854_775_808.0..0.0).contains(&float) {
+                        return serializer.serialize_i64(float as i64);
+                    }
+                    if let Ok(whole) = format!("{float:.0}").parse::<serde_json::Number>() {
+                        return whole.serialize(serializer);
+                    }
+                }
+                number.serialize(serializer)
+            }
             value => value.serialize(serializer),
         }
     }
@@ -344,7 +379,25 @@ pub(super) fn matches_baseline(saved: &serde_json::Value, current: &serde_json::
                 number
                     .as_f64()
                     .filter(|value| value.fract() == 0.0)
-                    .is_some_and(|value| format!("{value:.0}") == integer)
+                    .is_some_and(|value| {
+                        if value.is_sign_positive()
+                            && (0.0..18_446_744_073_709_551_616.0).contains(&value)
+                        {
+                            let mut buf = [0u8; 20];
+                            fnv_json::format_u64(value as u64, &mut buf) == integer.as_bytes()
+                        } else if (-9_223_372_036_854_775_808.0..0.0).contains(&value) {
+                            let mut buf = [0u8; 21];
+                            fnv_json::format_i64(value as i64, &mut buf) == integer.as_bytes()
+                        } else {
+                            format!("{value:.0}") == integer
+                        }
+                    })
+            } else if let Some(u) = number.as_u64() {
+                let mut buf = [0u8; 20];
+                fnv_json::format_u64(u, &mut buf) == integer.as_bytes()
+            } else if let Some(i) = number.as_i64() {
+                let mut buf = [0u8; 21];
+                fnv_json::format_i64(i, &mut buf) == integer.as_bytes()
             } else {
                 number.to_string() == integer
             }

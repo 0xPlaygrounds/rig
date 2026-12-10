@@ -123,19 +123,17 @@ impl Operation for Completion {
         crate::completion::options::check(target, &mut request)?;
         // Message cache points name the history as written; they are moved
         // with it once it is adapted.
-        let written = request.cache_points.iter().any(|point| {
+        let has_message_cache_points = request.cache_points.iter().any(|point| {
             matches!(
                 point,
                 crate::completion::CachePoint::Messages(_)
                     | crate::completion::CachePoint::Within { .. }
             )
         });
-        let written = written.then(|| {
-            let documents = (!target.takes_documents())
-                .then(|| request.normalized_documents())
-                .flatten();
-            (request.chat_history.clone(), documents)
-        });
+        let mut documents = (!target.takes_documents())
+            .then(|| request.normalized_documents())
+            .flatten();
+        let written = has_message_cache_points.then(|| request.chat_history.clone());
         let stored = target.continues_stored(&request);
         let model = request.model.as_deref().unwrap_or(target.model());
         // Only a target that binds items to the context reads it.
@@ -154,8 +152,13 @@ impl Operation for Completion {
         // itself.
         let mut history = std::mem::take(&mut request.chat_history);
         if !target.takes_documents() {
-            if let Some(documents) = request.normalized_documents() {
-                crate::completion::request::insert_after_leading_system(&mut history, documents);
+            let docs = if has_message_cache_points {
+                documents.clone()
+            } else {
+                documents.take()
+            };
+            if let Some(docs) = docs {
+                crate::completion::request::insert_after_leading_system(&mut history, docs);
             }
             request.documents.clear();
         }
@@ -165,7 +168,7 @@ impl Operation for Completion {
         let memo = kept.as_deref_mut().unwrap_or(&mut fresh);
         let adapted = crate::completion::history::adapt_for(history, target, &shape, memo);
         drop(kept);
-        if let Some((written, documents)) = written {
+        if let Some(written) = written {
             request.cache_points = crate::completion::history::cache_points(
                 &request.cache_points,
                 &written,
@@ -371,15 +374,31 @@ impl Body {
 }
 
 /// A tool call's argument text as it arrives.
-#[derive(Default)]
 struct Arguments {
     text: String,
     /// How many bytes of `text` the stream has carried.
     streamed: usize,
     overflowed: bool,
+    /// False once `text` can no longer be a prefix of a gateway's literal
+    /// `null` placeholder, avoiding repeated full-buffer `.trim()` scans.
+    maybe_null: bool,
+    completeness: crate::json_utils::ObjectCompleteness,
     /// Arguments the provider announced when the call opened, used only
     /// when no fragment arrives.
     announced: Option<serde_json::Value>,
+}
+
+impl Default for Arguments {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            streamed: 0,
+            overflowed: false,
+            maybe_null: true,
+            completeness: crate::json_utils::ObjectCompleteness::default(),
+            announced: None,
+        }
+    }
 }
 
 /// The most argument bytes one call accumulates.
@@ -390,14 +409,28 @@ impl Arguments {
     fn push(&mut self, fragment: &str) -> bool {
         // Some OpenAI-compatible gateways send a literal `null` before the
         // real fragments; a non-blank fragment supersedes it.
-        if self.text.trim() == "null" && !fragment.trim().is_empty() {
+        if self.maybe_null && self.text.trim() == "null" && !fragment.trim().is_empty() {
             self.text.clear();
+            self.completeness = crate::json_utils::ObjectCompleteness::default();
         }
         if self.text.len().saturating_add(fragment.len()) > MAX_TOOL_INPUT_BYTES {
             return !std::mem::replace(&mut self.overflowed, true);
         }
         self.text.push_str(fragment);
+        self.completeness.push(fragment);
+        if self.maybe_null && !"null".starts_with(self.text.trim()) {
+            self.maybe_null = false;
+        }
         false
+    }
+
+    /// Replace the accumulated argument text with a provider-restated value.
+    fn restate(&mut self, text: &str, started: bool) {
+        text.clone_into(&mut self.text);
+        // A call not yet started streams the restated text whole.
+        self.streamed = if started { text.len() } else { 0 };
+        self.maybe_null = "null".starts_with(self.text.trim());
+        self.completeness.reset(&self.text);
     }
 
     /// The call to `name` these arguments make: the announced ones when no
@@ -419,7 +452,7 @@ impl Arguments {
     /// that may still be a gateway's placeholder `null` waits, since the
     /// first real fragment replaces it.
     fn unstreamed(&mut self) -> Option<String> {
-        if "null".starts_with(self.text.trim()) {
+        if self.maybe_null && "null".starts_with(self.text.trim()) {
             return None;
         }
         let fragment = self.text.get(self.streamed..)?;
@@ -433,7 +466,9 @@ impl Arguments {
 
     /// Whether the text is a complete JSON object.
     fn complete(&self) -> bool {
-        !self.overflowed && crate::json_utils::is_whole_object(&self.text)
+        !self.overflowed
+            && self.completeness.is_candidate()
+            && crate::json_utils::is_whole_object(&self.text)
     }
 }
 
@@ -1455,9 +1490,7 @@ impl<'id> Out<'id, Completion> {
         match &mut draft.body {
             Body::Text(body) | Body::Reasoning { text: body, .. } => text.clone_into(body),
             Body::Call { arguments, .. } => {
-                text.clone_into(&mut arguments.text);
-                // A call not yet started streams the restated text whole.
-                arguments.streamed = if draft.started { text.len() } else { 0 };
+                arguments.restate(text, draft.started);
             }
             Body::Image(_) | Body::Opaque { .. } => {}
         }
@@ -1554,7 +1587,9 @@ impl<'id> Out<'id, Completion> {
                 "the reply sent a call fragment for item {index}, which is not a call"
             )));
         };
-        if let Some(call_id) = fragment.id.filter(|id| stated(id)) {
+        if let Some(call_id) = fragment.id.filter(|id| stated(id))
+            && id.as_ref().map(CallId::wire).as_deref() != Some(call_id)
+        {
             *id = Some(CallId::from_wire(call_id));
         }
         // A call keeps the first name it is given, so the tool its start

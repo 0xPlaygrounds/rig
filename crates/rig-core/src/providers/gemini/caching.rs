@@ -30,6 +30,7 @@
 //! which has no explicit caching, Vertex AI, `rig-gemini-grpc` or
 //! hosted-tool parts.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,7 +41,6 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use super::completion::{CACHED_CONTENT, SYSTEM_INSTRUCTION, TOOL_CONFIG};
-use crate::json_utils::remove_preserving_order;
 
 /// Unix seconds.
 #[cfg(not(target_family = "wasm"))]
@@ -563,43 +563,106 @@ pub(crate) struct Parsed {
 /// sets a prefix field in both of its spellings, which only the provider
 /// can choose between.
 pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed> {
-    // A repeated key keeps its first place and its last value, as `IndexMap::insert` does.
-    let members: IndexMap<String, Box<RawValue>> = serde_json::from_slice(bytes).ok()?;
-    let mut parsed = Parsed {
-        rest: Vec::new(),
-        prefix: [None, None, None],
-        contents: Vec::new(),
-        has_cached_content: false,
-    };
-    for (key, value) in members {
-        if key == "contents" {
-            parsed.contents = serde_json::from_str(value.get()).ok()?;
-        } else if let Some(slot) = PREFIX_KEYS
-            .iter()
-            .position(|spellings| spellings.contains(&key.as_str()))
-        {
-            if value.get() != "null"
-                && let Some(field) = parsed.prefix.get_mut(slot)
-                && field.replace(value).is_some()
-            {
-                return None;
+    use serde::de::{Deserializer, MapAccess, Visitor};
+
+    struct BodyVisitor;
+
+    impl<'de> Visitor<'de> for BodyVisitor {
+        type Value = Option<Parsed>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a generateContent JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut rest_idx: HashMap<String, usize> = HashMap::new();
+            let mut rest: Vec<(String, Box<RawValue>)> = Vec::new();
+            let mut prefix: [Option<Box<RawValue>>; 3] = [None, None, None];
+            let mut prefix_key: [Option<String>; 3] = [None, None, None];
+            let mut contents: Vec<Box<RawValue>> = Vec::new();
+            let mut has_cached_content = false;
+            let mut invalid = false;
+
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "contents" {
+                    let parsed_contents: Vec<Box<RawValue>> = map.next_value()?;
+                    contents = parsed_contents;
+                } else if let Some(slot) = PREFIX_KEYS
+                    .iter()
+                    .position(|spellings| spellings.contains(&key.as_str()))
+                {
+                    let value: Box<RawValue> = map.next_value()?;
+                    if value.get() != "null" {
+                        if let Some(prev_key) = prefix_key.get(slot).and_then(Option::as_deref) {
+                            if prev_key != key.as_str() {
+                                invalid = true;
+                            }
+                        } else if let Some(slot_key) = prefix_key.get_mut(slot) {
+                            *slot_key = Some(key);
+                        }
+                        if let Some(field) = prefix.get_mut(slot) {
+                            *field = Some(value);
+                        }
+                    } else if prefix_key
+                        .get(slot)
+                        .and_then(Option::as_deref)
+                        .is_some_and(|prev| prev == key.as_str())
+                    {
+                        if let Some(field) = prefix.get_mut(slot) {
+                            *field = None;
+                        }
+                        if let Some(slot_key) = prefix_key.get_mut(slot) {
+                            *slot_key = None;
+                        }
+                    }
+                } else {
+                    let value: Box<RawValue> = map.next_value()?;
+                    if let Some(&at) = rest_idx.get(key.as_str()) {
+                        if let Some((_, existing)) = rest.get_mut(at) {
+                            *existing = value;
+                        }
+                    } else {
+                        let at = rest.len();
+                        rest_idx.insert(key.clone(), at);
+                        rest.push((key, value));
+                    }
+                }
             }
-        } else {
-            if CACHED_CONTENT.contains(&key.as_str()) && value.get() != "null" {
-                parsed.has_cached_content = true;
+            if invalid {
+                return Ok(None);
             }
-            parsed.rest.push((key, value));
+            for (key, value) in &rest {
+                if CACHED_CONTENT.contains(&key.as_str()) && value.get() != "null" {
+                    has_cached_content = true;
+                }
+            }
+            Ok(Some(Parsed {
+                rest,
+                prefix,
+                contents,
+                has_cached_content,
+            }))
         }
     }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let parsed = de.deserialize_map(BodyVisitor).ok()??;
+    de.end().ok()?;
     Some(parsed)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
+fn hex_32(bytes: &[u8; 32]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(hi) = out.get_mut(i * 2) {
+            *hi = *LUT.get(usize::from(b >> 4)).unwrap_or(&b'0');
+        }
+        if let Some(lo) = out.get_mut(i * 2 + 1) {
+            *lo = *LUT.get(usize::from(b & 0x0f)).unwrap_or(&b'0');
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// What the book reads off a body, before it takes its lock.
@@ -622,20 +685,144 @@ pub(crate) fn digests(model: &str, parsed: &Parsed) -> Digested {
             prefix += digest(&mut hasher, raw.get());
         }
     }
-    let mut state = hasher.finalize().to_vec();
-    let mut d = vec![hex(&state)];
+    let mut state: [u8; 32] = hasher.finalize().into();
+    let mut d = Vec::with_capacity(parsed.contents.len() + 1);
+    d.push(hex_32(&state));
     let mut contents = Vec::with_capacity(parsed.contents.len());
     for content in &parsed.contents {
         let mut hasher = Sha256::new();
-        hasher.update(&state);
+        hasher.update(state);
         contents.push(digest(&mut hasher, content.get()));
-        state = hasher.finalize().to_vec();
-        d.push(hex(&state));
+        state = hasher.finalize().into();
+        d.push(hex_32(&state));
     }
     Digested {
         d,
         prefix,
         contents,
+    }
+}
+
+/// `io::Write` sink that feeds bytes straight into a [`Sha256`] hasher while
+/// counting how many bytes were written.
+struct HashCounter<'a> {
+    hasher: &'a mut Sha256,
+    len: usize,
+}
+
+impl std::io::Write for HashCounter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        self.len += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Write `value` in canonical sorted-key compact JSON directly into `hasher`
+/// and return the compact JSON byte length of `value` with all
+/// `"thoughtSignature"` object entries removed.
+fn hash_canonical_and_count_scrubbed(hasher: &mut Sha256, value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            hasher.update(b"{");
+            let mut scrubbed_len = 2usize; // `{` + `}`
+            let mut scrubbed_entries = 0usize;
+            if map.len() <= 8 {
+                let mut stack: [(&str, &serde_json::Value); 8] =
+                    [("", &serde_json::Value::Null); 8];
+                let mut count = 0usize;
+                for (k, v) in map {
+                    if let Some(slot) = stack.get_mut(count) {
+                        *slot = (k.as_str(), v);
+                        count += 1;
+                    }
+                }
+                if let Some(entries) = stack.get_mut(..count) {
+                    if count > 1 {
+                        entries.sort_unstable_by_key(|(a, _)| *a);
+                    }
+                    for (idx, (key, val)) in entries.iter().enumerate() {
+                        if idx > 0 {
+                            hasher.update(b",");
+                        }
+                        let mut kc = HashCounter { hasher, len: 0 };
+                        let _ = serde_json::to_writer(&mut kc, key);
+                        let key_len = kc.len;
+                        hasher.update(b":");
+                        let val_scrubbed_len = hash_canonical_and_count_scrubbed(hasher, val);
+                        if *key != "thoughtSignature" {
+                            if scrubbed_entries > 0 {
+                                scrubbed_len += 1;
+                            }
+                            scrubbed_len += key_len + 1 + val_scrubbed_len;
+                            scrubbed_entries += 1;
+                        }
+                    }
+                }
+            } else {
+                let mut entries: Vec<(&str, &serde_json::Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(a, _)| *a);
+                for (idx, (key, val)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        hasher.update(b",");
+                    }
+                    let mut kc = HashCounter { hasher, len: 0 };
+                    let _ = serde_json::to_writer(&mut kc, key);
+                    let key_len = kc.len;
+                    hasher.update(b":");
+                    let val_scrubbed_len = hash_canonical_and_count_scrubbed(hasher, val);
+                    if *key != "thoughtSignature" {
+                        if scrubbed_entries > 0 {
+                            scrubbed_len += 1; // `,`
+                        }
+                        scrubbed_len += key_len + 1 + val_scrubbed_len;
+                        scrubbed_entries += 1;
+                    }
+                }
+            }
+            hasher.update(b"}");
+            scrubbed_len
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update(b"[");
+            let mut scrubbed_len = 2usize; // `[` + `]`
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                    scrubbed_len += 1;
+                }
+                scrubbed_len += hash_canonical_and_count_scrubbed(hasher, item);
+            }
+            hasher.update(b"]");
+            scrubbed_len
+        }
+        serde_json::Value::Null => {
+            hasher.update(b"null");
+            4
+        }
+        serde_json::Value::Bool(true) => {
+            hasher.update(b"true");
+            4
+        }
+        serde_json::Value::Bool(false) => {
+            hasher.update(b"false");
+            5
+        }
+        serde_json::Value::Number(num) => {
+            let mut hc = HashCounter { hasher, len: 0 };
+            let _ = serde_json::to_writer(&mut hc, num);
+            hc.len
+        }
+        serde_json::Value::String(text) => {
+            let mut hc = HashCounter { hasher, len: 0 };
+            let _ = serde_json::to_writer(&mut hc, text);
+            hc.len
+        }
     }
 }
 
@@ -645,40 +832,99 @@ pub(crate) fn digests(model: &str, parsed: &Parsed) -> Digested {
 /// token count of it: its bytes over four, without thought signatures,
 /// which Gemini expands into restored thoughts that no explicit cache holds.
 fn digest(hasher: &mut Sha256, fragment: &str) -> u64 {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(fragment) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(fragment) else {
         hasher.update(fragment.as_bytes());
         return (fragment.len() / 4) as u64;
     };
-    hasher.update(crate::json_utils::to_canonical_string(&value).as_bytes());
-    fn scrub(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(map) => {
-                remove_preserving_order(map, "thoughtSignature");
-                map.values_mut().for_each(scrub);
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(scrub),
-            _ => {}
-        }
-    }
-    scrub(&mut value);
-    (value.to_string().len() / 4) as u64
+    let scrubbed_len = hash_canonical_and_count_scrubbed(hasher, &value);
+    (scrubbed_len / 4) as u64
 }
 
 /// Whether a content is the user's text: a new user turn, not a tool result.
 pub(crate) fn is_user_text(raw: &RawValue) -> bool {
-    #[derive(Deserialize)]
-    struct Content {
-        role: Option<String>,
-        #[serde(default)]
-        parts: Vec<serde_json::Map<String, serde_json::Value>>,
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct PartFlags {
+        has_text: bool,
+        has_function_response: bool,
     }
-    serde_json::from_str::<Content>(raw.get()).is_ok_and(|content| {
+
+    struct PartVisitor;
+    impl<'de> Visitor<'de> for PartVisitor {
+        type Value = PartFlags;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a Gemini part object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut flags = PartFlags {
+                has_text: false,
+                has_function_response: false,
+            };
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                let _ = map.next_value::<IgnoredAny>()?;
+                if key == "text" {
+                    flags.has_text = true;
+                } else if key == "functionResponse" {
+                    flags.has_function_response = true;
+                }
+            }
+            Ok(flags)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for PartFlags {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_map(PartVisitor)
+        }
+    }
+
+    struct PartsFlags {
+        has_text: bool,
+        has_function_response: bool,
+    }
+
+    struct PartsVisitor;
+    impl<'de> Visitor<'de> for PartsVisitor {
+        type Value = PartsFlags;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of Gemini parts")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut flags = PartsFlags {
+                has_text: false,
+                has_function_response: false,
+            };
+            while let Some(part) = seq.next_element::<PartFlags>()? {
+                flags.has_text |= part.has_text;
+                flags.has_function_response |= part.has_function_response;
+            }
+            Ok(flags)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for PartsFlags {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_seq(PartsVisitor)
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Content<'a> {
+        #[serde(borrow)]
+        role: Option<Cow<'a, str>>,
+        #[serde(default)]
+        parts: Option<PartsFlags>,
+    }
+
+    serde_json::from_str::<Content<'_>>(raw.get()).is_ok_and(|content| {
         content.role.as_deref() == Some("user")
-            && content.parts.iter().any(|part| part.contains_key("text"))
-            && !content
+            && content
                 .parts
-                .iter()
-                .any(|part| part.contains_key("functionResponse"))
+                .is_some_and(|parts| parts.has_text && !parts.has_function_response)
     })
 }
 

@@ -476,3 +476,33 @@ fn a_refused_sse_framer_records_nothing_more() {
     assert!(finished.events.is_empty());
     assert!(finished.lines.is_empty());
 }
+
+#[test]
+fn sse_and_ndjson_fast_path_handle_split_utf8_and_crlf_boundaries() {
+    let mut sse = SseFramer::new();
+    let payload = "data: café 🚀\r\n\r\ndata: second\r\n\r\n".as_bytes();
+    let mut all = Vec::new();
+    for chunk in payload.chunks(7) {
+        all.extend(sse.push(chunk).flatten().map(|event| event.data));
+    }
+    assert_eq!(all, vec!["café 🚀", "second"]);
+
+    let mut ndjson = NdjsonFramer::new();
+    let lines_payload = b"{\"a\":1}\r\n{\"b\":2}\n{\"c\":3}\r\n{\"d\":4}";
+    let mut lines = Vec::new();
+    for chunk in lines_payload.chunks(5) {
+        lines.extend(ndjson.push(chunk).flatten());
+    }
+    if let Some(tail) = ndjson.finish() {
+        lines.push(tail);
+    }
+    assert_eq!(
+        lines,
+        vec![
+            b"{\"a\":1}".to_vec(),
+            b"{\"b\":2}".to_vec(),
+            b"{\"c\":3}".to_vec(),
+            b"{\"d\":4}".to_vec(),
+        ]
+    );
+}

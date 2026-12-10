@@ -33,6 +33,23 @@ pub trait Reassemble<Event>: Default + WasmCompatSend + 'static {
     fn finish(self) -> serde_json::Value;
 }
 
+/// Replace `held` with `value`, updating objects with matching key sets in
+/// place to avoid cloning unchanged keys and nested values on repeated frames.
+fn replace_value(held: &mut serde_json::Value, value: &serde_json::Value) {
+    if let (serde_json::Value::Object(dst), serde_json::Value::Object(src)) = (&mut *held, value)
+        && dst.len() == src.len()
+        && dst.keys().eq(src.keys())
+    {
+        for (dst_val, src_val) in dst.values_mut().zip(src.values()) {
+            if dst_val != src_val {
+                replace_value(dst_val, src_val);
+            }
+        }
+        return;
+    }
+    *held = value.clone();
+}
+
 /// Keep `value` at `key` of a document being rebuilt: a non-null value
 /// replaces, and `null` only fills an absent field. A value equal to the
 /// one held, as most fields restate in every event, is not copied again.
@@ -42,7 +59,7 @@ pub(crate) fn keep(
     value: &serde_json::Value,
 ) {
     match map.get_mut(key) {
-        Some(held) if !value.is_null() && held != value => *held = value.clone(),
+        Some(held) if !value.is_null() && held != value => replace_value(held, value),
         Some(_) => {}
         None => {
             map.insert(key.to_owned(), value.clone());
@@ -51,17 +68,23 @@ pub(crate) fn keep(
 }
 
 /// The value at `key`, made an empty `kind` (a list or an object) when it is
-/// absent or of another type.
+/// absent or of another type. Avoids allocating `key` when the entry already
+/// exists.
 pub(crate) fn slot<'a, T: Default>(
     map: &'a mut serde_json::Map<String, serde_json::Value>,
     key: &str,
     kind: fn(T) -> serde_json::Value,
-) -> &'a mut serde_json::Value {
-    let slot = map.entry(key).or_insert(serde_json::Value::Null);
-    if std::mem::discriminant(slot) != std::mem::discriminant(&kind(T::default())) {
-        *slot = kind(T::default());
+) -> Option<&'a mut serde_json::Value> {
+    let needs_init = match map.get(key) {
+        Some(existing) => {
+            std::mem::discriminant(existing) != std::mem::discriminant(&kind(T::default()))
+        }
+        None => true,
+    };
+    if needs_init {
+        map.insert(key.to_owned(), kind(T::default()));
     }
-    slot
+    map.get_mut(key)
 }
 
 /// The list at `key` of `item`, made empty when it is absent or not a
@@ -70,7 +93,7 @@ pub(crate) fn list<'a>(
     item: &'a mut serde_json::Value,
     key: &str,
 ) -> Option<&'a mut Vec<serde_json::Value>> {
-    slot(item.as_object_mut()?, key, serde_json::Value::Array).as_array_mut()
+    slot(item.as_object_mut()?, key, serde_json::Value::Array)?.as_array_mut()
 }
 
 /// The reassembler of a wire whose decoders record `raw` themselves, which

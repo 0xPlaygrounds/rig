@@ -27,8 +27,10 @@ pub const GEMINI_2_5_FLASH: &str = "gemini-2.5-flash";
 /// `gemini-2.0-flash` completion model
 pub const GEMINI_2_0_FLASH: &str = "gemini-2.0-flash";
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
+use std::borrow::Cow;
+
+use serde::Serialize;
+use serde::ser::SerializeMap;
 use serde_json::{Map, Value, json};
 
 pub use super::cached_content::with_cached_content;
@@ -45,6 +47,9 @@ use crate::message::{
     MimeType, ToolChoice, ToolResultContent, UserContent,
 };
 use crate::operation::Completion;
+use crate::providers::internal::json_stream::{
+    JsonArrayWriter, MapWithout, estimate_history_json_bytes, is_valid_standard_base64,
+};
 use crate::providers::internal::set_fields;
 use crate::providers::internal::wire_ids::WireIds;
 use crate::telemetry::GenAiOperation;
@@ -181,19 +186,21 @@ impl Wire for GenerateContent {
         // The request may name a model of its own; the wire's is the default.
         let model = request.model.clone().unwrap_or_else(|| self.model.clone());
         let replay = self.thought_replay;
-        let body = request_body(
-            &request,
-            self,
-            &model,
-            self.cached_content.as_deref(),
-            |body| {
-                if let (ThoughtReplay::CurrentTurn, Some(Value::Array(contents))) =
-                    (replay, body.get_mut("contents"))
-                {
-                    drop_finished_signatures(contents);
-                }
-            },
-        )?;
+        let body = if replay == ThoughtReplay::All {
+            request_body_streamed(&request, self, &model, self.cached_content.as_deref())?
+        } else {
+            request_body(
+                &request,
+                self,
+                &model,
+                self.cached_content.as_deref(),
+                |body| {
+                    if let Some(Value::Array(contents)) = body.get_mut("contents") {
+                        drop_finished_signatures(contents);
+                    }
+                },
+            )?
+        };
         use crate::providers::internal::LogTarget;
         // `alt=sse` is what makes the streamed reply an event stream rather
         // than a JSON array of the same chunks.
@@ -503,6 +510,25 @@ pub fn request_body(
     )
 }
 
+/// Streamed variant of [`request_body`] for REST `ThoughtReplay::All`,
+/// encoding `contents` straight to JSON bytes without cloning history values.
+fn request_body_streamed(
+    request: &CompletionRequest,
+    target: &dyn ReplayTarget,
+    model: &str,
+    cached_content: Option<&str>,
+) -> Result<FinalBody, EncodeError> {
+    request_params(
+        target,
+        request,
+        |input| base_with_contents(request, target, model, input, true),
+        RawAt::Top,
+        &[Rewrite::GeminiCachedContent(
+            cached_content.map(str::to_owned),
+        )],
+    )
+}
+
 /// The wire's own encoding of `request`: contents, system instruction,
 /// tools, tool choice and the typed fields in `generationConfig`.
 fn base(
@@ -510,6 +536,16 @@ fn base(
     target: &dyn ReplayTarget,
     model: &str,
     input: &mut BaseInput<'_>,
+) -> Result<Map<String, Value>, EncodeError> {
+    base_with_contents(request, target, model, input, false)
+}
+
+fn base_with_contents(
+    request: &CompletionRequest,
+    target: &dyn ReplayTarget,
+    model: &str,
+    input: &mut BaseInput<'_>,
+    stream_contents: bool,
 ) -> Result<Map<String, Value>, EncodeError> {
     let extra_tools = input.raw_tools()?;
     let schema = request
@@ -562,14 +598,20 @@ fn base(
         ]))
     });
     let tools: Vec<Value> = declared.into_iter().chain(extra_tools).collect();
-    let contents = Value::Array(contents(&history, target, model)?);
+    let contents_value = if stream_contents {
+        let bytes = contents_json(&history, target, model)?;
+        input.set_raw("contents", bytes);
+        None
+    } else {
+        Some(Value::Array(contents(&history, target, model)?))
+    };
     let system = (!system.is_empty()).then(|| content(system, "model"));
     let tool_config = request
         .tool_choice
         .clone()
         .map_or(Value::Null, calling_config);
     Ok(set_fields([
-        ("contents", Some(contents)),
+        ("contents", contents_value),
         (
             "generationConfig",
             Some(if config.is_empty() {
@@ -681,6 +723,511 @@ fn contents(
         }
     }
     Ok(contents)
+}
+
+/// Zero-copy streaming version of [`contents`]: serializes every Gemini
+/// content entry straight into a pre-sized JSON byte buffer.
+fn contents_json(
+    history: &[&Message],
+    target: &dyn ReplayTarget,
+    model: &str,
+) -> Result<Vec<u8>, EncodeError> {
+    #[derive(Serialize)]
+    struct TextPart<'a> {
+        text: &'a str,
+        thought: bool,
+    }
+    #[derive(Serialize)]
+    struct FileData<'a> {
+        #[serde(rename = "fileUri")]
+        file_uri: &'a str,
+        #[serde(rename = "mimeType")]
+        mime_type: Option<&'a str>,
+    }
+    #[derive(Serialize)]
+    struct InlineData<'a> {
+        data: &'a str,
+        #[serde(rename = "mimeType")]
+        mime_type: &'a str,
+    }
+    enum MediaPart<'a> {
+        File {
+            file_data: FileData<'a>,
+            thought: Option<bool>,
+        },
+        Inline {
+            inline_data: InlineData<'a>,
+            thought: Option<bool>,
+        },
+    }
+    impl Serialize for MediaPart<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(None)?;
+            match self {
+                Self::File { file_data, thought } => {
+                    map.serialize_entry("fileData", file_data)?;
+                    if let Some(thought) = thought {
+                        map.serialize_entry("thought", thought)?;
+                    }
+                }
+                Self::Inline {
+                    inline_data,
+                    thought,
+                } => {
+                    map.serialize_entry("inlineData", inline_data)?;
+                    if let Some(thought) = thought {
+                        map.serialize_entry("thought", thought)?;
+                    }
+                }
+            }
+            map.end()
+        }
+    }
+    enum ResponseVal<'a> {
+        Text(&'a str),
+        Json(&'a Value),
+    }
+    impl Serialize for ResponseVal<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Self::Text(text) => serializer.serialize_str(text),
+                Self::Json(value) => value.serialize(serializer),
+            }
+        }
+    }
+    struct SingleKeyObj<'a, V: Serialize> {
+        key: &'static str,
+        value: V,
+        _phantom: std::marker::PhantomData<&'a ()>,
+    }
+    impl<V: Serialize> Serialize for SingleKeyObj<'_, V> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry(self.key, &self.value)?;
+            map.end()
+        }
+    }
+    enum ResponsePayload<'a> {
+        One(ResponseVal<'a>),
+        Many(Vec<ResponseVal<'a>>),
+    }
+    impl Serialize for ResponsePayload<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Self::One(value) => value.serialize(serializer),
+                Self::Many(values) => values.serialize(serializer),
+            }
+        }
+    }
+    #[derive(Serialize)]
+    struct FunctionResponseBody<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a str>,
+        name: &'a str,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        parts: Vec<MediaPart<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        response: Option<SingleKeyObj<'a, ResponsePayload<'a>>>,
+    }
+    enum GeminiUserPart<'a> {
+        Text(TextPart<'a>),
+        Media(MediaPart<'a>),
+        FunctionResponse {
+            function_response: FunctionResponseBody<'a>,
+            thought: bool,
+        },
+        Owned(Value),
+    }
+    impl Serialize for GeminiUserPart<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Self::Text(text) => text.serialize(serializer),
+                Self::Media(media) => media.serialize(serializer),
+                Self::FunctionResponse {
+                    function_response,
+                    thought,
+                } => {
+                    let mut map = serializer.serialize_map(Some(2))?;
+                    map.serialize_entry("functionResponse", function_response)?;
+                    map.serialize_entry("thought", thought)?;
+                    map.end()
+                }
+                Self::Owned(value) => value.serialize(serializer),
+            }
+        }
+    }
+    #[derive(Serialize)]
+    struct FunctionCallBody<'a> {
+        args: &'a Map<String, Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a str>,
+        name: &'a str,
+    }
+    struct FilteredPart<'a> {
+        map: &'a Map<String, Value>,
+        strip_call_id: bool,
+        strip_sig: bool,
+    }
+    impl Serialize for FilteredPart<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(None)?;
+            for (key, value) in self.map {
+                if self.strip_sig && key == "thoughtSignature" {
+                    continue;
+                }
+                if self.strip_call_id
+                    && key == "functionCall"
+                    && let Some(call) = value.as_object()
+                {
+                    map.serialize_entry(
+                        key,
+                        &MapWithout {
+                            map: call,
+                            skip: "id",
+                        },
+                    )?;
+                    continue;
+                }
+                map.serialize_entry(key, value)?;
+            }
+            map.end()
+        }
+    }
+    enum GeminiModelPart<'a> {
+        BorrowedValue(&'a Value),
+        OwnedValue(Value),
+        Filtered(FilteredPart<'a>),
+        Text {
+            text: &'a str,
+        },
+        Thought {
+            text: &'a str,
+            thought: bool,
+        },
+        FunctionCall {
+            function_call: FunctionCallBody<'a>,
+            thought_signature: Option<&'static str>,
+        },
+        Media(MediaPart<'a>),
+    }
+    impl Serialize for GeminiModelPart<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Self::BorrowedValue(value) => value.serialize(serializer),
+                Self::OwnedValue(value) => value.serialize(serializer),
+                Self::Filtered(filtered) => filtered.serialize(serializer),
+                Self::Text { text } => {
+                    let mut map = serializer.serialize_map(Some(1))?;
+                    map.serialize_entry("text", text)?;
+                    map.end()
+                }
+                Self::Thought { text, thought } => {
+                    let mut map = serializer.serialize_map(Some(2))?;
+                    map.serialize_entry("text", text)?;
+                    map.serialize_entry("thought", thought)?;
+                    map.end()
+                }
+                Self::FunctionCall {
+                    function_call,
+                    thought_signature,
+                } => {
+                    let mut map = serializer.serialize_map(None)?;
+                    map.serialize_entry("functionCall", function_call)?;
+                    if let Some(sig) = thought_signature {
+                        map.serialize_entry("thoughtSignature", sig)?;
+                    }
+                    map.end()
+                }
+                Self::Media(media) => media.serialize(serializer),
+            }
+        }
+    }
+    #[derive(Serialize)]
+    struct ContentEntry<P: Serialize> {
+        parts: P,
+        role: &'static str,
+    }
+
+    fn media_part<'a>(
+        mime_type: Option<&'a str>,
+        source: &'a Source,
+        part: bool,
+    ) -> Result<MediaPart<'a>, EncodeError> {
+        let (uri, data) = carried(source)?;
+        let thought = part.then_some(false);
+        match (uri, mime_type) {
+            (true, mime_type) => Ok(MediaPart::File {
+                file_data: FileData {
+                    mime_type,
+                    file_uri: data,
+                },
+                thought,
+            }),
+            (false, Some(mime_type)) => Ok(MediaPart::Inline {
+                inline_data: InlineData { mime_type, data },
+                thought,
+            }),
+            (false, None) => Err(EncodeError::request(
+                "Gemini cannot receive media without its type",
+            )),
+        }
+    }
+
+    let ids = WireIds::for_target(history, target, model);
+    let (with_ids, gemini3) = (requires_tool_call_id(model), gemini_3_or_later(model));
+    let mut out = JsonArrayWriter::with_capacity(estimate_history_json_bytes(history));
+    let mut user_run: Vec<GeminiUserPart<'_>> = Vec::new();
+    let mut model_parts: Vec<GeminiModelPart<'_>> = Vec::new();
+    for message in history {
+        match message {
+            Message::System { content } => {
+                out.push(&ContentEntry {
+                    parts: [TextPart {
+                        text: content.as_str(),
+                        thought: false,
+                    }],
+                    role: "user",
+                })?;
+            }
+            Message::User { content } => {
+                user_run.clear();
+                let mut responses = false;
+                for part in content {
+                    let id = match part {
+                        UserContent::ToolResult(result) => {
+                            Some(ids.of(&result.call).filter(|_| with_ids))
+                        }
+                        _ => None,
+                    };
+                    if id.is_some() != responses && !user_run.is_empty() {
+                        out.push(&ContentEntry {
+                            parts: user_run.as_slice(),
+                            role: "user",
+                        })?;
+                        user_run.clear();
+                    }
+                    responses = id.is_some();
+                    let encoded = match part {
+                        UserContent::Text(text) => GeminiUserPart::Text(TextPart {
+                            text: text.text.as_str(),
+                            thought: false,
+                        }),
+                        UserContent::ToolResult(result) => {
+                            let key = if result.is_error { "error" } else { "result" };
+                            let (response, parts) = if let [ToolResultContent::Text(text)] =
+                                result.content.as_slice()
+                            {
+                                (
+                                    Some(SingleKeyObj {
+                                        key,
+                                        value: ResponsePayload::One(ResponseVal::Text(
+                                            text.text.as_str(),
+                                        )),
+                                        _phantom: std::marker::PhantomData,
+                                    }),
+                                    Vec::new(),
+                                )
+                            } else {
+                                let mut values = Vec::new();
+                                let mut parts = Vec::new();
+                                for item in &result.content {
+                                    match item {
+                                        ToolResultContent::Text(text) => {
+                                            values.push(ResponseVal::Text(text.text.as_str()));
+                                        }
+                                        ToolResultContent::Json { value } => {
+                                            values.push(ResponseVal::Json(value));
+                                        }
+                                        ToolResultContent::Image(image) => {
+                                            parts.push(media_part(
+                                                image
+                                                    .media_type
+                                                    .as_ref()
+                                                    .map(MimeType::to_mime_type),
+                                                &image.data,
+                                                false,
+                                            )?);
+                                        }
+                                    }
+                                }
+                                let payload = match values.len() {
+                                    0 => None,
+                                    1 => values.pop().map(ResponsePayload::One),
+                                    _ => Some(ResponsePayload::Many(values)),
+                                };
+                                (
+                                    payload.map(|value| SingleKeyObj {
+                                        key,
+                                        value,
+                                        _phantom: std::marker::PhantomData,
+                                    }),
+                                    parts,
+                                )
+                            };
+                            GeminiUserPart::FunctionResponse {
+                                function_response: FunctionResponseBody {
+                                    name: result.name.as_str(),
+                                    id: id.flatten(),
+                                    response,
+                                    parts,
+                                },
+                                thought: false,
+                            }
+                        }
+                        UserContent::Image(image) => GeminiUserPart::Media(media_part(
+                            image.media_type.as_ref().map(MimeType::to_mime_type),
+                            &image.data,
+                            true,
+                        )?),
+                        UserContent::Document(document) => match &document.data {
+                            DocumentData::Text(text) => GeminiUserPart::Text(TextPart {
+                                text: text.as_str(),
+                                thought: false,
+                            }),
+                            DocumentData::File(data) => GeminiUserPart::Media(media_part(
+                                document.media_type.as_ref().map(MimeType::to_mime_type),
+                                data,
+                                true,
+                            )?),
+                        },
+                        UserContent::Audio(audio) => GeminiUserPart::Media(media_part(
+                            audio.media_type.as_ref().map(MimeType::to_mime_type),
+                            &audio.data,
+                            true,
+                        )?),
+                        UserContent::Video(video) => {
+                            if video.additional_params.is_some() {
+                                GeminiUserPart::Owned(user_part(part, id.flatten())?)
+                            } else {
+                                GeminiUserPart::Media(media_part(
+                                    video.media_type.as_ref().map(MimeType::to_mime_type),
+                                    &video.data,
+                                    true,
+                                )?)
+                            }
+                        }
+                    };
+                    user_run.push(encoded);
+                }
+                if !user_run.is_empty() {
+                    out.push(&ContentEntry {
+                        parts: user_run.as_slice(),
+                        role: "user",
+                    })?;
+                    user_run.clear();
+                }
+            }
+            Message::Assistant(turn) => {
+                model_parts.clear();
+                for block in &turn.content {
+                    // When `!with_ids`, Gemini strips `functionCall.id`, so read
+                    // the native item directly without cloning it just to inject
+                    // and then remove an id.
+                    let replayed = if !with_ids {
+                        block.replay_without_ids(target)
+                    } else {
+                        block.replay(target, &ids)
+                    };
+                    if let Replay::Item(item) = replayed {
+                        match item {
+                            Cow::Borrowed(val) => {
+                                let (strip_call_id, strip_sig) = if let Some(part) = val.as_object()
+                                {
+                                    let strip_call_id = !with_ids
+                                        && part
+                                            .get("functionCall")
+                                            .and_then(Value::as_object)
+                                            .is_some_and(|c| c.contains_key("id"));
+                                    let strip_sig = part
+                                        .get("thoughtSignature")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|sig| {
+                                            sig.is_empty() || !is_valid_standard_base64(sig)
+                                        });
+                                    (strip_call_id, strip_sig)
+                                } else {
+                                    (false, false)
+                                };
+                                if !strip_call_id && !strip_sig {
+                                    model_parts.push(GeminiModelPart::BorrowedValue(val));
+                                } else if let Some(map) = val.as_object() {
+                                    model_parts.push(GeminiModelPart::Filtered(FilteredPart {
+                                        map,
+                                        strip_call_id,
+                                        strip_sig,
+                                    }));
+                                }
+                            }
+                            Cow::Owned(mut val) => {
+                                if let Some(part) = val.as_object_mut() {
+                                    if let (false, Some(Value::Object(call))) =
+                                        (with_ids, part.get_mut("functionCall"))
+                                    {
+                                        remove_preserving_order(call, "id");
+                                    }
+                                    if part
+                                        .get("thoughtSignature")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|sig| {
+                                            sig.is_empty() || !is_valid_standard_base64(sig)
+                                        })
+                                    {
+                                        remove_preserving_order(part, "thoughtSignature");
+                                    }
+                                }
+                                model_parts.push(GeminiModelPart::OwnedValue(val));
+                            }
+                        }
+                        continue;
+                    }
+                    match block {
+                        AssistantContent::Text(text) => {
+                            model_parts.push(GeminiModelPart::Text {
+                                text: text.text.as_str(),
+                            });
+                        }
+                        AssistantContent::Reasoning(reasoning)
+                            if reasoning.redacted || reasoning.text.trim().is_empty() => {}
+                        AssistantContent::Reasoning(reasoning) => {
+                            model_parts.push(GeminiModelPart::Thought {
+                                thought: true,
+                                text: reasoning.text.as_str(),
+                            });
+                        }
+                        AssistantContent::ToolCall(call) => {
+                            model_parts.push(GeminiModelPart::FunctionCall {
+                                function_call: FunctionCallBody {
+                                    name: call.function.name.as_str(),
+                                    args: &call.function.arguments,
+                                    id: ids.of(&call.id).filter(|_| with_ids),
+                                },
+                                thought_signature: gemini3
+                                    .then_some("skip_thought_signature_validator"),
+                            });
+                        }
+                        AssistantContent::Image(image) => {
+                            model_parts.push(GeminiModelPart::Media(media_part(
+                                image.media_type.as_ref().map(MimeType::to_mime_type),
+                                &image.data,
+                                true,
+                            )?));
+                        }
+                        AssistantContent::Opaque(opaque) => {
+                            model_parts.push(GeminiModelPart::BorrowedValue(&opaque.item));
+                        }
+                    }
+                }
+                if !model_parts.is_empty() {
+                    out.push(&ContentEntry {
+                        parts: model_parts.as_slice(),
+                        role: "model",
+                    })?;
+                    model_parts.clear();
+                }
+            }
+        }
+    }
+    Ok(out.finish())
 }
 
 /// A content of `parts` in `role`.
@@ -819,7 +1366,7 @@ fn assistant_part(
                 .get("thoughtSignature")
                 .and_then(Value::as_str)
                 .is_some_and(|signature| {
-                    signature.is_empty() || BASE64_STANDARD.decode(signature).is_err()
+                    signature.is_empty() || !is_valid_standard_base64(signature)
                 })
             {
                 remove_preserving_order(part, "thoughtSignature");

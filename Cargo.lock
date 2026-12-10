@@ -14246,6 +14246,7 @@ dependencies = [
  "http",
  "httpdate",
  "httpmock",
+ "memchr",
  "proptest",
  "reqwest 0.13.5",
  "rig",
@@ -14604,6 +14605,7 @@ dependencies = [
  "futures",
  "futures-timer",
  "http",
+ "memchr",
  "mime",
  "serde",
  "thiserror 2.0.21",
@@ -14708,6 +14710,7 @@ dependencies = [
 name = "rig-markdown"
 version = "0.47.2"
 dependencies = [
+ "divan",
  "fastrand",
  "pulldown-cmark",
  "ratatui-core",
@@ -15038,6 +15041,7 @@ dependencies = [
  "futures",
  "ignore",
  "libc",
+ "memchr",
  "notify",
  "regex",
  "rig-core",

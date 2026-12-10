@@ -51,7 +51,8 @@ use super::{EffectLog, RequestCheck};
 /// way, and the host decides what a divergence means (fail, or go live).
 #[derive(Clone, Debug, Default)]
 pub struct RecordedAnswers {
-    queues: BTreeMap<(Option<Arc<str>>, String), VecDeque<EffectRecord>>,
+    unscoped: BTreeMap<String, VecDeque<EffectRecord>>,
+    scoped: BTreeMap<Arc<str>, BTreeMap<String, VecDeque<EffectRecord>>>,
     check: RequestCheck,
 }
 
@@ -60,9 +61,12 @@ impl RecordedAnswers {
     pub fn new(log: &EffectLog) -> Self {
         let mut answers = Self::default();
         for record in log {
-            answers
-                .queues
-                .entry((record.scope.clone(), record.kind.name().to_owned()))
+            let by_kind = match &record.scope {
+                Some(scope) => answers.scoped.entry(scope.clone()).or_default(),
+                None => &mut answers.unscoped,
+            };
+            by_kind
+                .entry(record.kind.name().to_owned())
                 .or_default()
                 .push_back(record.clone());
         }
@@ -91,21 +95,24 @@ impl RecordedAnswers {
         kind: &EffectKind,
     ) -> Result<EffectRecord, Divergence> {
         let name = kind.name();
-        let scope: Option<Arc<str>> = scope.map(Arc::from);
-        let shown = scope.as_deref().unwrap_or("no scope");
-        let queue = self
-            .queues
-            .get_mut(&(scope.clone(), name.to_owned()))
-            .filter(|queue| !queue.is_empty())
-            .ok_or_else(|| Divergence {
-                expected: None,
-                report: ErrorReport::new(
-                    ErrorKind::Divergence,
-                    format!(
-                        "replay divergence: `{shown}` made a `{name}` effect the log has no more of"
-                    ),
+        let shown = scope.unwrap_or("no scope");
+        let queue = match scope {
+            Some(scope) => self
+                .scoped
+                .get_mut(scope)
+                .and_then(|by_kind| by_kind.get_mut(name)),
+            None => self.unscoped.get_mut(name),
+        }
+        .filter(|queue| !queue.is_empty())
+        .ok_or_else(|| Divergence {
+            expected: None,
+            report: ErrorReport::new(
+                ErrorKind::Divergence,
+                format!(
+                    "replay divergence: `{shown}` made a `{name}` effect the log has no more of"
                 ),
-            })?;
+            ),
+        })?;
         let incoming = Incoming::new(self.check, kind);
         let matched = queue
             .iter()
@@ -133,7 +140,13 @@ impl RecordedAnswers {
 
     /// Records not yet answered.
     pub fn remaining(&self) -> usize {
-        self.queues.values().map(VecDeque::len).sum()
+        self.unscoped.values().map(VecDeque::len).sum::<usize>()
+            + self
+                .scoped
+                .values()
+                .flat_map(BTreeMap::values)
+                .map(VecDeque::len)
+                .sum::<usize>()
     }
 }
 

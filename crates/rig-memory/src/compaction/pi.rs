@@ -79,7 +79,109 @@ const ESTIMATED_IMAGE_CHARS: u64 = 4_800;
 
 /// The length of `text` in UTF-16 code units, as JavaScript counts it.
 fn chars(text: &str) -> u64 {
-    text.encode_utf16().count() as u64
+    if text.is_ascii() {
+        return text.len() as u64;
+    }
+    let mut count = 0u64;
+    for &byte in text.as_bytes() {
+        if byte < 0x80 || (0xC0..0xF0).contains(&byte) {
+            count += 1;
+        } else if byte >= 0xF0 {
+            count += 2;
+        }
+    }
+    count
+}
+
+/// Per-byte UTF-16 code unit contribution of a UTF-8 byte inside a
+/// `serde_json`-escaped string (excluding surrounding quotes).
+const UTF16_JSON_LEN: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        #[allow(clippy::indexing_slicing)]
+        {
+            table[i] = match i as u8 {
+                b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+                0x00..=0x1F => 6,
+                0x20..=0x7F => 1,
+                0x80..=0xBF => 0,
+                0xC0..=0xEF => 1,
+                0xF0..=0xFF => 2,
+            };
+        }
+        i += 1;
+    }
+    table
+};
+
+/// Exact UTF-16 code unit count of a JSON-escaped string (excluding surrounding
+/// quotes), matching `serde_json::to_string`.
+#[allow(clippy::indexing_slicing)]
+fn json_escaped_utf16_len(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let (mut a0, mut a1, mut a2, mut a3) = (0u64, 0u64, 0u64, 0u64);
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        if let [b0, b1, b2, b3] = *chunk {
+            a0 += u64::from(UTF16_JSON_LEN[usize::from(b0)]);
+            a1 += u64::from(UTF16_JSON_LEN[usize::from(b1)]);
+            a2 += u64::from(UTF16_JSON_LEN[usize::from(b2)]);
+            a3 += u64::from(UTF16_JSON_LEN[usize::from(b3)]);
+        }
+    }
+    let mut total = a0 + a1 + a2 + a3;
+    for &b in chunks.remainder() {
+        total += u64::from(UTF16_JSON_LEN[usize::from(b)]);
+    }
+    total
+}
+
+/// Exact UTF-16 code unit count of a JSON object map serialized by `serde_json`.
+fn map_utf16_len(map: &serde_json::Map<String, serde_json::Value>) -> u64 {
+    let mut len = 2u64.saturating_add(map.len().saturating_sub(1) as u64);
+    for (key, val) in map {
+        // `"key":val` adds 2 quotes + 1 colon around the escaped key.
+        len = len
+            .saturating_add(3)
+            .saturating_add(json_escaped_utf16_len(key))
+            .saturating_add(json_utf16_len(val));
+    }
+    len
+}
+
+/// Exact UTF-16 code unit count of `serde_json::to_string(value)` without
+/// allocating a `String`.
+fn json_utf16_len(value: &serde_json::Value) -> u64 {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(true) => 4,
+        serde_json::Value::Bool(false) => 5,
+        serde_json::Value::Number(number) => {
+            struct Counter(u64);
+            impl std::io::Write for Counter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0 = self.0.saturating_add(buf.len() as u64);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut counter = Counter(0);
+            let _ = serde_json::to_writer(&mut counter, number);
+            counter.0
+        }
+        serde_json::Value::String(text) => 2u64.saturating_add(json_escaped_utf16_len(text)),
+        serde_json::Value::Array(items) => {
+            let mut len = 2u64.saturating_add(items.len().saturating_sub(1) as u64);
+            for item in items {
+                len = len.saturating_add(json_utf16_len(item));
+            }
+            len
+        }
+        serde_json::Value::Object(map) => map_utf16_len(map),
+    }
 }
 
 /// Characters of tool-result content, an image as [`ESTIMATED_IMAGE_CHARS`].
@@ -89,22 +191,22 @@ fn result_chars(content: &[ToolResultContent]) -> u64 {
         .map(|part| match part {
             ToolResultContent::Text(text) => chars(&text.text),
             ToolResultContent::Image(_) => ESTIMATED_IMAGE_CHARS,
-            ToolResultContent::Json { value } => chars(&value.to_string()),
+            ToolResultContent::Json { value } => json_utf16_len(value),
         })
         .fold(0, u64::saturating_add)
 }
 
-/// The characters of each message pi would make of `message`: each tool result is a message of
-/// its own, beside the rest of a user message.
-fn message_chars(message: &Message) -> Vec<u64> {
+/// Calls `visit` with the character count of each message pi would make of
+/// `message`: each tool result is a message of its own, beside the rest of a
+/// user message.
+fn for_each_message_chars(message: &Message, mut visit: impl FnMut(u64)) {
     match message {
-        Message::System { content } => vec![chars(content)],
+        Message::System { content } => visit(chars(content)),
         Message::User { content } => {
-            let mut parts = Vec::new();
             let mut rest = None::<u64>;
             for item in content {
                 match item {
-                    UserContent::ToolResult(result) => parts.push(result_chars(&result.content)),
+                    UserContent::ToolResult(result) => visit(result_chars(&result.content)),
                     UserContent::Text(text) => {
                         rest = Some(rest.unwrap_or(0).saturating_add(chars(&text.text)));
                     }
@@ -114,24 +216,24 @@ fn message_chars(message: &Message) -> Vec<u64> {
                     _ => rest = Some(rest.unwrap_or(0)),
                 }
             }
-            parts.extend(rest);
-            parts
+            if let Some(rest) = rest {
+                visit(rest);
+            }
         }
-        Message::Assistant(reply) => vec![
-            reply
+        Message::Assistant(reply) => {
+            let total = reply
                 .content
                 .iter()
                 .map(|item| match item {
                     AssistantContent::Text(text) => chars(&text.text),
                     AssistantContent::Reasoning(reasoning) => chars(&reasoning.text),
                     AssistantContent::ToolCall(call) => chars(call.function.name.as_str())
-                        .saturating_add(chars(
-                            &serde_json::to_string(&call.function.arguments).unwrap_or_default(),
-                        )),
+                        .saturating_add(map_utf16_len(&call.function.arguments)),
                     _ => 0,
                 })
-                .fold(0, u64::saturating_add),
-        ],
+                .fold(0, u64::saturating_add);
+            visit(total);
+        }
     }
 }
 
@@ -139,10 +241,11 @@ fn message_chars(message: &Message) -> Vec<u64> {
 /// as pi's compaction counts. Each tool result counts as a message of its own, rounded apart,
 /// beside the rest of a user message.
 pub fn estimate_message_tokens(message: &Message) -> u64 {
-    message_chars(message)
-        .into_iter()
-        .map(|chars| chars.div_ceil(4))
-        .fold(0, u64::saturating_add)
+    let mut total = 0u64;
+    for_each_message_chars(message, |count| {
+        total = total.saturating_add(count.div_ceil(4));
+    });
+    total
 }
 
 /// The estimated tokens of `messages` ([`estimate_message_tokens`]).
@@ -168,11 +271,13 @@ pub fn request_tokens(
     anchor: Option<(u64, usize)>,
 ) -> u64 {
     let estimate = |messages: &[_]| {
-        messages
-            .iter()
-            .flat_map(|message: &_| message_chars(Borrow::<Message>::borrow(message)))
-            .map(provider_tokens)
-            .fold(0, u64::saturating_add)
+        let mut total = 0u64;
+        for message in messages {
+            for_each_message_chars(Borrow::<Message>::borrow(message), |count| {
+                total = total.saturating_add(provider_tokens(count));
+            });
+        }
+        total
     };
     if let Some((tokens, at)) = anchor {
         let after = messages.get(at.saturating_add(1)..).unwrap_or_default();

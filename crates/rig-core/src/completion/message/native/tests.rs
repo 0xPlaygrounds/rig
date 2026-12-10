@@ -328,3 +328,196 @@ fn fingerprints_are_pinned() {
         ]
     );
 }
+
+#[test]
+fn direct_fnv_serializer_matches_serde_json_writer() {
+    use std::collections::BTreeMap;
+
+    use serde::Serialize;
+
+    struct RefFnv(u64);
+    impl std::io::Write for RefFnv {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            for &byte in bytes {
+                self.0 ^= u64::from(byte);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn ref_hash(value: &impl Serialize) -> u64 {
+        let mut h = RefFnv(0xcbf2_9ce4_8422_2325);
+        let _ = serde_json::to_writer(&mut h, value);
+        h.0
+    }
+
+    #[derive(Serialize)]
+    struct Newtype(u32);
+    #[derive(Serialize)]
+    struct UnitStruct;
+    #[derive(Serialize)]
+    struct TupleStruct(i8, u16, bool);
+    #[derive(Serialize)]
+    enum Kind {
+        Unit,
+        Newtype(String),
+        Tuple(i64, u64),
+        Struct { a: char, b: Option<i32> },
+    }
+    #[derive(Serialize)]
+    struct Sample {
+        all_controls: String,
+        utf8: &'static str,
+        ints: (i8, i16, i32, i64, i128, u8, u16, u32, u64, u128),
+        floats: (f32, f64, f64, f64, f64),
+        unit: (),
+        unit_struct: UnitStruct,
+        newtype: Newtype,
+        tuple_struct: TupleStruct,
+        kinds: Vec<Kind>,
+        int_map: BTreeMap<i32, &'static str>,
+        bool_map: BTreeMap<bool, i32>,
+    }
+
+    let all_controls: String = (0u8..0x25)
+        .map(char::from)
+        .chain(['"', '\\', '/', '\u{7f}'])
+        .collect();
+    let sample = Sample {
+        all_controls,
+        utf8: "héllo 🌍 日本語 \"quoted\" \\slash\\",
+        ints: (
+            i8::MIN,
+            i16::MIN,
+            i32::MIN,
+            i64::MIN,
+            i128::MIN,
+            u8::MAX,
+            u16::MAX,
+            u32::MAX,
+            u64::MAX,
+            u128::MAX,
+        ),
+        floats: (1.5_f32, -0.0_f64, 0.0_f64, 1e20_f64, std::f64::consts::PI),
+        unit: (),
+        unit_struct: UnitStruct,
+        newtype: Newtype(42),
+        tuple_struct: TupleStruct(-7, 99, true),
+        kinds: vec![
+            Kind::Unit,
+            Kind::Newtype("x\n\t\r\u{08}\u{0c}".into()),
+            Kind::Tuple(i64::MAX, u64::MAX),
+            Kind::Struct {
+                a: '€',
+                b: Some(-1),
+            },
+            Kind::Struct { a: '"', b: None },
+        ],
+        int_map: BTreeMap::from([(-10, "neg"), (0, "zero"), (42, "pos")]),
+        bool_map: BTreeMap::from([(false, 0), (true, 1)]),
+    };
+
+    assert_eq!(Fingerprint::of_canonical(&sample).0, ref_hash(&sample));
+
+    // Whole-float edge cases through `Canonical<Value>`.
+    let edge = json!({
+        "zero": 0.0,
+        "neg_zero": -0.0,
+        "pos_whole": 20.0,
+        "neg_whole": -42.0,
+        "min_i64": -9_223_372_036_854_775_808.0_f64,
+        "near_max_u64": 18_446_744_073_709_549_568.0_f64,
+        "huge_pos": 1e20,
+        "huge_neg": -1e20,
+        "frac": 1.25,
+    });
+    assert_eq!(
+        Fingerprint::of_canonical(&super::Canonical(&edge)).0,
+        ref_hash(&super::Canonical(&edge))
+    );
+}
+
+#[test]
+fn context_fingerprint_matches_value_encoding_with_annotations_and_raw_tools() {
+    use crate::completion::{
+        CompletionRequest, LaterSystem, ReplayTarget, ToolAnnotations, ToolDefinition,
+    };
+
+    #[derive(Debug)]
+    struct Target;
+    impl ReplayTarget for Target {
+        fn api(&self) -> crate::message::Api {
+            crate::message::Api::from_static("test.api")
+        }
+        fn provider(&self) -> &str {
+            "test"
+        }
+        fn model(&self) -> &str {
+            "m"
+        }
+        fn accepts(&self, _model: &str) -> crate::completion::Accepts {
+            crate::completion::Accepts::ALL
+        }
+        fn map_options(
+            &self,
+            _request: &CompletionRequest,
+            _fields: crate::completion::options::OptionFields<'_>,
+        ) -> crate::completion::options::OptionMap {
+            use crate::completion::options::{Mapping, OptionMap};
+            OptionMap {
+                reasoning: Mapping::Omit("test"),
+                cache: Mapping::Omit("test"),
+                service_tier: Mapping::Omit("test"),
+                verbosity: Mapping::Omit("test"),
+                parallel_tool_calls: Mapping::Omit("test"),
+                top_p: Mapping::Omit("test"),
+                seed: Mapping::Omit("test"),
+                stop: Mapping::Omit("test"),
+                cache_key: Mapping::Omit("test"),
+            }
+        }
+        fn later_system(&self, _model: &str) -> LaterSystem {
+            LaterSystem::Leading
+        }
+    }
+
+    let plain = ToolDefinition::new(
+        ToolName::new("beta").expect("name"),
+        "Beta tool",
+        json!({"z": 20.0, "a": [1, 2.5]}),
+    );
+    let annotated = ToolDefinition::new(
+        ToolName::new("alpha").expect("name"),
+        "Alpha tool",
+        json!({"type": "object"}),
+    )
+    .with_annotations(
+        ToolAnnotations::default()
+            .with_read_only(true)
+            .with_destructive(false)
+            .with_idempotent(true)
+            .with_open_world(false)
+            .with_title("Alpha"),
+    );
+    let mut request = CompletionRequest::new("hello")
+        .preamble("sys one")
+        .tools([plain, annotated]);
+    request.additional_params = Some(json!({"tools": [{"type": "web_search", "z": 1, "a": 2.0}]}));
+
+    let direct = crate::completion::history::context_of(&request, &Target, "m");
+    let mut sorted_tools: Vec<_> = request.tools.iter().collect();
+    sorted_tools.sort_by(|left, right| left.name.cmp(&right.name));
+    let raw = request
+        .additional_params
+        .as_ref()
+        .and_then(|p| p.get("tools"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let expected = Fingerprint::of(&json!(["context", sorted_tools, ["sys one"], raw]));
+    assert_eq!(direct, expected);
+}
