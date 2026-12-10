@@ -12,7 +12,7 @@ use rig_core::{
 };
 
 use crate::{
-    agent::engine::{DriveItem, LiveTool, StreamingTurnSource, Surfaced, drive_agent},
+    agent::engine::{DriveItem, LiveTool, StreamingTurnSource, Surfaced, TurnSource, drive_agent},
     agent::runner::AgentRunner,
     streaming::{Item, StreamEvent},
 };
@@ -239,35 +239,78 @@ impl AgentRunner {
     /// Build a lazy stream under an explicitly captured ambient span.
     fn stream_under(self, ambient: tracing::Span) -> StreamingResult {
         let run_under = ambient.clone();
-        let stream = async_stream::stream! {
-            let mut inner = self.start_stream(run_under);
-            while let Some(item) = inner.next().await {
-                yield item;
+        Box::pin(
+            AgentStream {
+                state: AgentStreamState::Pending(Some((self, run_under))),
             }
-        };
-        Box::pin(stream.instrument(ambient))
+            .instrument(ambient),
+        )
     }
+}
 
-    /// The eager half of [`stream`](Self::stream): build the run and return
-    /// the driver as a stream. Called on the first poll, under `ambient`, the
-    /// span the stream was built in.
-    fn start_stream(self, ambient: tracing::Span) -> StreamingResult {
-        let source = StreamingTurnSource::new(
-            &self.config.hooks,
-            self.agent_name_or_default().to_string(),
-            self.config.record_telemetry_content,
-        );
-        let driver = drive_agent(self, source, ambient).flat_map(|item| {
-            let (head, tools) = match item {
-                Ok(DriveItem::Surfaced(item)) => (Some(Ok(item.into())), None),
-                Ok(DriveItem::Live(live)) => (Some(Ok(live.into())), None),
-                Ok(DriveItem::Projected(items)) => (None, Some(items)),
-                Ok(DriveItem::Done(_)) => (None, None),
-                Err(err) => (Some(Err(err)), None),
-            };
-            futures::stream::iter(head.into_iter().chain(tools.into_iter().flatten().map(Ok)))
-        });
-        Box::pin(driver)
+enum AgentStreamState {
+    Pending(Option<(AgentRunner, tracing::Span)>),
+    Active {
+        driver: WasmBoxedStream<'static, Result<DriveItem, PromptError>>,
+        projected: std::vec::IntoIter<MultiTurnStreamItem>,
+    },
+}
+
+/// Concrete lazy stream replacing `stream_under`'s `async_stream` and
+/// `start_stream`'s `flat_map(futures::stream::iter(...))`.
+struct AgentStream {
+    state: AgentStreamState,
+}
+
+impl Stream for AgentStream {
+    type Item = Result<MultiTurnStreamItem, PromptError>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.state {
+                AgentStreamState::Pending(pending) => {
+                    let Some((runner, ambient)) = pending.take() else {
+                        return std::task::Poll::Ready(None);
+                    };
+                    let source = StreamingTurnSource::new(
+                        &runner.config.hooks,
+                        runner.agent_name_or_default().to_string(),
+                        runner.config.record_telemetry_content,
+                    );
+                    let driver = drive_agent(runner, TurnSource::Streaming(source), ambient);
+                    this.state = AgentStreamState::Active {
+                        driver: Box::pin(driver),
+                        projected: Vec::new().into_iter(),
+                    };
+                }
+                AgentStreamState::Active { driver, projected } => {
+                    if let Some(item) = projected.next() {
+                        return std::task::Poll::Ready(Some(Ok(item)));
+                    }
+                    match driver.as_mut().poll_next(cx) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
+                        std::task::Poll::Ready(Some(Err(err))) => {
+                            return std::task::Poll::Ready(Some(Err(err)));
+                        }
+                        std::task::Poll::Ready(Some(Ok(DriveItem::Surfaced(item)))) => {
+                            return std::task::Poll::Ready(Some(Ok(item.into())));
+                        }
+                        std::task::Poll::Ready(Some(Ok(DriveItem::Live(live)))) => {
+                            return std::task::Poll::Ready(Some(Ok(live.into())));
+                        }
+                        std::task::Poll::Ready(Some(Ok(DriveItem::Projected(items)))) => {
+                            *projected = items.into_iter().collect::<Vec<_>>().into_iter();
+                        }
+                        std::task::Poll::Ready(Some(Ok(DriveItem::Done(_)))) => {}
+                    }
+                }
+            }
+        }
     }
 }
 
