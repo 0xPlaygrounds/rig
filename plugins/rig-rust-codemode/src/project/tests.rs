@@ -18,7 +18,7 @@ fn a_program_with_main_is_kept_and_a_body_is_wrapped() {
         "let f = || { fn main() {} };",
     ] {
         assert!(!has_main(code), "{code}");
-        assert!(main_rs(code).starts_with("fn main()"), "{code}");
+        assert!(main_rs(code).contains("\nfn main()"), "{code}");
         assert!(main_rs(code).contains(code), "{code}");
     }
 }

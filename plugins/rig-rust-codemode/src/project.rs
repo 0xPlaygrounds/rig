@@ -270,8 +270,11 @@ fn main_rs(code: &str) -> String {
     if has_main(code) {
         code.to_owned()
     } else {
+        // The wrapper's own `;` and `Ok(())` warn nothing, also under a
+        // user's `-D warnings`.
         format!(
-            "fn main() -> ::std::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>> \
+            "#[allow(redundant_semicolons, unreachable_code)]\n\
+             fn main() -> ::std::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>> \
              {{\n{code}\n;\nOk(())\n}}\n"
         )
     }
