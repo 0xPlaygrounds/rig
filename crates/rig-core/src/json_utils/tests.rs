@@ -223,3 +223,52 @@ fn lenient_numbers_refuse_what_no_u64_or_finite_float_holds() {
         assert_eq!(json!({ "x": word }).f64("x"), None, "{word}");
     }
 }
+
+#[test]
+fn lenient_at_matches_rfc6901_pointer() {
+    use serde_json::json;
+    let doc = json!({
+        "function": {"arguments": "{\"a\":1}", "null_field": null},
+        "items": [{"a/b": 10, "c~d": 20}, {"k": 30}]
+    });
+    for path in [
+        "",
+        "/function/arguments",
+        "/function/null_field",
+        "/items/0/a~1b",
+        "/items/0/c~0d",
+        "/items/1/k",
+        "/items/01/k",
+        "/items/+1/k",
+        "no_leading_slash",
+    ] {
+        assert_eq!(
+            doc.at(path),
+            doc.pointer(path).filter(|value| !value.is_null()),
+            "path `{path}`"
+        );
+    }
+}
+
+#[test]
+fn object_completeness_tracks_streamed_fragments() {
+    let mut tracker = ObjectCompleteness::default();
+    assert!(tracker.is_candidate());
+    tracker.push("  ");
+    assert!(tracker.is_candidate());
+
+    tracker.push(r#"{"code":"fn f() { let s = \"}\"; }"#);
+    assert!(!tracker.is_candidate());
+    tracker.push(r#"","nested":{"x":1}"#);
+    assert!(!tracker.is_candidate());
+    tracker.push("}  ");
+    assert!(tracker.is_candidate());
+
+    tracker.push("extra");
+    assert!(!tracker.is_candidate());
+
+    tracker.reset("null");
+    assert!(!tracker.is_candidate());
+    tracker.reset(r#"{"ok":true}"#);
+    assert!(tracker.is_candidate());
+}

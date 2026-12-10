@@ -102,7 +102,10 @@ impl Decoder<Completion> for GenerateContentDecoder {
         // The parts move into their blocks; the rest of the chunk is read
         // in place.
         let parts = data
-            .pointer_mut("/candidates/0/content/parts")
+            .get_mut("candidates")
+            .and_then(|c| c.get_mut(0))
+            .and_then(|c| c.get_mut("content"))
+            .and_then(|c| c.get_mut("parts"))
             .map(Value::take);
         // Gemini repeats both on every chunk. Record a value when it changes:
         // every span record counts against the exporter's attribute limit.

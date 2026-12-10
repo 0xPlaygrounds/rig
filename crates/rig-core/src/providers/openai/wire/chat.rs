@@ -33,7 +33,7 @@ use crate::wire::{
 };
 use finish::{envelope_message, finish_reason, native_finish_reason, provider_error_envelope};
 
-use super::dto::merge_fields;
+use super::dto::{merge_fields, merge_fields_excluding};
 use super::{BodyRewrite, OpenAIConfig, OutputCap, Quirks};
 
 /// The chat-completions wire: a provider configuration, a model, and the
@@ -1193,12 +1193,13 @@ enum Writing {
 
 /// A tool call the reply has open: its writer index, the id it states,
 /// whether its kind is one rig cannot answer (an opaque item), and the
-/// function arguments streamed so far.
+/// function arguments streamed so far with an incremental completeness tracker.
 struct OpenCall {
     at: usize,
     id: Option<String>,
     opaque: bool,
     arguments: String,
+    completeness: crate::json_utils::ObjectCompleteness,
 }
 
 /// The chat-completions decoder: one state machine for a whole reply and a
@@ -1550,7 +1551,7 @@ impl ChatDecoder {
             .and_then(|index| usize::try_from(index).ok());
         let arguments = call
             .at("/function/arguments")
-            .map(crate::json_utils::value_to_json_string);
+            .map(crate::json_utils::value_to_json_cow);
         let name = call
             .at("/function/name")
             .or_else(|| call.at("/custom/name"))
@@ -1565,18 +1566,25 @@ impl ChatDecoder {
                     .iter()
                     .find(|open| open.id.as_deref() == Some(id)),
                 None => self.calls.last().filter(|open| {
-                    open.opaque || !crate::json_utils::is_whole_object(&open.arguments) || !starts
+                    open.opaque
+                        || !open.completeness.is_candidate()
+                        || !crate::json_utils::is_whole_object(&open.arguments)
+                        || !starts
                 }),
             }
             .map_or_else(|| out.fresh_index(), |open| open.at),
         };
         let opaque = match self.calls.iter_mut().find(|open| open.at == at) {
             Some(open) => {
-                if id.is_some() {
-                    open.id.clone_from(&id);
+                if let Some(new_id) = id.as_deref()
+                    && open.id.as_deref() != Some(new_id)
+                {
+                    open.id = Some(new_id.to_owned());
                 }
-                open.arguments
-                    .push_str(arguments.as_deref().unwrap_or_default());
+                if let Some(fragment) = arguments.as_deref() {
+                    open.arguments.push_str(fragment);
+                    open.completeness.push(fragment);
+                }
                 open.opaque
             }
             None => {
@@ -1584,11 +1592,15 @@ impl ChatDecoder {
                 if opaque {
                     out.open(at, Block::Opaque { replay: false }, Value::Null)?;
                 }
+                let args = arguments.as_deref().unwrap_or_default();
+                let mut completeness = crate::json_utils::ObjectCompleteness::default();
+                completeness.push(args);
                 self.calls.push(OpenCall {
                     at,
-                    id: id.clone(),
+                    id: id.as_deref().map(str::to_owned),
                     opaque,
-                    arguments: arguments.clone().unwrap_or_default(),
+                    arguments: args.to_owned(),
+                    completeness,
                 });
                 opaque
             }
@@ -1608,9 +1620,8 @@ impl ChatDecoder {
                 *item = Value::Object(Map::new());
             }
             if let (Value::Object(item), Some(fields)) = (item, call.as_object()) {
-                merge_fields(item, fields);
                 // The index orders the stream; the call it assembles has none.
-                remove_preserving_order(item, "index");
+                merge_fields_excluding(item, fields, "index");
             }
         })
     }

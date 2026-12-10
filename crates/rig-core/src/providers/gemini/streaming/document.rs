@@ -54,8 +54,8 @@ impl GenerateContentResponse {
             .get("index")
             .and_then(Value::as_u64)
             .unwrap_or(position as u64);
-        let candidates = slot(&mut self.document, "candidates", Value::Array);
-        let Value::Array(candidates) = candidates else {
+        let Some(Value::Array(candidates)) = slot(&mut self.document, "candidates", Value::Array)
+        else {
             return;
         };
         let at = match self.indices.iter().position(|held| *held == index) {
@@ -72,12 +72,13 @@ impl GenerateContentResponse {
         for (key, value) in candidate {
             match (key.as_str(), value) {
                 ("content", Value::Object(content)) => {
-                    if let Value::Object(held) = slot(held, "content", Value::Object) {
+                    if let Some(Value::Object(held)) = slot(held, "content", Value::Object) {
                         content_into(held, content, index, &mut self.signatures);
                     }
                 }
                 ("citationMetadata", Value::Object(citations)) => {
-                    if let Value::Object(held) = slot(held, "citationMetadata", Value::Object) {
+                    if let Some(Value::Object(held)) = slot(held, "citationMetadata", Value::Object)
+                    {
                         for (key, value) in citations {
                             match (key.as_str(), held.get_mut(key), value) {
                                 (
@@ -114,7 +115,7 @@ fn content_into(
             keep(held, key, value);
             continue;
         }
-        let Value::Array(parts) = slot(held, "parts", Value::Array) else {
+        let Some(Value::Array(parts)) = slot(held, "parts", Value::Array) else {
             return;
         };
         for part in more {
@@ -131,7 +132,7 @@ fn part_into(
     index: u64,
     signatures: &mut Vec<(u64, String)>,
 ) {
-    let signature = super::signature(part).map(str::to_owned);
+    let signature = super::signature(part);
     if let Some(text) = part.str("text") {
         if text.is_empty() && signature.is_none() {
             return;
@@ -151,9 +152,12 @@ fn part_into(
     {
         match parts.last_mut().and_then(Value::as_object_mut) {
             Some(last) => {
-                last.insert("thoughtSignature".to_owned(), Value::String(signature));
+                last.insert(
+                    "thoughtSignature".to_owned(),
+                    Value::String(signature.to_owned()),
+                );
             }
-            None => signatures.push((index, signature)),
+            None => signatures.push((index, signature.to_owned())),
         }
         return;
     }

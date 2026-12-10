@@ -282,6 +282,94 @@ pub fn value_to_json_string(value: &serde_json::Value) -> String {
     }
 }
 
+/// Borrow a provider-wire field as JSON text when it is already a string, or
+/// serialize non-string values on demand.
+pub(crate) fn value_to_json_cow(value: &serde_json::Value) -> std::borrow::Cow<'_, str> {
+    match value {
+        serde_json::Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        other => std::borrow::Cow::Owned(other.to_string()),
+    }
+}
+
+/// Incremental tracker for whether a streamed argument buffer can be a complete
+/// JSON object ([`is_whole_object`]).
+///
+/// Scans each incoming fragment in O(fragment.len()) time so callers skip
+/// full `serde_json` parses while an object is still open, including when code
+/// inside a JSON string ends with `}`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ObjectCompleteness {
+    seen_non_ws: bool,
+    started_object: bool,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    trailing_or_invalid: bool,
+}
+
+impl ObjectCompleteness {
+    /// Feed the next streamed fragment into the tracker.
+    pub(crate) fn push(&mut self, fragment: &str) {
+        if self.trailing_or_invalid || fragment.is_empty() {
+            return;
+        }
+        let mut bytes = fragment.as_bytes();
+        if !self.seen_non_ws {
+            let trimmed = fragment.trim_start();
+            if trimmed.is_empty() {
+                return;
+            }
+            bytes = trimmed.as_bytes();
+            self.seen_non_ws = true;
+            if bytes.first() == Some(&b'{') {
+                self.started_object = true;
+                self.depth = 1;
+                bytes = bytes.get(1..).unwrap_or_default();
+            } else {
+                self.trailing_or_invalid = true;
+                return;
+            }
+        }
+        for &b in bytes {
+            if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            if self.depth == 0 {
+                if !b.is_ascii_whitespace() {
+                    self.trailing_or_invalid = true;
+                    return;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' => self.depth += 1,
+                b'}' => self.depth -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    /// Recompute state from a replaced buffer.
+    pub(crate) fn reset(&mut self, text: &str) {
+        *self = Self::default();
+        self.push(text);
+    }
+
+    /// Returns `false` when [`is_whole_object`] is guaranteed to be `false`.
+    pub(crate) const fn is_candidate(&self) -> bool {
+        !self.trailing_or_invalid
+            && (!self.seen_non_ws || (self.started_object && !self.in_string && self.depth == 0))
+    }
+}
+
 /// Parse tool arguments from a streamed string payload.
 /// Some providers emit an empty string for parameterless tool calls; normalize that to `{}`.
 pub fn parse_tool_arguments(arguments: &str) -> serde_json::Result<serde_json::Value> {
@@ -630,7 +718,7 @@ impl Lenient for serde_json::Value {
     }
 
     fn at(&self, pointer: &str) -> Option<&serde_json::Value> {
-        self.pointer(pointer).filter(|value| !value.is_null())
+        pointer_zero_alloc(self, pointer).filter(|value| !value.is_null())
     }
 
     fn as_u64_lenient(&self) -> Option<u64> {
@@ -643,4 +731,37 @@ impl Lenient for serde_json::Value {
             _ => None,
         }
     }
+}
+
+/// RFC 6901 JSON Pointer lookup matching [`serde_json::Value::pointer`] without
+/// allocating per path segment when no `~` escape is present.
+fn pointer_zero_alloc<'a>(
+    root: &'a serde_json::Value,
+    pointer: &str,
+) -> Option<&'a serde_json::Value> {
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    let rest = pointer.strip_prefix('/')?;
+    let mut target = root;
+    for token in rest.split('/') {
+        let key: std::borrow::Cow<'_, str> = if token.contains('~') {
+            std::borrow::Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
+        } else {
+            std::borrow::Cow::Borrowed(token)
+        };
+        target = match target {
+            serde_json::Value::Object(map) => map.get(key.as_ref())?,
+            serde_json::Value::Array(list) => {
+                let s = key.as_ref();
+                if s.starts_with('+') || (s.starts_with('0') && s.len() != 1) {
+                    return None;
+                }
+                let index = s.parse::<usize>().ok()?;
+                list.get(index)?
+            }
+            _ => return None,
+        };
+    }
+    Some(target)
 }
