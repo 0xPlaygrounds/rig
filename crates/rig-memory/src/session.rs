@@ -107,6 +107,18 @@ struct Read {
     last: Stamp,
 }
 
+/// The log `name` of `store` split on newlines without yet validating a
+/// potentially torn last line.
+fn log_lines_raw(
+    store: &(impl Store + ?Sized),
+    name: &str,
+) -> Result<Option<LogLines>, SessionError> {
+    match store.read_log(name) {
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(None),
+        bytes => Ok(Some(LogLines::split(bytes?))),
+    }
+}
+
 /// The log `name` of `store` as stored; `None` when there is none.
 pub(crate) fn log_lines(
     store: &(impl Store + ?Sized),
@@ -182,6 +194,70 @@ fn read_lines(
     }))
 }
 
+/// Like [`read_lines`], on an unvalidated [`LogLines`] from [`LogLines::split`]:
+/// avoids a redundant `IgnoredAny` pass over the last line when it parses
+/// cleanly, dropping a torn non-JSON last line only on parse failure.
+fn read_lines_mut(
+    name: &str,
+    lines: &mut LogLines,
+    until: Option<u64>,
+    mut each: impl FnMut(Stamp, Body) -> Result<ControlFlow<()>, String>,
+) -> Result<Option<Read>, SessionError> {
+    if until.is_some() {
+        lines.drop_torn_last();
+        return read_lines(name, lines, until, each);
+    }
+    let total = lines.line_count();
+    let Some((first_line, _, first)) = lines.iter().next() else {
+        return Ok(None);
+    };
+    let refuse = |line, why| SessionError::record(name, line, why);
+    let (started, header) = match read_header(name, first) {
+        Ok(header) => header,
+        Err(error) => {
+            if first_line == total && lines.drop_torn_last() {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    };
+    let mut last = started;
+    let mut torn_last = false;
+    for (line, _, bytes) in lines.iter().skip(1) {
+        let (stamp, body) = match parse(bytes) {
+            Ok(parsed) => parsed,
+            Err(why) => {
+                if line == total {
+                    torn_last = true;
+                    break;
+                }
+                return Err(refuse(line, why));
+            }
+        };
+        if matches!(body, Body::Meta(Meta::Header(_))) {
+            return Err(refuse(line, "a second header".to_owned()));
+        }
+        if each(stamp, body)
+            .map_err(|why| refuse(line, why))?
+            .is_break()
+        {
+            break;
+        }
+        last = stamp;
+    }
+    if torn_last && !lines.drop_torn_last() {
+        // The last line was valid JSON, not a torn write: report its error.
+        if let Some((line, _, bytes)) = lines.iter().last() {
+            parse(bytes).map_err(|why| refuse(line, why))?;
+        }
+    }
+    Ok(Some(Read {
+        header,
+        started,
+        last,
+    }))
+}
+
 /// The header `first`, the first line of the log `name`, read strictly: of
 /// [`FORMAT`], with the log's lineage.
 pub(crate) fn read_header(name: &str, first: &[u8]) -> Result<(Stamp, Header), SessionError> {
@@ -234,8 +310,8 @@ pub(crate) fn fold(
     name: &str,
     how: Fold,
 ) -> Result<Option<Folded>, SessionError> {
-    match log_lines(store, name)? {
-        Some(lines) => fold_lines(name, &lines, how, &|blob| read_blob(store, blob)),
+    match log_lines_raw(store, name)? {
+        Some(mut lines) => fold_lines_raw(name, &mut lines, how, &|blob| read_blob(store, blob)),
         None => Ok(None),
     }
 }
@@ -251,6 +327,56 @@ pub(crate) fn fold_lines(
     fold_lines_with(name, lines, (how, blob), &mut |_, _| {})
 }
 
+/// Like [`fold_lines`], on an unvalidated [`LogLines`] from [`LogLines::split`].
+fn fold_lines_raw(
+    name: &str,
+    lines: &mut LogLines,
+    how: Fold,
+    blob: &dyn Fn(&str) -> io::Result<Vec<u8>>,
+) -> Result<Option<Folded>, SessionError> {
+    let mut conversation = Conversation::new();
+    let mut state = BTreeMap::new();
+    let mut retired = false;
+    let mut lost = Vec::new();
+    let check_images = how.images && lines.has_blob_refs();
+    let read = read_lines_mut(name, lines, how.until, |_, body| {
+        match body {
+            Body::Meta(meta) => note_meta(meta, &mut state, &mut retired),
+            Body::Change(mut recorded) => {
+                if check_images {
+                    let _ = messages_mut(&mut recorded.change, &mut |message| {
+                        if let Err(failure) = load_images_with(message, blob) {
+                            lost.push(failure);
+                        }
+                        Ok(())
+                    });
+                }
+                conversation
+                    .apply(&recorded)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    let Some(read) = read else {
+        return Ok(None);
+    };
+    let changes = conversation.revision();
+    conversation.continue_log(read.header.lineage, changes);
+    Ok(Some(Folded {
+        name: name.to_owned(),
+        started_ms: read.started.t,
+        header: read.header,
+        conversation,
+        state,
+        retired,
+        next_seq: read.last.seq.saturating_add(1),
+        next_n: read.last.n.saturating_add(1),
+        len: lines.len(),
+        lost,
+    }))
+}
+
 /// [`fold_lines`], giving `each` every change with the conversation the
 /// changes before it left.
 fn fold_lines_with(
@@ -263,11 +389,12 @@ fn fold_lines_with(
     let mut state = BTreeMap::new();
     let mut retired = false;
     let mut lost = Vec::new();
+    let check_images = how.images && lines.has_blob_refs();
     let read = read_lines(name, lines, how.until, |_, body| {
         match body {
             Body::Meta(meta) => note_meta(meta, &mut state, &mut retired),
             Body::Change(mut recorded) => {
-                if how.images {
+                if check_images {
                     let _ = messages_mut(&mut recorded.change, &mut |message| {
                         if let Err(failure) = load_images_with(message, blob) {
                             lost.push(failure);
@@ -381,10 +508,11 @@ pub(crate) fn read_all(
 ) -> Result<(Vec<Folded>, Vec<Repair>), SessionError> {
     let (mut folded, mut repairs) = (Vec::new(), Vec::new());
     for log in store.logs()? {
-        let read = log_lines(store, &log).and_then(|lines| {
-            let lines = lines.unwrap_or_default();
+        let read = log_lines_raw(store, &log).and_then(|lines| {
+            let mut lines = lines.unwrap_or_default();
             let blob = |blob: &str| read_blob(store, blob);
-            Ok((fold_lines(&log, &lines, how, &blob)?, torn(&log, &lines)))
+            let folded = fold_lines_raw(&log, &mut lines, how, &blob)?;
+            Ok((folded, torn(&log, &lines)))
         });
         match (read, unreadable.as_deref_mut()) {
             (Ok((read, torn)), _) => {
@@ -615,11 +743,11 @@ impl Session {
         let mut book = Book::after(&folded);
         book.set_aside(tails);
         book.start();
-        let mut staged: Vec<_> = self.agents.iter().map(|a| a.conversation.clone()).collect();
-        for (agent, conversation) in self.agents.iter().zip(&mut staged) {
+        let mut staged = Vec::with_capacity(self.agents.len());
+        for agent in &self.agents {
             let _ = book.opened(&agent.id, agent.parent.as_deref());
             let put = &mut |name: String, bytes: Vec<u8>| put_blob(store, &name, &bytes);
-            book.save(put, &agent.id, conversation);
+            staged.push(book.stage(put, &agent.id, &agent.conversation));
             let known = had(&agent.id).map(|log| &log.state);
             book.states(&agent.id, known, &agent.saved);
             if agent.retired && !had(&agent.id).is_some_and(|log| log.retired) {
@@ -631,10 +759,13 @@ impl Session {
         let flushed = book.flush(store);
         self.ends = now.clone();
         self.ends.extend(book.written());
-        for (agent, conversation) in self.agents.iter_mut().zip(staged) {
+        for (agent, committed) in self.agents.iter_mut().zip(staged) {
             // A log whose end moved was written, with every change queued for it.
-            if flushed.is_ok() || self.ends.get(&agent.id) != now.get(&agent.id) {
-                agent.conversation = conversation;
+            if (flushed.is_ok() || self.ends.get(&agent.id) != now.get(&agent.id))
+                && let Some((lineage, held)) = committed
+            {
+                agent.conversation.take_unsaved();
+                agent.conversation.continue_log(lineage, held);
             }
         }
         flushed
@@ -759,12 +890,8 @@ pub async fn load_async<S: crate::AsyncStore + ?Sized>(
         Some(Err(failure)) => Err(io::Error::new(failure.kind(), failure.to_string())),
         None => Err(io::ErrorKind::NotFound.into()),
     };
-    conversation_of(fold_lines(
-        log,
-        &LogLines::parse(bytes),
-        Fold::WHOLE,
-        &blob,
-    )?)
+    let mut lines = LogLines::split(bytes);
+    conversation_of(fold_lines_raw(log, &mut lines, Fold::WHOLE, &blob)?)
 }
 
 /// [`save`] to an [`AsyncStore`](crate::AsyncStore): the log read once,
@@ -807,7 +934,6 @@ pub async fn save_async<S: crate::AsyncStore + ?Sized>(
     check_continues(folded.as_ref(), log, conversation)?;
     let mut book = Book::after(folded.as_slice());
     book.set_aside(torn(log, &lines));
-    let mut staged = conversation.clone();
     book.start();
     let _ = book.opened(log, None);
     let mut blobs = Vec::new();
@@ -815,14 +941,17 @@ pub async fn save_async<S: crate::AsyncStore + ?Sized>(
         blobs.push((name, bytes));
         Ok(())
     };
-    book.save(put, log, &mut staged);
+    let committed = book.stage(put, log, conversation);
     for (name, bytes) in blobs {
         store
             .write_file_async(&format!("{BLOBS}{name}"), &bytes)
             .await?;
     }
     book.flush_async(store).await?;
-    *conversation = staged;
+    if let Some((lineage, held)) = committed {
+        conversation.take_unsaved();
+        conversation.continue_log(lineage, held);
+    }
     Ok(())
 }
 

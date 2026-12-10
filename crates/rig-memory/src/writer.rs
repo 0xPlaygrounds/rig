@@ -230,14 +230,69 @@ impl Book {
         queued
     }
 
+    /// Queues `conversation`'s unsaved changes (or one reset when it does not
+    /// continue the log) without cloning or mutating `conversation`. Returns
+    /// the `(lineage, changes)` to apply via [`Conversation::take_unsaved`] and
+    /// [`Conversation::continue_log`] once flushed.
+    pub fn stage(
+        &mut self,
+        put: &mut PutBlob<'_>,
+        name: &str,
+        conversation: &Conversation,
+    ) -> Option<(Lineage, u64)> {
+        let log = self.opened(name, None)?;
+        let (lineage, held) = (log.lineage, log.changes);
+        let continues = conversation.continues(lineage, held);
+        let mut queued = 0u64;
+        if continues {
+            let unsaved = conversation.unsaved();
+            if unsaved.is_empty() {
+                return Some((lineage, held));
+            }
+            let now = now_ms();
+            for recorded in unsaved {
+                let at = recorded.at.unwrap_or(now);
+                if !self.queue_ref(put, name, &recorded.change, recorded.by.as_ref(), at) {
+                    break;
+                }
+                queued += 1;
+            }
+        } else {
+            let reset = Change::Reset {
+                state: Box::new(conversation.view()),
+            };
+            if self.queue_ref(put, name, &reset, None, now_ms()) {
+                queued = 1;
+            }
+        }
+        let held = held.saturating_add(queued);
+        if let Some(log) = self.logs.get_mut(name) {
+            log.started = true;
+            log.changes = held;
+        }
+        Some((lineage, held))
+    }
+
     /// Queues `recorded`, its images stored as blobs, for the log `name`;
     /// whether it was queued.
     fn queue(&mut self, put: &mut PutBlob<'_>, name: &str, recorded: &ChangeRecord) -> bool {
-        match store_change(&recorded.change, put) {
+        let at = recorded.at.unwrap_or_default();
+        self.queue_ref(put, name, &recorded.change, recorded.by.as_ref(), at)
+    }
+
+    /// Queues one change by reference, storing inline images as blobs.
+    fn queue_ref(
+        &mut self,
+        put: &mut PutBlob<'_>,
+        name: &str,
+        change: &Change,
+        by: Option<&Author>,
+        at: u64,
+    ) -> bool {
+        match store_change(change, put) {
             Ok(stored) => {
-                let change = Out::Change(stored.as_ref().unwrap_or(&recorded.change));
-                let at = recorded.at.unwrap_or_default();
-                self.append(name, at, recorded.by.as_ref(), change)
+                let change = Out::Change(stored.as_ref().unwrap_or(change));
+                self.append(name, at, by, change)
             }
             Err(failure) => {
                 self.failure = Some(format!("storing an image failed: {failure}"));

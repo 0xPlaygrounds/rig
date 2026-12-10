@@ -610,3 +610,40 @@ fn a_giant_message_is_cut_to_head_and_tail_and_keeps_its_files() {
     let files = prepared.map(|prepared| prepared.files.read_files);
     assert_eq!(files, Some(vec!["src/lib.rs".to_owned()]));
 }
+
+#[test]
+fn fast_chars_and_json_utf16_len_match_reference() {
+    let controls: String = (0u8..=0x1F).map(char::from).collect();
+    for sample in [
+        "",
+        "plain ascii 1234",
+        "café € 中文",
+        "rocket 🚀 and gothic 𐐷",
+        &controls,
+        "\"quote\"\\slash\n\r\t",
+    ] {
+        assert_eq!(
+            super::chars(sample),
+            sample.encode_utf16().count() as u64,
+            "chars mismatch for {sample:?}"
+        );
+    }
+
+    let value = serde_json::json!({
+        "null": null,
+        "yes": true,
+        "no": false,
+        "int": -987654321,
+        "float": 12.345,
+        "controls": controls,
+        "unicode": "café 🚀 𐐷 \"quote\" \\slash\n\t",
+        "nested": [1, "a\x00b", {"k\"1": [true, false, {}]}],
+        "empty_obj": {},
+        "empty_arr": [],
+    });
+    let expected = serde_json::to_string(&value)
+        .expect("serialize")
+        .encode_utf16()
+        .count() as u64;
+    assert_eq!(super::json_utf16_len(&value), expected);
+}
