@@ -15021,6 +15021,7 @@ dependencies = [
  "futures",
  "ignore",
  "libc",
+ "memchr",
  "notify",
  "regex",
  "rig-core",

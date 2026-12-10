@@ -18,6 +18,8 @@ base64 = { workspace = true }
 futures = { workspace = true }
 # `search` walks the tree as git ignores it.
 ignore = { workspace = true }
+# SIMD byte and substring scans for `edit`, `diff`, and `search`.
+memchr = { workspace = true }
 # `Local::watch` hears of changes from the system instead of polling.
 notify = { workspace = true }
 regex = { workspace = true }
