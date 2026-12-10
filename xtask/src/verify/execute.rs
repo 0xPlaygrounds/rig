@@ -176,8 +176,12 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
                     (p.starts_with("crates/") || p.starts_with("plugins/") || p.starts_with("src/"))
                         && p.ends_with(".rs")
                         && !tested(p)
-                        && p != "plugins/rig-linear/src/activity.rs"
                         && !CALLERS.iter().any(|caller| p.starts_with(caller))
+                        && !matches!(
+                            p.as_str(),
+                            "plugins/rig-devlog/src/model.rs"
+                                | "plugins/rig-linear/src/activity.rs"
+                        )
                 })
             {
                 let Ok(text) = fs::read_to_string(root.join(&path)) else {

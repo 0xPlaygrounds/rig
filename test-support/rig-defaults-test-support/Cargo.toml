@@ -35,6 +35,7 @@ rig-watch = { path = "../../plugins/rig-watch" }
 rig-hidden-desktop-wayland = { path = "../../plugins/rig-hidden-desktop-wayland" }
 rig-mcp-client = { path = "../../plugins/rig-mcp-client" }
 rig-acp = { path = "../../plugins/rig-acp" }
+rig-devlog = { path = "../../plugins/rig-devlog" }
 rig-linear = { path = "../../plugins/rig-linear" }
 serde_json = { workspace = true }
 # Named by the derives of the plugin `rig plugin new` writes.
