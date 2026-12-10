@@ -196,7 +196,7 @@ pub(super) struct Citations {
 }
 
 fn fingerprint(text: &str) -> Fingerprint {
-    Fingerprint::of(&text)
+    Fingerprint::of_canonical(&text)
 }
 
 /// Whether `citation`'s span lies on character boundaries of `text`.
