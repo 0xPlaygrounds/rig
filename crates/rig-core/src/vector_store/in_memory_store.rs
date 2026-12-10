@@ -149,9 +149,10 @@ impl<D: Serialize> InMemoryVectorStore<D> {
         if n == 0 && filter.is_none() {
             return Ok(BinaryHeap::new());
         }
+        let limit = n.min(self.embeddings.len());
         let prompt = prompt_embedding.vec.as_slice();
         let prompt_magnitude = magnitude(prompt);
-        let mut scorer = BatchScorer::new(prompt, prompt_magnitude, n, threshold);
+        let mut scorer = BatchScorer::new(prompt, prompt_magnitude, limit, threshold);
 
         match &self.lsh {
             Some(lsh) => {
@@ -364,7 +365,7 @@ impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
             prompt_magnitude,
             n,
             threshold,
-            docs: BinaryHeap::with_capacity(n),
+            docs: BinaryHeap::with_capacity(n.min(1024)),
             batch: [None, None, None, None, None, None, None, None],
             len: 0,
         }
