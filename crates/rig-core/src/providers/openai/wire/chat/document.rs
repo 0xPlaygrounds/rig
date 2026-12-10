@@ -7,10 +7,12 @@
 //! append. Every other field keeps its last non-null value, and a field that
 //! only ever arrived as `null` stays `null`, as the unary body states it.
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value};
 
 use super::{CallKind, ChatEvent, REASONING_DETAIL_KEYS, merge_details};
-use crate::json_utils::remove_preserving_order;
+use crate::json_utils::{ObjectCompleteness, remove_preserving_order};
 use crate::wire::document::{Reassemble, keep};
 
 /// The unary document's tag.
@@ -47,6 +49,8 @@ struct Choice {
     /// Whether its last frame carried the whole message, so the choice is
     /// kept as sent.
     whole: bool,
+    /// Incremental JSON-object completeness per `message.tool_calls` entry.
+    call_completeness: Vec<ObjectCompleteness>,
 }
 
 impl ChatCompletion {
@@ -55,9 +59,10 @@ impl ChatCompletion {
         for (key, value) in frame.as_object().into_iter().flatten() {
             match key.as_str() {
                 "choices" => {
-                    self.envelope
-                        .entry(key.clone())
-                        .or_insert(Value::Array(Vec::new()));
+                    if !self.envelope.contains_key("choices") {
+                        self.envelope
+                            .insert("choices".to_owned(), Value::Array(Vec::new()));
+                    }
                     for choice in value.as_array().into_iter().flatten() {
                         self.choice(choice);
                     }
@@ -66,7 +71,10 @@ impl ChatCompletion {
                 // `obfuscation`, Mistral's `p`); a unary body has none.
                 key if STREAM_PADDING.contains(&key) => {}
                 "object" if value.is_string() => {
-                    self.envelope.insert(key.clone(), Value::from(OBJECT));
+                    if self.envelope.get("object").and_then(Value::as_str) != Some(OBJECT) {
+                        self.envelope
+                            .insert("object".to_owned(), Value::from(OBJECT));
+                    }
                 }
                 _ => keep(&mut self.envelope, key, value),
             }
@@ -85,6 +93,7 @@ impl ChatCompletion {
                     index,
                     fields: Map::new(),
                     whole: false,
+                    call_completeness: Vec::new(),
                 });
                 match self.choices.last_mut() {
                     Some(choice) => choice,
@@ -103,11 +112,11 @@ impl ChatCompletion {
                     fields.insert(key.clone(), value.clone());
                 }
                 ("delta", Value::Object(delta)) if !choice.whole => {
-                    if let Value::Object(message) = fields
-                        .entry("message")
-                        .or_insert_with(|| Value::Object(Map::new()))
-                    {
-                        merge_delta(message, delta);
+                    if !fields.contains_key("message") {
+                        fields.insert("message".to_owned(), Value::Object(Map::new()));
+                    }
+                    if let Some(Value::Object(message)) = fields.get_mut("message") {
+                        merge_delta(message, delta, &mut choice.call_completeness);
                     }
                 }
                 ("delta", _) if !choice.whole => {}
@@ -186,7 +195,11 @@ fn merge_appending(map: &mut Map<String, Value>, part: &Map<String, Value>, appe
 }
 
 /// Fold one `delta` into the message it continues.
-fn merge_delta(message: &mut Map<String, Value>, delta: &Map<String, Value>) {
+fn merge_delta(
+    message: &mut Map<String, Value>,
+    delta: &Map<String, Value>,
+    call_completeness: &mut Vec<ObjectCompleteness>,
+) {
     for (key, value) in delta {
         match (key.as_str(), value) {
             (text, Value::String(fragment)) if APPENDED_TEXT.contains(&text) => {
@@ -194,7 +207,7 @@ fn merge_delta(message: &mut Map<String, Value>, delta: &Map<String, Value>) {
             }
             ("tool_calls", Value::Array(calls)) => {
                 for call in calls {
-                    merge_call(message, call);
+                    merge_call(message, call, call_completeness);
                 }
             }
             (reasoning, Value::Array(details)) if REASONING_DETAIL_KEYS.contains(&reasoning) => {
@@ -209,10 +222,10 @@ fn merge_delta(message: &mut Map<String, Value>, delta: &Map<String, Value>) {
                 }
             }
             ("audio", Value::Object(audio)) => {
-                if let Value::Object(merged) = message
-                    .entry(key.clone())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                {
+                if !message.contains_key("audio") {
+                    message.insert("audio".to_owned(), Value::Object(Map::new()));
+                }
+                if let Some(Value::Object(merged)) = message.get_mut("audio") {
                     merge_appending(merged, audio, &["data", "transcript"]);
                 }
             }
@@ -229,16 +242,24 @@ fn merge_delta(message: &mut Map<String, Value>, delta: &Map<String, Value>) {
 /// or, stating none, continues the latest call while that call is opaque,
 /// its arguments are not yet a whole object, or the fragment brings nothing
 /// new; otherwise it starts a new call.
-fn merge_call(message: &mut Map<String, Value>, fragment: &Value) {
+fn merge_call(
+    message: &mut Map<String, Value>,
+    fragment: &Value,
+    call_completeness: &mut Vec<ObjectCompleteness>,
+) {
     let Value::Object(fragment) = fragment else {
         return;
     };
     if !matches!(message.get("tool_calls"), Some(Value::Array(_))) {
         message.insert("tool_calls".to_owned(), Value::Array(Vec::new()));
+        call_completeness.clear();
     }
     let Some(Value::Array(calls)) = message.get_mut("tool_calls") else {
         return;
     };
+    if call_completeness.len() < calls.len() {
+        call_completeness.resize(calls.len(), ObjectCompleteness::default());
+    }
     let index = fragment.get("index").and_then(Value::as_u64);
     let id = stated_id(fragment);
     let named = |part: &str| {
@@ -255,29 +276,33 @@ fn merge_call(message: &mut Map<String, Value>, fragment: &Value) {
             .rposition(|call| call.get("index").and_then(Value::as_u64) == Some(index))
             .filter(|&position| {
                 calls.get(position).is_none_or(|held| {
-                    let replaced = id.as_ref().is_some_and(|id| {
+                    let replaced = id.as_deref().is_some_and(|id| {
                         held.as_object()
                             .and_then(stated_id)
-                            .is_some_and(|held| held != *id)
+                            .is_some_and(|held| held.as_ref() != id)
                     });
-                    !(replaced && (arguments_complete(held) || names))
+                    !(replaced
+                        && (arguments_complete(held, call_completeness.get(position)) || names))
                 })
             }),
-        None => match &id {
-            Some(id) => calls
-                .iter()
-                .rposition(|call| call.as_object().and_then(stated_id).as_ref() == Some(id)),
+        None => match id.as_deref() {
+            Some(id) => calls.iter().rposition(|call| {
+                call.as_object()
+                    .and_then(stated_id)
+                    .as_deref()
+                    == Some(id)
+            }),
             None => {
                 let starts = names
                     || fragment
                         .get("function")
                         .and_then(|function| function.get("arguments"))
-                        .map(crate::json_utils::value_to_json_string)
+                        .map(crate::json_utils::value_to_json_cow)
                         .is_some_and(|arguments| !arguments.is_empty());
                 calls.len().checked_sub(1).filter(|&last| {
                     calls.get(last).is_some_and(|latest| {
                         CallKind::of(latest) == CallKind::Unknown
-                            || !arguments_complete(latest)
+                            || !arguments_complete(latest, call_completeness.get(last))
                             || !starts
                     })
                 })
@@ -290,6 +315,7 @@ fn merge_call(message: &mut Map<String, Value>, fragment: &Value) {
             call.insert("index".to_owned(), Value::from(index));
         }
         calls.push(Value::Object(call));
+        call_completeness.push(ObjectCompleteness::default());
         calls.len() - 1
     });
     let Some(Value::Object(call)) = calls.get_mut(position) else {
@@ -299,11 +325,27 @@ fn merge_call(message: &mut Map<String, Value>, fragment: &Value) {
         match (key.as_str(), value) {
             ("index", _) => {}
             ("function" | "custom", Value::Object(function)) => {
-                if let Value::Object(merged) = call
-                    .entry(key.clone())
-                    .or_insert_with(|| Value::Object(Map::new()))
-                {
+                if !call.contains_key(key.as_str()) {
+                    call.insert(key.clone(), Value::Object(Map::new()));
+                }
+                if let Some(Value::Object(merged)) = call.get_mut(key.as_str()) {
                     merge_appending(merged, function, &["arguments", "input"]);
+                }
+                if key == "function"
+                    && let Some(tracker) = call_completeness.get_mut(position)
+                    && let Some(arg_val) = function.get("arguments")
+                {
+                    match arg_val {
+                        Value::String(more) => tracker.push(more),
+                        _ => {
+                            let full = call
+                                .get("function")
+                                .and_then(|f| f.get("arguments"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            tracker.reset(full);
+                        }
+                    }
                 }
             }
             _ => keep(call, key, value),
@@ -313,17 +355,21 @@ fn merge_call(message: &mut Map<String, Value>, fragment: &Value) {
 
 /// The id a fragment or a rebuilt call states, as the decoder reads it:
 /// some providers send `""` or `"null"` for a call they gave no id.
-pub(super) fn stated_id(call: &Map<String, Value>) -> Option<String> {
+pub(super) fn stated_id(call: &Map<String, Value>) -> Option<Cow<'_, str>> {
     match call.get("id") {
-        Some(Value::String(id)) if !id.is_empty() && id != "null" => Some(id.clone()),
-        Some(id @ Value::Number(_)) => Some(id.to_string()),
+        Some(Value::String(id)) if !id.is_empty() && id != "null" => Some(Cow::Borrowed(id)),
+        Some(id @ Value::Number(_)) => Some(Cow::Owned(id.to_string())),
         _ => None,
     }
 }
 
 /// Whether a rebuilt call's arguments are already a whole JSON object.
-fn arguments_complete(call: &Value) -> bool {
-    call.pointer("/function/arguments")
+fn arguments_complete(call: &Value, completeness: Option<&ObjectCompleteness>) -> bool {
+    if completeness.is_some_and(|tracker| !tracker.is_candidate()) {
+        return false;
+    }
+    call.get("function")
+        .and_then(|function| function.get("arguments"))
         .and_then(Value::as_str)
         .is_some_and(crate::json_utils::is_whole_object)
 }
