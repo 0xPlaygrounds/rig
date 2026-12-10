@@ -343,6 +343,15 @@ impl AgentBuilder {
         self
     }
 
+    /// Set how many times a run re-prompts, per finalization attempt, for
+    /// output that misses the output schema before it fails; defaults to
+    /// [`crate::run::spec::RunSpec::DEFAULT_OUTPUT_RETRIES`]. Retries also
+    /// consume the total model-call budget.
+    pub fn max_output_retries(mut self, retries: usize) -> Self {
+        self.config.spec_mut().max_output_retries = retries;
+        self
+    }
+
     /// Register another model the run can select by label
     /// (`ModelSelectionAction::select(label)`, `using_model(label)`).
     pub fn model_route(

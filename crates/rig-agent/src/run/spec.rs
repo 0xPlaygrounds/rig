@@ -57,6 +57,10 @@ pub struct RunSpec {
     /// JSON schema the final answer must satisfy, when structured output is
     /// requested.
     pub output_schema: Option<rig_core::schemars::Schema>,
+    /// How many times a run re-prompts, per finalization attempt, for output
+    /// that misses `output_schema` before it fails. Retries also consume the
+    /// total model-call budget.
+    pub max_output_retries: usize,
     /// How structured output is obtained.
     pub output_mode: OutputMode,
     /// Name of the synthetic output tool when output is collected through a
@@ -109,6 +113,7 @@ impl RunSpec {
             max_invalid_tool_call_retries: 0,
             max_consecutive_malformed_tool_calls: None,
             output_schema: None,
+            max_output_retries: Self::DEFAULT_OUTPUT_RETRIES,
             output_mode: OutputMode::default(),
             output_tool_name: None,
             output_tool_description: None,
@@ -132,8 +137,8 @@ impl Default for RunSpec {
 
 impl RunSpec {
     /// How many times a run re-prompts for structured output that failed
-    /// validation before giving up. The default a run built from a spec
-    /// carries; drivers that construct runs by hand pass it explicitly.
+    /// validation before giving up, unless `max_output_retries` says
+    /// otherwise; drivers that construct runs by hand pass it explicitly.
     pub const DEFAULT_OUTPUT_RETRIES: usize = 1;
 }
 

@@ -89,3 +89,71 @@ async fn provider_tools_join_function_tools_on_every_request() {
         assert_eq!(body.get("top_p"), Some(&serde_json::json!(0.5)));
     }
 }
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Answer {
+    #[allow(dead_code)]
+    answer: String,
+}
+
+/// Two `final_result` calls whose `answer` is a number, then a valid one.
+fn twice_invalid_then_valid() -> MockCompletionModel {
+    use rig_core::test_utils::MockTurn;
+    MockCompletionModel::from_turns([
+        MockTurn::tool_call("bad-1", "final_result", serde_json::json!({ "answer": 1 })),
+        MockTurn::tool_call("bad-2", "final_result", serde_json::json!({ "answer": 2 })),
+        MockTurn::tool_call(
+            "good",
+            "final_result",
+            serde_json::json!({ "answer": "ok" }),
+        ),
+    ])
+}
+
+/// Without a budget the run re-prompts once for output that misses the
+/// schema, so a second miss in a row fails it.
+#[tokio::test]
+async fn the_default_output_retry_budget_reprompts_once() {
+    let model = twice_invalid_then_valid();
+    let error = AgentBuilder::new(model.clone())
+        .output_schema::<Answer>()
+        .output_mode(crate::run::OutputMode::Tool)
+        .build()
+        .prompt("answer")
+        .max_turns(5)
+        .run()
+        .await
+        .expect_err("the second miss spends the default budget");
+
+    assert!(
+        matches!(
+            error,
+            crate::completion::PromptError::OutputSchemaMismatch { .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(model.request_count(), 2);
+}
+
+/// `max_output_retries` sets how often the run re-prompts for output that
+/// misses the schema before it fails.
+#[tokio::test]
+async fn max_output_retries_reprompts_as_often_as_the_builder_allows() {
+    let model = twice_invalid_then_valid();
+    let response = AgentBuilder::new(model.clone())
+        .output_schema::<Answer>()
+        .output_mode(crate::run::OutputMode::Tool)
+        .max_output_retries(2)
+        .build()
+        .prompt("answer")
+        .max_turns(5)
+        .run()
+        .await
+        .expect("the third answer fits the schema");
+
+    assert_eq!(model.request_count(), 3);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.output()).ok(),
+        Some(serde_json::json!({ "answer": "ok" }))
+    );
+}

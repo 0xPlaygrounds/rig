@@ -1740,7 +1740,7 @@ impl AgentRun {
                 spec.output_schema
                     .as_ref()
                     .map(|schema| schema.as_value().clone()),
-                RunSpec::DEFAULT_OUTPUT_RETRIES,
+                spec.max_output_retries,
             );
         run.max_consecutive_malformed_tool_calls = spec.max_consecutive_malformed_tool_calls;
         if let Some(history) = history {
