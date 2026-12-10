@@ -241,16 +241,15 @@ impl Writer {
                 },
             )
             .collect::<serde_json::Result<Vec<_>>>()?;
-        let (tools, mut stated) =
-            match latest.and_then(|head| head.sent.as_ref().zip(head.tools.as_ref())) {
-                Some((sent, tools)) if same_tools(&sent.tools, &request.tools) => {
-                    (tools.clone(), None)
-                }
-                _ => {
-                    let value = serde_json::to_value(&request.tools)?;
-                    (Text::of(&value), Some(value))
-                }
-            };
+        let (tools, mut stated) = match latest
+            .and_then(|head| head.sent.as_ref().zip(head.tools.as_ref()))
+        {
+            Some((sent, tools)) if same_tools(&sent.tools, &request.tools) => (tools.clone(), None),
+            _ => {
+                let value = serde_json::to_value(&request.tools)?;
+                (Text::of(&value), Some(value))
+            }
+        };
         let mut plan: Option<Plan> = None;
         for base in known.bases(&chain) {
             let keep = shared(base, &history);

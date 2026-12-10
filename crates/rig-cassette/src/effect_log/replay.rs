@@ -27,7 +27,7 @@ use serde_json::Value;
 use super::log::{canonical_compact_json, canonical_tool_args, stable_hash_value};
 use super::{EffectLog, canonical_local_ids};
 
-/// Selects request comparison by payload, by [`stable_hash`], or none. The
+/// Selects request comparison by payload, by [`stable_hash`](super::stable_hash), or none. The
 /// comparison leaves out what a new session issues afresh: rig's tool call
 /// ids, and a completion's prompt-cache key. Payload diagnostics name the
 /// first differing field path; hash diagnostics give both hashes. Records
@@ -417,9 +417,7 @@ impl<'a> Incoming<'a> {
                 ) = (recorded, self.kind)
                 {
                     if rec_name != name {
-                        return Some(format!(
-                            "tool `{rec_name}` was recorded, `{name}` arrived"
-                        ));
+                        return Some(format!("tool `{rec_name}` was recorded, `{name}` arrived"));
                     }
                     if rec_args == args {
                         return None;

@@ -533,10 +533,8 @@ pub fn canonical_local_ids(mut log: serde_json::Value) -> serde_json::Value {
                 {
                     let index = ctx.assign(slot);
                     if let Some(id) = ctx.ids.get(slot) {
-                        *text = text.replace(
-                            id.as_str(),
-                            &format!("00000000-0000-4000-8000-{index:012}"),
-                        );
+                        *text = text
+                            .replace(id.as_str(), &format!("00000000-0000-4000-8000-{index:012}"));
                     }
                     return;
                 }
@@ -577,24 +575,22 @@ pub fn canonical_local_ids(mut log: serde_json::Value) -> serde_json::Value {
     }
     let min_len = ids.iter().map(String::len).min().unwrap_or(0);
     let max_len = ids.iter().map(String::len).max().unwrap_or(0);
-    let matcher = if min_len == 36
-        && max_len == 36
-        && ids.iter().all(|id| is_uuid_shape(id.as_bytes()))
-    {
-        SubstringMatcher::UuidShape
-    } else if min_len == 0 {
-        SubstringMatcher::Linear
-    } else {
-        let mut buckets: Box<[Vec<usize>; 256]> = Box::new(std::array::from_fn(|_| Vec::new()));
-        for (slot, id) in ids.iter().enumerate() {
-            if let Some(&first) = id.as_bytes().first()
-                && let Some(bucket) = buckets.get_mut(usize::from(first))
-            {
-                bucket.push(slot);
+    let matcher =
+        if min_len == 36 && max_len == 36 && ids.iter().all(|id| is_uuid_shape(id.as_bytes())) {
+            SubstringMatcher::UuidShape
+        } else if min_len == 0 {
+            SubstringMatcher::Linear
+        } else {
+            let mut buckets: Box<[Vec<usize>; 256]> = Box::new(std::array::from_fn(|_| Vec::new()));
+            for (slot, id) in ids.iter().enumerate() {
+                if let Some(&first) = id.as_bytes().first()
+                    && let Some(bucket) = buckets.get_mut(usize::from(first))
+                {
+                    bucket.push(slot);
+                }
             }
-        }
-        SubstringMatcher::FirstByte(buckets)
-    };
+            SubstringMatcher::FirstByte(buckets)
+        };
     let mut ctx = RenameCtx {
         order: vec![None; ids.len()],
         ids,
