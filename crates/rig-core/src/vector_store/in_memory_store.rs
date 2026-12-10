@@ -12,11 +12,9 @@
 //! );
 //! assert_eq!(store.len(), 1);
 //! ```
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
-};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
+use indexmap::IndexMap;
 use ordered_float::OrderedFloat;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -29,7 +27,7 @@ use crate::{
     driver::DynModel,
     embeddings::{
         Embedding,
-        distance::{dot, magnitude},
+        distance::{dot, dot4, dot8, magnitude},
     },
     operation::Embedding as EmbeddingOp,
     vector_store::{lsh::LSHIndex, request::Filter},
@@ -39,8 +37,9 @@ use crate::{
 /// Documents do not need equality or ordering implementations.
 #[derive(Clone)]
 pub struct InMemoryVectorStore<D: Serialize> {
-    /// Each document and its embeddings, by document id.
-    embeddings: HashMap<String, Stored<D>>,
+    /// Each document and its embeddings, stored densely in insertion order
+    /// for cache-friendly exact scans and O(1) LSH slot indexing.
+    embeddings: IndexMap<String, Stored<D>>,
     index_strategy: IndexStrategy,
     /// Every stored embedding's buckets under [`IndexStrategy::LSH`], made
     /// for the width of the first non-empty embedding.
@@ -59,7 +58,7 @@ struct Stored<D> {
 impl<D: Serialize> Default for InMemoryVectorStore<D> {
     fn default() -> Self {
         Self {
-            embeddings: HashMap::new(),
+            embeddings: IndexMap::new(),
             index_strategy: IndexStrategy::default(),
             lsh: None,
         }
@@ -112,23 +111,26 @@ impl<D: Serialize> InMemoryVectorStore<D> {
         {
             self.lsh = Some(LSHIndex::new(width, num_tables, num_hyperplanes));
         }
-        if let Some(lsh) = &mut self.lsh {
-            if let Some(replaced) = self.embeddings.get(&id) {
-                for embedding in &replaced.embeddings {
-                    lsh.remove(&id, &embedding.vec);
-                }
-            }
-            for embedding in &embeddings {
-                lsh.insert(&id, &embedding.vec);
-            }
-        }
         let magnitudes = embeddings.iter().map(|e| magnitude(&e.vec)).collect();
         let stored = Stored {
             doc,
             embeddings,
             magnitudes,
         };
-        self.embeddings.insert(id, stored);
+        let (slot, replaced) = self.embeddings.insert_full(id, stored);
+        if let Some(lsh) = &mut self.lsh
+            && let Some((key, entry)) = self.embeddings.get_index(slot)
+        {
+            if let Some(replaced) = replaced {
+                for embedding in &replaced.embeddings {
+                    lsh.remove(key, &embedding.vec);
+                }
+            }
+            let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
+            for embedding in &entry.embeddings {
+                lsh.insert_with_slot(key, slot_u32, &embedding.vec);
+            }
+        }
     }
 
     /// Implement vector search on [InMemoryVectorStore].
@@ -144,62 +146,52 @@ impl<D: Serialize> InMemoryVectorStore<D> {
         filter: Option<&Filter<serde_json::Value>>,
         threshold: Option<f64>,
     ) -> Result<EmbeddingRanking<'_, D>, VectorStoreError> {
+        if n == 0 && filter.is_none() {
+            return Ok(BinaryHeap::new());
+        }
         let prompt = prompt_embedding.vec.as_slice();
-        match &self.lsh {
-            Some(lsh) => Self::rank(
-                lsh.query(prompt)
-                    .into_iter()
-                    .filter_map(|id| self.embeddings.get_key_value(id)),
-                prompt,
-                n,
-                filter,
-                threshold,
-            ),
-            None => Self::rank(&self.embeddings, prompt, n, filter, threshold),
-        }
-    }
-
-    /// The `n` best of `candidates` by their best embedding's cosine
-    /// similarity to `prompt`.
-    fn rank<'a>(
-        candidates: impl IntoIterator<Item = (&'a String, &'a Stored<D>)>,
-        prompt: &[f64],
-        n: usize,
-        filter: Option<&Filter<serde_json::Value>>,
-        threshold: Option<f64>,
-    ) -> Result<EmbeddingRanking<'a, D>, VectorStoreError> {
-        let mut docs = BinaryHeap::new();
         let prompt_magnitude = magnitude(prompt);
+        let mut scorer = BatchScorer::new(prompt, prompt_magnitude, n, threshold);
 
-        for (id, stored) in candidates {
-            // The document is serialized only for a filtered query.
-            if let Some(filter) = filter
-                && !filter.satisfies(&serde_json::to_value(&stored.doc)?)
-            {
-                continue;
+        match &self.lsh {
+            Some(lsh) => {
+                if filter.is_none() {
+                    lsh.visit_external_slots(prompt, |slot| {
+                        if let Some((id, stored)) = self.embeddings.get_index(slot) {
+                            scorer.push_unfiltered(id, stored);
+                        }
+                    });
+                } else {
+                    let mut filter_err = None;
+                    lsh.visit_external_slots(prompt, |slot| {
+                        if filter_err.is_some() {
+                            return;
+                        }
+                        if let Some((id, stored)) = self.embeddings.get_index(slot)
+                            && let Err(err) = scorer.push(id, stored, filter)
+                        {
+                            filter_err = Some(err);
+                        }
+                    });
+                    if let Some(err) = filter_err {
+                        return Err(err);
+                    }
+                }
             }
-            // The best embedding's score, the same bits as the unnormalized
-            // `VectorDistance::cosine_similarity`. Non-finite scores go first
-            // so NaN cannot outrank valid embeddings or bypass the threshold.
-            let Some(distance) = stored
-                .embeddings
-                .iter()
-                .zip(&stored.magnitudes)
-                .map(|(e, length)| OrderedFloat(dot(&e.vec, prompt) / (length * prompt_magnitude)))
-                .filter(|distance| distance.0.is_finite())
-                .max()
-                .filter(|distance| !threshold.is_some_and(|t| distance.0 < t))
-            else {
-                continue;
-            };
-
-            docs.push(Reverse(RankingItem(distance, id, &stored.doc)));
-
-            // Evict the worst score, or the greatest id at an equal score.
-            if docs.len() > n {
-                docs.pop();
+            None => {
+                if filter.is_none() {
+                    for (id, stored) in &self.embeddings {
+                        scorer.push_unfiltered(id, stored);
+                    }
+                } else {
+                    for (id, stored) in &self.embeddings {
+                        scorer.push(id, stored, filter)?;
+                    }
+                }
             }
         }
+
+        let docs = scorer.finish();
 
         // Log selected documents with their distances (the joined string is only
         // built when INFO logging is actually enabled for the "rig" target).
@@ -343,6 +335,156 @@ impl<D: Serialize> PartialOrd for RankingItem<'_, D> {
 }
 
 type EmbeddingRanking<'a, D> = BinaryHeap<Reverse<RankingItem<'a, D>>>;
+
+/// Pending single-embedding candidate waiting for an 8-way batched dot product.
+struct Pending<'a, D> {
+    id: &'a String,
+    doc: &'a D,
+    vec: &'a [f64],
+    magnitude: f64,
+}
+
+/// Scores single-embedding candidates in batches of eight against `prompt` so
+/// independent `f64` reductions run concurrently while preserving exact
+/// chunked summation bits and top-`n` heap pruning.
+struct BatchScorer<'p, 'a, D: Serialize> {
+    prompt: &'p [f64],
+    prompt_magnitude: f64,
+    n: usize,
+    threshold: Option<f64>,
+    docs: EmbeddingRanking<'a, D>,
+    batch: [Option<Pending<'a, D>>; 8],
+    len: usize,
+}
+
+impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
+    fn new(prompt: &'p [f64], prompt_magnitude: f64, n: usize, threshold: Option<f64>) -> Self {
+        Self {
+            prompt,
+            prompt_magnitude,
+            n,
+            threshold,
+            docs: BinaryHeap::with_capacity(n),
+            batch: [None, None, None, None, None, None, None, None],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn consider(&mut self, score: f64, id: &'a String, doc: &'a D) {
+        if self.n == 0 || !score.is_finite() || self.threshold.is_some_and(|t| score < t) {
+            return;
+        }
+        let item = RankingItem(OrderedFloat(score), id, doc);
+        if self.docs.len() < self.n {
+            self.docs.push(Reverse(item));
+        } else if let Some(mut worst) = self.docs.peek_mut()
+            && item > worst.0
+        {
+            *worst = Reverse(item);
+        }
+    }
+
+    fn push(
+        &mut self,
+        id: &'a String,
+        stored: &'a Stored<D>,
+        filter: Option<&Filter<serde_json::Value>>,
+    ) -> Result<(), VectorStoreError> {
+        if let Some(filter) = filter
+            && !filter.satisfies(&serde_json::to_value(&stored.doc)?)
+        {
+            return Ok(());
+        }
+        self.push_unfiltered(id, stored);
+        Ok(())
+    }
+
+    #[inline]
+    fn push_unfiltered(&mut self, id: &'a String, stored: &'a Stored<D>) {
+        if let ([emb], [mag]) = (stored.embeddings.as_slice(), stored.magnitudes.as_slice())
+            && emb.vec.len() == self.prompt.len()
+        {
+            if let Some(slot) = self.batch.get_mut(self.len) {
+                *slot = Some(Pending {
+                    id,
+                    doc: &stored.doc,
+                    vec: emb.vec.as_slice(),
+                    magnitude: *mag,
+                });
+                self.len += 1;
+                if self.len == 8 {
+                    self.flush_eight();
+                }
+            }
+            return;
+        }
+        // Multi-embedding or mismatched-length fallback: exact same formula.
+        let mut best: Option<OrderedFloat<f64>> = None;
+        for (e, &length) in stored.embeddings.iter().zip(&stored.magnitudes) {
+            let score = dot(&e.vec, self.prompt) / (length * self.prompt_magnitude);
+            if score.is_finite() {
+                let candidate = OrderedFloat(score);
+                best = Some(best.map_or(candidate, |prev| prev.max(candidate)));
+            }
+        }
+        if let Some(best) = best {
+            self.consider(best.0, id, &stored.doc);
+        }
+    }
+
+    fn flush_eight(&mut self) {
+        let [
+            Some(p0),
+            Some(p1),
+            Some(p2),
+            Some(p3),
+            Some(p4),
+            Some(p5),
+            Some(p6),
+            Some(p7),
+        ] = std::mem::take(&mut self.batch)
+        else {
+            return;
+        };
+        self.len = 0;
+        let dots = dot8(
+            self.prompt,
+            p0.vec,
+            p1.vec,
+            p2.vec,
+            p3.vec,
+            p4.vec,
+            p5.vec,
+            p6.vec,
+            p7.vec,
+        );
+        let pm = self.prompt_magnitude;
+        for (p, d) in [p0, p1, p2, p3, p4, p5, p6, p7].into_iter().zip(dots) {
+            self.consider(d / (p.magnitude * pm), p.id, p.doc);
+        }
+    }
+
+    fn finish(mut self) -> EmbeddingRanking<'a, D> {
+        let items = std::mem::take(&mut self.batch);
+        let mut iter = items.into_iter().take(self.len).flatten();
+        let pm = self.prompt_magnitude;
+        if self.len >= 4
+            && let (Some(p0), Some(p1), Some(p2), Some(p3)) =
+                (iter.next(), iter.next(), iter.next(), iter.next())
+        {
+            let dots = dot4(self.prompt, p0.vec, p1.vec, p2.vec, p3.vec);
+            for (p, d) in [p0, p1, p2, p3].into_iter().zip(dots) {
+                self.consider(d / (p.magnitude * pm), p.id, p.doc);
+            }
+        }
+        for p in iter {
+            let d = dot(p.vec, self.prompt);
+            self.consider(d / (p.magnitude * pm), p.id, p.doc);
+        }
+        self.docs
+    }
+}
 
 impl<D: Serialize> InMemoryVectorStore<D> {
     pub fn index(self, model: impl Into<DynModel<EmbeddingOp>>) -> InMemoryVectorIndex<D> {
