@@ -1,0 +1,6 @@
+body { font: 1rem system-ui, sans-serif; margin: 2rem auto; padding: 0 1rem; max-width: 65rem; }
+main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 1.5rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+#transcript { min-height: 10rem; max-height: 36vh; overflow: auto; border: 1px solid; padding: .75rem; }
+textarea { display: block; width: 100%; box-sizing: border-box; margin: .5rem 0; }
+@media (max-width: 44rem) { main { display: block; } }

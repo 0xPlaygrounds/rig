@@ -28,6 +28,7 @@ struct Scripted {
     received: UnboundedReceiver<String>,
     terminated: Arc<AtomicBool>,
     times_out: bool,
+    booted: Arc<AtomicBool>,
 }
 
 impl Scripted {
@@ -44,6 +45,22 @@ impl Scripted {
             received,
             terminated: terminated.clone(),
             times_out,
+            booted: Arc::new(AtomicBool::new(false)),
+        };
+        (worker, terminated)
+    }
+
+    /// A worker that never sends `ready`, simulating a missing or blocked sandbox document.
+    fn silent() -> (Self, Arc<AtomicBool>) {
+        let (sent, received) = unbounded();
+        let terminated = Arc::new(AtomicBool::new(false));
+        let worker = Self {
+            script: Box::new(|_| Vec::new()),
+            sent,
+            received,
+            terminated: terminated.clone(),
+            times_out: true,
+            booted: Arc::new(AtomicBool::new(true)),
         };
         (worker, terminated)
     }
@@ -53,6 +70,9 @@ impl JsWorker for Scripted {
     fn post(&mut self, message: String) -> Result<(), WorkerError> {
         let message: HostToWorker = serde_json::from_str(&message)
             .map_err(|error| WorkerError::Start(error.to_string()))?;
+        if matches!(message, HostToWorker::Exec { .. }) {
+            self.booted.store(true, Ordering::Release);
+        }
         for answer in (self.script)(&message) {
             self.sent.unbounded_send(answer.to_string()).ok();
         }
@@ -64,7 +84,7 @@ impl JsWorker for Scripted {
     }
 
     fn sleep(&self, _: Duration) -> Result<WasmBoxedFuture<'static, ()>, WorkerError> {
-        if self.times_out {
+        if self.times_out && self.booted.load(Ordering::Acquire) {
             Ok(Box::pin(futures::future::ready(())))
         } else {
             Ok(Box::pin(futures::future::pending()))
@@ -104,15 +124,15 @@ fn echo(called: On<ToolCalled<Value>>, mut commands: Commands) {
 #[derive(Resource, Default)]
 struct Results(Vec<(Entity, ToolResult)>);
 
-/// A kernel app with code mode within `limits` on `worker` (on none when
-/// `None`), the tools `echo` and `hold`, which never answers, and an agent.
-fn app(worker: Option<Scripted>, limits: Limits) -> (App, Receiver<()>, Entity) {
+/// A kernel app with code mode within `limits` on `spawner`, the tools `echo`
+/// and `hold` (which never answers), and an agent.
+fn app_with(spawner: WorkerSpawner, limits: Limits) -> (App, Receiver<()>, Entity) {
     let (sender, wakes) = channel();
     let mut app = App::new();
     app.add_plugins((
         TaskPoolPlugin::default(),
         AgentPlugin,
-        JsCodeModePlugin { limits },
+        JsCodeModePlugin::with_spawner(spawner).with_limits(limits),
     ))
     .insert_resource(Wake::new(move || {
         sender.send(()).ok();
@@ -132,13 +152,16 @@ fn app(worker: Option<Scripted>, limits: Limits) -> (App, Receiver<()>, Entity) 
             }
         },
     );
-    if let Some(worker) = worker {
-        app.insert_resource(WorkerSpawner::new(Once(Mutex::new(Some(worker)))));
-    }
     app.finish();
     let agent = spawn_root(app.world_mut(), ()).id();
     app.update();
     (app, wakes, agent)
+}
+
+/// A kernel app with code mode within `limits` on `worker` (or a failing
+/// spawner when `None`).
+fn app(worker: Option<Scripted>, limits: Limits) -> (App, Receiver<()>, Entity) {
+    app_with(WorkerSpawner::new(Once(Mutex::new(worker))), limits)
 }
 
 /// Starts `agent`'s `run_js` call of `code`, as its model call 1 asked.
@@ -276,7 +299,32 @@ fn a_program_past_its_deadline_is_stopped() {
 }
 
 #[test]
-fn a_run_past_its_deadline_starts_no_work_though_the_timer_is_late() {
+fn a_run_past_its_deadline_accepts_no_late_completion_though_the_timer_is_late() {
+    // Booted in time, the program outlasts its timeout; the timer never
+    // fires, so only the elapsed-time guard can stop the late `done`.
+    let script: Script = Box::new(|message| match message {
+        HostToWorker::Exec { .. } => {
+            std::thread::sleep(Duration::from_millis(40));
+            vec![json!({ "type": "done", "ok": true, "value": "ran", "error": null })]
+        }
+        _ => Vec::new(),
+    });
+    let (worker, terminated) = Scripted::new(script, false);
+    let limits = Limits {
+        timeout: Duration::from_millis(20),
+        ..Limits::default()
+    };
+    let ran = ran_within(limits, worker, &terminated);
+    assert!(ran.is_some(), "the run settled");
+    let Some((ok, text, killed)) = ran else {
+        return;
+    };
+    assert!(!ok && text.contains("ran for more than 20 ms"), "{text}");
+    assert!(killed);
+}
+
+#[test]
+fn a_boot_past_its_deadline_starts_no_work_though_the_timer_is_late() {
     let script: Script = Box::new(|message| match message {
         HostToWorker::Exec { .. } => {
             vec![json!({ "type": "done", "ok": true, "value": "ran", "error": null })]
@@ -293,7 +341,22 @@ fn a_run_past_its_deadline_starts_no_work_though_the_timer_is_late() {
     let Some((ok, text, killed)) = ran else {
         return;
     };
-    assert!(!ok && text.contains("ran for more than 0 ms"), "{text}");
+    assert!(!ok && text.contains("did not start within 0 ms"), "{text}");
+    assert!(killed);
+}
+
+#[test]
+fn a_worker_that_never_sends_ready_fails_with_boot_timeout() {
+    let (worker, terminated) = Scripted::silent();
+    let ran = ran(worker, &terminated);
+    assert!(ran.is_some(), "the run settled");
+    let Some((ok, text, killed)) = ran else {
+        return;
+    };
+    assert!(
+        !ok && text.contains("did not start within 5000 ms"),
+        "{text}"
+    );
     assert!(killed);
 }
 
@@ -344,17 +407,52 @@ fn ending_the_call_kills_the_worker_and_ends_its_open_tool_call() {
 }
 
 #[test]
-fn without_a_browser_run_js_says_it_needs_one() {
-    let (mut app, wakes, agent) = app(None, Limits::default());
-    let call = start(&mut app, agent, "return 1");
-    assert!(call.is_some());
-    let Some(call) = call else { return };
-    run_until(&mut app, &wakes, |world| settled(world, call).is_some());
-    let result = settled(app.world(), call);
-    let refused = result
-        .as_ref()
-        .is_some_and(|(ok, text)| !ok && text.contains("run_js needs a browser"));
-    assert!(refused, "{result:?}");
+fn sandbox_html_embeds_csp_and_relay_safely() {
+    assert!(SANDBOX_HTML.contains(SANDBOX_CSP));
+    assert!(SANDBOX_HTML.contains(SANDBOX_RELAY));
+    assert!(
+        SANDBOX_RELAY.contains("window.origin !== \"null\""),
+        "sandbox_relay.js must refuse unsandboxed framing"
+    );
+    assert!(
+        !SANDBOX_RELAY.to_ascii_lowercase().contains("</script"),
+        "sandbox_relay.js must not contain a closing script tag"
+    );
+}
+
+#[test]
+fn validate_sandbox_url_accepts_relative_and_http_urls_only() {
+    for good in [
+        "./sandbox.html",
+        "/assets/sandbox.html",
+        "sandbox.html?v=1",
+        "http://127.0.0.1:8081/sandbox.html",
+        "https://sandbox.example.com/rig/sandbox.html",
+    ] {
+        assert_eq!(validate_sandbox_url(good), Ok(good), "{good}");
+    }
+    for bad in [
+        "",
+        " ./sandbox.html",
+        "./sandbox.html\n",
+        "//evil.example/sandbox.html",
+        r"/\evil.example/sandbox.html",
+        r"\\evil.example/sandbox.html",
+        "http://",
+        "https://",
+        "http:///sandbox.html",
+        "http://?q=1",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "blob:https://example.com/123",
+        "about:blank",
+        "http:missing-slashes",
+    ] {
+        assert!(
+            matches!(validate_sandbox_url(bad), Err(WorkerError::Start(_))),
+            "{bad:?}"
+        );
+    }
 }
 
 #[test]

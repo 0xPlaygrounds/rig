@@ -4,7 +4,7 @@
 //! ([`Bridge`](crate::bridge::Bridge) checks every one).
 //!
 //! ```
-//! use rig_js::protocol::WorkerToHost;
+//! use rig_js_codemode::protocol::WorkerToHost;
 //!
 //! let ready: Result<WorkerToHost, _> = serde_json::from_str(r#"{"type":"ready"}"#);
 //! assert_eq!(ready.ok(), Some(WorkerToHost::Ready));

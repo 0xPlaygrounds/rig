@@ -3554,7 +3554,7 @@ dependencies = [
  "bevy_ecs",
  "rig-core",
  "rig-ecs",
- "rig-js",
+ "rig-js-codemode",
  "schemars 1.2.1",
  "serde",
  "serde_json",
@@ -14611,7 +14611,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-js"
+name = "rig-js-codemode"
 version = "0.47.2"
 dependencies = [
  "async-channel",

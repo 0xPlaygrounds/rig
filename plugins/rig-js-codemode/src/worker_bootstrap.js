@@ -1,6 +1,6 @@
-// The worker side of rig-js's run_js protocol. It runs as a classic
+// The worker side of rig-js-codemode's run_js protocol. It runs as a classic
 // dedicated Worker inside a sandboxed, opaque-origin iframe, and talks to
-// the host only through JSON text messages (crates/rig-js/src/protocol.rs).
+// the host only through JSON text messages (plugins/rig-js-codemode/src/protocol.rs).
 // Nothing here is trusted by the host: it re-checks every message and
 // enforces every limit itself.
 "use strict";

@@ -10,8 +10,8 @@ use std::{
 
 use bevy_ecs::lifecycle::Remove;
 use rig_core::wasm_compat::WasmBoxedFuture;
-use rig_js::{
-    JsWorker, SpawnWorker, WorkerError, WorkerSpawner,
+use rig_js_codemode::{
+    JsWorker, SANDBOX_HTML, SpawnWorker, WorkerError, WorkerSpawner,
     protocol::{HostToWorker, ToolReply, WorkerToHost},
 };
 
@@ -141,11 +141,33 @@ fn check_note_tools(mut demo: BrowserAgent) {
 
 #[track_caller]
 #[expect(clippy::panic, reason = "fail the test if the fixture cannot start")]
-fn new_agent(wake: Wake) -> BrowserAgent {
-    match BrowserAgent::new(wake) {
+fn new_agent(wake: Wake, spawner: WorkerSpawner) -> BrowserAgent {
+    match BrowserAgent::with_spawner(wake, spawner) {
         Ok(demo) => demo,
         Err(error) => panic!("cannot start demo: {error}"),
     }
+}
+
+#[test]
+fn hosted_sandbox_html_matches_crate_constant() {
+    assert_eq!(include_str!("../www/sandbox.html"), SANDBOX_HTML);
+}
+
+#[test]
+fn native_default_agent_does_not_register_broken_run_js_tool() {
+    let demo = BrowserAgent::new(Wake::default());
+    assert!(demo.is_ok());
+    let Ok(mut demo) = demo else { return };
+    let has_run_js = demo
+        .app
+        .world_mut()
+        .query::<&ToolDef>()
+        .iter(demo.app.world())
+        .any(|def| def.0.name == RUN_JS);
+    assert!(
+        !has_run_js,
+        "native BrowserAgent::new must not advertise run_js without a spawner"
+    );
 }
 
 #[track_caller]
@@ -186,7 +208,7 @@ fn history(demo: &BrowserAgent) -> &Conversation {
 
 #[test]
 fn commands_go_through_gate_and_clear_only_when_idle() {
-    let mut demo = new_agent(Wake::default());
+    let mut demo = new_agent(Wake::default(), WorkerSpawner::new(Workers(None)));
     let agent = demo.agent();
     let help = decode(demo.step(Some("/help")));
     let unknown = decode(demo.step(Some("/nope")));
@@ -364,8 +386,10 @@ fn run_turn(demo: &mut BrowserAgent, prompt: &str) -> Vec<Value> {
 fn successful_turn_reads_writes_and_wakes_the_host() {
     let woke = Arc::new(AtomicBool::new(false));
     let signal = woke.clone();
-    let mut demo = new_agent(Wake::new(move || signal.store(true, Ordering::Release)));
-    demo.app.insert_resource(WorkerSpawner::new(Workers(None)));
+    let mut demo = new_agent(
+        Wake::new(move || signal.store(true, Ordering::Release)),
+        WorkerSpawner::new(Workers(None)),
+    );
     let events = run_turn(&mut demo, "summarize");
     assert!(woke.load(Ordering::Acquire));
     assert!(matching_text(&events, "User", "summarize"));
@@ -404,10 +428,11 @@ fn successful_turn_reads_writes_and_wakes_the_host() {
 
 #[test]
 fn stop_cancels_blocked_worker_without_late_writes_and_allows_follow_up() {
-    let mut demo = new_agent(Wake::default());
     let probe = Arc::new(Probe::default());
-    demo.app
-        .insert_resource(WorkerSpawner::new(Workers(Some(probe.clone()))));
+    let mut demo = new_agent(
+        Wake::default(),
+        WorkerSpawner::new(Workers(Some(probe.clone()))),
+    );
     let notes = demo.notes_json().ok();
     let mut events = decode(demo.step(Some("hold this turn")));
     pump_until(&mut demo, &mut events, |_| {
@@ -454,8 +479,7 @@ fn stop_cancels_blocked_worker_without_late_writes_and_allows_follow_up() {
 
 #[test]
 fn clear_in_the_completion_frame_discards_the_completed_reply() {
-    let mut demo = new_agent(Wake::default());
-    demo.app.insert_resource(WorkerSpawner::new(Workers(None)));
+    let mut demo = new_agent(Wake::default(), WorkerSpawner::new(Workers(None)));
     demo.app
         .add_observer(|removed: On<Remove<ActiveTurn>>, mut commands: Commands| {
             commands.trigger(Deliver::new(removed.entity, "/clear", DeliveryMode::Steer));

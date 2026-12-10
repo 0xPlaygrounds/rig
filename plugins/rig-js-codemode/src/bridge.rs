@@ -5,8 +5,8 @@
 //! it runs and is tested natively too.
 //!
 //! ```
-//! use rig_js::bridge::{Action, Bridge, Limits};
-//! use rig_js::protocol::HostToWorker;
+//! use rig_js_codemode::bridge::{Action, Bridge, Limits};
+//! use rig_js_codemode::protocol::HostToWorker;
 //!
 //! let bridge = Bridge::new(Limits::default(), "return 1".to_owned(), vec!["read".to_owned()]);
 //! let mut bridge = bridge.ok();
@@ -50,6 +50,9 @@ pub struct Limits {
     /// Wall clock time from the worker's start to the program's end,
     /// waits on tools included.
     pub timeout: Duration,
+    /// Wall clock time allowed for the sandbox iframe and worker to send
+    /// `ready`, clamped to [`Self::timeout`].
+    pub boot_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -61,6 +64,7 @@ impl Default for Limits {
             max_output_bytes: 64 * 1024,
             max_message_bytes: 1024 * 1024,
             timeout: Duration::from_secs(60),
+            boot_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -111,6 +115,9 @@ pub enum Ended {
     Threw(String),
     /// The worker broke the protocol.
     Broke(Violation),
+    /// The sandbox iframe and worker did not send `ready` within
+    /// [`Limits::boot_timeout`].
+    BootTimedOut,
     /// It ran past [`Limits::timeout`].
     TimedOut,
     /// Its `run_js` call ended first, as Esc ends it.
@@ -238,6 +245,17 @@ impl Bridge {
             Ended::Broke(violation) => (
                 false,
                 format!("The program was stopped: its worker broke the protocol: {violation}."),
+            ),
+            Ended::BootTimedOut => (
+                false,
+                format!(
+                    "The JavaScript sandbox worker did not start within {} ms \
+                     (check the sandbox URL and CSP).",
+                    self.limits
+                        .boot_timeout
+                        .min(self.limits.timeout)
+                        .as_millis()
+                ),
             ),
             Ended::TimedOut => (
                 false,
@@ -410,8 +428,17 @@ pub async fn drive(
     agent: AgentId,
     cancelled: oneshot::Receiver<()>,
 ) -> ToolResult {
-    let deadline = match worker.sleep(bridge.limits().timeout) {
-        Ok(deadline) => deadline,
+    let started = Instant::now();
+    let ended = match boot_and_pump(
+        worker.as_mut(),
+        &mut bridge,
+        (&caller, &agent),
+        cancelled,
+        started,
+    )
+    .await
+    {
+        Ok(ended) => ended,
         Err(error) => {
             worker.terminate();
             return failure_within(
@@ -420,19 +447,74 @@ pub async fn drive(
             );
         }
     };
-    let ended = pump(
-        worker.as_mut(),
-        &mut bridge,
-        (&caller, &agent),
-        cancelled,
-        deadline,
-    )
-    .await;
     if let Ok(text) = serde_json::to_string(&HostToWorker::Terminate) {
         worker.post(text).ok();
     }
     worker.terminate();
     bridge.result(&ended)
+}
+
+async fn boot_and_pump(
+    worker: &mut dyn JsWorker,
+    bridge: &mut Bridge,
+    (caller, agent): (&AgentCaller, &AgentId),
+    cancelled: oneshot::Receiver<()>,
+    started: Instant,
+) -> Result<Ended, crate::WorkerError> {
+    let boot_limit = bridge.limits().boot_timeout.min(bridge.limits().timeout);
+    let boot_deadline = worker.sleep(boot_limit)?;
+    let mut cancelled = cancelled.fuse();
+    {
+        let mut boot_deadline = boot_deadline.fuse();
+        while bridge.phase == Phase::Booting {
+            enum BootEvent {
+                Cancelled,
+                TimedOut,
+                Message(Option<String>),
+            }
+            let event = {
+                let mut next = worker.next().fuse();
+                futures::select_biased! {
+                    _ = cancelled => BootEvent::Cancelled,
+                    () = boot_deadline => BootEvent::TimedOut,
+                    message = next => BootEvent::Message(message),
+                }
+            };
+            let actions = match event {
+                BootEvent::Cancelled => bridge.end(Ended::Cancelled),
+                BootEvent::TimedOut => bridge.end(Ended::BootTimedOut),
+                _ if started.elapsed() >= boot_limit => bridge.end(Ended::BootTimedOut),
+                BootEvent::Message(Some(raw)) => bridge.on_message(&raw),
+                BootEvent::Message(None) => bridge.end(Ended::WorkerLost),
+            };
+            for action in actions {
+                match action {
+                    Action::Post(message) => {
+                        let posted = serde_json::to_string(&message)
+                            .ok()
+                            .is_some_and(|text| worker.post(text).is_ok());
+                        if !posted {
+                            bridge.end(Ended::WorkerLost);
+                            return Ok(Ended::WorkerLost);
+                        }
+                    }
+                    Action::CallTool { .. } => {}
+                    Action::End(ended) => return Ok(ended),
+                }
+            }
+        }
+    }
+    let remaining = bridge.limits().timeout.saturating_sub(started.elapsed());
+    let deadline = worker.sleep(remaining)?;
+    Ok(pump(
+        worker,
+        bridge,
+        (caller, agent),
+        cancelled,
+        deadline,
+        started,
+    )
+    .await)
 }
 
 /// Passes messages between the worker, the bridge and the caller until
@@ -442,8 +524,9 @@ async fn pump(
     worker: &mut dyn JsWorker,
     bridge: &mut Bridge,
     (caller, agent): (&AgentCaller, &AgentId),
-    cancelled: oneshot::Receiver<()>,
+    mut cancelled: futures::future::Fuse<oneshot::Receiver<()>>,
     deadline: WasmBoxedFuture<'static, ()>,
+    started: Instant,
 ) -> Ended {
     enum Event {
         Cancelled,
@@ -452,8 +535,6 @@ async fn pump(
         Message(Option<String>),
     }
 
-    let started = Instant::now();
-    let mut cancelled = cancelled.fuse();
     let mut deadline = deadline.fuse();
     let mut calls = FuturesUnordered::new();
     loop {
