@@ -2,8 +2,12 @@
 
 `run_rust` compiles a Rust function body or `fn main()` to WebAssembly and
 returns the text it prints. It runs on Linux and is off by default. Install
-`bubblewrap` (at `/usr/bin/bwrap`), enable Linux user namespaces, and install the
-Wasm target for the Rust toolchain used by Rig:
+`bubblewrap` in a trusted system location (`/usr/bin/bwrap`, `/bin/bwrap`, or
+`/usr/local/bin/bwrap`), enable Linux user namespaces, and install the Wasm
+target for the Rust toolchain used by Rig. Every directory on the way to
+`bwrap`, and any symlink it passes, must be owned by root and not group- or
+world-writable; a group-writable `/usr/local/bin` (Debian's `staff` group)
+is skipped, so install it in `/usr/bin` there:
 
 ```sh
 rustup target add wasm32-unknown-unknown

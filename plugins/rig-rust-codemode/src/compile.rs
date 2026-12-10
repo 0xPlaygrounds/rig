@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, TryLockError};
@@ -17,6 +18,7 @@ const TARGET: &str = "wasm32-unknown-unknown";
 const MAX_ARTIFACT: u64 = 4 * 1024 * 1024;
 const MAX_DIAGNOSTIC: u64 = 16 * 1024;
 const TICK: Duration = Duration::from_millis(5);
+const TRUSTED_BWRAP_PATHS: [&str; 3] = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"];
 static COMPILE_SLOTS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -66,19 +68,27 @@ pub(crate) fn compile(
         concat!(
             "#![recursion_limit = \"64\"]\n#![forbid(long_running_const_eval)]\n",
             include_str!("prelude.rs"),
-            "\n#[path = \"snippet.rs\"] mod guest;\n",
+            "\n#[forbid(unsafe_code)]\n#[path = \"snippet.rs\"] mod guest;\n",
             "#[unsafe(no_mangle)] pub extern \"C\" fn rig_main() {\n",
             "    prelude::install_panic_hook();\n    guest::run();\n}\n"
         ),
     )?;
-    let mut command = compiler_command(&sysroot, &scratch.0);
     let path = scratch.0.join("diagnostic");
     let diagnostic = File::create(&path)?;
-    command.stdout(diagnostic.try_clone()?).stderr(diagnostic);
-    let success = run(command, control, deadline).map_err(|error| match error {
-        RunError::Io(ref io) if io.kind() == io::ErrorKind::NotFound => RunError::MissingSandbox,
-        other => other,
-    })?;
+    let success =
+        run_with_bwrap_candidates(&TRUSTED_BWRAP_PATHS, resolve_trusted_bwrap, |bwrap| {
+            let mut command = compiler_command(bwrap, &sysroot, &scratch.0);
+            if let Ok(stdout) = diagnostic.try_clone()
+                && let Ok(stderr) = diagnostic.try_clone()
+            {
+                command.stdout(stdout).stderr(stderr);
+            } else {
+                return Err(RunError::Io(io::Error::other(
+                    "failed to clone diagnostic handle",
+                )));
+            }
+            run(command, control, deadline)
+        })?;
     if !success {
         let diagnostic = read_diagnostic(&path, &scratch.0)?;
         if diagnostic.starts_with("bwrap:") {
@@ -93,8 +103,146 @@ pub(crate) fn compile(
     Ok(bytes)
 }
 
-fn compiler_command(sysroot: &Path, scratch: &Path) -> Command {
-    let mut command = Command::new("/usr/bin/bwrap");
+fn run_with_bwrap_candidates(
+    candidates: &[&str],
+    resolve_trusted: impl Fn(&Path) -> Option<PathBuf>,
+    mut launch: impl FnMut(&Path) -> Result<bool, RunError>,
+) -> Result<bool, RunError> {
+    let mut last_error: Option<RunError> = None;
+    for candidate in candidates.iter().map(Path::new) {
+        let Some(resolved) = resolve_trusted(candidate) else {
+            continue;
+        };
+        match launch(&resolved) {
+            Ok(success) => return Ok(success),
+            Err(RunError::Io(io)) if io.kind() == io::ErrorKind::NotFound => {}
+            Err(RunError::Io(io)) if io.kind() == io::ErrorKind::PermissionDenied => {
+                last_error = Some(RunError::Io(io));
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Err(last_error.unwrap_or(RunError::MissingSandbox))
+}
+
+fn resolve_trusted_bwrap(path: &Path) -> Option<PathBuf> {
+    resolve_trusted_executable_under(path, Path::new("/"), 0)
+}
+
+/// Resolves `path` component by component, validating ownership (`expected_uid`)
+/// and non-group/world-writable permissions on every directory, symlink, and
+/// final executable traversed under `root`. Returns the validated resolved path
+/// to launch directly.
+fn resolve_trusted_executable_under(
+    path: &Path,
+    root: &Path,
+    expected_uid: u32,
+) -> Option<PathBuf> {
+    const MAX_SYMLINKS: usize = 16;
+
+    if !path.is_absolute() || !root.is_absolute() {
+        return None;
+    }
+    let root_meta = fs::symlink_metadata(root).ok()?;
+    if !root_meta.is_dir() || root_meta.uid() != expected_uid || (root_meta.mode() & 0o022) != 0 {
+        return None;
+    }
+
+    let mut current = PathBuf::from("/");
+    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+    let mut hops = 0usize;
+    push_components(&mut pending, path, true)?;
+
+    while let Some(part) = pending.pop_front() {
+        if part == "/" {
+            current = PathBuf::from("/");
+            continue;
+        }
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            if current == root {
+                return None;
+            }
+            current.pop();
+            continue;
+        }
+        let next = current.join(&part);
+        if next.starts_with(root) {
+            let meta = fs::symlink_metadata(&next).ok()?;
+            if meta.uid() != expected_uid {
+                return None;
+            }
+            if meta.file_type().is_symlink() {
+                hops += 1;
+                if hops > MAX_SYMLINKS {
+                    return None;
+                }
+                let target = fs::read_link(&next).ok()?;
+                push_components(&mut pending, &target, false)?;
+                continue;
+            }
+            if (meta.mode() & 0o022) != 0 {
+                return None;
+            }
+            // As in the kernel's lookup, only a directory has components after it.
+            if !pending.is_empty() && !meta.is_dir() {
+                return None;
+            }
+        }
+        current = next;
+    }
+
+    if !current.starts_with(root) {
+        return None;
+    }
+    let final_meta = fs::symlink_metadata(&current).ok()?;
+    if final_meta.is_file()
+        && final_meta.uid() == expected_uid
+        && (final_meta.mode() & 0o022) == 0
+        && (final_meta.mode() & 0o111) != 0
+    {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+fn push_components(
+    queue: &mut VecDeque<std::ffi::OsString>,
+    path: &Path,
+    append: bool,
+) -> Option<()> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => parts.push(std::ffi::OsString::from("/")),
+            Component::CurDir => parts.push(std::ffi::OsString::from(".")),
+            Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::Prefix(_) => return None,
+        }
+    }
+    // A trailing slash names a directory: keep it as `.` after the last
+    // component, so that component must be one, as in the kernel's lookup.
+    if std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).ends_with(b"/")
+        && parts.last().is_some_and(|part| part != "/")
+    {
+        parts.push(std::ffi::OsString::from("."));
+    }
+    if append {
+        queue.extend(parts);
+    } else {
+        for part in parts.into_iter().rev() {
+            queue.push_front(part);
+        }
+    }
+    Some(())
+}
+
+fn compiler_command(bwrap: &Path, sysroot: &Path, scratch: &Path) -> Command {
+    let mut command = Command::new(bwrap);
     command
         .env_clear()
         .current_dir(scratch)
@@ -106,9 +254,12 @@ fn compiler_command(sysroot: &Path, scratch: &Path) -> Command {
             "--disable-userns",
             "--cap-drop",
             "ALL",
-            "--ro-bind",
+            "--ro-bind-try",
             "/usr/lib",
             "/usr/lib",
+            "--ro-bind-try",
+            "/usr/lib64",
+            "/usr/lib64",
             "--ro-bind-try",
             "/lib",
             "/lib",

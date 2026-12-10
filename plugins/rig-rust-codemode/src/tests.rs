@@ -88,6 +88,28 @@ fn real_rustc_and_wasmi_run_through_the_open_tool() {
             "echo via Harness: hello \"Rig\" 🌱",
         ),
         (
+            r#"use std::path::PathBuf;
+            let path = PathBuf::from("Cargo.toml");
+            let env = "prod";
+            let link = 1;
+            let feature = true;
+            if env != "dev" && feature {
+                println!("vars:{}:{link}", path.display());
+            }"#,
+            true,
+            "vars:Cargo.toml:1",
+        ),
+        (
+            r#"let r#use = true; if r#use {} fn main() { println!("ran"); }"#,
+            true,
+            "ran",
+        ),
+        (
+            r#"fn helper() -> impl std::fmt::Display + use<> { 1u8 } fn main() { let env = helper(); println!("ran:{env}"); }"#,
+            true,
+            "ran:1",
+        ),
+        (
             r#"fn main() -> Result<(), &'static str> { Err("main failure") }"#,
             false,
             "main returned an error",

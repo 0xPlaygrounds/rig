@@ -41,22 +41,64 @@ fn blocks_host_access_and_compiler_controls() {
 fn allows_body_and_main_with_safe_tokens_and_literal_text() {
     let body = r##"
         use std::collections::HashMap;
-        let mut values = HashMap::new();
-        /* unsafe /* include! */ */
-        for key in 0..5 { values.insert(key, r#"macro_rules!"#); }
-        println!("unsafe {values:?}");
-        let _ = call_tool("echo", "{}");
+        use std::path::PathBuf;
+        let path = PathBuf::from("Cargo.toml");
+        let env = "prod";
+        let link = 1;
+        let feature = true;
+        if env != "dev" && feature {
+            let mut values = HashMap::new();
+            /* unsafe /* include! */ */
+            for key in 0..5 { values.insert(key, r#"macro_rules!"#); }
+            println!("unsafe {path:?} {link} {values:?}");
+            let _ = call_tool("echo", "{}");
+        }
     "##;
     assert!(matches!(check(body), Ok(source) if !source.has_main));
     assert!(matches!(check("fn main() {}"), Ok(source) if source.has_main));
+    assert!(matches!(
+        check(r#"let r#use = true; if r#use {} fn main() { println!("ran"); }"#),
+        Ok(source) if source.has_main
+    ));
+    assert!(matches!(
+        check(r#"fn helper() -> impl std::fmt::Display + use<> { 1u8 } fn main() { let env = helper(); println!("{env}"); }"#),
+        Ok(source) if source.has_main
+    ));
+    assert!(check(r#"let r#use = true; let env = "prod"; let _ = (r#use, env);"#).is_ok());
+    assert!(check(r#"let _ = std::env::var("X");"#).is_ok());
 }
 
 #[test]
-fn checks_inline_module_names_and_debugger_attributes() {
+fn checks_inline_module_names_nested_uses_and_attributes() {
     let missed = [
-        ("mod include_str {}", "include_str"),
+        ("mod r#extern {}", "r#extern"),
         ("mod r#unsafe {}", "r#unsafe"),
+        ("use core::{include_str as read};", "include_str"),
+        ("use std::{self, env as e};", "env"),
+        (
+            "use core::{prelude::v1::{include_str as r}};",
+            "include_str",
+        ),
+        (
+            r#"mod m { pub use core::include_bytes as b; } fn f() { m::b!("/etc/passwd"); }"#,
+            "include_bytes",
+        ),
+        (
+            r#"#[doc = include_str!("wrapper.rs")] fn f() {}"#,
+            "include_str",
+        ),
+        (
+            r#"#[doc = core::include_str!("/etc/passwd")] fn f() {}"#,
+            "include_str",
+        ),
+        (
+            r#"std::thread_local! { #[link_section = "x"] static A: u8 = 0; }"#,
+            "link_section",
+        ),
+        (r#"#[cfg_attr(all(), path = "wrapper.rs")] mod m {}"#, "cfg_attr"),
+        (r#"#[r#path = "wrapper.rs"] mod m {}"#, "r#path"),
         (r#"#[debugger_visualizer(natvis_file = "x")]"#, "debugger_visualizer"),
+        ("macro sample() {}", "macro"),
     ]
     .into_iter()
     .filter(|(source, blocked)| {
