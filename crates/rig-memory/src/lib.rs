@@ -87,7 +87,7 @@ pub use dir::{DirFiles, DirStore};
 pub use format::{FORMAT, LogRewrite, Repair, SESSION, SessionError, Stamp};
 pub use listing::read_conversation;
 pub use meta::{META, SessionMeta, excerpt, title_of};
-pub use replica::Replica;
+pub use replica::{Replica, ReplicaFailure};
 pub use rewrite::{
     Messages, Place, Rewrite, Rewritten, RewrittenLog, Strings, map_strings, rewrite, rewrite_file,
 };
