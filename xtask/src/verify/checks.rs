@@ -252,6 +252,14 @@ pub(super) fn all() -> Vec<Check> {
                     "--bench",
                     "stream_framing",
                 ]),
+                cargo(&[
+                    "check",
+                    "--locked",
+                    "-p",
+                    "rig-core",
+                    "--bench",
+                    "live_latency",
+                ]),
             ],
         ),
         // The agent's signals, closed-pipe check and process groups, and the
